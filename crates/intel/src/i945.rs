@@ -7,13 +7,50 @@
 use std::collections::BTreeMap;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Rom, Width};
-use femu_pc::Chipset;
+use femu_pc::{Access, Chipset};
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity, Route};
+use tock_registers::register_bitfields;
 
 use crate::i801::Smbus;
+
+register_bitfields![u8,
+    /// Host bridge offset 9Dh (8-bit): System Management RAM Control.
+    pub SMRAMC [
+        /// Compatible SMRAM base segment (fixed to 010b = A0000h..BFFFFh).
+        C_BASE_SEG OFFSET(0) NUMBITS(3) [
+            Legacy = 0b010
+        ],
+        /// Global SMRAM enable.
+        G_SMRAME OFFSET(3) NUMBITS(1) [],
+        /// Locks SMRAMC and ESMRAMC until reset and clears D_OPEN.
+        D_LCK OFFSET(4) NUMBITS(1) [],
+        /// Closes SMRAM to data accesses.
+        D_CLS OFFSET(5) NUMBITS(1) [],
+        /// Opens SMRAM to non-SMM accesses while unlocked.
+        D_OPEN OFFSET(6) NUMBITS(1) []
+    ],
+    /// Host bridge offset 9Eh (8-bit): Extended System Management RAM Control.
+    pub ESMRAMC [
+        /// TSEG enable.
+        T_EN OFFSET(0) NUMBITS(1) [],
+        /// TSEG size below TOLUD (or below IGD stolen memory).
+        TSEG_SZ OFFSET(1) NUMBITS(2) [
+            OneMiB = 0,
+            TwoMiB = 1,
+            EightMiB = 2,
+            Reserved = 3
+        ],
+        /// SMM space error status (write-1-to-clear).
+        E_SMERR OFFSET(6) NUMBITS(1) [],
+        /// High SMRAM enable (FEDA0000h..FEDBFFFFh).
+        H_SMRAME OFFSET(7) NUMBITS(1) []
+    ]
+];
+
+pub const IGD: Bdf = Bdf::new(0, 2, 0);
 
 const GIB4: u64 = 1 << 32;
 /// The top of the flash is also decoded just below 1 MiB.
@@ -55,8 +92,39 @@ pub struct HostBridge {
     /// Top of low usable RAM, in bits 7:3 as address bits 31:27.
     #[reg(0x9c, mask = 0xf8, reset = 0x08)]
     pub tolud: Reg<u8>,
-    #[block(0x9d, len = 0x63)]
-    pub specific_9d: Latch<0x63>,
+    /// System management RAM control. D_LCK freezes this register and ESMRAMC
+    /// until reset and clears D_OPEN.
+    #[reg(0x9d, mask = 0x78, reset = 0x02, lock = self.smram_locked(), write = Self::smramc_written)]
+    pub smramc: Reg<u8, SMRAMC::Register>,
+    /// Extended system management RAM control (TSEG size and enable).
+    #[reg(0x9e, mask = 0x87, w1c = 0x40, reset = 0x38, lock = self.smram_locked())]
+    pub esmramc: Reg<u8, ESMRAMC::Register>,
+    #[block(0x9f, len = 0x61)]
+    pub specific_9f: Latch<0x61>,
+}
+
+impl HostBridge {
+    fn smram_locked(&self) -> bool {
+        self.smramc.is_set(SMRAMC::D_LCK)
+    }
+
+    fn smramc_written(&mut self, _old: u8) {
+        if self.smramc.is_set(SMRAMC::D_LCK) {
+            self.smramc.modify(SMRAMC::D_OPEN::CLEAR);
+        }
+    }
+
+    fn tseg_size(&self) -> u64 {
+        if !self.esmramc.is_set(ESMRAMC::T_EN) {
+            return 0;
+        }
+        match self.esmramc.read_as_enum(ESMRAMC::TSEG_SZ) {
+            Some(ESMRAMC::TSEG_SZ::Value::OneMiB) => 1 << 20,
+            Some(ESMRAMC::TSEG_SZ::Value::TwoMiB) => 2 << 20,
+            Some(ESMRAMC::TSEG_SZ::Value::EightMiB) => 8 << 20,
+            _ => 0,
+        }
+    }
 }
 
 /// The memory controller registers at MCHBAR.
@@ -192,7 +260,9 @@ impl I945Ich7 {
                 pam: Default::default(),
                 specific_97: Latch::default(),
                 tolud: Reg::default(),
-                specific_9d: Latch::default(),
+                smramc: Reg::default(),
+                esmramc: Reg::default(),
+                specific_9f: Latch::default(),
             },
             lpc: Lpc {
                 header: Header::new(lpc),
@@ -319,16 +389,59 @@ impl I945Ich7 {
         (ranks * RANK_BOUNDARY_UNIT).min(tolud)
     }
 
-    /// The offset in RAM that `addr` decodes to, for a read or a write.
-    fn ram_offset(&mut self, addr: u64, write: bool) -> Option<u64> {
+    /// TSEG address range `[base, top)` when TSEG is enabled, sitting just
+    /// below IGD stolen memory (BSM at 00:02.0 offset 5Ch) or TOLUD.
+    fn tseg_range(&mut self) -> Option<(u64, u64)> {
+        let size = self.host.tseg_size();
+        if size == 0 {
+            return None;
+        }
+        let tolud = u64::from(self.host.tolud.get() & 0xf8) << 24;
+        // BSM sits at config offset 5Ch (offset 1Ch inside Function::specific).
+        let bsm = self
+            .functions
+            .get_mut(&IGD)
+            .map(|igd| igd.specific.read(0x1c, Width::B4) & 0xfff0_0000)
+            .unwrap_or(0);
+        let top = if bsm != 0 && bsm < tolud { bsm } else { tolud };
+        let base = top.checked_sub(size)?;
+        Some((base, top))
+    }
+
+    /// The offset in RAM that `addr` decodes to, for a read, write, or fetch.
+    fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
         let top = self.ram_top();
         if addr >= top {
             return None;
         }
         self.ram.grow(top as usize);
+
+        let smram_enabled = self.host.smramc.is_set(SMRAMC::G_SMRAME);
+        let smram_open = self.host.smramc.is_set(SMRAMC::D_OPEN);
+        let smram_closed = self.host.smramc.is_set(SMRAMC::D_CLS);
+
+        if (0xa_0000..0xc_0000).contains(&addr) {
+            // Legacy video memory unless compatible SMRAM is enabled and allowed.
+            if !smram_enabled {
+                return None;
+            }
+            let allowed = if access.smm {
+                !(smram_closed && !access.fetch)
+            } else {
+                smram_open && !smram_closed
+            };
+            return allowed.then_some(addr);
+        }
+
+        if smram_enabled
+            && let Some((base, limit)) = self.tseg_range()
+            && (base..limit).contains(&addr)
+        {
+            let allowed = access.smm || (smram_open && !smram_closed);
+            return allowed.then_some(addr);
+        }
+
         let attribute = match addr {
-            // Legacy video memory is never RAM.
-            0xa_0000..0xc_0000 => return None,
             0xf_0000..0x10_0000 => self.host.pam[0].get() >> 4,
             0xc_0000..0xf_0000 => {
                 let segment = (addr - 0xc_0000) >> 14;
@@ -337,14 +450,14 @@ impl I945Ich7 {
             _ => return Some(addr),
         };
         // Bit 0 sends reads to RAM, bit 1 writes; the rest goes to the bus.
-        let enabled = attribute & if write { 2 } else { 1 } != 0;
+        let enabled = attribute & if access.write { 2 } else { 1 } != 0;
         enabled.then_some(addr)
     }
 }
 
 impl Chipset for I945Ich7 {
-    fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize {
-        let source = if let Some(offset) = self.ram_offset(addr, false) {
+    fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize {
+        let source = if let Some(offset) = self.ram_offset(addr, access) {
             &self.ram.bytes().expect("RAM has bytes")[offset as usize..]
         } else if let Some(offset) = self.flash_offset(addr) {
             &self.flash.bytes().expect("a ROM has bytes")[offset as usize..]
@@ -382,8 +495,8 @@ impl Chipset for I945Ich7 {
         self.pic.acknowledge()
     }
 
-    fn memory(&mut self, addr: u64, write: bool) -> Option<Hit<'_>> {
-        if let Some(offset) = self.ram_offset(addr, write) {
+    fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
+        if let Some(offset) = self.ram_offset(addr, access) {
             return Some(Hit::new(&mut self.ram, offset, "ram").quiet());
         }
         if let Some(offset) = self.flash_offset(addr) {
@@ -484,5 +597,97 @@ impl Chipset for I945Ich7 {
 
         let (device, offset, name) = self.ports.lookup(port64)?;
         Some(Hit::new(device, offset, name.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(device: u16) -> Identity {
+        Identity {
+            vendor: 0x8086,
+            device,
+            revision: 0,
+            class: 0,
+            header_type: 0,
+        }
+    }
+
+    fn test_chipset() -> I945Ich7 {
+        let mut chipset = I945Ich7::new(
+            vec![0; 0x1000],
+            id(0x27a0),
+            id(0x27b9),
+            [],
+            Clock::new(),
+        );
+        // 128 MiB of RAM: rank 0 boundary = 4 * 32 MiB, TOLUD = 128 MiB (0x08).
+        chipset.mchbar.c0drb[0].set(4);
+        chipset.host.tolud.set(0x08);
+        chipset
+    }
+
+    #[test]
+    fn smram_lock_clears_open_and_freezes_smramc_and_esmramc() {
+        let mut chipset = test_chipset();
+        assert_eq!(chipset.host.read(0x9d, Width::B1), 0x02);
+        assert_eq!(chipset.host.read(0x9e, Width::B1), 0x38);
+
+        // Configure 2 MiB TSEG and open SMRAM.
+        chipset.host.write(0x9e, Width::B1, 0x03);
+        assert_eq!(chipset.host.read(0x9e, Width::B1) & 0x07, 0x03);
+        chipset.host.write(0x9d, Width::B1, 0x4a); // D_OPEN | G_SMRAME | Legacy
+        assert_eq!(chipset.host.read(0x9d, Width::B1), 0x4a);
+
+        // Locking with D_OPEN still set in the write must clear D_OPEN.
+        chipset.host.write(0x9d, Width::B1, 0x5a); // D_OPEN | D_LCK | G_SMRAME | Legacy
+        assert_eq!(chipset.host.read(0x9d, Width::B1), 0x1a);
+
+        // Subsequent writes to SMRAMC and ESMRAMC are ignored until reset.
+        chipset.host.write(0x9d, Width::B1, 0x4a);
+        chipset.host.write(0x9e, Width::B1, 0x00);
+        assert_eq!(chipset.host.read(0x9d, Width::B1), 0x1a);
+        assert_eq!(chipset.host.read(0x9e, Width::B1) & 0x07, 0x03);
+
+        chipset.host.reset();
+        assert_eq!(chipset.host.read(0x9d, Width::B1), 0x02);
+        assert_eq!(chipset.host.read(0x9e, Width::B1), 0x38);
+    }
+
+    #[test]
+    fn smram_enforcement_gates_abseg_and_tseg_by_smm_mode() {
+        let mut chipset = test_chipset();
+        let abseg = 0xa_0000;
+        let tseg = (128 << 20) - (2 << 20); // 2 MiB below 128 MiB TOLUD
+        let normal = Access::default();
+        let smm = Access {
+            smm: true,
+            ..Access::default()
+        };
+
+        // Initially G_SMRAME=0: ABSEG is legacy video (not RAM), TSEG is normal RAM.
+        chipset.host.write(0x9e, Width::B1, 0x03); // 2 MiB TSEG enabled
+        assert!(chipset.memory(abseg, normal).is_none());
+        assert!(chipset.memory(tseg, normal).is_some());
+
+        // Open SMRAM: non-SMM writes reach both ABSEG and TSEG.
+        chipset.host.write(0x9d, Width::B1, 0x4a);
+        chipset
+            .memory(tseg, Access { write: true, ..normal })
+            .expect("open TSEG writable")
+            .device
+            .write(tseg, Width::B4, 0xdead_beef);
+        assert!(chipset.memory(abseg, normal).is_some());
+
+        // Lock SMRAM: non-SMM accesses are rejected; SMM accesses still reach RAM.
+        chipset.host.write(0x9d, Width::B1, 0x1a);
+        assert!(chipset.memory(abseg, normal).is_none());
+        assert!(chipset.memory(tseg, normal).is_none());
+        let mut buf = [0u8; 4];
+        assert_eq!(chipset.peek(tseg, normal, &mut buf), 0);
+        assert_eq!(chipset.peek(tseg, smm, &mut buf), 4);
+        assert_eq!(u32::from_le_bytes(buf), 0xdead_beef);
+        assert!(chipset.memory(abseg, smm).is_some());
     }
 }

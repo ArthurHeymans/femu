@@ -10,7 +10,7 @@ use femu_x86::{Cpu, Env, Outcome, Segment, Trap, seg};
 use crate::car::{self, CacheAsRam};
 use crate::lapic::{ICR, LocalApic};
 use crate::trace::Trace;
-use crate::{Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION};
+use crate::{Access, Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION};
 
 /// Devices catch up with the clock, and interrupts are looked for, once per
 /// this many instructions.
@@ -63,6 +63,8 @@ pub struct System<C: Chipset> {
     local_apics: Vec<LocalApic>,
     /// The processor whose instruction is being executed.
     current: usize,
+    /// Whether the current processor is in system management mode.
+    smm: bool,
     cpuid: fn(u32, u32) -> [u32; 4],
     msrs: BTreeMap<u32, u64>,
     /// Revision of the microcode update loaded last; zero for none.
@@ -94,6 +96,7 @@ impl<C: Chipset> Machine<C> {
                     .map(|id| LocalApic::new(id as u8))
                     .collect(),
                 current: 0,
+                smm: false,
                 cpuid: model.cpuid,
                 msrs: model.msrs,
                 microcode_revision: 0,
@@ -125,6 +128,7 @@ impl<C: Chipset> Machine<C> {
     fn step_cpu(&mut self, index: usize) -> Result<(), Stop> {
         let (cpu, system) = (&mut self.cpus[index], &mut self.system);
         system.current = index;
+        system.smm = cpu.smm;
         system.trace.cpu = index;
         system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
         // Time and the chipset's interrupt request belong to the boot
@@ -132,6 +136,7 @@ impl<C: Chipset> Machine<C> {
         let boot = index == 0;
         if self.smi[index] && !cpu.smm {
             self.smi[index] = false;
+            system.smm = true;
             system.log(format_args!("SMI"));
             cpu.enter_smm(system);
             system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
@@ -230,6 +235,7 @@ impl<C: Chipset> Machine<C> {
     /// The next instruction as text.
     pub fn disassemble(&mut self) -> String {
         self.system.current = 0;
+        self.system.smm = self.cpus[0].smm;
         self.cpus[0].disassemble(&mut self.system)
     }
 }
@@ -259,11 +265,16 @@ impl<C: Chipset> System<C> {
     /// An access to memory the cache holds because the bus cannot.
     fn cached(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
         let chipset = &mut self.chipset;
+        let access = Access {
+            write: false,
+            fetch: false,
+            smm: self.smm,
+        };
         let mut value = write.unwrap_or(0);
         for i in 0..width.bytes() {
             // Bytes the bus does not supply stay all ones.
             let backing = |base: u64, page: &mut [u8]| {
-                chipset.peek(base, page);
+                chipset.peek(base, access, page);
             };
             match write {
                 Some(written) => {
@@ -291,7 +302,14 @@ impl<C: Chipset> System<C> {
                 let apic = &mut self.local_apics[self.current];
                 Some(Hit::new(apic, offset, "lapic"))
             }
-            (Space::Memory, None) => self.chipset.memory(addr, write.is_some()),
+            (Space::Memory, None) => self.chipset.memory(
+                addr,
+                Access {
+                    write: write.is_some(),
+                    fetch: false,
+                    smm: self.smm,
+                },
+            ),
             (Space::Io, _) => self.chipset.port(addr as u16, width),
         };
         let written_back = hit.as_ref().is_some_and(|hit| !hit.rom);
@@ -347,9 +365,14 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn fetch(&mut self, addr: u64, buf: &mut [u8]) {
+        let access = Access {
+            write: false,
+            fetch: true,
+            smm: self.smm,
+        };
         let mut done = 0;
         while done < buf.len() {
-            let got = self.chipset.peek(addr + done as u64, &mut buf[done..]);
+            let got = self.chipset.peek(addr + done as u64, access, &mut buf[done..]);
             if got == 0 {
                 break;
             }
@@ -465,7 +488,7 @@ mod tests {
     }
 
     impl Chipset for Minimal {
-        fn memory(&mut self, addr: u64, _write: bool) -> Option<Hit<'_>> {
+        fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
             if let Some(offset) = Self::flash_offset(addr) {
                 return Some(Hit::new(&mut self.flash, offset, "flash").rom());
             }
@@ -481,7 +504,7 @@ mod tests {
             }
         }
 
-        fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+        fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
             let Some(offset) = Self::flash_offset(addr) else {
                 return 0;
             };

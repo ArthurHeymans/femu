@@ -27,18 +27,28 @@ pub use trace::Trace;
 /// with instructions, which keeps a run reproducible.
 pub const NANOSECONDS_PER_INSTRUCTION: u64 = 10;
 
+/// Attributes of a memory transaction from a processor to the chipset.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Access {
+    pub write: bool,
+    /// An instruction fetch rather than a data read.
+    pub fetch: bool,
+    /// The processor is executing in system management mode.
+    pub smm: bool,
+}
+
 /// What is outside the processor: the address decoder and the devices
 /// behind it.
 pub trait Chipset {
-    /// The device a memory access reaches. `write` matters where reads and
-    /// writes are decoded differently, as in a shadowed ROM area.
-    fn memory(&mut self, addr: u64, write: bool) -> Option<Hit<'_>>;
+    /// The device a memory access reaches. `access` carries direction and
+    /// processor mode, which matter for shadowed ROM and SMRAM windows.
+    fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>>;
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>>;
 
-    /// Copies plain memory at `addr` for an instruction fetch and returns
-    /// how many bytes it had.
-    fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize;
+    /// Copies plain memory at `addr` for an instruction fetch or cache fill
+    /// and returns how many bytes it had.
+    fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize;
 
     /// Lets devices catch up with the clock. Called every few instructions.
     fn tick(&mut self) {}
