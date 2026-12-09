@@ -133,8 +133,10 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .map(0x15e0, 0x10, "pmh7", Pmh7::default())
         .expect("pmh7");
     let mut h8_ec2 = AcpiEc::default();
-    // H8_TRACKPOINT_CTRL (0x0b) clears back to 0 once the EC completes it.
+    // H8 command registers cleared by the EC once completed:
+    // 0x0b = H8_TRACKPOINT_CTRL, 0x3d = H8 command/busy (bit 7).
     h8_ec2.set_self_clearing(0x0b);
+    h8_ec2.set_self_clearing(0x3d);
     chipset
         .ports
         .map(0x1600, 5, "h8_ec2", h8_ec2)
@@ -154,6 +156,7 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     chipset.ec.set_output(0x55);
     chipset.ec.set_self_clearing(0x0b);
+    chipset.ec.set_self_clearing(0x3d);
     // Atmel AT24RF08C / ThinkPad security EEPROM: 4x256B data banks (0x54..0x57)
     // plus 4 control banks (0x5c..0x5f), also mirrored in the H8-gated LPC MMIO
     // window at 0xFFD0_0000. Banks 0x54 ("SER#") and 0x56 ("CON#") need valid
