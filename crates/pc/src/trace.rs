@@ -4,7 +4,7 @@ use std::fmt::Arguments;
 use std::io::{self, BufWriter, Write};
 
 pub struct Trace {
-    out: BufWriter<Box<dyn Write>>,
+    out: Option<BufWriter<Box<dyn Write>>>,
     /// `cs:ip` of the instruction being executed.
     pub at: (u16, u64),
     /// Which processor is executing it.
@@ -17,7 +17,19 @@ pub struct Trace {
 impl Trace {
     pub fn new(out: Box<dyn Write>) -> Self {
         Self {
-            out: BufWriter::new(out),
+            out: Some(BufWriter::new(out)),
+            at: (0, 0),
+            cpu: 0,
+            last: String::new(),
+            repeats: 0,
+            events: 0,
+        }
+    }
+
+    /// Counts events without formatting or writing them.
+    pub fn discard() -> Self {
+        Self {
+            out: None,
             at: (0, 0),
             cpu: 0,
             last: String::new(),
@@ -31,6 +43,9 @@ impl Trace {
     /// readable.
     pub fn event(&mut self, what: Arguments<'_>) -> io::Result<()> {
         self.events += 1;
+        if self.out.is_none() {
+            return Ok(());
+        }
         // The boot processor's lines carry no prefix.
         let cpu = match self.cpu {
             0 => String::new(),
@@ -42,14 +57,18 @@ impl Trace {
             return Ok(());
         }
         self.flush_repeats()?;
-        writeln!(self.out, "{line}")?;
+        if let Some(out) = &mut self.out {
+            writeln!(out, "{line}")?;
+        }
         self.last = line;
         Ok(())
     }
 
     fn flush_repeats(&mut self) -> io::Result<()> {
         if self.repeats > 0 {
-            writeln!(self.out, "    ... {} more", self.repeats)?;
+            if let Some(out) = &mut self.out {
+                writeln!(out, "    ... {} more", self.repeats)?;
+            }
             self.repeats = 0;
         }
         Ok(())
@@ -58,13 +77,22 @@ impl Trace {
     /// Writes a line that is not an access, such as a disassembled
     /// instruction.
     pub fn note(&mut self, what: Arguments<'_>) -> io::Result<()> {
+        if self.out.is_none() {
+            return Ok(());
+        }
         self.flush_repeats()?;
         self.last.clear();
-        writeln!(self.out, "{what}")
+        if let Some(out) = &mut self.out {
+            writeln!(out, "{what}")?;
+        }
+        Ok(())
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
         self.flush_repeats()?;
-        self.out.flush()
+        if let Some(out) = &mut self.out {
+            out.flush()?;
+        }
+        Ok(())
     }
 }

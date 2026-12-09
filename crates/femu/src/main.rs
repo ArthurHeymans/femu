@@ -85,9 +85,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let flash = std::fs::read(&options.image)?;
-    let out: Box<dyn io::Write> = match &options.trace {
-        Some(path) => Box::new(File::create(path)?),
-        None => Box::new(io::stdout()),
+    let trace = match &options.trace {
+        Some(path) if path == std::path::Path::new("/dev/null") => Trace::discard(),
+        Some(path) => Trace::new(Box::new(File::create(path)?)),
+        None => Trace::new(Box::new(io::stdout())),
     };
     let clock = Clock::new();
     let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
@@ -98,7 +99,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         }
         chipset.smbus.bus.attach(*address, Eeprom::new(contents));
     }
-    let mut machine = Machine::new(chipset, yonah::t2400(), clock, Trace::new(out));
+    let mut machine = Machine::new(chipset, yonah::t2400(), clock, trace);
     let mut recent = VecDeque::with_capacity(16);
 
     // `None` is the instruction limit.
