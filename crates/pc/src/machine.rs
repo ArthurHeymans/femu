@@ -10,7 +10,7 @@ use crate::car::{self, CacheAsRam};
 use crate::lapic::{ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
 use crate::trace::Trace;
-use crate::{Access, Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION};
+use crate::{Access, Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION, NANOSECONDS_PER_IO};
 
 /// Devices catch up with the clock, and interrupts are looked for, once per
 /// this many instructions.
@@ -437,10 +437,12 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn io_read(&mut self, port: u16, width: Width) -> u64 {
+        self.clock.advance(NANOSECONDS_PER_IO);
         self.access(Space::Io, port.into(), width, None)
     }
 
     fn io_write(&mut self, port: u16, width: Width, value: u64) {
+        self.clock.advance(NANOSECONDS_PER_IO);
         self.access(Space::Io, port.into(), width, Some(value));
     }
 

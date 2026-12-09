@@ -131,9 +131,12 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .ports
         .map(0x15e0, 0x10, "pmh7", Pmh7::default())
         .expect("pmh7");
+    let mut h8_ec2 = AcpiEc::default();
+    // H8_TRACKPOINT_CTRL (0x0b) clears back to 0 once the EC completes it.
+    h8_ec2.set_self_clearing(0x0b);
     chipset
         .ports
-        .map(0x1600, 5, "h8_ec2", AcpiEc::default())
+        .map(0x1600, 5, "h8_ec2", h8_ec2)
         .expect("h8_ec2");
     chipset
         .ports
@@ -149,6 +152,7 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .expect("h8_io");
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     chipset.ec.set_output(0x55);
+    chipset.ec.set_self_clearing(0x0b);
     chipset
 }
 

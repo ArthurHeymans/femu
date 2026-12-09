@@ -32,6 +32,9 @@ pub use trace::Trace;
 /// with instructions, which keeps a run reproducible.
 pub const NANOSECONDS_PER_INSTRUCTION: u64 = 10;
 
+/// Nanoseconds of machine time for a legacy port I/O cycle (~1 µs on LPC/ISA).
+pub const NANOSECONDS_PER_IO: u64 = 1_000;
+
 /// Attributes of a memory transaction from a processor to the chipset.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Access {

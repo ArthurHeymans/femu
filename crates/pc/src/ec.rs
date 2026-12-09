@@ -20,6 +20,7 @@ pub struct AcpiEc {
     output: u8,
     state: State,
     pub ram: [u8; 256],
+    self_clearing: [bool; 256],
 }
 
 impl Default for AcpiEc {
@@ -29,6 +30,7 @@ impl Default for AcpiEc {
             output: 0,
             state: State::Idle,
             ram: [0; 256],
+            self_clearing: [false; 256],
         }
     }
 }
@@ -37,6 +39,12 @@ impl AcpiEc {
     /// Pre-loads the output buffer (e.g. ThinkPad H8 EC power-on `0x55` handshake).
     pub fn set_output(&mut self, byte: u8) {
         self.reply(byte);
+    }
+
+    /// Marks an EC RAM offset as a self-clearing command register (writes
+    /// complete immediately and clear back to 0).
+    pub fn set_self_clearing(&mut self, addr: u8) {
+        self.self_clearing[usize::from(addr)] = true;
     }
 
     fn reply(&mut self, byte: u8) {
@@ -69,7 +77,8 @@ impl Device for AcpiEc {
                     self.state = State::WriteData(byte);
                 }
                 State::WriteData(addr) => {
-                    self.ram[usize::from(addr)] = byte;
+                    let slot = usize::from(addr);
+                    self.ram[slot] = if self.self_clearing[slot] { 0 } else { byte };
                     self.state = State::Idle;
                 }
                 State::Idle => {}
