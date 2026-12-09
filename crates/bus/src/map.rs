@@ -113,21 +113,12 @@ impl AddressMap {
         len
     }
 
-    /// The region that claims `addr`.
-    pub fn region(&mut self, addr: u64) -> Option<RegionInfo<'_>> {
+    /// The device that claims `addr`, the offset of `addr` in it, and the
+    /// name it was mapped under.
+    pub fn lookup(&mut self, addr: u64) -> Option<(&mut dyn Device, u64, &str)> {
         let region = self.find(addr).ok()?;
-        Some(RegionInfo {
-            name: &region.name,
-            memory: region.device.bytes().is_some(),
-        })
+        Some((region.device.as_mut(), addr - region.base, &region.name))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RegionInfo<'a> {
-    pub name: &'a str,
-    /// Plain memory, as opposed to a device whose accesses are worth tracing.
-    pub memory: bool,
 }
 
 #[cfg(test)]

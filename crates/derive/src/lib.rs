@@ -1,0 +1,352 @@
+//! `#[derive(Device)]`: see the `femu-bus` crate documentation.
+
+use proc_macro::TokenStream;
+use proc_macro2::TokenStream as Tokens;
+use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
+use syn::{Data, DeriveInput, Error, Expr, Fields, Ident, Result, Token, Type, parse_macro_input};
+
+/// `name` or `name = value`, after the leading offset.
+struct Options(Vec<(Ident, Option<Expr>)>);
+
+struct Args {
+    offset: Expr,
+    options: Options,
+}
+
+impl Parse for Args {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let offset = input.parse()?;
+        let mut options = Vec::new();
+        while input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+            let name: Ident = input.parse()?;
+            let value = match input.parse::<Option<Token![=]>>()? {
+                Some(_) => Some(input.parse()?),
+                None => None,
+            };
+            options.push((name, value));
+        }
+        Ok(Self {
+            offset,
+            options: Options(options),
+        })
+    }
+}
+
+impl Parse for Options {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let mut options = Vec::new();
+        while !input.is_empty() {
+            let name: Ident = input.parse()?;
+            input.parse::<Token![=]>()?;
+            options.push((name, Some(input.parse()?)));
+            input.parse::<Option<Token![,]>>()?;
+        }
+        Ok(Self(options))
+    }
+}
+
+impl Options {
+    /// Removes and returns the value of `name = value`.
+    fn value(&mut self, name: &str) -> Result<Option<Expr>> {
+        match self.0.iter().position(|(ident, _)| ident == name) {
+            None => Ok(None),
+            Some(at) => match self.0.remove(at) {
+                (_, Some(value)) => Ok(Some(value)),
+                (ident, None) => Err(Error::new(ident.span(), format!("`{name}` needs a value"))),
+            },
+        }
+    }
+
+    /// Removes the bare option `name` and says whether it was there.
+    fn flag(&mut self, name: &str) -> Result<bool> {
+        match self.0.iter().position(|(ident, _)| ident == name) {
+            None => Ok(false),
+            Some(at) => match self.0.remove(at) {
+                (_, None) => Ok(true),
+                (ident, Some(_)) => {
+                    Err(Error::new(ident.span(), format!("`{name}` takes no value")))
+                }
+            },
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self.0.first() {
+            Some((ident, _)) => Err(Error::new(ident.span(), "unknown option")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One `#[reg]` or `#[block]` field, as the code generated for it.
+struct Member {
+    name: Ident,
+    /// Associated constants holding its offset and length in bytes.
+    at: Ident,
+    len: Ident,
+    constants: Tokens,
+    read: Tokens,
+    write: Tokens,
+    describe: Tokens,
+    reset: Tokens,
+}
+
+fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
+    let name = field.ident.clone().expect("named field");
+    let label = name.to_string();
+    let (at_const, len_const) = (format_ident!("AT_{index}"), format_ident!("LEN_{index}"));
+    let (at, len) = (&quote!(Self::#at_const), &quote!(Self::#len_const));
+    let Args {
+        offset,
+        mut options,
+    } = args;
+    let read_only = options.flag("ro")?;
+    let mask = options.value("mask")?;
+    let w1c = options.value("w1c")?;
+    let reset = options.value("reset")?;
+    let read_hook = options.value("read")?;
+    let write_hook = options.value("write")?;
+    options.finish()?;
+
+    let writable = match (read_only, mask) {
+        (true, Some(mask)) => return Err(Error::new_spanned(mask, "`ro` and `mask` conflict")),
+        (true, None) => quote!(0u64),
+        (false, Some(mask)) => quote!((#mask) as u64),
+        (false, None) => quote!(u64::MAX),
+    };
+    let w1c = w1c.map_or(quote!(0u64), |bits| quote!((#bits) as u64));
+    let reset = reset.map_or(quote!(0u64), |value| quote!((#value) as u64));
+
+    // An array of registers is laid out back to back.
+    let (element, count) = match &field.ty {
+        Type::Array(array) => (&*array.elem, Some(&array.len)),
+        ty => (ty, None),
+    };
+    let size = quote!(<<#element as ::femu_bus::Register>::Value as ::femu_bus::Word>::BYTES);
+    let value = quote!(<<#element as ::femu_bus::Register>::Value as ::femu_bus::Word>);
+
+    if let Some(count) = count {
+        if let Some(hook) = read_hook.or(write_hook) {
+            return Err(Error::new_spanned(
+                hook,
+                "an array of registers cannot have hooks",
+            ));
+        }
+        return Ok(Member {
+            constants: quote! {
+                const #at_const: u64 = (#offset) as u64;
+                const #len_const: u64 = #size * (#count) as u64;
+            },
+            read: quote! {
+                for (index, register) in self.#name.iter().enumerate() {
+                    let at = #at + index as u64 * #size;
+                    access.supply(at, #size, ::femu_bus::Register::load(register));
+                }
+            },
+            write: quote! {
+                for (index, register) in self.#name.iter_mut().enumerate() {
+                    if let Some(part) = access.part(#at + index as u64 * #size, #size) {
+                        let old = ::femu_bus::Register::load(register);
+                        ::femu_bus::Register::store(register, part.apply(old, #writable, #w1c));
+                    }
+                }
+            },
+            describe: quote!(return Some(format!("{}[{}]", #label, (offset - #at) / #size));),
+            reset: quote! {
+                let value = #reset;
+                for register in self.#name.iter_mut() {
+                    ::femu_bus::Register::store(register, value);
+                }
+            },
+            name,
+            at: at_const,
+            len: len_const,
+        });
+    }
+
+    let load = match read_hook {
+        Some(hook) => quote!(::femu_bus::Word::to_u64(#hook(self))),
+        None => quote!(::femu_bus::Register::load(&self.#name)),
+    };
+    let after_write = write_hook.map(|hook| quote!(#hook(self, #value::from_u64(old));));
+    Ok(Member {
+        constants: quote! {
+            const #at_const: u64 = (#offset) as u64;
+            const #len_const: u64 = #size;
+        },
+        read: quote! {
+            if access.touches(#at, #len) {
+                let value = #load;
+                access.supply(#at, #len, value);
+            }
+        },
+        write: quote! {
+            if let Some(part) = access.part(#at, #len) {
+                let old = ::femu_bus::Register::load(&self.#name);
+                ::femu_bus::Register::store(&mut self.#name, part.apply(old, #writable, #w1c));
+                #after_write
+            }
+        },
+        describe: quote!(return Some(::std::string::String::from(#label));),
+        reset: quote! {
+            let value = #reset;
+            ::femu_bus::Register::store(&mut self.#name, value);
+        },
+        name,
+        at: at_const,
+        len: len_const,
+    })
+}
+
+fn block(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
+    let name = field.ident.clone().expect("named field");
+    let label = name.to_string();
+    let (at_const, len_const) = (format_ident!("AT_{index}"), format_ident!("LEN_{index}"));
+    let (at, len) = (&quote!(Self::#at_const), &quote!(Self::#len_const));
+    let Args {
+        offset,
+        mut options,
+    } = args;
+    let Some(length) = options.value("len")? else {
+        return Err(Error::new_spanned(field, "a block needs `len = <bytes>`"));
+    };
+    options.finish()?;
+    Ok(Member {
+        constants: quote! {
+            const #at_const: u64 = (#offset) as u64;
+            const #len_const: u64 = (#length) as u64;
+        },
+        read: quote!(access.forward(#at, #len, &mut self.#name);),
+        write: quote!(access.forward(#at, #len, &mut self.#name);),
+        // A byte the nested device has no name for stays unnamed, so the log
+        // shows its offset in the outermost device.
+        describe: quote! {
+            return ::femu_bus::Device::name(&self.#name, offset - #at)
+                .map(|inner| format!("{}.{}", #label, inner));
+        },
+        reset: quote!(::femu_bus::Device::reset(&mut self.#name);),
+        name,
+        at: at_const,
+        len: len_const,
+    })
+}
+
+fn expand(input: DeriveInput) -> Result<Tokens> {
+    let Data::Struct(data) = &input.data else {
+        return Err(Error::new_spanned(
+            &input,
+            "Device can only be derived for a struct",
+        ));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(Error::new_spanned(&input, "Device needs named fields"));
+    };
+
+    let mut fill = quote!(0u8);
+    let mut after_reset = None;
+    for attr in input
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("device"))
+    {
+        let mut options: Options = attr.parse_args()?;
+        if let Some(value) = options.value("fill")? {
+            fill = quote!((#value) as u8);
+        }
+        if let Some(hook) = options.value("reset")? {
+            after_reset = Some(quote!(#hook(self);));
+        }
+        options.finish()?;
+    }
+
+    let mut members = Vec::new();
+    for field in &fields.named {
+        for attr in &field.attrs {
+            let index = members.len();
+            if attr.path().is_ident("reg") {
+                members.push(register(index, field, attr.parse_args()?)?);
+            } else if attr.path().is_ident("block") {
+                members.push(block(index, field, attr.parse_args()?)?);
+            }
+        }
+    }
+
+    let ty = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+
+    // Two members claiming the same byte is a mistake in the register map.
+    let mut overlaps = Vec::new();
+    for (i, a) in members.iter().enumerate() {
+        for b in &members[i + 1..] {
+            let (a_at, a_len, b_at, b_len) = (&a.at, &a.len, &b.at, &b.len);
+            let message = format!("`{}` and `{}` overlap", a.name, b.name);
+            overlaps.push(quote! {
+                assert!(
+                    Self::#a_at + Self::#a_len <= Self::#b_at
+                        || Self::#b_at + Self::#b_len <= Self::#a_at,
+                    #message
+                );
+            });
+        }
+    }
+    // A constant of a generic type is only evaluated where it is used, so
+    // without generics the check is also forced here, at the definition.
+    let eager_check = input
+        .generics
+        .params
+        .is_empty()
+        .then(|| quote!(const _: () = #ty::OVERLAP_CHECK;));
+
+    let constants = members.iter().map(|m| &m.constants);
+    let reads = members.iter().map(|m| &m.read);
+    let writes = members.iter().map(|m| &m.write);
+    let resets = members.iter().map(|m| &m.reset);
+    let describes = members.iter().map(|m| {
+        let (at, len, describe) = (&m.at, &m.len, &m.describe);
+        quote!(if offset >= Self::#at && offset - Self::#at < Self::#len { #describe })
+    });
+    Ok(quote! {
+        const _: () = {
+            #[allow(clippy::identity_op)]
+            impl #impl_generics #ty #ty_generics #where_clause {
+                #(#constants)*
+                const OVERLAP_CHECK: () = { #(#overlaps)* };
+            }
+            #eager_check
+
+            #[allow(clippy::identity_op, unused_variables)]
+            impl #impl_generics ::femu_bus::Device for #ty #ty_generics #where_clause {
+                fn read(&mut self, offset: u64, width: ::femu_bus::Width) -> u64 {
+                    let () = Self::OVERLAP_CHECK;
+                    let mut access = ::femu_bus::block::Read::new(offset, width);
+                    #(#reads)*
+                    access.finish(#fill)
+                }
+
+                fn write(&mut self, offset: u64, width: ::femu_bus::Width, value: u64) {
+                    let access = ::femu_bus::block::Write::new(offset, width, value);
+                    #(#writes)*
+                }
+
+                fn name(&self, offset: u64) -> Option<::std::string::String> {
+                    #(#describes)*
+                    None
+                }
+
+                fn reset(&mut self) {
+                    #(#resets)*
+                    #after_reset
+                }
+            }
+        };
+    })
+}
+
+#[proc_macro_derive(Device, attributes(device, reg, block))]
+pub fn derive_device(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}

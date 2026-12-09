@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+femu-derive.workspace = true
+tock-registers.workspace = true
+
 [lints]
 workspace = true

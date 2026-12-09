@@ -17,7 +17,12 @@ todo = "warn"
 
 [workspace.dependencies]
 femu-bus = { path = "crates/bus" }
+femu-derive = { path = "crates/derive" }
+femu-intel = { path = "crates/intel" }
+femu-pci = { path = "crates/pci" }
+femu-smbus = { path = "crates/smbus" }
 femu-x86 = { path = "crates/x86" }
+tock-registers = { version = "0.10", default-features = false }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "op_code_info", "instr_info", "nasm"] }
 
 [profile.dev]
