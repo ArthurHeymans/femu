@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-pub const SIGNATURE: u32 = 0x6e8;
+use femu_pc::CpuModel;
+
+const SIGNATURE: u32 = 0x6e8;
 
 /// `(leaf, subleaf)` to EAX, EBX, ECX, EDX.
 const CPUID: &[((u32, u32), [u32; 4])] = &[
@@ -63,7 +65,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
 const MAX_BASIC: u32 = 0xa;
 const MAX_EXTENDED: u32 = 0x8000_0008;
 
-pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
     // A leaf past the maximum reads as the highest basic leaf.
     let leaf = match leaf {
         0x8000_0000.. if leaf > MAX_EXTENDED => MAX_BASIC,
@@ -80,7 +82,7 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
 /// what a running system read back, not reset values, except that no
 /// microcode update is loaded yet (8Bh) and the memory type ranges are off.
 /// This processor has no no-eviction mode register (2E0h).
-pub fn msrs() -> BTreeMap<u32, u64> {
+fn msrs() -> BTreeMap<u32, u64> {
     let mut msrs = BTreeMap::from([
         (0x17, 0x0014_0000_d804_85ac),
         (0x1b, 0x0000_0000_fee0_0900),
@@ -98,4 +100,14 @@ pub fn msrs() -> BTreeMap<u32, u64> {
     // Eight variable ranges, per MTRRcap (FEh).
     msrs.extend((0x200..0x210).map(|index| (index, 0)));
     msrs
+}
+
+/// A Core Duo T2400: 11 times a 166 MHz bus.
+pub fn t2400() -> CpuModel {
+    CpuModel {
+        signature: SIGNATURE,
+        cpuid,
+        msrs: msrs(),
+        tsc_mhz: 1833,
+    }
 }

@@ -1,8 +1,9 @@
 //! Lenovo ThinkPad X60: a 945GM and ICH7-M with a Yonah processor.
 
-use femu_pci::{Bdf, Identity};
-
+use femu_bus::Clock;
 use femu_intel::i945::I945Ich7;
+use femu_pc::uart::Uart;
+use femu_pci::{Bdf, Identity};
 
 const INTEL: u16 = 0x8086;
 
@@ -36,11 +37,20 @@ const FUNCTIONS: &[(Bdf, Identity)] = &[
     (Bdf::new(0, 0x1f, 3), intel(0x27da, 0x02, 0x0c_05_00, 0x00)), // SMBus
 ];
 
-pub fn chipset(flash: Vec<u8>) -> I945Ich7 {
-    I945Ich7::new(
+/// `console` receives what firmware prints on the serial port. The port is
+/// in the docking station; the model has it present whether or not the dock's
+/// Super I/O was told to enable it.
+pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -> I945Ich7 {
+    let mut chipset = I945Ich7::new(
         flash,
         intel(0x27a0, 0x03, 0x06_00_00, 0x00),
         intel(0x27b9, 0x02, 0x06_01_00, 0x80),
         FUNCTIONS.iter().copied(),
-    )
+        clock,
+    );
+    chipset
+        .ports
+        .map(0x3f8, Uart::LEN, "uart", Uart::new(console))
+        .expect("nothing else is mapped yet");
+    chipset
 }

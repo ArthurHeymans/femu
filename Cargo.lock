@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-intel",
+ "femu-pc",
  "femu-pci",
  "femu-smbus",
  "femu-x86",
@@ -35,8 +36,18 @@ name = "femu-intel"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
+ "femu-pc",
  "femu-pci",
  "femu-smbus",
+ "tock-registers",
+]
+
+[[package]]
+name = "femu-pc"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-x86",
  "tock-registers",
 ]
 

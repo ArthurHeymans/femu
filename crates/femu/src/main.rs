@@ -1,8 +1,5 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 
-mod board;
-mod car;
-mod trace;
 mod x60;
 
 use std::collections::VecDeque;
@@ -12,12 +9,11 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use femu_bus::Clock;
 use femu_intel::yonah;
+use femu_pc::{Machine, Stop, Trace};
 use femu_smbus::Eeprom;
-use femu_x86::{Cpu, Outcome, Trap};
-
-use crate::board::Board;
-use crate::trace::Trace;
+use femu_x86::{Trap, seg};
 
 const USAGE: &str = "\
 usage: femu [options] <flash image>
@@ -27,7 +23,8 @@ The machine is a ThinkPad X60. The image is its flash part, which ends at
 
 options:
   --max-instructions <n>   stop after n instructions (default 100000000)
-  --trace <file>           write the access log to a file instead of stdout
+  --trace <file>           write the access log to a file instead of stdout;
+                           the serial console always goes to stderr
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
   --instructions           also log every instruction executed";
@@ -80,21 +77,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     })
 }
 
-/// Why the run ended.
-enum Stop {
-    Limit,
-    Halted,
-    Trap(Trap),
-    FetchedUnmapped(u64),
-}
-
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let flash = std::fs::read(&options.image)?;
     let out: Box<dyn io::Write> = match &options.trace {
         Some(path) => Box::new(File::create(path)?),
         None => Box::new(io::stdout()),
     };
-    let mut chipset = x60::chipset(flash);
+    let clock = Clock::new();
+    let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
     for (address, file) in &options.spd {
         let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
         if contents.is_empty() {
@@ -102,62 +92,52 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         }
         chipset.smbus.bus.attach(*address, Eeprom::new(contents));
     }
-    let mut board = Board::new(chipset, Trace::new(out));
-    let mut cpu = Cpu::reset(yonah::SIGNATURE);
+    let mut machine = Machine::new(chipset, yonah::t2400(), clock, Trace::new(out));
     let mut recent = VecDeque::with_capacity(16);
 
+    // `None` is the instruction limit.
     let stop = loop {
-        if board.instructions >= options.max_instructions {
-            break Stop::Limit;
+        if machine.system.instructions >= options.max_instructions {
+            break None;
         }
-        let at = (cpu.seg[femu_x86::seg::CS].selector, cpu.ip);
-        board.trace.at = at;
+        let at = (machine.cpu.seg[seg::CS].selector, machine.cpu.ip);
         if recent.len() == recent.capacity() {
             recent.pop_front();
         }
         recent.push_back(at);
         if options.instructions {
-            let text = cpu.disassemble(&mut board);
-            board
-                .trace
-                .note(format_args!("[{:04x}:{:08x}] {text}", at.0, at.1))?;
+            let text = machine.disassemble();
+            let note = format_args!("[{:04x}:{:08x}] {text}", at.0, at.1);
+            machine.system.trace.note(note)?;
         }
-        let outcome = cpu.step(&mut board);
-        // Checked first: what was fetched there is not an instruction, so
-        // whatever the processor made of it means nothing.
-        if let Some(addr) = board.fetched_unmapped.take() {
-            break Stop::FetchedUnmapped(addr);
-        }
-        match outcome {
-            Ok(Outcome::Retired) => board.instructions += 1,
-            Ok(Outcome::Halted) => break Stop::Halted,
-            Err(trap) => break Stop::Trap(trap),
-        }
-        if let Some(error) = board.trace_error.take() {
-            return Err(error.into());
+        if let Err(stop) = machine.step() {
+            break Some(stop);
         }
     };
-    board.trace.flush()?;
+    machine.system.trace.flush()?;
 
     let reason = match stop {
-        Stop::Limit => "instruction limit reached".into(),
-        Stop::Halted => "processor halted with no interrupt source".into(),
-        Stop::Trap(Trap::Fault(fault)) => format!("fault {fault:?}"),
-        Stop::Trap(Trap::Unimplemented(what)) => format!("unimplemented: {what}"),
-        Stop::FetchedUnmapped(addr) => format!("executed unmapped memory at {addr:#010x}"),
+        None => "instruction limit reached".into(),
+        Some(Stop::Halted) => "processor halted with interrupts disabled".into(),
+        Some(Stop::Trap(Trap::Fault(fault))) => format!("fault {fault:?}"),
+        Some(Stop::Trap(Trap::Unimplemented(what))) => format!("unimplemented: {what}"),
+        Some(Stop::FetchedUnmapped(addr)) => {
+            format!("executed unmapped memory at {addr:#010x}")
+        }
+        Some(Stop::Trace(error)) => return Err(error.into()),
     };
     eprintln!("stopped: {reason}");
     eprintln!(
         "{} instructions, {} logged accesses",
-        board.instructions, board.trace.events
+        machine.system.instructions, machine.system.trace.events
     );
     let path: Vec<_> = recent
         .iter()
         .map(|(cs, ip)| format!("{cs:04x}:{ip:x}"))
         .collect();
     eprintln!("last instructions: {}", path.join(" "));
-    eprintln!("next: {}", cpu.disassemble(&mut board));
-    eprintln!("{cpu}");
+    eprintln!("next: {}", machine.disassemble());
+    eprintln!("{}", machine.cpu);
     Ok(())
 }
 

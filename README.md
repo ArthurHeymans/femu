@@ -17,7 +17,7 @@ cargo run --release -- <flash image> [--trace <file>] [--spd 0x50=<file>] [--max
 The machine is a ThinkPad X60 (945GM, ICH7-M, Yonah). The image is its flash
 part. Every access that reaches a device is logged with the register it hit;
 an access nothing decodes is logged too and answered as an undriven bus would
-(all ones on a read).
+(all ones on a read). What firmware prints on the serial port goes to stderr.
 
 ```
 [f000:00009b4a] IO  writew 0cfc <= 1000  pci 00:1f.0 pmbase
@@ -59,19 +59,33 @@ options are listed in the `femu-bus` crate documentation, and
 A chipset is the address decoder: it owns its devices as typed fields and
 decodes each access against the base and enable registers as they are at that
 moment (`crates/intel/src/i945.rs`). Nothing is remapped when firmware moves
-a window.
+a window. RAM is decoded the same way: it exists only up to what the memory
+controller's rank boundaries and top-of-memory register say.
+
+Devices are connected by `Line`s (an interrupt request, with its edges) and
+share one `Clock`, which advances a fixed amount per instruction so a run is
+reproducible.
+
+## Adding a platform
+
+An x86 platform implements `femu_pc::Chipset` (decode memory, decode ports,
+supply code bytes, tick, interrupt request and acknowledge) and provides a
+`CpuModel` (CPUID, model-specific registers, TSC rate). `femu_pc::Machine`
+does the rest: the access log, cache-as-RAM, the local APIC page and
+interrupt delivery. A board picks the chipset, the processor and what is
+plugged in (`crates/femu/src/x60.rs`).
 
 ## Layout
 
-- `crates/bus`: `Device`, `Reg`, `Latch`, `AddressMap`, RAM and ROM.
+- `crates/bus`: `Device`, `Reg`, `Latch`, `Line`, `Clock`, RAM and ROM.
 - `crates/derive`: the `Device` derive macro.
+- `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
+  semantics and reaches the outside only through the `Env` trait.
+- `crates/pc`: what every PC has: the machine around a chipset, the 8259
+  pair, the 8254, the I/O APIC and local APIC registers, a 16550.
 - `crates/pci`: configuration header, generic function, mechanism #1.
 - `crates/smbus`: the bus at protocol level and a serial EEPROM.
-- `crates/intel`: 945GM/ICH7 decode, the ICH SMBus host, the local APIC
-  registers, Yonah CPUID and MSRs.
-- `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
-  semantics and reaches the outside only through the `Env` trait (memory,
-  ports, CPUID, MSRs, TSC).
+- `crates/intel`: 945GM/ICH7 decode, the ICH SMBus host, Yonah.
 - `crates/femu`: the X60 board and the command line.
 
 ## The x86 interpreter

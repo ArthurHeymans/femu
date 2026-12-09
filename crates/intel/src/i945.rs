@@ -4,10 +4,13 @@
 //! I/O block has no fixed place; each access is decoded against the base and
 //! enable registers as they are at that moment, as the hardware does.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use femu_bus::{AddressMap, Device, Latch, Reg, Rom, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Rom, Width};
+use femu_pc::Chipset;
+use femu_pc::ioapic::IoApic;
+use femu_pc::pic::Pic;
+use femu_pc::pit::Pit;
 use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity};
 
 use crate::i801::Smbus;
@@ -15,43 +18,13 @@ use crate::i801::Smbus;
 const GIB4: u64 = 1 << 32;
 /// The top of the flash is also decoded just below 1 MiB.
 const LEGACY_FLASH: u64 = 0x2_0000;
+/// What one count of a rank boundary register stands for. The datasheet says
+/// 128 MiB; firmware that boots the real machine programs 32 MiB units.
+const RANK_BOUNDARY_UNIT: u64 = 32 << 20;
 
 pub const HOST_BRIDGE: Bdf = Bdf::new(0, 0, 0);
 pub const LPC: Bdf = Bdf::new(0, 0x1f, 0);
 pub const SMBUS: Bdf = Bdf::new(0, 0x1f, 3);
-
-/// The device an access reaches.
-pub struct Hit<'a> {
-    pub device: &'a mut dyn Device,
-    pub offset: u64,
-    /// What the access log calls the device.
-    pub label: Cow<'static, str>,
-    /// Plain memory and plumbing, which the access log leaves out.
-    pub quiet: bool,
-    /// Read-only memory: a write goes nowhere.
-    pub rom: bool,
-}
-
-impl<'a> Hit<'a> {
-    pub fn new(
-        device: &'a mut dyn Device,
-        offset: u64,
-        label: impl Into<Cow<'static, str>>,
-    ) -> Self {
-        Self {
-            device,
-            offset,
-            label: label.into(),
-            quiet: false,
-            rom: false,
-        }
-    }
-
-    fn quiet(mut self) -> Self {
-        self.quiet = true;
-        self
-    }
-}
 
 /// The offset of `addr` in a window of `len` bytes at `base`.
 fn within(addr: u64, base: u64, len: u64) -> Option<u64> {
@@ -71,8 +44,40 @@ pub struct HostBridge {
     pub pciexbar: Reg<u32>,
     #[reg(0x4c)]
     pub dmibar: Reg<u32>,
-    #[block(0x50, len = 0xb0)]
-    pub specific: Latch<0xb0>,
+    #[block(0x50, len = 0x40)]
+    pub specific: Latch<0x40>,
+    /// Programmable attribute maps: which of the segments from C0000h to
+    /// FFFFFh read from and write to RAM.
+    #[reg(0x90)]
+    pub pam: [Reg<u8>; 7],
+    #[block(0x97, len = 5)]
+    pub specific_97: Latch<5>,
+    /// Top of low usable RAM, in bits 7:3 as address bits 31:27.
+    #[reg(0x9c, mask = 0xf8, reset = 0x08)]
+    pub tolud: Reg<u8>,
+    #[block(0x9d, len = 0x63)]
+    pub specific_9d: Latch<0x63>,
+}
+
+/// The memory controller registers at MCHBAR.
+#[derive(Device)]
+pub struct Mchbar {
+    #[block(0x000, len = 0x100)]
+    pub low: Latch<0x100>,
+    /// Channel 0 rank boundaries: the top of each rank, cumulative.
+    #[reg(0x100)]
+    pub c0drb: [Reg<u8>; 4],
+    #[block(0x104, len = 0x7c)]
+    pub channel0: Latch<0x7c>,
+    #[reg(0x180)]
+    pub c1drb: [Reg<u8>; 4],
+    #[block(0x184, len = 0x7c)]
+    pub channel1: Latch<0x7c>,
+    /// DRAM channel control. Bits 1:0 select how the channels are combined.
+    #[reg(0x200)]
+    pub dcc: Reg<u32>,
+    #[block(0x204, len = 0x3dfc)]
+    pub high: Latch<0x3dfc>,
 }
 
 /// LPC bridge, device 31 function 0.
@@ -113,7 +118,11 @@ pub struct I945Ich7 {
     pub lpc: Lpc,
     functions: BTreeMap<Bdf, Function>,
     absent: Absent,
-    mchbar: Latch<0x4000>,
+    pub mchbar: Mchbar,
+    ram: Ram,
+    pub pic: Pic,
+    pub pit: Pit,
+    pub ioapic: IoApic,
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
     rcba: Latch<0x4000>,
@@ -132,7 +141,9 @@ impl I945Ich7 {
         host: Identity,
         lpc: Identity,
         functions: impl IntoIterator<Item = (Bdf, Identity)>,
+        clock: Clock,
     ) -> Self {
+        let interrupts: [Line; 16] = std::array::from_fn(|_| Line::new());
         let mut chipset = Self {
             flash: Rom::new(flash),
             config_address: ConfigAddress::default(),
@@ -143,6 +154,10 @@ impl I945Ich7 {
                 pciexbar: Reg::default(),
                 dmibar: Reg::default(),
                 specific: Latch::default(),
+                pam: Default::default(),
+                specific_97: Latch::default(),
+                tolud: Reg::default(),
+                specific_9d: Latch::default(),
             },
             lpc: Lpc {
                 header: Header::new(lpc),
@@ -158,7 +173,19 @@ impl I945Ich7 {
                 .map(|(bdf, identity)| (bdf, Function::new(identity)))
                 .collect(),
             absent: Absent,
-            mchbar: Latch::default(),
+            mchbar: Mchbar {
+                low: Latch::default(),
+                c0drb: Default::default(),
+                channel0: Latch::default(),
+                c1drb: Default::default(),
+                channel1: Latch::default(),
+                dcc: Reg::default(),
+                high: Latch::default(),
+            },
+            ram: Ram::new(0),
+            pit: Pit::new(clock, interrupts[0].clone()),
+            pic: Pic::new(interrupts),
+            ioapic: IoApic::default(),
             epbar: Latch::default(),
             dmibar: Latch::default(),
             rcba: Latch::default(),
@@ -198,22 +225,79 @@ impl I945Ich7 {
             .or_else(|| Some(within(addr, (1 << 20) - legacy, legacy)? + len - legacy))
     }
 
-    /// Code or data bytes at `addr` when it is plain memory.
-    pub fn peek(&self, addr: u64, buf: &mut [u8]) -> usize {
-        let Some(offset) = self.flash_offset(addr) else {
+    /// How much RAM the memory controller decodes: up to the highest rank
+    /// boundary, and no further than the top of low usable RAM. Nothing
+    /// before firmware has programmed the boundaries.
+    fn ram_top(&self) -> u64 {
+        let top = |ranks: &[Reg<u8>; 4]| ranks.iter().map(|r| u64::from(r.get())).max();
+        let channel0 = top(&self.mchbar.c0drb).unwrap_or(0);
+        let channel1 = top(&self.mchbar.c1drb).unwrap_or(0);
+        // Interleaved channels each count their own ranks; otherwise the
+        // second channel continues where the first ends.
+        let ranks = if self.mchbar.dcc.get() & 3 == 2 {
+            channel0 + channel1
+        } else {
+            channel0.max(channel1)
+        };
+        let tolud = u64::from(self.host.tolud.get() & 0xf8) << 24;
+        (ranks * RANK_BOUNDARY_UNIT).min(tolud)
+    }
+
+    /// The offset in RAM that `addr` decodes to, for a read or a write.
+    fn ram_offset(&mut self, addr: u64, write: bool) -> Option<u64> {
+        let top = self.ram_top();
+        if addr >= top {
+            return None;
+        }
+        self.ram.grow(top as usize);
+        let attribute = match addr {
+            // Legacy video memory is never RAM.
+            0xa_0000..0xc_0000 => return None,
+            0xf_0000..0x10_0000 => self.host.pam[0].get() >> 4,
+            0xc_0000..0xf_0000 => {
+                let segment = (addr - 0xc_0000) >> 14;
+                self.host.pam[1 + segment as usize / 2].get() >> (segment % 2 * 4)
+            }
+            _ => return Some(addr),
+        };
+        // Bit 0 sends reads to RAM, bit 1 writes; the rest goes to the bus.
+        let enabled = attribute & if write { 2 } else { 1 } != 0;
+        enabled.then_some(addr)
+    }
+}
+
+impl Chipset for I945Ich7 {
+    fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+        let source = if let Some(offset) = self.ram_offset(addr, false) {
+            &self.ram.bytes().expect("RAM has bytes")[offset as usize..]
+        } else if let Some(offset) = self.flash_offset(addr) {
+            &self.flash.bytes().expect("a ROM has bytes")[offset as usize..]
+        } else {
             return 0;
         };
-        let source = &self.flash.bytes().expect("a ROM has bytes")[offset as usize..];
         let len = source.len().min(buf.len());
         buf[..len].copy_from_slice(&source[..len]);
         len
     }
 
-    pub fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+    fn tick(&mut self) {
+        self.pit.tick();
+    }
+
+    fn interrupt_pending(&mut self) -> bool {
+        self.pic.pending()
+    }
+
+    fn acknowledge_interrupt(&mut self) -> u8 {
+        self.pic.acknowledge()
+    }
+
+    fn memory(&mut self, addr: u64, write: bool) -> Option<Hit<'_>> {
+        if let Some(offset) = self.ram_offset(addr, write) {
+            return Some(Hit::new(&mut self.ram, offset, "ram").quiet());
+        }
         if let Some(offset) = self.flash_offset(addr) {
-            let mut hit = Hit::new(&mut self.flash, offset, "flash").quiet();
-            hit.rom = true;
-            return Some(hit);
+            return Some(Hit::new(&mut self.flash, offset, "flash").rom());
         }
 
         // Each of these has its enable in bit 0 of the base register.
@@ -240,6 +324,14 @@ impl I945Ich7 {
             return Some(Hit::new(&mut self.dmibar, offset, "dmibar"));
         }
 
+        // The I/O APIC is decoded once APIC enable (bit 0 of the other
+        // interrupt control register, RCBA 31FFh) is set.
+        if self.rcba.read(0x31ff, Width::B1) & 1 != 0
+            && let Some(offset) = within(addr, 0xfec0_0000, IoApic::LEN)
+        {
+            return Some(Hit::new(&mut self.ioapic, offset, "ioapic"));
+        }
+
         // Memory-mapped configuration: 256, 128 or 64 MiB, one MiB per bus.
         let pciexbar = self.host.pciexbar.get();
         let size = 0x1000_0000u64 >> (pciexbar >> 1 & 3);
@@ -255,7 +347,7 @@ impl I945Ich7 {
         None
     }
 
-    pub fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
+    fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
         if port == ConfigAddress::PORT && width == Width::B4 {
             return Some(Hit::new(&mut self.config_address, 0, "pci address").quiet());
         }
@@ -287,6 +379,16 @@ impl I945Ich7 {
             if enabled && let Some(offset) = within(port64, base, Smbus::LEN) {
                 return Some(Hit::new(&mut self.smbus, offset, "smbus"));
             }
+        }
+
+        // The legacy devices inside the southbridge.
+        let offset = port64 & 1;
+        match port {
+            0x20 | 0x21 => return Some(Hit::new(&mut self.pic.master, offset, "pic master")),
+            0xa0 | 0xa1 => return Some(Hit::new(&mut self.pic.slave, offset, "pic slave")),
+            0x40..0x44 => return Some(Hit::new(&mut self.pit, port64 - 0x40, "pit")),
+            0x61 => return Some(Hit::new(&mut self.pit, Pit::SYSTEM_CONTROL, "pit")),
+            _ => {}
         }
 
         let (device, offset, name) = self.ports.lookup(port64)?;
