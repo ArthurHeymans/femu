@@ -154,9 +154,28 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     chipset.ec.set_output(0x55);
     chipset.ec.set_self_clearing(0x0b);
-    // Atmel AT24RF08C security/asset EEPROM (4x256B data banks + 4 control banks).
+    // Atmel AT24RF08C / ThinkPad security EEPROM: 4x256B data banks (0x54..0x57)
+    // plus 4 control banks (0x5c..0x5f), also mirrored in the H8-gated LPC MMIO
+    // window at 0xFFD0_0000. Banks 0x54 ("SER#") and 0x56 ("CON#") need valid
+    // non-zero length fields and 8-bit zero-sum headers, otherwise the vendor
+    // BIOS enters a CX=0 64 KiB loop that overwrites the IVT.
+    let eeprom_bank = |magic: &[u8; 4], len_bytes: &[u8]| {
+        let mut buf = vec![0u8; 256];
+        buf[0..4].copy_from_slice(magic);
+        buf[4..4 + len_bytes.len()].copy_from_slice(len_bytes);
+        let sum = buf[..7].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[7] = sum.wrapping_neg();
+        buf
+    };
+    let bank54 = eeprom_bank(b"SER#", &[1, 1]);
+    let bank56 = eeprom_bank(b"CON#", &[0x10]);
     for addr in (0x54..=0x57).chain(0x5c..=0x5f) {
-        chipset.smbus.bus.attach(addr, Eeprom::new(vec![0; 256]));
+        let data = match addr {
+            0x54 => bank54.clone(),
+            0x56 => bank56.clone(),
+            _ => vec![0; 256],
+        };
+        chipset.smbus.bus.attach(addr, Eeprom::new(data));
     }
     // ICS954309 clock generator on SMBus 0x69.
     chipset.smbus.bus.attach(
@@ -166,9 +185,16 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         ]),
     );
     // ThinkPad X60 H8-gated LPC security EEPROM window at 0xFFD0_0000.
+    let mut sec_eeprom = Ram::new(0x1000);
+    for (i, &b) in bank54.iter().enumerate() {
+        sec_eeprom.write(i as u64, Width::B1, u64::from(b));
+    }
+    for (i, &b) in bank56.iter().enumerate() {
+        sec_eeprom.write(0x200 + i as u64, Width::B1, u64::from(b));
+    }
     chipset
         .mmio
-        .map(0xffd0_0000, 0x1000, "sec_eeprom", Ram::new(0x1000))
+        .map(0xffd0_0000, 0x1000, "sec_eeprom", sec_eeprom)
         .expect("sec_eeprom");
     chipset
 }
