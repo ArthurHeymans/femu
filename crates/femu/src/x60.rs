@@ -137,6 +137,8 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     // 0x0b = H8_TRACKPOINT_CTRL, 0x3d = H8 command/busy (bit 7).
     h8_ec2.set_self_clearing(0x0b);
     h8_ec2.set_self_clearing(0x3d);
+    // H8 status reg 0x46: bit 2 = LIDS (lid open), bit 4 = HPAC (AC online).
+    h8_ec2.ram[0x46] = 0x14;
     chipset
         .ports
         .map(0x1600, 5, "h8_ec2", h8_ec2)
@@ -157,6 +159,7 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     chipset.ec.set_output(0x55);
     chipset.ec.set_self_clearing(0x0b);
     chipset.ec.set_self_clearing(0x3d);
+    chipset.ec.ram[0x46] = 0x14;
     // Atmel AT24RF08C / ThinkPad security EEPROM: 4x256B data banks (0x54..0x57)
     // plus 4 control banks (0x5c..0x5f), also mirrored in the H8-gated LPC MMIO
     // window at 0xFFD0_0000. Banks 0x54 ("SER#") and 0x56 ("CON#") need valid
