@@ -108,6 +108,7 @@ pub fn t2400() -> CpuModel {
         signature: SIGNATURE,
         cpuid,
         msrs: msrs(),
+        cores: 2,
         tsc_mhz: 1833,
     }
 }

@@ -71,8 +71,9 @@ reproducible.
 An x86 platform implements `femu_pc::Chipset` (decode memory, decode ports,
 supply code bytes, tick, interrupt request and acknowledge) and provides a
 `CpuModel` (CPUID, model-specific registers, TSC rate). `femu_pc::Machine`
-does the rest: the access log, cache-as-RAM, the local APIC page and
-interrupt delivery. A board picks the chipset, the processor and what is
+does the rest: the access log, cache-as-RAM, one local APIC per processor,
+INIT, start-up and SMI delivery, and the interrupt request to the boot
+processor. A board picks the chipset, the processor and what is
 plugged in (`crates/femu/src/x60.rs`).
 
 ## Layout
@@ -97,8 +98,9 @@ and MOVQ on the MMX registers, which early firmware uses as storage.
 
 Segment limits and privilege levels are not checked: firmware runs at ring 0
 and a limit violation would be a firmware bug this tool is not looking for.
-Paging, long mode, virtual-8086 mode, task switching, SMM, x87 and the rest
-of MMX and SSE are not implemented, and reaching one of them stops the run with the instruction
+System management mode is modelled: an SMI saves state below SMBASE and RSM
+restores it. Paging, long mode, virtual-8086 mode, task switching, x87 and
+the rest of MMX and SSE are not implemented, and reaching one of them stops the run with the instruction
 named; nothing is approximated silently.
 
 A fault is reported to the caller with the processor state as it was before

@@ -100,7 +100,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         if machine.system.instructions >= options.max_instructions {
             break None;
         }
-        let at = (machine.cpu.seg[seg::CS].selector, machine.cpu.ip);
+        let at = (machine.cpus[0].seg[seg::CS].selector, machine.cpus[0].ip);
         if recent.len() == recent.capacity() {
             recent.pop_front();
         }
@@ -137,7 +137,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         .collect();
     eprintln!("last instructions: {}", path.join(" "));
     eprintln!("next: {}", machine.disassemble());
-    eprintln!("{}", machine.cpu);
+    eprintln!("{}", machine.cpus[0]);
     Ok(())
 }
 

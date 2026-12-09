@@ -100,6 +100,39 @@ pub struct Lpc {
     pub rcba: Reg<u32>,
 }
 
+/// The power management I/O block at PMBASE.
+#[derive(Device, Default)]
+pub struct PowerManagement {
+    #[block(0x00, len = 0x30)]
+    pub low: Latch<0x30>,
+    /// Bit 0 enables SMIs at all; bit 5 enables the one the APM control
+    /// port raises.
+    #[reg(0x30)]
+    pub smi_en: Reg<u32>,
+    #[reg(0x34, mask = 0, w1c = 0xffff_ffff)]
+    pub smi_sts: Reg<u32>,
+    #[block(0x38, len = 0x48)]
+    pub high: Latch<0x48>,
+}
+
+/// The APM control and status ports, B2h and B3h. Writing the control port
+/// is how software asks for an SMI.
+#[derive(Device, Default)]
+pub struct Apm {
+    #[reg(0, write = Self::control_written)]
+    pub control: Reg<u8>,
+    #[reg(1)]
+    pub status: Reg<u8>,
+
+    written: bool,
+}
+
+impl Apm {
+    fn control_written(&mut self, _old: u8) {
+        self.written = true;
+    }
+}
+
 /// A function that is not there: configuration reads return all ones.
 struct Absent;
 
@@ -126,7 +159,9 @@ pub struct I945Ich7 {
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
     rcba: Latch<0x4000>,
-    power_management: Latch<0x80>,
+    pub power_management: PowerManagement,
+    pub apm: Apm,
+    smi: bool,
     gpio: Latch<0x40>,
     pub smbus: Smbus,
     /// Devices at fixed I/O ports.
@@ -189,7 +224,9 @@ impl I945Ich7 {
             epbar: Latch::default(),
             dmibar: Latch::default(),
             rcba: Latch::default(),
-            power_management: Latch::default(),
+            power_management: PowerManagement::default(),
+            apm: Apm::default(),
+            smi: false,
             gpio: Latch::default(),
             smbus: Smbus::default(),
             ports: AddressMap::new(),
@@ -286,6 +323,20 @@ impl Chipset for I945Ich7 {
 
     fn interrupt_pending(&mut self) -> bool {
         self.pic.pending()
+    }
+
+    fn take_smi(&mut self) -> bool {
+        const GLOBAL: u32 = 1 << 0;
+        const APM: u32 = 1 << 5;
+        if std::mem::take(&mut self.apm.written) {
+            let pm = &mut self.power_management;
+            if pm.smi_en.get() & (GLOBAL | APM) == GLOBAL | APM {
+                let status = pm.smi_sts.get() | APM;
+                pm.smi_sts.set(status);
+                self.smi = true;
+            }
+        }
+        std::mem::take(&mut self.smi)
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
@@ -388,6 +439,7 @@ impl Chipset for I945Ich7 {
             0xa0 | 0xa1 => return Some(Hit::new(&mut self.pic.slave, offset, "pic slave")),
             0x40..0x44 => return Some(Hit::new(&mut self.pit, port64 - 0x40, "pit")),
             0x61 => return Some(Hit::new(&mut self.pit, Pit::SYSTEM_CONTROL, "pit")),
+            0xb2 | 0xb3 => return Some(Hit::new(&mut self.apm, port64 - 0xb2, "apm")),
             _ => {}
         }
 
