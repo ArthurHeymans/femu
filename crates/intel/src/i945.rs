@@ -17,6 +17,7 @@ use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity, Route};
 use tock_registers::register_bitfields;
 
+use crate::gma950::{self, Gma950};
 use crate::i801::Smbus;
 
 register_bitfields![u8,
@@ -53,6 +54,7 @@ register_bitfields![u8,
     ]
 ];
 
+pub const PEG: Bdf = Bdf::new(0, 1, 0);
 pub const IGD: Bdf = Bdf::new(0, 2, 0);
 
 const GIB4: u64 = 1 << 32;
@@ -308,6 +310,9 @@ pub struct I945Ich7 {
     smi: bool,
     gpio: Latch<0x40>,
     pub smbus: Smbus,
+    pub gma: Gma950,
+    /// PCIe graphics port (00:01.0) extended config when enabled via DEVEN.D1EN.
+    peg_ext: Latch<0x400>,
     /// Devices at fixed I/O ports.
     pub ports: AddressMap,
 }
@@ -386,6 +391,8 @@ impl I945Ich7 {
             smi: false,
             gpio: Latch::default(),
             smbus: Smbus::default(),
+            gma: Gma950::default(),
+            peg_ext: Latch::default(),
             ports: AddressMap::new(),
         };
         chipset.host.reset();
@@ -396,6 +403,9 @@ impl I945Ich7 {
 
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
         let label = format!("pci {bdf}");
+        if bdf == PEG && self.host.specific.read(0x04, Width::B1) & 2 != 0 && register < 0x400 {
+            return Hit::new(&mut self.peg_ext, register, label);
+        }
         let device: &mut dyn Device = match bdf {
             HOST_BRIDGE => &mut self.host,
             LPC => &mut self.lpc,
@@ -686,6 +696,18 @@ impl Chipset for I945Ich7 {
             && let Some(offset) = within(addr, 0xfec0_0000, IoApic::LEN)
         {
             return Some(Hit::new(&mut self.ioapic, offset, "ioapic"));
+        }
+
+        // Integrated graphics (00:02.0) BAR 0: 512 KiB MMIO display registers.
+        if let Some(igd) = self.functions.get(&IGD)
+            && igd.header.command.get() & 2 != 0
+        {
+            let base = u64::from(igd.header.bar[0].get() & !0x7_ffff);
+            if base != 0
+                && let Some(offset) = within(addr, base, gma950::MMIO_LEN)
+            {
+                return Some(Hit::new(&mut self.gma, offset, "gma950"));
+            }
         }
 
         // Memory-mapped configuration: 256, 128 or 64 MiB, one MiB per bus.
