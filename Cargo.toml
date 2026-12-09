@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+femu-bus = { path = "crates/bus" }
+femu-x86 = { path = "crates/x86" }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "op_code_info", "instr_info", "nasm"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+debug = "line-tables-only"
