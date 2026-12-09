@@ -100,7 +100,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         chipset.smbus.bus.attach(*address, Eeprom::new(contents));
     }
     let mut machine = Machine::new(chipset, yonah::t2400(), clock, trace);
-    let mut recent = VecDeque::with_capacity(16);
+    let mut recent = VecDeque::with_capacity(64);
 
     // `None` is the instruction limit.
     let stop = loop {
@@ -145,6 +145,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     eprintln!("last instructions: {}", path.join(" "));
     eprintln!("next: {}", machine.disassemble());
     eprintln!("{}", machine.cpus[0]);
+    let vga = machine.system.chipset.vga_text();
+    if !vga.is_empty() {
+        eprintln!("vga text:");
+        for line in &vga {
+            eprintln!("  {line}");
+        }
+    }
     if options.routes {
         let routes = machine.system.chipset.interrupt_routes();
         for route in &routes {

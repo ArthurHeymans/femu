@@ -1,11 +1,12 @@
 //! Lenovo ThinkPad X60: a 945GM and ICH7-M with a Yonah processor.
 
-use femu_bus::{Clock, Device, Latch, Width};
+use femu_bus::{Clock, Device, Latch, Ram, Width};
 use femu_intel::i945::I945Ich7;
 use femu_pc::ec::AcpiEc;
 use femu_pc::superio::SuperIo;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
+use femu_smbus::Eeprom;
 
 /// ThinkPad PMH7 (Power Management Hub 7) at I/O 0x15e0..0x15f0.
 struct Pmh7 {
@@ -153,6 +154,22 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     chipset.ec.set_output(0x55);
     chipset.ec.set_self_clearing(0x0b);
+    // Atmel AT24RF08C security/asset EEPROM (4x256B data banks + 4 control banks).
+    for addr in (0x54..=0x57).chain(0x5c..=0x5f) {
+        chipset.smbus.bus.attach(addr, Eeprom::new(vec![0; 256]));
+    }
+    // ICS954309 clock generator on SMBus 0x69.
+    chipset.smbus.bus.attach(
+        0x69,
+        Eeprom::new(vec![
+            0x2e, 0xf7, 0x3c, 0x20, 0x01, 0x00, 0x1b, 0x01, 0x54, 0xff, 0xff, 0x07,
+        ]),
+    );
+    // ThinkPad X60 H8-gated LPC security EEPROM window at 0xFFD0_0000.
+    chipset
+        .mmio
+        .map(0xffd0_0000, 0x1000, "sec_eeprom", Ram::new(0x1000))
+        .expect("sec_eeprom");
     chipset
 }
 

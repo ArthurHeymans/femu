@@ -321,6 +321,8 @@ pub struct I945Ich7 {
     absent: Absent,
     pub mchbar: Mchbar,
     ram: Ram,
+    /// Legacy VGA video memory (A0000h..C0000h) when not claimed by SMRAM.
+    pub vram: Ram,
     pub pic: Pic,
     pub pit: Pit,
     pub cmos: Cmos,
@@ -340,6 +342,8 @@ pub struct I945Ich7 {
     peg_ext: Latch<0x400>,
     /// Devices at fixed I/O ports.
     pub ports: AddressMap,
+    /// Board-specific MMIO devices (e.g. ThinkPad LPC security EEPROM).
+    pub mmio: AddressMap,
 }
 
 impl I945Ich7 {
@@ -402,6 +406,7 @@ impl I945Ich7 {
                 high: Latch::default(),
             },
             ram: Ram::new(0),
+            vram: Ram::new(0x2_0000),
             pit: Pit::new(clock.clone(), interrupts[0].clone()),
             pic: Pic::new(interrupts),
             cmos: Cmos::default(),
@@ -419,6 +424,7 @@ impl I945Ich7 {
             gma: Gma950::default(),
             peg_ext: Latch::default(),
             ports: AddressMap::new(),
+            mmio: AddressMap::new(),
         };
         chipset.host.reset();
         chipset.lpc.reset();
@@ -458,6 +464,29 @@ impl I945Ich7 {
     /// Backing RAM bytes currently allocated by the memory controller.
     pub fn ram_bytes(&self) -> &[u8] {
         self.ram.bytes().unwrap_or(&[])
+    }
+
+    /// Printable lines from the legacy 80x25 VGA text buffer at B8000h.
+    pub fn vga_text(&self) -> Vec<String> {
+        let Some(vram) = self.vram.bytes() else {
+            return Vec::new();
+        };
+        (0..25)
+            .filter_map(|row| {
+                let line: String = (0..80)
+                    .map(|col| {
+                        let ch = vram.get(0x1_8000 + (row * 80 + col) * 2).copied().unwrap_or(0);
+                        if (0x20..0x7f).contains(&ch) {
+                            ch as char
+                        } else {
+                            ' '
+                        }
+                    })
+                    .collect();
+                let trimmed = line.trim_end();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            })
+            .collect()
     }
 
     /// The 8259 PIC IRQ a PIRQ line (`0..8`) is routed to, if enabled.
@@ -687,6 +716,14 @@ impl Chipset for I945Ich7 {
         if let Some(offset) = self.ram_offset(addr, access) {
             return Some(Hit::new(&mut self.ram, offset, "ram").quiet());
         }
+        if self
+            .functions
+            .get(&IGD)
+            .is_some_and(|igd| igd.header.command.get() & 2 != 0)
+            && let Some(offset) = within(addr, 0xa_0000, 0x2_0000)
+        {
+            return Some(Hit::new(&mut self.vram, offset, "vram").quiet());
+        }
         if let Some(offset) = self.flash_offset(addr) {
             return Some(Hit::new(&mut self.flash, offset, "flash").rom());
         }
@@ -739,7 +776,9 @@ impl Chipset for I945Ich7 {
         let pciexbar = self.host.pciexbar.get();
         let size = 0x1000_0000u64 >> (pciexbar >> 1 & 3);
         let base = u64::from(pciexbar) & !(size - 1) & 0xf000_0000;
-        if let Some(offset) = enabled(pciexbar).then(|| within(addr, base, size))? {
+        if enabled(pciexbar)
+            && let Some(offset) = within(addr, base, size)
+        {
             let bdf = Bdf::new(
                 (offset >> 20) as u8,
                 (offset >> 15 & 0x1f) as u8,
@@ -747,7 +786,9 @@ impl Chipset for I945Ich7 {
             );
             return Some(self.config(bdf, offset & 0xfff));
         }
-        None
+
+        let (device, offset, name) = self.mmio.lookup(addr)?;
+        Some(Hit::new(device, offset, name.to_owned()))
     }
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
