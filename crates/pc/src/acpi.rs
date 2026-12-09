@@ -23,13 +23,8 @@ pub struct PrtEntry {
 /// A disagreement between the chipset's programmed routing and ACPI `_PRT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteMismatch {
-    MissingInAcpi {
-        route: Route,
-    },
-    GsiMismatch {
-        route: Route,
-        acpi_gsi: u32,
-    },
+    MissingInAcpi { route: Route },
+    GsiMismatch { route: Route, acpi_gsi: u32 },
 }
 
 /// Finds the RSDP in legacy BIOS memory (`0xE0000..0x100000`) and returns all
@@ -43,7 +38,11 @@ pub fn read_prt_from_ram(ram: &[u8]) -> Option<Vec<PrtEntry>> {
             b"FACP" if table.len() >= 44 => {
                 let dsdt_addr = if table.len() >= 148 {
                     let x = read_u64(table, 140);
-                    if x != 0 { x } else { u64::from(read_u32(table, 40)) }
+                    if x != 0 {
+                        x
+                    } else {
+                        u64::from(read_u32(table, 40))
+                    }
                 } else {
                     u64::from(read_u32(table, 40))
                 };
@@ -286,9 +285,7 @@ fn parse_integer(bytes: &[u8]) -> Option<(u64, usize)> {
         0x00 => Some((0, 1)),
         0x01 => Some((1, 1)),
         0x0a if bytes.len() >= 2 => Some((u64::from(bytes[1]), 2)),
-        0x0b if bytes.len() >= 3 => {
-            Some((u64::from(u16::from_le_bytes([bytes[1], bytes[2]])), 3))
-        }
+        0x0b if bytes.len() >= 3 => Some((u64::from(u16::from_le_bytes([bytes[1], bytes[2]])), 3)),
         0x0c if bytes.len() >= 5 => Some((u64::from(read_u32(bytes, 1)), 5)),
         0x0e if bytes.len() >= 9 => Some((read_u64(bytes, 1), 9)),
         _ => None,
@@ -304,7 +301,9 @@ fn is_name_char(b: u8) -> bool {
 }
 
 fn parse_name_seg(bytes: &[u8]) -> Option<(&str, &[u8])> {
-    if bytes.len() < 4 || !is_lead_name_char(bytes[0]) || !bytes[1..4].iter().all(|&b| is_name_char(b))
+    if bytes.len() < 4
+        || !is_lead_name_char(bytes[0])
+        || !bytes[1..4].iter().all(|&b| is_name_char(b))
     {
         return None;
     }
@@ -398,8 +397,7 @@ mod tests {
         let entry2 = aml_pkg(
             &[0x12],
             &[
-                4,
-                0x0c, 0xff, 0xff, 0x1f, 0x00, // 0x001FFFFF
+                4, 0x0c, 0xff, 0xff, 0x1f, 0x00, // 0x001FFFFF
                 0x00, // INTA#
                 0x00, // Source = 0 (APIC)
                 0x0a, 23, // GSI 23

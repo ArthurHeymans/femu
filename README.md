@@ -11,7 +11,7 @@ than speed.
 ## Running
 
 ```
-cargo run --release -- <flash image> [--trace <file>] [--spd 0x50=<file>] [--max-instructions <n>] [--instructions]
+cargo run --release -- <flash image> [--trace <file> | --no-trace] [--spd 0x50=<file>] [--disk <file>] [--cmos <file>] [--max-instructions <n>] [--instructions] [--routes]
 ```
 
 The machine is a ThinkPad X60 (945GM, ICH7-M, Yonah). The image is its flash
@@ -83,25 +83,29 @@ plugged in (`crates/femu/src/x60.rs`).
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait.
 - `crates/pc`: what every PC has: the machine around a chipset, the 8259
-  pair, the 8254, the I/O APIC and local APIC registers, a 16550.
-- `crates/pci`: configuration header, generic function, mechanism #1.
+  pair, the 8254, the I/O APIC and local APIC registers, 16550 UART, 8042
+  keyboard controller, CMOS/RTC, ACPI EC, Super I/O, ATA/IDE PIO channel,
+  and ACPI `_PRT` verification.
+- `crates/pci`: configuration header, BAR sizing, generic function, mechanism #1.
 - `crates/smbus`: the bus at protocol level and a serial EEPROM.
-- `crates/intel`: 945GM/ICH7 decode, the ICH SMBus host, Yonah.
+- `crates/intel`: 945GM/ICH7 decode, GMA950 display/GMBUS EDID, the ICH SMBus host, Yonah.
 - `crates/femu`: the X60 board and the command line.
 
 ## The x86 interpreter
 
 Covers what firmware runs before an operating system exists: real mode,
 protected mode at ring 0 with 16- and 32-bit segments, the integer
-instructions, the system instructions used to move between modes, and MOVD
-and MOVQ on the MMX registers, which early firmware uses as storage.
+instructions, the system instructions used to move between modes, x87 control
+word and MMX/XMM register moves/bitwise ops used by firmware, and
+`MONITOR`/`MWAIT`.
 
 Segment limits and privilege levels are not checked: firmware runs at ring 0
 and a limit violation would be a firmware bug this tool is not looking for.
 System management mode is modelled: an SMI saves state below SMBASE and RSM
-restores it. Paging, long mode, virtual-8086 mode, task switching, x87 and
-the rest of MMX and SSE are not implemented, and reaching one of them stops the run with the instruction
-named; nothing is approximated silently.
+restores it (including I/O instruction restart). Paging, long mode,
+virtual-8086 mode, task switching, and full floating-point/SIMD arithmetic are
+not implemented, and reaching an unimplemented instruction stops the run with
+the instruction named; nothing is approximated silently.
 
 A fault is reported to the caller with the processor state as it was before
 the instruction, and the caller chooses whether to deliver it.

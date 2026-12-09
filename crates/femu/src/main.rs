@@ -26,9 +26,12 @@ options:
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
+  --no-trace               discard the access log
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
-  --disk <file>            attach a raw disk image as primary ATA master (HDD0)
+  --disk <file>            attach a raw disk image as primary ATA master (HDD0);
+                           writes stay in memory and are not written back
+  --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -37,12 +40,15 @@ struct Options {
     image: PathBuf,
     max_instructions: u64,
     trace: Option<PathBuf>,
+    no_trace: bool,
     instructions: bool,
     routes: bool,
     /// SMBus address and contents of each SPD EEPROM.
     spd: Vec<(u8, PathBuf)>,
     /// Optional raw disk image attached as primary ATA master.
     disk: Option<PathBuf>,
+    /// Optional 256-byte CMOS NVRAM image.
+    cmos: Option<PathBuf>,
 }
 
 fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
@@ -59,9 +65,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut image = None;
     let mut max_instructions = 100_000_000;
     let mut trace = None;
+    let mut no_trace = false;
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
+    let mut cmos = None;
     let mut routes = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -70,10 +78,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
             "--trace" => trace = Some(PathBuf::from(value()?)),
+            "--no-trace" => no_trace = true,
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
             "--disk" => disk = Some(PathBuf::from(value()?)),
+            "--cmos" => cmos = Some(PathBuf::from(value()?)),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -83,19 +93,25 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         image: image.ok_or("no image given")?,
         max_instructions,
         trace,
+        no_trace,
         instructions,
         routes,
         spd,
         disk,
+        cmos,
     })
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let flash = std::fs::read(&options.image)?;
-    let trace = match &options.trace {
-        Some(path) if path == std::path::Path::new("/dev/null") => Trace::discard(),
-        Some(path) => Trace::new(Box::new(File::create(path)?)),
-        None => Trace::new(Box::new(io::stdout())),
+    let trace = if options.no_trace {
+        Trace::discard()
+    } else {
+        match &options.trace {
+            Some(path) if path == std::path::Path::new("/dev/null") => Trace::discard(),
+            Some(path) => Trace::new(Box::new(File::create(path)?)),
+            None => Trace::new(Box::new(io::stdout())),
+        }
     };
     let clock = Clock::new();
     let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
@@ -105,6 +121,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             return Err(format!("{}: empty SPD image", file.display()).into());
         }
         chipset.smbus.bus.attach(*address, Eeprom::new(contents));
+    }
+    if let Some(path) = &options.cmos {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let image: [u8; 256] = data.try_into().map_err(|v: Vec<u8>| {
+            format!("{}: expected 256 bytes, got {}", path.display(), v.len())
+        })?;
+        chipset.cmos.load(&image);
     }
     if let Some(path) = &options.disk {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

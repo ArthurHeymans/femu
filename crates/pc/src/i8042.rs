@@ -93,7 +93,12 @@ impl Device for I8042 {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        self.status = 0;
+        self.command_byte = 0;
+        self.output_port = 0x03;
+        self.output = None;
+        self.pending_write = None;
+        self.interrupt.set(false);
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -115,7 +120,10 @@ mod tests {
         assert_eq!(kbc.read(4, Width::B1) & u64::from(SYS), 0);
 
         kbc.write(4, Width::B1, 0xaa);
-        assert_eq!(kbc.read(4, Width::B1) & u64::from(SYS | OBF), u64::from(SYS | OBF));
+        assert_eq!(
+            kbc.read(4, Width::B1) & u64::from(SYS | OBF),
+            u64::from(SYS | OBF)
+        );
         assert_eq!(kbc.read(0, Width::B1), 0x55);
         assert_eq!(kbc.read(4, Width::B1) & u64::from(OBF), 0);
     }

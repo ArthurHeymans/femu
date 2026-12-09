@@ -106,7 +106,9 @@ impl Device for AcpiEc {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        self.status = 0;
+        self.output = 0;
+        self.state = State::Idle;
     }
 
     fn name(&self, offset: u64) -> Option<String> {

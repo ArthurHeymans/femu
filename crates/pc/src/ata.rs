@@ -93,10 +93,9 @@ impl AtaDrive {
         put_str(&mut buf, 27, 20, &self.model);
         put(&mut buf, 47, 0x8001); // max 1 sector per DRQ in multiple mode
         put(&mut buf, 48, 0x0001); // 32-bit I/O supported
-        put(&mut buf, 49, 0x0b00); // IORDY, LBA, and DMA supported
+        put(&mut buf, 49, 0x0a00); // IORDY and LBA supported (PIO only; no DMA)
         put(&mut buf, 51, 0x0200); // PIO data transfer cycle timing mode 2
-        put(&mut buf, 52, 0x0200); // DMA data transfer cycle timing mode 2
-        put(&mut buf, 53, 0x0007); // words 54-58, 64-70, 88 valid
+        put(&mut buf, 53, 0x0003); // words 54-58 and 64-70 valid (no UDMA word 88)
         put(&mut buf, 54, self.cylinders());
         put(&mut buf, 55, self.heads);
         put(&mut buf, 56, self.sectors_per_track);
@@ -109,10 +108,7 @@ impl AtaDrive {
         put(&mut buf, 59, 0x0101); // multiple sector setting valid, 1 sector
         put(&mut buf, 60, lba28 as u16);
         put(&mut buf, 61, (lba28 >> 16) as u16);
-        put(&mut buf, 63, 0x0407); // MWDMA modes 0..2, mode 2 active
         put(&mut buf, 64, 0x0003); // PIO modes 3 & 4
-        put(&mut buf, 65, 120); // min MWDMA cycle time (ns)
-        put(&mut buf, 66, 120); // recommended MWDMA cycle time (ns)
         put(&mut buf, 67, 120); // min PIO cycle time without IORDY (ns)
         put(&mut buf, 68, 120); // min PIO cycle time with IORDY (ns)
         put(&mut buf, 80, 0x007e); // ATA-1 through ATA-6
@@ -121,8 +117,6 @@ impl AtaDrive {
         put(&mut buf, 84, 0x4000);
         put(&mut buf, 86, 0x0400); // LBA48 enabled
         put(&mut buf, 87, 0x4000);
-        put(&mut buf, 88, 0x203f); // UDMA modes 0..5, mode 5 active
-        put(&mut buf, 93, 0x6001); // hardware reset result: 80-conductor cable, master passed
         put(&mut buf, 100, sectors as u16);
         put(&mut buf, 101, (sectors >> 16) as u16);
         put(&mut buf, 102, (sectors >> 32) as u16);
@@ -402,8 +396,18 @@ impl AtaChannel {
                 self.soft_reset();
                 self.raise_irq();
             }
-            // READ VERIFY / SET MULTIPLE / SET FEATURES / FLUSH / STANDBY / IDLE / RECALIBRATE / SECURITY FREEZE LOCK
-            0x10..=0x1f | 0x40..=0x42 | 0xc6 | 0xe0..=0xe3 | 0xe5 | 0xe7 | 0xea | 0xef | 0xf5 => {
+            // SET MULTIPLE MODE (IDENTIFY word 47 advertises max 1 sector/DRQ)
+            0xc6 => {
+                if self.sector_count <= 1 {
+                    self.error = 0;
+                    self.status = ST_DRDY | ST_DSC;
+                    self.raise_irq();
+                } else {
+                    self.abort();
+                }
+            }
+            // READ VERIFY / SET FEATURES / FLUSH / STANDBY / IDLE / RECALIBRATE / SECURITY FREEZE LOCK
+            0x10..=0x1f | 0x40..=0x42 | 0xe0..=0xe3 | 0xe5 | 0xe7 | 0xea | 0xef | 0xf5 => {
                 self.error = 0;
                 self.status = ST_DRDY | ST_DSC;
                 self.raise_irq();
@@ -417,14 +421,21 @@ impl AtaChannel {
     fn read_data(&mut self, width: Width) -> u64 {
         let n = width.bytes() as usize;
         let mut bytes = [0u8; 8];
+        let mut next_sector = false;
         if let Transfer::Read(ref mut buf) = self.transfer {
+            let before = buf.len();
             for slot in &mut bytes[..n] {
                 *slot = buf.pop_front().unwrap_or(0);
             }
             if buf.is_empty() {
                 self.transfer = Transfer::None;
                 self.status = ST_DRDY | ST_DSC;
+            } else if before > buf.len() && buf.len().is_multiple_of(SECTOR_SIZE) {
+                next_sector = true;
             }
+        }
+        if next_sector {
+            self.raise_irq();
         }
         u64::from_le_bytes(bytes)
     }
@@ -507,6 +518,7 @@ impl Device for AtaChannel {
             }
             6 => {
                 self.drive_head = byte | 0xa0;
+                self.transfer = Transfer::None;
                 self.status = if self.selected().is_some() {
                     ST_DRDY | ST_DSC
                 } else {

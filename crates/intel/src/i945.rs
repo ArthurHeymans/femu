@@ -437,6 +437,30 @@ impl I945Ich7 {
         chipset.host.reset();
         chipset.lpc.reset();
         chipset.mchbar.reset();
+        if let Some(igd) = chipset.functions.get_mut(&IGD) {
+            igd.header.set_mmio_bar(0, 512 * 1024); // MMADR
+            igd.header.set_io_bar(1, 8); // IOBAR
+            igd.header.set_mmio_bar_flags(2, 256 * 1024 * 1024, 0x08); // GMADR (prefetchable)
+            igd.header.set_mmio_bar(3, 256 * 1024); // GTTADR
+        }
+        if let Some(hda) = chipset.functions.get_mut(&Bdf::new(0, 0x1b, 0)) {
+            hda.header.set_mmio_bar(0, 16 * 1024);
+        }
+        for func in 0..4 {
+            if let Some(uhci) = chipset.functions.get_mut(&Bdf::new(0, 0x1d, func)) {
+                uhci.header.set_io_bar(4, 32);
+            }
+        }
+        if let Some(ehci) = chipset.functions.get_mut(&Bdf::new(0, 0x1d, 7)) {
+            ehci.header.set_mmio_bar(0, 1024);
+        }
+        if let Some(ide) = chipset.functions.get_mut(&Bdf::new(0, 0x1f, 1)) {
+            ide.header.set_io_bar(0, 8);
+            ide.header.set_io_bar(1, 4);
+            ide.header.set_io_bar(2, 8);
+            ide.header.set_io_bar(3, 4);
+            ide.header.set_io_bar(4, 16);
+        }
         if let Some(smbus) = chipset.functions.get_mut(&SMBUS) {
             smbus.header.set_io_bar(4, 32);
         }
@@ -505,7 +529,10 @@ impl I945Ich7 {
             .filter_map(|row| {
                 let line: String = (0..80)
                     .map(|col| {
-                        let ch = vram.get(0x1_8000 + (row * 80 + col) * 2).copied().unwrap_or(0);
+                        let ch = vram
+                            .get(0x1_8000 + (row * 80 + col) * 2)
+                            .copied()
+                            .unwrap_or(0);
                         if (0x20..0x7f).contains(&ch) {
                             ch as char
                         } else {
@@ -917,11 +944,7 @@ impl Chipset for I945Ich7 {
             0x70..0x74 => return Some(Hit::new(&mut self.cmos, port64 - 0x70, "cmos")),
             0xb2 | 0xb3 => return Some(Hit::new(&mut self.apm, port64 - 0xb2, "apm")),
             0x170..0x178 => {
-                return Some(Hit::new(
-                    &mut self.ata_secondary,
-                    port64 - 0x170,
-                    "ata1",
-                ));
+                return Some(Hit::new(&mut self.ata_secondary, port64 - 0x170, "ata1"));
             }
             0x1f0..0x1f8 => {
                 return Some(Hit::new(&mut self.ata_primary, port64 - 0x1f0, "ata0"));
@@ -934,11 +957,7 @@ impl Chipset for I945Ich7 {
                 ));
             }
             0x3f6 => {
-                return Some(Hit::new(
-                    &mut self.ata_primary,
-                    ata::CONTROL_OFFSET,
-                    "ata0",
-                ));
+                return Some(Hit::new(&mut self.ata_primary, ata::CONTROL_OFFSET, "ata0"));
             }
             _ => {}
         }
@@ -963,13 +982,7 @@ mod tests {
     }
 
     fn test_chipset() -> I945Ich7 {
-        let mut chipset = I945Ich7::new(
-            vec![0; 0x1000],
-            id(0x27a0),
-            id(0x27b9),
-            [],
-            Clock::new(),
-        );
+        let mut chipset = I945Ich7::new(vec![0; 0x1000], id(0x27a0), id(0x27b9), [], Clock::new());
         // 128 MiB of RAM: rank 0 boundary = 4 * 32 MiB, TOLUD = 128 MiB (0x08).
         chipset.mchbar.c0drb[0].set(4);
         chipset.host.tolud.set(0x08);
@@ -1022,7 +1035,13 @@ mod tests {
         // Open SMRAM: non-SMM writes reach both ABSEG and TSEG.
         chipset.host.write(0x9d, Width::B1, 0x4a);
         chipset
-            .memory(tseg, Access { write: true, ..normal })
+            .memory(
+                tseg,
+                Access {
+                    write: true,
+                    ..normal
+                },
+            )
             .expect("open TSEG writable")
             .device
             .write(tseg, Width::B4, 0xdead_beef);

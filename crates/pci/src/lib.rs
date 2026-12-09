@@ -179,7 +179,7 @@ impl Header {
 
     /// Configures `bar[index]` as a standard PCI I/O BAR of power-of-two `size`.
     pub fn set_io_bar(&mut self, index: usize, size: u32) {
-        debug_assert!(size.is_power_of_two() && size >= 4);
+        assert!(size.is_power_of_two() && size >= 4);
         self.bar.mask[index] = !(size - 1);
         self.bar.flags[index] = 1;
         self.bar.regs[index].set(1);
@@ -187,10 +187,17 @@ impl Header {
 
     /// Configures `bar[index]` as a 32-bit PCI MMIO BAR of power-of-two `size`.
     pub fn set_mmio_bar(&mut self, index: usize, size: u32) {
-        debug_assert!(size.is_power_of_two() && size >= 16);
+        self.set_mmio_bar_flags(index, size, 0);
+    }
+
+    /// Configures `bar[index]` as a PCI MMIO BAR with explicit type/prefetchable
+    /// low bits (bits 3:1, e.g. `0x08` for prefetchable).
+    pub fn set_mmio_bar_flags(&mut self, index: usize, size: u32, flags: u32) {
+        assert!(size.is_power_of_two() && size >= 16);
+        assert!(flags & !0x0e == 0);
         self.bar.mask[index] = !(size - 1);
-        self.bar.flags[index] = 0;
-        self.bar.regs[index].set(0);
+        self.bar.flags[index] = flags;
+        self.bar.regs[index].set(flags);
     }
 }
 

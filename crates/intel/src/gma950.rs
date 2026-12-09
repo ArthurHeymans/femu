@@ -131,9 +131,9 @@ impl Gma950 {
         let index = ((value >> 8) & 0xff) as usize;
         let count = ((value >> 16) & 0x1ff) as usize;
         let cycle = (value >> 25) & 0x7;
-        // Cycles 1, 3, 5, 7 carry an index byte.
-        let indexed = matches!(cycle, 1 | 3 | 5 | 7);
-        self.stop_after = cycle >= GMBUS1_CYCLE_STOP;
+        // Bit 25 = WAIT, bit 26 = INDEX, bit 27 = STOP.
+        let indexed = cycle & 2 != 0;
+        self.stop_after = cycle & GMBUS1_CYCLE_STOP != 0;
 
         if port != GMBUS_PORT_PANEL || slave != 0x50 {
             self.gmbus2 = GMBUS2_NAK;
@@ -249,9 +249,9 @@ impl Device for Gma950 {
                 0..4 => {
                     let shift = (offset & 3) * 8;
                     let mask = width.mask() << shift;
-                    self.io_index =
-                        ((u64::from(self.io_index) & !mask) | ((value & width.mask()) << shift))
-                            as u32;
+                    self.io_index = ((u64::from(self.io_index) & !mask)
+                        | ((value & width.mask()) << shift))
+                        as u32;
                 }
                 4..8 => self.write(
                     u64::from(self.io_index & 0x7_ffff) + (offset & 3),
@@ -263,9 +263,17 @@ impl Device for Gma950 {
             return;
         }
         let aligned = offset & !3;
+        if width == Width::B4 && offset == aligned {
+            self.write32(aligned, value as u32);
+            return;
+        }
         let shift = (offset & 3) * 8;
         let mask = width.mask() << shift;
-        let cur = u64::from(self.read32(aligned));
+        let cur = if aligned == GMBUS3 {
+            0
+        } else {
+            u64::from(self.read32(aligned))
+        };
         let next = (cur & !mask) | ((value & width.mask()) << shift);
         self.write32(aligned, next as u32);
     }
@@ -303,14 +311,20 @@ mod tests {
         let sum = gma.edid.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         assert_eq!(sum, 0);
 
-        // Select LVDS panel port (3) and read 8 bytes from slave 0x50 offset 0.
+        // Select LVDS panel port (3) and read 8 bytes from slave 0x50 offset 0 (INDEX | STOP).
         gma.write(GMBUS0, Width::B4, u64::from(GMBUS_PORT_PANEL));
-        let cmd = GMBUS1_SW_RDY | (5 << 25) | (8 << 16) | (0x50 << 1) | 1;
+        let cmd = GMBUS1_SW_RDY | (6 << 25) | (8 << 16) | (0x50 << 1) | 1;
         gma.write(GMBUS1, Width::B4, u64::from(cmd));
         assert_ne!(gma.read(GMBUS2, Width::B4) & u64::from(GMBUS2_HW_RDY), 0);
         assert_eq!(gma.read(GMBUS3, Width::B4), 0xffff_ff00);
         assert_eq!(gma.read(GMBUS3, Width::B4), 0x00ff_ffff);
         assert_eq!(gma.read(GMBUS2, Width::B4), 0);
+
+        // Indexed read from a non-zero offset (0x08: manufacturer ID "LEN").
+        let idx_cmd = GMBUS1_SW_RDY | (6 << 25) | (4 << 16) | (0x08 << 8) | (0x50 << 1) | 1;
+        gma.write(GMBUS1, Width::B4, u64::from(idx_cmd));
+        let expected = u32::from_le_bytes(gma.edid[0x08..0x0c].try_into().unwrap());
+        assert_eq!(gma.read(GMBUS3, Width::B4), u64::from(expected));
 
         // Unconnected port (2 = VGA) NAKs.
         gma.write(GMBUS0, Width::B4, 2);

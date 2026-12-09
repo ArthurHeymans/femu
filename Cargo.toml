@@ -5,7 +5,10 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
+description = "A firmware emulator for running and tracing x86 boot firmware from the reset vector"
+repository = "https://github.com/ArthurHeymans/femu"
 
 [workspace.lints.rust]
 unused_must_use = "deny"

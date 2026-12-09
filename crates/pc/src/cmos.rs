@@ -70,7 +70,9 @@ impl Device for Cmos {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        // CMOS NVRAM is battery-backed; platform reset only clears index latches.
+        self.index = 0;
+        self.ext_index = 0;
     }
 
     fn name(&self, offset: u64) -> Option<String> {

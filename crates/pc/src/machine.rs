@@ -424,7 +424,9 @@ impl<C: Chipset> Env for System<C> {
         };
         let mut done = 0;
         while done < buf.len() {
-            let got = self.chipset.peek(addr + done as u64, access, &mut buf[done..]);
+            let got = self
+                .chipset
+                .peek(addr + done as u64, access, &mut buf[done..]);
             if got == 0 {
                 break;
             }
@@ -452,7 +454,8 @@ impl<C: Chipset> Env for System<C> {
             // CPUID loads the revision of the microcode update in effect
             // into the signature register, which software zeroes first.
             let rev = self.cores[self.current].microcode_revision;
-            self.msrs.set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
+            self.msrs
+                .set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
             // Each processor reports its own initial APIC ID.
             regs[1] = regs[1] & 0x00ff_ffff | (self.current as u32) << 24;
         }
@@ -740,21 +743,37 @@ mod tests {
         let bsp_code = [0xfa, 0xf4]; // cli; hlt
 
         let mut machine = machine_with_cores(
-            &[(0x0100, &bsp_code), (0xe000, &ap_code), (0xe040, &ap_handler)],
+            &[
+                (0x0100, &bsp_code),
+                (0xe000, &ap_code),
+                (0xe040, &ap_handler),
+            ],
             2,
         );
 
         // Core 0 has BSP bit set in IA32_APIC_BASE; core 1 does not.
-        assert_eq!(machine.system.msrs.read(0, IA32_APIC_BASE), Some(0xfee0_0900));
-        assert_eq!(machine.system.msrs.read(1, IA32_APIC_BASE), Some(0xfee0_0800));
+        assert_eq!(
+            machine.system.msrs.read(0, IA32_APIC_BASE),
+            Some(0xfee0_0900)
+        );
+        assert_eq!(
+            machine.system.msrs.read(1, IA32_APIC_BASE),
+            Some(0xfee0_0800)
+        );
 
         // Send INIT + SIPI (vector 0xfe -> 0xfe000) to AP 1.
-        machine.system.cores[0].lapic.write(0x310, Width::B4, 1 << 24);
-        machine.system.cores[0].lapic.write(0x300, Width::B4, 0x0000_4500);
+        machine.system.cores[0]
+            .lapic
+            .write(0x310, Width::B4, 1 << 24);
+        machine.system.cores[0]
+            .lapic
+            .write(0x300, Width::B4, 0x0000_4500);
         let (cmd, dst) = machine.system.cores[0].lapic.take_command().unwrap();
         machine.interprocessor_interrupt(0, cmd, dst);
 
-        machine.system.cores[0].lapic.write(0x300, Width::B4, 0x0000_46fe);
+        machine.system.cores[0]
+            .lapic
+            .write(0x300, Width::B4, 0x0000_46fe);
         let (cmd, dst) = machine.system.cores[0].lapic.take_command().unwrap();
         machine.interprocessor_interrupt(0, cmd, dst);
 
@@ -769,8 +788,12 @@ mod tests {
         assert!(machine.cpus[1].halted);
 
         // Send Fixed IPI vector 0x40 to AP 1.
-        machine.system.cores[0].lapic.write(0x310, Width::B4, 1 << 24);
-        machine.system.cores[0].lapic.write(0x300, Width::B4, 0x0000_4040);
+        machine.system.cores[0]
+            .lapic
+            .write(0x310, Width::B4, 1 << 24);
+        machine.system.cores[0]
+            .lapic
+            .write(0x300, Width::B4, 0x0000_4040);
         let (cmd, dst) = machine.system.cores[0].lapic.take_command().unwrap();
         machine.interprocessor_interrupt(0, cmd, dst);
 
@@ -783,6 +806,9 @@ mod tests {
         };
         assert!(matches!(stop, Stop::Halted), "{stop:?}");
         assert_eq!(machine.system.chipset.ram.read(0x501, Width::B1), 0x42);
-        assert!(machine.system.clock.now() > before, "clock advanced while AP ran");
+        assert!(
+            machine.system.clock.now() > before,
+            "clock advanced while AP ran"
+        );
     }
 }
