@@ -7,11 +7,48 @@ name = "femu"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
+ "femu-intel",
+ "femu-pci",
+ "femu-smbus",
  "femu-x86",
 ]
 
 [[package]]
 name = "femu-bus"
+version = "0.1.0"
+dependencies = [
+ "femu-derive",
+ "tock-registers",
+]
+
+[[package]]
+name = "femu-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "femu-intel"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-pci",
+ "femu-smbus",
+ "tock-registers",
+]
+
+[[package]]
+name = "femu-pci"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+]
+
+[[package]]
+name = "femu-smbus"
 version = "0.1.0"
 
 [[package]]
@@ -36,3 +73,44 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "proc-macro2"
+version = "1.0.107"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+dependencies = [
+ "unicode-ident",
+]
+
+[[package]]
+name = "quote"
+version = "1.0.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
+dependencies = [
+ "proc-macro2",
+]
+
+[[package]]
+name = "syn"
+version = "2.0.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "tock-registers"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d2d250f87fb3fb6f225c907cf54381509f47b40b74b1d1f12d2dccbc915bdfe"
+
+[[package]]
+name = "unicode-ident"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"

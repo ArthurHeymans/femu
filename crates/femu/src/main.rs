@@ -2,7 +2,7 @@
 
 mod board;
 mod trace;
-mod yonah;
+mod x60;
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -11,6 +11,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use femu_intel::yonah;
+use femu_smbus::Eeprom;
 use femu_x86::{Cpu, Outcome, Trap};
 
 use crate::board::Board;
@@ -19,11 +21,14 @@ use crate::trace::Trace;
 const USAGE: &str = "\
 usage: femu [options] <flash image>
 
-The image is mapped so that it ends at 4 GiB, as the flash part is on a PC.
+The machine is a ThinkPad X60. The image is its flash part, which ends at
+4 GiB.
 
 options:
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout
+  --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
+                           example 0x50=dimm.bin; without one the slots are empty
   --instructions           also log every instruction executed";
 
 struct Options {
@@ -31,6 +36,18 @@ struct Options {
     max_instructions: u64,
     trace: Option<PathBuf>,
     instructions: bool,
+    /// SMBus address and contents of each SPD EEPROM.
+    spd: Vec<(u8, PathBuf)>,
+}
+
+fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
+    let (address, file) = arg.split_once('=').ok_or("--spd takes <address>=<file>")?;
+    let digits = address.strip_prefix("0x").unwrap_or(address);
+    let address = u8::from_str_radix(digits, 16).map_err(|e| format!("--spd {address}: {e}"))?;
+    if address >= 0x80 {
+        return Err(format!("--spd {address:#x}: SMBus addresses have 7 bits"));
+    }
+    Ok((address, file.into()))
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -38,6 +55,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut max_instructions = 100_000_000;
     let mut trace = None;
     let mut instructions = false;
+    let mut spd = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -46,6 +64,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--trace" => trace = Some(PathBuf::from(value()?)),
             "--instructions" => instructions = true,
+            "--spd" => spd.push(parse_spd(&value()?)?),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -56,6 +75,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         max_instructions,
         trace,
         instructions,
+        spd,
     })
 }
 
@@ -73,7 +93,15 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Some(path) => Box::new(File::create(path)?),
         None => Box::new(io::stdout()),
     };
-    let mut board = Board::new(flash, Trace::new(out))?;
+    let mut chipset = x60::chipset(flash);
+    for (address, file) in &options.spd {
+        let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if contents.is_empty() {
+            return Err(format!("{}: empty SPD image", file.display()).into());
+        }
+        chipset.smbus.bus.attach(*address, Eeprom::new(contents));
+    }
+    let mut board = Board::new(chipset, Trace::new(out));
     let mut cpu = Cpu::reset(yonah::SIGNATURE);
     let mut recent = VecDeque::with_capacity(16);
 
@@ -93,13 +121,16 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 .trace
                 .note(format_args!("[{:04x}:{:08x}] {text}", at.0, at.1))?;
         }
-        match cpu.step(&mut board) {
+        let outcome = cpu.step(&mut board);
+        // Checked first: what was fetched there is not an instruction, so
+        // whatever the processor made of it means nothing.
+        if let Some(addr) = board.fetched_unmapped.take() {
+            break Stop::FetchedUnmapped(addr);
+        }
+        match outcome {
             Ok(Outcome::Retired) => board.instructions += 1,
             Ok(Outcome::Halted) => break Stop::Halted,
             Err(trap) => break Stop::Trap(trap),
-        }
-        if let Some(addr) = board.fetched_unmapped.take() {
-            break Stop::FetchedUnmapped(addr);
         }
         if let Some(error) = board.trace_error.take() {
             return Err(error.into());
