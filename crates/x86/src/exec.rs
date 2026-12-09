@@ -551,6 +551,20 @@ impl Cpu {
                 }
                 self.set_status(status);
             }
+            M::Cmpxchg8b => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let addr = self.linear(segment, offset);
+                let dest = env.mem_read(addr, Width::B8);
+                let expected = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
+                if dest == expected {
+                    let new = self.reg(gpr::CX, Width::B4) << 32 | self.reg(gpr::BX, Width::B4);
+                    env.mem_write(addr, Width::B8, new);
+                } else {
+                    self.set_reg(gpr::AX, Width::B4, dest);
+                    self.set_reg(gpr::DX, Width::B4, dest >> 32);
+                }
+                self.set_flag(ZF, dest == expected);
+            }
             M::Daa | M::Das => {
                 let al = self.gpr[gpr::AX] as u8;
                 let (res, flags) = alu::decimal_adjust(instr.mnemonic() == M::Das, al, self.flags);
@@ -777,7 +791,7 @@ impl Cpu {
             }
             M::Clts => self.cr0 &= !(1 << 3),
             // No cache or TLB is modelled, so there is nothing to flush.
-            M::Invd | M::Wbinvd | M::Invlpg => {}
+            M::Invd | M::Wbinvd | M::Invlpg | M::Clflush => {}
             M::Cpuid => {
                 let leaf = self.gpr[gpr::AX] as u32;
                 let subleaf = self.gpr[gpr::CX] as u32;

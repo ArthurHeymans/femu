@@ -175,6 +175,34 @@ fn mmx_registers_hold_values() {
     assert_eq!(cpu.mm[7], 0x1122_3344_5566_7788);
 }
 
+/// CMPXCHG8B, which 32-bit code uses for 64-bit atomics.
+#[test]
+fn compare_and_exchange_eight_bytes() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.mov(edx, 0x1122_3344u32)?;
+        a.mov(eax, 0x5566_7788u32)?;
+        a.mov(ecx, 0xaaaa_bbbbu32)?;
+        a.mov(ebx, 0xcccc_ddddu32)?;
+        a.cmpxchg8b(qword_ptr(0x1000))?; // equal: stores ECX:EBX
+        a.setz(byte_ptr(0x1010))?;
+        a.cmpxchg8b(qword_ptr(0x1000))?; // differs now: loads EDX:EAX
+        a.setz(byte_ptr(0x1011))?;
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[0x1000..0x1008].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(
+        &env.ram[0x1000..0x1008],
+        0xaaaa_bbbb_cccc_ddddu64.to_le_bytes()
+    );
+    assert_eq!(&env.ram[0x1010..0x1012], [1, 0]);
+    assert_eq!(
+        (reg32(&cpu, gpr::DX), reg32(&cpu, gpr::AX)),
+        (0xaaaa_bbbb, 0xcccc_dddd)
+    );
+}
+
 /// From 16-bit code LOOP and JCXZ count in CX and ignore the rest of ECX.
 #[test]
 fn loop_counter_width() {
