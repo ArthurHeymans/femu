@@ -203,6 +203,41 @@ fn compare_and_exchange_eight_bytes() {
     );
 }
 
+/// An SMI and RSM: the handler runs at SMBASE + 8000h, relocates SMBASE
+/// through the state save area, and everything else comes back as it was,
+/// including the halt the SMI interrupted.
+#[test]
+fn system_management_mode_round_trip() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.mov(ebx, 0x1234_5678u32)?;
+        a.mov(esp, 0x7000)?;
+        a.stc()?;
+        a.hlt()?;
+        Ok(())
+    });
+    let handler = assemble(16, 0x8000, |a| {
+        a.mov(esi, 0x3_fef8u32)?;
+        a.mov(dword_ptr(esi), 0x4_0000u32)?;
+        a.mov(ebx, 0)?;
+        a.rsm()?;
+        Ok(())
+    });
+    env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
+    run_to_halt(&mut cpu, &mut env);
+    let mut expected = cpu.clone();
+
+    cpu.enter_smm(&mut env);
+    assert!(cpu.smm && !cpu.halted);
+    assert_eq!(cpu.pc(), 0x3_8000);
+    run_to_halt(&mut cpu, &mut env);
+    expected.smbase = 0x4_0000;
+    assert_eq!(cpu, expected);
+
+    // Outside system management mode RSM is not an instruction.
+    let (mut cpu, mut env) = machine(|a| a.rsm());
+    assert_eq!(cpu.step(&mut env), Err(Trap::Fault(Fault::InvalidOpcode)));
+}
+
 /// From 16-bit code LOOP and JCXZ count in CX and ignore the rest of ECX.
 #[test]
 fn loop_counter_width() {

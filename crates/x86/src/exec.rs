@@ -722,6 +722,7 @@ impl Cpu {
                 self.set_flag(IF, true);
             }
             M::Hlt => self.halted = true,
+            M::Rsm => self.resume_from_smm(env)?,
 
             M::Lds | M::Les | M::Lfs | M::Lgs | M::Lss => {
                 let width = self.width(instr, 0)?;

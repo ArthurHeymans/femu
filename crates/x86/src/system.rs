@@ -302,3 +302,131 @@ impl Cpu {
         self.flags &= !RF;
     }
 }
+
+/// Offsets in the state save area, which ends at SMBASE + FFFFh. The general
+/// registers, segment selectors and control fields are where a 32-bit Intel
+/// processor documents them. Descriptor caches, the table registers and CR4
+/// sit in the area the documentation leaves reserved, in this model's own
+/// layout: a handler has no business there.
+mod save {
+    pub const HIDDEN_SEGMENTS: u64 = 0xfe00;
+    pub const GDTR: u64 = 0xfe48;
+    pub const IDTR: u64 = 0xfe50;
+    pub const CR4: u64 = 0xfe58;
+    pub const SMBASE: u64 = 0xfef8;
+    pub const REVISION: u64 = 0xfefc;
+    pub const AUTO_HALT_RESTART: u64 = 0xff02;
+    pub const SELECTORS: u64 = 0xffa8;
+    pub const DR7: u64 = 0xffc8;
+    pub const DR6: u64 = 0xffcc;
+    pub const GENERAL: u64 = 0xffd0;
+    pub const EIP: u64 = 0xfff0;
+    pub const EFLAGS: u64 = 0xfff4;
+    pub const CR3: u64 = 0xfff8;
+    pub const CR0: u64 = 0xfffc;
+}
+
+/// Revision 7 of the save map, with I/O restart (bit 16) and SMBASE
+/// relocation (bit 17).
+const SMM_REVISION: u64 = 0x0003_0007;
+
+impl Cpu {
+    /// Takes a system management interrupt: saves the processor state below
+    /// SMBASE + 10000h and starts the handler at SMBASE + 8000h in a flat
+    /// 16-bit environment. A halted processor is woken for the duration.
+    pub fn enter_smm(&mut self, env: &mut impl Env) {
+        let base = self.smbase;
+        let mut put = |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
+        for (index, value) in self.gpr.iter().enumerate() {
+            put(save::GENERAL + 4 * index as u64, *value);
+        }
+        for (index, segment) in self.seg.iter().enumerate() {
+            let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
+            put(save::SELECTORS + 4 * index as u64, segment.selector.into());
+            put(hidden, segment.base);
+            put(hidden + 4, segment.limit.into());
+            put(hidden + 8, segment.big.into());
+        }
+        put(save::GDTR, self.gdtr.base);
+        put(save::GDTR + 4, self.gdtr.limit.into());
+        put(save::IDTR, self.idtr.base);
+        put(save::IDTR + 4, self.idtr.limit.into());
+        put(save::CR4, self.cr4);
+        put(save::SMBASE, base);
+        put(save::REVISION, SMM_REVISION);
+        put(save::DR7, self.dr[7]);
+        put(save::DR6, self.dr[6]);
+        put(save::EIP, self.ip);
+        put(save::EFLAGS, self.flags.into());
+        put(save::CR3, self.cr3);
+        put(save::CR0, self.cr0);
+        env.mem_write(
+            base + save::AUTO_HALT_RESTART,
+            Width::B2,
+            self.halted.into(),
+        );
+
+        let flat = Segment {
+            limit: 0xffff_ffff,
+            ..Segment::default()
+        };
+        self.seg = [flat; 6];
+        self.seg[seg::CS] = Segment {
+            selector: (base >> 4) as u16,
+            base,
+            ..flat
+        };
+        self.ip = 0x8000;
+        self.flags = 2;
+        // Protection, emulation, task-switched and paging off.
+        self.cr0 &= !0x8000_000d;
+        self.cr4 = 0;
+        self.dr[7] = 0x400;
+        self.halted = false;
+        self.interrupt_shadow = false;
+        self.smm = true;
+        env.cr0_written(self.cr0);
+    }
+
+    /// RSM: back to what the SMI interrupted, from the state save area as
+    /// the handler left it. That includes a new SMBASE.
+    pub(crate) fn resume_from_smm(&mut self, env: &mut impl Env) -> Exec {
+        if !self.smm {
+            return Err(Fault::InvalidOpcode.into());
+        }
+        let base = self.smbase;
+        let mut get = |offset: u64| env.mem_read(base + offset, Width::B4);
+        for index in 0..8 {
+            self.gpr[index] = get(save::GENERAL + 4 * index as u64);
+        }
+        for index in 0..6 {
+            let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
+            self.seg[index] = Segment {
+                selector: get(save::SELECTORS + 4 * index as u64) as u16,
+                base: get(hidden),
+                limit: get(hidden + 4) as u32,
+                big: get(hidden + 8) != 0,
+            };
+        }
+        self.gdtr = crate::Table {
+            base: get(save::GDTR),
+            limit: get(save::GDTR + 4) as u16,
+        };
+        self.idtr = crate::Table {
+            base: get(save::IDTR),
+            limit: get(save::IDTR + 4) as u16,
+        };
+        self.cr4 = get(save::CR4);
+        self.smbase = get(save::SMBASE);
+        self.dr[7] = get(save::DR7);
+        self.dr[6] = get(save::DR6);
+        self.ip = get(save::EIP);
+        self.flags = get(save::EFLAGS) as u32 | 2;
+        self.cr3 = get(save::CR3);
+        self.cr0 = get(save::CR0);
+        self.halted = env.mem_read(base + save::AUTO_HALT_RESTART, Width::B2) & 1 != 0;
+        self.smm = false;
+        env.cr0_written(self.cr0);
+        Ok(())
+    }
+}
