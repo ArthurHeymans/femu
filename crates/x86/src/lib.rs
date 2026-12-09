@@ -7,7 +7,8 @@
 //! [`Trap::Unimplemented`] instead of guessing.
 //!
 //! Segment limits and privilege levels are not checked. Paging, long mode,
-//! virtual-8086 mode, task switching, SMM, x87 and SIMD are not implemented.
+//! virtual-8086 mode, task switching, SMM, x87 and SIMD arithmetic are not
+//! implemented.
 
 mod alu;
 mod cpu;

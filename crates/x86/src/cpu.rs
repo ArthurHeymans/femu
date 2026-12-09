@@ -133,6 +133,9 @@ pub struct Cpu {
     pub cr3: u64,
     pub cr4: u64,
     pub dr: [u64; 8],
+    /// The MMX registers. Early firmware keeps values in them while there is
+    /// no memory to keep them in.
+    pub mm: [u64; 8],
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -167,6 +170,7 @@ impl Cpu {
             cr3: 0,
             cr4: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
+            mm: [0; 8],
             halted: false,
             interrupt_shadow: false,
         };

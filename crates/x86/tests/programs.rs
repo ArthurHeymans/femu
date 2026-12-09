@@ -154,6 +154,27 @@ fn stack_pointer_corner_cases() {
     assert_eq!(reg32(&cpu, gpr::SP), 0x8000);
 }
 
+/// MMX registers as the scratch storage early firmware uses them for.
+#[test]
+fn mmx_registers_hold_values() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.mov(eax, 0x8765_4321u32)?;
+        a.movd(mm5, eax)?;
+        a.movq(mm2, mm5)?;
+        a.movq(qword_ptr(0x1000), mm2)?;
+        a.mov(eax, 0)?;
+        a.movd(ebx, mm2)?;
+        a.movq(mm7, qword_ptr(0x1008))?;
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[0x1008..0x1010].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(reg32(&cpu, gpr::BX), 0x8765_4321);
+    assert_eq!(&env.ram[0x1000..0x1008], 0x8765_4321u64.to_le_bytes());
+    assert_eq!(cpu.mm[7], 0x1122_3344_5566_7788);
+}
+
 /// From 16-bit code LOOP and JCXZ count in CX and ignore the rest of ECX.
 #[test]
 fn loop_counter_width() {

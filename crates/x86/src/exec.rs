@@ -105,12 +105,18 @@ impl Cpu {
             })
         } else if reg.is_segment_register() {
             Ok(u64::from(self.seg[reg.number()].selector))
+        } else if reg.is_mm() {
+            Ok(self.mm[reg.number()])
         } else {
             unimplemented(format!("read of register {reg:?}"))
         }
     }
 
     fn write_register(&mut self, reg: Register, value: u64) -> Exec {
+        if reg.is_mm() {
+            self.mm[reg.number()] = value;
+            return Ok(());
+        }
         if !reg.is_gpr() {
             return unimplemented(format!("write of register {reg:?}"));
         }
@@ -264,6 +270,14 @@ impl Cpu {
             M::Nop | M::Pause | M::Wait => {}
             M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
+            // Between MMX registers, general registers and memory. The
+            // narrower source of MOVD is zero-extended.
+            M::Movd | M::Movq => {
+                let width = self.width(instr, 1)?;
+                let value = self.read(env, instr, 1)? & width.mask();
+                self.write(env, instr, 0, value)?;
+            }
+            M::Emms => {}
             M::Movzx => {
                 let value = self.read(env, instr, 1)?;
                 self.write(env, instr, 0, value)?;
