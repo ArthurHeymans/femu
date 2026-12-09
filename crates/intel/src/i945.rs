@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Rom, Width};
 use femu_pc::cmos::Cmos;
+use femu_pc::ec::AcpiEc;
 use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
@@ -146,8 +147,41 @@ pub struct Mchbar {
     /// DRAM channel control. Bits 1:0 select how the channels are combined.
     #[reg(0x200)]
     pub dcc: Reg<u32>,
-    #[block(0x204, len = 0x3dfc)]
-    pub high: Latch<0x3dfc>,
+    #[block(0x204, len = 0xf4)]
+    pub mid_lo: Latch<0xf4>,
+    /// Receive-enable mode and strobe sampling status (bits 16/17 ch0, 18/19 ch1).
+    #[reg(0x2f8, read = Self::read_rcvenmt)]
+    pub rcvenmt: Reg<u32>,
+    #[block(0x2fc, len = 0x904)]
+    pub mid_hi: Latch<0x904>,
+    /// Clock configuration: bits 2:0 = FSB strap (3 = 667 MHz on mobile 945GM),
+    /// bits 6:4 = memory clock (4 = DDR2-667).
+    #[reg(0xc00, reset = 0x43)]
+    pub clkcfg: Reg<u32>,
+    #[block(0xc04, len = 0x33fc)]
+    pub high: Latch<0x33fc>,
+}
+
+impl Mchbar {
+    /// Synthesizes DQS preamble/burst strobe sampling bits from the programmed
+    /// coarse (`C0DRT1`/`C1DRT1` byte +3) and medium (`RCVENMT` bits 3:0) delays.
+    fn read_rcvenmt(&mut self) -> u32 {
+        let base = self.rcvenmt.get() & !0x000f_0000;
+        let ch0_coarse = (self.channel0.read(0x117 - 0x104, Width::B1) & 0x0f) as u8;
+        let ch1_coarse = (self.channel1.read(0x197 - 0x184, Width::B1) & 0x0f) as u8;
+        let ch0_mc = (ch0_coarse << 2) | ((base >> 2) & 3) as u8;
+        let ch1_mc = (ch1_coarse << 2) | (base & 3) as u8;
+        let sample = |mc: u8, low_bit: u32, high_bit: u32| -> u32 {
+            if mc >= 0x14 {
+                1 << high_bit
+            } else if mc >= 0x08 {
+                1 << low_bit
+            } else {
+                0
+            }
+        };
+        base | sample(ch0_mc, 16, 17) | sample(ch1_mc, 18, 19)
+    }
 }
 
 /// LPC bridge, device 31 function 0.
@@ -181,10 +215,15 @@ pub struct Lpc {
 }
 
 /// The power management I/O block at PMBASE.
-#[derive(Device, Default)]
+#[derive(Device)]
 pub struct PowerManagement {
-    #[block(0x00, len = 0x30)]
-    pub low: Latch<0x30>,
+    #[block(0x00, len = 0x08)]
+    pub low: Latch<0x08>,
+    /// 24-bit 3.579545 MHz ACPI power management timer (PM1_TMR).
+    #[reg(0x08, ro, read = Self::read_pm_timer)]
+    pub pm1_tmr: Reg<u32>,
+    #[block(0x0c, len = 0x24)]
+    pub mid: Latch<0x24>,
     /// Bit 0 enables SMIs at all; bit 5 enables the one the APM control
     /// port raises.
     #[reg(0x30)]
@@ -193,6 +232,28 @@ pub struct PowerManagement {
     pub smi_sts: Reg<u32>,
     #[block(0x38, len = 0x48)]
     pub high: Latch<0x48>,
+
+    clock: Clock,
+}
+
+impl PowerManagement {
+    pub fn new(clock: Clock) -> Self {
+        Self {
+            low: Latch::default(),
+            pm1_tmr: Reg::default(),
+            mid: Latch::default(),
+            smi_en: Reg::default(),
+            smi_sts: Reg::default(),
+            high: Latch::default(),
+            clock,
+        }
+    }
+
+    fn read_pm_timer(&mut self) -> u32 {
+        // 3.579545 MHz = 3_579_545 ticks per 1_000_000_000 ns, 24-bit wrap.
+        let ticks = u128::from(self.clock.now()) * 3_579_545 / 1_000_000_000;
+        (ticks as u32) & 0x00ff_ffff
+    }
 }
 
 /// The APM control and status ports, B2h and B3h. Writing the control port
@@ -237,6 +298,7 @@ pub struct I945Ich7 {
     pub pit: Pit,
     pub cmos: Cmos,
     pub i8042: I8042,
+    pub ec: AcpiEc,
     pub ioapic: IoApic,
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
@@ -303,18 +365,23 @@ impl I945Ich7 {
                 c1drb: Default::default(),
                 channel1: Latch::default(),
                 dcc: Reg::default(),
+                mid_lo: Latch::default(),
+                rcvenmt: Reg::default(),
+                mid_hi: Latch::default(),
+                clkcfg: Reg::default(),
                 high: Latch::default(),
             },
             ram: Ram::new(0),
-            pit: Pit::new(clock, interrupts[0].clone()),
+            pit: Pit::new(clock.clone(), interrupts[0].clone()),
             pic: Pic::new(interrupts),
             cmos: Cmos::default(),
             i8042: I8042::default(),
+            ec: AcpiEc::default(),
             ioapic: IoApic::default(),
             epbar: Latch::default(),
             dmibar: Latch::default(),
             rcba: Latch::default(),
-            power_management: PowerManagement::default(),
+            power_management: PowerManagement::new(clock),
             apm: Apm::default(),
             smi: false,
             gpio: Latch::default(),
@@ -323,6 +390,7 @@ impl I945Ich7 {
         };
         chipset.host.reset();
         chipset.lpc.reset();
+        chipset.mchbar.reset();
         chipset
     }
 
@@ -677,6 +745,7 @@ impl Chipset for I945Ich7 {
             0x40..0x44 => return Some(Hit::new(&mut self.pit, port64 - 0x40, "pit")),
             0x60 | 0x64 => return Some(Hit::new(&mut self.i8042, port64 - 0x60, "i8042")),
             0x61 => return Some(Hit::new(&mut self.pit, Pit::SYSTEM_CONTROL, "pit")),
+            0x62 | 0x66 => return Some(Hit::new(&mut self.ec, port64 - 0x62, "ec")),
             0x70..0x74 => return Some(Hit::new(&mut self.cmos, port64 - 0x70, "cmos")),
             0xb2 | 0xb3 => return Some(Hit::new(&mut self.apm, port64 - 0xb2, "apm")),
             _ => {}

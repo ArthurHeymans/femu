@@ -140,6 +140,8 @@ pub struct Cpu {
     /// The MMX registers. Early firmware keeps values in them while there is
     /// no memory to keep them in.
     pub mm: [u64; 8],
+    /// The XMM registers, also used by pre-RAM firmware as a register stack.
+    pub xmm: [u128; 8],
     /// In system management mode, between an SMI and RSM.
     pub smm: bool,
     /// Where an SMI saves state and starts the handler. RESET sets it; INIT
@@ -180,6 +182,7 @@ impl Cpu {
             cr4: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
             mm: [0; 8],
+            xmm: [0; 8],
             smm: false,
             smbase: 0x3_0000,
             halted: false,

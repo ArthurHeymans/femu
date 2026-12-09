@@ -107,6 +107,8 @@ impl Cpu {
             Ok(u64::from(self.seg[reg.number()].selector))
         } else if reg.is_mm() {
             Ok(self.mm[reg.number()])
+        } else if reg.is_xmm() {
+            Ok(self.xmm[reg.number()] as u64)
         } else {
             unimplemented(format!("read of register {reg:?}"))
         }
@@ -115,6 +117,10 @@ impl Cpu {
     fn write_register(&mut self, reg: Register, value: u64) -> Exec {
         if reg.is_mm() {
             self.mm[reg.number()] = value;
+            return Ok(());
+        }
+        if reg.is_xmm() {
+            self.xmm[reg.number()] = u128::from(value);
             return Ok(());
         }
         if !reg.is_gpr() {
@@ -179,6 +185,39 @@ impl Cpu {
                 Ok(())
             }
             kind => unimplemented(format!("write of operand kind {kind:?}")),
+        }
+    }
+
+    fn read_xmm(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u128> {
+        match instr.op_kind(op) {
+            OpKind::Register => Ok(self.xmm[instr.op_register(op).number()]),
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let lo = env.mem_read(self.linear(segment, offset), Width::B8);
+                let hi = env.mem_read(self.linear(segment, offset.wrapping_add(8)), Width::B8);
+                Ok(u128::from(lo) | u128::from(hi) << 64)
+            }
+            kind => unimplemented(format!("xmm read of operand kind {kind:?}")),
+        }
+    }
+
+    fn write_xmm(&mut self, env: &mut impl Env, instr: &Instruction, op: u32, value: u128) -> Exec {
+        match instr.op_kind(op) {
+            OpKind::Register => {
+                self.xmm[instr.op_register(op).number()] = value;
+                Ok(())
+            }
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                env.mem_write(self.linear(segment, offset), Width::B8, value as u64);
+                env.mem_write(
+                    self.linear(segment, offset.wrapping_add(8)),
+                    Width::B8,
+                    (value >> 64) as u64,
+                );
+                Ok(())
+            }
+            kind => unimplemented(format!("xmm write of operand kind {kind:?}")),
         }
     }
 
@@ -272,12 +311,85 @@ impl Cpu {
             M::Nop | M::Pause | M::Wait | M::Mfence | M::Lfence | M::Sfence => {}
             M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
-            // Between MMX registers, general registers and memory. The
-            // narrower source of MOVD is zero-extended.
+            // Between MMX/XMM registers, general registers and memory. The
+            // narrower source of MOVD/MOVQ is zero-extended into MMX/XMM.
             M::Movd | M::Movq => {
-                let width = self.width(instr, 1)?;
+                let width = match instr.op_kind(1) {
+                    OpKind::Register if instr.op_register(1).is_xmm() => {
+                        if instr.mnemonic() == M::Movd {
+                            Width::B4
+                        } else {
+                            Width::B8
+                        }
+                    }
+                    _ => self.width(instr, 1)?,
+                };
                 let value = self.read(env, instr, 1)? & width.mask();
                 self.write(env, instr, 0, value)?;
+            }
+            M::Movdqa | M::Movdqu => {
+                let value = self.read_xmm(env, instr, 1)?;
+                self.write_xmm(env, instr, 0, value)?;
+            }
+            M::Pslldq => {
+                let reg = instr.op_register(0);
+                let shift = (instr.immediate8() as u32).min(16) * 8;
+                let dst = &mut self.xmm[reg.number()];
+                *dst = if shift >= 128 { 0 } else { *dst << shift };
+            }
+            M::Psrldq => {
+                let reg = instr.op_register(0);
+                let shift = (instr.immediate8() as u32).min(16) * 8;
+                let dst = &mut self.xmm[reg.number()];
+                *dst = if shift >= 128 { 0 } else { *dst >> shift };
+            }
+            M::Pinsrw => {
+                let reg = instr.op_register(0);
+                let word = self.read(env, instr, 1)? & 0xffff;
+                if reg.is_xmm() {
+                    let lane = u32::from(instr.immediate8() & 7) * 16;
+                    let dst = &mut self.xmm[reg.number()];
+                    *dst = (*dst & !(0xffffu128 << lane)) | (u128::from(word) << lane);
+                } else {
+                    let lane = u32::from(instr.immediate8() & 3) * 16;
+                    let dst = &mut self.mm[reg.number()];
+                    *dst = (*dst & !(0xffffu64 << lane)) | (word << lane);
+                }
+            }
+            M::Pextrw => {
+                let src = instr.op_register(1);
+                let word = if src.is_xmm() {
+                    let lane = u32::from(instr.immediate8() & 7) * 16;
+                    ((self.xmm[src.number()] >> lane) & 0xffff) as u64
+                } else {
+                    let lane = u32::from(instr.immediate8() & 3) * 16;
+                    (self.mm[src.number()] >> lane) & 0xffff
+                };
+                self.write(env, instr, 0, word)?;
+            }
+            M::Pxor | M::Por | M::Pand | M::Pandn => {
+                let dst_reg = instr.op_register(0);
+                if dst_reg.is_xmm() {
+                    let a = self.xmm[dst_reg.number()];
+                    let b = self.read_xmm(env, instr, 1)?;
+                    self.xmm[dst_reg.number()] = match instr.mnemonic() {
+                        M::Pxor => a ^ b,
+                        M::Por => a | b,
+                        M::Pand => a & b,
+                        M::Pandn => !a & b,
+                        _ => unreachable!(),
+                    };
+                } else {
+                    let a = self.mm[dst_reg.number()];
+                    let b = self.read(env, instr, 1)?;
+                    self.mm[dst_reg.number()] = match instr.mnemonic() {
+                        M::Pxor => a ^ b,
+                        M::Por => a | b,
+                        M::Pand => a & b,
+                        M::Pandn => !a & b,
+                        _ => unreachable!(),
+                    };
+                }
             }
             M::Emms => {}
             M::Movzx => {

@@ -1,9 +1,73 @@
 //! Lenovo ThinkPad X60: a 945GM and ICH7-M with a Yonah processor.
 
-use femu_bus::Clock;
+use femu_bus::{Clock, Device, Width};
 use femu_intel::i945::I945Ich7;
+use femu_pc::superio::SuperIo;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
+
+/// ThinkPad PMH7 (Power Management Hub 7) at I/O 0x15e0..0x15f0.
+struct Pmh7 {
+    addr: u8,
+    regs: [u8; 256],
+    ports: [u8; 16],
+}
+
+impl Default for Pmh7 {
+    fn default() -> Self {
+        let mut regs = [0u8; 256];
+        regs[0xc2] = 0x10; // PMH7 ID
+        regs[0xc3] = 0x01; // PMH7 revision
+        Self {
+            addr: 0,
+            regs,
+            ports: [0; 16],
+        }
+    }
+}
+
+impl Device for Pmh7 {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        match offset {
+            0x0c => u64::from(self.addr),
+            0x0e => u64::from(self.regs[usize::from(self.addr)]),
+            n if (n as usize) < self.ports.len() => u64::from(self.ports[n as usize]),
+            _ => 0xff,
+        }
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let byte = value as u8;
+        match offset {
+            0x0c => self.addr = byte,
+            0x0e => self.regs[usize::from(self.addr)] = byte,
+            n if (n as usize) < self.ports.len() => self.ports[n as usize] = byte,
+            _ => {}
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match offset {
+            0x0c => Some("addr_l".into()),
+            0x0d => Some("addr_h".into()),
+            0x0e => Some(format!("reg[{:#04x}]", self.addr)),
+            _ => None,
+        }
+    }
+}
+
+/// NSC PC87382 LDN 0x19 status/command port at 0x164c (bit 3 = ready).
+struct SioPm(u8);
+
+impl Device for SioPm {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        u64::from(self.0 | 0x08)
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
+        self.0 = value as u8;
+    }
+}
 
 const INTEL: u16 = 0x8086;
 
@@ -52,6 +116,30 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .ports
         .map(0x3f8, Uart::LEN, "uart", Uart::new(console))
         .expect("nothing else is mapped yet");
+    chipset
+        .ports
+        .map(
+            0x2e,
+            SuperIo::LEN,
+            "sio",
+            // PC87382: reg 0x29 bits 4 & 3 = clock PLLs locked.
+            SuperIo::new(0xea, 0x01).with_global(0x29, 0x18),
+        )
+        .expect("sio 2e");
+    chipset
+        .ports
+        .map(0x15e0, 0x10, "pmh7", Pmh7::default())
+        .expect("pmh7");
+    chipset
+        .ports
+        .map(0x164c, 1, "sio_pm", SioPm(0))
+        .expect("sio_pm");
+    chipset
+        .ports
+        .map(0x164e, SuperIo::LEN, "h8_sio", SuperIo::new(0x10, 0x01))
+        .expect("h8_sio");
+    // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
+    chipset.ec.set_output(0x55);
     chipset
 }
 

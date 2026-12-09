@@ -10,6 +10,7 @@
 pub mod acpi;
 mod car;
 pub mod cmos;
+pub mod ec;
 pub mod i8042;
 pub mod ioapic;
 pub mod lapic;
@@ -17,6 +18,7 @@ mod machine;
 pub mod msr;
 pub mod pic;
 pub mod pit;
+pub mod superio;
 mod trace;
 pub mod uart;
 

@@ -1,0 +1,132 @@
+//! Standard ACPI Embedded Controller at ports 62h (data) and 66h (status/cmd).
+//!
+//! Supports RD_EC (0x80), WR_EC (0x81), BE_EC (0x82), BD_EC (0x83) and QR_EC
+//! (0x84) backed by a 256-byte EC address space.
+
+use femu_bus::{Device, Width};
+
+const OBF: u8 = 1 << 0;
+const BURST: u8 = 1 << 4;
+
+enum State {
+    Idle,
+    ReadAddr,
+    WriteAddr,
+    WriteData(u8),
+}
+
+pub struct AcpiEc {
+    status: u8,
+    output: u8,
+    state: State,
+    pub ram: [u8; 256],
+}
+
+impl Default for AcpiEc {
+    fn default() -> Self {
+        Self {
+            status: 0,
+            output: 0,
+            state: State::Idle,
+            ram: [0; 256],
+        }
+    }
+}
+
+impl AcpiEc {
+    /// Pre-loads the output buffer (e.g. ThinkPad H8 EC power-on `0x55` handshake).
+    pub fn set_output(&mut self, byte: u8) {
+        self.reply(byte);
+    }
+
+    fn reply(&mut self, byte: u8) {
+        self.output = byte;
+        self.status |= OBF;
+    }
+}
+
+impl Device for AcpiEc {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        match offset {
+            0 => {
+                self.status &= !OBF;
+                u64::from(self.output)
+            }
+            4 => u64::from(self.status),
+            _ => 0xff,
+        }
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let byte = value as u8;
+        match offset {
+            0 => match self.state {
+                State::ReadAddr => {
+                    self.reply(self.ram[usize::from(byte)]);
+                    self.state = State::Idle;
+                }
+                State::WriteAddr => {
+                    self.state = State::WriteData(byte);
+                }
+                State::WriteData(addr) => {
+                    self.ram[usize::from(addr)] = byte;
+                    self.state = State::Idle;
+                }
+                State::Idle => {}
+            },
+            4 => match byte {
+                0x80 => self.state = State::ReadAddr,
+                0x81 => self.state = State::WriteAddr,
+                0x82 => {
+                    self.status |= BURST;
+                    self.reply(0x90); // Burst acknowledge
+                    self.state = State::Idle;
+                }
+                0x83 => {
+                    self.status &= !BURST;
+                    self.state = State::Idle;
+                }
+                0x84 => {
+                    self.reply(0x00); // No pending event
+                    self.state = State::Idle;
+                }
+                _ => self.state = State::Idle,
+            },
+            _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match offset {
+            0 => Some("data".into()),
+            4 => Some("status".into()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_writes_ec_ram() {
+        let mut ec = AcpiEc::default();
+        // Write 0x5a to EC address 0x3b.
+        ec.write(4, Width::B1, 0x81);
+        ec.write(0, Width::B1, 0x3b);
+        ec.write(0, Width::B1, 0x5a);
+        assert_eq!(ec.ram[0x3b], 0x5a);
+
+        // Read back EC address 0x3b.
+        ec.write(4, Width::B1, 0x80);
+        ec.write(0, Width::B1, 0x3b);
+        assert_eq!(ec.read(4, Width::B1) & u64::from(OBF), u64::from(OBF));
+        assert_eq!(ec.read(0, Width::B1), 0x5a);
+        assert_eq!(ec.read(4, Width::B1) & u64::from(OBF), 0);
+    }
+}
