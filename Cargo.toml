@@ -19,6 +19,7 @@ todo = "warn"
 femu-bus = { path = "crates/bus" }
 femu-derive = { path = "crates/derive" }
 femu-intel = { path = "crates/intel" }
+femu-pc = { path = "crates/pc" }
 femu-pci = { path = "crates/pci" }
 femu-smbus = { path = "crates/smbus" }
 femu-x86 = { path = "crates/x86" }

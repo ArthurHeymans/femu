@@ -1,0 +1,505 @@
+//! The processor and everything it can reach, with every access that
+//! reaches a device, or nothing, written to the access log.
+
+use std::collections::BTreeMap;
+use std::io;
+
+use femu_bus::{Clock, Hit, Width};
+use femu_x86::{Cpu, Env, Outcome, Trap, seg};
+
+use crate::car::{self, CacheAsRam};
+use crate::lapic::LocalApic;
+use crate::trace::Trace;
+use crate::{Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION};
+
+/// Devices catch up with the clock, and interrupts are looked for, once per
+/// this many instructions.
+const QUANTUM: u64 = 64;
+const IA32_APIC_BASE: u32 = 0x1b;
+
+fn suffix(width: Width) -> char {
+    match width {
+        Width::B1 => 'b',
+        Width::B2 => 'w',
+        Width::B4 => 'l',
+        Width::B8 => 'q',
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Space {
+    Memory,
+    Io,
+}
+
+/// Why a machine cannot go on.
+#[derive(Debug)]
+pub enum Stop {
+    /// HLT with interrupts disabled: nothing can wake the processor.
+    Halted,
+    Trap(Trap),
+    /// The processor fetched code from an address nothing decodes.
+    FetchedUnmapped(u64),
+    Trace(io::Error),
+}
+
+pub struct Machine<C: Chipset> {
+    pub cpu: Cpu,
+    pub system: System<C>,
+}
+
+/// Everything outside the processor core.
+pub struct System<C: Chipset> {
+    pub chipset: C,
+    local_apic: LocalApic,
+    cpuid: fn(u32, u32) -> [u32; 4],
+    msrs: BTreeMap<u32, u64>,
+    tsc_mhz: u64,
+    clock: Clock,
+    cr0: u64,
+    cache: CacheAsRam,
+    pub trace: Trace,
+    /// Instructions executed, counting the time spent halted as if it had
+    /// been spent executing.
+    pub instructions: u64,
+    fetched_unmapped: Option<u64>,
+    trace_error: Option<io::Error>,
+}
+
+impl<C: Chipset> Machine<C> {
+    /// `clock` is the one the chipset's devices were built with.
+    pub fn new(chipset: C, model: CpuModel, clock: Clock, trace: Trace) -> Self {
+        Self {
+            cpu: Cpu::reset(model.signature),
+            system: System {
+                chipset,
+                local_apic: LocalApic::new(),
+                cpuid: model.cpuid,
+                msrs: model.msrs,
+                tsc_mhz: model.tsc_mhz,
+                clock,
+                // Caches are off after reset.
+                cr0: 0x6000_0010,
+                cache: CacheAsRam::default(),
+                trace,
+                instructions: 0,
+                fetched_unmapped: None,
+                trace_error: None,
+            },
+        }
+    }
+
+    /// Runs one instruction, or lets time pass while the processor is
+    /// halted, and delivers an interrupt if one is due.
+    pub fn step(&mut self) -> Result<(), Stop> {
+        let (cpu, system) = (&mut self.cpu, &mut self.system);
+        system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
+        if cpu.halted || system.instructions % QUANTUM == 0 {
+            system.chipset.tick();
+            if cpu.interruptible() && system.chipset.interrupt_pending() {
+                let vector = system.chipset.acknowledge_interrupt();
+                system.log(format_args!("INT {vector:02x}"));
+                cpu.interrupt(system, vector).map_err(Stop::Trap)?;
+                system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
+            }
+        }
+        let outcome = cpu.step(system);
+        // Checked first: what was fetched there is not an instruction, so
+        // whatever the processor made of it means nothing.
+        if let Some(addr) = system.fetched_unmapped.take() {
+            return Err(Stop::FetchedUnmapped(addr));
+        }
+        if let Some(error) = system.trace_error.take() {
+            return Err(Stop::Trace(error));
+        }
+        let elapsed = match outcome.map_err(Stop::Trap)? {
+            Outcome::Retired => 1,
+            Outcome::Halted if cpu.interruptible() => QUANTUM,
+            Outcome::Halted => return Err(Stop::Halted),
+        };
+        system.instructions += elapsed;
+        system.clock.advance(elapsed * NANOSECONDS_PER_INSTRUCTION);
+        Ok(())
+    }
+
+    /// The next instruction as text.
+    pub fn disassemble(&mut self) -> String {
+        self.cpu.disassemble(&mut self.system)
+    }
+}
+
+impl<C: Chipset> System<C> {
+    fn log(&mut self, what: std::fmt::Arguments<'_>) {
+        if let Err(error) = self.trace.event(what) {
+            self.trace_error.get_or_insert(error);
+        }
+    }
+
+    /// Re-evaluates cache-as-RAM after CR0 or a range register changed.
+    fn update_cache(&mut self) {
+        if self.cache.update(self.cr0, &self.msrs) {
+            let spans: Vec<_> = self.cache.spans().collect();
+            match spans.as_slice() {
+                [] => self.log(format_args!("CAR off")),
+                spans => {
+                    for (first, last) in spans {
+                        self.log(format_args!("CAR {first:08x}..={last:08x}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// An access to memory the cache holds because the bus cannot.
+    fn cached(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
+        let chipset = &mut self.chipset;
+        let mut value = write.unwrap_or(0);
+        for i in 0..width.bytes() {
+            // Bytes the bus does not supply stay all ones.
+            let backing = |base: u64, page: &mut [u8]| {
+                chipset.peek(base, page);
+            };
+            match write {
+                Some(written) => {
+                    self.cache
+                        .write(addr + i, (written >> (8 * i)) as u8, backing);
+                }
+                None => value |= u64::from(self.cache.read(addr + i, backing)) << (8 * i),
+            }
+        }
+        value & width.mask()
+    }
+
+    /// One read (`write` is `None`) or write. An access nothing decodes
+    /// reads all ones, as an undriven bus does.
+    fn access(&mut self, space: Space, addr: u64, width: Width, write: Option<u64>) -> u64 {
+        // The local APIC is part of the processor: IA32_APIC_BASE places and
+        // enables its page, ahead of anything the chipset decodes.
+        let apic_base = self.msrs.get(&IA32_APIC_BASE).copied().unwrap_or(0);
+        let apic_page = (apic_base & 1 << 11 != 0)
+            .then(|| addr.checked_sub(apic_base & 0xf_ffff_f000))
+            .flatten()
+            .filter(|offset| *offset < LocalApic::LEN);
+        let hit = match (space, apic_page) {
+            (Space::Memory, Some(offset)) => Some(Hit::new(&mut self.local_apic, offset, "lapic")),
+            (Space::Memory, None) => self.chipset.memory(addr, write.is_some()),
+            (Space::Io, _) => self.chipset.port(addr as u16, width),
+        };
+        let written_back = hit.as_ref().is_some_and(|hit| !hit.rom);
+        if matches!(space, Space::Memory) && !written_back && self.cache.covers(addr) {
+            return self.cached(addr, width, write);
+        }
+        let (value, target) = match hit {
+            Some(hit) => {
+                let value = match write {
+                    Some(value) => {
+                        hit.device.write(hit.offset, width, value & width.mask());
+                        value
+                    }
+                    None => hit.device.read(hit.offset, width),
+                };
+                if hit.quiet {
+                    return value & width.mask();
+                }
+                let target = match hit.device.name(hit.offset) {
+                    Some(register) => format!("{} {register}", hit.label),
+                    None => format!("{} +{:x}", hit.label, hit.offset),
+                };
+                (value, target)
+            }
+            None => (write.unwrap_or(width.mask()), "(unmapped)".to_owned()),
+        };
+        let value = value & width.mask();
+        let (name, digits) = match space {
+            Space::Memory => ("MEM", 8),
+            Space::Io => ("IO ", 4),
+        };
+        let (op, arrow) = if write.is_some() {
+            ("write", "<=")
+        } else {
+            ("read", "=>")
+        };
+        let op = format!("{op}{}", suffix(width));
+        let value_digits = width.bytes() as usize * 2;
+        self.log(format_args!(
+            "{name} {op:6} {addr:0digits$x} {arrow} {value:0value_digits$x}  {target}"
+        ));
+        value
+    }
+}
+
+impl<C: Chipset> Env for System<C> {
+    fn mem_read(&mut self, addr: u64, width: Width) -> u64 {
+        self.access(Space::Memory, addr, width, None)
+    }
+
+    fn mem_write(&mut self, addr: u64, width: Width, value: u64) {
+        self.access(Space::Memory, addr, width, Some(value));
+    }
+
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let got = self.chipset.peek(addr + done as u64, &mut buf[done..]);
+            if got == 0 {
+                break;
+            }
+            done += got;
+        }
+        if done == 0 {
+            self.fetched_unmapped = Some(addr);
+        }
+        buf[done..].fill(0xff);
+    }
+
+    fn io_read(&mut self, port: u16, width: Width) -> u64 {
+        self.access(Space::Io, port.into(), width, None)
+    }
+
+    fn io_write(&mut self, port: u16, width: Width, value: u64) {
+        self.access(Space::Io, port.into(), width, Some(value));
+    }
+
+    fn cpuid(&mut self, leaf: u32, subleaf: u32) -> [u32; 4] {
+        let regs = (self.cpuid)(leaf, subleaf);
+        let [a, b, c, d] = regs;
+        self.log(format_args!(
+            "CPUID {leaf:08x}.{subleaf:x} => {a:08x} {b:08x} {c:08x} {d:08x}"
+        ));
+        regs
+    }
+
+    fn rdmsr(&mut self, index: u32) -> Option<u64> {
+        // A register the model does not know reads as zero and is flagged,
+        // rather than faulting: firmware written for this processor only
+        // touches registers that exist, so the gap is ours.
+        let known = self.msrs.get(&index).copied();
+        let (value, note) = match known {
+            Some(value) => (value, ""),
+            None => (0, "  (unmodelled)"),
+        };
+        self.log(format_args!("MSR read   {index:08x} => {value:016x}{note}"));
+        Some(value)
+    }
+
+    fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
+        let note = if self.msrs.insert(index, value).is_some() {
+            ""
+        } else {
+            "  (unmodelled)"
+        };
+        self.log(format_args!("MSR write  {index:08x} <= {value:016x}{note}"));
+        if car::is_range_register(index) {
+            self.update_cache();
+        }
+        Some(())
+    }
+
+    fn rdtsc(&mut self) -> u64 {
+        self.clock.now() * self.tsc_mhz / 1000
+    }
+
+    fn cr0_written(&mut self, cr0: u64) {
+        self.cr0 = cr0;
+        self.update_cache();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use femu_bus::{Device, Line, Rom};
+
+    use super::*;
+    use crate::pic::Pic;
+    use crate::pit::Pit;
+
+    const CAR: u64 = 0xfef0_0000;
+    const FLASH: u64 = 0xfffe_0000;
+
+    /// Flash below 4 GiB, low RAM, and the timer on the interrupt
+    /// controller: the least a PC can be.
+    struct Minimal {
+        flash: Rom,
+        ram: femu_bus::Ram,
+        pic: Pic,
+        pit: Pit,
+    }
+
+    impl Minimal {
+        /// The flash is decoded below 4 GiB and again below 1 MiB.
+        fn flash_offset(addr: u64) -> Option<u64> {
+            match addr {
+                0xe_0000..0x10_0000 => Some(addr - 0xe_0000),
+                FLASH..0x1_0000_0000 => Some(addr - FLASH),
+                _ => None,
+            }
+        }
+    }
+
+    impl Chipset for Minimal {
+        fn memory(&mut self, addr: u64, _write: bool) -> Option<Hit<'_>> {
+            if let Some(offset) = Self::flash_offset(addr) {
+                return Some(Hit::new(&mut self.flash, offset, "flash").rom());
+            }
+            (addr < 0x1_0000).then(|| Hit::new(&mut self.ram, addr, "ram").quiet())
+        }
+
+        fn port(&mut self, port: u16, _width: Width) -> Option<Hit<'_>> {
+            let offset = u64::from(port & 3);
+            match port {
+                0x20..0x22 => Some(Hit::new(&mut self.pic.master, offset, "pic")),
+                0x40..0x44 => Some(Hit::new(&mut self.pit, offset, "pit")),
+                _ => None,
+            }
+        }
+
+        fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+            let Some(offset) = Self::flash_offset(addr) else {
+                return 0;
+            };
+            let bytes = &self.flash.bytes().expect("a ROM has bytes")[offset as usize..];
+            let len = bytes.len().min(buf.len());
+            buf[..len].copy_from_slice(&bytes[..len]);
+            len
+        }
+
+        fn tick(&mut self) {
+            self.pit.tick();
+        }
+
+        fn interrupt_pending(&mut self) -> bool {
+            self.pic.pending()
+        }
+
+        fn acknowledge_interrupt(&mut self) -> u8 {
+            self.pic.acknowledge()
+        }
+    }
+
+    /// A machine whose flash holds each `(offset in segment F000h, bytes)`
+    /// and starts executing at the first of them.
+    fn machine(code: &[(u16, &[u8])]) -> Machine<Minimal> {
+        let mut flash: Vec<u8> = (0..0x2_0000u32).map(|i| i as u8).collect();
+        for (at, bytes) in code {
+            let base = 0x1_0000 + usize::from(*at);
+            flash[base..base + bytes.len()].copy_from_slice(bytes);
+        }
+        // A near jump from the reset vector at f000:fff0.
+        let entry = code.first().map_or(0, |(at, _)| *at);
+        flash[0x1_fff0] = 0xe9;
+        flash[0x1_fff1..0x1_fff3].copy_from_slice(&entry.wrapping_sub(0xfff3).to_le_bytes());
+        let (clock, irq0) = (Clock::new(), Line::new());
+        let mut lines: [Line; 16] = std::array::from_fn(|_| Line::new());
+        lines[0] = irq0.clone();
+        let chipset = Minimal {
+            flash: Rom::new(flash),
+            ram: femu_bus::Ram::new(0x1_0000),
+            pic: Pic::new(lines),
+            pit: Pit::new(clock.clone(), irq0),
+        };
+        let model = CpuModel {
+            signature: 0x6e8,
+            cpuid: |_, _| [0; 4],
+            msrs: BTreeMap::from_iter((0x200..0x210).chain([0x2ff]).map(|index| (index, 0))),
+            tsc_mhz: 1000,
+        };
+        Machine::new(chipset, model, clock, Trace::new(Box::new(io::sink())))
+    }
+
+    /// The sequence firmware uses: a write-back range, ranges on, cache on.
+    fn enable(system: &mut System<Minimal>, base: u64, len: u64) {
+        system.wrmsr(0x200, base | 6);
+        system.wrmsr(0x201, !(len - 1) & 0xf_ffff_f000 | 1 << 11);
+        system.wrmsr(0x2ff, 1 << 11);
+        system.cr0_written(0x0000_0011);
+    }
+
+    #[test]
+    fn a_write_back_range_over_nothing_holds_data() {
+        let mut system = machine(&[]).system;
+        system.mem_write(CAR, Width::B4, 0x1234_5678);
+        assert_eq!(system.mem_read(CAR, Width::B4), 0xffff_ffff, "no cache yet");
+
+        enable(&mut system, CAR, 0x8_0000);
+        assert_eq!(system.mem_read(CAR + 0x10, Width::B4), 0xffff_ffff);
+        system.mem_write(CAR + 0x7_fffc, Width::B4, 0x1234_5678);
+        system.mem_write(CAR + 0xffe, Width::B4, 0xaabb_ccdd); // across two pages
+        assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0x1234_5678);
+        assert_eq!(system.mem_read(CAR + 0xffe, Width::B4), 0xaabb_ccdd);
+        // One byte past the range is still open bus.
+        system.mem_write(CAR + 0x8_0000, Width::B1, 0);
+        assert_eq!(system.mem_read(CAR + 0x8_0000, Width::B1), 0xff);
+
+        // Disabling the cache loses the contents, also once it is back on.
+        system.cr0_written(0x4000_0011);
+        assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0xffff_ffff);
+        system.cr0_written(0x0000_0011);
+        assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0xffff_ffff);
+    }
+
+    #[test]
+    fn a_write_back_range_over_flash_reads_it_and_keeps_writes() {
+        let mut system = machine(&[]).system;
+        let top = 0xffff_e000;
+        enable(&mut system, top, 0x1000);
+        assert_eq!(system.mem_read(top + 0x123, Width::B1), 0x23);
+        system.mem_write(top + 0x123, Width::B1, 0x99);
+        assert_eq!(system.mem_read(top + 0x123, Width::B1), 0x99);
+        assert_eq!(system.mem_read(top + 0x124, Width::B1), 0x24);
+        // Flash outside the range is still read-only.
+        system.mem_write(top - 0x1000, Width::B1, 0x99);
+        assert_eq!(system.mem_read(top - 0x1000, Width::B1), 0x00);
+    }
+
+    #[test]
+    fn real_ram_and_other_range_types_are_left_alone() {
+        let mut system = machine(&[]).system;
+        // Over RAM the cache is transparent: the write reaches the RAM.
+        enable(&mut system, 0, 0x1_0000);
+        system.mem_write(0x100, Width::B2, 0xbeef);
+        assert_eq!(system.chipset.ram.read(0x100, Width::B2), 0xbeef);
+        // A write-protect range holds nothing.
+        enable(&mut system, CAR, 0x8_0000);
+        system.wrmsr(0x200, CAR | 5);
+        system.mem_write(CAR, Width::B1, 0x12);
+        assert_eq!(system.mem_read(CAR, Width::B1), 0xff);
+    }
+
+    /// The timer interrupt, end to end: the 8254 raises IRQ0, the 8259
+    /// requests the processor, HLT wakes and the handler runs.
+    #[test]
+    fn the_timer_interrupt_wakes_a_halted_processor() {
+        #[rustfmt::skip]
+        let code = [
+            0x31, 0xc0, 0x8e, 0xd0, 0x8e, 0xd8,       // xor ax,ax; mov ss,ax; mov ds,ax
+            0xbc, 0x00, 0x80,                         // mov sp,8000h
+            0xc7, 0x06, 0x20, 0x00, 0x40, 0x01,       // mov word [20h],0140h   (vector 8)
+            0x8c, 0x0e, 0x22, 0x00,                   // mov [22h],cs
+            0xb0, 0x11, 0xe6, 0x20,                   // ICW1
+            0xb0, 0x08, 0xe6, 0x21,                   // ICW2: vectors from 08h
+            0xb0, 0x04, 0xe6, 0x21,                   // ICW3
+            0xb0, 0x01, 0xe6, 0x21,                   // ICW4
+            0xb0, 0xfe, 0xe6, 0x21,                   // unmask IRQ0 only
+            0xb0, 0x34, 0xe6, 0x43,                   // counter 0, rate generator
+            0xb0, 0xa9, 0xe6, 0x40, 0xb0, 0x04, 0xe6, 0x40, // 1193 counts: 1 ms
+            0xfb,                                     // sti
+            0xf4,                                     // hlt
+            0xfa, 0xf4,                               // cli; hlt
+        ];
+        // The handler: count in BX, end of interrupt, return.
+        let handler = [0x43, 0xb0, 0x20, 0xe6, 0x20, 0xcf];
+        let mut machine = machine(&[(0x100, &code), (0x140, &handler)]);
+
+        let stop = loop {
+            if let Err(stop) = machine.step() {
+                break stop;
+            }
+            assert!(machine.system.instructions < 1_000_000, "never interrupted");
+        };
+        assert!(matches!(stop, Stop::Halted), "{stop:?}");
+        assert_eq!(machine.cpu.gpr[femu_x86::gpr::BX] & 0xffff, 1);
+        // One millisecond of machine time went by before the interrupt.
+        let elapsed = machine.system.clock.now();
+        assert!((1_000_000..1_100_000).contains(&elapsed), "{elapsed} ns");
+    }
+}

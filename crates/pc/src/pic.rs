@@ -1,0 +1,225 @@
+//! The pair of 8259A interrupt controllers of the PC/AT.
+
+use femu_bus::{Device, Line, Width};
+
+/// One 8259A.
+#[derive(Default)]
+pub struct I8259 {
+    /// Requests waiting to be acknowledged.
+    requests: u8,
+    in_service: u8,
+    mask: u8,
+    /// Inputs that are level-triggered instead of edge-triggered.
+    pub level_triggered: u8,
+    vector_base: u8,
+    /// Which initialisation word the next data write is, if any.
+    init_step: Option<u8>,
+    expects_icw4: bool,
+    read_in_service: bool,
+}
+
+impl I8259 {
+    /// The highest-priority unmasked request that outranks whatever is in
+    /// service. Input 0 has the highest priority.
+    fn highest(&self) -> Option<u8> {
+        let waiting = self.requests & !self.mask;
+        let request = waiting.trailing_zeros();
+        (waiting != 0 && request < self.in_service.trailing_zeros()).then_some(request as u8)
+    }
+
+    fn acknowledge(&mut self, input: u8) {
+        self.in_service |= 1 << input;
+        if self.level_triggered & 1 << input == 0 {
+            self.requests &= !(1 << input);
+        }
+    }
+}
+
+impl Device for I8259 {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        match (offset, self.read_in_service) {
+            (0, false) => self.requests,
+            (0, true) => self.in_service,
+            _ => self.mask,
+        }
+        .into()
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let value = value as u8;
+        match (offset, self.init_step) {
+            // ICW1 starts initialisation.
+            (0, _) if value & 0x10 != 0 => {
+                (self.mask, self.in_service, self.requests) = (0, 0, 0);
+                self.read_in_service = false;
+                self.expects_icw4 = value & 1 != 0;
+                self.init_step = Some(2);
+            }
+            // OCW3 selects what a read of the command port returns.
+            (0, _) if value & 0x08 != 0 => {
+                if value & 2 != 0 {
+                    self.read_in_service = value & 1 != 0;
+                }
+            }
+            // OCW2: end of interrupt, specific (bit 6) or highest priority.
+            (0, _) if value & 0x20 != 0 => {
+                let input = if value & 0x40 != 0 {
+                    u32::from(value & 7)
+                } else {
+                    self.in_service.trailing_zeros()
+                };
+                self.in_service &= !(1u8.checked_shl(input).unwrap_or(0));
+            }
+            (0, _) => {}
+            (_, Some(2)) => {
+                self.vector_base = value & 0xf8;
+                self.init_step = Some(3);
+            }
+            (_, Some(3)) => self.init_step = self.expects_icw4.then_some(4),
+            (_, Some(_)) => self.init_step = None,
+            (_, None) => self.mask = value,
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(if offset == 0 { "command" } else { "data" }.into())
+    }
+}
+
+/// Master and slave, with the slave on the master's input 2.
+pub struct Pic {
+    pub master: I8259,
+    pub slave: I8259,
+    inputs: [Line; 16],
+}
+
+const CASCADE: u8 = 2;
+
+impl Pic {
+    /// `inputs` are IRQ0 to IRQ15.
+    pub fn new(inputs: [Line; 16]) -> Self {
+        Self {
+            master: I8259::default(),
+            slave: I8259::default(),
+            inputs,
+        }
+    }
+
+    /// Latches what the inputs did since the last call.
+    fn sample(&mut self) {
+        for (irq, line) in self.inputs.iter().enumerate() {
+            let chip = if irq < 8 {
+                &mut self.master
+            } else {
+                &mut self.slave
+            };
+            let bit = 1u8 << (irq % 8);
+            let rose = line.take_edge();
+            if chip.level_triggered & bit != 0 {
+                chip.requests = chip.requests & !bit | if line.level() { bit } else { 0 };
+            } else if rose {
+                chip.requests |= bit;
+            }
+        }
+        let cascade = if self.slave.highest().is_some() {
+            1 << CASCADE
+        } else {
+            0
+        };
+        self.master.requests = self.master.requests & !(1 << CASCADE) | cascade;
+    }
+
+    /// Whether INTR is asserted.
+    pub fn pending(&mut self) -> bool {
+        self.sample();
+        self.master.highest().is_some()
+    }
+
+    /// The interrupt acknowledge cycle. A request that went away again is
+    /// answered with input 7 and nothing in service, the spurious interrupt.
+    pub fn acknowledge(&mut self) -> u8 {
+        self.sample();
+        let Some(input) = self.master.highest() else {
+            return self.master.vector_base + 7;
+        };
+        self.master.in_service |= 1 << input;
+        if input != CASCADE {
+            self.master.acknowledge(input);
+            return self.master.vector_base + input;
+        }
+        match self.slave.highest() {
+            Some(input) => {
+                self.slave.acknowledge(input);
+                self.slave.vector_base + input
+            }
+            None => self.slave.vector_base + 7,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The PC BIOS programming: vectors 08h and 70h, everything unmasked.
+    fn pic() -> (Pic, [Line; 16]) {
+        let lines: [Line; 16] = std::array::from_fn(|_| Line::new());
+        let mut pic = Pic::new(lines.clone());
+        for (chip, base) in [(&mut pic.master, 0x08), (&mut pic.slave, 0x70)] {
+            chip.write(0, Width::B1, 0x11);
+            chip.write(1, Width::B1, base);
+            chip.write(1, Width::B1, 0x04);
+            chip.write(1, Width::B1, 0x01);
+            chip.write(1, Width::B1, 0x00);
+        }
+        (pic, lines)
+    }
+
+    #[test]
+    fn priority_masking_and_end_of_interrupt() {
+        let (mut pic, lines) = pic();
+        assert!(!pic.pending());
+        lines[4].pulse();
+        lines[1].pulse();
+        assert_eq!(pic.acknowledge(), 0x09, "input 1 outranks input 4");
+        assert!(!pic.pending(), "input 4 waits for input 1 to finish");
+        pic.master.write(0, Width::B1, 0x20);
+        assert_eq!(pic.acknowledge(), 0x0c);
+        pic.master.write(0, Width::B1, 0x20);
+        assert!(!pic.pending(), "an edge is delivered once");
+
+        pic.master.write(1, Width::B1, 0x01);
+        lines[0].pulse();
+        assert!(!pic.pending(), "input 0 is masked");
+        pic.master.write(1, Width::B1, 0x00);
+        assert_eq!(pic.acknowledge(), 0x08, "and was remembered");
+    }
+
+    #[test]
+    fn the_slave_interrupts_through_the_cascade_input() {
+        let (mut pic, lines) = pic();
+        lines[12].pulse();
+        assert!(pic.pending());
+        assert_eq!(pic.acknowledge(), 0x74);
+        // Both controllers need an end of interrupt.
+        lines[12].pulse();
+        assert!(!pic.pending());
+        pic.slave.write(0, Width::B1, 0x20);
+        pic.master.write(0, Width::B1, 0x20);
+        assert_eq!(pic.acknowledge(), 0x74);
+    }
+
+    #[test]
+    fn a_level_triggered_input_follows_its_line() {
+        let (mut pic, lines) = pic();
+        pic.master.level_triggered = 1 << 5;
+        lines[5].set(true);
+        assert_eq!(pic.acknowledge(), 0x0d);
+        pic.master.write(0, Width::B1, 0x20);
+        assert!(pic.pending(), "still asserted, so it interrupts again");
+        lines[5].set(false);
+        assert!(!pic.pending());
+        // Acknowledging a request that is gone is the spurious interrupt.
+        assert_eq!(pic.acknowledge(), 0x0f);
+    }
+}
