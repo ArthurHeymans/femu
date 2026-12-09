@@ -4,7 +4,7 @@
 //! (0xAA -> 0x55), reading/writing the command byte (0x20/0x60), and the
 //! output port (0xD0/0xD1, including A20).
 
-use femu_bus::{Device, Width};
+use femu_bus::{Device, Line, Width};
 
 /// Status register bits (port 64h read).
 const OBF: u8 = 1 << 0;
@@ -16,10 +16,17 @@ pub struct I8042 {
     output_port: u8,
     output: Option<u8>,
     pending_write: Option<u8>,
+    interrupt: Line,
 }
 
 impl Default for I8042 {
     fn default() -> Self {
+        Self::new(Line::new())
+    }
+}
+
+impl I8042 {
+    pub fn new(interrupt: Line) -> Self {
         Self {
             // Cold reset: OBF=0, IBF=0, SYS=0.
             status: 0,
@@ -27,14 +34,19 @@ impl Default for I8042 {
             output_port: 0x03, // A20 enabled, not in reset
             output: None,
             pending_write: None,
+            interrupt,
         }
     }
-}
 
-impl I8042 {
     fn queue(&mut self, byte: u8) {
         self.output = Some(byte);
         self.status |= OBF;
+    }
+
+    /// Injects a PS/2 set-1 scancode and pulses IRQ1.
+    pub fn push_scancode(&mut self, scancode: u8) {
+        self.queue(scancode);
+        self.interrupt.pulse();
     }
 }
 
@@ -106,5 +118,15 @@ mod tests {
         assert_eq!(kbc.read(4, Width::B1) & u64::from(SYS | OBF), u64::from(SYS | OBF));
         assert_eq!(kbc.read(0, Width::B1), 0x55);
         assert_eq!(kbc.read(4, Width::B1) & u64::from(OBF), 0);
+    }
+
+    #[test]
+    fn push_scancode_queues_byte_and_pulses_irq1() {
+        let irq1 = Line::new();
+        let mut kbc = I8042::new(irq1.clone());
+        kbc.push_scancode(0x01);
+        assert!(irq1.take_edge());
+        assert_eq!(kbc.read(4, Width::B1) & u64::from(OBF), u64::from(OBF));
+        assert_eq!(kbc.read(0, Width::B1), 0x01);
     }
 }
