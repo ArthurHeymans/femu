@@ -1,9 +1,9 @@
 //! The local APIC of a P6-family processor: its registers, so far.
 //!
 //! An interrupt command completes at once, so the delivery status bit never
-//! reads pending. Nothing is delivered yet: no interrupt reaches the
-//! processor through this model, the timer does not count and no other
-//! processor exists to receive an IPI.
+//! reads pending; the machine carries out INIT and start-up commands. No
+//! interrupt reaches the processor through this model yet and the timer does
+//! not count.
 
 use femu_bus::{Device, Reg};
 use tock_registers::register_bitfields;
@@ -52,7 +52,8 @@ pub struct LocalApic {
     pub destination_format: Reg<u32>,
     #[reg(0xf0, mask = 0x3ff, reset = 0xff)]
     pub spurious_vector: Reg<u32>,
-    #[reg(0x300, mask = 0x000c_cfff)]
+    /// Writing the low half sends the interprocessor interrupt.
+    #[reg(0x300, mask = 0x000c_cfff, write = Self::command_written)]
     pub interrupt_command: Reg<u32, ICR::Register>,
     #[reg(0x310, mask = 0xff00_0000)]
     pub interrupt_destination: Reg<u32>,
@@ -74,15 +75,30 @@ pub struct LocalApic {
     pub timer_current_count: Reg<u32>,
     #[reg(0x3e0, mask = 0xb)]
     pub timer_divide: Reg<u32>,
+
+    /// An interrupt command written and not yet carried out by the machine.
+    command: Option<u32>,
 }
 
 impl LocalApic {
     pub const LEN: u64 = 0x1000;
 
-    pub fn new() -> Self {
+    /// The local APIC of the processor with this APIC ID.
+    pub fn new(id: u8) -> Self {
         let mut apic = Self::default();
         apic.reset();
+        apic.id.set(u32::from(id) << 24);
         apic
+    }
+
+    fn command_written(&mut self, _old: u32) {
+        self.command = Some(self.interrupt_command.get());
+    }
+
+    /// The interrupt command just written, with its destination APIC ID.
+    pub fn take_command(&mut self) -> Option<(Reg<u32, ICR::Register>, u8)> {
+        let destination = (self.interrupt_destination.get() >> 24) as u8;
+        Some((Reg::new(self.command.take()?), destination))
     }
 }
 
@@ -94,7 +110,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_command_is_never_left_pending() {
-        let mut apic = LocalApic::new();
+        let mut apic = LocalApic::new(0);
         // INIT to all but self, with every reserved and read-only bit set.
         apic.write(0x300, Width::B4, 0xfff3_3000 | 0x000c_4500);
         let command = &apic.interrupt_command;

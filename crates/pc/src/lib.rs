@@ -48,6 +48,12 @@ pub trait Chipset {
         false
     }
 
+    /// Whether the chipset asserted SMI# since the last call. The pin goes
+    /// to every processor.
+    fn take_smi(&mut self) -> bool {
+        false
+    }
+
     /// The interrupt acknowledge cycle: the vector to deliver.
     fn acknowledge_interrupt(&mut self) -> u8 {
         unreachable!("no interrupt controller requested an interrupt")
@@ -61,6 +67,9 @@ pub struct CpuModel {
     pub cpuid: fn(leaf: u32, subleaf: u32) -> [u32; 4],
     /// The model-specific registers that exist, with their reset values.
     pub msrs: BTreeMap<u32, u64>,
+    /// Processors, each with its own local APIC. All share one set of
+    /// model-specific registers.
+    pub cores: usize,
     /// Time-stamp counter ticks per microsecond.
     pub tsc_mhz: u64,
 }

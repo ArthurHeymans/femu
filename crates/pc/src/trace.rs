@@ -7,6 +7,8 @@ pub struct Trace {
     out: BufWriter<Box<dyn Write>>,
     /// `cs:ip` of the instruction being executed.
     pub at: (u16, u64),
+    /// Which processor is executing it.
+    pub cpu: usize,
     last: String,
     repeats: u64,
     pub events: u64,
@@ -17,6 +19,7 @@ impl Trace {
         Self {
             out: BufWriter::new(out),
             at: (0, 0),
+            cpu: 0,
             last: String::new(),
             repeats: 0,
             events: 0,
@@ -28,7 +31,12 @@ impl Trace {
     /// readable.
     pub fn event(&mut self, what: Arguments<'_>) -> io::Result<()> {
         self.events += 1;
-        let line = format!("[{:04x}:{:08x}] {what}", self.at.0, self.at.1);
+        // The boot processor's lines carry no prefix.
+        let cpu = match self.cpu {
+            0 => String::new(),
+            cpu => format!("cpu{cpu} "),
+        };
+        let line = format!("{cpu}[{:04x}:{:08x}] {what}", self.at.0, self.at.1);
         if line == self.last {
             self.repeats += 1;
             return Ok(());

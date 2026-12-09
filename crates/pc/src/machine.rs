@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::io;
 
 use femu_bus::{Clock, Hit, Width};
-use femu_x86::{Cpu, Env, Outcome, Trap, seg};
+use femu_x86::{Cpu, Env, Outcome, Segment, Trap, seg};
 
 use crate::car::{self, CacheAsRam};
-use crate::lapic::LocalApic;
+use crate::lapic::{ICR, LocalApic};
 use crate::trace::Trace;
 use crate::{Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION};
 
@@ -16,6 +16,8 @@ use crate::{Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION};
 /// this many instructions.
 const QUANTUM: u64 = 64;
 const IA32_APIC_BASE: u32 = 0x1b;
+const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
+const IA32_BIOS_SIGN_ID: u32 = 0x8b;
 
 fn suffix(width: Width) -> char {
     match width {
@@ -44,16 +46,27 @@ pub enum Stop {
 }
 
 pub struct Machine<C: Chipset> {
-    pub cpu: Cpu,
+    /// The boot processor first.
+    pub cpus: Vec<Cpu>,
+    /// Processors that were reset by INIT and wait for a start-up command.
+    waiting: Vec<bool>,
+    /// Processors with a system management interrupt to take.
+    smi: Vec<bool>,
+    signature: u32,
     pub system: System<C>,
 }
 
 /// Everything outside the processor core.
 pub struct System<C: Chipset> {
     pub chipset: C,
-    local_apic: LocalApic,
+    /// One per processor.
+    local_apics: Vec<LocalApic>,
+    /// The processor whose instruction is being executed.
+    current: usize,
     cpuid: fn(u32, u32) -> [u32; 4],
     msrs: BTreeMap<u32, u64>,
+    /// Revision of the microcode update loaded last; zero for none.
+    microcode_revision: u64,
     tsc_mhz: u64,
     clock: Clock,
     cr0: u64,
@@ -70,12 +83,20 @@ impl<C: Chipset> Machine<C> {
     /// `clock` is the one the chipset's devices were built with.
     pub fn new(chipset: C, model: CpuModel, clock: Clock, trace: Trace) -> Self {
         Self {
-            cpu: Cpu::reset(model.signature),
+            cpus: vec![Cpu::reset(model.signature); model.cores],
+            // Only the boot processor runs from the reset vector.
+            waiting: (0..model.cores).map(|index| index != 0).collect(),
+            smi: vec![false; model.cores],
+            signature: model.signature,
             system: System {
                 chipset,
-                local_apic: LocalApic::new(),
+                local_apics: (0..model.cores)
+                    .map(|id| LocalApic::new(id as u8))
+                    .collect(),
+                current: 0,
                 cpuid: model.cpuid,
                 msrs: model.msrs,
+                microcode_revision: 0,
                 tsc_mhz: model.tsc_mhz,
                 clock,
                 // Caches are off after reset.
@@ -89,12 +110,33 @@ impl<C: Chipset> Machine<C> {
         }
     }
 
-    /// Runs one instruction, or lets time pass while the processor is
-    /// halted, and delivers an interrupt if one is due.
+    /// Runs one instruction on every running processor, or lets time pass
+    /// while the boot processor is halted, and delivers an interrupt to it
+    /// if one is due.
     pub fn step(&mut self) -> Result<(), Stop> {
-        let (cpu, system) = (&mut self.cpu, &mut self.system);
+        for index in 0..self.cpus.len() {
+            if !self.waiting[index] {
+                self.step_cpu(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn step_cpu(&mut self, index: usize) -> Result<(), Stop> {
+        let (cpu, system) = (&mut self.cpus[index], &mut self.system);
+        system.current = index;
+        system.trace.cpu = index;
         system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
-        if cpu.halted || system.instructions % QUANTUM == 0 {
+        // Time and the chipset's interrupt request belong to the boot
+        // processor; the others only run code.
+        let boot = index == 0;
+        if self.smi[index] && !cpu.smm {
+            self.smi[index] = false;
+            system.log(format_args!("SMI"));
+            cpu.enter_smm(system);
+            system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
+        }
+        if boot && (cpu.halted || system.instructions % QUANTUM == 0) {
             system.chipset.tick();
             if cpu.interruptible() && system.chipset.interrupt_pending() {
                 let vector = system.chipset.acknowledge_interrupt();
@@ -114,17 +156,81 @@ impl<C: Chipset> Machine<C> {
         }
         let elapsed = match outcome.map_err(Stop::Trap)? {
             Outcome::Retired => 1,
+            // A halted application processor just stays out of the way.
+            Outcome::Halted if !boot => 0,
             Outcome::Halted if cpu.interruptible() => QUANTUM,
             Outcome::Halted => return Err(Stop::Halted),
         };
-        system.instructions += elapsed;
-        system.clock.advance(elapsed * NANOSECONDS_PER_INSTRUCTION);
+        if boot {
+            system.instructions += elapsed;
+            system.clock.advance(elapsed * NANOSECONDS_PER_INSTRUCTION);
+        }
+        if system.chipset.take_smi() {
+            self.smi.fill(true);
+        }
+        if let Some((command, destination)) = system.local_apics[index].take_command() {
+            self.interprocessor_interrupt(index, command, destination);
+        }
         Ok(())
+    }
+
+    /// Carries out an interrupt command. INIT puts a processor back into its
+    /// reset state, waiting; a start-up command then starts it in real mode
+    /// at the page the vector names. Other delivery modes are logged only.
+    fn interprocessor_interrupt(
+        &mut self,
+        from: usize,
+        command: femu_bus::Reg<u32, ICR::Register>,
+        destination: u8,
+    ) {
+        use ICR::DELIVERY_MODE::Value as Mode;
+        use ICR::SHORTHAND::Value as Shorthand;
+
+        let vector = command.read(ICR::VECTOR);
+        let mode = command.read_as_enum(ICR::DELIVERY_MODE);
+        let shorthand = command.read_as_enum(ICR::SHORTHAND);
+        // An INIT that de-asserts a level only resynchronises arbitration.
+        let deassert = !command.is_set(ICR::ASSERT) && command.is_set(ICR::LEVEL_TRIGGERED);
+        for target in 0..self.cpus.len() {
+            let addressed = match shorthand {
+                Some(Shorthand::ToSelf) => target == from,
+                Some(Shorthand::All) => true,
+                Some(Shorthand::AllButSelf) => target != from,
+                _ => target == usize::from(destination),
+            };
+            if !addressed {
+                continue;
+            }
+            match mode {
+                Some(Mode::Init) if !deassert => {
+                    // INIT keeps SMBASE.
+                    let smbase = self.cpus[target].smbase;
+                    self.cpus[target] = Cpu::reset(self.signature);
+                    self.cpus[target].smbase = smbase;
+                    self.waiting[target] = true;
+                }
+                Some(Mode::Smi) => self.smi[target] = true,
+                Some(Mode::StartUp) if self.waiting[target] => {
+                    let cpu = &mut self.cpus[target];
+                    cpu.seg[seg::CS] = Segment {
+                        selector: (vector << 8) as u16,
+                        base: u64::from(vector) << 12,
+                        ..cpu.seg[seg::CS]
+                    };
+                    cpu.ip = 0;
+                    self.waiting[target] = false;
+                }
+                _ => {}
+            }
+        }
+        let what = format_args!("IPI {:08x} to {destination:02x}", command.get());
+        self.system.log(what);
     }
 
     /// The next instruction as text.
     pub fn disassemble(&mut self) -> String {
-        self.cpu.disassemble(&mut self.system)
+        self.system.current = 0;
+        self.cpus[0].disassemble(&mut self.system)
     }
 }
 
@@ -181,7 +287,10 @@ impl<C: Chipset> System<C> {
             .flatten()
             .filter(|offset| *offset < LocalApic::LEN);
         let hit = match (space, apic_page) {
-            (Space::Memory, Some(offset)) => Some(Hit::new(&mut self.local_apic, offset, "lapic")),
+            (Space::Memory, Some(offset)) => {
+                let apic = &mut self.local_apics[self.current];
+                Some(Hit::new(apic, offset, "lapic"))
+            }
             (Space::Memory, None) => self.chipset.memory(addr, write.is_some()),
             (Space::Io, _) => self.chipset.port(addr as u16, width),
         };
@@ -261,7 +370,15 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn cpuid(&mut self, leaf: u32, subleaf: u32) -> [u32; 4] {
-        let regs = (self.cpuid)(leaf, subleaf);
+        let mut regs = (self.cpuid)(leaf, subleaf);
+        if leaf == 1 {
+            // CPUID loads the revision of the microcode update in effect
+            // into the signature register, which software zeroes first.
+            self.msrs
+                .insert(IA32_BIOS_SIGN_ID, self.microcode_revision << 32);
+            // Each processor reports its own initial APIC ID.
+            regs[1] = regs[1] & 0x00ff_ffff | (self.current as u32) << 24;
+        }
         let [a, b, c, d] = regs;
         self.log(format_args!(
             "CPUID {leaf:08x}.{subleaf:x} => {a:08x} {b:08x} {c:08x} {d:08x}"
@@ -274,7 +391,12 @@ impl<C: Chipset> Env for System<C> {
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
         let known = self.msrs.get(&index).copied();
-        let (value, note) = match known {
+        // Only the boot processor has the BSP flag in IA32_APIC_BASE.
+        let boot_flag = |value: u64| match (index, self.current) {
+            (IA32_APIC_BASE, 1..) => value & !(1 << 8),
+            _ => value,
+        };
+        let (value, note) = match known.map(boot_flag) {
             Some(value) => (value, ""),
             None => (0, "  (unmodelled)"),
         };
@@ -291,6 +413,12 @@ impl<C: Chipset> Env for System<C> {
         self.log(format_args!("MSR write  {index:08x} <= {value:016x}{note}"));
         if car::is_range_register(index) {
             self.update_cache();
+        }
+        if index == IA32_BIOS_UPDT_TRIG {
+            // The value points at the update's data, 48 bytes into it; the
+            // header has the revision. The update is not checked or applied.
+            let revision = self.access(Space::Memory, value - 48 + 4, Width::B4, None);
+            self.microcode_revision = revision;
         }
         Some(())
     }
@@ -401,6 +529,7 @@ mod tests {
             signature: 0x6e8,
             cpuid: |_, _| [0; 4],
             msrs: BTreeMap::from_iter((0x200..0x210).chain([0x2ff]).map(|index| (index, 0))),
+            cores: 1,
             tsc_mhz: 1000,
         };
         Machine::new(chipset, model, clock, Trace::new(Box::new(io::sink())))
@@ -497,7 +626,7 @@ mod tests {
             assert!(machine.system.instructions < 1_000_000, "never interrupted");
         };
         assert!(matches!(stop, Stop::Halted), "{stop:?}");
-        assert_eq!(machine.cpu.gpr[femu_x86::gpr::BX] & 0xffff, 1);
+        assert_eq!(machine.cpus[0].gpr[femu_x86::gpr::BX] & 0xffff, 1);
         // One millisecond of machine time went by before the interrupt.
         let elapsed = machine.system.clock.now();
         assert!((1_000_000..1_100_000).contains(&elapsed), "{elapsed} ns");
