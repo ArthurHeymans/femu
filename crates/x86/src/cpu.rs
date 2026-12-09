@@ -49,6 +49,8 @@ pub struct Segment {
     /// The D/B bit: 32-bit default operand size for code, 32-bit stack
     /// pointer for a stack segment.
     pub big: bool,
+    /// The L bit: 64-bit code segment in long mode.
+    pub long: bool,
 }
 
 /// GDTR or IDTR.
@@ -121,10 +123,13 @@ pub enum Outcome {
 
 pub(crate) const CR0_PE: u64 = 1 << 0;
 pub(crate) const CR0_PG: u64 = 1 << 31;
+pub(crate) const EFER_LME: u64 = 1 << 8;
+pub(crate) const EFER_LMA: u64 = 1 << 10;
+pub(crate) const IA32_EFER: u32 = 0xc000_0080;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cpu {
-    pub gpr: [u64; 8],
+    pub gpr: [u64; 16],
     pub ip: u64,
     pub flags: u32,
     pub seg: [Segment; 6],
@@ -136,12 +141,13 @@ pub struct Cpu {
     pub cr2: u64,
     pub cr3: u64,
     pub cr4: u64,
+    pub efer: u64,
     pub dr: [u64; 8],
     /// The MMX registers. Early firmware keeps values in them while there is
     /// no memory to keep them in.
     pub mm: [u64; 8],
     /// The XMM registers, also used by pre-RAM firmware as a register stack.
-    pub xmm: [u128; 8],
+    pub xmm: [u128; 16],
     /// x87 FPU control and status words (for POST FPU detection).
     pub fpu_cw: u16,
     pub fpu_sw: u16,
@@ -176,7 +182,7 @@ impl Cpu {
             ..Segment::default()
         };
         let mut cpu = Self {
-            gpr: [0; 8],
+            gpr: [0; 16],
             ip: 0xfff0,
             flags: 2,
             seg: [real; 6],
@@ -194,9 +200,10 @@ impl Cpu {
             cr2: 0,
             cr3: 0,
             cr4: 0,
+            efer: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
             mm: [0; 8],
-            xmm: [0; 8],
+            xmm: [0; 16],
             fpu_cw: 0x037f,
             fpu_sw: 0,
             smm: false,
@@ -218,9 +225,20 @@ impl Cpu {
         self.cr0 & CR0_PE != 0
     }
 
+    /// True when IA-32e 64-bit mode is active (`EFER.LMA && CS.L`).
+    pub fn long_mode(&self) -> bool {
+        self.efer & EFER_LMA != 0 && self.seg[seg::CS].long
+    }
+
     /// Default operand and address size of the running code, in bits.
     pub fn bitness(&self) -> u32 {
-        if self.seg[seg::CS].big { 32 } else { 16 }
+        if self.long_mode() {
+            64
+        } else if self.seg[seg::CS].big {
+            32
+        } else {
+            16
+        }
     }
 
     /// Linear address of the next instruction.
@@ -229,12 +247,69 @@ impl Cpu {
     }
 
     pub(crate) fn linear(&self, segment: usize, offset: u64) -> u64 {
-        self.seg[segment].base.wrapping_add(offset) & 0xffff_ffff
+        if self.long_mode() {
+            match segment {
+                seg::FS | seg::GS => self.seg[segment].base.wrapping_add(offset),
+                _ => offset,
+            }
+        } else {
+            self.seg[segment].base.wrapping_add(offset) & 0xffff_ffff
+        }
+    }
+
+    /// Translates a linear address to a physical address through 4-level
+    /// IA-32e page tables when paging is enabled in long mode.
+    pub(crate) fn translate(&self, env: &mut impl Env, vaddr: u64) -> u64 {
+        if self.cr0 & CR0_PG == 0 || self.efer & EFER_LMA == 0 {
+            return vaddr;
+        }
+        const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+        const PRESENT: u64 = 1 << 0;
+        const PAGE_SIZE: u64 = 1 << 7;
+
+        let pml4 = self.cr3 & ADDR_MASK;
+        let pml4e = env.mem_read(pml4 + ((vaddr >> 39) & 0x1ff) * 8, Width::B8);
+        if pml4e & PRESENT == 0 {
+            return vaddr;
+        }
+        let pdpt = pml4e & ADDR_MASK;
+        let pdpte = env.mem_read(pdpt + ((vaddr >> 30) & 0x1ff) * 8, Width::B8);
+        if pdpte & PRESENT == 0 {
+            return vaddr;
+        }
+        if pdpte & PAGE_SIZE != 0 {
+            return (pdpte & 0x000f_ffff_c000_0000) | (vaddr & 0x3fff_ffff);
+        }
+        let pd = pdpte & ADDR_MASK;
+        let pde = env.mem_read(pd + ((vaddr >> 21) & 0x1ff) * 8, Width::B8);
+        if pde & PRESENT == 0 {
+            return vaddr;
+        }
+        if pde & PAGE_SIZE != 0 {
+            return (pde & 0x000f_ffff_ffe0_0000) | (vaddr & 0x1f_ffff);
+        }
+        let pt = pde & ADDR_MASK;
+        let pte = env.mem_read(pt + ((vaddr >> 12) & 0x1ff) * 8, Width::B8);
+        if pte & PRESENT == 0 {
+            return vaddr;
+        }
+        (pte & ADDR_MASK) | (vaddr & 0xfff)
+    }
+
+    pub(crate) fn read_linear(&self, env: &mut impl Env, vaddr: u64, width: Width) -> u64 {
+        let paddr = self.translate(env, vaddr);
+        env.mem_read(paddr, width)
+    }
+
+    pub(crate) fn write_linear(&self, env: &mut impl Env, vaddr: u64, width: Width, value: u64) {
+        let paddr = self.translate(env, vaddr);
+        env.mem_write(paddr, width, value);
     }
 
     pub(crate) fn decode(&self, env: &mut impl Env) -> Instruction {
         let mut code = [0u8; 15];
-        env.fetch(self.pc(), &mut code);
+        let paddr = self.translate(env, self.pc());
+        env.fetch(paddr, &mut code);
         Decoder::with_ip(self.bitness(), &code, self.ip, DecoderOptions::NONE).decode()
     }
 
@@ -255,7 +330,11 @@ impl Cpu {
         let before = self.clone();
         self.interrupt_shadow = false;
         self.last_io = None;
-        self.ip = (self.ip + instr.len() as u64) & 0xffff_ffff;
+        self.ip = if self.long_mode() {
+            self.ip.wrapping_add(instr.len() as u64)
+        } else {
+            (self.ip + instr.len() as u64) & 0xffff_ffff
+        };
         match self.execute(env, &instr) {
             Ok(()) if self.halted => Ok(Outcome::Halted),
             Ok(()) => {
@@ -315,7 +394,9 @@ impl Cpu {
     }
 
     pub(crate) fn stack_width(&self) -> Width {
-        if self.seg[seg::SS].big {
+        if self.long_mode() {
+            Width::B8
+        } else if self.seg[seg::SS].big {
             Width::B4
         } else {
             Width::B2
@@ -339,14 +420,14 @@ impl Cpu {
     pub(crate) fn push(&mut self, env: &mut impl Env, width: Width, value: u64) {
         let sw = self.stack_width();
         let sp = self.reg(gpr::SP, sw).wrapping_sub(width.bytes()) & sw.mask();
-        env.mem_write(self.linear(seg::SS, sp), width, value & width.mask());
+        self.write_linear(env, self.linear(seg::SS, sp), width, value & width.mask());
         self.set_stack_pointer(sp);
     }
 
     pub(crate) fn pop(&mut self, env: &mut impl Env, width: Width) -> u64 {
         let sw = self.stack_width();
         let sp = self.reg(gpr::SP, sw);
-        let value = env.mem_read(self.linear(seg::SS, sp), width);
+        let value = self.read_linear(env, self.linear(seg::SS, sp), width);
         self.set_stack_pointer(sp.wrapping_add(width.bytes()));
         value
     }

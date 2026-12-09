@@ -4,7 +4,9 @@ use femu_bus::Width;
 use iced_x86::{Code, ConditionCode, Instruction, Mnemonic, OpKind, Register};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
-use crate::cpu::{CR0_PG, Cpu, Env, Exec, Fault, Table, unimplemented};
+use crate::cpu::{
+    CR0_PG, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_EFER, Table, unimplemented,
+};
 use crate::{gpr, seg};
 
 /// How many iterations of a repeated string instruction run per step. The
@@ -43,7 +45,7 @@ enum StringOp {
 fn string_op(instr: &Instruction) -> Option<(StringOp, Width)> {
     use Mnemonic as M;
     use StringOp as S;
-    use Width::{B1, B2, B4};
+    use Width::{B1, B2, B4, B8};
     // MOVSD and CMPSD are also SSE2 mnemonics; those have no string operand.
     if !instr.is_string_instruction() {
         return None;
@@ -52,18 +54,23 @@ fn string_op(instr: &Instruction) -> Option<(StringOp, Width)> {
         M::Movsb => (S::Movs, B1),
         M::Movsw => (S::Movs, B2),
         M::Movsd => (S::Movs, B4),
+        M::Movsq => (S::Movs, B8),
         M::Stosb => (S::Stos, B1),
         M::Stosw => (S::Stos, B2),
         M::Stosd => (S::Stos, B4),
+        M::Stosq => (S::Stos, B8),
         M::Lodsb => (S::Lods, B1),
         M::Lodsw => (S::Lods, B2),
         M::Lodsd => (S::Lods, B4),
+        M::Lodsq => (S::Lods, B8),
         M::Cmpsb => (S::Cmps, B1),
         M::Cmpsw => (S::Cmps, B2),
         M::Cmpsd => (S::Cmps, B4),
+        M::Cmpsq => (S::Cmps, B8),
         M::Scasb => (S::Scas, B1),
         M::Scasw => (S::Scas, B2),
         M::Scasd => (S::Scas, B4),
+        M::Scasq => (S::Scas, B8),
         M::Insb => (S::Ins, B1),
         M::Insw => (S::Ins, B2),
         M::Insd => (S::Ins, B4),
@@ -82,6 +89,7 @@ impl Cpu {
             16 => Width::B2,
             32 => Width::B4,
             64 => Width::B8,
+            _ if self.bitness() == 64 => Width::B8,
             _ if self.bitness() == 32 => Width::B4,
             _ => Width::B2,
         }
@@ -138,6 +146,19 @@ impl Cpu {
     /// Segment index and offset of the memory operand.
     fn effective_address(&self, instr: &Instruction) -> Exec<(usize, u64)> {
         let (base, index) = (instr.memory_base(), instr.memory_index());
+        // iced-x86 already resolves RIP-relative addresses in memory_displacement64().
+        if base == Register::RIP {
+            return Ok((
+                instr.memory_segment().number(),
+                instr.memory_displacement64(),
+            ));
+        }
+        if base == Register::EIP {
+            return Ok((
+                instr.memory_segment().number(),
+                instr.memory_displacement64() & 0xffff_ffff,
+            ));
+        }
         let address_bytes = if base != Register::None {
             base.size()
         } else if index != Register::None {
@@ -163,14 +184,17 @@ impl Cpu {
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let width = width_of(instr.memory_size().size())?;
-                Ok(env.mem_read(self.linear(segment, offset), width))
+                Ok(self.read_linear(env, self.linear(segment, offset), width))
             }
             OpKind::Immediate8
             | OpKind::Immediate8_2nd
             | OpKind::Immediate16
             | OpKind::Immediate32
+            | OpKind::Immediate64
             | OpKind::Immediate8to16
-            | OpKind::Immediate8to32 => Ok(instr.immediate(op)),
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64 => Ok(instr.immediate(op)),
             kind => unimplemented(format!("read of operand kind {kind:?}")),
         }
     }
@@ -181,7 +205,12 @@ impl Cpu {
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let width = width_of(instr.memory_size().size())?;
-                env.mem_write(self.linear(segment, offset), width, value & width.mask());
+                self.write_linear(
+                    env,
+                    self.linear(segment, offset),
+                    width,
+                    value & width.mask(),
+                );
                 Ok(())
             }
             kind => unimplemented(format!("write of operand kind {kind:?}")),
@@ -193,8 +222,9 @@ impl Cpu {
             OpKind::Register => Ok(self.xmm[instr.op_register(op).number()]),
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
-                let lo = env.mem_read(self.linear(segment, offset), Width::B8);
-                let hi = env.mem_read(self.linear(segment, offset.wrapping_add(8)), Width::B8);
+                let lo = self.read_linear(env, self.linear(segment, offset), Width::B8);
+                let hi =
+                    self.read_linear(env, self.linear(segment, offset.wrapping_add(8)), Width::B8);
                 Ok(u128::from(lo) | u128::from(hi) << 64)
             }
             kind => unimplemented(format!("xmm read of operand kind {kind:?}")),
@@ -209,8 +239,9 @@ impl Cpu {
             }
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
-                env.mem_write(self.linear(segment, offset), Width::B8, value as u64);
-                env.mem_write(
+                self.write_linear(env, self.linear(segment, offset), Width::B8, value as u64);
+                self.write_linear(
+                    env,
                     self.linear(segment, offset.wrapping_add(8)),
                     Width::B8,
                     (value >> 64) as u64,
@@ -279,8 +310,8 @@ impl Cpu {
         width: Width,
     ) -> Exec<(u16, u64)> {
         let (segment, at) = self.effective_address(instr)?;
-        let offset = env.mem_read(self.linear(segment, at), width);
-        let selector = env.mem_read(self.linear(segment, at + width.bytes()), Width::B2);
+        let offset = self.read_linear(env, self.linear(segment, at), width);
+        let selector = self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2);
         Ok((selector as u16, offset))
     }
 
@@ -350,6 +381,32 @@ impl Cpu {
                 let dst = &mut self.xmm[reg.number()];
                 *dst = if shift >= 128 { 0 } else { *dst >> shift };
             }
+            M::Psllq | M::Psrlq => {
+                let reg = instr.op_register(0);
+                let count = match instr.op_kind(1) {
+                    OpKind::Immediate8 => u64::from(instr.immediate8()),
+                    _ => self.read(env, instr, 1)?,
+                };
+                let left = instr.mnemonic() == M::Psllq;
+                let shift_lane = |lane: u64| -> u64 {
+                    if count >= 64 {
+                        0
+                    } else if left {
+                        lane << count
+                    } else {
+                        lane >> count
+                    }
+                };
+                if reg.is_xmm() {
+                    let v = self.xmm[reg.number()];
+                    let lo = shift_lane(v as u64);
+                    let hi = shift_lane((v >> 64) as u64);
+                    self.xmm[reg.number()] = u128::from(lo) | (u128::from(hi) << 64);
+                } else {
+                    let dst = &mut self.mm[reg.number()];
+                    *dst = shift_lane(*dst);
+                }
+            }
             M::Pinsrw => {
                 let reg = instr.op_register(0);
                 let word = self.read(env, instr, 1)? & 0xffff;
@@ -411,7 +468,7 @@ impl Cpu {
                 let value = self.read(env, instr, 1)?;
                 self.write(env, instr, 0, value)?;
             }
-            M::Movsx => {
+            M::Movsx | M::Movsxd => {
                 let value = self.width(instr, 1)?.sign_extend(self.read(env, instr, 1)?);
                 self.write(env, instr, 0, value)?;
             }
@@ -630,6 +687,7 @@ impl Cpu {
             }
             M::Cbw => self.set_reg(gpr::AX, Width::B2, Width::B1.sign_extend(self.gpr[gpr::AX])),
             M::Cwde => self.set_reg(gpr::AX, Width::B4, Width::B2.sign_extend(self.gpr[gpr::AX])),
+            M::Cdqe => self.set_reg(gpr::AX, Width::B8, Width::B4.sign_extend(self.gpr[gpr::AX])),
             M::Cwd => {
                 let sign = Width::B2.sign_extend(self.gpr[gpr::AX]) >> 16;
                 self.set_reg(gpr::DX, Width::B2, sign);
@@ -637,6 +695,14 @@ impl Cpu {
             M::Cdq => {
                 let sign = Width::B4.sign_extend(self.gpr[gpr::AX]) >> 32;
                 self.set_reg(gpr::DX, Width::B4, sign);
+            }
+            M::Cqo => {
+                let sign = if (self.gpr[gpr::AX] as i64) < 0 {
+                    u64::MAX
+                } else {
+                    0
+                };
+                self.set_reg(gpr::DX, Width::B8, sign);
             }
             M::Bt | M::Bts | M::Btr | M::Btc => return self.bit_test(env, instr),
             M::Bsf | M::Bsr => {
@@ -654,8 +720,14 @@ impl Cpu {
                 }
             }
             M::Bswap => {
-                let value = self.read(env, instr, 0)? as u32;
-                self.write(env, instr, 0, u64::from(value.swap_bytes()))?;
+                let w = self.width(instr, 0)?;
+                let value = self.read(env, instr, 0)?;
+                let swapped = match w {
+                    Width::B8 => value.swap_bytes(),
+                    Width::B4 => u64::from((value as u32).swap_bytes()),
+                    _ => 0,
+                };
+                self.write(env, instr, 0, swapped)?;
             }
             M::Xadd => {
                 let w = self.width(instr, 0)?;
@@ -866,11 +938,16 @@ impl Cpu {
             }
             M::Lgdt | M::Lidt => {
                 let (segment, at) = self.effective_address(instr)?;
-                let limit = env.mem_read(self.linear(segment, at), Width::B2) as u16;
-                let mut base = env.mem_read(self.linear(segment, at + 2), Width::B4);
-                if self.operand_width(instr) == Width::B2 {
-                    base &= 0x00ff_ffff;
-                }
+                let limit = self.read_linear(env, self.linear(segment, at), Width::B2) as u16;
+                let base = if self.long_mode() {
+                    self.read_linear(env, self.linear(segment, at + 2), Width::B8)
+                } else {
+                    let mut b = self.read_linear(env, self.linear(segment, at + 2), Width::B4);
+                    if self.operand_width(instr) == Width::B2 {
+                        b &= 0x00ff_ffff;
+                    }
+                    b
+                };
                 let table = Table { base, limit };
                 if instr.mnemonic() == M::Lgdt {
                     self.gdtr = table;
@@ -885,8 +962,18 @@ impl Cpu {
                     self.idtr
                 };
                 let (segment, at) = self.effective_address(instr)?;
-                env.mem_write(self.linear(segment, at), Width::B2, table.limit.into());
-                env.mem_write(self.linear(segment, at + 2), Width::B4, table.base);
+                self.write_linear(
+                    env,
+                    self.linear(segment, at),
+                    Width::B2,
+                    u64::from(table.limit),
+                );
+                let base_w = if self.long_mode() {
+                    Width::B8
+                } else {
+                    Width::B4
+                };
+                self.write_linear(env, self.linear(segment, at + 2), base_w, table.base);
             }
             M::Lldt | M::Ltr => {
                 if !self.protected() {
@@ -930,7 +1017,11 @@ impl Cpu {
             }
             M::Rdmsr => {
                 let index = self.gpr[gpr::CX] as u32;
-                let value = env.rdmsr(index).ok_or(Fault::GeneralProtection(0))?;
+                let value = if index == IA32_EFER {
+                    self.efer
+                } else {
+                    env.rdmsr(index).ok_or(Fault::GeneralProtection(0))?
+                };
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
             }
@@ -938,6 +1029,10 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
                 env.wrmsr(index, value).ok_or(Fault::GeneralProtection(0))?;
+                if index == IA32_EFER {
+                    let lma = self.efer & EFER_LMA;
+                    self.efer = (value & !EFER_LMA) | lma;
+                }
             }
             M::Rdtsc => {
                 let value = env.rdtsc();
@@ -961,7 +1056,9 @@ impl Cpu {
 
     fn near_target(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec<u64> {
         match instr.op0_kind() {
-            OpKind::NearBranch16 | OpKind::NearBranch32 => Ok(instr.near_branch_target()),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                Ok(instr.near_branch_target())
+            }
             _ => self.read(env, instr, 0),
         }
     }
@@ -990,7 +1087,11 @@ impl Cpu {
             return self.load_data_segment(env, dst, selector);
         }
         if instr.op0_kind() == OpKind::Register && (dst.is_cr() || dst.is_dr()) {
-            let value = self.read_register(src)? & 0xffff_ffff;
+            let value = if self.long_mode() {
+                self.read_register(src)?
+            } else {
+                self.read_register(src)? & 0xffff_ffff
+            };
             self.write_control(dst, value)?;
             if dst == Register::CR0 {
                 env.cr0_written(self.cr0);
@@ -1014,9 +1115,19 @@ impl Cpu {
 
     fn write_control(&mut self, reg: Register, value: u64) -> Exec {
         match (reg.is_cr(), reg.number()) {
-            (true, 0) if value & CR0_PG != 0 => return unimplemented("paging"),
-            // ET is hardwired on anything with a built-in FPU.
-            (true, 0) => self.cr0 = value | 1 << 4,
+            (true, 0) => {
+                if value & CR0_PG != 0 {
+                    if self.efer & EFER_LME != 0 {
+                        self.efer |= EFER_LMA;
+                    } else {
+                        return unimplemented("32-bit paging");
+                    }
+                } else {
+                    self.efer &= !EFER_LMA;
+                }
+                // ET is hardwired on anything with a built-in FPU.
+                self.cr0 = value | 1 << 4;
+            }
             (true, 2) => self.cr2 = value,
             (true, 3) => self.cr3 = value,
             (true, 4) => self.cr4 = value,
@@ -1046,7 +1157,7 @@ impl Cpu {
             None
         };
         let value = match location {
-            Some(addr) => env.mem_read(addr, w),
+            Some(addr) => self.read_linear(env, addr, w),
             None => self.read(env, instr, 0)?,
         };
         let res = match instr.mnemonic() {
@@ -1057,7 +1168,7 @@ impl Cpu {
         };
         if instr.mnemonic() != Mnemonic::Bt {
             match location {
-                Some(addr) => env.mem_write(addr, w, res),
+                Some(addr) => self.write_linear(env, addr, w, res),
                 None => self.write(env, instr, 0, res)?,
             }
         }
@@ -1073,6 +1184,13 @@ impl Cpu {
             )
         }) {
             Width::B2
+        } else if instr.op_kinds().any(|kind| {
+            matches!(
+                kind,
+                OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::MemorySegRDI
+            )
+        }) {
+            Width::B8
         } else {
             Width::B4
         };
@@ -1090,36 +1208,36 @@ impl Cpu {
             let di = self.linear(seg::ES, self.reg(gpr::DI, aw));
             let (uses_si, uses_di) = match op {
                 StringOp::Movs => {
-                    let value = env.mem_read(si, w);
-                    env.mem_write(di, w, value);
+                    let value = self.read_linear(env, si, w);
+                    self.write_linear(env, di, w, value);
                     (true, true)
                 }
                 StringOp::Stos => {
-                    env.mem_write(di, w, self.reg(gpr::AX, w));
+                    self.write_linear(env, di, w, self.reg(gpr::AX, w));
                     (false, true)
                 }
                 StringOp::Lods => {
-                    let value = env.mem_read(si, w);
+                    let value = self.read_linear(env, si, w);
                     self.set_reg(gpr::AX, w, value);
                     (true, false)
                 }
                 StringOp::Cmps => {
-                    let (a, b) = (env.mem_read(si, w), env.mem_read(di, w));
+                    let (a, b) = (self.read_linear(env, si, w), self.read_linear(env, di, w));
                     self.set_status(alu::sub(w, a, b, false).1);
                     (true, true)
                 }
                 StringOp::Scas => {
-                    let value = env.mem_read(di, w);
+                    let value = self.read_linear(env, di, w);
                     self.set_status(alu::sub(w, self.reg(gpr::AX, w), value, false).1);
                     (false, true)
                 }
                 StringOp::Ins => {
                     let value = env.io_read(port, w);
-                    env.mem_write(di, w, value);
+                    self.write_linear(env, di, w, value);
                     (false, true)
                 }
                 StringOp::Outs => {
-                    let value = env.mem_read(si, w);
+                    let value = self.read_linear(env, si, w);
                     env.io_write(port, w, value);
                     (true, false)
                 }

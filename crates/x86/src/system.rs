@@ -50,6 +50,7 @@ impl Descriptor {
             base: u64::from(self.lo >> 16 | (self.hi & 0xff) << 16 | self.hi & 0xff00_0000),
             limit: if granular { raw << 12 | 0xfff } else { raw },
             big: self.hi & 1 << 22 != 0,
+            long: self.hi & 1 << 21 != 0,
         }
     }
 }
@@ -65,10 +66,14 @@ impl Cpu {
         if index + 7 > limit {
             return Err(Fault::GeneralProtection(selector & !3).into());
         }
-        let at = base.wrapping_add(u64::from(index)) & 0xffff_ffff;
+        let at = if self.long_mode() {
+            base.wrapping_add(u64::from(index))
+        } else {
+            base.wrapping_add(u64::from(index)) & 0xffff_ffff
+        };
         Ok(Descriptor {
-            lo: env.mem_read(at, Width::B4) as u32,
-            hi: env.mem_read(at + 4, Width::B4) as u32,
+            lo: self.read_linear(env, at, Width::B4) as u32,
+            hi: self.read_linear(env, at + 4, Width::B4) as u32,
         })
     }
 
@@ -243,13 +248,48 @@ impl Cpu {
         // Bit 0 (EXT) marks an event the program did not ask for; bit 1 says
         // the selector index refers to the IDT.
         let bad_gate = u16::from(vector) << 3 | 2 | u16::from(!software);
+        if self.long_mode() {
+            let entry = u64::from(vector) * 16;
+            if entry + 15 > u64::from(self.idtr.limit) {
+                return Err(Fault::GeneralProtection(bad_gate).into());
+            }
+            let at = self.idtr.base.wrapping_add(entry);
+            let lo = self.read_linear(env, at, Width::B4) as u32;
+            let hi = self.read_linear(env, at + 4, Width::B4) as u32;
+            let hi64 = self.read_linear(env, at + 8, Width::B4);
+            let gate_type = hi >> 8 & 0x1f;
+            if gate_type != 14 && gate_type != 15 {
+                return Err(Fault::GeneralProtection(bad_gate).into());
+            }
+            if hi & 1 << 15 == 0 {
+                return Err(Fault::NotPresent(bad_gate).into());
+            }
+            let offset = u64::from(lo & 0xffff | hi & 0xffff_0000) | (hi64 << 32);
+            let cs = self.code_segment(env, (lo >> 16) as u16)?;
+            let old_sp = self.gpr[crate::gpr::SP];
+            let old_ss = u64::from(self.seg[seg::SS].selector);
+            // Align RSP to 16 bytes before pushing the 64-bit interrupt frame.
+            self.gpr[crate::gpr::SP] &= !0xf;
+            self.push(env, Width::B8, old_ss);
+            self.push(env, Width::B8, old_sp);
+            self.push(env, Width::B8, u64::from(self.flags));
+            self.push(env, Width::B8, u64::from(self.seg[seg::CS].selector));
+            self.push(env, Width::B8, self.ip);
+            if let Some(code) = error_code {
+                self.push(env, Width::B8, u64::from(code));
+            }
+            let trap_gate = gate_type & 1 != 0;
+            self.flags &= !(TF | NT | RF | if trap_gate { 0 } else { IF });
+            self.enter(cs, offset, Width::B8);
+            return Ok(());
+        }
         let entry = u64::from(vector) * 8;
         if entry + 7 > u64::from(self.idtr.limit) {
             return Err(Fault::GeneralProtection(bad_gate).into());
         }
         let at = self.idtr.base.wrapping_add(entry) & 0xffff_ffff;
-        let lo = env.mem_read(at, Width::B4) as u32;
-        let hi = env.mem_read(at + 4, Width::B4) as u32;
+        let lo = self.read_linear(env, at, Width::B4) as u32;
+        let hi = self.read_linear(env, at + 4, Width::B4) as u32;
         // 6 and 7 are the 16-bit interrupt and trap gates, 14 and 15 the
         // 32-bit ones. Bit 0 set means trap: interrupts stay enabled.
         let (width, offset) = match hi >> 8 & 0x1f {
@@ -284,6 +324,23 @@ impl Cpu {
         if self.protected() && flags & VM != 0 {
             return unimplemented("IRET to virtual-8086 mode");
         }
+        if self.long_mode() {
+            let new_sp = self.pop(env, width);
+            let new_ss = self.pop(env, width) as u16;
+            let cs = self.code_segment(env, selector)?;
+            self.enter(cs, offset, width);
+            self.set_flags(flags, width, WRITABLE | RF);
+            self.gpr[crate::gpr::SP] = new_sp;
+            if new_ss & !3 != 0 {
+                self.load_segment(env, seg::SS, new_ss)?;
+            } else {
+                self.seg[seg::SS] = Segment {
+                    selector: new_ss,
+                    ..Segment::default()
+                };
+            }
+            return Ok(());
+        }
         let cs = self.code_segment(env, selector)?;
         self.enter(cs, offset, width);
         self.set_flags(flags, width, WRITABLE | RF);
@@ -309,10 +366,13 @@ impl Cpu {
 /// sit in the area the documentation leaves reserved, in this model's own
 /// layout: a handler has no business there.
 mod save {
+    pub const GPR64: u64 = 0xfd00;
+    pub const RIP64: u64 = 0xfd80;
     pub const HIDDEN_SEGMENTS: u64 = 0xfe00;
     pub const GDTR: u64 = 0xfe48;
     pub const IDTR: u64 = 0xfe50;
     pub const CR4: u64 = 0xfe58;
+    pub const EFER: u64 = 0xfe5c;
     pub const SMBASE: u64 = 0xfef8;
     pub const REVISION: u64 = 0xfefc;
     pub const IO_RESTART: u64 = 0xff00;
@@ -333,7 +393,9 @@ mod save {
 
 /// Revision 2 of the legacy 32-bit save map (P6 / Pentium M / Yonah), with
 /// I/O restart (bit 16) and SMBASE relocation (bit 17).
-const SMM_REVISION: u64 = 0x0003_0002;
+const SMM_REVISION_LEGACY: u64 = 0x0003_0002;
+/// Intel EM64T100 save map revision (Core 2 / Merom and newer 64-bit CPUs).
+const SMM_REVISION_EM64T: u64 = 0x0003_0100;
 
 impl Cpu {
     /// Takes a system management interrupt: saves the processor state below
@@ -341,8 +403,12 @@ impl Cpu {
     /// 16-bit environment. A halted processor is woken for the duration.
     pub fn enter_smm(&mut self, env: &mut impl Env) {
         let base = self.smbase;
-        let mut put = |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
         for (index, value) in self.gpr.iter().enumerate() {
+            env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
+        }
+        env.mem_write(base + save::RIP64, Width::B8, self.ip);
+        let mut put = |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
+        for (index, value) in self.gpr[..8].iter().enumerate() {
             put(save::GENERAL + 4 * index as u64, *value);
         }
         for (index, segment) in self.seg.iter().enumerate() {
@@ -350,15 +416,24 @@ impl Cpu {
             put(save::SELECTORS + 4 * index as u64, segment.selector.into());
             put(hidden, segment.base);
             put(hidden + 4, segment.limit.into());
-            put(hidden + 8, segment.big.into());
+            put(
+                hidden + 8,
+                u64::from(segment.big) | (u64::from(segment.long) << 1),
+            );
         }
         put(save::GDTR, self.gdtr.base);
         put(save::GDTR + 4, self.gdtr.limit.into());
         put(save::IDTR, self.idtr.base);
         put(save::IDTR + 4, self.idtr.limit.into());
         put(save::CR4, self.cr4);
+        put(save::EFER, self.efer);
+        let revision = if self.efer & crate::cpu::EFER_LME != 0 {
+            SMM_REVISION_EM64T
+        } else {
+            SMM_REVISION_LEGACY
+        };
         put(save::SMBASE, base);
-        put(save::REVISION, SMM_REVISION);
+        put(save::REVISION, revision);
         put(save::DR7, self.dr[7]);
         put(save::DR6, self.dr[6]);
         put(save::EIP, self.ip);
@@ -395,6 +470,7 @@ impl Cpu {
         // Protection, emulation, task-switched and paging off.
         self.cr0 &= !0x8000_000d;
         self.cr4 = 0;
+        self.efer &= !crate::cpu::EFER_LMA;
         self.dr[7] = 0x400;
         self.halted = false;
         self.interrupt_shadow = false;
@@ -409,17 +485,26 @@ impl Cpu {
             return Err(Fault::InvalidOpcode.into());
         }
         let base = self.smbase;
+        let rip64 = env.mem_read(base + save::RIP64, Width::B8);
+        for index in 0..16 {
+            self.gpr[index] = env.mem_read(base + save::GPR64 + 8 * index as u64, Width::B8);
+        }
         let mut get = |offset: u64| env.mem_read(base + offset, Width::B4);
-        for index in 0..8 {
-            self.gpr[index] = get(save::GENERAL + 4 * index as u64);
+        self.efer = get(save::EFER);
+        if self.efer & crate::cpu::EFER_LME == 0 {
+            for index in 0..8 {
+                self.gpr[index] = get(save::GENERAL + 4 * index as u64);
+            }
         }
         for index in 0..6 {
             let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
+            let flags_bits = get(hidden + 8);
             self.seg[index] = Segment {
                 selector: get(save::SELECTORS + 4 * index as u64) as u16,
                 base: get(hidden),
                 limit: get(hidden + 4) as u32,
-                big: get(hidden + 8) != 0,
+                big: flags_bits & 1 != 0,
+                long: flags_bits & 2 != 0,
             };
         }
         self.gdtr = crate::Table {
@@ -431,14 +516,24 @@ impl Cpu {
             limit: get(save::IDTR + 4) as u16,
         };
         self.cr4 = get(save::CR4);
+        self.efer = get(save::EFER);
         self.smbase = get(save::SMBASE);
         self.dr[7] = get(save::DR7);
         self.dr[6] = get(save::DR6);
-        let eip = get(save::EIP);
+        let eip = if self.efer & crate::cpu::EFER_LME != 0 {
+            rip64
+        } else {
+            get(save::EIP)
+        };
         let io_eip = get(save::IO_EIP);
         self.flags = get(save::EFLAGS) as u32 | 2;
         self.cr3 = get(save::CR3);
         self.cr0 = get(save::CR0);
+        if self.cr0 & crate::cpu::CR0_PG != 0 && self.efer & crate::cpu::EFER_LME != 0 {
+            self.efer |= crate::cpu::EFER_LMA;
+        } else {
+            self.efer &= !crate::cpu::EFER_LMA;
+        }
         self.ip = if env.mem_read(base + save::IO_RESTART, Width::B2) == 0xff {
             io_eip
         } else {

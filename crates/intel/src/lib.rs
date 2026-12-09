@@ -2,7 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gm965;
 pub mod gma950;
+pub mod hda;
 pub mod i801;
 pub mod i945;
+pub mod ich;
+pub mod merom;
+pub mod spi;
 pub mod yonah;

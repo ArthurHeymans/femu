@@ -1,28 +1,32 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 
+mod thinkpad;
 mod x60;
+mod x61;
 
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
 use std::io;
+use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use femu_bus::Clock;
-use femu_intel::yonah;
+use femu_intel::ich::IchSouthbridge;
+use femu_intel::{merom, yonah};
 use femu_pc::ata::AtaDrive;
-use femu_pc::{Machine, Stop, Trace};
+use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
 use femu_smbus::Eeprom;
 use femu_x86::{Trap, seg};
 
 const USAGE: &str = "\
 usage: femu [options] <flash image>
 
-The machine is a ThinkPad X60. The image is its flash part, which ends at
-4 GiB.
+The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
+  --machine <x60|x61>      machine to emulate (default x60)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
@@ -36,7 +40,14 @@ options:
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
 
+#[derive(Clone, Copy)]
+enum Board {
+    X60,
+    X61,
+}
+
 struct Options {
+    board: Board,
     image: PathBuf,
     max_instructions: u64,
     trace: Option<PathBuf>,
@@ -62,6 +73,7 @@ fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+    let mut board = Board::X60;
     let mut image = None;
     let mut max_instructions = 100_000_000;
     let mut trace = None;
@@ -74,6 +86,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
+            "--machine" => {
+                board = match value()?.as_str() {
+                    "x60" => Board::X60,
+                    "x61" => Board::X61,
+                    other => return Err(format!("unknown machine {other} (expected x60 or x61)")),
+                };
+            }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
@@ -90,6 +109,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         }
     }
     Ok(Options {
+        board,
         image: image.ok_or("no image given")?,
         max_instructions,
         trace,
@@ -102,19 +122,16 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     })
 }
 
-fn run(options: &Options) -> Result<(), Box<dyn Error>> {
-    let flash = std::fs::read(&options.image)?;
-    let trace = if options.no_trace {
-        Trace::discard()
-    } else {
-        match &options.trace {
-            Some(path) if path == std::path::Path::new("/dev/null") => Trace::discard(),
-            Some(path) => Trace::new(Box::new(File::create(path)?)),
-            None => Trace::new(Box::new(io::stdout())),
-        }
-    };
-    let clock = Clock::new();
-    let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
+fn run_machine<C>(
+    mut chipset: C,
+    cpu: CpuModel,
+    clock: Clock,
+    trace: Trace,
+    options: &Options,
+) -> Result<(), Box<dyn Error>>
+where
+    C: Chipset + DerefMut<Target = IchSouthbridge>,
+{
     for (address, file) in &options.spd {
         let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
         if contents.is_empty() {
@@ -133,9 +150,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         chipset
             .ata_primary
-            .attach(0, AtaDrive::new(data, "FEMU X60 HDD"));
+            .attach(0, AtaDrive::new(data, "FEMU HDD"));
     }
-    let mut machine = Machine::new(chipset, yonah::t2400(), clock, trace);
+    let mut machine = Machine::new(chipset, cpu, clock, trace);
     let mut recent = VecDeque::with_capacity(64);
 
     // `None` is the instruction limit.
@@ -206,6 +223,30 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn run(options: &Options) -> Result<(), Box<dyn Error>> {
+    let flash = std::fs::read(&options.image)?;
+    let trace = if options.no_trace {
+        Trace::discard()
+    } else {
+        match &options.trace {
+            Some(path) if path == std::path::Path::new("/dev/null") => Trace::discard(),
+            Some(path) => Trace::new(Box::new(File::create(path)?)),
+            None => Trace::new(Box::new(io::stdout())),
+        }
+    };
+    let clock = Clock::new();
+    match options.board {
+        Board::X60 => {
+            let chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            run_machine(chipset, yonah::t2400(), clock, trace, options)
+        }
+        Board::X61 => {
+            let chipset = x61::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            run_machine(chipset, merom::t7300(), clock, trace, options)
+        }
+    }
 }
 
 fn main() -> ExitCode {

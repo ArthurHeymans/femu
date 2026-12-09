@@ -20,6 +20,7 @@ pub mod msr;
 pub mod pic;
 pub mod pit;
 pub mod superio;
+pub mod tpm;
 mod trace;
 pub mod uart;
 

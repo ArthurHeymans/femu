@@ -36,6 +36,14 @@ pub trait Slave {
     fn write_word_data(&mut self, _command: u8, _value: u16) -> bool {
         false
     }
+
+    fn read_block_data(&mut self, _command: u8) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn write_block_data(&mut self, _command: u8, _data: &[u8]) -> bool {
+        false
+    }
 }
 
 /// One bus segment, by 7-bit address.
@@ -95,6 +103,24 @@ impl Slave for Eeprom {
         self.send_byte(command);
         self.data[self.pointer] = value;
         self.advance();
+        true
+    }
+
+    fn read_block_data(&mut self, command: u8) -> Option<Vec<u8>> {
+        let start = usize::from(command);
+        if start >= self.data.len() {
+            return None;
+        }
+        let len = (self.data.len() - start).min(32);
+        Some(self.data[start..start + len].to_vec())
+    }
+
+    fn write_block_data(&mut self, command: u8, data: &[u8]) -> bool {
+        let start = usize::from(command);
+        for (i, &byte) in data.iter().enumerate() {
+            let idx = (start + i) % self.data.len();
+            self.data[idx] = byte;
+        }
         true
     }
 }
