@@ -92,7 +92,10 @@ impl AtaDrive {
         put_str(&mut buf, 23, 4, "1.0"); // firmware revision
         put_str(&mut buf, 27, 20, &self.model);
         put(&mut buf, 47, 0x8001); // max 1 sector per DRQ in multiple mode
-        put(&mut buf, 49, 0x0300); // LBA and DMA supported
+        put(&mut buf, 48, 0x0001); // 32-bit I/O supported
+        put(&mut buf, 49, 0x0b00); // IORDY, LBA, and DMA supported
+        put(&mut buf, 51, 0x0200); // PIO data transfer cycle timing mode 2
+        put(&mut buf, 52, 0x0200); // DMA data transfer cycle timing mode 2
         put(&mut buf, 53, 0x0007); // words 54-58, 64-70, 88 valid
         put(&mut buf, 54, self.cylinders());
         put(&mut buf, 55, self.heads);
@@ -103,9 +106,15 @@ impl AtaDrive {
         .min(lba28);
         put(&mut buf, 57, chs_cap as u16);
         put(&mut buf, 58, (chs_cap >> 16) as u16);
+        put(&mut buf, 59, 0x0101); // multiple sector setting valid, 1 sector
         put(&mut buf, 60, lba28 as u16);
         put(&mut buf, 61, (lba28 >> 16) as u16);
+        put(&mut buf, 63, 0x0407); // MWDMA modes 0..2, mode 2 active
         put(&mut buf, 64, 0x0003); // PIO modes 3 & 4
+        put(&mut buf, 65, 120); // min MWDMA cycle time (ns)
+        put(&mut buf, 66, 120); // recommended MWDMA cycle time (ns)
+        put(&mut buf, 67, 120); // min PIO cycle time without IORDY (ns)
+        put(&mut buf, 68, 120); // min PIO cycle time with IORDY (ns)
         put(&mut buf, 80, 0x007e); // ATA-1 through ATA-6
         put(&mut buf, 82, 0x0000);
         put(&mut buf, 83, 0x4400); // LBA48 supported (bit 10) + bit 14 required
@@ -113,6 +122,7 @@ impl AtaDrive {
         put(&mut buf, 86, 0x0400); // LBA48 enabled
         put(&mut buf, 87, 0x4000);
         put(&mut buf, 88, 0x203f); // UDMA modes 0..5, mode 5 active
+        put(&mut buf, 93, 0x6001); // hardware reset result: 80-conductor cable, master passed
         put(&mut buf, 100, sectors as u16);
         put(&mut buf, 101, (sectors >> 16) as u16);
         put(&mut buf, 102, (sectors >> 32) as u16);
@@ -387,8 +397,13 @@ impl AtaChannel {
                 self.status = ST_DRDY | ST_DSC;
                 self.raise_irq();
             }
-            // READ VERIFY / SET MULTIPLE / SET FEATURES / FLUSH / STANDBY / IDLE / RECALIBRATE
-            0x10..=0x1f | 0x40..=0x42 | 0xc6 | 0xe0..=0xe3 | 0xe5 | 0xe7 | 0xea | 0xef => {
+            // DEVICE RESET
+            0x08 => {
+                self.soft_reset();
+                self.raise_irq();
+            }
+            // READ VERIFY / SET MULTIPLE / SET FEATURES / FLUSH / STANDBY / IDLE / RECALIBRATE / SECURITY FREEZE LOCK
+            0x10..=0x1f | 0x40..=0x42 | 0xc6 | 0xe0..=0xe3 | 0xe5 | 0xe7 | 0xea | 0xef | 0xf5 => {
                 self.error = 0;
                 self.status = ST_DRDY | ST_DSC;
                 self.raise_irq();

@@ -331,6 +331,7 @@ pub struct I945Ich7 {
     pub i8042: I8042,
     pub ata_primary: AtaChannel,
     pub ata_secondary: AtaChannel,
+    bmide: Latch<16>,
     pub ec: AcpiEc,
     pub ioapic: IoApic,
     epbar: Latch<0x1000>,
@@ -415,6 +416,7 @@ impl I945Ich7 {
             i8042: I8042::new(interrupts[1].clone()),
             ata_primary: AtaChannel::new(interrupts[14].clone()),
             ata_secondary: AtaChannel::new(interrupts[15].clone()),
+            bmide: Latch::default(),
             pic: Pic::new(interrupts),
             cmos: Cmos::default(),
             ec: AcpiEc::default(),
@@ -435,6 +437,16 @@ impl I945Ich7 {
         chipset.host.reset();
         chipset.lpc.reset();
         chipset.mchbar.reset();
+        if let Some(smbus) = chipset.functions.get_mut(&SMBUS) {
+            smbus.header.set_io_bar(4, 32);
+        }
+        if let Some(sata) = chipset.functions.get_mut(&SATA) {
+            sata.header.set_io_bar(0, 8);
+            sata.header.set_io_bar(1, 4);
+            sata.header.set_io_bar(2, 8);
+            sata.header.set_io_bar(3, 4);
+            sata.header.set_io_bar(4, 16);
+        }
         chipset
     }
 
@@ -448,10 +460,13 @@ impl I945Ich7 {
             LPC => &mut self.lpc,
             _ => match self.functions.get_mut(&bdf) {
                 Some(function) => {
-                    // ICH7-M SATA PCS (0x92): bits 7:4 report port-present status.
+                    // ICH7-M SATA PCS (0x92): bits 7:4 report port-present status
+                    // (P0P/P1P = primary master/slave, P2P/P3P = secondary master/slave).
                     if bdf == SATA && (0x90..=0x93).contains(&register) {
                         let present = u64::from(self.ata_primary.has_drive(0)) << 4
-                            | u64::from(self.ata_primary.has_drive(1)) << 5;
+                            | u64::from(self.ata_primary.has_drive(1)) << 5
+                            | u64::from(self.ata_secondary.has_drive(0)) << 6
+                            | u64::from(self.ata_secondary.has_drive(1)) << 7;
                         let pcs = function.specific.read(0x52, Width::B1) & 0x0f;
                         function.specific.write(0x52, Width::B1, pcs | present);
                     }
@@ -817,13 +832,15 @@ impl Chipset for I945Ich7 {
 
         let port64 = u64::from(port);
         let pmbase = u64::from(self.lpc.pmbase.get() & 0xff80);
-        if self.lpc.acpi_cntl.get() & 0x80 != 0
+        if pmbase != 0
+            && self.lpc.acpi_cntl.get() & 0x80 != 0
             && let Some(offset) = within(port64, pmbase, 0x80)
         {
             return Some(Hit::new(&mut self.power_management, offset, "pm"));
         }
         let gpiobase = u64::from(self.lpc.gpiobase.get() & 0xffc0);
-        if self.lpc.gpio_cntl.get() & 0x10 != 0
+        if gpiobase != 0
+            && self.lpc.gpio_cntl.get() & 0x10 != 0
             && let Some(offset) = within(port64, gpiobase, 0x40)
         {
             return Some(Hit::new(&mut self.gpio, offset, "gpio"));
@@ -849,6 +866,42 @@ impl Chipset for I945Ich7 {
                 && let Some(offset) = within(port64, base, 8)
             {
                 return Some(Hit::new(&mut self.gma, gma950::IO_INDEX + offset, "gma950"));
+            }
+        }
+
+        // SATA/IDE (00:1f.2) native I/O BARs 0..4 (command/control + BMIDE).
+        if let Some(sata) = self.functions.get(&SATA)
+            && sata.header.command.get() & 1 != 0
+        {
+            let b0 = u64::from(sata.header.bar[0].get() & 0xfff8);
+            if b0 != 0
+                && let Some(offset) = within(port64, b0, 8)
+            {
+                return Some(Hit::new(&mut self.ata_primary, offset, "ata0"));
+            }
+            let b1 = u64::from(sata.header.bar[1].get() & 0xfffc);
+            if b1 != 0 && port64 == b1 + 2 {
+                return Some(Hit::new(&mut self.ata_primary, ata::CONTROL_OFFSET, "ata0"));
+            }
+            let b2 = u64::from(sata.header.bar[2].get() & 0xfff8);
+            if b2 != 0
+                && let Some(offset) = within(port64, b2, 8)
+            {
+                return Some(Hit::new(&mut self.ata_secondary, offset, "ata1"));
+            }
+            let b3 = u64::from(sata.header.bar[3].get() & 0xfffc);
+            if b3 != 0 && port64 == b3 + 2 {
+                return Some(Hit::new(
+                    &mut self.ata_secondary,
+                    ata::CONTROL_OFFSET,
+                    "ata1",
+                ));
+            }
+            let b4 = u64::from(sata.header.bar[4].get() & 0xfff0);
+            if b4 != 0
+                && let Some(offset) = within(port64, b4, 16)
+            {
+                return Some(Hit::new(&mut self.bmide, offset, "bmide"));
             }
         }
 

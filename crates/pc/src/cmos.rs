@@ -34,6 +34,13 @@ impl Default for Cmos {
     }
 }
 
+impl Cmos {
+    /// Initializes CMOS RAM from a 256-byte image (e.g. board factory defaults).
+    pub fn load(&mut self, image: &[u8; 256]) {
+        self.ram = *image;
+    }
+}
+
 impl Device for Cmos {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         match offset {

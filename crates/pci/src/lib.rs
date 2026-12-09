@@ -78,9 +78,65 @@ pub struct Identity {
     pub header_type: u8,
 }
 
+/// Six 32-bit PCI base address registers with optional power-of-two sizing.
+pub struct Bars {
+    regs: [Reg<u32>; 6],
+    mask: [u32; 6],
+    flags: [u32; 6],
+}
+
+impl Default for Bars {
+    fn default() -> Self {
+        Self {
+            regs: Default::default(),
+            mask: [0xffff_ffff; 6],
+            flags: [0; 6],
+        }
+    }
+}
+
+impl std::ops::Deref for Bars {
+    type Target = [Reg<u32>; 6];
+
+    fn deref(&self) -> &Self::Target {
+        &self.regs
+    }
+}
+
+impl Device for Bars {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let index = (offset / 4) as usize;
+        let shift = (offset % 4) * 8;
+        let val = self.regs.get(index).map_or(0, |r| r.get());
+        (u64::from(val) >> shift) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let index = (offset / 4) as usize;
+        let Some(reg) = self.regs.get_mut(index) else {
+            return;
+        };
+        let shift = (offset % 4) * 8;
+        let byte_mask = (width.mask() as u32) << shift;
+        let merged = (reg.get() & !byte_mask) | (((value as u32) << shift) & byte_mask);
+        reg.set((merged & self.mask[index]) | self.flags[index]);
+    }
+
+    fn reset(&mut self) {
+        for i in 0..6 {
+            self.regs[i].set(self.flags[i]);
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("bar[{}]", offset / 4))
+    }
+}
+
 /// The first 64 bytes of a type 0 configuration space.
 ///
-/// Base address registers are plain storage: sizing a BAR is not modelled.
+/// Base address registers default to plain storage; call [`Header::set_io_bar`]
+/// or [`Header::set_mmio_bar`] to enable standard PCI BAR sizing.
 #[derive(Device, Default)]
 pub struct Header {
     #[reg(0x00, ro, reset = self.identity.vendor)]
@@ -99,8 +155,8 @@ pub struct Header {
     pub latency_timer: Reg<u8>,
     #[reg(0x0e, ro, reset = self.identity.header_type)]
     pub header_type: Reg<u8>,
-    #[reg(0x10)]
-    pub bar: [Reg<u32>; 6],
+    #[block(0x10, len = 0x18)]
+    pub bar: Bars,
     #[reg(0x2c)]
     pub subsystem: Reg<u32>,
     #[reg(0x3c)]
@@ -119,6 +175,22 @@ impl Header {
         };
         header.reset();
         header
+    }
+
+    /// Configures `bar[index]` as a standard PCI I/O BAR of power-of-two `size`.
+    pub fn set_io_bar(&mut self, index: usize, size: u32) {
+        debug_assert!(size.is_power_of_two() && size >= 4);
+        self.bar.mask[index] = !(size - 1);
+        self.bar.flags[index] = 1;
+        self.bar.regs[index].set(1);
+    }
+
+    /// Configures `bar[index]` as a 32-bit PCI MMIO BAR of power-of-two `size`.
+    pub fn set_mmio_bar(&mut self, index: usize, size: u32) {
+        debug_assert!(size.is_power_of_two() && size >= 16);
+        self.bar.mask[index] = !(size - 1);
+        self.bar.flags[index] = 0;
+        self.bar.regs[index].set(0);
     }
 }
 
@@ -206,5 +278,24 @@ mod tests {
         function.write(0xf0, Width::B4, 0xfed1_c001);
         assert_eq!(function.read(0xf0, Width::B4), 0xfed1_c001);
         assert_eq!(function.name(0x04).as_deref(), Some("header.command"));
+    }
+
+    #[test]
+    fn bar_sizing_masks_low_bits_and_preserves_type_flags() {
+        let mut function = Function::new(Identity::default());
+        function.header.set_io_bar(4, 32);
+        function.header.set_mmio_bar(5, 0x400);
+
+        // Sizing probes (write all-ones) report alignment mask + type flag.
+        function.write(0x20, Width::B4, 0xffff_ffff);
+        assert_eq!(function.read(0x20, Width::B4), 0xffff_ffe1);
+        function.write(0x24, Width::B4, 0xffff_ffff);
+        assert_eq!(function.read(0x24, Width::B4), 0xffff_fc00);
+
+        // Programming bases preserves alignment and I/O space bit.
+        function.write(0x20, Width::B4, 0x1100);
+        assert_eq!(function.read(0x20, Width::B4), 0x1101);
+        function.write(0x24, Width::B4, 0xfe00_0400);
+        assert_eq!(function.read(0x24, Width::B4), 0xfe00_0400);
     }
 }
