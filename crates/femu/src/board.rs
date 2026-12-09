@@ -7,8 +7,10 @@ use std::io;
 use femu_bus::Width;
 use femu_x86::Env;
 
+use crate::car::{self, CacheAsRam};
 use crate::trace::Trace;
-use femu_intel::i945::I945Ich7;
+use femu_intel::i945::{Hit, I945Ich7};
+use femu_intel::lapic::LocalApic;
 use femu_intel::yonah;
 
 /// Time-stamp counter ticks per instruction. A stand-in until there is a
@@ -32,7 +34,10 @@ enum Space {
 
 pub struct Board {
     chipset: I945Ich7,
+    local_apic: LocalApic,
     msrs: BTreeMap<u32, u64>,
+    cr0: u64,
+    cache: CacheAsRam,
     pub trace: Trace,
     pub instructions: u64,
     /// Set when the processor fetched code from an address nothing decodes.
@@ -45,7 +50,11 @@ impl Board {
     pub fn new(chipset: I945Ich7, trace: Trace) -> Self {
         Self {
             chipset,
+            local_apic: LocalApic::new(),
             msrs: yonah::msrs(),
+            // Caches are off after reset.
+            cr0: 0x6000_0010,
+            cache: CacheAsRam::default(),
             trace,
             instructions: 0,
             fetched_unmapped: None,
@@ -59,13 +68,60 @@ impl Board {
         }
     }
 
+    /// Re-evaluates cache-as-RAM after CR0 or a range register changed.
+    fn update_cache(&mut self) {
+        if self.cache.update(self.cr0, &self.msrs) {
+            let spans: Vec<_> = self.cache.spans().collect();
+            match spans.as_slice() {
+                [] => self.log(format_args!("CAR off")),
+                spans => {
+                    for (first, last) in spans {
+                        self.log(format_args!("CAR {first:08x}..={last:08x}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// An access to memory the cache holds because the bus cannot.
+    fn cached(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
+        let chipset = &self.chipset;
+        let mut value = write.unwrap_or(0);
+        for i in 0..width.bytes() {
+            // Bytes the bus does not supply stay all ones.
+            let backing = |base: u64, page: &mut [u8]| {
+                chipset.peek(base, page);
+            };
+            match write {
+                Some(written) => {
+                    self.cache
+                        .write(addr + i, (written >> (8 * i)) as u8, backing);
+                }
+                None => value |= u64::from(self.cache.read(addr + i, backing)) << (8 * i),
+            }
+        }
+        value & width.mask()
+    }
+
     /// One read (`write` is `None`) or write. An access nothing decodes
     /// reads all ones, as an undriven bus does.
     fn access(&mut self, space: Space, addr: u64, width: Width, write: Option<u64>) -> u64 {
-        let hit = match space {
-            Space::Memory => self.chipset.memory(addr),
-            Space::Io => self.chipset.port(addr as u16, width),
+        // The local APIC is part of the processor: IA32_APIC_BASE places and
+        // enables its page, ahead of anything the chipset decodes.
+        let apic_base = self.msrs.get(&0x1b).copied().unwrap_or(0);
+        let apic_page = (apic_base & 1 << 11 != 0)
+            .then(|| addr.checked_sub(apic_base & 0xf_ffff_f000))
+            .flatten()
+            .filter(|offset| *offset < LocalApic::LEN);
+        let hit = match (space, apic_page) {
+            (Space::Memory, Some(offset)) => Some(Hit::new(&mut self.local_apic, offset, "lapic")),
+            (Space::Memory, None) => self.chipset.memory(addr),
+            (Space::Io, _) => self.chipset.port(addr as u16, width),
         };
+        let written_back = hit.as_ref().is_some_and(|hit| !hit.rom);
+        if matches!(space, Space::Memory) && !written_back && self.cache.covers(addr) {
+            return self.cached(addr, width, write);
+        }
         let (value, target) = match hit {
             Some(hit) => {
                 let value = match write {
@@ -166,10 +222,87 @@ impl Env for Board {
             "  (unmodelled)"
         };
         self.log(format_args!("MSR write  {index:08x} <= {value:016x}{note}"));
+        if car::is_range_register(index) {
+            self.update_cache();
+        }
         Some(())
+    }
+
+    fn cr0_written(&mut self, cr0: u64) {
+        self.cr0 = cr0;
+        self.update_cache();
     }
 
     fn rdtsc(&mut self) -> u64 {
         self.instructions * TSC_PER_INSTRUCTION
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use femu_pci::Identity;
+
+    use super::*;
+
+    const CAR: u64 = 0xfef0_0000;
+
+    fn board() -> Board {
+        let flash = (0..0x2_0000u32).map(|i| i as u8).collect();
+        let chipset = I945Ich7::new(flash, Identity::default(), Identity::default(), []);
+        Board::new(chipset, Trace::new(Box::new(io::sink())))
+    }
+
+    /// The sequence firmware uses: a write-back range, ranges on, cache on.
+    fn enable(board: &mut Board, base: u64, len: u64) {
+        board.wrmsr(0x200, base | 6);
+        board.wrmsr(0x201, !(len - 1) & 0xf_ffff_f000 | 1 << 11);
+        board.wrmsr(0x2ff, 1 << 11);
+        board.cr0_written(0x0000_0011);
+    }
+
+    #[test]
+    fn a_write_back_range_over_nothing_holds_data() {
+        let mut board = board();
+        board.mem_write(CAR, Width::B4, 0x1234_5678);
+        assert_eq!(board.mem_read(CAR, Width::B4), 0xffff_ffff, "no cache yet");
+
+        enable(&mut board, CAR, 0x8_0000);
+        assert_eq!(board.mem_read(CAR + 0x10, Width::B4), 0xffff_ffff);
+        board.mem_write(CAR + 0x7_fffc, Width::B4, 0x1234_5678);
+        board.mem_write(CAR + 0xffe, Width::B4, 0xaabb_ccdd); // across two pages
+        assert_eq!(board.mem_read(CAR + 0x7_fffc, Width::B4), 0x1234_5678);
+        assert_eq!(board.mem_read(CAR + 0xffe, Width::B4), 0xaabb_ccdd);
+        // One byte past the range is still open bus.
+        board.mem_write(CAR + 0x8_0000, Width::B1, 0);
+        assert_eq!(board.mem_read(CAR + 0x8_0000, Width::B1), 0xff);
+
+        // Disabling the cache loses the contents, also once it is back on.
+        board.cr0_written(0x4000_0011);
+        assert_eq!(board.mem_read(CAR + 0x7_fffc, Width::B4), 0xffff_ffff);
+        board.cr0_written(0x0000_0011);
+        assert_eq!(board.mem_read(CAR + 0x7_fffc, Width::B4), 0xffff_ffff);
+    }
+
+    #[test]
+    fn a_write_back_range_over_flash_reads_it_and_keeps_writes() {
+        let mut board = board();
+        let top = 0xffff_f000;
+        enable(&mut board, top, 0x1000);
+        assert_eq!(board.mem_read(top + 0x123, Width::B1), 0x23);
+        board.mem_write(top + 0x123, Width::B1, 0x99);
+        assert_eq!(board.mem_read(top + 0x123, Width::B1), 0x99);
+        assert_eq!(board.mem_read(top + 0x124, Width::B1), 0x24);
+        // Flash outside the range is still read-only.
+        board.mem_write(top - 0x1000, Width::B1, 0x99);
+        assert_eq!(board.mem_read(top - 0x1000, Width::B1), 0x00);
+    }
+
+    #[test]
+    fn a_range_of_another_type_is_not_cache_as_ram() {
+        let mut board = board();
+        enable(&mut board, CAR, 0x8_0000);
+        board.wrmsr(0x200, CAR | 5); // write-protect
+        board.mem_write(CAR, Width::B1, 0x12);
+        assert_eq!(board.mem_read(CAR, Width::B1), 0xff);
     }
 }

@@ -26,6 +26,10 @@ an access nothing decodes is logged too and answered as an undriven bus would
 [f000:00009c91] IO  readb  1680 => ff  (unmapped)
 ```
 
+Cache-as-RAM is modelled: bytes written inside a write-back memory type
+range are kept while the cache is on, wherever the bus has no RAM to write
+them back to. The log notes each time that area changes (`CAR ...`).
+
 The run stops at an instruction limit, a HLT, a fault, code fetched from
 unmapped memory, or an instruction the interpreter has no semantics for.
 
@@ -63,7 +67,8 @@ a window.
 - `crates/derive`: the `Device` derive macro.
 - `crates/pci`: configuration header, generic function, mechanism #1.
 - `crates/smbus`: the bus at protocol level and a serial EEPROM.
-- `crates/intel`: 945GM/ICH7 decode, the ICH SMBus host, Yonah CPUID and MSRs.
+- `crates/intel`: 945GM/ICH7 decode, the ICH SMBus host, the local APIC
+  registers, Yonah CPUID and MSRs.
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait (memory,
   ports, CPUID, MSRs, TSC).

@@ -1,6 +1,7 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 
 mod board;
+mod car;
 mod trace;
 mod x60;
 
