@@ -326,9 +326,9 @@ mod save {
     pub const CR0: u64 = 0xfffc;
 }
 
-/// Revision 7 of the save map, with I/O restart (bit 16) and SMBASE
-/// relocation (bit 17).
-const SMM_REVISION: u64 = 0x0003_0007;
+/// Revision 2 of the legacy 32-bit save map (P6 / Pentium M / Yonah), with
+/// I/O restart (bit 16) and SMBASE relocation (bit 17).
+const SMM_REVISION: u64 = 0x0003_0002;
 
 impl Cpu {
     /// Takes a system management interrupt: saves the processor state below

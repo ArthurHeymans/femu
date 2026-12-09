@@ -219,21 +219,39 @@ pub struct Lpc {
 /// The power management I/O block at PMBASE.
 #[derive(Device)]
 pub struct PowerManagement {
-    #[block(0x00, len = 0x08)]
-    pub low: Latch<0x08>,
+    /// PM1 status (write-1-to-clear).
+    #[reg(0x00, mask = 0, w1c = 0xffff)]
+    pub pm1_sts: Reg<u16>,
+    #[block(0x02, len = 0x06)]
+    pub low: Latch<0x06>,
     /// 24-bit 3.579545 MHz ACPI power management timer (PM1_TMR).
     #[reg(0x08, ro, read = Self::read_pm_timer)]
     pub pm1_tmr: Reg<u32>,
-    #[block(0x0c, len = 0x24)]
-    pub mid: Latch<0x24>,
+    #[block(0x0c, len = 0x1c)]
+    pub mid: Latch<0x1c>,
+    /// GPE0 status (write-1-to-clear).
+    #[reg(0x28, mask = 0, w1c = 0xffff_ffff)]
+    pub gpe0_sts: Reg<u32>,
+    #[block(0x2c, len = 0x04)]
+    pub gpe0_en: Latch<0x04>,
     /// Bit 0 enables SMIs at all; bit 5 enables the one the APM control
     /// port raises.
     #[reg(0x30)]
     pub smi_en: Reg<u32>,
     #[reg(0x34, mask = 0, w1c = 0xffff_ffff)]
     pub smi_sts: Reg<u32>,
-    #[block(0x38, len = 0x48)]
-    pub high: Latch<0x48>,
+    #[reg(0x38)]
+    pub alt_gp_smi_en: Reg<u16>,
+    /// Alternate GPI SMI status (write-1-to-clear).
+    #[reg(0x3a, mask = 0, w1c = 0xffff)]
+    pub alt_gp_smi_sts: Reg<u16>,
+    #[block(0x3c, len = 0x08)]
+    pub mid_hi: Latch<0x08>,
+    /// Device activity status (write-1-to-clear).
+    #[reg(0x44, mask = 0, w1c = 0xffff)]
+    pub devact_sts: Reg<u16>,
+    #[block(0x46, len = 0x3a)]
+    pub high: Latch<0x3a>,
 
     clock: Clock,
 }
@@ -241,11 +259,18 @@ pub struct PowerManagement {
 impl PowerManagement {
     pub fn new(clock: Clock) -> Self {
         Self {
+            pm1_sts: Reg::default(),
             low: Latch::default(),
             pm1_tmr: Reg::default(),
             mid: Latch::default(),
+            gpe0_sts: Reg::default(),
+            gpe0_en: Latch::default(),
             smi_en: Reg::default(),
             smi_sts: Reg::default(),
+            alt_gp_smi_en: Reg::default(),
+            alt_gp_smi_sts: Reg::default(),
+            mid_hi: Latch::default(),
+            devact_sts: Reg::default(),
             high: Latch::default(),
             clock,
         }
