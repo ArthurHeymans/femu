@@ -132,13 +132,21 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .ports
         .map(0x15e0, 0x10, "pmh7", Pmh7::default())
         .expect("pmh7");
+    let init_h8 = |ec: &mut AcpiEc| {
+        // H8 command registers cleared by the EC once completed:
+        // 0x0b = H8_TRACKPOINT_CTRL, 0x3d = H8 command/busy (bit 7).
+        ec.set_self_clearing(0x0b);
+        ec.set_self_clearing(0x3d);
+        // 0x34 bit 4 = fan spinning OK; 0x35 bit 2 = fan check done, bit 4 = 0 (no error).
+        ec.ram[0x34] = 0x10;
+        ec.ram[0x35] = 0x04;
+        // 0x46: bit 2 = LIDS (lid open), bit 4 = HPAC (AC online).
+        ec.ram[0x46] = 0x14;
+        // 0x78..0x7f: thermal sensors in degrees C.
+        ec.ram[0x78..0x80].fill(40);
+    };
     let mut h8_ec2 = AcpiEc::default();
-    // H8 command registers cleared by the EC once completed:
-    // 0x0b = H8_TRACKPOINT_CTRL, 0x3d = H8 command/busy (bit 7).
-    h8_ec2.set_self_clearing(0x0b);
-    h8_ec2.set_self_clearing(0x3d);
-    // H8 status reg 0x46: bit 2 = LIDS (lid open), bit 4 = HPAC (AC online).
-    h8_ec2.ram[0x46] = 0x14;
+    init_h8(&mut h8_ec2);
     chipset
         .ports
         .map(0x1600, 5, "h8_ec2", h8_ec2)
@@ -157,9 +165,7 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .expect("h8_io");
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     chipset.ec.set_output(0x55);
-    chipset.ec.set_self_clearing(0x0b);
-    chipset.ec.set_self_clearing(0x3d);
-    chipset.ec.ram[0x46] = 0x14;
+    init_h8(&mut chipset.ec);
     // Atmel AT24RF08C / ThinkPad security EEPROM: 4x256B data banks (0x54..0x57)
     // plus 4 control banks (0x5c..0x5f), also mirrored in the H8-gated LPC MMIO
     // window at 0xFFD0_0000. Banks 0x54 ("SER#") and 0x56 ("CON#") need valid
