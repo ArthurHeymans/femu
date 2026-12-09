@@ -54,3 +54,42 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .expect("nothing else is mapped yet");
     chipset
 }
+
+#[cfg(test)]
+mod tests {
+    use femu_bus::{Device, Width};
+
+    use super::*;
+
+    /// What Linux uses on a real X60 for the functions it drives with a
+    /// legacy interrupt (the others use MSI): its `/proc/interrupts`.
+    const REAL_MACHINE: &[((u8, u8), u8)] = &[
+        ((0x1d, 0), 16),
+        ((0x1d, 1), 17),
+        ((0x1d, 2), 18),
+        ((0x1d, 3), 19),
+        ((0x1d, 7), 19),
+        ((0x1f, 3), 23),
+    ];
+
+    /// The root complex routing fstart programs, checked against what the
+    /// operating system is told on the real machine.
+    #[test]
+    fn fstart_routing_matches_the_interrupts_linux_uses() {
+        let mut chipset = chipset(vec![0; 0x1000], Clock::new(), Box::new(std::io::sink()));
+        for (offset, width, value) in [
+            (0x3100, Width::B4, 0x0000_1230), // D31IP
+            (0x3140, Width::B2, 0x1007),      // D31IR
+            (0x3108, Width::B4, 0x4000_4321), // D29IP
+            (0x3144, Width::B2, 0x3210),      // D29IR
+        ] {
+            chipset.rcba.write(offset, width, value);
+        }
+        let routes = chipset.interrupt_routes();
+        for ((device, function), gsi) in REAL_MACHINE {
+            let bdf = Bdf::new(0, *device, *function);
+            let route = routes.iter().find(|route| route.function == bdf);
+            assert_eq!(route.map(|route| route.gsi), Some(*gsi), "{bdf}");
+        }
+    }
+}

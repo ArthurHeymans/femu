@@ -11,7 +11,7 @@ use femu_pc::Chipset;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
-use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity};
+use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity, Route};
 
 use crate::i801::Smbus;
 
@@ -158,7 +158,7 @@ pub struct I945Ich7 {
     pub ioapic: IoApic,
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
-    rcba: Latch<0x4000>,
+    pub rcba: Latch<0x4000>,
     pub power_management: PowerManagement,
     pub apm: Apm,
     smi: bool,
@@ -260,6 +260,45 @@ impl I945Ich7 {
         let legacy = len.min(LEGACY_FLASH);
         within(addr, GIB4 - len, len)
             .or_else(|| Some(within(addr, (1 << 20) - legacy, legacy)? + len - legacy))
+    }
+
+    /// Where the interrupt pins of the southbridge's own functions go in
+    /// APIC mode, as the root complex registers are programmed now.
+    ///
+    /// Each device has a register naming the pin of every function (DxxIP)
+    /// and one naming the PIRQ each pin drives (DxxIR); PIRQA to PIRQH are
+    /// I/O APIC inputs 16 to 23. Functions behind bridges and the graphics
+    /// device are not covered.
+    pub fn interrupt_routes(&mut self) -> Vec<Route> {
+        /// Device, and the offsets of its DxxIP and DxxIR in RCBA.
+        const DEVICES: [(u8, u64, u64); 5] = [
+            (27, 0x3110, 0x3148),
+            (28, 0x310c, 0x3146),
+            (29, 0x3108, 0x3144),
+            (30, 0x3104, 0x3142),
+            (31, 0x3100, 0x3140),
+        ];
+        let mut routes = Vec::new();
+        for (device, pins, pirqs) in DEVICES {
+            let pins = self.rcba.read(pins, Width::B4);
+            let pirqs = self.rcba.read(pirqs, Width::B2);
+            for function in 0..8 {
+                let bdf = Bdf::new(0, device, function);
+                // A pin field is 0 for none, 1 to 4 for INTA# to INTD#.
+                let Some(pin) = (pins >> (4 * function) & 0xf).checked_sub(1) else {
+                    continue;
+                };
+                if pin < 4 && self.functions.contains_key(&bdf) {
+                    let pirq = pirqs >> (4 * pin) & 7;
+                    routes.push(Route {
+                        function: bdf,
+                        pin: pin as u8,
+                        gsi: 16 + pirq as u8,
+                    });
+                }
+            }
+        }
+        routes
     }
 
     /// How much RAM the memory controller decodes: up to the highest rank

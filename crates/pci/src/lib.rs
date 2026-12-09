@@ -31,6 +31,23 @@ impl fmt::Display for Bdf {
     }
 }
 
+/// Where the interrupt pin of one function ends up: the global system
+/// interrupt an operating system has to be told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Route {
+    pub function: Bdf,
+    /// 0 is INTA#.
+    pub pin: u8,
+    pub gsi: u8,
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pin = char::from(b'A' + self.pin);
+        write!(f, "{} INT{pin}# -> GSI {}", self.function, self.gsi)
+    }
+}
+
 /// What a function reports about itself and never changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Identity {

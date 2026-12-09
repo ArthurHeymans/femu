@@ -27,13 +27,16 @@ options:
                            the serial console always goes to stderr
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
-  --instructions           also log every instruction executed";
+  --instructions           also log every instruction executed
+  --routes                 after the run, print where the chipset routes the
+                           interrupt pins of its functions";
 
 struct Options {
     image: PathBuf,
     max_instructions: u64,
     trace: Option<PathBuf>,
     instructions: bool,
+    routes: bool,
     /// SMBus address and contents of each SPD EEPROM.
     spd: Vec<(u8, PathBuf)>,
 }
@@ -54,6 +57,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut trace = None;
     let mut instructions = false;
     let mut spd = Vec::new();
+    let mut routes = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -62,6 +66,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--trace" => trace = Some(PathBuf::from(value()?)),
             "--instructions" => instructions = true,
+            "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
@@ -73,6 +78,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         max_instructions,
         trace,
         instructions,
+        routes,
         spd,
     })
 }
@@ -138,6 +144,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     eprintln!("last instructions: {}", path.join(" "));
     eprintln!("next: {}", machine.disassemble());
     eprintln!("{}", machine.cpus[0]);
+    if options.routes {
+        for route in machine.system.chipset.interrupt_routes() {
+            eprintln!("route: {route}");
+        }
+    }
     Ok(())
 }
 
