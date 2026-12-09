@@ -1,7 +1,8 @@
 //! Lenovo ThinkPad X60: a 945GM and ICH7-M with a Yonah processor.
 
-use femu_bus::{Clock, Device, Width};
+use femu_bus::{Clock, Device, Latch, Width};
 use femu_intel::i945::I945Ich7;
+use femu_pc::ec::AcpiEc;
 use femu_pc::superio::SuperIo;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
@@ -132,12 +133,20 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .expect("pmh7");
     chipset
         .ports
+        .map(0x1600, 5, "h8_ec2", AcpiEc::default())
+        .expect("h8_ec2");
+    chipset
+        .ports
         .map(0x164c, 1, "sio_pm", SioPm(0))
         .expect("sio_pm");
     chipset
         .ports
         .map(0x164e, SuperIo::LEN, "h8_sio", SuperIo::new(0x10, 0x01))
         .expect("h8_sio");
+    chipset
+        .ports
+        .map(0x1650, 0x10, "h8_io", Latch::<0x10>::default())
+        .expect("h8_io");
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     chipset.ec.set_output(0x55);
     chipset

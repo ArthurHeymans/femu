@@ -759,6 +759,18 @@ impl Chipset for I945Ich7 {
             }
         }
 
+        // Integrated graphics (00:02.0) BAR 1: 8-byte I/O index/data window.
+        if let Some(igd) = self.functions.get(&IGD)
+            && igd.header.command.get() & 1 != 0
+        {
+            let base = u64::from(igd.header.bar[1].get() & 0xfff8);
+            if base != 0
+                && let Some(offset) = within(port64, base, 8)
+            {
+                return Some(Hit::new(&mut self.gma, gma950::IO_INDEX + offset, "gma950"));
+            }
+        }
+
         // The legacy devices inside the southbridge.
         let offset = port64 & 1;
         match port {

@@ -307,8 +307,15 @@ impl Cpu {
         let carry = self.flags & CF != 0;
         match instr.mnemonic() {
             // One instruction at a time and no store buffer: every access is
-            // already ordered.
-            M::Nop | M::Pause | M::Wait | M::Mfence | M::Lfence | M::Sfence => {}
+            // already ordered. MONITOR/MWAIT may wake spuriously.
+            M::Nop
+            | M::Pause
+            | M::Wait
+            | M::Mfence
+            | M::Lfence
+            | M::Sfence
+            | M::Monitor
+            | M::Mwait => {}
             M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // Between MMX/XMM registers, general registers and memory. The
@@ -392,6 +399,14 @@ impl Cpu {
                 }
             }
             M::Emms => {}
+            M::Fninit => {
+                self.fpu_cw = 0x037f;
+                self.fpu_sw = 0;
+            }
+            M::Fnclex => self.fpu_sw &= !0x80ff,
+            M::Fnstsw => self.write(env, instr, 0, u64::from(self.fpu_sw))?,
+            M::Fnstcw => self.write(env, instr, 0, u64::from(self.fpu_cw))?,
+            M::Fldcw => self.fpu_cw = self.read(env, instr, 0)? as u16,
             M::Movzx => {
                 let value = self.read(env, instr, 1)?;
                 self.write(env, instr, 0, value)?;

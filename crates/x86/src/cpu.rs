@@ -142,6 +142,9 @@ pub struct Cpu {
     pub mm: [u64; 8],
     /// The XMM registers, also used by pre-RAM firmware as a register stack.
     pub xmm: [u128; 8],
+    /// x87 FPU control and status words (for POST FPU detection).
+    pub fpu_cw: u16,
+    pub fpu_sw: u16,
     /// In system management mode, between an SMI and RSM.
     pub smm: bool,
     /// Where an SMI saves state and starts the handler. RESET sets it; INIT
@@ -183,6 +186,8 @@ impl Cpu {
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
             mm: [0; 8],
             xmm: [0; 8],
+            fpu_cw: 0x037f,
+            fpu_sw: 0,
             smm: false,
             smbase: 0x3_0000,
             halted: false,

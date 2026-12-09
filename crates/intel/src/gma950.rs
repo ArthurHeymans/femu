@@ -8,12 +8,16 @@ use femu_bus::{Device, Width};
 
 /// Display MMIO BAR 0 size on 945GM (512 KiB).
 pub const MMIO_LEN: u64 = 0x8_0000;
+/// Virtual offsets used by I945Ich7::port() for 00:02.0 BAR 1 (IOBAR index/data).
+pub const IO_INDEX: u64 = MMIO_LEN;
+pub const IO_DATA: u64 = MMIO_LEN + 4;
 
 const GMBUS0: u64 = 0x5100;
 const GMBUS1: u64 = 0x5104;
 const GMBUS2: u64 = 0x5108;
 const GMBUS3: u64 = 0x510c;
 
+const ADPA_HOTPLUG: u64 = 0x61110;
 const PP_STATUS: u64 = 0x61200;
 const PP_CONTROL: u64 = 0x61204;
 const PIPEACONF: u64 = 0x70008;
@@ -81,6 +85,7 @@ pub fn x60_lvds_edid() -> [u8; 128] {
 pub struct Gma950 {
     regs: BTreeMap<u64, u32>,
     edid: [u8; 128],
+    io_index: u32,
     gmbus0: u32,
     gmbus1: u32,
     gmbus2: u32,
@@ -100,6 +105,7 @@ impl Gma950 {
         Self {
             regs: BTreeMap::new(),
             edid,
+            io_index: 0,
             gmbus0: 0,
             gmbus1: 0,
             gmbus2: 0,
@@ -202,6 +208,10 @@ impl Gma950 {
                 // First data byte on a write cycle sets the EDID offset.
                 self.edid_pos = (value & 0xff) as usize;
             }
+            ADPA_HOTPLUG => {
+                // Force-detect bit (bit 3) self-clears once CRT detection finishes.
+                self.regs.insert(ADPA_HOTPLUG, value & !(1 << 3));
+            }
             PP_CONTROL => {
                 self.regs.insert(PP_CONTROL, value);
                 let status = if value & 1 != 0 { 1 << 31 } else { 0 };
@@ -221,12 +231,37 @@ impl Gma950 {
 
 impl Device for Gma950 {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if offset >= IO_INDEX {
+            return match offset - IO_INDEX {
+                0..4 => (u64::from(self.io_index) >> ((offset & 3) * 8)) & width.mask(),
+                4..8 => self.read(u64::from(self.io_index & 0x7_ffff) + (offset & 3), width),
+                _ => width.mask(),
+            };
+        }
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
         (u64::from(self.read32(aligned)) >> shift) & width.mask()
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if offset >= IO_INDEX {
+            match offset - IO_INDEX {
+                0..4 => {
+                    let shift = (offset & 3) * 8;
+                    let mask = width.mask() << shift;
+                    self.io_index =
+                        ((u64::from(self.io_index) & !mask) | ((value & width.mask()) << shift))
+                            as u32;
+                }
+                4..8 => self.write(
+                    u64::from(self.io_index & 0x7_ffff) + (offset & 3),
+                    width,
+                    value,
+                ),
+                _ => {}
+            }
+            return;
+        }
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
         let mask = width.mask() << shift;
@@ -236,6 +271,13 @@ impl Device for Gma950 {
     }
 
     fn name(&self, offset: u64) -> Option<String> {
+        if offset >= IO_INDEX {
+            return match offset - IO_INDEX {
+                0..4 => Some("iobar.index".into()),
+                4..8 => Some(format!("iobar.data[{:#x}]", self.io_index & 0x7_ffff)),
+                _ => None,
+            };
+        }
         match offset & !3 {
             GMBUS0 => Some("gmbus0".into()),
             GMBUS1 => Some("gmbus1".into()),
