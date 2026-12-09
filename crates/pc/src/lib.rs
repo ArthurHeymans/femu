@@ -11,16 +11,16 @@ mod car;
 pub mod ioapic;
 pub mod lapic;
 mod machine;
+pub mod msr;
 pub mod pic;
 pub mod pit;
 mod trace;
 pub mod uart;
 
-use std::collections::BTreeMap;
-
 use femu_bus::{Hit, Width};
 
 pub use machine::{Machine, Stop, System};
+pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
 pub use trace::Trace;
 
 /// Nanoseconds of machine time per instruction executed. Time only moves
@@ -75,10 +75,10 @@ pub struct CpuModel {
     /// Family, model and stepping, left in EDX at reset.
     pub signature: u32,
     pub cpuid: fn(leaf: u32, subleaf: u32) -> [u32; 4],
-    /// The model-specific registers that exist, with their reset values.
-    pub msrs: BTreeMap<u32, u64>,
-    /// Processors, each with its own local APIC. All share one set of
-    /// model-specific registers.
+    /// The model-specific registers that exist, with their scopes, write
+    /// masks, lock bits and reset values.
+    pub msrs: Vec<MsrSpec>,
+    /// Processors, each with its own local APIC and per-core MSRs.
     pub cores: usize,
     /// Time-stamp counter ticks per microsecond.
     pub tsc_mhz: u64,

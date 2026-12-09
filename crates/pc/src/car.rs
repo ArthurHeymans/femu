@@ -10,7 +10,7 @@
 //! back to (nothing decoded, or ROM). Where real RAM is decoded the cache is
 //! transparent and this is not involved.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 const PAGE: u64 = 0x1000;
 const CR0_CD: u64 = 1 << 30;
@@ -37,8 +37,7 @@ impl CacheAsRam {
     /// Recomputes the ranges from CR0 and the memory type range registers,
     /// and says whether they changed. Data outside the new ranges is gone,
     /// as it is when the cache is disabled or the range moved away.
-    pub fn update(&mut self, cr0: u64, msrs: &BTreeMap<u32, u64>) -> bool {
-        let msr = |index: u32| msrs.get(&index).copied().unwrap_or(0);
+    pub fn update(&mut self, cr0: u64, msr: impl Fn(u32) -> u64) -> bool {
         let on = cr0 & CR0_CD == 0 && msr(MTRR_DEF_TYPE) & MTRR_ENABLE != 0;
         let ranges: Vec<_> = (0x200..0x210)
             .step_by(2)

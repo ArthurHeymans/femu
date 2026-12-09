@@ -46,6 +46,10 @@ pub struct LocalApic {
     pub version: Reg<u32>,
     #[reg(0x80, mask = 0xff)]
     pub task_priority: Reg<u32>,
+    /// Writing any value signals end-of-interrupt for the highest in-service
+    /// vector.
+    #[reg(0xb0, write = Self::eoi_written)]
+    pub eoi: Reg<u32>,
     #[reg(0xd0, mask = 0xff00_0000)]
     pub logical_destination: Reg<u32>,
     #[reg(0xe0, mask = 0xf000_0000, reset = 0xffff_ffff)]
@@ -78,6 +82,10 @@ pub struct LocalApic {
 
     /// An interrupt command written and not yet carried out by the machine.
     command: Option<u32>,
+    /// Pending interrupts (IRR), 256 vectors.
+    irr: [u32; 8],
+    /// In-service interrupts (ISR), 256 vectors.
+    isr: [u32; 8],
 }
 
 impl LocalApic {
@@ -93,6 +101,48 @@ impl LocalApic {
 
     fn command_written(&mut self, _old: u32) {
         self.command = Some(self.interrupt_command.get());
+    }
+
+    fn eoi_written(&mut self, _old: u32) {
+        self.eoi.set(0);
+        if let Some(vector) = Self::highest(&self.isr) {
+            self.isr[usize::from(vector / 32)] &= !(1 << (vector % 32));
+        }
+    }
+
+    /// Latches `vector` in the interrupt request register.
+    pub fn raise(&mut self, vector: u8) {
+        if vector >= 16 {
+            self.irr[usize::from(vector / 32)] |= 1 << (vector % 32);
+        }
+    }
+
+    /// Takes the highest-priority pending vector if its priority exceeds both
+    /// TPR and the highest in-service vector, moving it from IRR to ISR.
+    pub fn next_vector(&mut self) -> Option<u8> {
+        let vector = Self::highest(&self.irr)?;
+        let priority = vector >> 4;
+        let tpr = (self.task_priority.get() as u8) >> 4;
+        let in_service = Self::highest(&self.isr).map_or(0, |v| v >> 4);
+        if priority <= tpr || priority <= in_service {
+            return None;
+        }
+        let word = usize::from(vector / 32);
+        let bit = 1 << (vector % 32);
+        self.irr[word] &= !bit;
+        self.isr[word] |= bit;
+        Some(vector)
+    }
+
+    fn highest(bits: &[u32; 8]) -> Option<u8> {
+        for word in (0..8).rev() {
+            let value = bits[word];
+            if value != 0 {
+                let bit = 31 - value.leading_zeros();
+                return Some((word as u8) * 32 + bit as u8);
+            }
+        }
+        None
     }
 
     /// The interrupt command just written, with its destination APIC ID.

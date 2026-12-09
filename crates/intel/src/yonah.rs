@@ -3,9 +3,7 @@
 //! The values were read from a Core Duo T2400 (signature 06E8h) in a
 //! ThinkPad X60.
 
-use std::collections::BTreeMap;
-
-use femu_pc::CpuModel;
+use femu_pc::{CpuModel, MsrSpec};
 
 const SIGNATURE: u32 = 0x6e8;
 
@@ -82,23 +80,25 @@ fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
 /// what a running system read back, not reset values, except that no
 /// microcode update is loaded yet (8Bh) and the memory type ranges are off.
 /// This processor has no no-eviction mode register (2E0h).
-fn msrs() -> BTreeMap<u32, u64> {
-    let mut msrs = BTreeMap::from([
-        (0x17, 0x0014_0000_d804_85ac),
-        (0x1b, 0x0000_0000_fee0_0900),
-        (0x2a, 0x0000_0000_42c8_0000),
-        (0x8b, 0),
-        (0xcd, 0x0000_0000_0000_0133),
-        (0xce, 0x2c13_0b00_3f53_8000),
-        (0xfe, 0x0000_0000_0000_0508),
-        (0x198, 0x0613_0b2c_0600_0b2c),
-        (0x199, 0x0000_0000_0000_0b2c),
-        (0x19a, 0x0000_0000_0000_0002),
-        (0x1a0, 0x0000_0003_6497_3488),
-        (0x2ff, 0),
-    ]);
-    // Eight variable ranges, per MTRRcap (FEh).
-    msrs.extend((0x200..0x210).map(|index| (index, 0)));
+fn msrs() -> Vec<MsrSpec> {
+    let mut msrs = vec![
+        MsrSpec::package_ro(0x17, 0x0014_0000_d804_85ac), // IA32_PLATFORM_ID
+        MsrSpec::rw(0x1b, 0x0000_0000_fee0_0800),         // IA32_APIC_BASE (BSP bit set on core 0)
+        MsrSpec::ro(0x2a, 0x0000_0000_42c8_0000),         // MSR_EBL_CR_POWERON
+        MsrSpec::rw(0x3a, 0).with_lock(1),                // IA32_FEATURE_CONTROL
+        MsrSpec::rw(0x79, 0),                             // IA32_BIOS_UPDT_TRIG
+        MsrSpec::rw(0x8b, 0),                             // IA32_BIOS_SIGN_ID
+        MsrSpec::package_ro(0xcd, 0x0000_0000_0000_0133), // MSR_FSB_FREQ
+        MsrSpec::package_ro(0xce, 0x2c13_0b00_3f53_8000), // MSR_PLATFORM_INFO
+        MsrSpec::ro(0xfe, 0x0000_0000_0000_0508),         // IA32_MTRRCAP
+        MsrSpec::package_ro(0x198, 0x0613_0b2c_0600_0b2c), // IA32_PERF_STATUS
+        MsrSpec::package_rw(0x199, 0x0000_0000_0000_0b2c), // IA32_PERF_CTL
+        MsrSpec::rw(0x19a, 0x0000_0000_0000_0002),        // IA32_CLOCK_MODULATION
+        MsrSpec::rw(0x1a0, 0x0000_0003_6497_3488),        // IA32_MISC_ENABLE
+        MsrSpec::rw(0x2ff, 0),                            // IA32_MTRR_DEF_TYPE
+    ];
+    // Eight variable ranges, per MTRRcap (FEh), private to each core.
+    msrs.extend((0x200..0x210).map(|index| MsrSpec::rw(index, 0)));
     msrs
 }
 
