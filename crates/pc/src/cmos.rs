@@ -1,0 +1,89 @@
+//! MC146818-compatible CMOS RAM and real-time clock at ports 70h/71h (and
+//! extended bank 72h/73h).
+
+use femu_bus::{Device, Width};
+
+pub struct Cmos {
+    index: u8,
+    ext_index: u8,
+    ram: [u8; 256],
+}
+
+impl Default for Cmos {
+    fn default() -> Self {
+        let mut ram = [0u8; 256];
+        // Status register A: 32.768 kHz time base, UIP=0.
+        ram[0x0a] = 0x26;
+        // Status register B: 24-hour mode.
+        ram[0x0b] = 0x02;
+        // Status register D: valid RAM and time (VRT=1).
+        ram[0x0d] = 0x80;
+        Self {
+            index: 0,
+            ext_index: 0,
+            ram,
+        }
+    }
+}
+
+impl Device for Cmos {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        match offset {
+            0 => u64::from(self.index),
+            1 => u64::from(self.ram[usize::from(self.index & 0x7f)]),
+            2 => u64::from(self.ext_index),
+            3 => u64::from(self.ram[0x80 | usize::from(self.ext_index & 0x7f)]),
+            _ => 0xff,
+        }
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let byte = value as u8;
+        match offset {
+            0 => self.index = byte,
+            1 => {
+                let reg = usize::from(self.index & 0x7f);
+                // Status registers C and D are read-only.
+                if reg != 0x0c && reg != 0x0d {
+                    self.ram[reg] = byte;
+                }
+            }
+            2 => self.ext_index = byte,
+            3 => self.ram[0x80 | usize::from(self.ext_index & 0x7f)] = byte,
+            _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match offset {
+            0 => Some("index".into()),
+            1 => Some(format!("reg[{:#04x}]", self.index & 0x7f)),
+            2 => Some("ext_index".into()),
+            3 => Some(format!("ext[{:#04x}]", self.ext_index & 0x7f)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmos_stores_nvram_and_keeps_vrt_read_only() {
+        let mut cmos = Cmos::default();
+        cmos.write(0, Width::B1, 0x0d);
+        assert_eq!(cmos.read(1, Width::B1), 0x80);
+        cmos.write(1, Width::B1, 0x00);
+        assert_eq!(cmos.read(1, Width::B1), 0x80);
+
+        cmos.write(0, Width::B1, 0x80 | 0x38); // NMI disable bit masked off
+        cmos.write(1, Width::B1, 0x5a);
+        cmos.write(0, Width::B1, 0x38);
+        assert_eq!(cmos.read(1, Width::B1), 0x5a);
+    }
+}

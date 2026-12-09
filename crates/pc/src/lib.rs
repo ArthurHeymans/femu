@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 mod car;
+pub mod cmos;
+pub mod i8042;
 pub mod ioapic;
 pub mod lapic;
 mod machine;

@@ -7,10 +7,12 @@
 use std::collections::BTreeMap;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Rom, Width};
-use femu_pc::{Access, Chipset};
+use femu_pc::cmos::Cmos;
+use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
+use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity, Route};
 use tock_registers::register_bitfields;
 
@@ -223,6 +225,8 @@ pub struct I945Ich7 {
     ram: Ram,
     pub pic: Pic,
     pub pit: Pit,
+    pub cmos: Cmos,
+    pub i8042: I8042,
     pub ioapic: IoApic,
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
@@ -290,6 +294,8 @@ impl I945Ich7 {
             ram: Ram::new(0),
             pit: Pit::new(clock, interrupts[0].clone()),
             pic: Pic::new(interrupts),
+            cmos: Cmos::default(),
+            i8042: I8042::default(),
             ioapic: IoApic::default(),
             epbar: Latch::default(),
             dmibar: Latch::default(),
@@ -590,7 +596,9 @@ impl Chipset for I945Ich7 {
             0x20 | 0x21 => return Some(Hit::new(&mut self.pic.master, offset, "pic master")),
             0xa0 | 0xa1 => return Some(Hit::new(&mut self.pic.slave, offset, "pic slave")),
             0x40..0x44 => return Some(Hit::new(&mut self.pit, port64 - 0x40, "pit")),
+            0x60 | 0x64 => return Some(Hit::new(&mut self.i8042, port64 - 0x60, "i8042")),
             0x61 => return Some(Hit::new(&mut self.pit, Pit::SYSTEM_CONTROL, "pit")),
+            0x70..0x74 => return Some(Hit::new(&mut self.cmos, port64 - 0x70, "cmos")),
             0xb2 | 0xb3 => return Some(Hit::new(&mut self.apm, port64 - 0xb2, "apm")),
             _ => {}
         }
