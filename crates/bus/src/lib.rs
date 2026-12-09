@@ -63,6 +63,7 @@
 //! | `mask = bits` | only these bits are writable |
 //! | `ro` | nothing is writable |
 //! | `w1c = bits` | these bits are cleared by writing a one |
+//! | `lock = expr` | while the expression, which may read `self`, is true, writes are ignored |
 //! | `read = path` | `fn(&mut self) -> T` supplies the value read |
 //! | `write = path` | `fn(&mut self, old: T)` runs after a write is stored |
 //!

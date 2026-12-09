@@ -107,6 +107,11 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
     let reset = options.value("reset")?;
     let read_hook = options.value("read")?;
     let write_hook = options.value("write")?;
+    // While the lock expression holds, writes change nothing.
+    let unlocked = match options.value("lock")? {
+        Some(lock) => quote!(!(#lock)),
+        None => quote!(true),
+    };
     options.finish()?;
 
     let writable = match (read_only, mask) {
@@ -145,8 +150,10 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
                 }
             },
             write: quote! {
+                let unlocked = #unlocked;
                 for (index, register) in self.#name.iter_mut().enumerate() {
-                    if let Some(part) = access.part(#at + index as u64 * #size, #size) {
+                    let part = access.part(#at + index as u64 * #size, #size);
+                    if let Some(part) = part.filter(|_| unlocked) {
                         let old = ::femu_bus::Register::load(register);
                         ::femu_bus::Register::store(register, part.apply(old, #writable, #w1c));
                     }
@@ -182,7 +189,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
             }
         },
         write: quote! {
-            if let Some(part) = access.part(#at, #len) {
+            if let Some(part) = access.part(#at, #len).filter(|_| #unlocked) {
                 let old = ::femu_bus::Register::load(&self.#name);
                 ::femu_bus::Register::store(&mut self.#name, part.apply(old, #writable, #w1c));
                 #after_write

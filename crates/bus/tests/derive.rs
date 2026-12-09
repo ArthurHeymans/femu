@@ -23,6 +23,11 @@ struct Timer {
     count: Reg<u32>,
     #[reg(0x10, reset = 0x11)]
     compare: [Reg<u8>; 4],
+    /// Bit 0 of `lock` freezes `guarded` and the lock itself until reset.
+    #[reg(0x18, lock = self.lock.get() & 1 != 0)]
+    guarded: Reg<u8>,
+    #[reg(0x19, lock = self.lock.get() & 1 != 0)]
+    lock: Reg<u8>,
     #[block(0x20, len = 0x10)]
     scratch: Latch<0x10>,
 
@@ -148,4 +153,17 @@ fn register_names() {
     // The nested latch names nothing, so neither does the block.
     assert_eq!(timer.name(0x24), None);
     assert_eq!(timer.name(0x0c), None);
+}
+
+#[test]
+fn a_lock_freezes_registers_until_reset() {
+    let mut timer = Timer::new();
+    timer.write(0x18, Width::B1, 0x55);
+    timer.write(0x19, Width::B1, 0x01);
+    // Neither the guarded register nor the lock bit can be changed now.
+    timer.write(0x18, Width::B2, 0x00aa);
+    assert_eq!(timer.read(0x18, Width::B2), 0x0155);
+    timer.reset();
+    timer.write(0x18, Width::B1, 0xaa);
+    assert_eq!(timer.guarded.get(), 0xaa);
 }
