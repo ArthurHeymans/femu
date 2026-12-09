@@ -273,6 +273,15 @@ impl Chipset for I945Ich7 {
         self.ich.take_smi()
     }
 
+    fn take_reset(&mut self) -> Option<femu_pc::ResetKind> {
+        self.ich.take_reset()
+    }
+
+    fn warm_reset(&mut self) {
+        self.host.reset();
+        self.ich.warm_reset();
+    }
+
     fn acknowledge_interrupt(&mut self) -> u8 {
         self.ich.acknowledge_interrupt()
     }

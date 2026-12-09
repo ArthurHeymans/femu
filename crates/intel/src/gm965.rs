@@ -233,7 +233,23 @@ impl Gm965Ich8 {
         };
         chipset.host.reset();
         chipset.mchbar.reset();
+        chipset.configure_gm965();
         chipset
+    }
+
+    fn configure_gm965(&mut self) {
+        // GM965 IGD (00:02.0) uses 64-bit BAR0 (GTTMMADR, 1 MiB), 64-bit BAR2
+        // (GMADR, 256 MiB prefetchable), BAR4 (IOBAR, 8 B), and unused BAR5.
+        if let Some(igd) = self.ich.functions.get_mut(&crate::ich::IGD) {
+            igd.header.set_mmio64_bar(0, 1024 * 1024, false);
+            igd.header.set_mmio64_bar(2, 256 * 1024 * 1024, true);
+            igd.header.set_io_bar(4, 8);
+            igd.header.set_unused_bar(5);
+        }
+        // Observed in the X61 vendor BIOS (`bioscode_7.rom`): it tests bit 3 of
+        // ICH8-M LPC `00:1f.0 +0xe4` to disable AHCI/RAID and configure 00:1f.2
+        // in native IDE mode (`MAP = 0x00`), matching our PIO `AtaChannel`.
+        self.ich.lpc.specific_6c.write(0xe4 - 0x6c, Width::B4, 0x08);
     }
 
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
@@ -251,6 +267,9 @@ impl Gm965Ich8 {
                     format!("{label} (extended)"),
                 )
             };
+        }
+        if bdf == crate::ich::IGD && (0x52..0x56).contains(&register) {
+            return Hit::new(&mut self.host, register, label).rom();
         }
         self.ich.config_southbridge(bdf, register)
     }
@@ -274,6 +293,34 @@ impl Gm965Ich8 {
         (ranks * RANK_BOUNDARY_UNIT).min(tolud)
     }
 
+    /// Total IGD stolen memory (UMA + GTT) from `GGC` (`00:00.0 +0x52`),
+    /// following `coreboot/src/northbridge/intel/gm45/memmap.c`.
+    fn gms_bytes(&mut self) -> u64 {
+        let ggc = self.host.specific_50.read(2, Width::B2);
+        // GGC.IVD (bit 1) disables internal graphics and its stolen memory.
+        if ggc & 2 != 0 {
+            return 0;
+        }
+        let gms_mb = match (ggc >> 4) & 0x7 {
+            1 => 1,
+            2 => 4,
+            3 => 8,
+            4 => 16,
+            5 => 32,
+            6 => 48,
+            7 => 64,
+            _ => 0,
+        };
+        let gtt_mb = match (ggc >> 8) & 0xf {
+            1 => 1,
+            3 | 9 => 2,
+            10 => 3,
+            11 => 4,
+            _ => 0,
+        };
+        (gms_mb + gtt_mb) << 20
+    }
+
     fn tseg_range(&mut self) -> Option<(u64, u64)> {
         let size = self.host.tseg_size();
         if size == 0 {
@@ -281,7 +328,11 @@ impl Gm965Ich8 {
         }
         let tolud = self.host.tolud_bytes();
         let bsm = self.ich.igd_bsm();
-        let top = if bsm != 0 && bsm < tolud { bsm } else { tolud };
+        let top = if bsm != 0 && bsm < tolud {
+            bsm
+        } else {
+            tolud.saturating_sub(self.gms_bytes())
+        };
         let base = top.checked_sub(size)?;
         Some((base, top))
     }
@@ -318,6 +369,17 @@ impl Chipset for Gm965Ich8 {
 
     fn take_smi(&mut self) -> bool {
         self.ich.take_smi()
+    }
+
+    fn take_reset(&mut self) -> Option<femu_pc::ResetKind> {
+        self.ich.take_reset()
+    }
+
+    fn warm_reset(&mut self) {
+        self.host.reset();
+        self.mchbar.reset();
+        self.ich.warm_reset();
+        self.configure_gm965();
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {

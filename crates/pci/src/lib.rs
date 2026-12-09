@@ -135,8 +135,10 @@ impl Device for Bars {
 
 /// The first 64 bytes of a type 0 configuration space.
 ///
-/// Base address registers default to plain storage; call [`Header::set_io_bar`]
-/// or [`Header::set_mmio_bar`] to enable standard PCI BAR sizing.
+/// For type 0 headers (`header_type & 0x7f == 0`), unconfigured BARs are
+/// hardwired to read-only zero until configured with [`Header::set_io_bar`],
+/// [`Header::set_mmio_bar`], or [`Header::set_mmio64_bar`]. Type 1 bridge
+/// headers keep plain storage in offsets `0x10..0x28` (bus numbers/windows).
 #[derive(Device, Default)]
 pub struct Header {
     #[reg(0x00, ro, reset = self.identity.vendor)]
@@ -173,6 +175,9 @@ impl Header {
             identity,
             ..Self::default()
         };
+        if identity.header_type & 0x7f == 0 {
+            header.bar.mask = [0; 6];
+        }
         header.reset();
         header
     }
@@ -183,6 +188,13 @@ impl Header {
         self.bar.mask[index] = !(size - 1);
         self.bar.flags[index] = 1;
         self.bar.regs[index].set(1);
+    }
+
+    /// Marks `index` as an unimplemented BAR (reads as zero, ignores writes).
+    pub fn set_unused_bar(&mut self, index: usize) {
+        self.bar.mask[index] = 0;
+        self.bar.flags[index] = 0;
+        self.bar.regs[index].set(0);
     }
 
     /// Configures `bar[index]` as a 32-bit PCI MMIO BAR of power-of-two `size`.
@@ -198,6 +210,16 @@ impl Header {
         self.bar.mask[index] = !(size - 1);
         self.bar.flags[index] = flags;
         self.bar.regs[index].set(flags);
+    }
+
+    /// Configures `bar[index]` and `bar[index + 1]` as a 64-bit PCI MMIO BAR.
+    pub fn set_mmio64_bar(&mut self, index: usize, size: u32, prefetchable: bool) {
+        assert!(index + 1 < 6);
+        let flags = 0x04 | if prefetchable { 0x08 } else { 0 };
+        self.set_mmio_bar_flags(index, size, flags);
+        self.bar.mask[index + 1] = 0xffff_ffff;
+        self.bar.flags[index + 1] = 0;
+        self.bar.regs[index + 1].set(0);
     }
 }
 
@@ -304,5 +326,31 @@ mod tests {
         assert_eq!(function.read(0x20, Width::B4), 0x1101);
         function.write(0x24, Width::B4, 0xfe00_0400);
         assert_eq!(function.read(0x24, Width::B4), 0xfe00_0400);
+    }
+
+    #[test]
+    fn type0_bars_default_unused_and_mmio64_sizes_both_dwords() {
+        let mut function = Function::new(Identity::default());
+        // Unconfigured type 0 BARs are hardwired read-only zero.
+        function.write(0x10, Width::B4, 0xffff_ffff);
+        assert_eq!(function.read(0x10, Width::B4), 0);
+
+        // 64-bit prefetchable BAR at index 2 (256 MiB) and non-prefetchable at 0 (1 MiB).
+        function.header.set_mmio64_bar(0, 1024 * 1024, false);
+        function.header.set_mmio64_bar(2, 256 * 1024 * 1024, true);
+        function.write(0x10, Width::B4, 0xffff_ffff);
+        function.write(0x14, Width::B4, 0xffff_ffff);
+        assert_eq!(function.read(0x10, Width::B4), 0xfff0_0004);
+        assert_eq!(function.read(0x14, Width::B4), 0xffff_ffff);
+
+        function.write(0x18, Width::B4, 0xffff_ffff);
+        function.write(0x1c, Width::B4, 0xffff_ffff);
+        assert_eq!(function.read(0x18, Width::B4), 0xf000_000c);
+        assert_eq!(function.read(0x1c, Width::B4), 0xffff_ffff);
+
+        // Explicitly clearing a BAR returns it to read-only zero.
+        function.header.set_unused_bar(0);
+        function.write(0x10, Width::B4, 0xffff_ffff);
+        assert_eq!(function.read(0x10, Width::B4), 0);
     }
 }

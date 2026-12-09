@@ -17,6 +17,7 @@ use femu_pc::pit::Pit;
 use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity, Route};
 use tock_registers::register_bitfields;
 
+use crate::ehci::Ehci;
 use crate::gma950::{self, Gma950};
 use crate::hda::Hda;
 use crate::i801::Smbus;
@@ -238,8 +239,127 @@ impl Device for Absent {
     fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
 }
 
+/// Minimal legacy VGA I/O register block (`0x3c0..0x3df`).
+///
+/// Latches CRTC (`0x3d4`/`0x3d5`), Sequencer (`0x3c4`/`0x3c5`), and Graphics
+/// Controller (`0x3ce`/`0x3cf`) indexed registers, and toggles the vertical
+/// retrace bit on Input Status 1 (`0x3da`) so VBIOS and POST video probes
+/// detect a live VGA adapter without spinning on retrace.
+pub struct VgaIo {
+    crtc_idx: u8,
+    crtc: [u8; 256],
+    seq_idx: u8,
+    seq: [u8; 256],
+    gc_idx: u8,
+    gc: [u8; 256],
+    misc: u8,
+    retrace: bool,
+}
+
+impl Default for VgaIo {
+    fn default() -> Self {
+        Self {
+            crtc_idx: 0,
+            crtc: [0; 256],
+            seq_idx: 0,
+            seq: [0; 256],
+            gc_idx: 0,
+            gc: [0; 256],
+            misc: 0,
+            retrace: false,
+        }
+    }
+}
+
+impl Device for VgaIo {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        let port = 0x3c0 + offset;
+        let val = match port {
+            0x3c4 => self.seq_idx,
+            0x3c5 => self.seq[usize::from(self.seq_idx)],
+            0x3cc => self.misc,
+            0x3ce => self.gc_idx,
+            0x3cf => self.gc[usize::from(self.gc_idx)],
+            0x3d4 => self.crtc_idx,
+            0x3d5 => self.crtc[usize::from(self.crtc_idx)],
+            0x3da => {
+                self.retrace = !self.retrace;
+                if self.retrace { 0x09 } else { 0x00 }
+            }
+            _ => 0,
+        };
+        u64::from(val)
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let port = 0x3c0 + offset;
+        let b = value as u8;
+        match port {
+            0x3c2 => self.misc = b,
+            0x3c4 => self.seq_idx = b,
+            0x3c5 => self.seq[usize::from(self.seq_idx)] = b,
+            0x3ce => self.gc_idx = b,
+            0x3cf => self.gc[usize::from(self.gc_idx)] = b,
+            0x3d4 => self.crtc_idx = b,
+            0x3d5 => self.crtc[usize::from(self.crtc_idx)] = b,
+            _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Bus Master IDE (BMIDE) 16-byte I/O block (`BAR4` of `00:1f.2`).
+///
+/// Primary status (offset `0x02`) and secondary status (offset `0x0a`) use
+/// write-1-to-clear on bits 2:1 (interrupt and DMA error).
+#[derive(Default)]
+struct Bmide {
+    regs: [u8; 16],
+}
+
+impl Bmide {
+    fn set_interrupt(&mut self, secondary: bool) {
+        self.regs[if secondary { 0x0a } else { 0x02 }] |= 0x04;
+    }
+}
+
+impl Device for Bmide {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut bytes = [0u8; 8];
+        for (i, slot) in bytes[..width.bytes() as usize].iter_mut().enumerate() {
+            if let Some(&b) = self.regs.get(offset as usize + i) {
+                *slot = b;
+            }
+        }
+        u64::from_le_bytes(bytes)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let raw = value.to_le_bytes();
+        for (i, &b) in raw[..width.bytes() as usize].iter().enumerate() {
+            let idx = offset as usize + i;
+            if let Some(slot) = self.regs.get_mut(idx) {
+                if idx == 0x02 || idx == 0x0a {
+                    let cleared = *slot & !(b & 0x06);
+                    *slot = (cleared & 0x07) | (b & 0x60);
+                } else {
+                    *slot = b;
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.regs = [0; 16];
+    }
+}
+
 /// Common Intel ICH southbridge, PCI bus, RAM/VRAM, and legacy PC peripherals.
 pub struct IchSouthbridge {
+    ich8: bool,
     pub flash: SpiFlash,
     pub spi: IchSpi,
     pub config_address: ConfigAddress,
@@ -252,12 +372,15 @@ pub struct IchSouthbridge {
     /// Legacy VGA video memory (A0000h..C0000h) when not claimed by SMRAM.
     pub vram: Ram,
     pub pic: Pic,
+    irqs: [Line; 16],
     pub pit: Pit,
     pub cmos: Cmos,
     pub i8042: I8042,
     pub ata_primary: AtaChannel,
     pub ata_secondary: AtaChannel,
-    bmide: Latch<16>,
+    ata_primary_irq: Line,
+    ata_secondary_irq: Line,
+    bmide: Bmide,
     pub ec: AcpiEc,
     pub ioapic: IoApic,
     pub rcba: Latch<0x4000>,
@@ -267,7 +390,10 @@ pub struct IchSouthbridge {
     pub gpio: Latch<0x40>,
     pub smbus: Smbus,
     pub gma: Gma950,
+    pub vga_io: VgaIo,
     pub hda: Hda,
+    pub ehci_1a: Ehci,
+    pub ehci_1d: Ehci,
     /// Devices at fixed I/O ports.
     pub ports: AddressMap,
     /// Board-specific MMIO devices (e.g. ThinkPad LPC security EEPROM).
@@ -279,18 +405,22 @@ impl IchSouthbridge {
         flash: Vec<u8>,
         lpc: Identity,
         functions: impl IntoIterator<Item = (Bdf, Identity)>,
-        ich8_spi: bool,
+        ich8: bool,
         clock: Clock,
     ) -> Self {
         let interrupts: [Line; 16] = std::array::from_fn(|_| Line::new());
+        let irqs = interrupts.clone();
+        let ata_primary_irq = Line::new();
+        let ata_secondary_irq = Line::new();
         let jedec_id = SpiFlash::default_jedec_id(flash.len());
         let flash = SpiFlash::new(flash, jedec_id);
-        let spi = if ich8_spi {
+        let spi = if ich8 {
             IchSpi::Ich8(Box::new(Ich8Spi::new(flash.clone())))
         } else {
             IchSpi::Ich7(Box::new(Ich7Spi::new(flash.clone())))
         };
         let mut sb = Self {
+            ich8,
             flash,
             spi,
             config_address: ConfigAddress::default(),
@@ -317,10 +447,13 @@ impl IchSouthbridge {
             vram: Ram::new(0x2_0000),
             pit: Pit::new(clock.clone(), interrupts[0].clone()),
             i8042: I8042::new(interrupts[1].clone()),
-            ata_primary: AtaChannel::new(interrupts[14].clone()),
-            ata_secondary: AtaChannel::new(interrupts[15].clone()),
-            bmide: Latch::default(),
+            ata_primary: AtaChannel::new(ata_primary_irq.clone()),
+            ata_secondary: AtaChannel::new(ata_secondary_irq.clone()),
+            ata_primary_irq,
+            ata_secondary_irq,
+            bmide: Bmide::default(),
             pic: Pic::new(interrupts),
+            irqs,
             cmos: Cmos::default(),
             ec: AcpiEc::default(),
             ioapic: IoApic::default(),
@@ -331,7 +464,10 @@ impl IchSouthbridge {
             gpio: Latch::default(),
             smbus: Smbus::default(),
             gma: Gma950::default(),
+            vga_io: VgaIo::default(),
             hda: Hda::default(),
+            ehci_1a: Ehci::new(4, 2),
+            ehci_1d: Ehci::new(6, 3),
             ports: AddressMap::new(),
             mmio: AddressMap::new(),
         };
@@ -378,6 +514,7 @@ impl IchSouthbridge {
             sata.header.set_io_bar(3, 4);
             sata.header.set_io_bar(4, 16);
             sata.header.set_mmio_bar(5, 2048); // ABAR (AHCI)
+            sata.header.interrupt_pin.set(2); // INTB#
         }
     }
 
@@ -412,14 +549,24 @@ impl IchSouthbridge {
             LPC => &mut self.lpc,
             _ => match self.functions.get_mut(&bdf) {
                 Some(function) => {
-                    // SATA PCS (0x92): bits 7:4 report port-present status.
+                    // SATA PCS (0x92): in non-combined IDE mode, primary master/slave map
+                    // to P0/P2 and secondary master/slave map to P1/P3 (P4/P5 stay absent).
+                    // ICH7 reports P0P..P3P in 8-bit 0x92[7:4]; ICH8 uses 16-bit 0x92..0x93
+                    // with P0P..P5P in bits 13:8 (byte 0x93[5:0]).
                     if bdf == SATA && (0x90..=0x93).contains(&register) {
-                        let present = u64::from(self.ata_primary.has_drive(0)) << 4
-                            | u64::from(self.ata_primary.has_drive(1)) << 5
-                            | u64::from(self.ata_secondary.has_drive(0)) << 6
-                            | u64::from(self.ata_secondary.has_drive(1)) << 7;
-                        let pcs = function.specific.read(0x52, Width::B1) & 0x0f;
-                        function.specific.write(0x52, Width::B1, pcs | present);
+                        let present = u64::from(self.ata_primary.has_drive(0))
+                            | u64::from(self.ata_secondary.has_drive(0)) << 1
+                            | u64::from(self.ata_primary.has_drive(1)) << 2
+                            | u64::from(self.ata_secondary.has_drive(1)) << 3;
+                        if self.ich8 {
+                            let pcs_hi = function.specific.read(0x53, Width::B1) & 0xc0;
+                            function.specific.write(0x53, Width::B1, pcs_hi | present);
+                        } else {
+                            let pcs = function.specific.read(0x52, Width::B1) & 0x0f;
+                            function
+                                .specific
+                                .write(0x52, Width::B1, pcs | (present << 4));
+                        }
                     }
                     function
                 }
@@ -626,9 +773,60 @@ impl IchSouthbridge {
 
     pub fn tick(&mut self) {
         self.pit.tick();
+        self.poll_ata_irqs();
+    }
+
+    fn sata_native_pic_irq(&mut self) -> Option<usize> {
+        // Route via RCBA D31IP.SIP (0x3100[11:8]) -> D31IR (0x3140) -> PIRQx_ROUT.
+        let sip = (self.rcba.read(0x3100, Width::B4) >> 8) & 0x0f;
+        let pin = sip.checked_sub(1).filter(|&p| p < 4).or_else(|| {
+            self.functions
+                .get(&SATA)
+                .map(|s| u64::from(s.header.interrupt_pin.get()))
+                .and_then(|p| p.checked_sub(1))
+                .filter(|&p| p < 4)
+        });
+        if let Some(pin) = pin {
+            let pirq = ((self.rcba.read(0x3140, Width::B2) >> (4 * pin)) & 7) as u8;
+            if let Some(irq) = self.pirq_pic_irq(pirq)
+                && (1..16).contains(&irq)
+            {
+                return Some(usize::from(irq));
+            }
+        }
+        self.functions
+            .get(&SATA)
+            .map(|s| usize::from(s.header.interrupt_line.get()))
+            .filter(|&line| (1..16).contains(&line))
+    }
+
+    fn forward_ata_irq(&mut self, secondary: bool) {
+        self.bmide.set_interrupt(secondary);
+        let native_mask = if secondary { 4 } else { 1 };
+        let legacy_irq = if secondary { 15 } else { 14 };
+        let is_native = self
+            .functions
+            .get(&SATA)
+            .is_some_and(|s| (s.header.revision_class.get() >> 8) & native_mask != 0);
+        let irq = if is_native {
+            self.sata_native_pic_irq().unwrap_or(legacy_irq)
+        } else {
+            legacy_irq
+        };
+        self.irqs[irq].pulse();
+    }
+
+    fn poll_ata_irqs(&mut self) {
+        if self.ata_primary_irq.take_edge() {
+            self.forward_ata_irq(false);
+        }
+        if self.ata_secondary_irq.take_edge() {
+            self.forward_ata_irq(true);
+        }
     }
 
     pub fn interrupt_pending(&mut self) -> bool {
+        self.poll_ata_irqs();
         self.pic.pending()
     }
 
@@ -644,6 +842,52 @@ impl IchSouthbridge {
             }
         }
         std::mem::take(&mut self.smi)
+    }
+
+    pub fn take_reset(&mut self) -> Option<femu_pc::ResetKind> {
+        if !self.i8042.take_reset() {
+            return None;
+        }
+        // Standard ICH RCIN# (8042 0xFE) asserts CPU-only INIT# so CMOS shutdown
+        // status (reg 0x0f != 0, e.g. 0040:0067 resume) keeps chipset state intact.
+        // When shutdown status is 0x00, ThinkPad H8 EC / BIOS Setup exit expects a
+        // full platform reset (clearing SMRAM D_LCK, PAM, and PCI BARs).
+        if self.cmos.dump()[0x0f] != 0 {
+            Some(femu_pc::ResetKind::CpuInit)
+        } else {
+            Some(femu_pc::ResetKind::Platform)
+        }
+    }
+
+    pub fn warm_reset(&mut self) {
+        self.lpc.reset();
+        for func in self.functions.values_mut() {
+            func.reset();
+        }
+        for child in self.pci_bridge_children.values_mut() {
+            child.reset();
+        }
+        self.configure_standard_bars();
+        self.pic.master.reset();
+        self.pic.slave.reset();
+        self.pit.reset();
+        self.i8042.reset();
+        self.ata_primary.reset();
+        self.ata_secondary.reset();
+        self.bmide.reset();
+        self.ioapic.reset();
+        self.ehci_1a.reset();
+        self.ehci_1d.reset();
+        self.hda.reset();
+        self.gma.reset();
+        self.vga_io.reset();
+        self.cmos.reset();
+        self.rcba.reset();
+        self.power_management.reset();
+        self.gpio.reset();
+        self.smi = false;
+        self.apm.written = false;
+        self.vram = Ram::new(0x2_0000);
     }
 
     pub fn acknowledge_interrupt(&mut self) -> u8 {
@@ -703,6 +947,22 @@ impl IchSouthbridge {
             }
         }
 
+        for (bdf, ehci, label) in [
+            (Bdf::new(0, 0x1a, 7), &mut self.ehci_1a, "ehci1a"),
+            (Bdf::new(0, 0x1d, 7), &mut self.ehci_1d, "ehci1d"),
+        ] {
+            if let Some(func) = self.functions.get(&bdf)
+                && func.header.command.get() & 2 != 0
+            {
+                let base = u64::from(func.header.bar[0].get() & !0x3ff);
+                if base != 0
+                    && let Some(offset) = within(addr, base, Ehci::LEN)
+                {
+                    return Some(Hit::new(ehci, offset, label));
+                }
+            }
+        }
+
         let (device, offset, name) = self.mmio.lookup(addr)?;
         Some(Hit::new(device, offset, name.to_owned()))
     }
@@ -738,11 +998,17 @@ impl IchSouthbridge {
         if let Some(igd) = self.functions.get(&IGD)
             && igd.header.command.get() & 1 != 0
         {
-            let base = u64::from(igd.header.bar[1].get() & 0xfff8);
-            if base != 0
-                && let Some(offset) = within(port64, base, 8)
-            {
-                return Some(Hit::new(&mut self.gma, gma950::IO_INDEX + offset, "gma950"));
+            // 945GM places IOBAR in BAR1; GM965 places IOBAR in BAR4 (BAR1 is
+            // the high dword of 64-bit GTTMMADR and must not be decoded as I/O).
+            let bar_idx = if self.ich8 { 4 } else { 1 };
+            let raw = igd.header.bar[bar_idx].get();
+            if raw & 1 != 0 {
+                let base = u64::from(raw & 0xfff8);
+                if base != 0
+                    && let Some(offset) = within(port64, base, 8)
+                {
+                    return Some(Hit::new(&mut self.gma, gma950::IO_INDEX + offset, "gma950"));
+                }
             }
         }
 
@@ -804,6 +1070,9 @@ impl IchSouthbridge {
                     "ata1",
                 ));
             }
+            0x3c0..0x3e0 => {
+                return Some(Hit::new(&mut self.vga_io, port64 - 0x3c0, "vga"));
+            }
             0x3f6 => {
                 return Some(Hit::new(&mut self.ata_primary, ata::CONTROL_OFFSET, "ata0"));
             }
@@ -812,5 +1081,103 @@ impl IchSouthbridge {
 
         let (device, offset, name) = self.ports.lookup(port64)?;
         Some(Hit::new(device, offset, name.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use femu_pc::ata::AtaDrive;
+
+    use super::*;
+
+    fn id(device: u16, class: u32) -> Identity {
+        Identity {
+            vendor: 0x8086,
+            device,
+            revision: 0,
+            class,
+            header_type: 0,
+        }
+    }
+
+    #[test]
+    fn bmide_status_is_w1c_on_interrupt_and_error_bits() {
+        let mut bmide = Bmide::default();
+        bmide.regs[0x02] = 0x01; // DMA active (RO bit 0)
+        bmide.set_interrupt(false);
+        assert_eq!(bmide.read(0x02, Width::B1), 0x05);
+
+        // Writing 0x64 clears bit 2 (W1C), preserves bit 0, and sets DMA-capable bits 6:5.
+        bmide.write(0x02, Width::B1, 0x64);
+        assert_eq!(bmide.read(0x02, Width::B1), 0x61);
+
+        bmide.set_interrupt(true);
+        assert_eq!(bmide.read(0x0a, Width::B1), 0x04);
+        bmide.write(0x0a, Width::B1, 0x04);
+        assert_eq!(bmide.read(0x0a, Width::B1), 0x00);
+    }
+
+    #[test]
+    fn sata_pcs_reports_port_present_for_ich7_and_ich8() {
+        let drive = || AtaDrive::new(vec![0; 512], "TEST");
+
+        // ICH8: 16-bit PCS at 0x92..0x93, P0P=bit 8 (pri master), P2P=bit 10 (pri slave).
+        let mut ich8 = IchSouthbridge::new(
+            vec![0; 0x1000],
+            id(0x2815, 0x06_01_00),
+            [(SATA, id(0x2828, 0x01_01_8f))],
+            true,
+            Clock::new(),
+        );
+        ich8.ata_primary.attach(0, drive());
+        ich8.ata_primary.attach(1, drive());
+        let hit = ich8.config_southbridge(SATA, 0x92);
+        assert_eq!(hit.device.read(hit.offset, Width::B2) >> 8, 0x05);
+
+        // ICH7: 8-bit PCS at 0x92, P0P=bit 4 (pri master), P1P=bit 5 (sec master).
+        let mut ich7 = IchSouthbridge::new(
+            vec![0; 0x1000],
+            id(0x27b9, 0x06_01_00),
+            [(SATA, id(0x27c4, 0x01_01_8a))],
+            false,
+            Clock::new(),
+        );
+        ich7.ata_primary.attach(0, drive());
+        ich7.ata_secondary.attach(0, drive());
+        let hit = ich7.config_southbridge(SATA, 0x92);
+        assert_eq!(hit.device.read(hit.offset, Width::B1) & 0xf0, 0x30);
+    }
+
+    #[test]
+    fn forward_ata_irq_routes_legacy_vs_native_pirq() {
+        // Legacy compatibility mode (PI=0x8a): routes to ISA IRQ 14.
+        let mut ich7 = IchSouthbridge::new(
+            vec![0; 0x1000],
+            id(0x27b9, 0x06_01_00),
+            [(SATA, id(0x27c4, 0x01_01_8a))],
+            false,
+            Clock::new(),
+        );
+        ich7.ata_primary_irq.pulse();
+        ich7.tick();
+        assert!(ich7.irqs[14].take_edge());
+        assert_eq!(ich7.bmide.read(0x02, Width::B1) & 0x04, 0x04);
+
+        // Native PCI IDE mode (PI=0x8f): routes via D31IP.SIP -> D31IR -> PIRQx_ROUT.
+        let mut ich8 = IchSouthbridge::new(
+            vec![0; 0x1000],
+            id(0x2815, 0x06_01_00),
+            [(SATA, id(0x2828, 0x01_01_8f))],
+            true,
+            Clock::new(),
+        );
+        // SIP=2 (INTB#), D31IR INTB# -> PIRQC (2), PIRQC -> PIC IRQ 11.
+        ich8.rcba.write(0x3100, Width::B4, 2 << 8);
+        ich8.rcba.write(0x3140, Width::B2, 2 << 4);
+        ich8.lpc.write(0x62, Width::B1, 11);
+        ich8.ata_primary_irq.pulse();
+        ich8.tick();
+        assert!(ich8.irqs[11].take_edge());
+        assert!(!ich8.irqs[14].take_edge());
     }
 }

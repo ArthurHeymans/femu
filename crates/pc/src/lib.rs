@@ -47,6 +47,17 @@ pub struct Access {
     pub smm: bool,
 }
 
+/// Kind of reset requested by the chipset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetKind {
+    /// CPU-only INIT# (e.g. 8042 `0xFE` with a non-zero CMOS shutdown status
+    /// for `0040:0067` resume): resets processors and leaves chipset state intact.
+    CpuInit,
+    /// Full platform reset (`PLTRST#`, e.g. `0xCF9` or ThinkPad H8 EC reboot via
+    /// `0x64 <= 0xFE` with CMOS shutdown status `0x00`): resets chipset and CPUs.
+    Platform,
+}
+
 /// What is outside the processor: the address decoder and the devices
 /// behind it.
 pub trait Chipset {
@@ -73,6 +84,15 @@ pub trait Chipset {
     fn take_smi(&mut self) -> bool {
         false
     }
+
+    /// Returns the kind of reset requested by the chipset since the last call, if any.
+    fn take_reset(&mut self) -> Option<ResetKind> {
+        None
+    }
+
+    /// Performs a warm platform reset, clearing volatile chipset registers while
+    /// preserving battery-backed state (CMOS, SMBus EEPROMs, flash, disks).
+    fn warm_reset(&mut self) {}
 
     /// The interrupt acknowledge cycle: the vector to deliver.
     fn acknowledge_interrupt(&mut self) -> u8 {

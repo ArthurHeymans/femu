@@ -36,6 +36,8 @@ options:
   --disk <file>            attach a raw disk image as primary ATA master (HDD0);
                            writes stay in memory and are not written back
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
+  --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
+  --key <hex>@<n>          inject PS/2 set-1 scancode <hex> after <n> instructions
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -60,6 +62,23 @@ struct Options {
     disk: Option<PathBuf>,
     /// Optional 256-byte CMOS NVRAM image.
     cmos: Option<PathBuf>,
+    /// Optional path to save the 256-byte CMOS NVRAM image after the run.
+    save_cmos: Option<PathBuf>,
+    /// Scheduled PS/2 set-1 scancode injections `(instruction_count, scancode)`.
+    keys: Vec<(u64, u8)>,
+}
+
+fn parse_key(arg: &str) -> Result<(u64, u8), String> {
+    let (code, at) = arg
+        .split_once('@')
+        .ok_or("--key takes <scancode>@<instruction>")?;
+    let digits = code
+        .strip_prefix("0x")
+        .or_else(|| code.strip_prefix("0X"))
+        .unwrap_or(code);
+    let scancode = u8::from_str_radix(digits, 16).map_err(|e| format!("--key {code}: {e}"))?;
+    let when = at.parse().map_err(|e| format!("--key {at}: {e}"))?;
+    Ok((when, scancode))
 }
 
 fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
@@ -82,6 +101,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut spd = Vec::new();
     let mut disk = None;
     let mut cmos = None;
+    let mut save_cmos = None;
+    let mut keys = Vec::new();
     let mut routes = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -103,6 +124,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--spd" => spd.push(parse_spd(&value()?)?),
             "--disk" => disk = Some(PathBuf::from(value()?)),
             "--cmos" => cmos = Some(PathBuf::from(value()?)),
+            "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
+            "--key" => keys.push(parse_key(&value()?)?),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -119,6 +142,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         spd,
         disk,
         cmos,
+        save_cmos,
+        keys,
     })
 }
 
@@ -154,11 +179,18 @@ where
     }
     let mut machine = Machine::new(chipset, cpu, clock, trace);
     let mut recent = VecDeque::with_capacity(64);
+    let mut keys = options.keys.clone();
+    keys.sort_by_key(|&(when, _)| when);
+    let mut next_key = 0;
 
     // `None` is the instruction limit.
     let stop = loop {
         if machine.system.instructions >= options.max_instructions {
             break None;
+        }
+        while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
+            machine.system.chipset.i8042.push_scancode(keys[next_key].1);
+            next_key += 1;
         }
         let at = (machine.cpus[0].seg[seg::CS].selector, machine.cpus[0].ip);
         if recent.len() == recent.capacity() {
@@ -174,6 +206,10 @@ where
             break Some(stop);
         }
     };
+    if let Some(path) = &options.save_cmos {
+        std::fs::write(path, machine.system.chipset.cmos.dump())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     machine.system.trace.flush()?;
 
     let reason = match stop {
@@ -198,6 +234,9 @@ where
     eprintln!("last instructions: {}", path.join(" "));
     eprintln!("next: {}", machine.disassemble());
     eprintln!("{}", machine.cpus[0]);
+    if machine.cpus.len() > 1 {
+        eprintln!("cpu1:\n{}", machine.cpus[1]);
+    }
     let vga = machine.system.chipset.vga_text();
     if !vga.is_empty() {
         eprintln!("vga text:");

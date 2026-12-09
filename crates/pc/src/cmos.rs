@@ -7,6 +7,7 @@ pub struct Cmos {
     index: u8,
     ext_index: u8,
     ram: [u8; 256],
+    uip: bool,
 }
 
 impl Default for Cmos {
@@ -30,8 +31,15 @@ impl Default for Cmos {
             index: 0,
             ext_index: 0,
             ram,
+            uip: true,
         }
     }
+}
+
+fn inc_bcd(value: u8, limit: u8) -> u8 {
+    let bin = (value >> 4) * 10 + (value & 0x0f);
+    let next = (bin + 1) % limit;
+    ((next / 10) << 4) | (next % 10)
 }
 
 impl Cmos {
@@ -39,13 +47,36 @@ impl Cmos {
     pub fn load(&mut self, image: &[u8; 256]) {
         self.ram = *image;
     }
+
+    /// Returns the current 256-byte CMOS NVRAM contents.
+    pub fn dump(&self) -> &[u8; 256] {
+        &self.ram
+    }
 }
 
 impl Device for Cmos {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         match offset {
             0 => u64::from(self.index),
-            1 => u64::from(self.ram[usize::from(self.index & 0x7f)]),
+            1 => {
+                let reg = usize::from(self.index & 0x7f);
+                if reg == 0x0a {
+                    // Lightweight RTC-alive tick: toggle UIP on each read of Status A
+                    // and advance seconds when UIP falls (unless RegB.SET freezes updates).
+                    if self.ram[0x0b] & 0x80 == 0 {
+                        self.uip = !self.uip;
+                        if !self.uip {
+                            self.ram[0x00] = if self.ram[0x0b] & 0x04 != 0 {
+                                (self.ram[0x00].wrapping_add(1)) % 60
+                            } else {
+                                inc_bcd(self.ram[0x00], 60)
+                            };
+                        }
+                    }
+                    return u64::from((self.ram[0x0a] & 0x7f) | if self.uip { 0x80 } else { 0 });
+                }
+                u64::from(self.ram[reg])
+            }
             2 => u64::from(self.ext_index),
             3 => u64::from(self.ram[0x80 | usize::from(self.ext_index & 0x7f)]),
             _ => 0xff,
@@ -102,5 +133,24 @@ mod tests {
         cmos.write(1, Width::B1, 0x5a);
         cmos.write(0, Width::B1, 0x38);
         assert_eq!(cmos.read(1, Width::B1), 0x5a);
+    }
+
+    #[test]
+    fn status_a_toggles_uip_and_wraps_bcd_seconds() {
+        let mut cmos = Cmos::default();
+        // Set seconds to BCD 59.
+        cmos.write(0, Width::B1, 0x00);
+        cmos.write(1, Width::B1, 0x59);
+
+        // First read clears UIP and wraps 59 -> 00; second read sets UIP without ticking.
+        cmos.write(0, Width::B1, 0x0a);
+        assert_eq!(cmos.read(1, Width::B1) & 0x80, 0x00);
+        cmos.write(0, Width::B1, 0x00);
+        assert_eq!(cmos.read(1, Width::B1), 0x00);
+
+        cmos.write(0, Width::B1, 0x0a);
+        assert_eq!(cmos.read(1, Width::B1) & 0x80, 0x80);
+        cmos.write(0, Width::B1, 0x00);
+        assert_eq!(cmos.read(1, Width::B1), 0x00);
     }
 }

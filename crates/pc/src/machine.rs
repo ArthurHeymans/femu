@@ -162,6 +162,11 @@ impl<C: Chipset> Machine<C> {
             }
         }
 
+        if let Some(kind) = self.system.chipset.take_reset() {
+            self.reset(kind);
+            return Ok(());
+        }
+
         let elapsed = if any_retired {
             1
         } else if any_interruptible_halt {
@@ -174,6 +179,19 @@ impl<C: Chipset> Machine<C> {
             .clock
             .advance(elapsed * NANOSECONDS_PER_INSTRUCTION);
         Ok(())
+    }
+
+    fn reset(&mut self, kind: crate::ResetKind) {
+        if kind == crate::ResetKind::Platform {
+            self.system.chipset.warm_reset();
+        }
+        for (index, cpu) in self.cpus.iter_mut().enumerate() {
+            *cpu = Cpu::reset(self.signature);
+            self.waiting[index] = index != 0;
+            self.smi[index] = false;
+            self.system.cores[index] = CoreState::new(index as u8);
+        }
+        self.system.smm = false;
     }
 
     fn step_cpu(&mut self, index: usize) -> Result<Outcome, Stop> {
