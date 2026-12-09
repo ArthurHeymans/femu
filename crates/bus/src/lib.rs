@@ -82,6 +82,7 @@ pub mod block;
 mod map;
 mod mem;
 mod reg;
+mod signal;
 
 pub use block::Latch;
 /// Implements [`Device`] for a struct from its `#[reg]` and `#[block]`
@@ -90,6 +91,7 @@ pub use femu_derive::Device;
 pub use map::{AddressMap, Overlap, Unmapped};
 pub use mem::{Ram, Rom};
 pub use reg::{Reg, Register, Word};
+pub use signal::{Clock, Hit, Line};
 
 /// The size of one bus access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

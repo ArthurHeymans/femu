@@ -21,6 +21,24 @@ impl Ram {
     pub fn new(len: usize) -> Self {
         Self(vec![0; len])
     }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Makes the memory at least `len` bytes long, keeping its contents.
+    pub fn grow(&mut self, len: usize) {
+        if len > self.0.len() {
+            // A fresh zeroed allocation costs nothing until it is touched.
+            let mut grown = vec![0; len];
+            grown[..self.0.len()].copy_from_slice(&self.0);
+            self.0 = grown;
+        }
+    }
 }
 
 impl Device for Ram {
