@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use femu_bus::Clock;
 use femu_intel::yonah;
+use femu_pc::ata::AtaDrive;
 use femu_pc::{Machine, Stop, Trace};
 use femu_smbus::Eeprom;
 use femu_x86::{Trap, seg};
@@ -27,6 +28,7 @@ options:
                            the serial console always goes to stderr
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
+  --disk <file>            attach a raw disk image as primary ATA master (HDD0)
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -39,6 +41,8 @@ struct Options {
     routes: bool,
     /// SMBus address and contents of each SPD EEPROM.
     spd: Vec<(u8, PathBuf)>,
+    /// Optional raw disk image attached as primary ATA master.
+    disk: Option<PathBuf>,
 }
 
 fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
@@ -57,6 +61,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut trace = None;
     let mut instructions = false;
     let mut spd = Vec::new();
+    let mut disk = None;
     let mut routes = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -68,6 +73,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
+            "--disk" => disk = Some(PathBuf::from(value()?)),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -80,6 +86,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         instructions,
         routes,
         spd,
+        disk,
     })
 }
 
@@ -98,6 +105,12 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             return Err(format!("{}: empty SPD image", file.display()).into());
         }
         chipset.smbus.bus.attach(*address, Eeprom::new(contents));
+    }
+    if let Some(path) = &options.disk {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        chipset
+            .ata_primary
+            .attach(0, AtaDrive::new(data, "FEMU X60 HDD"));
     }
     let mut machine = Machine::new(chipset, yonah::t2400(), clock, trace);
     let mut recent = VecDeque::with_capacity(64);

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acpi;
+pub mod ata;
 mod car;
 pub mod cmos;
 pub mod ec;

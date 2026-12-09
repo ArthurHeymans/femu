@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Rom, Width};
+use femu_pc::ata::{self, AtaChannel};
 use femu_pc::cmos::Cmos;
 use femu_pc::ec::AcpiEc;
 use femu_pc::i8042::I8042;
@@ -66,6 +67,7 @@ const RANK_BOUNDARY_UNIT: u64 = 32 << 20;
 
 pub const HOST_BRIDGE: Bdf = Bdf::new(0, 0, 0);
 pub const LPC: Bdf = Bdf::new(0, 0x1f, 0);
+pub const SATA: Bdf = Bdf::new(0, 0x1f, 2);
 pub const SMBUS: Bdf = Bdf::new(0, 0x1f, 3);
 
 /// The offset of `addr` in a window of `len` bytes at `base`.
@@ -327,6 +329,8 @@ pub struct I945Ich7 {
     pub pit: Pit,
     pub cmos: Cmos,
     pub i8042: I8042,
+    pub ata_primary: AtaChannel,
+    pub ata_secondary: AtaChannel,
     pub ec: AcpiEc,
     pub ioapic: IoApic,
     epbar: Latch<0x1000>,
@@ -409,6 +413,8 @@ impl I945Ich7 {
             vram: Ram::new(0x2_0000),
             pit: Pit::new(clock.clone(), interrupts[0].clone()),
             i8042: I8042::new(interrupts[1].clone()),
+            ata_primary: AtaChannel::new(interrupts[14].clone()),
+            ata_secondary: AtaChannel::new(interrupts[15].clone()),
             pic: Pic::new(interrupts),
             cmos: Cmos::default(),
             ec: AcpiEc::default(),
@@ -441,7 +447,16 @@ impl I945Ich7 {
             HOST_BRIDGE => &mut self.host,
             LPC => &mut self.lpc,
             _ => match self.functions.get_mut(&bdf) {
-                Some(function) => function,
+                Some(function) => {
+                    // ICH7-M SATA PCS (0x92): bits 7:4 report port-present status.
+                    if bdf == SATA && (0x90..=0x93).contains(&register) {
+                        let present = u64::from(self.ata_primary.has_drive(0)) << 4
+                            | u64::from(self.ata_primary.has_drive(1)) << 5;
+                        let pcs = function.specific.read(0x52, Width::B1) & 0x0f;
+                        function.specific.write(0x52, Width::B1, pcs | present);
+                    }
+                    function
+                }
                 None => return Hit::new(&mut self.absent, register, format!("{label} (absent)")),
             },
         };
@@ -848,6 +863,30 @@ impl Chipset for I945Ich7 {
             0x62 | 0x66 => return Some(Hit::new(&mut self.ec, port64 - 0x62, "ec")),
             0x70..0x74 => return Some(Hit::new(&mut self.cmos, port64 - 0x70, "cmos")),
             0xb2 | 0xb3 => return Some(Hit::new(&mut self.apm, port64 - 0xb2, "apm")),
+            0x170..0x178 => {
+                return Some(Hit::new(
+                    &mut self.ata_secondary,
+                    port64 - 0x170,
+                    "ata1",
+                ));
+            }
+            0x1f0..0x1f8 => {
+                return Some(Hit::new(&mut self.ata_primary, port64 - 0x1f0, "ata0"));
+            }
+            0x376 => {
+                return Some(Hit::new(
+                    &mut self.ata_secondary,
+                    ata::CONTROL_OFFSET,
+                    "ata1",
+                ));
+            }
+            0x3f6 => {
+                return Some(Hit::new(
+                    &mut self.ata_primary,
+                    ata::CONTROL_OFFSET,
+                    "ata0",
+                ));
+            }
             _ => {}
         }
 
