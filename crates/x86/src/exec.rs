@@ -1,0 +1,986 @@
+//! Instruction semantics.
+
+use femu_bus::Width;
+use iced_x86::{Code, ConditionCode, Instruction, Mnemonic, OpKind, Register};
+
+use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
+use crate::cpu::{CR0_PG, Cpu, Env, Exec, Fault, Table, unimplemented};
+use crate::{gpr, seg};
+
+/// How many iterations of a repeated string instruction run per step. The
+/// instruction is restarted for the rest, as it is after an interrupt.
+const REP_BATCH: u32 = 4096;
+
+fn width_of(bytes: usize) -> Exec<Width> {
+    match Width::from_bytes(bytes) {
+        Some(width) => Ok(width),
+        None => unimplemented(format!("{bytes}-byte operand")),
+    }
+}
+
+fn gpr_index(reg: Register) -> usize {
+    reg.full_register().number()
+}
+
+fn is_high_byte(reg: Register) -> bool {
+    matches!(
+        reg,
+        Register::AH | Register::CH | Register::DH | Register::BH
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringOp {
+    Movs,
+    Stos,
+    Lods,
+    Cmps,
+    Scas,
+    Ins,
+    Outs,
+}
+
+fn string_op(instr: &Instruction) -> Option<(StringOp, Width)> {
+    use Mnemonic as M;
+    use StringOp as S;
+    use Width::{B1, B2, B4};
+    // MOVSD and CMPSD are also SSE2 mnemonics; those have no string operand.
+    if !instr.is_string_instruction() {
+        return None;
+    }
+    Some(match instr.mnemonic() {
+        M::Movsb => (S::Movs, B1),
+        M::Movsw => (S::Movs, B2),
+        M::Movsd => (S::Movs, B4),
+        M::Stosb => (S::Stos, B1),
+        M::Stosw => (S::Stos, B2),
+        M::Stosd => (S::Stos, B4),
+        M::Lodsb => (S::Lods, B1),
+        M::Lodsw => (S::Lods, B2),
+        M::Lodsd => (S::Lods, B4),
+        M::Cmpsb => (S::Cmps, B1),
+        M::Cmpsw => (S::Cmps, B2),
+        M::Cmpsd => (S::Cmps, B4),
+        M::Scasb => (S::Scas, B1),
+        M::Scasw => (S::Scas, B2),
+        M::Scasd => (S::Scas, B4),
+        M::Insb => (S::Ins, B1),
+        M::Insw => (S::Ins, B2),
+        M::Insd => (S::Ins, B4),
+        M::Outsb => (S::Outs, B1),
+        M::Outsw => (S::Outs, B2),
+        M::Outsd => (S::Outs, B4),
+        _ => return None,
+    })
+}
+
+impl Cpu {
+    /// The operand size of an instruction whose operands do not spell it out
+    /// (PUSH, RET, IRET, far pointers).
+    fn operand_width(&self, instr: &Instruction) -> Width {
+        match instr.op_code().operand_size() {
+            16 => Width::B2,
+            32 => Width::B4,
+            64 => Width::B8,
+            _ if self.bitness() == 32 => Width::B4,
+            _ => Width::B2,
+        }
+    }
+
+    fn width(&self, instr: &Instruction, op: u32) -> Exec<Width> {
+        match instr.op_kind(op) {
+            OpKind::Register => width_of(instr.op_register(op).size()),
+            OpKind::Memory => width_of(instr.memory_size().size()),
+            kind => unimplemented(format!("width of operand kind {kind:?}")),
+        }
+    }
+
+    fn read_register(&self, reg: Register) -> Exec<u64> {
+        if reg.is_gpr() {
+            let value = self.gpr[gpr_index(reg)];
+            Ok(if is_high_byte(reg) {
+                value >> 8 & 0xff
+            } else {
+                value & width_of(reg.size())?.mask()
+            })
+        } else if reg.is_segment_register() {
+            Ok(u64::from(self.seg[reg.number()].selector))
+        } else {
+            unimplemented(format!("read of register {reg:?}"))
+        }
+    }
+
+    fn write_register(&mut self, reg: Register, value: u64) -> Exec {
+        if !reg.is_gpr() {
+            return unimplemented(format!("write of register {reg:?}"));
+        }
+        let index = gpr_index(reg);
+        if is_high_byte(reg) {
+            self.gpr[index] = self.gpr[index] & !0xff00 | (value & 0xff) << 8;
+        } else {
+            self.set_reg(index, width_of(reg.size())?, value);
+        }
+        Ok(())
+    }
+
+    /// Segment index and offset of the memory operand.
+    fn effective_address(&self, instr: &Instruction) -> Exec<(usize, u64)> {
+        let (base, index) = (instr.memory_base(), instr.memory_index());
+        let address_bytes = if base != Register::None {
+            base.size()
+        } else if index != Register::None {
+            index.size()
+        } else {
+            instr.memory_displ_size() as usize
+        };
+        let aw = width_of(address_bytes)?;
+        let mut offset = instr.memory_displacement64();
+        if base != Register::None {
+            offset = offset.wrapping_add(self.read_register(base)?);
+        }
+        if index != Register::None {
+            let scaled = self.read_register(index)? * u64::from(instr.memory_index_scale());
+            offset = offset.wrapping_add(scaled);
+        }
+        Ok((instr.memory_segment().number(), offset & aw.mask()))
+    }
+
+    fn read(&mut self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u64> {
+        match instr.op_kind(op) {
+            OpKind::Register => self.read_register(instr.op_register(op)),
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let width = width_of(instr.memory_size().size())?;
+                Ok(env.mem_read(self.linear(segment, offset), width))
+            }
+            OpKind::Immediate8
+            | OpKind::Immediate8_2nd
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32 => Ok(instr.immediate(op)),
+            kind => unimplemented(format!("read of operand kind {kind:?}")),
+        }
+    }
+
+    fn write(&mut self, env: &mut impl Env, instr: &Instruction, op: u32, value: u64) -> Exec {
+        match instr.op_kind(op) {
+            OpKind::Register => self.write_register(instr.op_register(op), value),
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let width = width_of(instr.memory_size().size())?;
+                env.mem_write(self.linear(segment, offset), width, value & width.mask());
+                Ok(())
+            }
+            kind => unimplemented(format!("write of operand kind {kind:?}")),
+        }
+    }
+
+    fn set_status(&mut self, status: u32) {
+        self.flags = self.flags & !STATUS | status & STATUS;
+    }
+
+    fn set_flag(&mut self, bit: u32, on: bool) {
+        self.flags = if on {
+            self.flags | bit
+        } else {
+            self.flags & !bit
+        };
+    }
+
+    fn condition(&self, cc: ConditionCode) -> bool {
+        let f = |bit| self.flags & bit != 0;
+        match cc {
+            ConditionCode::None => true,
+            ConditionCode::o => f(OF),
+            ConditionCode::no => !f(OF),
+            ConditionCode::b => f(CF),
+            ConditionCode::ae => !f(CF),
+            ConditionCode::e => f(ZF),
+            ConditionCode::ne => !f(ZF),
+            ConditionCode::be => f(CF) || f(ZF),
+            ConditionCode::a => !f(CF) && !f(ZF),
+            ConditionCode::s => f(SF),
+            ConditionCode::ns => !f(SF),
+            ConditionCode::p => f(PF),
+            ConditionCode::np => !f(PF),
+            ConditionCode::l => f(SF) != f(OF),
+            ConditionCode::ge => f(SF) == f(OF),
+            ConditionCode::le => f(ZF) || f(SF) != f(OF),
+            ConditionCode::g => !f(ZF) && f(SF) == f(OF),
+        }
+    }
+
+    /// A far pointer operand: `(selector, offset)`.
+    fn far_pointer(
+        &mut self,
+        env: &mut impl Env,
+        instr: &Instruction,
+        width: Width,
+    ) -> Exec<(u16, u64)> {
+        match instr.op0_kind() {
+            OpKind::FarBranch16 => Ok((instr.far_branch_selector(), instr.far_branch16().into())),
+            OpKind::FarBranch32 => Ok((instr.far_branch_selector(), instr.far_branch32().into())),
+            OpKind::Memory => self.far_pointer_at(env, instr, width),
+            kind => unimplemented(format!("far pointer of kind {kind:?}")),
+        }
+    }
+
+    /// Reads `offset` then `selector` from the memory operand.
+    fn far_pointer_at(
+        &mut self,
+        env: &mut impl Env,
+        instr: &Instruction,
+        width: Width,
+    ) -> Exec<(u16, u64)> {
+        let (segment, at) = self.effective_address(instr)?;
+        let offset = env.mem_read(self.linear(segment, at), width);
+        let selector = env.mem_read(self.linear(segment, at + width.bytes()), Width::B2);
+        Ok((selector as u16, offset))
+    }
+
+    fn jump(&mut self, target: u64, width: Width) {
+        self.ip = target & width.mask();
+    }
+
+    pub(crate) fn execute(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+        use Mnemonic as M;
+
+        if instr.is_invalid() {
+            return Err(Fault::InvalidOpcode.into());
+        }
+        if let Some((op, width)) = string_op(instr) {
+            return self.string(env, instr, op, width);
+        }
+        if instr.is_jcc_short_or_near() {
+            if self.condition(instr.condition_code()) {
+                self.jump(instr.near_branch_target(), self.operand_width(instr));
+            }
+            return Ok(());
+        }
+
+        let carry = self.flags & CF != 0;
+        match instr.mnemonic() {
+            M::Nop | M::Pause | M::Wait => {}
+            M::Ud2 => return Err(Fault::InvalidOpcode.into()),
+            M::Mov => return self.mov(env, instr),
+            M::Movzx => {
+                let value = self.read(env, instr, 1)?;
+                self.write(env, instr, 0, value)?;
+            }
+            M::Movsx => {
+                let value = self.width(instr, 1)?.sign_extend(self.read(env, instr, 1)?);
+                self.write(env, instr, 0, value)?;
+            }
+            M::Lea => {
+                let (_, offset) = self.effective_address(instr)?;
+                self.write(env, instr, 0, offset)?;
+            }
+            M::Xchg => {
+                let (a, b) = (self.read(env, instr, 0)?, self.read(env, instr, 1)?);
+                self.write(env, instr, 0, b)?;
+                self.write(env, instr, 1, a)?;
+            }
+            M::Cmova
+            | M::Cmovae
+            | M::Cmovb
+            | M::Cmovbe
+            | M::Cmove
+            | M::Cmovg
+            | M::Cmovge
+            | M::Cmovl
+            | M::Cmovle
+            | M::Cmovne
+            | M::Cmovno
+            | M::Cmovnp
+            | M::Cmovns
+            | M::Cmovo
+            | M::Cmovp
+            | M::Cmovs => {
+                let value = self.read(env, instr, 1)?;
+                if self.condition(instr.condition_code()) {
+                    self.write(env, instr, 0, value)?;
+                }
+            }
+            M::Seta
+            | M::Setae
+            | M::Setb
+            | M::Setbe
+            | M::Sete
+            | M::Setg
+            | M::Setge
+            | M::Setl
+            | M::Setle
+            | M::Setne
+            | M::Setno
+            | M::Setnp
+            | M::Setns
+            | M::Seto
+            | M::Setp
+            | M::Sets => {
+                let value = u64::from(self.condition(instr.condition_code()));
+                self.write(env, instr, 0, value)?;
+            }
+
+            M::Push => {
+                let width = self.operand_width(instr);
+                let value = self.read(env, instr, 0)?;
+                self.push(env, width, value);
+            }
+            M::Pop => {
+                let width = self.operand_width(instr);
+                // The stack pointer moves first: POP [ESP+n] addresses with
+                // the new value and POP ESP keeps what was popped.
+                let value = self.pop(env, width);
+                let reg = instr.op0_register();
+                if instr.op0_kind() == OpKind::Register && reg.is_segment_register() {
+                    self.load_data_segment(env, reg, value as u16)?;
+                } else {
+                    self.write(env, instr, 0, value)?;
+                }
+            }
+            M::Pusha | M::Pushad => {
+                let width = self.operand_width(instr);
+                let sp = self.gpr[gpr::SP];
+                for index in 0..8 {
+                    let value = if index == gpr::SP {
+                        sp
+                    } else {
+                        self.gpr[index]
+                    };
+                    self.push(env, width, value);
+                }
+            }
+            M::Popa | M::Popad => {
+                let width = self.operand_width(instr);
+                for index in (0..8).rev() {
+                    let value = self.pop(env, width);
+                    if index != gpr::SP {
+                        self.set_reg(index, width, value);
+                    }
+                }
+            }
+            M::Pushf | M::Pushfd => {
+                // The saved image never has VM or RF set.
+                let image = u64::from(self.flags & 0x00fc_ffff);
+                self.push(env, self.operand_width(instr), image);
+            }
+            M::Popf | M::Popfd => {
+                let width = self.operand_width(instr);
+                self.pop_flags(env, width);
+            }
+            M::Lahf => {
+                let image = u64::from(self.flags & 0xff);
+                self.write_register(Register::AH, image)?;
+            }
+            M::Sahf => {
+                let ah = self.read_register(Register::AH)? as u32;
+                self.set_status(self.flags & OF | ah & (SF | ZF | AF | PF | CF));
+            }
+
+            M::Add | M::Adc | M::Sub | M::Sbb | M::Cmp | M::And | M::Or | M::Xor | M::Test => {
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 0)?;
+                let b = self.read(env, instr, 1)? & w.mask();
+                let (res, status) = match instr.mnemonic() {
+                    M::Add => alu::add(w, a, b, false),
+                    M::Adc => alu::add(w, a, b, carry),
+                    M::Sub | M::Cmp => alu::sub(w, a, b, false),
+                    M::Sbb => alu::sub(w, a, b, carry),
+                    M::And | M::Test => (a & b, alu::logic(w, a & b)),
+                    M::Or => (a | b, alu::logic(w, a | b)),
+                    _ => (a ^ b, alu::logic(w, a ^ b)),
+                };
+                if !matches!(instr.mnemonic(), M::Cmp | M::Test) {
+                    self.write(env, instr, 0, res)?;
+                }
+                self.set_status(status);
+            }
+            M::Inc | M::Dec => {
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 0)?;
+                let (res, flags) = if instr.mnemonic() == M::Inc {
+                    alu::inc(w, a, self.flags)
+                } else {
+                    alu::dec(w, a, self.flags)
+                };
+                self.write(env, instr, 0, res)?;
+                self.flags = flags;
+            }
+            M::Neg => {
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 0)?;
+                let (res, status) = alu::sub(w, 0, a, false);
+                self.write(env, instr, 0, res)?;
+                self.set_status(status);
+            }
+            M::Not => {
+                let a = self.read(env, instr, 0)?;
+                self.write(env, instr, 0, !a)?;
+            }
+            M::Rol | M::Ror | M::Rcl | M::Rcr | M::Shl | M::Sal | M::Shr | M::Sar => {
+                let op = match instr.mnemonic() {
+                    M::Rol => Shift::Rol,
+                    M::Ror => Shift::Ror,
+                    M::Rcl => Shift::Rcl,
+                    M::Rcr => Shift::Rcr,
+                    M::Shr => Shift::Shr,
+                    M::Sar => Shift::Sar,
+                    _ => Shift::Shl,
+                };
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 0)?;
+                let count = self.read(env, instr, 1)?;
+                let (res, flags) = alu::shift(op, w, a, count, self.flags);
+                self.write(env, instr, 0, res)?;
+                self.flags = flags;
+            }
+            M::Shld | M::Shrd => {
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 0)?;
+                let fill = self.read(env, instr, 1)?;
+                let count = self.read(env, instr, 2)?;
+                let left = instr.mnemonic() == M::Shld;
+                let (res, flags) = alu::shift_double(left, w, a, fill, count, self.flags);
+                self.write(env, instr, 0, res)?;
+                self.flags = flags;
+            }
+            M::Mul | M::Imul if instr.op_count() == 1 => {
+                let w = self.width(instr, 0)?;
+                let a = self.reg(gpr::AX, w);
+                let b = self.read(env, instr, 0)?;
+                let (lo, hi, status) = if instr.mnemonic() == M::Mul {
+                    alu::mul(w, a, b)
+                } else {
+                    alu::imul(w, a, b)
+                };
+                self.set_double(w, lo, hi);
+                self.set_status(status);
+            }
+            M::Imul => {
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 1)?;
+                let b = if instr.op_count() == 3 {
+                    self.read(env, instr, 2)?
+                } else {
+                    self.read(env, instr, 0)?
+                };
+                let (lo, _, status) = alu::imul(w, a, b);
+                self.write(env, instr, 0, lo)?;
+                self.set_status(status);
+            }
+            M::Div | M::Idiv => {
+                let w = self.width(instr, 0)?;
+                let divisor = self.read(env, instr, 0)?;
+                let (lo, hi) = if w == Width::B1 {
+                    (self.reg(gpr::AX, w), self.gpr[gpr::AX] >> 8)
+                } else {
+                    (self.reg(gpr::AX, w), self.reg(gpr::DX, w))
+                };
+                let divided = if instr.mnemonic() == M::Div {
+                    alu::div(w, lo, hi, divisor)
+                } else {
+                    alu::idiv(w, lo, hi, divisor)
+                };
+                let (quotient, remainder) = divided.ok_or(Fault::DivideError)?;
+                self.set_double(w, quotient, remainder);
+            }
+            M::Cbw => self.set_reg(gpr::AX, Width::B2, Width::B1.sign_extend(self.gpr[gpr::AX])),
+            M::Cwde => self.set_reg(gpr::AX, Width::B4, Width::B2.sign_extend(self.gpr[gpr::AX])),
+            M::Cwd => {
+                let sign = Width::B2.sign_extend(self.gpr[gpr::AX]) >> 16;
+                self.set_reg(gpr::DX, Width::B2, sign);
+            }
+            M::Cdq => {
+                let sign = Width::B4.sign_extend(self.gpr[gpr::AX]) >> 32;
+                self.set_reg(gpr::DX, Width::B4, sign);
+            }
+            M::Bt | M::Bts | M::Btr | M::Btc => return self.bit_test(env, instr),
+            M::Bsf | M::Bsr => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                self.set_flag(ZF, src == 0);
+                // A zero source leaves the destination as it was.
+                if src != 0 {
+                    let index = if instr.mnemonic() == M::Bsf {
+                        src.trailing_zeros()
+                    } else {
+                        63 - src.leading_zeros()
+                    };
+                    self.write(env, instr, 0, u64::from(index))?;
+                }
+            }
+            M::Bswap => {
+                let value = self.read(env, instr, 0)? as u32;
+                self.write(env, instr, 0, u64::from(value.swap_bytes()))?;
+            }
+            M::Xadd => {
+                let w = self.width(instr, 0)?;
+                let (a, b) = (self.read(env, instr, 0)?, self.read(env, instr, 1)?);
+                let (res, status) = alu::add(w, a, b, false);
+                self.write(env, instr, 1, a)?;
+                self.write(env, instr, 0, res)?;
+                self.set_status(status);
+            }
+            M::Cmpxchg => {
+                let w = self.width(instr, 0)?;
+                let dest = self.read(env, instr, 0)?;
+                let accumulator = self.reg(gpr::AX, w);
+                let (_, status) = alu::sub(w, accumulator, dest, false);
+                if status & ZF != 0 {
+                    let src = self.read(env, instr, 1)?;
+                    self.write(env, instr, 0, src)?;
+                } else {
+                    self.set_reg(gpr::AX, w, dest);
+                }
+                self.set_status(status);
+            }
+            M::Daa | M::Das => {
+                let al = self.gpr[gpr::AX] as u8;
+                let (res, flags) = alu::decimal_adjust(instr.mnemonic() == M::Das, al, self.flags);
+                self.set_reg(gpr::AX, Width::B1, u64::from(res));
+                self.flags = flags;
+            }
+            M::Aaa | M::Aas => {
+                let ax = self.gpr[gpr::AX] as u16;
+                let (res, flags) = alu::ascii_adjust(instr.mnemonic() == M::Aas, ax, self.flags);
+                self.set_reg(gpr::AX, Width::B2, u64::from(res));
+                self.flags = flags;
+            }
+            M::Aam => {
+                let base = instr.immediate8();
+                let al = self.gpr[gpr::AX] as u8;
+                if base == 0 {
+                    return Err(Fault::DivideError.into());
+                }
+                let ax = u16::from(al / base) << 8 | u16::from(al % base);
+                self.set_reg(gpr::AX, Width::B2, u64::from(ax));
+                self.flags = alu::ascii_mul_div(ax as u8, self.flags);
+            }
+            M::Aad => {
+                let ax = self.gpr[gpr::AX] as u16;
+                let high = ((ax >> 8) as u8).wrapping_mul(instr.immediate8());
+                let al = (ax as u8).wrapping_add(high);
+                self.set_reg(gpr::AX, Width::B2, u64::from(al));
+                self.flags = alu::ascii_mul_div(al, self.flags);
+            }
+            M::Xlatb => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let value = env.mem_read(self.linear(segment, offset), Width::B1);
+                self.set_reg(gpr::AX, Width::B1, value);
+            }
+
+            M::Jmp if instr.is_jmp_far() || instr.is_jmp_far_indirect() => {
+                let width = self.operand_width(instr);
+                let (selector, offset) = self.far_pointer(env, instr, width)?;
+                self.far_jump(env, selector, offset, width)?;
+            }
+            M::Jmp => {
+                let width = self.operand_width(instr);
+                let target = self.near_target(env, instr)?;
+                self.jump(target, width);
+            }
+            M::Call if instr.is_call_far() || instr.is_call_far_indirect() => {
+                let width = self.operand_width(instr);
+                let (selector, offset) = self.far_pointer(env, instr, width)?;
+                self.far_call(env, selector, offset, width)?;
+            }
+            M::Call => {
+                let width = self.operand_width(instr);
+                let target = self.near_target(env, instr)?;
+                self.push(env, width, self.ip);
+                self.jump(target, width);
+            }
+            M::Ret => {
+                let width = self.operand_width(instr);
+                let target = self.pop(env, width);
+                self.release(instr);
+                self.jump(target, width);
+            }
+            M::Retf => {
+                let width = self.operand_width(instr);
+                let release = if instr.op_count() == 1 {
+                    instr.immediate(0)
+                } else {
+                    0
+                };
+                self.far_return(env, width, release)?;
+            }
+            M::Loop | M::Loope | M::Loopne => {
+                let cw = match instr.code() {
+                    Code::Loop_rel8_16_CX
+                    | Code::Loop_rel8_32_CX
+                    | Code::Loope_rel8_16_CX
+                    | Code::Loope_rel8_32_CX
+                    | Code::Loopne_rel8_16_CX
+                    | Code::Loopne_rel8_32_CX => Width::B2,
+                    _ => Width::B4,
+                };
+                let count = self.reg(gpr::CX, cw).wrapping_sub(1) & cw.mask();
+                self.set_reg(gpr::CX, cw, count);
+                let zero = self.flags & ZF != 0;
+                let taken = match instr.mnemonic() {
+                    M::Loope => zero,
+                    M::Loopne => !zero,
+                    _ => true,
+                };
+                if count != 0 && taken {
+                    self.jump(instr.near_branch_target(), self.operand_width(instr));
+                }
+            }
+            M::Jcxz | M::Jecxz => {
+                let cw = if instr.mnemonic() == M::Jcxz {
+                    Width::B2
+                } else {
+                    Width::B4
+                };
+                if self.reg(gpr::CX, cw) == 0 {
+                    self.jump(instr.near_branch_target(), self.operand_width(instr));
+                }
+            }
+            M::Int => self.enter_handler(env, instr.immediate8(), None, true)?,
+            M::Int3 => self.enter_handler(env, 3, None, true)?,
+            M::Into => {
+                if self.flags & OF != 0 {
+                    self.enter_handler(env, 4, None, true)?;
+                }
+            }
+            M::Iret | M::Iretd => {
+                let width = self.operand_width(instr);
+                self.interrupt_return(env, width)?;
+            }
+            M::Enter => {
+                if instr.immediate8_2nd() != 0 {
+                    return unimplemented("ENTER with a nesting level");
+                }
+                let width = self.operand_width(instr);
+                let sw = self.stack_width();
+                self.push(env, width, self.gpr[gpr::BP]);
+                let frame = self.reg(gpr::SP, sw);
+                self.set_reg(gpr::BP, sw, frame);
+                self.set_stack_pointer(frame.wrapping_sub(instr.immediate(0)));
+            }
+            M::Leave => {
+                let width = self.operand_width(instr);
+                let sw = self.stack_width();
+                self.set_stack_pointer(self.reg(gpr::BP, sw));
+                let value = self.pop(env, width);
+                self.set_reg(gpr::BP, width, value);
+            }
+
+            M::In => {
+                let width = self.width(instr, 0)?;
+                let port = self.read(env, instr, 1)? as u16;
+                let value = env.io_read(port, width);
+                self.write(env, instr, 0, value)?;
+            }
+            M::Out => {
+                let width = self.width(instr, 1)?;
+                let port = self.read(env, instr, 0)? as u16;
+                let value = self.read(env, instr, 1)?;
+                env.io_write(port, width, value);
+            }
+
+            M::Clc => self.set_flag(CF, false),
+            M::Stc => self.set_flag(CF, true),
+            M::Cmc => self.set_flag(CF, !carry),
+            M::Cld => self.set_flag(DF, false),
+            M::Std => self.set_flag(DF, true),
+            M::Cli => self.set_flag(IF, false),
+            M::Sti => {
+                self.interrupt_shadow = self.flags & IF == 0;
+                self.set_flag(IF, true);
+            }
+            M::Hlt => self.halted = true,
+
+            M::Lds | M::Les | M::Lfs | M::Lgs | M::Lss => {
+                let width = self.width(instr, 0)?;
+                let (selector, offset) = self.far_pointer_at(env, instr, width)?;
+                let segment = match instr.mnemonic() {
+                    M::Lds => Register::DS,
+                    M::Les => Register::ES,
+                    M::Lfs => Register::FS,
+                    M::Lgs => Register::GS,
+                    _ => Register::SS,
+                };
+                self.load_data_segment(env, segment, selector)?;
+                self.write(env, instr, 0, offset)?;
+            }
+            M::Lgdt | M::Lidt => {
+                let (segment, at) = self.effective_address(instr)?;
+                let limit = env.mem_read(self.linear(segment, at), Width::B2) as u16;
+                let mut base = env.mem_read(self.linear(segment, at + 2), Width::B4);
+                if self.operand_width(instr) == Width::B2 {
+                    base &= 0x00ff_ffff;
+                }
+                let table = Table { base, limit };
+                if instr.mnemonic() == M::Lgdt {
+                    self.gdtr = table;
+                } else {
+                    self.idtr = table;
+                }
+            }
+            M::Sgdt | M::Sidt => {
+                let table = if instr.mnemonic() == M::Sgdt {
+                    self.gdtr
+                } else {
+                    self.idtr
+                };
+                let (segment, at) = self.effective_address(instr)?;
+                env.mem_write(self.linear(segment, at), Width::B2, table.limit.into());
+                env.mem_write(self.linear(segment, at + 2), Width::B4, table.base);
+            }
+            M::Lldt | M::Ltr => {
+                if !self.protected() {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                let selector = self.read(env, instr, 0)? as u16;
+                if instr.mnemonic() == M::Lldt {
+                    self.ldtr = self.load_system_segment(env, selector, false)?;
+                } else {
+                    self.tr = self.load_system_segment(env, selector, true)?;
+                }
+            }
+            M::Sldt | M::Str => {
+                if !self.protected() {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                let selector = if instr.mnemonic() == M::Sldt {
+                    self.ldtr.selector
+                } else {
+                    self.tr.selector
+                };
+                self.write(env, instr, 0, selector.into())?;
+            }
+            M::Smsw => self.write(env, instr, 0, self.cr0)?,
+            M::Lmsw => {
+                // LMSW reaches PE, MP, EM and TS, and cannot clear PE.
+                let value = self.read(env, instr, 0)? & 0xf;
+                self.cr0 = self.cr0 & !0xe | value;
+            }
+            M::Clts => self.cr0 &= !(1 << 3),
+            // No cache or TLB is modelled, so there is nothing to flush.
+            M::Invd | M::Wbinvd | M::Invlpg => {}
+            M::Cpuid => {
+                let leaf = self.gpr[gpr::AX] as u32;
+                let subleaf = self.gpr[gpr::CX] as u32;
+                let regs = env.cpuid(leaf, subleaf);
+                for (index, value) in [gpr::AX, gpr::BX, gpr::CX, gpr::DX].into_iter().zip(regs) {
+                    self.set_reg(index, Width::B4, value.into());
+                }
+            }
+            M::Rdmsr => {
+                let index = self.gpr[gpr::CX] as u32;
+                let value = env.rdmsr(index).ok_or(Fault::GeneralProtection(0))?;
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            M::Wrmsr => {
+                let index = self.gpr[gpr::CX] as u32;
+                let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
+                env.wrmsr(index, value).ok_or(Fault::GeneralProtection(0))?;
+            }
+            M::Rdtsc => {
+                let value = env.rdtsc();
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            _ => return unimplemented("no semantics"),
+        }
+        Ok(())
+    }
+
+    /// Writes a double-width result: AH:AL for bytes, DX:AX otherwise.
+    fn set_double(&mut self, w: Width, lo: u64, hi: u64) {
+        if w == Width::B1 {
+            self.set_reg(gpr::AX, Width::B2, hi << 8 | lo & 0xff);
+        } else {
+            self.set_reg(gpr::AX, w, lo);
+            self.set_reg(gpr::DX, w, hi);
+        }
+    }
+
+    fn near_target(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec<u64> {
+        match instr.op0_kind() {
+            OpKind::NearBranch16 | OpKind::NearBranch32 => Ok(instr.near_branch_target()),
+            _ => self.read(env, instr, 0),
+        }
+    }
+
+    /// RET imm16: drops the callee's arguments.
+    fn release(&mut self, instr: &Instruction) {
+        if instr.op_count() == 1 {
+            let sw = self.stack_width();
+            self.set_stack_pointer(self.reg(gpr::SP, sw).wrapping_add(instr.immediate(0)));
+        }
+    }
+
+    fn load_data_segment(&mut self, env: &mut impl Env, reg: Register, selector: u16) -> Exec {
+        if reg == Register::CS {
+            return Err(Fault::InvalidOpcode.into());
+        }
+        self.load_segment(env, reg.number(), selector)?;
+        self.interrupt_shadow |= reg == Register::SS;
+        Ok(())
+    }
+
+    fn mov(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+        let (dst, src) = (instr.op0_register(), instr.op1_register());
+        if instr.op0_kind() == OpKind::Register && dst.is_segment_register() {
+            let selector = self.read(env, instr, 1)? as u16;
+            return self.load_data_segment(env, dst, selector);
+        }
+        if instr.op0_kind() == OpKind::Register && (dst.is_cr() || dst.is_dr()) {
+            let value = self.read_register(src)? & 0xffff_ffff;
+            return self.write_control(dst, value);
+        }
+        if instr.op1_kind() == OpKind::Register && (src.is_cr() || src.is_dr()) {
+            let value = match (src.is_cr(), src.number()) {
+                (true, 0) => self.cr0,
+                (true, 2) => self.cr2,
+                (true, 3) => self.cr3,
+                (true, 4) => self.cr4,
+                (false, n) => self.dr[n],
+                _ => return Err(Fault::InvalidOpcode.into()),
+            };
+            return self.write_register(dst, value);
+        }
+        let value = self.read(env, instr, 1)?;
+        self.write(env, instr, 0, value)
+    }
+
+    fn write_control(&mut self, reg: Register, value: u64) -> Exec {
+        match (reg.is_cr(), reg.number()) {
+            (true, 0) if value & CR0_PG != 0 => return unimplemented("paging"),
+            // ET is hardwired on anything with a built-in FPU.
+            (true, 0) => self.cr0 = value | 1 << 4,
+            (true, 2) => self.cr2 = value,
+            (true, 3) => self.cr3 = value,
+            (true, 4) => self.cr4 = value,
+            (false, n) => self.dr[n] = value,
+            _ => return Err(Fault::InvalidOpcode.into()),
+        }
+        Ok(())
+    }
+
+    fn bit_test(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+        let w = self.width(instr, 0)?;
+        let bits = u64::from(w.bits());
+        let selector = self.read(env, instr, 1)?;
+        let bit = selector & (bits - 1);
+        // With a register bit offset, a memory operand is a bit string: the
+        // offset is signed and can reach outside the addressed word.
+        let memory_bit_string =
+            instr.op0_kind() == OpKind::Memory && instr.op1_kind() == OpKind::Register;
+        let location = if instr.op0_kind() == OpKind::Memory {
+            let (segment, mut offset) = self.effective_address(instr)?;
+            if memory_bit_string {
+                let words = (w.sign_extend(selector) as i64) >> bits.trailing_zeros();
+                offset = offset.wrapping_add((words * w.bytes() as i64) as u64);
+            }
+            Some(self.linear(segment, offset))
+        } else {
+            None
+        };
+        let value = match location {
+            Some(addr) => env.mem_read(addr, w),
+            None => self.read(env, instr, 0)?,
+        };
+        let res = match instr.mnemonic() {
+            Mnemonic::Bts => value | 1 << bit,
+            Mnemonic::Btr => value & !(1 << bit),
+            Mnemonic::Btc => value ^ 1 << bit,
+            _ => value,
+        };
+        if instr.mnemonic() != Mnemonic::Bt {
+            match location {
+                Some(addr) => env.mem_write(addr, w, res),
+                None => self.write(env, instr, 0, res)?,
+            }
+        }
+        self.set_flag(CF, value >> bit & 1 != 0);
+        Ok(())
+    }
+
+    fn string(&mut self, env: &mut impl Env, instr: &Instruction, op: StringOp, w: Width) -> Exec {
+        let aw = if instr.op_kinds().any(|kind| {
+            matches!(
+                kind,
+                OpKind::MemorySegSI | OpKind::MemoryESDI | OpKind::MemorySegDI
+            )
+        }) {
+            Width::B2
+        } else {
+            Width::B4
+        };
+        let source = instr.memory_segment().number();
+        let compares = matches!(op, StringOp::Cmps | StringOp::Scas);
+        let repeat = instr.has_rep_prefix() || instr.has_repne_prefix();
+        let step = self.direction(w);
+        let port = self.gpr[gpr::DX] as u16;
+
+        for _ in 0..REP_BATCH {
+            if repeat && self.reg(gpr::CX, aw) == 0 {
+                return Ok(());
+            }
+            let si = self.linear(source, self.reg(gpr::SI, aw));
+            let di = self.linear(seg::ES, self.reg(gpr::DI, aw));
+            let (uses_si, uses_di) = match op {
+                StringOp::Movs => {
+                    let value = env.mem_read(si, w);
+                    env.mem_write(di, w, value);
+                    (true, true)
+                }
+                StringOp::Stos => {
+                    env.mem_write(di, w, self.reg(gpr::AX, w));
+                    (false, true)
+                }
+                StringOp::Lods => {
+                    let value = env.mem_read(si, w);
+                    self.set_reg(gpr::AX, w, value);
+                    (true, false)
+                }
+                StringOp::Cmps => {
+                    let (a, b) = (env.mem_read(si, w), env.mem_read(di, w));
+                    self.set_status(alu::sub(w, a, b, false).1);
+                    (true, true)
+                }
+                StringOp::Scas => {
+                    let value = env.mem_read(di, w);
+                    self.set_status(alu::sub(w, self.reg(gpr::AX, w), value, false).1);
+                    (false, true)
+                }
+                StringOp::Ins => {
+                    let value = env.io_read(port, w);
+                    env.mem_write(di, w, value);
+                    (false, true)
+                }
+                StringOp::Outs => {
+                    let value = env.mem_read(si, w);
+                    env.io_write(port, w, value);
+                    (true, false)
+                }
+            };
+            if uses_si {
+                let next = self.reg(gpr::SI, aw).wrapping_add(step);
+                self.set_reg(gpr::SI, aw, next);
+            }
+            if uses_di {
+                let next = self.reg(gpr::DI, aw).wrapping_add(step);
+                self.set_reg(gpr::DI, aw, next);
+            }
+            if !repeat {
+                return Ok(());
+            }
+            let count = self.reg(gpr::CX, aw).wrapping_sub(1);
+            self.set_reg(gpr::CX, aw, count);
+            let zero = self.flags & ZF != 0;
+            if compares && zero != instr.has_repe_prefix() {
+                return Ok(());
+            }
+        }
+        // More to do: run this instruction again.
+        self.ip = instr.ip();
+        Ok(())
+    }
+}

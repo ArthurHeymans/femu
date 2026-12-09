@@ -1,0 +1,304 @@
+//! Segmentation, far control transfers and interrupt entry.
+
+use femu_bus::Width;
+
+use crate::alu::{IF, TF};
+use crate::cpu::{Cpu, Env, Exec, Fault, Segment, unimplemented};
+use crate::seg;
+
+const NT: u32 = 1 << 14;
+const RF: u32 = 1 << 16;
+const VM: u32 = 1 << 17;
+/// Flags a ring 0 POPF or IRET may change: the status and control flags, IOPL,
+/// NT, AC and ID.
+const WRITABLE: u32 = 0x0024_7fd5;
+
+/// A code or data descriptor read from the GDT or LDT.
+struct Descriptor {
+    lo: u32,
+    hi: u32,
+}
+
+impl Descriptor {
+    fn present(&self) -> bool {
+        self.hi & 1 << 15 != 0
+    }
+
+    /// Code or data, as opposed to a gate or a system segment.
+    fn is_memory(&self) -> bool {
+        self.hi & 1 << 12 != 0
+    }
+
+    fn is_code(&self) -> bool {
+        self.hi & 1 << 11 != 0
+    }
+
+    /// Bit 9: readable for code, writable for data.
+    fn rw(&self) -> bool {
+        self.hi & 1 << 9 != 0
+    }
+
+    fn system_type(&self) -> u32 {
+        self.hi >> 8 & 0xf
+    }
+
+    fn segment(&self, selector: u16) -> Segment {
+        let raw = self.lo & 0xffff | self.hi & 0xf_0000;
+        let granular = self.hi & 1 << 23 != 0;
+        Segment {
+            selector,
+            base: u64::from(self.lo >> 16 | (self.hi & 0xff) << 16 | self.hi & 0xff00_0000),
+            limit: if granular { raw << 12 | 0xfff } else { raw },
+            big: self.hi & 1 << 22 != 0,
+        }
+    }
+}
+
+impl Cpu {
+    fn descriptor(&self, env: &mut impl Env, selector: u16) -> Exec<Descriptor> {
+        let (base, limit) = if selector & 4 != 0 {
+            (self.ldtr.base, self.ldtr.limit)
+        } else {
+            (self.gdtr.base, u32::from(self.gdtr.limit))
+        };
+        let index = u32::from(selector & !7);
+        if index + 7 > limit {
+            return Err(Fault::GeneralProtection(selector & !3).into());
+        }
+        let at = base.wrapping_add(u64::from(index)) & 0xffff_ffff;
+        Ok(Descriptor {
+            lo: env.mem_read(at, Width::B4) as u32,
+            hi: env.mem_read(at + 4, Width::B4) as u32,
+        })
+    }
+
+    /// Loads a data or stack segment register.
+    pub(crate) fn load_segment(&mut self, env: &mut impl Env, index: usize, selector: u16) -> Exec {
+        debug_assert_ne!(index, seg::CS);
+        if !self.protected() {
+            // Real mode replaces the base and keeps the cached limit and
+            // attributes, which is what "unreal mode" relies on.
+            self.seg[index].selector = selector;
+            self.seg[index].base = u64::from(selector) << 4;
+            return Ok(());
+        }
+        let code = selector & !3;
+        if code == 0 {
+            if index == seg::SS {
+                return Err(Fault::GeneralProtection(0).into());
+            }
+            self.seg[index] = Segment {
+                selector,
+                ..Segment::default()
+            };
+            return Ok(());
+        }
+        let d = self.descriptor(env, selector)?;
+        let usable = if index == seg::SS {
+            d.is_memory() && !d.is_code() && d.rw()
+        } else {
+            d.is_memory() && (!d.is_code() || d.rw())
+        };
+        if !usable {
+            return Err(Fault::GeneralProtection(code).into());
+        }
+        if !d.present() {
+            return Err(if index == seg::SS {
+                Fault::StackSegment(code)
+            } else {
+                Fault::NotPresent(code)
+            }
+            .into());
+        }
+        self.seg[index] = d.segment(selector);
+        Ok(())
+    }
+
+    /// Resolves a far transfer target without committing to it, so the caller
+    /// can still push a return address onto the old stack.
+    fn code_segment(&self, env: &mut impl Env, selector: u16) -> Exec<Segment> {
+        if !self.protected() {
+            return Ok(Segment {
+                selector,
+                base: u64::from(selector) << 4,
+                ..self.seg[seg::CS]
+            });
+        }
+        let code = selector & !3;
+        if code == 0 {
+            return Err(Fault::GeneralProtection(0).into());
+        }
+        let d = self.descriptor(env, selector)?;
+        if !d.is_memory() {
+            return unimplemented(format!(
+                "far transfer through system descriptor type {:#x}",
+                d.system_type()
+            ));
+        }
+        if !d.is_code() {
+            return Err(Fault::GeneralProtection(code).into());
+        }
+        if !d.present() {
+            return Err(Fault::NotPresent(code).into());
+        }
+        Ok(d.segment(selector))
+    }
+
+    fn enter(&mut self, cs: Segment, offset: u64, width: Width) {
+        self.seg[seg::CS] = cs;
+        self.ip = offset & width.mask();
+    }
+
+    pub(crate) fn far_jump(
+        &mut self,
+        env: &mut impl Env,
+        selector: u16,
+        offset: u64,
+        width: Width,
+    ) -> Exec {
+        let cs = self.code_segment(env, selector)?;
+        self.enter(cs, offset, width);
+        Ok(())
+    }
+
+    pub(crate) fn far_call(
+        &mut self,
+        env: &mut impl Env,
+        selector: u16,
+        offset: u64,
+        width: Width,
+    ) -> Exec {
+        let cs = self.code_segment(env, selector)?;
+        self.push(env, width, u64::from(self.seg[seg::CS].selector));
+        self.push(env, width, self.ip);
+        self.enter(cs, offset, width);
+        Ok(())
+    }
+
+    /// RETF, releasing `release` further bytes of arguments.
+    pub(crate) fn far_return(&mut self, env: &mut impl Env, width: Width, release: u64) -> Exec {
+        let offset = self.pop(env, width);
+        let selector = self.pop(env, width) as u16;
+        let cs = self.code_segment(env, selector)?;
+        let sw = self.stack_width();
+        self.set_stack_pointer(self.reg(crate::gpr::SP, sw).wrapping_add(release));
+        self.enter(cs, offset, width);
+        Ok(())
+    }
+
+    /// LLDT and LTR: loads a system segment register from the GDT.
+    pub(crate) fn load_system_segment(
+        &mut self,
+        env: &mut impl Env,
+        selector: u16,
+        task: bool,
+    ) -> Exec<Segment> {
+        let code = selector & !3;
+        if code == 0 && !task {
+            return Ok(Segment::default());
+        }
+        if code == 0 || selector & 4 != 0 {
+            return Err(Fault::GeneralProtection(code).into());
+        }
+        let d = self.descriptor(env, selector)?;
+        // LDT is type 2; an available TSS is type 1 (16-bit) or 9 (32-bit).
+        let expected: &[u32] = if task { &[1, 9] } else { &[2] };
+        if d.is_memory() || !expected.contains(&d.system_type()) {
+            return Err(Fault::GeneralProtection(code).into());
+        }
+        if !d.present() {
+            return Err(Fault::NotPresent(code).into());
+        }
+        Ok(d.segment(selector))
+    }
+
+    /// Pushes a return frame and jumps to the handler for `vector`.
+    ///
+    /// `software` is an INT n instruction, as opposed to a fault or an
+    /// external interrupt; it changes the error code a bad IDT entry reports.
+    pub(crate) fn enter_handler(
+        &mut self,
+        env: &mut impl Env,
+        vector: u8,
+        error_code: Option<u16>,
+        software: bool,
+    ) -> Exec {
+        if !self.protected() {
+            let entry = u64::from(vector) * 4;
+            if entry + 3 > u64::from(self.idtr.limit) {
+                return Err(Fault::GeneralProtection(0).into());
+            }
+            let at = self.idtr.base.wrapping_add(entry) & 0xffff_ffff;
+            let offset = env.mem_read(at, Width::B2);
+            let selector = env.mem_read(at + 2, Width::B2) as u16;
+            let cs = self.code_segment(env, selector)?;
+            self.push(env, Width::B2, u64::from(self.flags));
+            self.push(env, Width::B2, u64::from(self.seg[seg::CS].selector));
+            self.push(env, Width::B2, self.ip);
+            self.flags &= !(IF | TF);
+            self.enter(cs, offset, Width::B2);
+            return Ok(());
+        }
+
+        // Bit 0 (EXT) marks an event the program did not ask for; bit 1 says
+        // the selector index refers to the IDT.
+        let bad_gate = u16::from(vector) << 3 | 2 | u16::from(!software);
+        let entry = u64::from(vector) * 8;
+        if entry + 7 > u64::from(self.idtr.limit) {
+            return Err(Fault::GeneralProtection(bad_gate).into());
+        }
+        let at = self.idtr.base.wrapping_add(entry) & 0xffff_ffff;
+        let lo = env.mem_read(at, Width::B4) as u32;
+        let hi = env.mem_read(at + 4, Width::B4) as u32;
+        // 6 and 7 are the 16-bit interrupt and trap gates, 14 and 15 the
+        // 32-bit ones. Bit 0 set means trap: interrupts stay enabled.
+        let (width, offset) = match hi >> 8 & 0x1f {
+            6 | 7 => (Width::B2, lo & 0xffff),
+            14 | 15 => (Width::B4, lo & 0xffff | hi & 0xffff_0000),
+            5 => return unimplemented("interrupt through a task gate"),
+            _ => return Err(Fault::GeneralProtection(bad_gate).into()),
+        };
+        if hi & 1 << 15 == 0 {
+            return Err(Fault::NotPresent(bad_gate).into());
+        }
+        let cs = self.code_segment(env, (lo >> 16) as u16)?;
+        self.push(env, width, u64::from(self.flags));
+        self.push(env, width, u64::from(self.seg[seg::CS].selector));
+        self.push(env, width, self.ip);
+        if let Some(code) = error_code {
+            self.push(env, width, u64::from(code));
+        }
+        let trap_gate = hi >> 8 & 1 != 0;
+        self.flags &= !(TF | NT | RF | if trap_gate { 0 } else { IF });
+        self.enter(cs, u64::from(offset), width);
+        Ok(())
+    }
+
+    pub(crate) fn interrupt_return(&mut self, env: &mut impl Env, width: Width) -> Exec {
+        if self.protected() && self.flags & NT != 0 {
+            return unimplemented("IRET to a nested task");
+        }
+        let offset = self.pop(env, width);
+        let selector = self.pop(env, width) as u16;
+        let flags = self.pop(env, width) as u32;
+        if self.protected() && flags & VM != 0 {
+            return unimplemented("IRET to virtual-8086 mode");
+        }
+        let cs = self.code_segment(env, selector)?;
+        self.enter(cs, offset, width);
+        self.set_flags(flags, width, WRITABLE | RF);
+        Ok(())
+    }
+
+    /// Replaces the low `width` bits of EFLAGS, limited to `writable`.
+    pub(crate) fn set_flags(&mut self, value: u32, width: Width, writable: u32) {
+        let mask = writable & width.mask() as u32;
+        self.flags = self.flags & !mask | value & mask | 2;
+    }
+
+    pub(crate) fn pop_flags(&mut self, env: &mut impl Env, width: Width) {
+        let value = self.pop(env, width) as u32;
+        self.set_flags(value, width, WRITABLE);
+        self.flags &= !RF;
+    }
+}
