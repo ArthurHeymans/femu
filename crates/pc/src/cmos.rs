@@ -12,6 +12,14 @@ pub struct Cmos {
 impl Default for Cmos {
     fn default() -> Self {
         let mut ram = [0u8; 256];
+        // Valid BCD RTC date/time (2006-01-01 12:00:00, Sunday) so BIOS POST
+        // does not halt with an invalid RTC date error (0271).
+        ram[0x04] = 0x12; // hours
+        ram[0x06] = 0x01; // day of week
+        ram[0x07] = 0x01; // day of month
+        ram[0x08] = 0x01; // month
+        ram[0x09] = 0x06; // year (2006)
+        ram[0x32] = 0x20; // century (20xx)
         // Status register A: 32.768 kHz time base, UIP=0.
         ram[0x0a] = 0x26;
         // Status register B: 24-hour mode.
