@@ -28,15 +28,22 @@ pub struct Hit<'a> {
     pub label: Cow<'static, str>,
     /// Plain memory and plumbing, which the access log leaves out.
     pub quiet: bool,
+    /// Read-only memory: a write goes nowhere.
+    pub rom: bool,
 }
 
 impl<'a> Hit<'a> {
-    fn new(device: &'a mut dyn Device, offset: u64, label: impl Into<Cow<'static, str>>) -> Self {
+    pub fn new(
+        device: &'a mut dyn Device,
+        offset: u64,
+        label: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Self {
             device,
             offset,
             label: label.into(),
             quiet: false,
+            rom: false,
         }
     }
 
@@ -204,7 +211,9 @@ impl I945Ich7 {
 
     pub fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
         if let Some(offset) = self.flash_offset(addr) {
-            return Some(Hit::new(&mut self.flash, offset, "flash").quiet());
+            let mut hit = Hit::new(&mut self.flash, offset, "flash").quiet();
+            hit.rom = true;
+            return Some(hit);
         }
 
         // Each of these has its enable in bit 0 of the base register.

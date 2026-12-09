@@ -4,4 +4,5 @@
 
 pub mod i801;
 pub mod i945;
+pub mod lapic;
 pub mod yonah;
