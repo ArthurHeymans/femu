@@ -125,7 +125,7 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
             SuperIo::LEN,
             "sio",
             // PC87382: reg 0x29 bits 4 & 3 = clock PLLs locked.
-            SuperIo::new(0xea, 0x01).with_global(0x29, 0x18),
+            SuperIo::new(0xea, 0x01).with_status_bits(0x29, 0x18),
         )
         .expect("sio 2e");
     chipset
@@ -157,7 +157,12 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .expect("sio_pm");
     chipset
         .ports
-        .map(0x164e, SuperIo::LEN, "h8_sio", SuperIo::new(0x10, 0x01))
+        .map(
+            0x164e,
+            SuperIo::LEN,
+            "h8_sio",
+            SuperIo::new(0xea, 0x01).with_status_bits(0x29, 0x18),
+        )
         .expect("h8_sio");
     chipset
         .ports

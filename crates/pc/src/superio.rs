@@ -13,6 +13,9 @@ pub struct SuperIo {
     chip_id: u8,
     revision: u8,
     global: [u8; 0x30],
+    /// Read-only hardware status bits that always read high in global registers
+    /// (e.g. PC87382 reg 0x29 PLL lock bits 4:3).
+    status_bits: [u8; 0x30],
     ldns: BTreeMap<u8, [u8; 0xd0]>,
 }
 
@@ -25,15 +28,18 @@ impl SuperIo {
             chip_id,
             revision,
             global: [0; 0x30],
+            status_bits: [0; 0x30],
             ldns: BTreeMap::new(),
         };
         sio.reset();
         sio
     }
 
-    /// Sets a default value in a global register (`0x00..0x2f`).
-    pub fn with_global(mut self, reg: usize, value: u8) -> Self {
-        self.global[reg] = value;
+    /// Sets read-only status bits that always read as 1 in a global register
+    /// (`0x00..0x2f`), surviving writes to the register's control bits.
+    pub fn with_status_bits(mut self, reg: usize, bits: u8) -> Self {
+        self.status_bits[reg] |= bits;
+        self.global[reg] |= bits;
         self
     }
 
@@ -69,7 +75,7 @@ impl Device for SuperIo {
                 let reg = usize::from(self.index);
                 if reg < 0x30 {
                     if reg != 0x20 && reg != 0x21 {
-                        self.global[reg] = byte;
+                        self.global[reg] = byte | self.status_bits[reg];
                     }
                 } else {
                     let bank = self.ldns.entry(self.ldn()).or_insert([0; 0xd0]);
@@ -82,7 +88,7 @@ impl Device for SuperIo {
 
     fn reset(&mut self) {
         self.index = 0;
-        self.global = [0; 0x30];
+        self.global = self.status_bits;
         self.global[0x20] = self.chip_id;
         self.global[0x21] = self.revision;
         self.ldns.clear();
