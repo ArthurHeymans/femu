@@ -315,7 +315,12 @@ mod save {
     pub const CR4: u64 = 0xfe58;
     pub const SMBASE: u64 = 0xfef8;
     pub const REVISION: u64 = 0xfefc;
+    pub const IO_RESTART: u64 = 0xff00;
     pub const AUTO_HALT_RESTART: u64 = 0xff02;
+    pub const IO_EDI: u64 = 0xff04;
+    pub const IO_ECX: u64 = 0xff08;
+    pub const IO_ESI: u64 = 0xff0c;
+    pub const IO_EIP: u64 = 0xff10;
     pub const SELECTORS: u64 = 0xffa8;
     pub const DR7: u64 = 0xffc8;
     pub const DR6: u64 = 0xffcc;
@@ -360,6 +365,15 @@ impl Cpu {
         put(save::EFLAGS, self.flags.into());
         put(save::CR3, self.cr3);
         put(save::CR0, self.cr0);
+        let (io_edi, io_ecx, io_esi, io_eip) = match self.last_io {
+            Some(io) => (io.edi, io.ecx, io.esi, io.ip),
+            None => (0, 0, 0, 0),
+        };
+        put(save::IO_EDI, io_edi);
+        put(save::IO_ECX, io_ecx);
+        put(save::IO_ESI, io_esi);
+        put(save::IO_EIP, io_eip);
+        env.mem_write(base + save::IO_RESTART, Width::B2, 0);
         env.mem_write(
             base + save::AUTO_HALT_RESTART,
             Width::B2,
@@ -420,10 +434,16 @@ impl Cpu {
         self.smbase = get(save::SMBASE);
         self.dr[7] = get(save::DR7);
         self.dr[6] = get(save::DR6);
-        self.ip = get(save::EIP);
+        let eip = get(save::EIP);
+        let io_eip = get(save::IO_EIP);
         self.flags = get(save::EFLAGS) as u32 | 2;
         self.cr3 = get(save::CR3);
         self.cr0 = get(save::CR0);
+        self.ip = if env.mem_read(base + save::IO_RESTART, Width::B2) == 0xff {
+            io_eip
+        } else {
+            eip
+        };
         self.halted = env.mem_read(base + save::AUTO_HALT_RESTART, Width::B2) & 1 != 0;
         self.smm = false;
         env.cr0_written(self.cr0);

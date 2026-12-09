@@ -154,6 +154,17 @@ pub struct Cpu {
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
     pub interrupt_shadow: bool,
+    /// Pre-instruction state of the last retired I/O instruction, for the SMM
+    /// I/O instruction restart save-state fields (`SMBASE + FF04h..FF10h`).
+    pub(crate) last_io: Option<IoState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IoState {
+    pub ip: u64,
+    pub edi: u64,
+    pub ecx: u64,
+    pub esi: u64,
 }
 
 impl Cpu {
@@ -192,6 +203,7 @@ impl Cpu {
             smbase: 0x3_0000,
             halted: false,
             interrupt_shadow: false,
+            last_io: None,
         };
         cpu.gpr[gpr::DX] = u64::from(signature);
         cpu.seg[seg::CS] = Segment {
@@ -242,10 +254,32 @@ impl Cpu {
         let instr = self.decode(env);
         let before = self.clone();
         self.interrupt_shadow = false;
+        self.last_io = None;
         self.ip = (self.ip + instr.len() as u64) & 0xffff_ffff;
         match self.execute(env, &instr) {
             Ok(()) if self.halted => Ok(Outcome::Halted),
-            Ok(()) => Ok(Outcome::Retired),
+            Ok(()) => {
+                use iced_x86::Mnemonic;
+                if matches!(
+                    instr.mnemonic(),
+                    Mnemonic::In
+                        | Mnemonic::Out
+                        | Mnemonic::Insb
+                        | Mnemonic::Insw
+                        | Mnemonic::Insd
+                        | Mnemonic::Outsb
+                        | Mnemonic::Outsw
+                        | Mnemonic::Outsd
+                ) {
+                    self.last_io = Some(IoState {
+                        ip: before.ip,
+                        edi: before.gpr[gpr::DI],
+                        ecx: before.gpr[gpr::CX],
+                        esi: before.gpr[gpr::SI],
+                    });
+                }
+                Ok(Outcome::Retired)
+            }
             Err(trap) => {
                 *self = before;
                 Err(match trap {
