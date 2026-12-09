@@ -33,6 +33,10 @@ pub trait Env {
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()>;
 
     fn rdtsc(&mut self) -> u64;
+
+    /// CR0 changed. The cache-disable bit matters to a machine that models
+    /// what the cache holds.
+    fn cr0_written(&mut self, _cr0: u64) {}
 }
 
 /// A segment register with its hidden descriptor cache.

@@ -267,7 +267,9 @@ impl Cpu {
 
         let carry = self.flags & CF != 0;
         match instr.mnemonic() {
-            M::Nop | M::Pause | M::Wait => {}
+            // One instruction at a time and no store buffer: every access is
+            // already ordered.
+            M::Nop | M::Pause | M::Wait | M::Mfence | M::Lfence | M::Sfence => {}
             M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // Between MMX registers, general registers and memory. The
@@ -771,6 +773,7 @@ impl Cpu {
                 // LMSW reaches PE, MP, EM and TS, and cannot clear PE.
                 let value = self.read(env, instr, 0)? & 0xf;
                 self.cr0 = self.cr0 & !0xe | value;
+                env.cr0_written(self.cr0);
             }
             M::Clts => self.cr0 &= !(1 << 3),
             // No cache or TLB is modelled, so there is nothing to flush.
@@ -846,7 +849,11 @@ impl Cpu {
         }
         if instr.op0_kind() == OpKind::Register && (dst.is_cr() || dst.is_dr()) {
             let value = self.read_register(src)? & 0xffff_ffff;
-            return self.write_control(dst, value);
+            self.write_control(dst, value)?;
+            if dst == Register::CR0 {
+                env.cr0_written(self.cr0);
+            }
+            return Ok(());
         }
         if instr.op1_kind() == OpKind::Register && (src.is_cr() || src.is_dr()) {
             let value = match (src.is_cr(), src.number()) {
