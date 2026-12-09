@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acpi;
 mod car;
 pub mod cmos;
 pub mod i8042;

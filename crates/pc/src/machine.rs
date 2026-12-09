@@ -143,7 +143,7 @@ impl<C: Chipset> Machine<C> {
             .enumerate()
             .filter(|(i, _)| !self.waiting[*i])
             .all(|(_, cpu)| cpu.halted);
-        if all_halted || self.system.instructions % QUANTUM == 0 {
+        if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
             self.system.chipset.tick();
         }
 

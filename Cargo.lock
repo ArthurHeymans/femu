@@ -47,6 +47,7 @@ name = "femu-pc"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
+ "femu-pci",
  "femu-x86",
  "tock-registers",
 ]

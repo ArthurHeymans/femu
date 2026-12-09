@@ -164,8 +164,18 @@ pub struct Lpc {
     pub gpiobase: Reg<u32>,
     #[reg(0x4c)]
     pub gpio_cntl: Reg<u8>,
-    #[block(0x50, len = 0xa0)]
-    pub specific: Latch<0xa0>,
+    #[block(0x50, len = 0x10)]
+    pub specific_50: Latch<0x10>,
+    /// PIRQA..PIRQD routing control (bit 7 = disabled, bits 3:0 = 8259 IRQ).
+    #[reg(0x60, mask = 0x8f, reset = 0x80)]
+    pub pirq_abcd: [Reg<u8>; 4],
+    #[block(0x64, len = 4)]
+    pub specific_64: Latch<4>,
+    /// PIRQE..PIRQH routing control (bit 7 = disabled, bits 3:0 = 8259 IRQ).
+    #[reg(0x68, mask = 0x8f, reset = 0x80)]
+    pub pirq_efgh: [Reg<u8>; 4],
+    #[block(0x6c, len = 0x84)]
+    pub specific_6c: Latch<0x84>,
     #[reg(0xf0)]
     pub rcba: Reg<u32>,
 }
@@ -274,7 +284,11 @@ impl I945Ich7 {
                 acpi_cntl: Reg::default(),
                 gpiobase: Reg::default(),
                 gpio_cntl: Reg::default(),
-                specific: Latch::default(),
+                specific_50: Latch::default(),
+                pirq_abcd: Default::default(),
+                specific_64: Latch::default(),
+                pirq_efgh: Default::default(),
+                specific_6c: Latch::default(),
                 rcba: Reg::default(),
             },
             functions: functions
@@ -338,13 +352,35 @@ impl I945Ich7 {
             .or_else(|| Some(within(addr, (1 << 20) - legacy, legacy)? + len - legacy))
     }
 
-    /// Where the interrupt pins of the southbridge's own functions go in
-    /// APIC mode, as the root complex registers are programmed now.
-    ///
-    /// Each device has a register naming the pin of every function (DxxIP)
-    /// and one naming the PIRQ each pin drives (DxxIR); PIRQA to PIRQH are
-    /// I/O APIC inputs 16 to 23. Functions behind bridges and the graphics
-    /// device are not covered.
+    /// Backing RAM bytes currently allocated by the memory controller.
+    pub fn ram_bytes(&self) -> &[u8] {
+        self.ram.bytes().unwrap_or(&[])
+    }
+
+    /// The 8259 PIC IRQ a PIRQ line (`0..8`) is routed to, if enabled.
+    pub fn pirq_pic_irq(&self, pirq: u8) -> Option<u8> {
+        let reg = match pirq {
+            0..4 => self.lpc.pirq_abcd[usize::from(pirq)].get(),
+            4..8 => self.lpc.pirq_efgh[usize::from(pirq - 4)].get(),
+            _ => return None,
+        };
+        (reg & 0x80 == 0).then_some(reg & 0x0f)
+    }
+
+    /// RCBA `DxxIR` offset for a southbridge device (27..=31).
+    fn device_ir_offset(device: u8) -> Option<u64> {
+        match device {
+            27 => Some(0x3148),
+            28 => Some(0x3146),
+            29 => Some(0x3144),
+            30 => Some(0x3142),
+            31 => Some(0x3140),
+            _ => None,
+        }
+    }
+
+    /// Where the interrupt pins of bus-0 functions go (APIC GSI and PIC IRQ),
+    /// as the root complex and LPC PIRQ registers are programmed now.
     pub fn interrupt_routes(&mut self) -> Vec<Route> {
         /// Device, and the offsets of its DxxIP and DxxIR in RCBA.
         const DEVICES: [(u8, u64, u64); 5] = [
@@ -355,6 +391,16 @@ impl I945Ich7 {
             (31, 0x3100, 0x3140),
         ];
         let mut routes = Vec::new();
+        // Northbridge integrated graphics (00:02.0) drives INTA# -> PIRQA.
+        if self.functions.contains_key(&IGD) {
+            routes.push(Route {
+                function: IGD,
+                pin: 0,
+                pirq: 0,
+                gsi: 16,
+                pic_irq: self.pirq_pic_irq(0),
+            });
+        }
         for (device, pins, pirqs) in DEVICES {
             let pins = self.rcba.read(pins, Width::B4);
             let pirqs = self.rcba.read(pirqs, Width::B2);
@@ -365,16 +411,49 @@ impl I945Ich7 {
                     continue;
                 };
                 if pin < 4 && self.functions.contains_key(&bdf) {
-                    let pirq = pirqs >> (4 * pin) & 7;
+                    let pirq = (pirqs >> (4 * pin) & 7) as u8;
                     routes.push(Route {
                         function: bdf,
                         pin: pin as u8,
-                        gsi: 16 + pirq as u8,
+                        pirq,
+                        gsi: 16 + pirq,
+                        pic_irq: self.pirq_pic_irq(pirq),
                     });
                 }
             }
         }
         routes
+    }
+
+    /// Computes where an interrupt pin of a device behind a bus-0 southbridge
+    /// bridge (`00:1c.x` PCIe root ports or `00:1e.0` PCI bridge) routes after
+    /// standard PCI pin swizzling.
+    pub fn route_behind_bridge(
+        &mut self,
+        bridge: Bdf,
+        child_bus: u8,
+        child_device: u8,
+        child_pin: u8,
+    ) -> Option<Route> {
+        if bridge.bus != 0 || child_pin >= 4 || !self.functions.contains_key(&bridge) {
+            return None;
+        }
+        let ir = Self::device_ir_offset(bridge.device)?;
+        let pirqs = self.rcba.read(ir, Width::B2);
+        // PCIe root ports (00:1c.f) rotate by function number as well as slot.
+        let swizzled = if bridge.device == 28 {
+            Route::swizzle(Route::swizzle(child_pin, child_device), bridge.function)
+        } else {
+            Route::swizzle(child_pin, child_device)
+        };
+        let pirq = (pirqs >> (4 * swizzled) & 7) as u8;
+        Some(Route {
+            function: Bdf::new(child_bus, child_device, 0),
+            pin: child_pin,
+            pirq,
+            gsi: 16 + pirq,
+            pic_irq: self.pirq_pic_irq(pirq),
+        })
     }
 
     /// How much RAM the memory controller decodes: up to the highest rank

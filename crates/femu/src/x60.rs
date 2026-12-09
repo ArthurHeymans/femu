@@ -91,5 +91,41 @@ mod tests {
             let route = routes.iter().find(|route| route.function == bdf);
             assert_eq!(route.map(|route| route.gsi), Some(*gsi), "{bdf}");
         }
+        // Northbridge integrated graphics (00:02.0) routes INTA# -> PIRQA -> GSI 16.
+        let igd = routes
+            .iter()
+            .find(|r| r.function == Bdf::new(0, 2, 0))
+            .expect("IGD route present");
+        assert_eq!((igd.pin, igd.pirq, igd.gsi), (0, 0, 16));
+    }
+
+    #[test]
+    fn pic_routing_and_bridge_swizzling() {
+        let mut chipset = chipset(vec![0; 0x1000], Clock::new(), Box::new(std::io::sink()));
+        // Program D28IR (PCIe root ports) = 0x3210 (A->PIRQA, B->PIRQB, C->PIRQC, D->PIRQD)
+        // and D30IR (PCI bridge) = 0x7654 (A->PIRQE..D->PIRQH).
+        chipset.rcba.write(0x3146, Width::B2, 0x3210);
+        chipset.rcba.write(0x3142, Width::B2, 0x7654);
+        // Program PIRQA -> IRQ 11, PIRQB -> IRQ 10, PIRQE -> disabled (0x80).
+        chipset.lpc.write(0x60, Width::B1, 11);
+        chipset.lpc.write(0x61, Width::B1, 10);
+
+        // Device 0 INTA# behind PCIe root port 00:1c.0 -> PIRQA (GSI 16, PIC IRQ 11).
+        let rp0 = chipset
+            .route_behind_bridge(Bdf::new(0, 0x1c, 0), 1, 0, 0)
+            .unwrap();
+        assert_eq!((rp0.pirq, rp0.gsi, rp0.pic_irq), (0, 16, Some(11)));
+
+        // Device 0 INTA# behind PCIe root port 00:1c.1 rotates by function -> PIRQB (GSI 17, PIC IRQ 10).
+        let rp1 = chipset
+            .route_behind_bridge(Bdf::new(0, 0x1c, 1), 2, 0, 0)
+            .unwrap();
+        assert_eq!((rp1.pirq, rp1.gsi, rp1.pic_irq), (1, 17, Some(10)));
+
+        // CardBus/FireWire slot 0 INTA# behind PCI bridge 00:1e.0 -> PIRQE (GSI 20, PIC disabled).
+        let pci = chipset
+            .route_behind_bridge(Bdf::new(0, 0x1e, 0), 5, 0, 0)
+            .unwrap();
+        assert_eq!((pci.pirq, pci.gsi, pci.pic_irq), (4, 20, None));
     }
 }

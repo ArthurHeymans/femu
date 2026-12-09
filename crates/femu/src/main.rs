@@ -145,8 +145,20 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     eprintln!("next: {}", machine.disassemble());
     eprintln!("{}", machine.cpus[0]);
     if options.routes {
-        for route in machine.system.chipset.interrupt_routes() {
+        let routes = machine.system.chipset.interrupt_routes();
+        for route in &routes {
             eprintln!("route: {route}");
+        }
+        if let Some(prt) = femu_pc::acpi::read_prt_from_ram(machine.system.chipset.ram_bytes()) {
+            let mismatches = femu_pc::acpi::verify_root_routes(&routes, &prt);
+            eprintln!(
+                "acpi _PRT: {} entries parsed, {} mismatches",
+                prt.len(),
+                mismatches.len()
+            );
+            for mismatch in mismatches {
+                eprintln!("  mismatch: {mismatch:?}");
+            }
         }
     }
     Ok(())

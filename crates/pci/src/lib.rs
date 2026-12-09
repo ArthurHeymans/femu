@@ -31,20 +31,39 @@ impl fmt::Display for Bdf {
     }
 }
 
-/// Where the interrupt pin of one function ends up: the global system
-/// interrupt an operating system has to be told about.
+/// Where the interrupt pin of one function ends up: its chipset PIRQ line,
+/// APIC global system interrupt, and legacy 8259 PIC IRQ (if enabled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
     pub function: Bdf,
     /// 0 is INTA#.
     pub pin: u8,
+    /// 0 is PIRQA, 7 is PIRQH.
+    pub pirq: u8,
     pub gsi: u8,
+    pub pic_irq: Option<u8>,
+}
+
+impl Route {
+    /// Standard PCI-to-PCI bridge interrupt pin swizzling.
+    pub const fn swizzle(child_pin: u8, child_device: u8) -> u8 {
+        (child_pin + child_device) & 3
+    }
 }
 
 impl fmt::Display for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let pin = char::from(b'A' + self.pin);
-        write!(f, "{} INT{pin}# -> GSI {}", self.function, self.gsi)
+        let pirq = char::from(b'A' + self.pirq);
+        write!(
+            f,
+            "{} INT{pin}# -> PIRQ{pirq} -> GSI {}",
+            self.function, self.gsi
+        )?;
+        if let Some(irq) = self.pic_irq {
+            write!(f, " (PIC IRQ {irq})")?;
+        }
+        Ok(())
     }
 }
 
