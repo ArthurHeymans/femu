@@ -1,0 +1,12 @@
+[package]
+name = "femu-ahci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+femu-bus.workspace = true
+femu-pci.workspace = true
+
+[lints]
+workspace = true

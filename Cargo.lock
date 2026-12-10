@@ -22,6 +22,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-ahci"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-pci",
+]
+
+[[package]]
 name = "femu-amd"
 version = "0.1.0"
 dependencies = [
