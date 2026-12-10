@@ -76,6 +76,12 @@ pub trait Chipset {
     /// Lets devices catch up with the clock. Called every few instructions.
     fn tick(&mut self) {}
 
+    /// Earliest machine timestamp in nanoseconds at which a device has a
+    /// scheduled event. Used when clock fast-forwarding is enabled.
+    fn next_event_ns(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether the interrupt controller is requesting the processor.
     fn interrupt_pending(&mut self) -> bool {
         false
