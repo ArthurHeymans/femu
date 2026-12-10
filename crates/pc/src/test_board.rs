@@ -5,7 +5,6 @@
 //! PIO peripherals, [`Line`] interrupt wiring, a typed violation sink, and a
 //! bounded post-handoff virtual-time DMA audit.
 
-use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -70,47 +69,7 @@ impl Device for DebugExit {
     }
 }
 
-/// Fixed-range MMIO peripheral mounted on [`TestBoard`].
-pub trait MmioPeripheral: Device + Any {
-    fn label(&self) -> &'static str;
-
-    fn tick(&mut self, _dma: &mut PciDma<'_>) {}
-
-    fn next_event_ns(&self) -> Option<u64> {
-        None
-    }
-
-    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
-        Vec::new()
-    }
-
-    fn arm_handoff(&mut self) {}
-
-    fn check_quiesced(&mut self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// Fixed-range PIO peripheral mounted on [`TestBoard`].
-pub trait IoPeripheral: Device + Any {
-    fn label(&self) -> &'static str;
-
-    fn tick(&mut self, _dma: &mut PciDma<'_>) {}
-
-    fn next_event_ns(&self) -> Option<u64> {
-        None
-    }
-
-    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
-        Vec::new()
-    }
-
-    fn arm_handoff(&mut self) {}
-
-    fn check_quiesced(&mut self) -> Vec<String> {
-        Vec::new()
-    }
-}
+pub use femu_bus::{IoPeripheral, MmioPeripheral};
 
 /// Typed violation collected from any subsystem on [`TestBoard`].
 #[derive(Debug)]
@@ -463,6 +422,8 @@ impl Chipset for TestBoard {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use super::*;
     use femu_pci::{
         Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction,

@@ -83,6 +83,7 @@ pub mod block;
 mod dma;
 mod map;
 mod mem;
+mod peripheral;
 mod reg;
 mod signal;
 
@@ -93,6 +94,7 @@ pub use dma::{DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityD
 pub use femu_derive::Device;
 pub use map::{AddressMap, Overlap, Unmapped};
 pub use mem::{Ram, Rom};
+pub use peripheral::{DeviceViolation, DmaContext, IoPeripheral, MmioPeripheral};
 pub use reg::{Reg, Register, Word};
 pub use signal::{Clock, Hit, Line};
 

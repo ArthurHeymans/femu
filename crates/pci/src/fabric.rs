@@ -113,9 +113,7 @@ impl fmt::Display for PciViolation {
 
 /// Trait implemented by device-specific typed violations (e.g. `femu_usb::Violation`)
 /// so violations stay typed through the fabric sink instead of stringifying early.
-pub trait DeviceViolation: fmt::Debug + fmt::Display + Any + 'static {
-    fn as_any(&self) -> &dyn Any;
-}
+pub use femu_bus::DeviceViolation;
 
 /// Typed violation collected from any endpoint in [`PciFabric`].
 #[derive(Debug)]
@@ -221,66 +219,7 @@ impl fmt::Display for QuiesceIssue {
 
 /// DMA context passed to [`PciEndpoint::tick`], enforcing both endpoint and
 /// ancestor-bridge Bus Master Enable permission at the [`DmaBus`] boundary.
-pub struct PciDma<'a> {
-    ram: &'a mut Ram,
-    bus: &'a mut DmaBus,
-    bme_allowed: bool,
-}
-
-impl<'a> PciDma<'a> {
-    pub fn new(ram: &'a mut Ram, bus: &'a mut DmaBus, bme_allowed: bool) -> Self {
-        bus.set_bme_enabled(bme_allowed);
-        Self {
-            ram,
-            bus,
-            bme_allowed,
-        }
-    }
-
-    /// Whether both the endpoint and every ancestor bridge currently allow Bus Master DMA.
-    pub fn bme_allowed(&self) -> bool {
-        self.bme_allowed
-    }
-
-    /// Underlying guest RAM (for controllers that enforce `bme_allowed()` on their own [`DmaBus`]).
-    pub fn ram_mut(&mut self) -> &mut Ram {
-        self.ram
-    }
-
-    pub fn dma_bus_mut(&mut self) -> &mut DmaBus {
-        self.bus
-    }
-
-    pub fn read_bytes(
-        &mut self,
-        label: &'static str,
-        addr: u64,
-        align: u64,
-        out: &mut [u8],
-    ) -> bool {
-        self.bus.read_bytes(self.ram, label, addr, align, out)
-    }
-
-    pub fn write_bytes(&mut self, label: &'static str, addr: u64, align: u64, data: &[u8]) -> bool {
-        self.bus.write_bytes(self.ram, label, addr, align, data)
-    }
-
-    pub fn read_u32(&mut self, label: &'static str, addr: u64, align: u64) -> Option<u32> {
-        self.bus.read_u32(self.ram, label, addr, align)
-    }
-
-    pub fn write_u32(&mut self, label: &'static str, addr: u64, align: u64, value: u32) -> bool {
-        self.bus.write_u32(self.ram, label, addr, align, value)
-    }
-
-    pub fn read_u64(&mut self, label: &'static str, addr: u64, align: u64) -> Option<u64> {
-        self.bus.read_u64(self.ram, label, addr, align)
-    }
-
-    pub fn write_u64(&mut self, label: &'static str, addr: u64, align: u64, value: u64) -> bool {
-        self.bus.write_u64(self.ram, label, addr, align, value)
-    }
-}
+pub type PciDma<'a> = femu_bus::DmaContext<'a>;
 
 /// Unified interface implemented by every PCI / PCIe function in [`PciFabric`]:
 /// host bridge, Type-1 PCIe bridges, strict quirk functions, and live controllers.
