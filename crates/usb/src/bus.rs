@@ -1,9 +1,12 @@
-//! HCD-agnostic USB wire types, port state, and device tree routing.
+//! Shared physical USB port topology, `Link` typestate, `PortOwner`, and `ControlPipe`.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use crate::fault::{FaultEvent, FaultScript};
 use crate::hub::Hub;
+use crate::violation::Violation;
 
 /// USB bus signaling speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +18,6 @@ pub enum UsbSpeed {
 }
 
 impl UsbSpeed {
-    /// xHCI Port Speed ID (PSI) for standard speeds.
     pub const fn xhci_speed_id(self) -> u8 {
         match self {
             Self::Full => 1,
@@ -33,6 +35,24 @@ impl UsbSpeed {
             Self::Super => 512,
         }
     }
+}
+
+/// Which host controller currently owns a physical root port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortOwner {
+    Xhci,
+    Ehci,
+    Companion(usize),
+}
+
+/// Typestate of one physical USB port (replaces five booleans and shadow flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Unpowered,
+    Disconnected,
+    Disabled,
+    Resetting { done_ns: Option<u64> },
+    Enabled,
 }
 
 /// Standard 8-byte USB SETUP packet.
@@ -64,14 +84,12 @@ impl SetupPacket {
     }
 }
 
-/// Outcome of one USB transfer (control, bulk, or interrupt).
+/// Outcome of one USB transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferResult {
-    /// IN transfer returned payload bytes (may be shorter than requested).
-    Data(Vec<u8>),
-    /// OUT transfer or zero-length status stage succeeded.
-    Ack,
-    /// Endpoint has no data ready (e.g., idle interrupt IN).
+    /// Transfer completed (empty vec for OUT/status ACK, payload bytes for IN).
+    Done(Vec<u8>),
+    /// Endpoint has no data ready (e.g. idle interrupt IN).
     Nak,
     /// Endpoint returned STALL.
     Stall,
@@ -81,55 +99,174 @@ pub enum TransferResult {
     TransactionError,
 }
 
-/// Trait implemented by every virtual USB device (HID, MSC, Hub, etc.).
+impl TransferResult {
+    pub fn ack() -> Self {
+        Self::Done(Vec::new())
+    }
+}
+
+/// Shared USB control-transfer state machine used by EHCI, OHCI, UHCI, and xHCI.
+///
+/// Buffers IN responses across multi-descriptor data stages and retains OUT data
+/// until the Status IN stage so control-OUT with data (such as HID SET_REPORT)
+/// succeeds cleanly.
+#[derive(Debug, Default)]
+pub enum ControlPipe {
+    #[default]
+    Idle,
+    DataIn {
+        setup: SetupPacket,
+        buf: Option<Vec<u8>>,
+        offset: usize,
+    },
+    DataOut {
+        setup: SetupPacket,
+        buf: Vec<u8>,
+        expected: usize,
+    },
+    StatusIn {
+        setup: SetupPacket,
+        out_data: Vec<u8>,
+    },
+    StatusOut,
+}
+
+impl ControlPipe {
+    pub fn on_setup(&mut self, setup: SetupPacket) -> TransferResult {
+        if setup.length == 0 {
+            *self = Self::StatusIn {
+                setup,
+                out_data: Vec::new(),
+            };
+        } else if setup.is_in() {
+            *self = Self::DataIn {
+                setup,
+                buf: None,
+                offset: 0,
+            };
+        } else {
+            *self = Self::DataOut {
+                setup,
+                buf: Vec::with_capacity(usize::from(setup.length)),
+                expected: usize::from(setup.length),
+            };
+        }
+        TransferResult::ack()
+    }
+
+    pub fn on_in(&mut self, dev: &mut dyn UsbDevice, max_len: usize) -> TransferResult {
+        match std::mem::take(self) {
+            Self::DataIn {
+                setup,
+                mut buf,
+                offset,
+            } => {
+                if buf.is_none() {
+                    match dev.control(setup, &[]) {
+                        TransferResult::Done(data) => buf = Some(data),
+                        other => return other,
+                    }
+                }
+                let data = buf.as_ref().unwrap();
+                let avail = data.len().saturating_sub(offset);
+                let take = avail.min(max_len);
+                let chunk = data[offset..offset + take].to_vec();
+                let next_offset = offset + take;
+                if next_offset >= data.len() || take < max_len {
+                    *self = Self::StatusOut;
+                } else {
+                    *self = Self::DataIn {
+                        setup,
+                        buf,
+                        offset: next_offset,
+                    };
+                }
+                TransferResult::Done(chunk)
+            }
+            Self::StatusIn { setup, out_data } => match dev.control(setup, &out_data) {
+                TransferResult::Done(_) => TransferResult::ack(),
+                other => other,
+            },
+            Self::DataOut {
+                setup,
+                buf,
+                expected: _,
+            } if max_len == 0 => match dev.control(setup, &buf) {
+                TransferResult::Done(_) => TransferResult::ack(),
+                other => other,
+            },
+            _ => TransferResult::TransactionError,
+        }
+    }
+
+    pub fn on_out(&mut self, dev: &mut dyn UsbDevice, data: &[u8]) -> TransferResult {
+        match std::mem::take(self) {
+            Self::StatusOut => TransferResult::ack(),
+            Self::DataIn { .. } if data.is_empty() => TransferResult::ack(),
+            Self::DataOut {
+                setup,
+                mut buf,
+                expected,
+            } => {
+                buf.extend_from_slice(data);
+                if buf.len() >= expected {
+                    *self = Self::StatusIn {
+                        setup,
+                        out_data: buf,
+                    };
+                } else {
+                    *self = Self::DataOut {
+                        setup,
+                        buf,
+                        expected,
+                    };
+                }
+                let _ = dev;
+                TransferResult::ack()
+            }
+            _ => TransferResult::TransactionError,
+        }
+    }
+}
+
+/// Trait implemented by every virtual USB device (Hub, HID, Mass Storage).
 pub trait UsbDevice {
     fn speed(&self) -> UsbSpeed;
     fn address(&self) -> u8;
     fn set_address(&mut self, addr: u8);
-
-    /// Bus reset: returns device to Default state (address 0).
     fn reset(&mut self);
-
-    /// Handles a control transfer (SETUP + optional OUT data -> IN data / Ack / Stall).
     fn control(&mut self, setup: SetupPacket, out_data: &[u8]) -> TransferResult;
 
-    /// Handles a bulk or interrupt IN transfer on `endpoint` (1..=15).
     fn transfer_in(&mut self, endpoint: u8, max_len: usize) -> TransferResult {
         let _ = (endpoint, max_len);
         TransferResult::Stall
     }
 
-    /// Handles a bulk or interrupt OUT transfer on `endpoint` (1..=15).
     fn transfer_out(&mut self, endpoint: u8, data: &[u8]) -> TransferResult {
         let _ = (endpoint, data);
         TransferResult::Stall
     }
 
-    /// Downcast hook for hubs so the bus can traverse child ports.
     fn as_hub(&self) -> Option<&Hub> {
         None
     }
 
-    /// Mutable downcast hook for hubs.
     fn as_hub_mut(&mut self) -> Option<&mut Hub> {
         None
     }
 
-    /// Optional keyboard key injection hook (`usage` = HID usage code).
     fn inject_key(&mut self, _modifiers: u8, _usage: u8) -> bool {
         false
     }
 
-    /// Advances device internal timers (e.g., hub port resets) to `now_ns`.
     fn tick(&mut self, _now_ns: u64) {}
 
-    /// Earliest future timestamp at which this device has a pending timer.
     fn next_event_ns(&self) -> Option<u64> {
         None
     }
 }
 
-/// 1-based port path from root (e.g. `[1]` for root port 1, `[2, 1]` for hub on port 2, child port 1).
+/// 1-based port path from root (`[1]` for root port 1, `[1, 2]` for hub on port 1, child port 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortPath(pub Vec<u8>);
 
@@ -146,42 +283,54 @@ impl PortPath {
 /// State of a single physical USB port (root port or external hub port).
 pub struct PortState {
     pub device: Option<Box<dyn UsbDevice>>,
-    pub powered: bool,
-    pub enabled: bool,
-    pub resetting: bool,
-    pub reset_done_ns: Option<u64>,
+    pub link: Link,
+    pub owner: PortOwner,
     pub connect_change: bool,
     pub enable_change: bool,
     pub reset_change: bool,
-    /// EHCI companion ownership bit (true = owned by companion OHCI/UHCI).
-    pub companion_owner: bool,
 }
 
 impl PortState {
-    pub fn new(powered: bool) -> Self {
+    pub fn new(powered: bool, owner: PortOwner) -> Self {
         Self {
             device: None,
-            powered,
-            enabled: false,
-            resetting: false,
-            reset_done_ns: None,
+            link: if powered {
+                Link::Disconnected
+            } else {
+                Link::Unpowered
+            },
+            owner,
             connect_change: false,
             enable_change: false,
             reset_change: false,
-            companion_owner: false,
         }
     }
 
-    pub fn connected(&self) -> bool {
-        self.powered && self.device.is_some()
+    pub fn is_powered(&self) -> bool {
+        self.link != Link::Unpowered
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.is_powered() && self.device.is_some()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.link == Link::Enabled
+    }
+
+    pub fn is_resetting(&self) -> bool {
+        matches!(self.link, Link::Resetting { .. })
     }
 
     pub fn attach(&mut self, dev: Box<dyn UsbDevice>) {
+        let auto_enable = dev.speed() == UsbSpeed::Super;
         self.device = Some(dev);
-        self.enabled = false;
-        self.resetting = false;
-        self.reset_done_ns = None;
-        if self.powered {
+        if self.is_powered() {
+            self.link = if auto_enable {
+                Link::Enabled
+            } else {
+                Link::Disabled
+            };
             self.connect_change = true;
         }
     }
@@ -189,13 +338,11 @@ impl PortState {
     pub fn detach(&mut self) -> Option<Box<dyn UsbDevice>> {
         let prev = self.device.take();
         if prev.is_some() {
-            if self.enabled {
+            if self.is_enabled() {
                 self.enable_change = true;
             }
-            self.enabled = false;
-            self.resetting = false;
-            self.reset_done_ns = None;
-            if self.powered {
+            if self.is_powered() {
+                self.link = Link::Disconnected;
                 self.connect_change = true;
             }
         }
@@ -203,80 +350,138 @@ impl PortState {
     }
 
     pub fn set_power(&mut self, on: bool) {
-        if self.powered == on {
+        match (self.is_powered(), on) {
+            (false, true) => {
+                if let Some(dev) = self.device.as_ref() {
+                    self.link = if dev.speed() == UsbSpeed::Super {
+                        Link::Enabled
+                    } else {
+                        Link::Disabled
+                    };
+                    self.connect_change = true;
+                } else {
+                    self.link = Link::Disconnected;
+                }
+            }
+            (true, false) => {
+                self.link = Link::Unpowered;
+                self.connect_change = false;
+                self.enable_change = false;
+                self.reset_change = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn start_reset(&mut self, done_ns: Option<u64>) {
+        if self.is_powered() {
+            self.link = Link::Resetting { done_ns };
+        }
+    }
+
+    pub fn finish_reset(&mut self, enable_if_present: bool) {
+        if !self.is_powered() {
             return;
         }
-        self.powered = on;
-        if on {
-            if self.device.is_some() {
-                self.connect_change = true;
-            }
-        } else {
-            self.enabled = false;
-            self.resetting = false;
-            self.reset_done_ns = None;
-            self.connect_change = false;
-            self.enable_change = false;
-            self.reset_change = false;
-        }
-    }
-
-    pub fn start_reset(&mut self, now_ns: u64, duration_ns: u64) {
-        self.resetting = true;
-        self.enabled = false;
-        self.reset_done_ns = Some(now_ns.saturating_add(duration_ns));
-    }
-
-    pub fn finish_reset(&mut self) {
-        self.resetting = false;
-        self.reset_done_ns = None;
         self.reset_change = true;
         if let Some(dev) = self.device.as_mut() {
             dev.reset();
-            self.enabled = true;
+            self.link = if enable_if_present {
+                Link::Enabled
+            } else {
+                Link::Disabled
+            };
         } else {
-            self.enabled = false;
+            self.link = Link::Disconnected;
+        }
+    }
+
+    pub fn disable(&mut self) {
+        if self.is_enabled() {
+            self.link = if self.device.is_some() {
+                Link::Disabled
+            } else {
+                Link::Disconnected
+            };
         }
     }
 }
 
-/// A USB root bus holding root ports and a programmable fault/event timeline.
+/// Shared physical USB root port bank, potentially shared across xHCI, EHCI, and companions.
+pub type SharedBus = Rc<RefCell<UsbBus>>;
+
+/// Physical USB root port bank plus scripted hotplug/fault timeline.
 pub struct UsbBus {
     pub ports: Vec<PortState>,
     script: FaultScript,
-    /// Stashed devices temporarily detached during `Bounce` or `PortMigrate`.
     in_transit: VecDeque<(u64, PortPath, Box<dyn UsbDevice>)>,
+    last_tick_ns: u64,
 }
 
 impl UsbBus {
-    pub fn new(num_ports: usize, initially_powered: bool) -> Self {
+    pub fn new(num_ports: usize, initially_powered: bool, initial_owner: PortOwner) -> Self {
         let ports = (0..num_ports)
-            .map(|_| PortState::new(initially_powered))
+            .map(|_| PortState::new(initially_powered, initial_owner))
             .collect();
         Self {
             ports,
             script: FaultScript::default(),
             in_transit: VecDeque::new(),
+            last_tick_ns: 0,
         }
+    }
+
+    pub fn new_shared(
+        num_ports: usize,
+        initially_powered: bool,
+        initial_owner: PortOwner,
+    ) -> SharedBus {
+        Rc::new(RefCell::new(Self::new(
+            num_ports,
+            initially_powered,
+            initial_owner,
+        )))
     }
 
     pub fn script_mut(&mut self) -> &mut FaultScript {
         &mut self.script
     }
 
-    /// Attaches a device at a 1-based port path (root port or behind hubs).
     pub fn attach(&mut self, path: &PortPath, dev: Box<dyn UsbDevice>) -> Result<(), &'static str> {
         let port = self.port_mut(path).ok_or("invalid USB port path")?;
         port.attach(dev);
         Ok(())
     }
 
-    /// Detaches a device at a 1-based port path.
     pub fn detach(&mut self, path: &PortPath) -> Option<Box<dyn UsbDevice>> {
         self.port_mut(path)?.detach()
     }
 
-    /// Looks up a port by 1-based path (`[root_port, hub_port, ...]`).
+    /// Transfers ownership of root port `port_idx` (0-based) to `new_owner`.
+    pub fn set_owner(&mut self, port_idx: usize, new_owner: PortOwner) {
+        let Some(port) = self.ports.get_mut(port_idx) else {
+            return;
+        };
+        if port.owner == new_owner {
+            return;
+        }
+        port.owner = new_owner;
+        if port.device.is_some() {
+            if port.is_powered() {
+                let auto_enable =
+                    new_owner == PortOwner::Xhci && port.device.as_ref().is_some_and(|d| d.speed() == UsbSpeed::Super);
+                port.link = if auto_enable {
+                    Link::Enabled
+                } else {
+                    Link::Disabled
+                };
+                port.connect_change = true;
+            }
+        } else if port.is_powered() {
+            port.link = Link::Disconnected;
+        }
+    }
+
     pub fn port_mut(&mut self, path: &PortPath) -> Option<&mut PortState> {
         let (&first, rest) = path.0.split_first()?;
         let mut current = self.ports.get_mut(usize::from(first.checked_sub(1)?))?;
@@ -287,29 +492,50 @@ impl UsbBus {
         Some(current)
     }
 
-    /// Finds an enabled device on this bus by its assigned USB device address.
+    /// Finds an enabled device on ports owned by `owner` by USB device address.
     ///
-    /// When `addr == 0`, returns the first enabled device still at address 0
-    /// (Default state). Only traverses enabled ports.
-    pub fn find_by_address_mut(&mut self, addr: u8) -> Option<&mut dyn UsbDevice> {
+    /// When `addr == 0`, returns `Err(Violation::AddressZeroCollision)` if more than
+    /// one enabled device owned by `owner` is at address 0 simultaneously.
+    pub fn find_by_address_for_owner_mut(
+        &mut self,
+        owner: PortOwner,
+        addr: u8,
+    ) -> Result<Option<&mut dyn UsbDevice>, Violation> {
+        if addr == 0 {
+            let count: usize = self
+                .ports
+                .iter()
+                .filter(|p| p.owner == owner && p.is_enabled())
+                .filter_map(|p| p.device.as_deref())
+                .map(count_addr_zero)
+                .sum();
+            if count > 1 {
+                return Err(Violation::AddressZeroCollision { count });
+            }
+        }
         for port in &mut self.ports {
-            if !port.enabled || !port.powered {
+            if port.owner != owner || !port.is_enabled() {
                 continue;
             }
             if let Some(dev) = port.device.as_deref_mut()
                 && let Some(found) = find_in_subtree_mut(dev, addr)
             {
-                return Some(found);
+                return Ok(Some(found));
             }
         }
-        None
+        Ok(None)
     }
 
-    /// Finds an enabled device by 1-based root port and xHCI 20-bit route string
-    /// (4 bits per tier, LSB first, 0 terminates).
-    pub fn find_by_route_mut(&mut self, root_port: u8, route: u32) -> Option<&mut dyn UsbDevice> {
+    /// Finds an enabled device by 1-based root port and xHCI 20-bit route string,
+    /// enforcing that `owner` currently owns `root_port`.
+    pub fn find_by_route_for_owner_mut(
+        &mut self,
+        owner: PortOwner,
+        root_port: u8,
+        route: u32,
+    ) -> Option<&mut dyn UsbDevice> {
         let port = self.ports.get_mut(usize::from(root_port.checked_sub(1)?))?;
-        if !port.enabled || !port.powered {
+        if port.owner != owner || !port.is_enabled() {
             return None;
         }
         let mut dev: &mut dyn UsbDevice = port.device.as_deref_mut()?;
@@ -319,7 +545,7 @@ impl UsbBus {
             remaining >>= 4;
             let hub = dev.as_hub_mut()?;
             let child_port = hub.port_mut(tier_port)?;
-            if !child_port.enabled || !child_port.powered {
+            if !child_port.is_enabled() {
                 return None;
             }
             dev = child_port.device.as_deref_mut()?;
@@ -327,9 +553,12 @@ impl UsbBus {
         Some(dev)
     }
 
-    /// Advances all port resets, hubs, and scheduled fault events to `now_ns`.
     pub fn tick(&mut self, now_ns: u64) {
-        // Process due in-transit re-attachments (from bounce / migration).
+        if now_ns < self.last_tick_ns {
+            return;
+        }
+        self.last_tick_ns = now_ns;
+
         let mut remaining = VecDeque::new();
         while let Some((at_ns, path, dev)) = self.in_transit.pop_front() {
             if at_ns <= now_ns {
@@ -340,7 +569,6 @@ impl UsbBus {
         }
         self.in_transit = remaining;
 
-        // Process due scripted events.
         while let Some(event) = self.script.pop_due(now_ns) {
             match event {
                 FaultEvent::Attach { path, device } => {
@@ -373,23 +601,27 @@ impl UsbBus {
             }
         }
 
-        // Advance hub timers.
         for port in &mut self.ports {
+            if let Link::Resetting {
+                done_ns: Some(done),
+            } = port.link
+                && now_ns >= done
+            {
+                port.finish_reset(true);
+            }
             if let Some(dev) = port.device.as_mut() {
                 dev.tick(now_ns);
             }
         }
     }
 
-    /// Earliest future timestamp at which the bus, a hub, or the fault script
-    /// has a scheduled event.
     pub fn next_event_ns(&self) -> Option<u64> {
         let mut earliest = self.script.next_event_ns();
         for (at_ns, _, _) in &self.in_transit {
             earliest = Some(earliest.map_or(*at_ns, |cur| cur.min(*at_ns)));
         }
         for port in &self.ports {
-            if let Some(t) = port.reset_done_ns {
+            if let Link::Resetting { done_ns: Some(t) } = port.link {
                 earliest = Some(earliest.map_or(t, |cur| cur.min(t)));
             }
             if let Some(dev) = port.device.as_ref()
@@ -402,13 +634,27 @@ impl UsbBus {
     }
 }
 
+fn count_addr_zero(dev: &dyn UsbDevice) -> usize {
+    let mut n = usize::from(dev.address() == 0);
+    if let Some(hub) = dev.as_hub() {
+        for child in hub.ports() {
+            if child.is_enabled()
+                && let Some(c) = child.device.as_deref()
+            {
+                n += count_addr_zero(c);
+            }
+        }
+    }
+    n
+}
+
 fn find_in_subtree_mut(dev: &mut dyn UsbDevice, addr: u8) -> Option<&mut dyn UsbDevice> {
     if dev.address() == addr {
         return Some(dev);
     }
     if let Some(hub) = dev.as_hub_mut() {
         for child in hub.ports_mut() {
-            if !child.enabled || !child.powered {
+            if !child.is_enabled() {
                 continue;
             }
             if let Some(child_dev) = child.device.as_deref_mut()

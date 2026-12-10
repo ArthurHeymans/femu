@@ -1,19 +1,27 @@
-//! Strict UHCI (USB 1.1) host controller model with I/O BAR4 and handoff checks.
+//! Strict UHCI (USB 1.1) host controller model with shared topology and 1 ms frame timing.
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaViolation, Ram, Width};
+use std::collections::BTreeMap;
+
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{SetupPacket, TransferResult, UsbBus, UsbSpeed};
+use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::violation::Violation;
 
 /// UHCI I/O BAR4 window size (32 bytes).
 pub const UHCI_IO_LEN: u32 = 32;
 
-/// Strict UHCI host controller attached to a [`UsbBus`].
+const FRAME_NS: u64 = 1_000_000;
+
+/// Strict UHCI host controller attached to a [`SharedBus`].
 pub struct UhciController {
     pub pci: Function,
-    pub bus: UsbBus,
+    pub bus: SharedBus,
+    owner: PortOwner,
+    port_offset: usize,
     clock: Clock,
     dma: DmaBus,
+    violations: Vec<Violation>,
 
     usbcmd: u16,
     usbsts_w1c: u16,
@@ -21,51 +29,84 @@ pub struct UhciController {
     frnum: u16,
     frbaseadd: u32,
     sofmod: u8,
-    port_reset_written: [bool; 2],
-    pending_setup: Option<(u8, u8, SetupPacket)>,
+    last_frame_ns: u64,
+    pipes: BTreeMap<u8, ControlPipe>,
 }
 
 impl UhciController {
     pub fn new(identity: Identity, clock: Clock) -> Self {
+        let bus = UsbBus::new_shared(2, true, PortOwner::Companion(0));
+        Self::with_shared_bus(identity, clock, bus, PortOwner::Companion(0), 0)
+    }
+
+    pub fn with_shared_bus(
+        identity: Identity,
+        clock: Clock,
+        bus: SharedBus,
+        owner: PortOwner,
+        port_offset: usize,
+    ) -> Self {
         let mut pci = Function::new(identity);
         pci.header.set_io_bar(4, UHCI_IO_LEN);
-        // Intel ICH USBLEGSUP at 0xC0: PIRQ enable (0x2000) set at reset like real BIOS handoff.
         pci.write(0xc0, Width::B2, 0x2000);
         Self {
             pci,
-            bus: UsbBus::new(2, true),
+            bus,
+            owner,
+            port_offset,
             clock,
             dma: DmaBus::new(DmaConfig::BIT32),
+            violations: Vec::new(),
             usbcmd: 0,
             usbsts_w1c: 0,
             usbintr: 0,
             frnum: 0,
             frbaseadd: 0,
             sofmod: 0x40,
-            port_reset_written: [false; 2],
-            pending_setup: None,
+            last_frame_ns: 0,
+            pipes: BTreeMap::new(),
         }
     }
 
     pub fn intel_ich9(clock: Clock) -> Self {
-        Self::new(
-            Identity {
-                vendor: 0x8086,
-                device: 0x2934,
-                revision: 0x03,
-                class: 0x0c_03_00,
-                header_type: 0,
-            },
+        Self::new(Self::ich9_identity(), clock)
+    }
+
+    pub fn intel_ich9_companion(
+        clock: Clock,
+        bus: SharedBus,
+        companion_idx: usize,
+        port_offset: usize,
+    ) -> Self {
+        let mut id = Self::ich9_identity();
+        id.header_type = 0x80; // Multifunction device (00:1d.0 UHCI + 00:1d.7 EHCI)
+        Self::with_shared_bus(
+            id,
             clock,
+            bus,
+            PortOwner::Companion(companion_idx),
+            port_offset,
         )
+    }
+
+    fn ich9_identity() -> Identity {
+        Identity {
+            vendor: 0x8086,
+            device: 0x2934,
+            revision: 0x03,
+            class: 0x0c_03_00,
+            header_type: 0,
+        }
     }
 
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }
 
-    pub fn take_violations(&mut self) -> Vec<DmaViolation> {
-        self.dma.take_violations()
+    pub fn take_violations(&mut self) -> Vec<Violation> {
+        let mut out = std::mem::take(&mut self.violations);
+        out.extend(self.dma.take_violations().into_iter().map(Violation::Dma));
+        out
     }
 
     pub fn check_quiesced(&mut self) -> Result<(), Vec<String>> {
@@ -85,11 +126,8 @@ impl UhciController {
                 self.usbsts_w1c
             ));
         }
-        let legsup = self.pci.read(0xc0, Width::B2) as u16;
-        if legsup & 0x2000 != 0 {
-            errs.push(format!(
-                "UHCI USBLEGSUP={legsup:#x} still has PIRQ enabled after handoff"
-            ));
+        for v in &self.violations {
+            errs.push(v.to_string());
         }
         for v in self.dma.violations() {
             errs.push(format!("UHCI {v}"));
@@ -98,37 +136,54 @@ impl UhciController {
     }
 
     pub fn next_event_ns(&self) -> Option<u64> {
-        self.bus.next_event_ns()
+        let mut earliest = self.bus.borrow().next_event_ns();
+        if self.usbcmd & 1 != 0 {
+            let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
+            earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
+        }
+        earliest
     }
 
     fn read_portsc(&self, index: usize) -> u16 {
-        let port = &self.bus.ports[index];
-        let mut val: u16 = 0x0080; // Bit 7 always 1 per UHCI spec
-        if port.connected() {
-            val |= 1 << 0; // CCS
+        let bus = self.bus.borrow();
+        let Some(port) = bus.ports.get(self.port_offset + index) else {
+            return 0x0080;
+        };
+        if port.owner != self.owner {
+            return 0x0080;
+        }
+        let mut val: u16 = 0x0080;
+        if port.is_connected() {
+            val |= 1 << 0;
             if let Some(dev) = port.device.as_ref()
                 && dev.speed() == UsbSpeed::Low
             {
-                val |= 1 << 8; // LSDA
+                val |= 1 << 8;
             }
         }
         if port.connect_change {
-            val |= 1 << 1; // CSC
+            val |= 1 << 1;
         }
-        if port.enabled {
-            val |= 1 << 2; // PED
+        if port.is_enabled() {
+            val |= 1 << 2;
         }
         if port.enable_change {
-            val |= 1 << 3; // PEDC
+            val |= 1 << 3;
         }
-        if port.resetting {
-            val |= 1 << 9; // PR
+        if port.is_resetting() {
+            val |= 1 << 9;
         }
         val
     }
 
     fn write_portsc(&mut self, index: usize, val: u16) {
-        let port = &mut self.bus.ports[index];
+        let mut bus = self.bus.borrow_mut();
+        let Some(port) = bus.ports.get_mut(self.port_offset + index) else {
+            return;
+        };
+        if port.owner != self.owner {
+            return;
+        }
         if val & (1 << 1) != 0 {
             port.connect_change = false;
         }
@@ -137,18 +192,13 @@ impl UhciController {
         }
         let pr = val & (1 << 9) != 0;
         if pr {
-            port.resetting = true;
-            port.enabled = false;
-            self.port_reset_written[index] = true;
-        } else if self.port_reset_written[index] {
-            self.port_reset_written[index] = false;
-            port.resetting = false;
-            if let Some(dev) = port.device.as_mut() {
-                dev.reset();
-            }
-        }
-        if !port.resetting {
-            port.enabled = (val & (1 << 2) != 0) && port.connected();
+            port.start_reset(None);
+        } else if port.is_resetting() {
+            port.finish_reset(val & (1 << 2) != 0);
+        } else if val & (1 << 2) != 0 && port.is_connected() {
+            port.link = crate::bus::Link::Enabled;
+        } else {
+            port.disable();
         }
     }
 
@@ -159,23 +209,30 @@ impl UhciController {
         self.frnum = 0;
         self.frbaseadd = 0;
         self.sofmod = 0x40;
-        self.port_reset_written = [false; 2];
-        self.pending_setup = None;
-        for port in &mut self.bus.ports {
-            port.enabled = false;
-            port.resetting = false;
-            port.connect_change = port.connected();
+        self.pipes.clear();
+        let mut bus = self.bus.borrow_mut();
+        for i in 0..2 {
+            if let Some(port) = bus.ports.get_mut(self.port_offset + i)
+                && port.owner == self.owner
+            {
+                port.disable();
+                port.connect_change = port.is_connected();
+            }
         }
     }
 
-    /// Processes the active UHCI frame list entry.
     pub fn process(&mut self, ram: &mut Ram) {
-        self.bus.tick(self.clock.now());
+        let now = self.clock.now();
+        self.bus.borrow_mut().tick(now);
         if self.usbcmd & 1 == 0 || self.frbaseadd == 0 {
             return;
         }
+        if now >= self.last_frame_ns + FRAME_NS {
+            let steps = ((now - self.last_frame_ns) / FRAME_NS) as u16;
+            self.last_frame_ns += u64::from(steps) * FRAME_NS;
+            self.frnum = self.frnum.wrapping_add(steps) & 0x7ff;
+        }
         let frame = u64::from(self.frnum & 0x3ff);
-        self.frnum = (self.frnum + 1) & 0x7ff;
         let Some(mut link) =
             self.dma
                 .read_u32(ram, "uhci_fl", u64::from(self.frbaseadd & !0xfff) + frame * 4, 4)
@@ -189,7 +246,6 @@ impl UhciController {
             }
             let addr = u64::from(link & !0xf);
             if link & 2 != 0 {
-                // Queue Head
                 let Some(hlink) = self.dma.read_u32(ram, "uhci_qh_h", addr, 16) else {
                     break;
                 };
@@ -201,34 +257,41 @@ impl UhciController {
                         break;
                     }
                     let td_addr = u64::from(elink & !0xf);
-                    let Some(next_td) = self.execute_td(ram, td_addr) else {
+                    let (next_td, retired) = self.execute_td(ram, td_addr);
+                    if !retired {
                         break;
-                    };
+                    }
                     elink = next_td;
                     self.dma.write_u32(ram, "uhci_qh_e_wb", addr + 4, 4, elink);
                 }
                 link = hlink;
             } else {
-                // Standalone Transfer Descriptor
-                let Some(next_td) = self.execute_td(ram, addr) else {
-                    break;
-                };
-                link = next_td;
+                // UHCI 1.1 §3.4.2: standalone inactive or NAK'd TD still follows its link.
+                let (next_link, _) = self.execute_td(ram, addr);
+                link = next_link;
             }
         }
     }
 
-    fn execute_td(&mut self, ram: &mut Ram, td_addr: u64) -> Option<u32> {
-        let link = self.dma.read_u32(ram, "uhci_td_link", td_addr, 16)?;
-        let ctrl_sts = self.dma.read_u32(ram, "uhci_td_cs", td_addr + 4, 4)?;
-        let token = self.dma.read_u32(ram, "uhci_td_tok", td_addr + 8, 4)?;
-        let buf = self.dma.read_u32(ram, "uhci_td_buf", td_addr + 12, 4)?;
-
+    /// Returns `(next_link_pointer, retired)`.
+    fn execute_td(&mut self, ram: &mut Ram, td_addr: u64) -> (u32, bool) {
+        let Some(link) = self.dma.read_u32(ram, "uhci_td_link", td_addr, 16) else {
+            return (1, false);
+        };
+        let Some(ctrl_sts) = self.dma.read_u32(ram, "uhci_td_cs", td_addr + 4, 4) else {
+            return (1, false);
+        };
         if ctrl_sts & (1 << 23) == 0 {
-            return None; // Not active
+            return (link, false);
         }
+        let Some(token) = self.dma.read_u32(ram, "uhci_td_tok", td_addr + 8, 4) else {
+            return (1, false);
+        };
+        let Some(buf) = self.dma.read_u32(ram, "uhci_td_buf", td_addr + 12, 4) else {
+            return (1, false);
+        };
 
-        let pid = (token & 0xff) as u8; // 0x2d=SETUP, 0x69=IN, 0xe1=OUT
+        let pid = (token & 0xff) as u8;
         let dev_addr = ((token >> 8) & 0x7f) as u8;
         let endpoint = ((token >> 15) & 0x0f) as u8;
         let max_len_raw = (token >> 21) & 0x7ff;
@@ -240,37 +303,29 @@ impl UhciController {
 
         let result = self.dispatch_td(ram, dev_addr, endpoint, pid, max_len, u64::from(buf));
         match result {
-            TransferResult::Nak => None,
-            TransferResult::Ack => {
-                let act_len = if max_len == 0 {
+            TransferResult::Nak => (link, false),
+            TransferResult::Done(data) => {
+                let actual = if pid == 0x69 {
+                    let copied = data.len().min(max_len);
+                    if copied > 0 {
+                        self.dma
+                            .write_bytes(ram, "uhci_td_in", u64::from(buf), 1, &data[..copied]);
+                    }
+                    copied
+                } else {
+                    max_len
+                };
+                let act_len = if actual == 0 {
                     0x7ff
                 } else {
-                    (max_len - 1) as u32
+                    (actual - 1) as u32
                 };
                 let new_cs = (ctrl_sts & !(0xff << 16) & !0x7ff) | act_len;
                 self.dma.write_u32(ram, "uhci_td_wb", td_addr + 4, 4, new_cs);
                 if ctrl_sts & (1 << 24) != 0 {
                     self.usbsts_w1c |= 1;
                 }
-                Some(link)
-            }
-            TransferResult::Data(data) => {
-                let copied = data.len().min(max_len);
-                if copied > 0 {
-                    self.dma
-                        .write_bytes(ram, "uhci_td_in", u64::from(buf), 1, &data[..copied]);
-                }
-                let act_len = if copied == 0 {
-                    0x7ff
-                } else {
-                    (copied - 1) as u32
-                };
-                let new_cs = (ctrl_sts & !(0xff << 16) & !0x7ff) | act_len;
-                self.dma.write_u32(ram, "uhci_td_wb", td_addr + 4, 4, new_cs);
-                if ctrl_sts & (1 << 24) != 0 {
-                    self.usbsts_w1c |= 1;
-                }
-                Some(link)
+                (link, true)
             }
             TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
                 let err = match result {
@@ -279,9 +334,10 @@ impl UhciController {
                     _ => (1 << 22) | (1 << 18),
                 };
                 let new_cs = (ctrl_sts & !(1 << 23)) | err;
-                self.dma.write_u32(ram, "uhci_td_err", td_addr + 4, 4, new_cs);
+                self.dma
+                    .write_u32(ram, "uhci_td_err", td_addr + 4, 4, new_cs);
                 self.usbsts_w1c |= 2;
-                None
+                (link, false)
             }
         }
     }
@@ -295,79 +351,44 @@ impl UhciController {
         max_len: usize,
         buf: u64,
     ) -> TransferResult {
+        if endpoint == 0 && pid == 0x2d {
+            let mut raw = [0u8; 8];
+            self.dma.read_bytes(ram, "uhci_setup", buf, 1, &mut raw);
+            let Some(setup) = SetupPacket::from_bytes(&raw) else {
+                return TransferResult::TransactionError;
+            };
+            return self.pipes.entry(dev_addr).or_default().on_setup(setup);
+        }
+
+        let out_buf = if pid == 0xe1 && max_len > 0 {
+            let mut out = vec![0u8; max_len];
+            self.dma.read_bytes(ram, "uhci_out", buf, 1, &mut out);
+            out
+        } else {
+            Vec::new()
+        };
+
+        let mut bus = self.bus.borrow_mut();
+        let dev = match bus.find_by_address_for_owner_mut(self.owner, dev_addr) {
+            Ok(Some(d)) => d,
+            Ok(None) => return TransferResult::TransactionError,
+            Err(v) => {
+                self.violations.push(v);
+                return TransferResult::TransactionError;
+            }
+        };
+
         if endpoint == 0 {
+            let pipe = self.pipes.entry(dev_addr).or_default();
             match pid {
-                0x2d => {
-                    let mut raw = [0u8; 8];
-                    self.dma.read_bytes(ram, "uhci_setup", buf, 1, &mut raw);
-                    let Some(setup) = SetupPacket::from_bytes(&raw) else {
-                        return TransferResult::TransactionError;
-                    };
-                    self.pending_setup = Some((dev_addr, endpoint, setup));
-                    TransferResult::Ack
-                }
-                0x69 => {
-                    let Some((s_addr, s_ep, setup)) = self.pending_setup else {
-                        return TransferResult::TransactionError;
-                    };
-                    if s_addr != dev_addr || s_ep != endpoint {
-                        return TransferResult::TransactionError;
-                    }
-                    if max_len == 0 && !setup.is_in() {
-                        self.pending_setup = None;
-                        let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                            return TransferResult::TransactionError;
-                        };
-                        return match dev.control(setup, &[]) {
-                            TransferResult::Ack | TransferResult::Data(_) => {
-                                TransferResult::Data(Vec::new())
-                            }
-                            other => other,
-                        };
-                    }
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    dev.control(setup, &[])
-                }
-                0xe1 => {
-                    let Some((s_addr, s_ep, setup)) = self.pending_setup else {
-                        return TransferResult::TransactionError;
-                    };
-                    if s_addr != dev_addr || s_ep != endpoint {
-                        return TransferResult::TransactionError;
-                    }
-                    if max_len == 0 && setup.is_in() {
-                        self.pending_setup = None;
-                        return TransferResult::Ack;
-                    }
-                    let mut out = vec![0u8; max_len];
-                    self.dma.read_bytes(ram, "uhci_ep0_out", buf, 1, &mut out);
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    let res = dev.control(setup, &out);
-                    self.pending_setup = None;
-                    res
-                }
+                0x69 => pipe.on_in(dev, max_len),
+                0xe1 => pipe.on_out(dev, &out_buf),
                 _ => TransferResult::TransactionError,
             }
         } else {
             match pid {
-                0x69 => {
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    dev.transfer_in(endpoint, max_len)
-                }
-                0xe1 => {
-                    let mut out = vec![0u8; max_len];
-                    self.dma.read_bytes(ram, "uhci_out", buf, 1, &mut out);
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    dev.transfer_out(endpoint, &out)
-                }
+                0x69 => dev.transfer_in(endpoint, max_len),
+                0xe1 => dev.transfer_out(endpoint, &out_buf),
                 _ => TransferResult::TransactionError,
             }
         }
