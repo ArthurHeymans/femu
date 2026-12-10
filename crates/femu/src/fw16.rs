@@ -29,6 +29,8 @@ pub fn chipset(
         boot.apob_dst.map(|a| format!("{a:#010x}")),
     );
     let mut phoenix = Phoenix::with_nvme_bridge(flash, boot, clock, console, FW16_NVME_BRIDGE);
+    // Keep FCH ACPI PM1/PM_TMR at 0x400..0x40c so it does not shadow ChromeOS EC 0x800..0x900.
+    phoenix.set_acpi_pm_base(0x400);
 
     // ChromeOS EC (NPCX/Zephyr) on eSPI:
     //   0x200..0x208: host command / status

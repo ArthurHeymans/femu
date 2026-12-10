@@ -221,10 +221,22 @@ impl<C: Chipset> Machine<C> {
                 system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
             }
         }
+        let is_amd_smm = cpu.smm_format == femu_x86::SmmFormat::Amd64;
         let prev_smbase = cpu.smbase;
+        let prev_msr_smbase = if is_amd_smm {
+            system.msrs.read(index, AMD_SMM_BASE)
+        } else {
+            None
+        };
         let outcome = cpu.step_cached(system, &mut self.decode_cache);
-        if cpu.smbase != prev_smbase {
-            system.msrs.set_raw(index, AMD_SMM_BASE, cpu.smbase);
+        if is_amd_smm {
+            if cpu.smbase != prev_smbase {
+                system.msrs.set_raw(index, AMD_SMM_BASE, cpu.smbase);
+            } else if let Some(msr_val) = system.msrs.read(index, AMD_SMM_BASE)
+                && Some(msr_val) != prev_msr_smbase
+            {
+                cpu.smbase = msr_val & 0xffff_ffff;
+            }
         }
         // Checked first: what was fetched there is not an instruction, so
         // whatever the processor made of it means nothing.

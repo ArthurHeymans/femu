@@ -24,6 +24,10 @@ impl Descriptor {
         self.hi & 1 << 15 != 0
     }
 
+    fn dpl(&self) -> u16 {
+        ((self.hi >> 13) & 3) as u16
+    }
+
     /// Code or data, as opposed to a gate or a system segment.
     fn is_memory(&self) -> bool {
         self.hi & 1 << 12 != 0
@@ -177,6 +181,11 @@ impl Cpu {
             let d = self.descriptor(env, selector)?;
             if !d.is_memory() && d.system_type() == 0xc {
                 // 64-bit Call Gate (16-byte GDT/LDT descriptor).
+                let old_cpl = self.seg[seg::CS].selector & 3;
+                let rpl = selector & 3;
+                if old_cpl > d.dpl() || rpl > d.dpl() {
+                    return Err(Fault::GeneralProtection(selector & !3).into());
+                }
                 if !d.present() {
                     return Err(Fault::NotPresent(selector & !3).into());
                 }
@@ -190,9 +199,13 @@ impl Cpu {
                 let target_offset =
                     u64::from((d.lo & 0xffff) | (d.hi & 0xffff_0000)) | (hi64 << 32);
                 let target_cs = (d.lo >> 16) as u16;
-                let cs = self.code_segment(env, target_cs)?;
-                let old_cpl = self.seg[seg::CS].selector & 3;
-                let new_cpl = target_cs & 3;
+                let target_desc = self.descriptor(env, target_cs)?;
+                let new_cpl = target_desc.dpl();
+                if new_cpl > old_cpl {
+                    return Err(Fault::GeneralProtection(target_cs & !3).into());
+                }
+                let mut cs = self.code_segment(env, target_cs)?;
+                cs.selector = (target_cs & !3) | new_cpl;
                 let old_cs = u64::from(self.seg[seg::CS].selector);
                 let old_ip = self.ip;
                 let old_ss = u64::from(self.seg[seg::SS].selector);
@@ -497,7 +510,8 @@ impl Cpu {
                 // AMD64 APM Vol 2 Table 10-1 SMM State-Save Area (SMBASE + 0xfe00..0xffff).
                 for (index, segment) in self.seg.iter().enumerate() {
                     let off = base + 0xfe00 + 16 * index as u64;
-                    let attrib: u16 = 0x0093
+                    let base_type: u16 = if index == seg::CS { 0x009b } else { 0x0093 };
+                    let attrib: u16 = base_type
                         | if segment.big { 1 << 14 } else { 0 }
                         | if segment.long { 1 << 13 } else { 0 };
                     env.mem_write(off, Width::B2, segment.selector.into());

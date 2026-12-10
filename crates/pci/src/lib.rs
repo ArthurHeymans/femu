@@ -163,15 +163,15 @@ pub struct Header {
     pub cardbus_cis: Reg<u32>,
     #[reg(0x2c)]
     pub subsystem: Reg<u32>,
-    #[reg(0x30)]
+    #[reg(0x30, ro)]
     pub expansion_rom: Reg<u32>,
-    #[reg(0x34)]
+    #[reg(0x34, ro)]
     pub capabilities_ptr: Reg<u8>,
     #[reg(0x3c)]
     pub interrupt_line: Reg<u8>,
     #[reg(0x3d)]
     pub interrupt_pin: Reg<u8>,
-    #[reg(0x3e)]
+    #[reg(0x3e, lock = self.identity.header_type & 0x7f != 1)]
     pub bridge_control: Reg<u16>,
 
     identity: Identity,
@@ -230,19 +230,12 @@ impl Header {
         self.bar.regs[index + 1].set(0);
     }
 
-    /// Marks `bar[index]` as unimplemented (read-only zero).
-    pub fn disable_bar(&mut self, index: usize) {
-        self.bar.mask[index] = 0;
-        self.bar.flags[index] = 0;
-        self.bar.regs[index].set(0);
-    }
-
     /// Configures Type 1 PCI-to-PCI bridge header fields (`0x10..0x27`):
     /// disables `BAR0`/`BAR1` and enforces standard alignment/64-bit bits on
     /// Memory Base/Limit (`0x20`) and Prefetchable Memory Base/Limit (`0x24`).
     pub fn configure_type1_bridge(&mut self) {
-        self.disable_bar(0);
-        self.disable_bar(1);
+        self.set_unused_bar(0);
+        self.set_unused_bar(1);
         // 0x20: Memory Base/Limit (bits 3:0 read-only 0)
         self.bar.mask[4] = 0xfff0_fff0;
         self.bar.flags[4] = 0;
@@ -303,7 +296,7 @@ impl PcieFunction {
         slot_status: u16,
     ) {
         self.header.status.set(0x0010); // Capabilities List
-        self.header.write(0x34, Width::B1, cap_offset);
+        self.header.capabilities_ptr.set(cap_offset as u8);
         self.specific
             .write(cap_offset - 0x40, Width::B4, 0x0042_0010);
         self.specific
@@ -448,6 +441,14 @@ mod tests {
         function.header.set_unused_bar(0);
         function.write(0x10, Width::B4, 0xffff_ffff);
         assert_eq!(function.read(0x10, Width::B4), 0);
+
+        // Expansion ROM (0x30), Capabilities Ptr (0x34), and Type 0 0x3e are read-only.
+        function.write(0x30, Width::B4, 0xffff_ffff);
+        function.write(0x34, Width::B1, 0x58);
+        function.write(0x3e, Width::B2, 0xffff);
+        assert_eq!(function.read(0x30, Width::B4), 0);
+        assert_eq!(function.read(0x34, Width::B1), 0);
+        assert_eq!(function.read(0x3e, Width::B2), 0);
     }
 
     #[test]

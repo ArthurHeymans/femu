@@ -30,12 +30,12 @@ pub struct ChromeEcState {
 impl Default for ChromeEcState {
     fn default() -> Self {
         let mut memmap = [0u8; 256];
-        // EC_MEMMAP_ID ("EC"), version 1, Host Command v2+v3 flags, AC present.
+        // EC_MEMMAP_ID ("EC"), version 1, Host Command v2+v3 flags, BATT_FLAG AC present.
         memmap[0x20] = b'E';
         memmap[0x21] = b'C';
         memmap[0x22] = 1;
         memmap[0x27] = 0x03;
-        memmap[0x40] = 0x01;
+        memmap[0x48] = 0x01;
         Self {
             packet: [0u8; 256],
             memmap,
@@ -101,7 +101,7 @@ impl ChromeEcState {
     }
 }
 
-/// Command/status window (`0x200..0x208`: `+0` data/trigger, `+4` status).
+/// Command/status window (`0x200..0x208`: `+0` host data, `+4` host cmd/status).
 pub struct ChromeEcCmdPort(pub Rc<RefCell<ChromeEcState>>);
 
 impl Device for ChromeEcCmdPort {
@@ -115,15 +115,17 @@ impl Device for ChromeEcCmdPort {
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        if offset == 0 && (value as u8) == EC_CMD_V3_TRIGGER {
-            self.0.borrow_mut().handle_v3_command();
+        if offset == 4 && (value as u8) == EC_CMD_V3_TRIGGER {
+            let mut st = self.0.borrow_mut();
+            st.status |= EC_LPC_STATUS_FROM_HOST;
+            st.handle_v3_command();
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
         match offset {
-            0 => Some("ec_cmd".into()),
-            4 => Some("ec_sts".into()),
+            0 => Some("ec_data".into()),
+            4 => Some("ec_cmd_sts".into()),
             _ => None,
         }
     }
@@ -209,7 +211,7 @@ mod tests {
         for (i, &b) in req.iter().enumerate() {
             pkt.write(i as u64, Width::B1, u64::from(b));
         }
-        cmd.write(0, Width::B1, u64::from(EC_CMD_V3_TRIGGER));
+        cmd.write(4, Width::B1, u64::from(EC_CMD_V3_TRIGGER));
 
         assert_eq!(pkt.read(0, Width::B1), 3);
         assert_eq!(pkt.read(2, Width::B2), 0); // EC_RES_SUCCESS

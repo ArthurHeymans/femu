@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use femu_bus::{Device, Ram, Width};
-use femu_pci::{Header, Identity, PcieFunction};
+use femu_pci::{Identity, PcieFunction};
 
 /// NVMe controller MMIO BAR0 size (16 KiB).
 pub const BAR0_SIZE: u32 = 0x4000;
@@ -109,12 +109,10 @@ impl Nvme {
             class: 0x01_08_02, // Mass Storage / Non-Volatile Memory / NVM Express
             header_type: 0x00,
         });
-        // BAR0: 16 KiB 64-bit non-prefetchable MMIO (flags = 0x04 -> 64-bit).
-        pci.header.set_mmio_bar_flags(0, BAR0_SIZE, 0x04);
-        // BAR1 is the upper 32 bits of the 64-bit BAR0; BAR2..BAR5 are unimplemented.
-        pci.header.bar_mut_zero_hi(1);
+        // BAR0/BAR1: 16 KiB 64-bit non-prefetchable MMIO; BAR2..BAR5 unimplemented.
+        pci.header.set_mmio64_bar(0, BAR0_SIZE, false);
         for i in 2..6 {
-            pci.header.disable_bar(i);
+            pci.header.set_unused_bar(i);
         }
         // Subsystem vendor/device ID.
         pci.header.write(0x2c, Width::B4, 0xa808_144d);
@@ -154,6 +152,13 @@ impl Nvme {
         self.pending
     }
 
+    pub fn disk_bytes(&self) -> Vec<u8> {
+        self.disk.clone()
+    }
+
+    const MAX_QUEUE_ENTRIES: u16 = 256;
+    const MAX_COMMANDS_PER_TICK: usize = 64;
+
     fn cap(&self) -> u64 {
         // MQES=255 (256 entries), CQR=1, TO=20 (10s), DSTRD=0, CSS=1 (NVM), MPSMIN=0, MPSMAX=0
         0x00ff | (1u64 << 16) | (0x14u64 << 24) | (1u64 << 37)
@@ -166,8 +171,8 @@ impl Nvme {
     }
 
     fn enable_controller(&mut self) {
-        let asqs = ((self.aqa & 0x0fff) as u16) + 1;
-        let acqs = (((self.aqa >> 16) & 0x0fff) as u16) + 1;
+        let asqs = (((self.aqa & 0x0fff) as u16) + 1).max(2);
+        let acqs = ((((self.aqa >> 16) & 0x0fff) as u16) + 1).max(2);
         self.sqs.insert(
             0,
             SubQueue {
@@ -189,41 +194,55 @@ impl Nvme {
             },
         );
         self.csts = 1; // RDY = 1
-        eprintln!(
-            "[nvme] controller enabled: ASQ={:#x} ({asqs}) ACQ={:#x} ({acqs})",
-            self.asq, self.acq
-        );
     }
 
-    /// Processes all pending submission queue entries using DMA against `ram`
+    /// Processes pending submission queue entries using DMA against `ram`
     /// with identity address translation.
     pub fn process(&mut self, ram: &mut Ram) {
-        self.process_dma(ram, |_, addr| addr);
+        self.process_dma(ram, |_, addr| Some(addr));
     }
 
-    /// Processes all pending submission queue entries using DMA against `ram`,
-    /// translating device IOVAs to physical RAM addresses via `translate`.
-    pub fn process_dma(&mut self, ram: &mut Ram, translate: impl Fn(&mut Ram, u64) -> u64) {
+    /// Processes up to [`Self::MAX_COMMANDS_PER_TICK`] pending submission queue
+    /// entries using DMA against `ram`, translating device IOVAs to physical RAM
+    /// addresses via `translate`. Returns early if PCI Bus Master Enable is off.
+    pub fn process_dma(&mut self, ram: &mut Ram, translate: impl Fn(&mut Ram, u64) -> Option<u64>) {
         if !self.pending || self.csts & 1 == 0 {
+            return;
+        }
+        // PCI Command bit 2 = Bus Master Enable.
+        if self.pci.header.command.get() & 0x4 == 0 {
             return;
         }
         self.pending = false;
         let mut dma = Dma { ram, translate };
         let qids: Vec<u16> = self.sqs.keys().copied().collect();
+        let mut budget = Self::MAX_COMMANDS_PER_TICK;
         for qid in qids {
-            loop {
+            while budget > 0 {
                 let (sq_base, sq_head, sq_size, cqid) = match self.sqs.get(&qid) {
-                    Some(sq) if sq.head != sq.tail => (sq.base, sq.head, sq.size, sq.cqid),
+                    Some(sq) if sq.size > 0 && sq.head != sq.tail && sq.tail < sq.size => {
+                        (sq.base, sq.head, sq.size, sq.cqid)
+                    }
                     _ => break,
                 };
-                let sqe_addr = sq_base + u64::from(sq_head) * 64;
+                budget -= 1;
+                let sqe_addr = sq_base.wrapping_add(u64::from(sq_head) * 64);
                 let mut sqe = [0u32; 16];
+                let mut ok = true;
                 for (i, w) in sqe.iter_mut().enumerate() {
-                    *w = dma.read(sqe_addr + (i as u64) * 4, Width::B4) as u32;
+                    let Some(val) = dma.read(sqe_addr.wrapping_add((i as u64) * 4), Width::B4)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    *w = val as u32;
                 }
                 let next_head = (sq_head + 1) % sq_size;
                 if let Some(sq) = self.sqs.get_mut(&qid) {
                     sq.head = next_head;
+                }
+                if !ok {
+                    continue;
                 }
 
                 let cid = (sqe[0] >> 16) as u16;
@@ -247,20 +266,30 @@ impl Nvme {
                 }
             }
         }
+        if self
+            .sqs
+            .values()
+            .any(|sq| sq.size > 0 && sq.head != sq.tail && sq.tail < sq.size)
+        {
+            self.pending = true;
+        }
     }
 
-    fn post_cqe<F: Fn(&mut Ram, u64) -> u64>(&mut self, dma: &mut Dma<'_, F>, cqe: Cqe) {
+    fn post_cqe<F: Fn(&mut Ram, u64) -> Option<u64>>(&mut self, dma: &mut Dma<'_, F>, cqe: Cqe) {
         let Some(cq) = self.cqs.get_mut(&cqe.cqid) else {
             return;
         };
-        let cqe_addr = cq.base + u64::from(cq.tail) * 16;
+        if cq.size == 0 {
+            return;
+        }
+        let cqe_addr = cq.base.wrapping_add(u64::from(cq.tail) * 16);
         let phase_bit = u32::from(cq.phase);
         let dw2 = u32::from(cqe.sq_head) | (u32::from(cqe.sqid) << 16);
         let dw3 = u32::from(cqe.cid) | (phase_bit << 16) | (u32::from(cqe.status) << 17);
         dma.write(cqe_addr, Width::B4, u64::from(cqe.dw0));
-        dma.write(cqe_addr + 4, Width::B4, 0);
-        dma.write(cqe_addr + 8, Width::B4, u64::from(dw2));
-        dma.write(cqe_addr + 12, Width::B4, u64::from(dw3));
+        dma.write(cqe_addr.wrapping_add(4), Width::B4, 0);
+        dma.write(cqe_addr.wrapping_add(8), Width::B4, u64::from(dw2));
+        dma.write(cqe_addr.wrapping_add(12), Width::B4, u64::from(dw3));
         cq.tail += 1;
         if cq.tail >= cq.size {
             cq.tail = 0;
@@ -268,7 +297,7 @@ impl Nvme {
         }
     }
 
-    fn exec_admin<F: Fn(&mut Ram, u64) -> u64>(
+    fn exec_admin<F: Fn(&mut Ram, u64) -> Option<u64>>(
         &mut self,
         sqe: &[u32; 16],
         dma: &mut Dma<'_, F>,
@@ -283,7 +312,6 @@ impl Nvme {
         match opcode {
             ADMIN_IDENTIFY => {
                 let cns = cdw10 & 0xff;
-                eprintln!("[nvme] ADMIN Identify CNS={cns:#x} nsid={nsid}");
                 let mut buf = [0u8; 4096];
                 match cns {
                     0x01 => {
@@ -323,13 +351,15 @@ impl Nvme {
             }
             ADMIN_CREATE_CQ => {
                 let qid = (cdw10 & 0xffff) as u16;
-                let size = ((cdw10 >> 16) as u16) + 1;
-                eprintln!("[nvme] ADMIN CreateCQ qid={qid} size={size} base={prp1:#x}");
+                let size = ((cdw10 >> 16) & 0xffff) + 1;
+                if qid == 0 || size < 2 || size > u32::from(Self::MAX_QUEUE_ENTRIES) {
+                    return (Some(0x0102), 0); // Invalid Queue Size / Identifier
+                }
                 self.cqs.insert(
                     qid,
                     CompQueue {
                         base: prp1 & !0xfff,
-                        size,
+                        size: size as u16,
                         head: 0,
                         tail: 0,
                         phase: true,
@@ -339,14 +369,20 @@ impl Nvme {
             }
             ADMIN_CREATE_SQ => {
                 let qid = (cdw10 & 0xffff) as u16;
-                let size = ((cdw10 >> 16) as u16) + 1;
+                let size = ((cdw10 >> 16) & 0xffff) + 1;
                 let cqid = (cdw11 >> 16) as u16;
-                eprintln!("[nvme] ADMIN CreateSQ qid={qid} size={size} cqid={cqid} base={prp1:#x}");
+                if qid == 0
+                    || size < 2
+                    || size > u32::from(Self::MAX_QUEUE_ENTRIES)
+                    || !self.cqs.contains_key(&cqid)
+                {
+                    return (Some(0x0102), 0);
+                }
                 self.sqs.insert(
                     qid,
                     SubQueue {
                         base: prp1 & !0xfff,
-                        size,
+                        size: size as u16,
                         head: 0,
                         tail: 0,
                         cqid,
@@ -391,14 +427,11 @@ impl Nvme {
                 (None, 0)
             }
             ADMIN_ABORT => (Some(0), 0),
-            _ => {
-                eprintln!("[nvme] ADMIN unknown opcode={opcode:#x}");
-                (Some(0), 0)
-            }
+            _ => (Some(0), 0),
         }
     }
 
-    fn exec_nvm<F: Fn(&mut Ram, u64) -> u64>(
+    fn exec_nvm<F: Fn(&mut Ram, u64) -> Option<u64>>(
         &mut self,
         sqe: &[u32; 16],
         dma: &mut Dma<'_, F>,
@@ -407,39 +440,48 @@ impl Nvme {
         let prp1 = u64::from(sqe[6]) | (u64::from(sqe[7]) << 32);
         let prp2 = u64::from(sqe[8]) | (u64::from(sqe[9]) << 32);
         let slba = u64::from(sqe[10]) | (u64::from(sqe[11]) << 32);
-        let nlb = (sqe[12] & 0xffff) as usize + 1;
+        let nlb = u64::from(sqe[12] & 0xffff) + 1;
 
         match opcode {
             NVM_READ => {
-                let byte_off = slba as usize * SECTOR_SIZE;
-                let byte_len = nlb * SECTOR_SIZE;
-                self.reads += 1;
-                eprintln!("[nvme] READ lba={slba} sectors={nlb} ({byte_len} bytes) -> prp1={prp1:#x}");
-                let mut data = vec![0u8; byte_len];
-                if byte_off < self.disk.len() {
-                    let avail = (self.disk.len() - byte_off).min(byte_len);
-                    data[..avail].copy_from_slice(&self.disk[byte_off..byte_off + avail]);
+                let Some(byte_off) = slba.checked_mul(SECTOR_SIZE as u64) else {
+                    return (Some(0x0080), 0); // LBA Out of Range
+                };
+                let Some(byte_len) = nlb.checked_mul(SECTOR_SIZE as u64) else {
+                    return (Some(0x0080), 0);
+                };
+                let Some(end) = byte_off.checked_add(byte_len) else {
+                    return (Some(0x0080), 0);
+                };
+                if end > self.disk.len() as u64 {
+                    return (Some(0x0080), 0);
                 }
-                dma_write_prp(dma, prp1, prp2, &data);
+                self.reads += 1;
+                let data = &self.disk[byte_off as usize..end as usize];
+                dma_write_prp(dma, prp1, prp2, data);
                 (Some(0), 0)
             }
             NVM_WRITE => {
-                let byte_off = slba as usize * SECTOR_SIZE;
-                let byte_len = nlb * SECTOR_SIZE;
-                self.writes += 1;
-                eprintln!("[nvme] WRITE lba={slba} sectors={nlb} ({byte_len} bytes) <- prp1={prp1:#x}");
-                let mut data = vec![0u8; byte_len];
-                dma_read_prp(dma, prp1, prp2, &mut data);
-                if byte_off + byte_len <= self.disk.len() {
-                    self.disk[byte_off..byte_off + byte_len].copy_from_slice(&data);
+                let Some(byte_off) = slba.checked_mul(SECTOR_SIZE as u64) else {
+                    return (Some(0x0080), 0);
+                };
+                let Some(byte_len) = nlb.checked_mul(SECTOR_SIZE as u64) else {
+                    return (Some(0x0080), 0);
+                };
+                let Some(end) = byte_off.checked_add(byte_len) else {
+                    return (Some(0x0080), 0);
+                };
+                if end > self.disk.len() as u64 {
+                    return (Some(0x0080), 0);
                 }
+                self.writes += 1;
+                let mut data = vec![0u8; byte_len as usize];
+                dma_read_prp(dma, prp1, prp2, &mut data);
+                self.disk[byte_off as usize..end as usize].copy_from_slice(&data);
                 (Some(0), 0)
             }
             NVM_FLUSH => (Some(0), 0),
-            _ => {
-                eprintln!("[nvme] NVM unknown opcode={opcode:#x}");
-                (Some(0), 0)
-            }
+            _ => (Some(0), 0),
         }
     }
 }
@@ -449,28 +491,45 @@ struct Dma<'a, F> {
     translate: F,
 }
 
-impl<F: Fn(&mut Ram, u64) -> u64> Dma<'_, F> {
-    fn read(&mut self, addr: u64, width: Width) -> u64 {
-        let pa = (self.translate)(self.ram, addr);
-        self.ram.read(pa, width)
+impl<F: Fn(&mut Ram, u64) -> Option<u64>> Dma<'_, F> {
+    fn read(&mut self, addr: u64, width: Width) -> Option<u64> {
+        let pa = (self.translate)(self.ram, addr)?;
+        Some(self.ram.read(pa, width))
     }
 
-    fn write(&mut self, addr: u64, width: Width, val: u64) {
-        let pa = (self.translate)(self.ram, addr);
+    fn write(&mut self, addr: u64, width: Width, val: u64) -> bool {
+        let Some(pa) = (self.translate)(self.ram, addr) else {
+            return false;
+        };
         self.ram.write(pa, width, val);
+        true
     }
 
-    fn write_bytes(&mut self, addr: u64, bytes: &[u8]) {
-        let pa = (self.translate)(self.ram, addr);
-        for (i, &b) in bytes.iter().enumerate() {
-            self.ram.write(pa + i as u64, Width::B1, u64::from(b));
+    fn write_bytes(&mut self, mut addr: u64, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let page_rem = 0x1000 - (addr as usize & 0xfff);
+            let chunk = page_rem.min(bytes.len());
+            if let Some(pa) = (self.translate)(self.ram, addr) {
+                for (i, &b) in bytes[..chunk].iter().enumerate() {
+                    self.ram.write(pa + i as u64, Width::B1, u64::from(b));
+                }
+            }
+            addr = addr.wrapping_add(chunk as u64);
+            bytes = &bytes[chunk..];
         }
     }
 
-    fn read_bytes(&mut self, addr: u64, bytes: &mut [u8]) {
-        let pa = (self.translate)(self.ram, addr);
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = self.ram.read(pa + i as u64, Width::B1) as u8;
+    fn read_bytes(&mut self, mut addr: u64, mut bytes: &mut [u8]) {
+        while !bytes.is_empty() {
+            let page_rem = 0x1000 - (addr as usize & 0xfff);
+            let chunk = page_rem.min(bytes.len());
+            if let Some(pa) = (self.translate)(self.ram, addr) {
+                for (i, b) in bytes[..chunk].iter_mut().enumerate() {
+                    *b = self.ram.read(pa + i as u64, Width::B1) as u8;
+                }
+            }
+            addr = addr.wrapping_add(chunk as u64);
+            bytes = &mut bytes[chunk..];
         }
     }
 }
@@ -482,7 +541,7 @@ fn write_ascii(dst: &mut [u8], s: &[u8]) {
 }
 
 /// Transfers `data` into guest `ram` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
-fn dma_write_prp<F: Fn(&mut Ram, u64) -> u64>(
+fn dma_write_prp<F: Fn(&mut Ram, u64) -> Option<u64>>(
     dma: &mut Dma<'_, F>,
     prp1: u64,
     prp2: u64,
@@ -504,8 +563,10 @@ fn dma_write_prp<F: Fn(&mut Ram, u64) -> u64>(
     // PRP2 points to a PRP list of 64-bit page addresses.
     let mut list_addr = prp2;
     while done < data.len() {
-        let entry = dma.read(list_addr, Width::B8);
-        list_addr += 8;
+        let Some(entry) = dma.read(list_addr, Width::B8) else {
+            return;
+        };
+        list_addr = list_addr.wrapping_add(8);
         let chunk = 0x1000.min(data.len() - done);
         dma.write_bytes(entry, &data[done..done + chunk]);
         done += chunk;
@@ -513,7 +574,7 @@ fn dma_write_prp<F: Fn(&mut Ram, u64) -> u64>(
 }
 
 /// Transfers `data.len()` bytes from guest `ram` following NVMe PRP1 / PRP2 / PRP list rules.
-fn dma_read_prp<F: Fn(&mut Ram, u64) -> u64>(
+fn dma_read_prp<F: Fn(&mut Ram, u64) -> Option<u64>>(
     dma: &mut Dma<'_, F>,
     prp1: u64,
     prp2: u64,
@@ -533,8 +594,10 @@ fn dma_read_prp<F: Fn(&mut Ram, u64) -> u64>(
     }
     let mut list_addr = prp2;
     while done < data.len() {
-        let entry = dma.read(list_addr, Width::B8);
-        list_addr += 8;
+        let Some(entry) = dma.read(list_addr, Width::B8) else {
+            return;
+        };
+        list_addr = list_addr.wrapping_add(8);
         let chunk = 0x1000.min(data.len() - done);
         dma.read_bytes(entry, &mut data[done..done + chunk]);
         done += chunk;
@@ -592,12 +655,20 @@ impl Device for Nvme {
             let qid = db_index / 2;
             let is_cq = db_index % 2 == 1;
             if is_cq {
-                if let Some(cq) = self.cqs.get_mut(&qid) {
-                    cq.head = (val32 & 0xffff) as u16;
+                let head = (val32 & 0xffff) as u16;
+                if let Some(cq) = self.cqs.get_mut(&qid)
+                    && head < cq.size
+                {
+                    cq.head = head;
                 }
-            } else if let Some(sq) = self.sqs.get_mut(&qid) {
-                sq.tail = (val32 & 0xffff) as u16;
-                self.pending = true;
+            } else {
+                let tail = (val32 & 0xffff) as u16;
+                if let Some(sq) = self.sqs.get_mut(&qid)
+                    && tail < sq.size
+                {
+                    sq.tail = tail;
+                    self.pending = true;
+                }
             }
             return;
         }
@@ -642,18 +713,6 @@ impl Device for Nvme {
     }
 }
 
-/// Extension on [`Header`] for configuring the upper 32-bit half of a 64-bit BAR.
-trait HeaderExt {
-    fn bar_mut_zero_hi(&mut self, index: usize);
-}
-
-impl HeaderExt for Header {
-    fn bar_mut_zero_hi(&mut self, index: usize) {
-        // Upper 32 bits of a 64-bit BAR are fully writable (zero-masked for 32-bit size).
-        self.bar.write((index as u64) * 4, Width::B4, 0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,6 +728,7 @@ mod tests {
         let mut disk = vec![0u8; 4096];
         disk[512..520].copy_from_slice(b"EFI PART");
         let mut nvme = Nvme::new(disk);
+        nvme.pci.header.command.set(0x6); // Memory Space + Bus Master Enable
         let mut ram = Ram::new(0x2_0000);
 
         let asq = 0x1000u64;
@@ -737,5 +797,24 @@ mod tests {
             *b = ram.read(io_buf + i as u64, Width::B1) as u8;
         }
         assert_eq!(&got, b"EFI PART");
+
+        // Out-of-range doorbell tail must be ignored (no infinite loop).
+        nvme.write(0x1008, Width::B4, 999);
+        assert!(!nvme.has_pending());
+        nvme.process(&mut ram);
+        assert_eq!(nvme.reads, 1);
+
+        // Out-of-range LBA read returns status 0x0080 (LBA Out of Range).
+        let mut bad_rd = [0u32; 16];
+        bad_rd[0] = u32::from(NVM_READ) | (0x43 << 16);
+        bad_rd[1] = 1;
+        bad_rd[6] = io_buf as u32;
+        bad_rd[10] = 999_999;
+        write_sqe(&mut ram, iosq, 1, &bad_rd);
+        nvme.write(0x1008, Width::B4, 2);
+        nvme.process(&mut ram);
+        let dw3 = ram.read(iocq + 16 + 12, Width::B4) as u32;
+        assert_eq!(dw3 & 0xffff, 0x43);
+        assert_eq!(dw3 >> 17, 0x0080);
     }
 }

@@ -1046,20 +1046,28 @@ impl AmdIommu {
         }
     }
 
-    fn translate(&self, ram: &mut Ram, dev_id: u16, iova: u64) -> u64 {
+    fn translate(&self, ram: &mut Ram, dev_id: u16, iova: u64) -> Option<u64> {
+        // Explicit identity bypass when IOMMU is disabled or Device Table not configured.
         if self.control & 1 == 0 {
-            return iova;
+            return Some(iova);
         }
         let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
         if dte_base == 0 {
-            return iova;
+            return Some(iova);
         }
         let dw0 = ram.read(dte_base + u64::from(dev_id) * 32, Width::B8);
         let valid = dw0 & 1 != 0;
         let tv = dw0 & 2 != 0;
         let mode = ((dw0 >> 9) & 7) as u32;
-        if !valid || !tv || mode == 0 || mode > 6 {
-            return iova;
+        if !valid {
+            return None;
+        }
+        // Valid DTE with TV=0 or Mode=0 explicitly bypasses address translation.
+        if !tv || mode == 0 {
+            return Some(iova);
+        }
+        if mode > 6 {
+            return None;
         }
         let mut table = dw0 & 0x000f_ffff_ffff_f000;
         let mut level = mode;
@@ -1068,17 +1076,17 @@ impl AmdIommu {
             let idx = (iova >> shift) & 0x1ff;
             let pte = ram.read(table + idx * 8, Width::B8);
             if pte & 1 == 0 {
-                return iova;
+                return None;
             }
             let next_level = ((pte >> 9) & 7) as u32;
             if next_level == 0 || next_level == 7 || level == 1 {
                 let page_mask = (1u64 << shift) - 1;
-                return (pte & 0x000f_ffff_ffff_f000 & !page_mask) | (iova & page_mask);
+                return Some((pte & 0x000f_ffff_ffff_f000 & !page_mask) | (iova & page_mask));
             }
             table = pte & 0x000f_ffff_ffff_f000;
             level = next_level;
         }
-        iova
+        None
     }
 }
 
@@ -1285,7 +1293,7 @@ impl Phoenix {
                 func.header.configure_type1_bridge();
             } else {
                 for i in 0..6 {
-                    func.header.disable_bar(i);
+                    func.header.set_unused_bar(i);
                 }
             }
             pci_functions.insert(bdf, func);
@@ -1348,19 +1356,19 @@ impl Phoenix {
         }
         // Minimal Display Controller on Internal Bus A (bus_a:00.0):
         // BAR0 = 16 MiB 64-bit prefetchable, BAR2 = 2 MiB 64-bit prefetchable,
-        // BAR5 = 512 KiB 32-bit MMIO. Exposes a TypePMem64 BAR (as the Phoenix iGPU
+        // BAR5 = 512 KiB 32-bit MMIO. Exposes TypePMem64 BARs (as the Phoenix iGPU
         // does on real hardware) required by AMD/Insyde PciHostBridgeDxe AllocateResources,
-        // without matching the RDNA3 GOP driver (1002:15bf) which requires full GPU MMIO.
+        // using an unassigned device ID that matches neither AmdGopDxe nor Linux bochs-drm.
         let mut igpu = PcieFunction::new(Identity {
-            vendor: 0x1234,
-            device: 0x1111,
+            vendor: AMD_VENDOR,
+            device: 0x0000,
             revision: 0x00,
             class: 0x03_80_00,
             header_type: 0x00,
         });
-        igpu.header.set_mmio_bar_flags(0, 0x0100_0000, 0x0c);
-        igpu.header.set_mmio_bar_flags(2, 0x0020_0000, 0x0c);
-        igpu.header.disable_bar(4);
+        igpu.header.set_mmio64_bar(0, 0x0100_0000, true);
+        igpu.header.set_mmio64_bar(2, 0x0020_0000, true);
+        igpu.header.set_unused_bar(4);
         igpu.header.set_mmio_bar(5, 0x0008_0000);
 
         // Pre-initialize FCH MMIO ACPI timer/power defaults.
@@ -1373,9 +1381,8 @@ impl Phoenix {
         fch_mmio.write(0x364, Width::B2, 0x0808);
         fch_mmio.write(0x36a, Width::B2, 0x00b2);
 
-        let smn_flash: Rc<[u8]> = Rc::from(flash_bytes.as_slice());
-        let smn = Rc::new(RefCell::new(Smn::new(smn_flash)));
         let shared_flash = Rc::new(RefCell::new(flash_bytes));
+        let smn = Rc::new(RefCell::new(Smn::new(Rc::clone(&shared_flash))));
         let spi_mmio = FchSpi::new(Rc::clone(&shared_flash));
 
         Self {
@@ -1422,6 +1429,19 @@ impl Phoenix {
     /// Attaches a PCIe NVMe SSD controller behind `nvme_bridge`, backed by `disk`.
     pub fn attach_nvme(&mut self, disk: Vec<u8>) {
         self.nvme = Some(Nvme::new(disk));
+    }
+
+    /// Sets the default FCH ACPI PM1/PM_TMR I/O base (`PMIO +0x360/+0x362/+0x364`).
+    pub fn set_acpi_pm_base(&mut self, pm1_base: u16) {
+        self.fch_mmio.write(0x360, Width::B2, u64::from(pm1_base));
+        self.fch_mmio
+            .write(0x362, Width::B2, u64::from(pm1_base.wrapping_add(4)));
+        self.fch_mmio
+            .write(0x364, Width::B2, u64::from(pm1_base.wrapping_add(8)));
+    }
+
+    pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
+        self.nvme.as_ref().map(Nvme::disk_bytes)
     }
 
     pub fn reset_pending(&self) -> bool {
@@ -1760,10 +1780,11 @@ impl Chipset for Phoenix {
         self.hpet.tick(&mut self.ioapic);
         self.process_psp_cmd();
         self.iommu.process_commands(&mut self.ram);
-        let nvme_dev_id = self.nvme_bus().map_or(0, |b| u16::from(b) << 8);
-        if let Some(nvme) = &mut self.nvme
+        if let Some(nvme_bus) = self.nvme_bus()
+            && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
         {
+            let nvme_dev_id = u16::from(nvme_bus) << 8;
             let iommu = &self.iommu;
             nvme.process_dma(&mut self.ram, |ram, iova| {
                 iommu.translate(ram, nvme_dev_id, iova)
@@ -1895,14 +1916,18 @@ mod tests {
         ram.write(0x3000 + 5 * 8, Width::B8, 0x1_2000 | 1);
 
         // Disabled IOMMU passes IOVA through unchanged.
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), 0x5123);
+        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x5123));
 
         // Program Device Table, Command Buffer (ComLen=8 -> 256 entries), Control (IommuEn|CmdBufEn).
         iommu.write(0x0000, Width::B8, 0x1000);
         iommu.write(0x0008, Width::B8, 0x4000 | (8u64 << 56));
         iommu.write(0x0018, Width::B8, 1 | (1 << 12));
 
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), 0x1_2123);
+        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x1_2123));
+        // Unmapped IOVA page faults instead of falling back to identity DMA.
+        assert_eq!(iommu.translate(&mut ram, dev_id, 0x6000), None);
+        // Invalid DTE faults instead of falling back to identity DMA.
+        assert_eq!(iommu.translate(&mut ram, 0x0200, 0x5123), None);
 
         // Queue a COMPLETION_WAIT command with Store=1 targeting 0x6000.
         ram.write(0x4000, Width::B4, 0x6000 | 1); // store_addr lo | S=1

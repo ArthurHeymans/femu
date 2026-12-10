@@ -360,7 +360,20 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             run_machine(chipset, merom::t7300(), clock, trace, options)
         }
         Board::K11 | Board::Fw16 => {
-            let disk_data = match &options.disk {
+            if options.kernel.is_some()
+                || options.initrd.is_some()
+                || !options.spd.is_empty()
+                || options.cmos.is_some()
+                || options.save_cmos.is_some()
+                || !options.keys.is_empty()
+                || options.routes
+            {
+                return Err(
+                    "options --kernel/--initrd/--spd/--cmos/--save-cmos/--key/--routes are not supported on AMD Phoenix boards"
+                        .into(),
+                );
+            }
+            let mut disk_data = match &options.disk {
                 Some(path) => {
                     Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
                 }
@@ -380,8 +393,8 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     }
                     _ => unreachable!(),
                 };
-                if let Some(data) = &disk_data {
-                    chipset.attach_nvme(data.clone());
+                if let Some(data) = disk_data.take() {
+                    chipset.attach_nvme(data);
                 }
                 let reset_cs_base = chipset.boot.reset_cs_base;
                 let mut machine = Machine::new(
@@ -405,6 +418,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         if let Some(nvme) = &machine.system.chipset.nvme {
                             eprintln!("nvme: {} reads, {} writes", nvme.reads, nvme.writes);
                         }
+                        trace = Some(std::mem::replace(
+                            &mut machine.system.trace,
+                            Trace::discard(),
+                        ));
+                        disk_data = machine.system.chipset.nvme_disk_bytes();
                         if boot_num < 2 && machine.system.chipset.take_reset() {
                             next_flash = Some(machine.system.chipset.flash_bytes());
                         }

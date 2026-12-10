@@ -99,6 +99,10 @@ impl Device for IoApic {
         }
     }
 
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn name(&self, offset: u64) -> Option<String> {
         match (offset, Self::entry(self.index)) {
             (Self::INDEX, _) => Some("index".into()),

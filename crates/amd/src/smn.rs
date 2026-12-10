@@ -5,6 +5,7 @@
 //! written values in a backing map so firmware read-modify-write sequences
 //! behave consistently.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -42,8 +43,8 @@ pub const NBIO_PSP_BAR_HI: u32 = 0x13b1_02e4;
 /// State of the SMN register fabric for one die.
 pub struct Smn {
     regs: BTreeMap<u32, u32>,
-    /// SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
-    flash: Rc<[u8]>,
+    /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
+    flash: Rc<RefCell<Vec<u8>>>,
     /// PSP C2P mailbox command/status register.
     pub psp_cmd: u32,
     pub psp_buf_lo: u32,
@@ -58,7 +59,7 @@ pub struct Smn {
 }
 
 impl Smn {
-    pub fn new(flash: Rc<[u8]>) -> Self {
+    pub fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
         let mut regs = BTreeMap::new();
         // MP0_C2PMSG_37 / PSP feature flags: report normal boot (not recovery).
         regs.insert(0x0381_0594, 0);
@@ -78,7 +79,7 @@ impl Smn {
 
 impl Default for Smn {
     fn default() -> Self {
-        Self::new(Rc::from([]))
+        Self::new(Rc::new(RefCell::new(Vec::new())))
     }
 }
 
@@ -86,12 +87,15 @@ impl Smn {
     pub fn read(&mut self, addr: u32) -> u32 {
         let aligned = addr & !3;
         // 64 MiB SMN SPI ROM window (0x4400_0000..0x4800_0000), wrapping at flash size.
-        if (0x4400_0000..0x4800_0000).contains(&aligned) && !self.flash.is_empty() {
-            let off = ((aligned - 0x4400_0000) as usize) % self.flash.len();
-            if off + 4 <= self.flash.len() {
-                return u32::from_le_bytes(self.flash[off..off + 4].try_into().unwrap());
+        if (0x4400_0000..0x4800_0000).contains(&aligned) {
+            let flash = self.flash.borrow();
+            if !flash.is_empty() {
+                let off = ((aligned - 0x4400_0000) as usize) % flash.len();
+                if off + 4 <= flash.len() {
+                    return u32::from_le_bytes(flash[off..off + 4].try_into().unwrap());
+                }
+                return 0xffff_ffff;
             }
-            return 0xffff_ffff;
         }
         match aligned {
             MP0_C2P_CMD => self.psp_cmd,
@@ -183,43 +187,13 @@ impl Smn {
     }
 }
 
-/// MMIO view of the PSP BAR (`0x0380_0000 + offset` in SMN).
-pub struct PspBarView<'a>(pub &'a mut Smn);
-
-impl femu_bus::Device for PspBarView<'_> {
-    fn read(&mut self, offset: u64, width: femu_bus::Width) -> u64 {
-        let aligned = (offset as u32) & !3;
-        let shift = (offset & 3) * 8;
-        let val = self.0.read(0x0380_0000 + aligned);
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: femu_bus::Width, value: u64) {
-        let aligned = (offset as u32) & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        let cur = if width == femu_bus::Width::B4 {
-            0
-        } else {
-            self.0.read(0x0380_0000 + aligned)
-        };
-        self.0
-            .write(0x0380_0000 + aligned, (cur & !mask) | shifted);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("mp0[{:#010x}]", 0x0380_0000 + (offset & !3)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn smu_psp_and_mpio_mailboxes_complete_with_ok() {
-        let mut smn = Smn::new(Rc::from([]));
+        let mut smn = Smn::default();
 
         // SMU BIOS mailbox: write command, verify response = 1 (OK).
         smn.write(MP1_C2P_MSG, 0x01);

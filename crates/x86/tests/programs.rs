@@ -754,6 +754,7 @@ fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
     env.ram[0x1_3000] = 0xf4; // hlt
 
     let mut cpu = Cpu::reset(0);
+    cpu.smm_format = femu_x86::SmmFormat::Amd64;
     cpu.cr0 = 0x8000_0001; // PE | PG
     cpu.cr3 = 0x1000;
     cpu.cr4 = 0x20; // PAE

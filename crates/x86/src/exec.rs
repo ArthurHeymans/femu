@@ -296,7 +296,17 @@ impl Cpu {
         match instr.op0_kind() {
             OpKind::FarBranch16 => Ok((instr.far_branch_selector(), instr.far_branch16().into())),
             OpKind::FarBranch32 => Ok((instr.far_branch_selector(), instr.far_branch32().into())),
-            OpKind::Memory => self.far_pointer_at(env, instr, width),
+            OpKind::Memory => {
+                // On AMD64, indirect far CALL/JMP (`FF /3`, `FF /5`) ignore `REX.W`
+                // and read a 6-byte `m16:32` pointer (4-byte offset + 2-byte selector).
+                let ptr_width = if self.smm_format == crate::SmmFormat::Amd64 && width == Width::B8
+                {
+                    Width::B4
+                } else {
+                    width
+                };
+                self.far_pointer_at(env, instr, ptr_width)
+            }
             kind => unimplemented(format!("far pointer of kind {kind:?}")),
         }
     }
@@ -309,12 +319,8 @@ impl Cpu {
         width: Width,
     ) -> Exec<(u16, u64)> {
         let (segment, at) = self.effective_address(instr)?;
-        // On AMD64, indirect far CALL/JMP (`FF /3`, `FF /5`) ignore `REX.W`
-        // and read a 6-byte `m16:32` pointer (4-byte offset + 2-byte selector).
-        let ptr_width = if width == Width::B8 { Width::B4 } else { width };
-        let offset = self.read_linear(env, self.linear(segment, at), ptr_width)?;
-        let selector =
-            self.read_linear(env, self.linear(segment, at + ptr_width.bytes()), Width::B2)?;
+        let offset = self.read_linear(env, self.linear(segment, at), width)?;
+        let selector = self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2)?;
         Ok((selector as u16, offset))
     }
 
@@ -623,7 +629,19 @@ impl Cpu {
                 let reg = instr.op_register(0);
                 let count = match instr.op_kind(1) {
                     OpKind::Immediate8 => u64::from(instr.immediate8()),
-                    _ => self.read(env, instr, 1)?,
+                    OpKind::Register => {
+                        let src = instr.op_register(1);
+                        if src.is_mm() {
+                            self.mm[src.number()]
+                        } else {
+                            self.xmm[src.number()] as u64
+                        }
+                    }
+                    OpKind::Memory => {
+                        let (seg, off) = self.effective_address(instr)?;
+                        self.read_linear(env, self.linear(seg, off), Width::B8)?
+                    }
+                    _ => return unimplemented("packed dword shift count"),
                 };
                 let shift_lane = |lane: u32| -> u32 {
                     match instr.mnemonic() {
@@ -633,14 +651,25 @@ impl Cpu {
                         _ => unreachable!(),
                     }
                 };
-                let a = self.xmm[reg.number()].to_le_bytes();
-                let mut out = [0u8; 16];
-                for i in 0..4 {
-                    let off = i * 4;
-                    let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
-                    out[off..off + 4].copy_from_slice(&shift_lane(x).to_le_bytes());
+                if reg.is_mm() {
+                    let a = self.mm[reg.number()].to_le_bytes();
+                    let mut out = [0u8; 8];
+                    for i in 0..2 {
+                        let off = i * 4;
+                        let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
+                        out[off..off + 4].copy_from_slice(&shift_lane(x).to_le_bytes());
+                    }
+                    self.mm[reg.number()] = u64::from_le_bytes(out);
+                } else {
+                    let a = self.xmm[reg.number()].to_le_bytes();
+                    let mut out = [0u8; 16];
+                    for i in 0..4 {
+                        let off = i * 4;
+                        let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
+                        out[off..off + 4].copy_from_slice(&shift_lane(x).to_le_bytes());
+                    }
+                    self.xmm[reg.number()] = u128::from_le_bytes(out);
                 }
-                self.xmm[reg.number()] = u128::from_le_bytes(out);
             }
             M::Movlhps => {
                 let dst = self.xmm[instr.op_register(0).number()];
@@ -779,6 +808,9 @@ impl Cpu {
                 self.write(env, instr, 0, u64::from(self.mxcsr))?;
             }
             M::Xgetbv => {
+                if self.cr4 & (1 << 18) == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 if self.gpr[gpr::CX] as u32 != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
@@ -786,11 +818,15 @@ impl Cpu {
                 self.set_reg(gpr::DX, Width::B4, self.xcr0 >> 32);
             }
             M::Xsetbv => {
-                if self.gpr[gpr::CX] as u32 != 0 {
+                if self.cr4 & (1 << 18) == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                if self.cpl() != 0 || self.gpr[gpr::CX] as u32 != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 let val = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                if val & 1 == 0 {
+                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1); no unsupported bits.
+                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !7 != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 self.xcr0 = val;
@@ -852,36 +888,48 @@ impl Cpu {
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
                 let is_xrstor = !matches!(instr.mnemonic(), M::Fxrstor | M::Fxrstor64);
+                let req_mask = if is_xrstor {
+                    let mask =
+                        (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
+                    self.xcr0 & mask
+                } else {
+                    0b11
+                };
                 let xstate_bv = if is_xrstor {
                     self.read_linear(env, base.wrapping_add(512), Width::B8)?
                 } else {
                     0b11
                 };
-                if xstate_bv & 1 != 0 {
-                    self.fpu_cw = self.read_linear(env, base, Width::B2)? as u16;
-                    self.fpu_sw = self.read_linear(env, base.wrapping_add(2), Width::B2)? as u16;
-                    for i in 0..8 {
-                        self.mm[i] = self.read_linear(
-                            env,
-                            base.wrapping_add(0x20 + i as u64 * 16),
-                            Width::B8,
-                        )?;
+                if req_mask & 1 != 0 {
+                    if xstate_bv & 1 != 0 {
+                        self.fpu_cw = self.read_linear(env, base, Width::B2)? as u16;
+                        self.fpu_sw =
+                            self.read_linear(env, base.wrapping_add(2), Width::B2)? as u16;
+                        for i in 0..8 {
+                            self.mm[i] = self.read_linear(
+                                env,
+                                base.wrapping_add(0x20 + i as u64 * 16),
+                                Width::B8,
+                            )?;
+                        }
+                    } else {
+                        self.fpu_cw = 0x037f;
+                        self.fpu_sw = 0;
+                        self.mm = [0; 8];
                     }
-                } else {
-                    self.fpu_cw = 0x037f;
-                    self.fpu_sw = 0;
-                    self.mm = [0; 8];
                 }
-                self.mxcsr = self.read_linear(env, base.wrapping_add(0x18), Width::B4)? as u32;
-                if xstate_bv & 2 != 0 {
-                    for i in 0..16 {
-                        let at = base.wrapping_add(0xa0 + i as u64 * 16);
-                        let lo = self.read_linear(env, at, Width::B8)?;
-                        let hi = self.read_linear(env, at.wrapping_add(8), Width::B8)?;
-                        self.xmm[i] = u128::from(lo) | (u128::from(hi) << 64);
+                if req_mask & 2 != 0 {
+                    self.mxcsr = self.read_linear(env, base.wrapping_add(0x18), Width::B4)? as u32;
+                    if xstate_bv & 2 != 0 {
+                        for i in 0..16 {
+                            let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                            let lo = self.read_linear(env, at, Width::B8)?;
+                            let hi = self.read_linear(env, at.wrapping_add(8), Width::B8)?;
+                            self.xmm[i] = u128::from(lo) | (u128::from(hi) << 64);
+                        }
+                    } else {
+                        self.xmm = [0; 16];
                     }
-                } else {
-                    self.xmm = [0; 16];
                 }
             }
             M::Fninit => {

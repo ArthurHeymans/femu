@@ -121,9 +121,18 @@ fn find_efs(flash: &[u8]) -> Result<usize, BootError> {
     Err(BootError("AMD EFS signature (0x55aa55aa) not found in flash".into()))
 }
 
-fn find_bl2_from_psp(flash: &[u8], psp_off: usize) -> Result<usize, BootError> {
-    let cookie = flash
-        .get(psp_off..psp_off + 4)
+const MAX_DIR_DEPTH: usize = 4;
+const MAX_RESET_IMAGE_LEN: usize = 64 * 1024 * 1024;
+
+fn find_bl2_from_psp(flash: &[u8], psp_off: usize, depth: usize) -> Result<usize, BootError> {
+    if depth >= MAX_DIR_DEPTH {
+        return Err(BootError(format!(
+            "PSP directory recursion limit reached at {psp_off:#x}"
+        )));
+    }
+    let cookie = psp_off
+        .checked_add(4)
+        .and_then(|end| flash.get(psp_off..end))
         .ok_or_else(|| BootError(format!("PSP directory out of bounds at {psp_off:#x}")))?;
     if cookie != PSP_COOKIE && cookie != PL2_COOKIE {
         return Err(BootError(format!(
@@ -132,6 +141,15 @@ fn find_bl2_from_psp(flash: &[u8], psp_off: usize) -> Result<usize, BootError> {
         )));
     }
     let count = read_u32(flash, psp_off + 8)? as usize;
+    let table_end = count
+        .checked_mul(16)
+        .and_then(|bytes| psp_off.checked_add(16)?.checked_add(bytes))
+        .ok_or_else(|| BootError(format!("PSP directory size overflow at {psp_off:#x}")))?;
+    if table_end > flash.len() {
+        return Err(BootError(format!(
+            "PSP directory truncated at {psp_off:#x} ({count} entries)"
+        )));
+    }
 
     // First look for BIOS_TABLE (0x49) directly in this directory.
     for i in 0..count {
@@ -151,13 +169,15 @@ fn find_bl2_from_psp(flash: &[u8], psp_off: usize) -> Result<usize, BootError> {
         if kind == PSP_ENTRY_RECOVERY_A {
             let ish_off = resolve_addr(raw_addr, psp_off, flash.len())?;
             // Image Slot Header: +0x10 is the $PL2 flash offset.
-            let pl2_off = read_u32(flash, ish_off + 0x10)? as usize;
-            if let Ok(bl2) = find_bl2_from_psp(flash, pl2_off) {
+            let raw_pl2 = u64::from(read_u32(flash, ish_off + 0x10)?);
+            if let Ok(pl2_off) = resolve_addr(raw_pl2, ish_off, flash.len())
+                && let Ok(bl2) = find_bl2_from_psp(flash, pl2_off, depth + 1)
+            {
                 return Ok(bl2);
             }
         } else if kind == PSP_ENTRY_LEVEL2 {
             let pl2_off = resolve_addr(raw_addr, psp_off, flash.len())?;
-            if let Ok(bl2) = find_bl2_from_psp(flash, pl2_off) {
+            if let Ok(bl2) = find_bl2_from_psp(flash, pl2_off, depth + 1) {
                 return Ok(bl2);
             }
         }
@@ -174,10 +194,11 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
     let efs_off = find_efs(flash)?;
     // EFS +0x14 is the primary PSP directory pointer (L1A).
     let psp_ptr = read_u32(flash, efs_off + 0x14)? as usize;
-    let mut bios_dir_off = find_bl2_from_psp(flash, psp_ptr)?;
+    let mut bios_dir_off = find_bl2_from_psp(flash, psp_ptr, 0)?;
 
-    let cookie = flash
-        .get(bios_dir_off..bios_dir_off + 4)
+    let cookie = bios_dir_off
+        .checked_add(4)
+        .and_then(|end| flash.get(bios_dir_off..end))
         .ok_or_else(|| BootError(format!("BIOS directory out of bounds at {bios_dir_off:#x}")))?;
     if cookie != BHD_COOKIE && cookie != BL2_COOKIE {
         return Err(BootError(format!(
@@ -189,6 +210,13 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
     // If we landed on $BHD (L1), follow entry 0x70 to $BL2 if present.
     if cookie == BHD_COOKIE {
         let count = read_u32(flash, bios_dir_off + 8)? as usize;
+        let table_end = count
+            .checked_mul(24)
+            .and_then(|bytes| bios_dir_off.checked_add(16)?.checked_add(bytes))
+            .ok_or_else(|| BootError(format!("$BHD size overflow at {bios_dir_off:#x}")))?;
+        if table_end > flash.len() {
+            return Err(BootError(format!("$BHD table truncated at {bios_dir_off:#x}")));
+        }
         for i in 0..count {
             let eoff = bios_dir_off + 16 + i * 24;
             if flash[eoff] == BIOS_ENTRY_LEVEL2 {
@@ -200,9 +228,13 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
     }
 
     let count = read_u32(flash, bios_dir_off + 8)? as usize;
-    let bl2_len = 16 + count * 24;
-    let bl2_bytes = flash
-        .get(bios_dir_off..bios_dir_off + bl2_len)
+    let bl2_len = count
+        .checked_mul(24)
+        .and_then(|bytes| 16usize.checked_add(bytes))
+        .ok_or_else(|| BootError(format!("$BL2 size overflow at {bios_dir_off:#x}")))?;
+    let bl2_bytes = bios_dir_off
+        .checked_add(bl2_len)
+        .and_then(|end| flash.get(bios_dir_off..end))
         .ok_or_else(|| BootError(format!("$BL2 table truncated at {bios_dir_off:#x}")))?
         .to_vec();
 
@@ -232,15 +264,28 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
 
     let reset_image = if flags & BIOS_FLAG_COMPRESSED != 0 {
         // AMD compressed BIOS images carry a 0x100-byte header followed by a zlib stream.
-        let zlib_off = src_off + 0x100;
+        let zlib_off = src_off
+            .checked_add(0x100)
+            .filter(|&o| o <= flash.len())
+            .ok_or_else(|| BootError(format!("compressed 0x62 header out of bounds at {src_off:#x}")))?;
         let compressed_len = read_u32(flash, src_off + 0x14)? as usize;
-        let compressed = if compressed_len > 0 && zlib_off + compressed_len <= flash.len() {
-            &flash[zlib_off..zlib_off + compressed_len]
+        let compressed = if compressed_len > 0 {
+            zlib_off
+                .checked_add(compressed_len)
+                .and_then(|end| flash.get(zlib_off..end))
+                .unwrap_or(&flash[zlib_off..])
         } else {
             &flash[zlib_off..]
         };
-        let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(compressed)
-            .map_err(|e| BootError(format!("zlib decompress 0x62 at {zlib_off:#x} failed: {e:?}")))?;
+        let limit = if expected_size > 0 {
+            expected_size.min(MAX_RESET_IMAGE_LEN)
+        } else {
+            MAX_RESET_IMAGE_LEN
+        };
+        let decompressed =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, limit).map_err(
+                |e| BootError(format!("zlib decompress 0x62 at {zlib_off:#x} failed: {e:?}")),
+            )?;
         if expected_size != 0 && decompressed.len() != expected_size {
             return Err(BootError(format!(
                 "0x62 decompressed size {:#x} != directory size {expected_size:#x}",
@@ -249,18 +294,40 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
         }
         decompressed
     } else {
-        flash
-            .get(src_off..src_off + expected_size)
+        src_off
+            .checked_add(expected_size)
+            .and_then(|end| flash.get(src_off..end))
             .ok_or_else(|| BootError(format!("raw 0x62 image out of bounds at {src_off:#x}")))?
             .to_vec()
     };
 
+    if reset_image.len() < 0x1_0000 {
+        return Err(BootError(format!(
+            "reset image smaller than 64 KiB ({:#x} bytes)",
+            reset_image.len()
+        )));
+    }
     let end = reset_dst
         .checked_add(reset_image.len() as u64)
         .ok_or_else(|| BootError("reset image end overflow".into()))?;
-    let reset_cs_base = end
-        .checked_sub(0x1_0000)
-        .ok_or_else(|| BootError("reset image smaller than 64 KiB".into()))?;
+    let bl2_end = end
+        .checked_add(bl2_bytes.len() as u64)
+        .ok_or_else(|| BootError("$BL2 copy end overflow".into()))?;
+    if bl2_end > crate::phoenix::DEFAULT_TOM {
+        return Err(BootError(format!(
+            "reset image + $BL2 ({reset_dst:#x}..{bl2_end:#x}) exceeds DRAM ({:#x})",
+            crate::phoenix::DEFAULT_TOM
+        )));
+    }
+    if let Some(apob) = apob_dst
+        && apob >= crate::phoenix::DEFAULT_TOM
+    {
+        return Err(BootError(format!(
+            "APOB destination {apob:#x} exceeds DRAM ({:#x})",
+            crate::phoenix::DEFAULT_TOM
+        )));
+    }
+    let reset_cs_base = end - 0x1_0000;
 
     Ok(PspBootImage {
         reset_image,
@@ -270,4 +337,26 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
         bl2_bytes,
         apob_dst,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_truncated_and_recursive_directories() {
+        // Recursive $PSP pointing to itself via LEVEL2 (0x40) must error, not stack-overflow.
+        let mut flash = vec![0xffu8; 0x3_0000];
+        flash[0x2_0000..0x2_0004].copy_from_slice(&EFS_SIGNATURE.to_le_bytes());
+        flash[0x2_0014..0x2_0018].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        flash[0x1_0000..0x1_0004].copy_from_slice(PSP_COOKIE);
+        flash[0x1_0008..0x1_000c].copy_from_slice(&1u32.to_le_bytes());
+        flash[0x1_0010] = PSP_ENTRY_LEVEL2;
+        flash[0x1_0018..0x1_0020].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert!(load_psp_boot_image(&flash).is_err());
+
+        // Inflated entry count past end of flash must error, not panic.
+        flash[0x1_0008..0x1_000c].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert!(load_psp_boot_image(&flash).is_err());
+    }
 }
