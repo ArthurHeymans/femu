@@ -391,8 +391,8 @@ impl Cpu {
             return Err(Fault::GeneralProtection(bad_gate).into());
         }
         let at = self.idtr.base.wrapping_add(entry) & 0xffff_ffff;
-        let lo = self.read_linear(env, at, Width::B4)? as u32;
-        let hi = self.read_linear(env, at + 4, Width::B4)? as u32;
+        let lo = self.read_supervisor_linear(env, at, Width::B4)? as u32;
+        let hi = self.read_supervisor_linear(env, at + 4, Width::B4)? as u32;
         // 6 and 7 are the 16-bit interrupt and trap gates, 14 and 15 the
         // 32-bit ones. Bit 0 set means trap: interrupts stay enabled.
         let (width, offset) = match hi >> 8 & 0x1f {
