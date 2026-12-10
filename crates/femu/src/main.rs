@@ -4,6 +4,7 @@ mod fw16;
 mod k11;
 mod linux;
 mod thinkpad;
+mod x220;
 mod x60;
 mod x61;
 
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 use femu_amd::phoenix::CoreCount;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
-use femu_intel::{merom, yonah};
+use femu_intel::{merom, model_206ax, yonah};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
 use femu_smbus::Eeprom;
@@ -30,7 +31,7 @@ usage: femu [options] <flash image>
 The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
-  --machine <x60|x61|k11|fw16>  machine to emulate (default x60)
+  --machine <x60|x61|x220|k11|fw16>  machine to emulate (default x60)
   --cores <n>              CPU core count on AMD Phoenix boards (1..=8, default 1)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
@@ -55,6 +56,7 @@ options:
 enum Board {
     X60,
     X61,
+    X220,
     K11,
     Fw16,
 }
@@ -143,11 +145,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 board = match value()?.as_str() {
                     "x60" => Board::X60,
                     "x61" => Board::X61,
+                    "x220" => Board::X220,
                     "k11" => Board::K11,
                     "fw16" => Board::Fw16,
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, k11, or fw16)"
+                            "unknown machine {other} (expected x60, x61, x220, k11, or fw16)"
                         ));
                     }
                 };
@@ -396,6 +399,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 chipset.enable_direct_ram(256);
             }
             run_machine(chipset, merom::t7300(), clock, trace, options)
+        }
+        Board::X220 => {
+            let mut chipset = x220::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            if options.kernel.is_some() {
+                chipset.enable_direct_ram(256);
+            }
+            run_machine(chipset, model_206ax::i5_2540m(), clock, trace, options)
         }
         Board::K11 | Board::Fw16 => {
             if options.kernel.is_some()
