@@ -210,6 +210,9 @@ impl DmaBus {
             out.fill(0xff);
             return false;
         }
+        if out.is_empty() {
+            return true;
+        }
         if let Some(bytes) = ram.bytes() {
             let start = addr as usize;
             out.copy_from_slice(&bytes[start..start + out.len()]);
@@ -231,6 +234,9 @@ impl DmaBus {
     ) -> bool {
         if !self.check(ram, label, addr, data.len(), align, true) {
             return false;
+        }
+        if data.is_empty() {
+            return true;
         }
         for (i, &byte) in data.iter().enumerate() {
             ram.write(addr + i as u64, Width::B1, u64::from(byte));
@@ -296,6 +302,8 @@ mod tests {
 
         assert!(dma.write_u32(&mut ram, "qh", 0x40, 32, 0xdead_beef));
         assert_eq!(dma.read_u32(&mut ram, "qh", 0x40, 32), Some(0xdead_beef));
+        // Zero-length DMA with unused pointer outside RAM must not panic.
+        assert!(dma.read_bytes(&mut ram, "zlen", 0xffff_0000, 1, &mut []));
         assert!(dma.violations().is_empty());
 
         // Misaligned 32-byte structure.
