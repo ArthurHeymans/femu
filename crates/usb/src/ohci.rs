@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::bus::{
+    ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed,
+};
 use crate::violation::Violation;
 
 /// OHCI MMIO BAR0 window size (4 KiB).
@@ -288,7 +290,8 @@ impl OhciController {
         }
 
         // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9).
-        if retired_any && self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0 {
+        if retired_any && self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0
+        {
             self.dma.write_u32(
                 ram,
                 "ohci_hcca_dh",
@@ -358,19 +361,23 @@ impl OhciController {
     }
 
     /// Computes OHCI 1.0a §4.3.1.3.1 two-page buffer segments for `(cbp, be)`.
-    fn td_segments(cbp: u32, be: u32) -> [(u64, usize); 2] {
+    /// Returns `None` if `be < cbp` on the same 4 KiB page (malformed guest TD).
+    fn td_segments(cbp: u32, be: u32) -> Option<[(u64, usize); 2]> {
         if cbp == 0 {
-            return [(0, 0), (0, 0)];
+            return Some([(0, 0), (0, 0)]);
         }
         let cbp_page = cbp & !0xfff;
         let be_page = be & !0xfff;
         if cbp_page == be_page {
-            let len = (be - cbp) as usize + 1;
-            [(u64::from(cbp), len), (0, 0)]
+            let diff = be.checked_sub(cbp)?;
+            Some([(u64::from(cbp), diff as usize + 1), (0, 0)])
         } else {
             let first_len = (0x1000 - (cbp & 0xfff)) as usize;
             let second_len = (be & 0xfff) as usize + 1;
-            [(u64::from(cbp), first_len), (u64::from(be_page), second_len)]
+            Some([
+                (u64::from(cbp), first_len),
+                (u64::from(be_page), second_len),
+            ])
         }
     }
 
@@ -392,7 +399,11 @@ impl OhciController {
         } else {
             (ctrl >> 19) & 3
         };
-        let segs = Self::td_segments(cbp, be);
+        let Some(segs) = Self::td_segments(cbp, be) else {
+            self.violations
+                .push(Violation::OhciMalformedTd { td_addr, cbp, be });
+            return Some((next_td, true));
+        };
         let total_len = segs[0].1 + segs[1].1;
 
         let result = self.dispatch_td(ram, dev_addr, endpoint, dp, total_len, &segs);

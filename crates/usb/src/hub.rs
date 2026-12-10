@@ -46,7 +46,10 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(kind: HubKind, num_ports: u8) -> Self {
-        assert!((1..=15).contains(&num_ports), "hub port count must be 1..=15");
+        assert!(
+            (1..=15).contains(&num_ports),
+            "hub port count must be 1..=15"
+        );
         let ports = (0..num_ports)
             .map(|_| PortState::new(false, PortOwner::Ehci))
             .collect();
@@ -317,7 +320,9 @@ impl UsbDevice for Hub {
                 };
                 match setup.value {
                     8 => port.set_power(true),
-                    4 | 28 => port.start_reset(Some(self.now_ns.saturating_add(PORT_RESET_DURATION_NS))),
+                    4 | 28 => {
+                        port.start_reset(Some(self.now_ns.saturating_add(PORT_RESET_DURATION_NS)))
+                    }
                     _ => {}
                 }
                 TransferResult::ack()

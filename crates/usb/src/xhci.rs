@@ -60,8 +60,9 @@ pub struct XhciConfig {
     pub hci_version: u16,
     /// Number of scratchpad buffers requested in HCSPARAMS2 (validated in DCBAA[0] on start).
     pub max_scratchpad: u16,
-    /// Linux `XHCI_SPURIOUS_SUCCESS`: short packets report CC_SUCCESS with non-zero residual.
-    pub spurious_success: bool,
+    /// Report `CC_SUCCESS` with non-zero residual on short TX (models controllers that trigger
+    /// Linux's "Successful completion on short TX" handling).
+    pub short_tx_reports_success: bool,
     /// Expose USBLEGSUP extended cap with BIOS_OWNED=1 until firmware sets OS_OWNED=1.
     pub bios_owned_handoff: bool,
     pub pci_identity: Identity,
@@ -78,7 +79,7 @@ impl XhciConfig {
             ac64: true,
             hci_version: 0x0100,
             max_scratchpad: 0,
-            spurious_success: false,
+            short_tx_reports_success: false,
             bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x8086,
@@ -100,7 +101,7 @@ impl XhciConfig {
             ac64: true,
             hci_version: 0x0110,
             max_scratchpad: 0,
-            spurious_success: false,
+            short_tx_reports_success: false,
             bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1022,
@@ -122,7 +123,7 @@ impl XhciConfig {
             ac64: true,
             hci_version: 0x0100,
             max_scratchpad: 0,
-            spurious_success: false,
+            short_tx_reports_success: false,
             bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1912,
@@ -144,7 +145,7 @@ impl XhciConfig {
             ac64: true,
             hci_version: 0x0110,
             max_scratchpad: 0,
-            spurious_success: false,
+            short_tx_reports_success: false,
             bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1b21,
@@ -166,7 +167,7 @@ impl XhciConfig {
             ac64: true,
             hci_version: 0x0100,
             max_scratchpad: 0,
-            spurious_success: false,
+            short_tx_reports_success: false,
             bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1106,
@@ -194,7 +195,9 @@ struct EndpointRing {
 struct SlotState {
     root_port: u8,
     route_string: u32,
+    usb_addr: u8,
     is_hub: bool,
+    hub_configured: bool,
     endpoints: BTreeMap<u8, EndpointRing>,
 }
 
@@ -487,10 +490,18 @@ impl XhciController {
         self.active_endpoints.clear();
         self.scratchpad_checked = false;
         self.sync_intel_routing();
+        let usb2_ports = usize::from(self.config.usb2_ports);
         let mut bus = self.bus.borrow_mut();
-        for port in &mut bus.ports {
+        for (idx, port) in bus.ports.iter_mut().enumerate() {
             if port.owner == PortOwner::Xhci {
                 port.set_power(true);
+                // xHCI §4.19.1.2: USB2 ports start Disabled after HCRST until reset;
+                // USB3 ports train to Enabled automatically when connected.
+                if idx < usb2_ports {
+                    port.disable();
+                } else if port.is_connected() {
+                    port.finish_reset(true);
+                }
                 port.reset_change = false;
                 port.connect_change = port.is_connected();
             }
@@ -579,20 +590,33 @@ impl XhciController {
         if self.event_ring_base == 0 || self.event_ring_size == 0 {
             return;
         }
-        if self.events_since_erdp >= self.event_ring_size {
+        // Check true ring occupancy against ERDP (hardware holds at most size - 1 unread events).
+        let erdp_idx = if self.erdp >= self.event_ring_base {
+            let delta = (self.erdp - self.event_ring_base) / 16;
+            if delta < u64::from(self.event_ring_size) {
+                delta as u32
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let next_enqueue = (self.event_enqueue + 1) % self.event_ring_size;
+        if self.events_since_erdp > 0 && next_enqueue == erdp_idx {
             self.violations.push(Violation::XhciEventRingFull {
                 enqueue: self.event_enqueue,
                 erdp: self.erdp,
             });
             return;
         }
-        self.events_since_erdp += 1;
+        self.events_since_erdp = self.events_since_erdp.saturating_add(1);
         let addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
         let dw3 = (trb_type << 10)
             | (u32::from(ep_id) << 16)
             | (u32::from(slot_id) << 24)
             | u32::from(self.event_cycle);
-        self.dma.write_u32(ram, "xhci_ev_dw0", addr, 16, trb_addr as u32);
+        self.dma
+            .write_u32(ram, "xhci_ev_dw0", addr, 16, trb_addr as u32);
         self.dma
             .write_u32(ram, "xhci_ev_dw1", addr + 4, 4, (trb_addr >> 32) as u32);
         self.dma.write_u32(ram, "xhci_ev_dw2", addr + 8, 4, dw2);
@@ -701,7 +725,9 @@ impl XhciController {
                 entry.insert(SlotState {
                     root_port: 0,
                     route_string: 0,
+                    usb_addr: 0,
                     is_hub: false,
+                    hub_configured: false,
                     endpoints: BTreeMap::new(),
                 });
                 return (CC_SUCCESS, id);
@@ -732,39 +758,14 @@ impl XhciController {
         let tt_hub_slot_id = (sc2 & 0xff) as u8;
         let tt_port_num = ((sc2 >> 8) & 0xff) as u8;
 
-        if route_string != 0 && (speed_id == 1 || speed_id == 2) {
-            let parent_hub = self
-                .slots
-                .iter()
-                .find(|(_, s)| s.root_port == root_port && s.route_string == 0 && s.is_hub)
-                .map(|(&id, _)| (id, (route_string & 0x0f) as u8));
-            if let Some((expected_slot, expected_port)) = parent_hub {
-                if tt_hub_slot_id == 0 || tt_port_num == 0 {
-                    self.violations.push(Violation::XhciSplitDeviceMissingTt {
-                        slot_id,
-                        tt_hub_slot_id,
-                        tt_port_num,
-                    });
-                } else if tt_hub_slot_id != expected_slot || tt_port_num != expected_port {
-                    self.violations.push(Violation::XhciSplitWrongTt {
-                        slot_id,
-                        expected_slot,
-                        expected_port,
-                        actual_slot: tt_hub_slot_id,
-                        actual_port: tt_port_num,
-                    });
-                }
-            }
-        }
-
         // Validate EP0 Max Packet Size in EP0 Context DW1 bits 31:16 against port speed.
         if let Some(ep0_dw1) = self.dma.read_u32(ram, "xhci_ep0_dw1", ep0_ctx + 4, 4) {
             let actual_mps = (ep0_dw1 >> 16) as u16;
             let valid = match speed_id {
-                2 => actual_mps == 8,                                      // Low-Speed
-                1 => matches!(actual_mps, 8 | 16 | 32 | 64),               // Full-Speed
-                3 => actual_mps == 64,                                     // High-Speed
-                4 | 5 => actual_mps == 512,                                // SuperSpeed
+                2 => actual_mps == 8,                        // Low-Speed
+                1 => matches!(actual_mps, 8 | 16 | 32 | 64), // Full-Speed
+                3 => actual_mps == 64,                       // High-Speed
+                4 | 5 => actual_mps == 512,                  // SuperSpeed
                 _ => actual_mps > 0,
             };
             if !valid {
@@ -790,21 +791,62 @@ impl XhciController {
         let ep0_tr = (u64::from(ep0_tr_hi) << 32) | u64::from(ep0_tr_lo);
 
         let addr = self.next_usb_addr;
-        self.next_usb_addr = self.next_usb_addr.wrapping_add(1).max(1);
+        self.next_usb_addr = (self.next_usb_addr % 127) + 1;
 
-        let is_hub = {
+        let (is_hub, tt_parent) = {
             let mut bus = self.bus.borrow_mut();
-            let Some(dev) = bus.find_by_route_for_owner_mut(PortOwner::Xhci, root_port, route_string)
+            let Some(dev) =
+                bus.find_by_route_for_owner_mut(PortOwner::Xhci, root_port, route_string)
             else {
                 return (CC_USB_XACT_ERR, slot_id);
             };
             dev.set_address(addr);
-            dev.as_hub().is_some()
+            let is_hub = dev.as_hub().is_some();
+            // Walk the real bus to find the nearest High-Speed hub parent (if any).
+            let tt_parent = if route_string != 0 && (speed_id == 1 || speed_id == 2) {
+                bus.split_parent_for_owner(PortOwner::Xhci, addr)
+            } else {
+                None
+            };
+            (is_hub, tt_parent)
         };
+
+        if let Some((expected_hub_addr, expected_port)) = tt_parent {
+            let parent_slot = self
+                .slots
+                .iter()
+                .find(|(_, s)| s.usb_addr == expected_hub_addr && s.is_hub)
+                .map(|(&id, s)| (id, s.hub_configured));
+            if let Some((expected_slot, hub_configured)) = parent_slot {
+                if !hub_configured {
+                    self.violations.push(Violation::XhciHubSlotContextInvalid {
+                        slot_id: expected_slot,
+                        hub_flag: false,
+                        num_ports: 0,
+                    });
+                }
+                if tt_hub_slot_id == 0 || tt_port_num == 0 {
+                    self.violations.push(Violation::XhciSplitDeviceMissingTt {
+                        slot_id,
+                        tt_hub_slot_id,
+                        tt_port_num,
+                    });
+                } else if tt_hub_slot_id != expected_slot || tt_port_num != expected_port {
+                    self.violations.push(Violation::XhciSplitWrongTt {
+                        slot_id,
+                        expected_slot,
+                        expected_port,
+                        actual_slot: tt_hub_slot_id,
+                        actual_port: tt_port_num,
+                    });
+                }
+            }
+        }
 
         let slot = self.slots.get_mut(&slot_id).unwrap();
         slot.root_port = root_port;
         slot.route_string = route_string;
+        slot.usb_addr = addr;
         slot.is_hub = is_hub;
         slot.endpoints.insert(
             1,
@@ -820,8 +862,13 @@ impl XhciController {
                 .read_u64(ram, "xhci_dcbaa", self.dcbaap + u64::from(slot_id) * 8, 8)
             && out_ctx != 0
         {
-            self.dma
-                .write_u32(ram, "xhci_out_sc3", out_ctx + 12, 4, u32::from(addr) | (2 << 27));
+            self.dma.write_u32(
+                ram,
+                "xhci_out_sc3",
+                out_ctx + 12,
+                4,
+                u32::from(addr) | (2 << 27),
+            );
         }
 
         (CC_SUCCESS, slot_id)
@@ -831,8 +878,10 @@ impl XhciController {
         let stride = self.context_stride();
         let (Some(add_flags), Some(sc0), Some(sc1)) = (
             self.dma.read_u32(ram, "xhci_icc_add", input_ctx + 4, 4),
-            self.dma.read_u32(ram, "xhci_cfg_sc0", input_ctx + stride, 32),
-            self.dma.read_u32(ram, "xhci_cfg_sc1", input_ctx + stride + 4, 4),
+            self.dma
+                .read_u32(ram, "xhci_cfg_sc0", input_ctx + stride, 32),
+            self.dma
+                .read_u32(ram, "xhci_cfg_sc1", input_ctx + stride + 4, 4),
         ) else {
             return (CC_TRB_ERROR, slot_id);
         };
@@ -844,12 +893,16 @@ impl XhciController {
         if slot.is_hub {
             let hub_flag = (sc0 & (1 << 26)) != 0;
             let num_ports = ((sc1 >> 24) & 0xff) as u8;
-            if !hub_flag || num_ports == 0 {
-                self.violations.push(Violation::XhciHubSlotContextInvalid {
-                    slot_id,
-                    hub_flag,
-                    num_ports,
-                });
+            if hub_flag {
+                if num_ports == 0 {
+                    self.violations.push(Violation::XhciHubSlotContextInvalid {
+                        slot_id,
+                        hub_flag,
+                        num_ports,
+                    });
+                } else {
+                    slot.hub_configured = true;
+                }
             }
         }
 
@@ -885,8 +938,10 @@ impl XhciController {
             && let Some(slot) = self.slots.get(&slot_id)
             && slot.is_hub
             && let (Some(sc0), Some(sc1)) = (
-                self.dma.read_u32(ram, "xhci_eval_sc0", input_ctx + stride, 32),
-                self.dma.read_u32(ram, "xhci_eval_sc1", input_ctx + stride + 4, 4),
+                self.dma
+                    .read_u32(ram, "xhci_eval_sc0", input_ctx + stride, 32),
+                self.dma
+                    .read_u32(ram, "xhci_eval_sc1", input_ctx + stride + 4, 4),
             )
         {
             let hub_flag = (sc0 & (1 << 26)) != 0;
@@ -912,7 +967,13 @@ impl XhciController {
                 let Some(ep) = slot.endpoints.get(&dci) else {
                     return false;
                 };
-                (ep.dequeue, ep.cycle, slot.root_port, slot.route_string, ep.halted)
+                (
+                    ep.dequeue,
+                    ep.cycle,
+                    slot.root_port,
+                    slot.route_string,
+                    ep.halted,
+                )
             };
             if halted || trb_addr == 0 {
                 return false;
@@ -935,7 +996,13 @@ impl XhciController {
             let isp = dw3 & (1 << 2) != 0;
 
             if trb_type == TRB_LINK {
-                let ep = self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap();
+                let ep = self
+                    .slots
+                    .get_mut(&slot_id)
+                    .unwrap()
+                    .endpoints
+                    .get_mut(&dci)
+                    .unwrap();
                 ep.dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
                 if dw3 & (1 << 1) != 0 {
                     ep.cycle = !ep.cycle;
@@ -951,7 +1018,13 @@ impl XhciController {
                     let mut raw = [0u8; 8];
                     raw[0..4].copy_from_slice(&dw0.to_le_bytes());
                     raw[4..8].copy_from_slice(&dw1.to_le_bytes());
-                    let ep = self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap();
+                    let ep = self
+                        .slots
+                        .get_mut(&slot_id)
+                        .unwrap()
+                        .endpoints
+                        .get_mut(&dci)
+                        .unwrap();
                     if let Some(setup) = SetupPacket::from_bytes(&raw) {
                         ep.pipe.on_setup(setup);
                     }
@@ -961,15 +1034,26 @@ impl XhciController {
                     let dir_in = dw3 & (1 << 16) != 0;
                     let out_data = if !dir_in && len > 0 {
                         let mut buf = vec![0u8; len];
-                        self.dma.read_bytes(ram, "xhci_ep0_out", buf_addr, 1, &mut buf);
+                        self.dma
+                            .read_bytes(ram, "xhci_ep0_out", buf_addr, 1, &mut buf);
                         buf
                     } else {
                         Vec::new()
                     };
                     let res = {
                         let mut bus = self.bus.borrow_mut();
-                        let ep = self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap();
-                        match bus.find_by_route_for_owner_mut(PortOwner::Xhci, root_port, route_string) {
+                        let ep = self
+                            .slots
+                            .get_mut(&slot_id)
+                            .unwrap()
+                            .endpoints
+                            .get_mut(&dci)
+                            .unwrap();
+                        match bus.find_by_route_for_owner_mut(
+                            PortOwner::Xhci,
+                            root_port,
+                            route_string,
+                        ) {
                             Some(dev) if dir_in => ep.pipe.on_in(dev, len),
                             Some(dev) => ep.pipe.on_out(dev, &out_data),
                             None => TransferResult::TransactionError,
@@ -980,32 +1064,69 @@ impl XhciController {
                             let residual = if dir_in && trb_type == TRB_DATA {
                                 let copied = data.len().min(len);
                                 if copied > 0 {
-                                    self.dma.write_bytes(ram, "xhci_ep0_in", buf_addr, 1, &data[..copied]);
+                                    self.dma.write_bytes(
+                                        ram,
+                                        "xhci_ep0_in",
+                                        buf_addr,
+                                        1,
+                                        &data[..copied],
+                                    );
                                 }
                                 (len - copied) as u32
                             } else {
                                 0
                             };
-                            self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap().dequeue += 16;
-                            if (residual > 0 && (isp || ioc)) || (trb_type == TRB_STATUS && ioc) {
-                                let cc = if residual > 0 && !self.config.spurious_success {
+                            self.slots
+                                .get_mut(&slot_id)
+                                .unwrap()
+                                .endpoints
+                                .get_mut(&dci)
+                                .unwrap()
+                                .dequeue += 16;
+                            if residual > 0 && (dw3 & (1 << 4)) != 0 {
+                                self.skip_chained_td(ram, slot_id, dci);
+                            }
+                            if ioc || (residual > 0 && isp) {
+                                let cc = if residual > 0 && !self.config.short_tx_reports_success {
                                     CC_SHORT_PACKET
                                 } else {
                                     CC_SUCCESS
                                 };
-                                self.post_event(ram, trb_addr, (cc << 24) | residual, TRB_TRANSFER_EVENT, slot_id, dci);
+                                self.post_event(
+                                    ram,
+                                    trb_addr,
+                                    (cc << 24) | residual,
+                                    TRB_TRANSFER_EVENT,
+                                    slot_id,
+                                    dci,
+                                );
                             }
                         }
-                        TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
+                        TransferResult::Stall
+                        | TransferResult::Babble
+                        | TransferResult::TransactionError => {
                             // Do NOT advance dequeue on stall: firmware must Reset Endpoint + Set TR Dequeue.
-                            let ep = self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap();
+                            let ep = self
+                                .slots
+                                .get_mut(&slot_id)
+                                .unwrap()
+                                .endpoints
+                                .get_mut(&dci)
+                                .unwrap();
                             ep.halted = true;
                             let cc = match res {
                                 TransferResult::Stall => CC_STALL,
                                 TransferResult::Babble => CC_BABBLE,
                                 _ => CC_USB_XACT_ERR,
                             };
-                            self.post_event(ram, trb_addr, cc << 24, TRB_TRANSFER_EVENT, slot_id, dci);
+                            self.post_event(
+                                ram,
+                                trb_addr,
+                                cc << 24,
+                                TRB_TRANSFER_EVENT,
+                                slot_id,
+                                dci,
+                            );
                             return false;
                         }
                         TransferResult::Nak => return true,
@@ -1016,14 +1137,19 @@ impl XhciController {
                     let is_in = (dci & 1) != 0;
                     let out_data = if !is_in && len > 0 {
                         let mut buf = vec![0u8; len];
-                        self.dma.read_bytes(ram, "xhci_norm_out", buf_addr, 1, &mut buf);
+                        self.dma
+                            .read_bytes(ram, "xhci_norm_out", buf_addr, 1, &mut buf);
                         buf
                     } else {
                         Vec::new()
                     };
                     let res = {
                         let mut bus = self.bus.borrow_mut();
-                        match bus.find_by_route_for_owner_mut(PortOwner::Xhci, root_port, route_string) {
+                        match bus.find_by_route_for_owner_mut(
+                            PortOwner::Xhci,
+                            root_port,
+                            route_string,
+                        ) {
                             Some(dev) if is_in => dev.transfer_in(ep_num, len),
                             Some(dev) => dev.transfer_out(ep_num, &out_data),
                             None => TransferResult::TransactionError,
@@ -1035,41 +1161,129 @@ impl XhciController {
                             let residual = if is_in {
                                 let copied = data.len().min(len);
                                 if copied > 0 {
-                                    self.dma.write_bytes(ram, "xhci_norm_in", buf_addr, 1, &data[..copied]);
+                                    self.dma.write_bytes(
+                                        ram,
+                                        "xhci_norm_in",
+                                        buf_addr,
+                                        1,
+                                        &data[..copied],
+                                    );
                                 }
                                 (len - copied) as u32
                             } else {
                                 0
                             };
-                            self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap().dequeue += 16;
-                            let cc = if residual > 0 && !self.config.spurious_success {
+                            self.slots
+                                .get_mut(&slot_id)
+                                .unwrap()
+                                .endpoints
+                                .get_mut(&dci)
+                                .unwrap()
+                                .dequeue += 16;
+                            if residual > 0 && (dw3 & (1 << 4)) != 0 {
+                                self.skip_chained_td(ram, slot_id, dci);
+                            }
+                            let cc = if residual > 0 && !self.config.short_tx_reports_success {
                                 CC_SHORT_PACKET
                             } else {
                                 CC_SUCCESS
                             };
                             if ioc || (residual > 0 && isp) {
-                                self.post_event(ram, trb_addr, (cc << 24) | residual, TRB_TRANSFER_EVENT, slot_id, dci);
+                                self.post_event(
+                                    ram,
+                                    trb_addr,
+                                    (cc << 24) | residual,
+                                    TRB_TRANSFER_EVENT,
+                                    slot_id,
+                                    dci,
+                                );
                             }
                         }
-                        TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
-                            let ep = self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap();
+                        TransferResult::Stall
+                        | TransferResult::Babble
+                        | TransferResult::TransactionError => {
+                            let ep = self
+                                .slots
+                                .get_mut(&slot_id)
+                                .unwrap()
+                                .endpoints
+                                .get_mut(&dci)
+                                .unwrap();
                             ep.halted = true;
                             let cc = match res {
                                 TransferResult::Stall => CC_STALL,
                                 TransferResult::Babble => CC_BABBLE,
                                 _ => CC_USB_XACT_ERR,
                             };
-                            self.post_event(ram, trb_addr, (cc << 24) | (len as u32), TRB_TRANSFER_EVENT, slot_id, dci);
+                            self.post_event(
+                                ram,
+                                trb_addr,
+                                (cc << 24) | (len as u32),
+                                TRB_TRANSFER_EVENT,
+                                slot_id,
+                                dci,
+                            );
                             return false;
                         }
                     }
                 }
                 _ => {
-                    self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap().dequeue += 16;
+                    self.slots
+                        .get_mut(&slot_id)
+                        .unwrap()
+                        .endpoints
+                        .get_mut(&dci)
+                        .unwrap()
+                        .dequeue += 16;
                 }
             }
         }
         false
+    }
+
+    /// xHCI §4.10.1.1: after a short packet on a chained TRB (CH=1), advance dequeue
+    /// past all remaining TRBs of the same TD (including Link TRBs) to the next TD.
+    fn skip_chained_td(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) {
+        for _ in 0..64 {
+            let Some((trb_addr, cycle)) = self
+                .slots
+                .get(&slot_id)
+                .and_then(|s| s.endpoints.get(&dci))
+                .map(|e| (e.dequeue, e.cycle))
+            else {
+                return;
+            };
+            let (Some(dw0), Some(dw1), Some(dw3)) = (
+                self.dma.read_u32(ram, "xhci_skip_dw0", trb_addr, 16),
+                self.dma.read_u32(ram, "xhci_skip_dw1", trb_addr + 4, 4),
+                self.dma.read_u32(ram, "xhci_skip_dw3", trb_addr + 12, 4),
+            ) else {
+                return;
+            };
+            if (dw3 & 1 != 0) != cycle {
+                return;
+            }
+            let trb_type = (dw3 >> 10) & 0x3f;
+            let ep = self
+                .slots
+                .get_mut(&slot_id)
+                .unwrap()
+                .endpoints
+                .get_mut(&dci)
+                .unwrap();
+            if trb_type == TRB_LINK {
+                ep.dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
+                if dw3 & (1 << 1) != 0 {
+                    ep.cycle = !ep.cycle;
+                }
+                continue;
+            }
+            ep.dequeue += 16;
+            if dw3 & (1 << 4) == 0 {
+                // Reached final TRB (CH=0) of this TD.
+                return;
+            }
+        }
     }
 
     fn read_xecp(&self, off: u64) -> u32 {
@@ -1134,7 +1348,9 @@ impl Device for XhciController {
             0x50 => self.dcbaap as u32,
             0x54 => (self.dcbaap >> 32) as u32,
             0x58 => u32::from(self.max_slots_en),
-            r if (PORT_BASE..PORT_BASE + u64::from(self.config.total_ports()) * 0x10).contains(&r) => {
+            r if (PORT_BASE..PORT_BASE + u64::from(self.config.total_ports()) * 0x10)
+                .contains(&r) =>
+            {
                 let port_idx = ((r - PORT_BASE) / 0x10) as usize;
                 if (r - PORT_BASE).is_multiple_of(0x10) {
                     self.read_portsc(port_idx)
@@ -1184,13 +1400,17 @@ impl Device for XhciController {
             0x50 => self.dcbaap = (self.dcbaap & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f),
             0x54 => self.dcbaap = (self.dcbaap & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32),
             0x58 => self.max_slots_en = (val & 0xff) as u8,
-            r if (PORT_BASE..PORT_BASE + u64::from(self.config.total_ports()) * 0x10).contains(&r) => {
+            r if (PORT_BASE..PORT_BASE + u64::from(self.config.total_ports()) * 0x10)
+                .contains(&r) =>
+            {
                 let port_idx = ((r - PORT_BASE) / 0x10) as usize;
                 if (r - PORT_BASE).is_multiple_of(0x10) {
                     self.write_portsc(port_idx, val);
                 }
             }
-            r if self.config.bios_owned_handoff && (XECP_OFFSET + 0x20..XECP_OFFSET + 0x24).contains(&r) => {
+            r if self.config.bios_owned_handoff
+                && (XECP_OFFSET + 0x20..XECP_OFFSET + 0x24).contains(&r) =>
+            {
                 let shift = (r - (XECP_OFFSET + 0x20)) * 8;
                 let os_owned = ((val << shift) & (1 << 24)) != 0;
                 if os_owned {
@@ -1214,11 +1434,17 @@ impl Device for XhciController {
             }
             r if r == RTS_OFFSET + 0x38 => {
                 self.erdp = (self.erdp & 0xffff_ffff_0000_0000) | u64::from(val & !0xf);
-                self.events_since_erdp = 0;
+                let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
+                if self.erdp == enq_addr {
+                    self.events_since_erdp = 0;
+                }
             }
             r if r == RTS_OFFSET + 0x3c => {
                 self.erdp = (self.erdp & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                self.events_since_erdp = 0;
+                let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
+                if self.erdp == enq_addr {
+                    self.events_since_erdp = 0;
+                }
             }
             r if (DB_OFFSET..DB_OFFSET + 0x400).contains(&r) => {
                 let slot_id = ((r - DB_OFFSET) / 4) as u8;

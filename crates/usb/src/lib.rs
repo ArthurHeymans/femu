@@ -21,7 +21,9 @@ pub use bus::{
 pub use chipset::{HostController, SerialCapture, UsbTestChipset};
 pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController};
 pub use fault::{FaultEvent, FaultScript};
-pub use hid::{HidKeyboard, HidMouse, KeyboardProfile, KeyboardReportMode, MouseProfile, MouseReportMode};
+pub use hid::{
+    HidKeyboard, HidMouse, KeyboardProfile, KeyboardReportMode, MouseProfile, MouseReportMode,
+};
 pub use hub::{Hub, HubKind};
 pub use mass_storage::{MassStorage, StorageFaults};
 pub use ohci::{OHCI_MMIO_LEN, OhciController};
@@ -60,7 +62,10 @@ mod tests {
         bus.borrow_mut().ports[1].finish_reset(true);
         let mut guard = bus.borrow_mut();
         let res = guard.find_by_address_for_owner_mut(PortOwner::Ehci, 0);
-        assert!(matches!(res, Err(Violation::AddressZeroCollision { count: 2 })));
+        assert!(matches!(
+            res,
+            Err(Violation::AddressZeroCollision { count: 2 })
+        ));
     }
 
     #[test]

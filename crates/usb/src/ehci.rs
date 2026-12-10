@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::bus::{
+    ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed,
+};
 use crate::violation::Violation;
 
 /// EHCI MMIO register window size (1 KiB BAR 0).
@@ -115,7 +117,11 @@ impl EhciController {
         } else {
             PortOwner::Ehci
         };
-        let bus = UsbBus::new_shared(usize::from(config.num_ports), initially_powered, initial_owner);
+        let bus = UsbBus::new_shared(
+            usize::from(config.num_ports),
+            initially_powered,
+            initial_owner,
+        );
         Self::with_shared_bus(config, clock, bus)
     }
 
@@ -303,8 +309,9 @@ impl EhciController {
         let pr = value & (1 << 8) != 0;
         if pr {
             if !port.is_powered() && self.config.port_power_control {
-                self.violations
-                    .push(Violation::EhciResetUnpoweredPort { port: index as u8 + 1 });
+                self.violations.push(Violation::EhciResetUnpoweredPort {
+                    port: index as u8 + 1,
+                });
             }
             port.start_reset(None);
         } else if port.is_resetting() {
@@ -434,8 +441,7 @@ impl EhciController {
         let Some(ep_caps) = self.dma.read_u32(ram, "ehci_qh_caps", qh_addr + 8, 4) else {
             return;
         };
-        let Some(mut overlay_next) = self.dma.read_u32(ram, "ehci_qh_next", qh_addr + 16, 4)
-        else {
+        let Some(mut overlay_next) = self.dma.read_u32(ram, "ehci_qh_next", qh_addr + 16, 4) else {
             return;
         };
         let Some(mut overlay_token) = self.dma.read_u32(ram, "ehci_qh_token", qh_addr + 24, 4)
@@ -559,10 +565,12 @@ impl EhciController {
                     return;
                 };
                 let hi = if self.config.ac64 {
-                    match self
-                        .dma
-                        .read_u32(ram, "ehci_qtd_buf_hi", qtd_addr + 32 + (i as u64) * 4, 4)
-                    {
+                    match self.dma.read_u32(
+                        ram,
+                        "ehci_qtd_buf_hi",
+                        qtd_addr + 32 + (i as u64) * 4,
+                        4,
+                    ) {
                         Some(v) => v,
                         None => return,
                     }

@@ -118,6 +118,7 @@ pub enum ControlPipe {
         setup: SetupPacket,
         buf: Option<Vec<u8>>,
         offset: usize,
+        need_zlp: bool,
     },
     DataOut {
         setup: SetupPacket,
@@ -143,6 +144,7 @@ impl ControlPipe {
                 setup,
                 buf: None,
                 offset: 0,
+                need_zlp: false,
             };
         } else {
             *self = Self::DataOut {
@@ -160,10 +162,24 @@ impl ControlPipe {
                 setup,
                 mut buf,
                 offset,
+                need_zlp,
             } => {
+                if need_zlp {
+                    *self = Self::StatusOut;
+                    return TransferResult::Done(Vec::new());
+                }
                 if buf.is_none() {
                     match dev.control(setup, &[]) {
                         TransferResult::Done(data) => buf = Some(data),
+                        TransferResult::Nak => {
+                            *self = Self::DataIn {
+                                setup,
+                                buf: None,
+                                offset,
+                                need_zlp: false,
+                            };
+                            return TransferResult::Nak;
+                        }
                         other => return other,
                     }
                 }
@@ -172,19 +188,33 @@ impl ControlPipe {
                 let take = avail.min(max_len);
                 let chunk = data[offset..offset + take].to_vec();
                 let next_offset = offset + take;
-                if next_offset >= data.len() || take < max_len {
-                    *self = Self::StatusOut;
+                if next_offset >= data.len() {
+                    if take == max_len && max_len > 0 && next_offset < usize::from(setup.length) {
+                        *self = Self::DataIn {
+                            setup,
+                            buf,
+                            offset: next_offset,
+                            need_zlp: true,
+                        };
+                    } else {
+                        *self = Self::StatusOut;
+                    }
                 } else {
                     *self = Self::DataIn {
                         setup,
                         buf,
                         offset: next_offset,
+                        need_zlp: false,
                     };
                 }
                 TransferResult::Done(chunk)
             }
             Self::StatusIn { setup, out_data } => match dev.control(setup, &out_data) {
                 TransferResult::Done(_) => TransferResult::ack(),
+                TransferResult::Nak => {
+                    *self = Self::StatusIn { setup, out_data };
+                    TransferResult::Nak
+                }
                 other => other,
             },
             Self::DataOut {
@@ -475,8 +505,11 @@ impl UsbBus {
         port.owner = new_owner;
         if port.device.is_some() {
             if port.is_powered() {
-                let auto_enable =
-                    new_owner == PortOwner::Xhci && port.device.as_ref().is_some_and(|d| d.speed() == UsbSpeed::Super);
+                let auto_enable = new_owner == PortOwner::Xhci
+                    && port
+                        .device
+                        .as_ref()
+                        .is_some_and(|d| d.speed() == UsbSpeed::Super);
                 port.link = if auto_enable {
                     Link::Enabled
                 } else {
@@ -605,8 +638,11 @@ impl UsbBus {
                     reattach_delay_ns,
                 } => {
                     if let Some(dev) = self.detach(&from) {
-                        self.in_transit
-                            .push_back((now_ns.saturating_add(reattach_delay_ns), to, dev));
+                        self.in_transit.push_back((
+                            now_ns.saturating_add(reattach_delay_ns),
+                            to,
+                            dev,
+                        ));
                     }
                 }
                 FaultEvent::KeyPress {

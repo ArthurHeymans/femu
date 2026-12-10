@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::bus::{
+    ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed,
+};
 use crate::violation::Violation;
 
 /// UHCI I/O BAR4 window size (32 bytes).
@@ -233,10 +235,12 @@ impl UhciController {
             self.frnum = self.frnum.wrapping_add(steps) & 0x7ff;
         }
         let frame = u64::from(self.frnum & 0x3ff);
-        let Some(mut link) =
-            self.dma
-                .read_u32(ram, "uhci_fl", u64::from(self.frbaseadd & !0xfff) + frame * 4, 4)
-        else {
+        let Some(mut link) = self.dma.read_u32(
+            ram,
+            "uhci_fl",
+            u64::from(self.frbaseadd & !0xfff) + frame * 4,
+            4,
+        ) else {
             return;
         };
 
@@ -321,7 +325,8 @@ impl UhciController {
                     (actual - 1) as u32
                 };
                 let new_cs = (ctrl_sts & !(0xff << 16) & !0x7ff) | act_len;
-                self.dma.write_u32(ram, "uhci_td_wb", td_addr + 4, 4, new_cs);
+                self.dma
+                    .write_u32(ram, "uhci_td_wb", td_addr + 4, 4, new_cs);
                 if ctrl_sts & (1 << 24) != 0 {
                     self.usbsts_w1c |= 1;
                 }

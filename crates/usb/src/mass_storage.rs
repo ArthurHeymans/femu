@@ -62,6 +62,7 @@ pub struct MassStorage {
     speed: UsbSpeed,
     address: u8,
     configured: bool,
+    bulk_in_halted: bool,
     disk: Vec<u8>,
     phase: BotPhase,
     sense: (u8, u8, u8),
@@ -82,12 +83,21 @@ impl MassStorage {
             speed,
             address: 0,
             configured: false,
+            bulk_in_halted: false,
             disk,
             phase: BotPhase::Command,
             sense: (0, 0, 0),
             faults: StorageFaults::default(),
             reads: Rc::new(Cell::new(0)),
             writes: Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn bulk_mps(&self) -> usize {
+        match self.speed {
+            UsbSpeed::High => 512,
+            UsbSpeed::Super => 1024,
+            _ => 64,
         }
     }
 
@@ -320,6 +330,11 @@ impl MassStorage {
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, transfer_len as u32, 0),
                     };
+                } else if (flags & 0x80) == 0 || transfer_len < len {
+                    // BOT §6.7.2 Case 7 / direction mismatch -> Phase Error.
+                    self.phase = BotPhase::StallThenStatus {
+                        csw: Self::make_csw(tag, transfer_len as u32, 2),
+                    };
                 } else if start.saturating_add(len) > self.disk.len() {
                     self.sense = (0x05, 0x21, 0x00);
                     self.phase = BotPhase::StallThenStatus {
@@ -348,6 +363,10 @@ impl MassStorage {
                 if len == 0 {
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, transfer_len as u32, 0),
+                    };
+                } else if (flags & 0x80) != 0 || transfer_len != len {
+                    self.phase = BotPhase::Status {
+                        csw: Self::make_csw(tag, transfer_len as u32, 2),
                     };
                 } else {
                     self.phase = BotPhase::DataOut {
@@ -389,6 +408,7 @@ impl UsbDevice for MassStorage {
     fn reset(&mut self) {
         self.address = 0;
         self.configured = false;
+        self.bulk_in_halted = false;
         self.phase = BotPhase::Command;
         self.sense = (0, 0, 0);
     }
@@ -414,10 +434,19 @@ impl UsbDevice for MassStorage {
                 TransferResult::ack()
             }
             (0x02, 0x01) if setup.value == 0 => {
-                if let BotPhase::StallThenStatus { csw } = self.phase {
-                    self.phase = BotPhase::Status { csw };
+                let ep_in = u16::from(0x80 | self.bulk_in_ep());
+                let ep_out = u16::from(self.bulk_out_ep());
+                if setup.index == ep_in {
+                    self.bulk_in_halted = false;
+                    if let BotPhase::StallThenStatus { csw } = self.phase {
+                        self.phase = BotPhase::Status { csw };
+                    }
+                    TransferResult::ack()
+                } else if setup.index == ep_out {
+                    TransferResult::ack()
+                } else {
+                    TransferResult::Stall
                 }
-                TransferResult::ack()
             }
             (0xa1, 0xfe) => {
                 if self.faults.stall_get_max_lun {
@@ -473,14 +502,19 @@ impl UsbDevice for MassStorage {
         if endpoint != self.bulk_in_ep() || !self.configured {
             return TransferResult::Stall;
         }
+        if self.bulk_in_halted {
+            return TransferResult::Stall;
+        }
         if self.faults.babble_bulk_in_count > 0 {
             self.faults.babble_bulk_in_count -= 1;
             return TransferResult::Babble;
         }
         if self.faults.stall_bulk_in_count > 0 {
             self.faults.stall_bulk_in_count -= 1;
+            self.bulk_in_halted = true;
             return TransferResult::Stall;
         }
+        let bulk_mps = self.bulk_mps();
         match &mut self.phase {
             BotPhase::DataIn {
                 tag,
@@ -495,10 +529,15 @@ impl UsbDevice for MassStorage {
                 *offset += take;
                 if *offset >= buf.len() {
                     let residue = expected.saturating_sub(buf.len()) as u32;
-                    let tag = *tag;
-                    let status = *status;
-                    self.phase = BotPhase::Status {
-                        csw: Self::make_csw(tag, residue, status),
+                    let csw = Self::make_csw(*tag, residue, *status);
+                    // BOT §6.7.2 Case 5: when device sends less than host expected and ends on
+                    // a max-packet boundary, stall Bulk-IN before returning CSW.
+                    let needs_stall =
+                        residue > 0 && !buf.is_empty() && buf.len().is_multiple_of(bulk_mps);
+                    self.phase = if needs_stall {
+                        BotPhase::StallThenStatus { csw }
+                    } else {
+                        BotPhase::Status { csw }
                     };
                 }
                 TransferResult::Done(out)
