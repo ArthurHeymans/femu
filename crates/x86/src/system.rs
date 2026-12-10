@@ -553,7 +553,8 @@ impl Cpu {
                     env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
                 }
                 env.mem_write(base + save::RIP64, Width::B8, self.ip);
-                let mut put = |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
+                let mut put =
+                    |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
                 for (index, value) in self.gpr[..8].iter().enumerate() {
                     put(save::GENERAL + 4 * index as u64, *value);
                 }

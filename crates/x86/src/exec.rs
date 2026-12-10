@@ -320,7 +320,8 @@ impl Cpu {
     ) -> Exec<(u16, u64)> {
         let (segment, at) = self.effective_address(instr)?;
         let offset = self.read_linear(env, self.linear(segment, at), width)?;
-        let selector = self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2)?;
+        let selector =
+            self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2)?;
         Ok((selector as u16, offset))
     }
 
@@ -399,7 +400,9 @@ impl Cpu {
                 let is_64 = instr.mnemonic() == M::Movsd;
                 let width = if is_64 { Width::B8 } else { Width::B4 };
                 let src_val = match instr.op_kind(1) {
-                    OpKind::Register => self.xmm[instr.op_register(1).number()] as u64 & width.mask(),
+                    OpKind::Register => {
+                        self.xmm[instr.op_register(1).number()] as u64 & width.mask()
+                    }
                     OpKind::Memory => {
                         let (seg, off) = self.effective_address(instr)?;
                         self.read_linear(env, self.linear(seg, off), width)?
@@ -541,7 +544,14 @@ impl Cpu {
                 }
                 self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
             }
-            M::Paddb | M::Paddw | M::Paddd | M::Paddq | M::Psubb | M::Psubw | M::Psubd | M::Psubq => {
+            M::Paddb
+            | M::Paddw
+            | M::Paddd
+            | M::Paddq
+            | M::Psubb
+            | M::Psubw
+            | M::Psubd
+            | M::Psubq => {
                 let dst_reg = instr.op_register(0);
                 let add = matches!(instr.mnemonic(), M::Paddb | M::Paddw | M::Paddd | M::Paddq);
                 let elem = match instr.mnemonic() {
@@ -568,19 +578,31 @@ impl Cpu {
                             2 => {
                                 let x = u16::from_le_bytes(a[off..off + 2].try_into().unwrap());
                                 let y = u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
-                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                let r = if add {
+                                    x.wrapping_add(y)
+                                } else {
+                                    x.wrapping_sub(y)
+                                };
                                 out[off..off + 2].copy_from_slice(&r.to_le_bytes());
                             }
                             4 => {
                                 let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
                                 let y = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                let r = if add {
+                                    x.wrapping_add(y)
+                                } else {
+                                    x.wrapping_sub(y)
+                                };
                                 out[off..off + 4].copy_from_slice(&r.to_le_bytes());
                             }
                             8 => {
                                 let x = u64::from_le_bytes(a[off..off + 8].try_into().unwrap());
                                 let y = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
-                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                let r = if add {
+                                    x.wrapping_add(y)
+                                } else {
+                                    x.wrapping_sub(y)
+                                };
                                 out[off..off + 8].copy_from_slice(&r.to_le_bytes());
                             }
                             _ => unreachable!(),
@@ -604,19 +626,31 @@ impl Cpu {
                             2 => {
                                 let x = u16::from_le_bytes(a[off..off + 2].try_into().unwrap());
                                 let y = u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
-                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                let r = if add {
+                                    x.wrapping_add(y)
+                                } else {
+                                    x.wrapping_sub(y)
+                                };
                                 out[off..off + 2].copy_from_slice(&r.to_le_bytes());
                             }
                             4 => {
                                 let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
                                 let y = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
-                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                let r = if add {
+                                    x.wrapping_add(y)
+                                } else {
+                                    x.wrapping_sub(y)
+                                };
                                 out[off..off + 4].copy_from_slice(&r.to_le_bytes());
                             }
                             8 => {
                                 let x = u64::from_le_bytes(a);
                                 let y = u64::from_le_bytes(b);
-                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                let r = if add {
+                                    x.wrapping_add(y)
+                                } else {
+                                    x.wrapping_sub(y)
+                                };
                                 out.copy_from_slice(&r.to_le_bytes());
                             }
                             _ => unreachable!(),
@@ -645,8 +679,20 @@ impl Cpu {
                 };
                 let shift_lane = |lane: u32| -> u32 {
                     match instr.mnemonic() {
-                        M::Pslld => if count >= 32 { 0 } else { lane << count },
-                        M::Psrld => if count >= 32 { 0 } else { lane >> count },
+                        M::Pslld => {
+                            if count >= 32 {
+                                0
+                            } else {
+                                lane << count
+                            }
+                        }
+                        M::Psrld => {
+                            if count >= 32 {
+                                0
+                            } else {
+                                lane >> count
+                            }
+                        }
                         M::Psrad => ((lane as i32) >> count.min(31)) as u32,
                         _ => unreachable!(),
                     }
@@ -674,7 +720,8 @@ impl Cpu {
             M::Movlhps => {
                 let dst = self.xmm[instr.op_register(0).number()];
                 let src = self.xmm[instr.op_register(1).number()];
-                self.xmm[instr.op_register(0).number()] = (dst & 0xffff_ffff_ffff_ffff) | (src << 64);
+                self.xmm[instr.op_register(0).number()] =
+                    (dst & 0xffff_ffff_ffff_ffff) | (src << 64);
             }
             M::Movhlps => {
                 let dst = self.xmm[instr.op_register(0).number()];
@@ -864,8 +911,7 @@ impl Cpu {
                     self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
                 }
                 if !matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64) {
-                    let mask =
-                        (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
+                    let mask = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
                     let bv = self.xcr0 & mask;
                     let compact = matches!(
                         instr.mnemonic(),
@@ -889,8 +935,7 @@ impl Cpu {
                 let base = self.linear(segment, offset);
                 let is_xrstor = !matches!(instr.mnemonic(), M::Fxrstor | M::Fxrstor64);
                 let req_mask = if is_xrstor {
-                    let mask =
-                        (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
+                    let mask = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
                     self.xcr0 & mask
                 } else {
                     0b11

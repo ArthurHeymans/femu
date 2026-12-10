@@ -696,7 +696,8 @@ fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
     env.mem_write(0x4040, Width::B8, gate_target >> 32);
 
     // SYSCALL MSRs: STAR(0xc000_0081) -> kernel CS=0x08, user base=0x10 (SS=0x1b, CS=0x23)
-    env.msrs.insert(0xc000_0081, (0x0010u64 << 48) | (0x0008u64 << 32));
+    env.msrs
+        .insert(0xc000_0081, (0x0010u64 << 48) | (0x0008u64 << 32));
     env.msrs.insert(0xc000_0082, 0x1_1000); // LSTAR = syscall handler
     env.msrs.insert(0xc000_0084, 0x0200); // SFMASK
     env.msrs.insert(0xc000_0101, 0xaaaa); // GS_BASE
