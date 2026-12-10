@@ -199,10 +199,10 @@ impl TestBoard {
         let uart = Uart::new(Box::new(serial.clone()));
         Self {
             ram: Ram::new(ram_bytes),
-            clock,
+            clock: clock.clone(),
             uart,
             serial,
-            pci: PciFabric::new(),
+            pci: PciFabric::with_clock(0, clock),
             debug_exit: DebugExit::default(),
             mmio: Vec::new(),
             pio: Vec::new(),

@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use femu_bus::{Device, DmaBus, DmaViolation, Hit, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaViolation, Hit, Ram, Width};
 
 use crate::{Bdf, ConfigAddress, Header, Identity, PcieFunction};
 
@@ -298,14 +298,33 @@ pub trait PciEndpoint: Any {
         None
     }
 
+    /// All active MMIO BAR decode windows `(bar_index, base, len)` when `Command.MEM` is set.
+    fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
+        self.mmio_window()
+            .map(|(base, len)| vec![(0, base, len)])
+            .unwrap_or_default()
+    }
+
     /// Active I/O BAR decode window `(base, len)` when `Command.IO` is set.
     fn io_window(&self) -> Option<(u16, u16)> {
         None
     }
 
+    /// All active I/O BAR decode windows `(bar_index, base, len)` when `Command.IO` is set.
+    fn io_windows(&self) -> Vec<(u8, u16, u16)> {
+        self.io_window()
+            .map(|(base, len)| vec![(0, base, len)])
+            .unwrap_or_default()
+    }
+
     /// Register-space [`Device`] backing active MMIO or I/O BAR hits.
     fn bar_device(&mut self) -> Option<&mut dyn Device> {
         None
+    }
+
+    /// Register-space [`Device`] backing a specific BAR index.
+    fn bar_device_for(&mut self, _bar: u8) -> Option<&mut dyn Device> {
+        self.bar_device()
     }
 
     /// Reads from an enabled BAR at `offset`.
@@ -353,6 +372,19 @@ pub trait PciEndpoint: Any {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+/// PCIe Configuration Request Retry Status (CRS) Software Visibility policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Crs {
+    /// Function responds immediately with its real Vendor/Device ID.
+    #[default]
+    Off,
+    /// Function returns [`PCI_CRS_ID`] on Vendor/Device ID reads while virtual
+    /// time is strictly before `until_ns`.
+    UntilNs(u64),
+    /// Function always returns [`PCI_CRS_ID`] on Vendor/Device ID reads.
+    Forever,
+}
+
 /// Hardware quirks and strictness checks attached to a [`StrictPcieFunction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StrictFunctionConfig {
@@ -362,10 +394,8 @@ pub struct StrictFunctionConfig {
     pub all_ones_bars: u8,
     /// Command register (`0x04`) reads as `0xFFFF` and flags any write as a violation.
     pub invalid_command: bool,
-    /// Number of initial reads of offset `0x00` that return PCIe CRS (`0xFFFF_0001`).
-    pub crs_reads: u8,
-    /// Always return PCIe CRS (`0xFFFF_0001`) on offset `0x00` reads.
-    pub crs_forever: bool,
+    /// Virtual-time PCIe CRS (`0xFFFF_0001`) response policy on offset `0x00`.
+    pub crs: Crs,
     /// BAR5 (`0x24`) advertises an illegal 64-bit memory BAR (`0x0000_0004`);
     /// reading `0x28` (CardBus CIS) flags [`PciViolation::CardbusCisReadAsBar`].
     pub broken_bar5_64bit: bool,
@@ -380,8 +410,9 @@ pub struct StrictPcieFunction {
     pub inner: PcieFunction,
     bdf: Bdf,
     config: StrictFunctionConfig,
+    clock: Clock,
+    crs_sv_visible: bool,
     initial_command: u16,
-    crs_remaining: u8,
     violations: Vec<PciViolation>,
     reads: u64,
     writes: u64,
@@ -391,6 +422,15 @@ pub struct StrictPcieFunction {
 
 impl StrictPcieFunction {
     pub fn new(bdf: Bdf, identity: Identity, config: StrictFunctionConfig) -> Self {
+        Self::with_clock(bdf, identity, config, Clock::new())
+    }
+
+    pub fn with_clock(
+        bdf: Bdf,
+        identity: Identity,
+        config: StrictFunctionConfig,
+        clock: Clock,
+    ) -> Self {
         let mut inner = PcieFunction::new(identity);
         let sticky = config.sticky_status & STATUS_W1C_MASK;
         if sticky != 0 {
@@ -401,14 +441,19 @@ impl StrictPcieFunction {
             inner,
             bdf,
             config,
+            clock,
+            crs_sv_visible: true,
             initial_command: 0,
-            crs_remaining: config.crs_reads,
             violations: Vec::new(),
             reads: 0,
             writes: 0,
             ext_reads: 0,
             ext_writes: 0,
         }
+    }
+
+    pub fn set_crs_sv_visible(&mut self, visible: bool) {
+        self.crs_sv_visible = visible;
     }
 
     pub fn bdf(&self) -> Bdf {
@@ -568,11 +613,16 @@ impl Device for StrictPcieFunction {
             return width.mask();
         }
 
-        // PCIe CRS Software Visibility on Vendor/Device ID reads (0x00..0x04).
-        if offset < 0x04 && (self.config.crs_forever || self.crs_remaining > 0) {
-            if !self.config.crs_forever {
-                self.crs_remaining -= 1;
-            }
+        // PCIe CRS Software Visibility applies only to reads that include both
+        // Vendor ID bytes (0x00..0x02) when the upstream Root Port / Root Complex
+        // has CRS Software Visibility enabled.
+        let crs_active = match self.config.crs {
+            Crs::Off => false,
+            Crs::UntilNs(until) => self.clock.now() < until,
+            Crs::Forever => true,
+        };
+        let includes_vendor_id = offset == 0 && matches!(width, Width::B2 | Width::B4);
+        if includes_vendor_id && crs_active && self.crs_sv_visible {
             return Self::slice_dword(PCI_CRS_ID, offset, width);
         }
 
@@ -691,6 +741,13 @@ impl PciEndpoint for StrictPcieFunction {
         self
     }
 
+    fn next_event_ns(&self) -> Option<u64> {
+        match self.config.crs {
+            Crs::UntilNs(until) if self.clock.now() < until => Some(until),
+            _ => None,
+        }
+    }
+
     fn take_violations(&mut self, _bdf: Bdf) -> Vec<EndpointViolation> {
         self.take_pci_violations()
             .into_iter()
@@ -776,6 +833,7 @@ pub struct PciFabricStats {
 /// Type-1 bridge windows, MMIO/PIO BARs, and BME-gated DMA through one registry.
 pub struct PciFabric {
     segment: u16,
+    clock: Clock,
     pci_addr: ConfigAddress,
     ecam: Vec<EcamWindow>,
     endpoints: BTreeMap<Bdf, Box<dyn PciEndpoint>>,
@@ -783,6 +841,7 @@ pub struct PciFabric {
     dma: DmaBus,
     violations: Vec<EndpointViolation>,
     handoff_armed: bool,
+    root_complex_crs_sv: bool,
     next_mmio32: u64,
     next_io: u16,
     cam_accesses: u64,
@@ -804,8 +863,14 @@ impl PciFabric {
 
     /// Creates a PCI fabric for the given PCI segment group with a host bridge at `00:00.0`.
     pub fn for_segment(segment: u16) -> Self {
+        Self::with_clock(segment, Clock::new())
+    }
+
+    /// Creates a PCI fabric driven by `clock` (for virtual-time CRS and endpoints).
+    pub fn with_clock(segment: u16, clock: Clock) -> Self {
         let mut fabric = Self {
             segment,
+            clock,
             pci_addr: ConfigAddress::default(),
             ecam: Vec::new(),
             endpoints: BTreeMap::new(),
@@ -813,6 +878,7 @@ impl PciFabric {
             dma: DmaBus::default(),
             violations: Vec::new(),
             handoff_armed: false,
+            root_complex_crs_sv: true,
             next_mmio32: 0xe000_0000,
             next_io: 0xc000,
             cam_accesses: 0,
@@ -838,6 +904,29 @@ impl PciFabric {
 
     pub fn segment(&self) -> u16 {
         self.segment
+    }
+
+    /// Configures whether Root Complex-integrated endpoints on bus 0 expose
+    /// CRS Software Visibility (`0x0001` Vendor ID) when no upstream bridge exists.
+    pub fn set_root_complex_crs_sv(&mut self, enabled: bool) {
+        self.root_complex_crs_sv = enabled;
+    }
+
+    /// Returns whether CRS Software Visibility is enabled for `bus`, gated by
+    /// the upstream Root Port's `Root Capabilities` (bit 0) and `Root Control`
+    /// (bit 4) when behind a bridge, or `root_complex_crs_sv` on bus 0.
+    pub fn crs_sv_enabled_for_bus(&self, bus: u8) -> bool {
+        if bus == 0 {
+            return self.root_complex_crs_sv;
+        }
+        let Some(chain) = self.ancestor_bridges(bus) else {
+            return false;
+        };
+        let Some(&root_port_bdf) = chain.first() else {
+            return self.root_complex_crs_sv;
+        };
+        self.strict_function(root_port_bdf)
+            .is_some_and(|rp| rp.inner.crs_sv_enabled())
     }
 
     /// Replaces any configured ECAM windows with a single `window`.
@@ -877,7 +966,7 @@ impl PciFabric {
         mmio_limit: u32,
         config: StrictFunctionConfig,
     ) -> &mut StrictPcieFunction {
-        let mut func = StrictPcieFunction::new(
+        let mut func = StrictPcieFunction::with_clock(
             bdf,
             Identity {
                 vendor: 0x8086,
@@ -887,6 +976,7 @@ impl PciFabric {
                 header_type: 0x01,
             },
             config,
+            self.clock.clone(),
         );
         func.inner.header.configure_type1_bridge();
         let bus_reg =
@@ -907,7 +997,7 @@ impl PciFabric {
         identity: Identity,
         config: StrictFunctionConfig,
     ) -> &mut StrictPcieFunction {
-        let func = StrictPcieFunction::new(bdf, identity, config);
+        let func = StrictPcieFunction::with_clock(bdf, identity, config, self.clock.clone());
         self.endpoints.insert(bdf, Box::new(func));
         self.strict_function_mut(bdf).unwrap()
     }
@@ -930,9 +1020,13 @@ impl PciFabric {
     }
 
     pub fn strict_function_mut(&mut self, bdf: Bdf) -> Option<&mut StrictPcieFunction> {
-        self.endpoints
+        let crs_sv = self.crs_sv_enabled_for_bus(bdf.bus);
+        let func = self
+            .endpoints
             .get_mut(&bdf)
-            .and_then(|ep| ep.as_any_mut().downcast_mut::<StrictPcieFunction>())
+            .and_then(|ep| ep.as_any_mut().downcast_mut::<StrictPcieFunction>())?;
+        func.set_crs_sv_visible(crs_sv);
+        Some(func)
     }
 
     /// Walks from root bus 0 down through Type-1 bridges whose `(secondary..=subordinate)`
@@ -1022,7 +1116,11 @@ impl PciFabric {
         if !self.bus_reachable(bdf.bus) {
             return Some(Hit::new(&mut self.absent, 0, "cam_unreachable").quiet());
         }
+        let crs_sv = self.crs_sv_enabled_for_bus(bdf.bus);
         if let Some(ep) = self.endpoints.get_mut(&bdf) {
+            if let Some(func) = ep.as_any_mut().downcast_mut::<StrictPcieFunction>() {
+                func.set_crs_sv_visible(crs_sv);
+            }
             return Some(Hit::new(ep.config_mut(), reg, "pci_cam").quiet());
         }
         Some(Hit::new(&mut self.absent, 0, "cam_absent").quiet())
@@ -1041,7 +1139,11 @@ impl PciFabric {
         if window.segment != self.segment || !self.bus_reachable(bdf.bus) {
             return Some(Hit::new(&mut self.absent, 0, "ecam_unreachable").quiet());
         }
+        let crs_sv = self.crs_sv_enabled_for_bus(bdf.bus);
         if let Some(ep) = self.endpoints.get_mut(&bdf) {
+            if let Some(func) = ep.as_any_mut().downcast_mut::<StrictPcieFunction>() {
+                func.set_crs_sv_visible(crs_sv);
+            }
             return Some(Hit::new(ep.config_mut(), reg, "pci_ecam").quiet());
         }
         Some(Hit::new(&mut self.absent, 0, "ecam_absent").quiet())
@@ -1050,29 +1152,33 @@ impl PciFabric {
     /// Routes an MMIO BAR access, enforcing endpoint decode and ancestor bridge windows.
     pub fn mmio_hit(&mut self, addr: u64) -> Option<Hit<'_>> {
         let target = self.endpoints.iter().find_map(|(&bdf, ep)| {
-            let (base, len) = ep.mmio_window()?;
-            let off = addr.checked_sub(base).filter(|o| *o < len)?;
-            self.mmio_forwarded(bdf.bus, addr).then_some((bdf, off))
+            let (bar, off) = ep.mmio_windows().into_iter().find_map(|(bar, base, len)| {
+                let off = addr.checked_sub(base).filter(|o| *o < len)?;
+                Some((bar, off))
+            })?;
+            self.mmio_forwarded(bdf.bus, addr)
+                .then_some((bdf, bar, off))
         });
-        let (bdf, off) = target?;
+        let (bdf, bar, off) = target?;
         let ep = self.endpoints.get_mut(&bdf)?;
         let label = ep.label();
-        let dev = ep.bar_device()?;
+        let dev = ep.bar_device_for(bar)?;
         Some(Hit::new(dev, off, label))
     }
 
     /// Routes an I/O BAR access, enforcing endpoint decode and ancestor bridge I/O windows.
     pub fn pio_hit(&mut self, port: u16) -> Option<Hit<'_>> {
         let target = self.endpoints.iter().find_map(|(&bdf, ep)| {
-            let (base, len) = ep.io_window()?;
-            let off = port.checked_sub(base).filter(|o| *o < len)?;
-            self.io_forwarded(bdf.bus, port)
-                .then_some((bdf, u64::from(off)))
+            let (bar, off) = ep.io_windows().into_iter().find_map(|(bar, base, len)| {
+                let off = port.checked_sub(base).filter(|o| *o < len)?;
+                Some((bar, u64::from(off)))
+            })?;
+            self.io_forwarded(bdf.bus, port).then_some((bdf, bar, off))
         });
-        let (bdf, off) = target?;
+        let (bdf, bar, off) = target?;
         let ep = self.endpoints.get_mut(&bdf)?;
         let label = ep.label();
-        let dev = ep.bar_device()?;
+        let dev = ep.bar_device_for(bar)?;
         Some(Hit::new(dev, off, label))
     }
 
@@ -1369,6 +1475,171 @@ mod tests {
                 clobbered_bits: 0x8100,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn crs_virtual_time_until_ns_and_forever() {
+        let clock = Clock::new();
+        let mut fabric = PciFabric::with_clock(0, clock.clone());
+        let timed_bdf = Bdf::new(0, 4, 0);
+        fabric.add_function(
+            timed_bdf,
+            Identity {
+                vendor: 0x1b21,
+                device: 0x2142,
+                class: 0x0c_03_30,
+                ..Identity::default()
+            },
+            StrictFunctionConfig {
+                crs: Crs::UntilNs(50_000_000),
+                ..StrictFunctionConfig::default()
+            },
+        );
+        let stuck_bdf = Bdf::new(0, 5, 0);
+        fabric.add_function(
+            stuck_bdf,
+            Identity {
+                vendor: 0x1b21,
+                device: 0x2143,
+                class: 0x0c_03_30,
+                ..Identity::default()
+            },
+            StrictFunctionConfig {
+                crs: Crs::Forever,
+                ..StrictFunctionConfig::default()
+            },
+        );
+
+        assert_eq!(fabric.next_event_ns(), Some(50_000_000));
+
+        // Repeated reads before virtual-time expiry must all return PCI_CRS_ID.
+        for _ in 0..5 {
+            let dev = fabric.strict_function_mut(timed_bdf).unwrap();
+            assert_eq!(dev.read(0x00, Width::B4), u64::from(PCI_CRS_ID));
+            assert_eq!(dev.read(0x00, Width::B2), 0x0001);
+        }
+
+        // Advancing past 50 ms transitions timed function to real Vendor/Device ID.
+        clock.advance(50_000_000);
+        assert_eq!(fabric.next_event_ns(), None);
+        assert_eq!(
+            fabric
+                .strict_function_mut(timed_bdf)
+                .unwrap()
+                .read(0x00, Width::B4),
+            0x2142_1b21
+        );
+
+        // Crs::Forever still returns PCI_CRS_ID.
+        assert_eq!(
+            fabric
+                .strict_function_mut(stuck_bdf)
+                .unwrap()
+                .read(0x00, Width::B4),
+            u64::from(PCI_CRS_ID)
+        );
+    }
+
+    #[test]
+    fn invalid_command_all_ones_bars_and_broken_bar5_trap() {
+        let mut fabric = PciFabric::new();
+        let bdf = Bdf::new(0, 5, 0);
+        fabric.add_function(
+            bdf,
+            Identity {
+                vendor: 0x10de,
+                device: 0x0001,
+                class: 0x02_00_00,
+                ..Identity::default()
+            },
+            StrictFunctionConfig {
+                all_ones_bars: 0b00_0011,
+                invalid_command: true,
+                broken_bar5_64bit: true,
+                forbid_bar_writes: true,
+                quiesce_policy: QuiescePolicy::Ignore,
+                ..StrictFunctionConfig::default()
+            },
+        );
+
+        let dev = fabric.strict_function_mut(bdf).unwrap();
+        assert_eq!(dev.read(0x04, Width::B2), 0xffff);
+        assert_eq!(dev.read(0x10, Width::B4), 0xffff_ffff);
+        assert_eq!(dev.read(0x14, Width::B4), 0xffff_ffff);
+        assert_eq!(dev.read(0x24, Width::B4), 0x0000_0004);
+        assert_eq!(dev.read(0x28, Width::B4), 0xdead_bee0);
+        dev.write(0x04, Width::B2, 0xfffb);
+        dev.write(0x18, Width::B4, u64::from(u32::MAX));
+
+        let violations = fabric.take_violations();
+        assert_eq!(violations.len(), 3);
+        assert!(matches!(
+            violations[0],
+            EndpointViolation::Pci(PciViolation::CardbusCisReadAsBar { bdf: b }) if b == bdf
+        ));
+        assert!(matches!(
+            violations[1],
+            EndpointViolation::Pci(PciViolation::InvalidCommandWrite { bdf: b, value: 0xfffb, .. }) if b == bdf
+        ));
+        assert!(matches!(
+            violations[2],
+            EndpointViolation::Pci(PciViolation::BarSizingWrite { bdf: b, bar_index: 2, .. }) if b == bdf
+        ));
+    }
+
+    #[test]
+    fn quiesce_audit_enforces_bme_clear_and_display_preservation() {
+        let mut fabric = PciFabric::new();
+        let disp_bdf = Bdf::new(0, 2, 0);
+        let disp = fabric.add_function(
+            disp_bdf,
+            Identity {
+                vendor: 0x8086,
+                device: 0x3e9b,
+                class: 0x03_00_00,
+                ..Identity::default()
+            },
+            StrictFunctionConfig {
+                quiesce_policy: QuiescePolicy::MustKeepDisplayEnabled,
+                ..StrictFunctionConfig::default()
+            },
+        );
+        disp.set_initial_command(CMD_IO_ENABLE | CMD_MEM_ENABLE | CMD_BUS_MASTER);
+
+        let hidden_bdf = Bdf::new(0, 9, 3);
+        let hidden = fabric.add_function(
+            hidden_bdf,
+            Identity {
+                vendor: 0x8086,
+                device: 0x9999,
+                class: 0x02_00_00,
+                ..Identity::default()
+            },
+            StrictFunctionConfig {
+                quiesce_policy: QuiescePolicy::MustDisableBme,
+                ..StrictFunctionConfig::default()
+            },
+        );
+        hidden.set_initial_command(CMD_MEM_ENABLE | CMD_BUS_MASTER);
+
+        assert!(!fabric.check_quiesced().is_empty());
+
+        fabric.strict_function_mut(hidden_bdf).unwrap().write(
+            0x04,
+            Width::B2,
+            u64::from(CMD_MEM_ENABLE),
+        );
+        assert!(fabric.check_quiesced().is_empty());
+
+        fabric.strict_function_mut(disp_bdf).unwrap().write(
+            0x04,
+            Width::B2,
+            u64::from(CMD_IO_ENABLE | CMD_MEM_ENABLE),
+        );
+        assert!(matches!(
+            fabric.check_quiesced().as_slice(),
+            [QuiesceIssue::DisplayLostBme { bdf, .. }] if *bdf == disp_bdf
         ));
     }
 }

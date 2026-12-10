@@ -6,9 +6,9 @@
 pub mod fabric;
 
 pub use fabric::{
-    CMD_BUS_MASTER, CMD_IO_ENABLE, CMD_MEM_ENABLE, DeviceViolation, EcamWindow, EndpointViolation,
-    PCI_CRS_ID, PciDma, PciEndpoint, PciFabric, PciFabricStats, PciViolation, QuiesceIssue,
-    QuiescePolicy, STATUS_W1C_MASK, StrictFunctionConfig, StrictPcieFunction,
+    CMD_BUS_MASTER, CMD_IO_ENABLE, CMD_MEM_ENABLE, Crs, DeviceViolation, EcamWindow,
+    EndpointViolation, PCI_CRS_ID, PciDma, PciEndpoint, PciFabric, PciFabricStats, PciViolation,
+    QuiesceIssue, QuiescePolicy, STATUS_W1C_MASK, StrictFunctionConfig, StrictPcieFunction,
 };
 
 use std::fmt;
@@ -91,6 +91,8 @@ pub struct Bars {
     regs: [Reg<u32>; 6],
     mask: [u32; 6],
     flags: [u32; 6],
+    w1c: [u32; 6],
+    reset: [u32; 6],
 }
 
 impl Default for Bars {
@@ -99,6 +101,8 @@ impl Default for Bars {
             regs: Default::default(),
             mask: [0xffff_ffff; 6],
             flags: [0; 6],
+            w1c: [0; 6],
+            reset: [0; 6],
         }
     }
 }
@@ -126,13 +130,18 @@ impl Device for Bars {
         };
         let shift = (offset % 4) * 8;
         let byte_mask = (width.mask() as u32) << shift;
-        let merged = (reg.get() & !byte_mask) | (((value as u32) << shift) & byte_mask);
-        reg.set((merged & self.mask[index]) | self.flags[index]);
+        let write_val = ((value as u32) << shift) & byte_mask;
+        let cur = reg.get();
+        let rw_written = (cur & !byte_mask) | write_val;
+        let rw_bits = (rw_written & self.mask[index]) | self.flags[index];
+        let w1c = self.w1c[index];
+        let w1c_bits = (cur & w1c) & !(write_val & w1c);
+        reg.set((rw_bits & !w1c) | w1c_bits);
     }
 
     fn reset(&mut self) {
         for i in 0..6 {
-            self.regs[i].set(self.flags[i]);
+            self.regs[i].set(self.reset[i] | self.flags[i]);
         }
     }
 
@@ -239,18 +248,24 @@ impl Header {
     }
 
     /// Configures Type 1 PCI-to-PCI bridge header fields (`0x10..0x27`):
-    /// disables `BAR0`/`BAR1` and enforces standard alignment/64-bit bits on
-    /// Memory Base/Limit (`0x20`) and Prefetchable Memory Base/Limit (`0x24`).
+    /// disables `BAR0`/`BAR1`, makes Secondary Status (`0x1e`) W1C, and enforces
+    /// standard alignment/64-bit bits on Memory Base/Limit (`0x20`) and
+    /// Prefetchable Memory Base/Limit (`0x24`, initialized disabled with base > limit).
     pub fn configure_type1_bridge(&mut self) {
         self.set_unused_bar(0);
         self.set_unused_bar(1);
+        // 0x1c: I/O Base/Limit (lower 16 bits writable); 0x1e: Secondary Status (W1C)
+        self.bar.mask[3] = 0x0000_ffff;
+        self.bar.w1c[3] = u32::from(STATUS_W1C_MASK) << 16;
         // 0x20: Memory Base/Limit (bits 3:0 read-only 0)
         self.bar.mask[4] = 0xfff0_fff0;
         self.bar.flags[4] = 0;
         // 0x24: Prefetchable Memory Base/Limit (bits 3:0 read-only 1 => 64-bit capable)
+        // Initialize disabled with base > limit (0x0010 / 0x0000) so it doesn't decode 0..0xfffff.
         self.bar.mask[5] = 0xfff0_fff0;
         self.bar.flags[5] = 0x0001_0001;
-        self.bar.regs[5].set(0x0001_0001);
+        self.bar.reset[5] = 0x0001_0011;
+        self.bar.regs[5].set(0x0001_0011);
     }
 }
 
@@ -273,14 +288,20 @@ impl Function {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PcieRootPortState {
+    cap_offset: u64,
+    link_status: u16,
+    root_cap: u16,
+    root_ctl: u16,
+}
+
 /// A PCIe function with 4 KiB extended configuration space (`0x000..0xfff`).
 pub struct PcieFunction {
     pub header: Header,
     pub specific: Latch<0xfc0>,
-    /// Optional PCIe Capability base offset (`>= 0x40`) and read-only Link Status
-    /// (`cap + 0x12`, e.g. speed/width/DLLLA) preserved across dword writes to
-    /// Link Control (`cap + 0x10`).
-    pcie_link_status: Option<(u64, u16)>,
+    /// Optional PCIe Root Port capability state (`cap_id = 0x10`, `cap_offset >= 0x40`).
+    pcie_root_port: Option<PcieRootPortState>,
 }
 
 impl PcieFunction {
@@ -288,14 +309,13 @@ impl PcieFunction {
         Self {
             header: Header::new(identity),
             specific: Latch::default(),
-            pcie_link_status: None,
+            pcie_root_port: None,
         }
     }
 
     /// Configures a PCIe Root Port capability (`cap_id = 0x10`) at `cap_offset`
-    /// (`>= 0x40`) with a read-only Link Status (`cap_offset + 0x12`) so 32-bit
-    /// writes to Link Control (`cap_offset + 0x10`) cannot clobber speed, width,
-    /// Link Training, or DLLLA.
+    /// (`>= 0x40`) with a read-only Link Status (`cap_offset + 0x12`) and
+    /// Root Capabilities (`cap_offset + 0x1e`, bit 0 = CRS Software Visibility).
     pub fn configure_pcie_root_port(
         &mut self,
         cap_offset: u64,
@@ -313,7 +333,31 @@ impl PcieFunction {
             .write(cap_offset + 0x12 - 0x40, Width::B2, u64::from(link_status));
         self.specific
             .write(cap_offset + 0x1a - 0x40, Width::B2, u64::from(slot_status));
-        self.pcie_link_status = Some((cap_offset, link_status));
+        let root_cap = 0x0001u16; // Bit 0: CRS Software Visibility
+        self.specific
+            .write(cap_offset + 0x1e - 0x40, Width::B2, u64::from(root_cap));
+        self.pcie_root_port = Some(PcieRootPortState {
+            cap_offset,
+            link_status,
+            root_cap,
+            root_ctl: 0,
+        });
+    }
+
+    /// Overrides the read-only PCIe Root Capabilities register (`cap + 0x1e`).
+    pub fn set_root_capabilities(&mut self, root_cap: u16) {
+        if let Some(rp) = &mut self.pcie_root_port {
+            rp.root_cap = root_cap;
+            self.specific
+                .write(rp.cap_offset + 0x1e - 0x40, Width::B2, u64::from(root_cap));
+        }
+    }
+
+    /// Returns whether this Root Port advertises CRS Software Visibility
+    /// (`Root Capabilities` bit 0) and has it enabled (`Root Control` bit 4).
+    pub fn crs_sv_enabled(&self) -> bool {
+        self.pcie_root_port
+            .is_some_and(|rp| (rp.root_cap & 0x0001) != 0 && (rp.root_ctl & 0x0010) != 0)
     }
 }
 
@@ -331,9 +375,18 @@ impl Device for PcieFunction {
             self.header.write(offset, width, value);
         } else {
             self.specific.write(offset - 0x40, width, value);
-            if let Some((cap, status)) = self.pcie_link_status {
-                self.specific
-                    .write(cap + 0x12 - 0x40, Width::B2, u64::from(status));
+            if let Some(rp) = &mut self.pcie_root_port {
+                self.specific.write(
+                    rp.cap_offset + 0x12 - 0x40,
+                    Width::B2,
+                    u64::from(rp.link_status),
+                );
+                self.specific.write(
+                    rp.cap_offset + 0x1e - 0x40,
+                    Width::B2,
+                    u64::from(rp.root_cap),
+                );
+                rp.root_ctl = self.specific.read(rp.cap_offset + 0x1c - 0x40, Width::B2) as u16;
             }
         }
     }
