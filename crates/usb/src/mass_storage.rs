@@ -1,5 +1,8 @@
 //! Virtual USB Mass Storage (Bulk-Only Transport + SCSI) with fault injection.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::bus::{SetupPacket, TransferResult, UsbDevice, UsbSpeed};
 
 const SECTOR_SIZE: usize = 512;
@@ -22,6 +25,7 @@ enum BotPhase {
         tag: u32,
         buf: Vec<u8>,
         offset: usize,
+        expected: usize,
         status: u8,
     },
     DataOut {
@@ -29,6 +33,10 @@ enum BotPhase {
         lba: u64,
         remaining_bytes: usize,
         buf: Vec<u8>,
+    },
+    /// BOT §6.7.2: STALL bulk-in on data-in error before returning CSW.
+    StallThenStatus {
+        csw: [u8; 13],
     },
     Status {
         csw: [u8; 13],
@@ -42,10 +50,10 @@ pub struct MassStorage {
     configured: bool,
     disk: Vec<u8>,
     phase: BotPhase,
-    sense: (u8, u8, u8), // (sense_key, asc, ascq)
+    sense: (u8, u8, u8),
     pub faults: StorageFaults,
-    pub reads: u64,
-    pub writes: u64,
+    reads: Rc<Cell<u64>>,
+    writes: Rc<Cell<u64>>,
 }
 
 impl MassStorage {
@@ -64,9 +72,17 @@ impl MassStorage {
             phase: BotPhase::Command,
             sense: (0, 0, 0),
             faults: StorageFaults::default(),
-            reads: 0,
-            writes: 0,
+            reads: Rc::new(Cell::new(0)),
+            writes: Rc::new(Cell::new(0)),
         }
+    }
+
+    pub fn reads_counter(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.reads)
+    }
+
+    pub fn writes_counter(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.writes)
     }
 
     fn sector_count(&self) -> u32 {
@@ -99,8 +115,10 @@ impl MassStorage {
             UsbSpeed::Super => 1024,
             _ => 64,
         };
-        let total_len: u16 = 9 + 9 + 7 + 7;
-        vec![
+        let is_ss = self.speed == UsbSpeed::Super;
+        let ep_len: u16 = if is_ss { 7 + 6 } else { 7 };
+        let total_len: u16 = 9 + 9 + ep_len * 2;
+        let mut out = vec![
             9,
             0x02,
             (total_len & 0xff) as u8,
@@ -110,15 +128,14 @@ impl MassStorage {
             0,
             0x80,
             50,
-            // Interface 0: Mass Storage / SCSI / BOT
             9,
             0x04,
             0,
             0,
             2,
-            0x08, // Mass Storage
-            0x06, // SCSI transparent command set
-            0x50, // Bulk-Only Transport
+            0x08,
+            0x06,
+            0x50,
             0,
             // Endpoint 1 IN (Bulk)
             7,
@@ -128,7 +145,12 @@ impl MassStorage {
             (bulk_mps & 0xff) as u8,
             (bulk_mps >> 8) as u8,
             0,
-            // Endpoint 2 OUT (Bulk)
+        ];
+        if is_ss {
+            out.extend_from_slice(&[6, 0x30, 0, 0, 0, 0]);
+        }
+        // Endpoint 2 OUT (Bulk)
+        out.extend_from_slice(&[
             7,
             0x05,
             0x02,
@@ -136,11 +158,15 @@ impl MassStorage {
             (bulk_mps & 0xff) as u8,
             (bulk_mps >> 8) as u8,
             0,
-        ]
+        ]);
+        if is_ss {
+            out.extend_from_slice(&[6, 0x30, 0, 0, 0, 0]);
+        }
+        out
     }
 
     fn handle_cbw(&mut self, data: &[u8]) -> TransferResult {
-        if data.len() < 31 {
+        if data.len() != 31 {
             return TransferResult::Stall;
         }
         let sig = u32::from_le_bytes(data[0..4].try_into().unwrap());
@@ -149,14 +175,14 @@ impl MassStorage {
         }
         let tag = u32::from_le_bytes(data[4..8].try_into().unwrap());
         let transfer_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let flags = data[12];
         let cb = &data[15..31];
 
         match cb[0] {
-            // TEST UNIT READY
             0x00 => {
                 if self.faults.unit_attention_count > 0 {
                     self.faults.unit_attention_count -= 1;
-                    self.sense = (0x06, 0x28, 0x00); // UNIT ATTENTION / media changed
+                    self.sense = (0x06, 0x28, 0x00);
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, 0, 1),
                     };
@@ -166,11 +192,10 @@ impl MassStorage {
                         csw: Self::make_csw(tag, 0, 0),
                     };
                 }
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // REQUEST SENSE
             0x03 => {
-                let mut buf = vec![0u8; transfer_len.clamp(18, 252)];
+                let mut buf = vec![0u8; 18];
                 buf[0] = 0x70;
                 buf[2] = self.sense.0;
                 buf[7] = 10;
@@ -182,16 +207,16 @@ impl MassStorage {
                     tag,
                     buf,
                     offset: 0,
+                    expected: transfer_len,
                     status: 0,
                 };
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // INQUIRY
             0x12 => {
                 let mut buf = vec![0u8; 36];
-                buf[0] = 0x00; // Direct-access block device
-                buf[1] = 0x80; // Removable
-                buf[2] = 0x04; // SPC-2
+                buf[0] = 0x00;
+                buf[1] = 0x80;
+                buf[2] = 0x04;
                 buf[3] = 0x02;
                 buf[4] = 31;
                 buf[8..16].copy_from_slice(b"FEMU    ");
@@ -202,11 +227,11 @@ impl MassStorage {
                     tag,
                     buf,
                     offset: 0,
+                    expected: transfer_len,
                     status: 0,
                 };
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // MODE SENSE (6)
             0x1a => {
                 let mut buf = vec![3, 0, 0, 0];
                 buf.truncate(transfer_len);
@@ -214,11 +239,11 @@ impl MassStorage {
                     tag,
                     buf,
                     offset: 0,
+                    expected: transfer_len,
                     status: 0,
                 };
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // READ CAPACITY (10)
             0x25 => {
                 let last_lba = self.sector_count().saturating_sub(1);
                 let mut buf = [0u8; 8];
@@ -228,51 +253,64 @@ impl MassStorage {
                     tag,
                     buf: buf[..buf.len().min(transfer_len)].to_vec(),
                     offset: 0,
+                    expected: transfer_len,
                     status: 0,
                 };
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // READ (10)
             0x28 => {
                 let lba = u32::from_be_bytes(cb[2..6].try_into().unwrap()) as usize;
                 let blocks = u16::from_be_bytes(cb[7..9].try_into().unwrap()) as usize;
                 let start = lba.saturating_mul(SECTOR_SIZE);
                 let len = blocks.saturating_mul(SECTOR_SIZE);
-                if start.saturating_add(len) > self.disk.len() {
-                    self.sense = (0x05, 0x21, 0x00); // ILLEGAL REQUEST / LBA out of range
+                if len == 0 {
                     self.phase = BotPhase::Status {
+                        csw: Self::make_csw(tag, transfer_len as u32, 0),
+                    };
+                } else if start.saturating_add(len) > self.disk.len() {
+                    self.sense = (0x05, 0x21, 0x00);
+                    self.phase = BotPhase::StallThenStatus {
                         csw: Self::make_csw(tag, transfer_len as u32, 1),
                     };
                 } else {
-                    self.reads += 1;
+                    self.reads.set(self.reads.get() + 1);
                     self.phase = BotPhase::DataIn {
                         tag,
                         buf: self.disk[start..start + len].to_vec(),
                         offset: 0,
+                        expected: transfer_len,
                         status: 0,
                     };
                 }
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // WRITE (10)
             0x2a => {
                 let lba = u32::from_be_bytes(cb[2..6].try_into().unwrap()) as u64;
                 let blocks = u16::from_be_bytes(cb[7..9].try_into().unwrap()) as usize;
                 let len = blocks.saturating_mul(SECTOR_SIZE);
-                self.phase = BotPhase::DataOut {
-                    tag,
-                    lba,
-                    remaining_bytes: len,
-                    buf: Vec::with_capacity(len),
-                };
-                TransferResult::Ack
+                if len == 0 {
+                    self.phase = BotPhase::Status {
+                        csw: Self::make_csw(tag, transfer_len as u32, 0),
+                    };
+                } else {
+                    self.phase = BotPhase::DataOut {
+                        tag,
+                        lba,
+                        remaining_bytes: len,
+                        buf: Vec::with_capacity(len),
+                    };
+                }
+                TransferResult::ack()
             }
             _ => {
-                self.sense = (0x05, 0x20, 0x00); // ILLEGAL REQUEST / invalid opcode
-                self.phase = BotPhase::Status {
-                    csw: Self::make_csw(tag, transfer_len as u32, 1),
-                };
-                TransferResult::Ack
+                self.sense = (0x05, 0x20, 0x00);
+                let csw = Self::make_csw(tag, transfer_len as u32, 1);
+                if transfer_len > 0 && (flags & 0x80) != 0 {
+                    self.phase = BotPhase::StallThenStatus { csw };
+                } else {
+                    self.phase = BotPhase::Status { csw };
+                }
+                TransferResult::ack()
             }
         }
     }
@@ -308,31 +346,33 @@ impl UsbDevice for MassStorage {
                     0x02 => self.config_descriptor(),
                     _ => return TransferResult::Stall,
                 };
-                TransferResult::Data(data[..data.len().min(req_len)].to_vec())
+                TransferResult::Done(data[..data.len().min(req_len)].to_vec())
             }
             (0x00, 0x05) => {
                 self.address = (setup.value & 0x7f) as u8;
-                TransferResult::Ack
+                TransferResult::ack()
             }
             (0x00, 0x09) => {
                 self.configured = (setup.value & 0xff) != 0;
-                TransferResult::Ack
+                TransferResult::ack()
             }
-            // CLEAR_FEATURE(ENDPOINT_HALT)
-            (0x02, 0x01) if setup.value == 0 => TransferResult::Ack,
-            // BOT GET_MAX_LUN
-            (0xa1, 0xfe) => TransferResult::Data(vec![0u8; req_len.min(1)]),
-            // BOT BULK_ONLY_RESET
+            (0x02, 0x01) if setup.value == 0 => {
+                if let BotPhase::StallThenStatus { csw } = self.phase {
+                    self.phase = BotPhase::Status { csw };
+                }
+                TransferResult::ack()
+            }
+            (0xa1, 0xfe) => TransferResult::Done(vec![0u8; req_len.min(1)]),
             (0x21, 0xff) => {
                 self.phase = BotPhase::Command;
-                TransferResult::Ack
+                TransferResult::ack()
             }
             _ => TransferResult::Stall,
         }
     }
 
     fn transfer_out(&mut self, endpoint: u8, data: &[u8]) -> TransferResult {
-        if endpoint != 2 {
+        if endpoint != 2 || !self.configured {
             return TransferResult::Stall;
         }
         match &mut self.phase {
@@ -350,7 +390,7 @@ impl UsbDevice for MassStorage {
                     let start = (*lba as usize).saturating_mul(SECTOR_SIZE);
                     let status = if start.saturating_add(buf.len()) <= self.disk.len() {
                         self.disk[start..start + buf.len()].copy_from_slice(buf);
-                        self.writes += 1;
+                        self.writes.set(self.writes.get() + 1);
                         0
                     } else {
                         1
@@ -360,14 +400,14 @@ impl UsbDevice for MassStorage {
                         csw: Self::make_csw(tag, 0, status),
                     };
                 }
-                TransferResult::Ack
+                TransferResult::ack()
             }
             _ => TransferResult::Stall,
         }
     }
 
     fn transfer_in(&mut self, endpoint: u8, max_len: usize) -> TransferResult {
-        if endpoint != 1 {
+        if endpoint != 1 || !self.configured {
             return TransferResult::Stall;
         }
         if self.faults.babble_bulk_in_count > 0 {
@@ -383,6 +423,7 @@ impl UsbDevice for MassStorage {
                 tag,
                 buf,
                 offset,
+                expected,
                 status,
             } => {
                 let remaining = buf.len() - *offset;
@@ -390,18 +431,20 @@ impl UsbDevice for MassStorage {
                 let out = buf[*offset..*offset + take].to_vec();
                 *offset += take;
                 if *offset >= buf.len() {
+                    let residue = expected.saturating_sub(buf.len()) as u32;
                     let tag = *tag;
                     let status = *status;
                     self.phase = BotPhase::Status {
-                        csw: Self::make_csw(tag, 0, status),
+                        csw: Self::make_csw(tag, residue, status),
                     };
                 }
-                TransferResult::Data(out)
+                TransferResult::Done(out)
             }
+            BotPhase::StallThenStatus { .. } => TransferResult::Stall,
             BotPhase::Status { csw } => {
                 let out = csw[..csw.len().min(max_len)].to_vec();
                 self.phase = BotPhase::Command;
-                TransferResult::Data(out)
+                TransferResult::Done(out)
             }
             _ => TransferResult::Stall,
         }

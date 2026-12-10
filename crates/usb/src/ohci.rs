@@ -1,20 +1,29 @@
-//! Strict OHCI (USB 1.1) host controller model (AMD FCH / generic PCI).
+//! Strict OHCI (USB 1.1) host controller model with shared topology, Done Queue,
+//! two-page CBP/BE DMA, and 1 ms frame timing.
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaViolation, Ram, Width};
+use std::collections::BTreeMap;
+
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{SetupPacket, TransferResult, UsbBus, UsbSpeed};
+use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::violation::Violation;
 
 /// OHCI MMIO BAR0 window size (4 KiB).
 pub const OHCI_MMIO_LEN: u64 = 0x1000;
 
-/// Strict OHCI host controller attached to a [`UsbBus`].
+const FRAME_NS: u64 = 1_000_000;
+
+/// Strict OHCI host controller attached to a [`SharedBus`].
 pub struct OhciController {
     pub pci: Function,
-    pub bus: UsbBus,
+    pub bus: SharedBus,
+    owner: PortOwner,
+    port_offset: usize,
+    num_ports: u8,
     clock: Clock,
     dma: DmaBus,
-    num_ports: u8,
+    violations: Vec<Violation>,
 
     control: u32,
     cmd_status: u32,
@@ -23,22 +32,39 @@ pub struct OhciController {
     hcca: u32,
     ctrl_head_ed: u32,
     bulk_head_ed: u32,
+    done_head: u32,
     fm_interval: u32,
     fm_number: u32,
-    pending_setup: Option<(u8, u8, SetupPacket)>,
+    last_frame_ns: u64,
+    pipes: BTreeMap<u8, ControlPipe>,
 }
 
 impl OhciController {
     pub fn new(identity: Identity, num_ports: u8, clock: Clock) -> Self {
+        let bus = UsbBus::new_shared(usize::from(num_ports), true, PortOwner::Companion(0));
+        Self::with_shared_bus(identity, num_ports, clock, bus, PortOwner::Companion(0), 0)
+    }
+
+    pub fn with_shared_bus(
+        identity: Identity,
+        num_ports: u8,
+        clock: Clock,
+        bus: SharedBus,
+        owner: PortOwner,
+        port_offset: usize,
+    ) -> Self {
         assert!((1..=15).contains(&num_ports));
         let mut pci = Function::new(identity);
         pci.header.set_mmio_bar(0, OHCI_MMIO_LEN as u32);
         Self {
             pci,
-            bus: UsbBus::new(usize::from(num_ports), true),
+            bus,
+            owner,
+            port_offset,
+            num_ports,
             clock,
             dma: DmaBus::new(DmaConfig::BIT32),
-            num_ports,
+            violations: Vec::new(),
             control: 0,
             cmd_status: 0,
             int_status: 0,
@@ -46,38 +72,60 @@ impl OhciController {
             hcca: 0,
             ctrl_head_ed: 0,
             bulk_head_ed: 0,
+            done_head: 0,
             fm_interval: 0x0000_2edf,
             fm_number: 0,
-            pending_setup: None,
+            last_frame_ns: 0,
+            pipes: BTreeMap::new(),
         }
     }
 
     pub fn amd_fch(num_ports: u8, clock: Clock) -> Self {
-        Self::new(
-            Identity {
-                vendor: 0x1022,
-                device: 0x7807,
-                revision: 0x11,
-                class: 0x0c_03_10,
-                header_type: 0,
-            },
+        Self::new(Self::amd_fch_identity(), num_ports, clock)
+    }
+
+    pub fn amd_fch_companion(
+        num_ports: u8,
+        clock: Clock,
+        bus: SharedBus,
+        companion_idx: usize,
+        port_offset: usize,
+    ) -> Self {
+        let mut id = Self::amd_fch_identity();
+        id.header_type = 0x80; // Multifunction device (00:12.0 OHCI + 00:12.2 EHCI)
+        Self::with_shared_bus(
+            id,
             num_ports,
             clock,
+            bus,
+            PortOwner::Companion(companion_idx),
+            port_offset,
         )
+    }
+
+    fn amd_fch_identity() -> Identity {
+        Identity {
+            vendor: 0x1022,
+            device: 0x7807,
+            revision: 0x11,
+            class: 0x0c_03_10,
+            header_type: 0,
+        }
     }
 
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }
 
-    pub fn take_violations(&mut self) -> Vec<DmaViolation> {
-        self.dma.take_violations()
+    pub fn take_violations(&mut self) -> Vec<Violation> {
+        let mut out = std::mem::take(&mut self.violations);
+        out.extend(self.dma.take_violations().into_iter().map(Violation::Dma));
+        out
     }
 
     pub fn check_quiesced(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        let hcfs = (self.control >> 6) & 3;
-        if hcfs == 2 {
+        if ((self.control >> 6) & 3) == 2 {
             errs.push("OHCI HcControl.HCFS is still Operational after handoff".into());
         }
         if self.int_enable & 0x8000_0000 != 0 {
@@ -86,6 +134,9 @@ impl OhciController {
                 self.int_enable
             ));
         }
+        for v in &self.violations {
+            errs.push(v.to_string());
+        }
         for v in self.dma.violations() {
             errs.push(format!("OHCI {v}"));
         }
@@ -93,61 +144,71 @@ impl OhciController {
     }
 
     pub fn next_event_ns(&self) -> Option<u64> {
-        self.bus.next_event_ns()
+        let mut earliest = self.bus.borrow().next_event_ns();
+        if ((self.control >> 6) & 3) == 2 && self.control & (1 << 2) != 0 {
+            let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
+            earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
+        }
+        earliest
     }
 
     fn read_port(&self, index: usize) -> u32 {
-        let Some(port) = self.bus.ports.get(index) else {
+        let bus = self.bus.borrow();
+        let Some(port) = bus.ports.get(self.port_offset + index) else {
             return 0;
         };
+        if port.owner != self.owner {
+            return u32::from(port.is_powered()) << 8;
+        }
         let mut val = 0u32;
-        if port.connected() {
-            val |= 1 << 0; // CCS
+        if port.is_connected() {
+            val |= 1 << 0;
             if let Some(dev) = port.device.as_ref()
                 && dev.speed() == UsbSpeed::Low
             {
-                val |= 1 << 9; // LSDA
+                val |= 1 << 9;
             }
         }
-        if port.enabled {
-            val |= 1 << 1; // PES
+        if port.is_enabled() {
+            val |= 1 << 1;
         }
-        if port.resetting {
-            val |= 1 << 4; // PRS
+        if port.is_resetting() {
+            val |= 1 << 4;
         }
-        if port.powered {
-            val |= 1 << 8; // PPS
+        if port.is_powered() {
+            val |= 1 << 8;
         }
         if port.connect_change {
-            val |= 1 << 16; // CSC
+            val |= 1 << 16;
         }
         if port.enable_change {
-            val |= 1 << 17; // PESC
+            val |= 1 << 17;
         }
         if port.reset_change {
-            val |= 1 << 20; // PRSC
+            val |= 1 << 20;
         }
         val
     }
 
     fn write_port(&mut self, index: usize, val: u32) {
-        let Some(port) = self.bus.ports.get_mut(index) else {
+        let mut bus = self.bus.borrow_mut();
+        let Some(port) = bus.ports.get_mut(self.port_offset + index) else {
             return;
         };
-        if val & (1 << 0) != 0 {
-            port.enabled = false; // ClearPortEnable
+        if port.owner != self.owner {
+            return;
         }
-        if val & (1 << 1) != 0 && port.connected() {
-            port.enabled = true; // SetPortEnable
+        if val & (1 << 0) != 0 {
+            port.disable();
         }
         if val & (1 << 4) != 0 {
-            port.finish_reset(); // SetPortReset
+            port.finish_reset(true);
         }
         if val & (1 << 8) != 0 {
-            port.set_power(true); // SetPortPower
+            port.set_power(true);
         }
         if val & (1 << 9) != 0 {
-            port.set_power(false); // ClearPortPower
+            port.set_power(false);
         }
         if val & (1 << 16) != 0 {
             port.connect_change = false;
@@ -168,44 +229,80 @@ impl OhciController {
         self.hcca = 0;
         self.ctrl_head_ed = 0;
         self.bulk_head_ed = 0;
+        self.done_head = 0;
         self.fm_number = 0;
-        self.pending_setup = None;
-        for port in &mut self.bus.ports {
-            port.enabled = false;
-            port.resetting = false;
-            port.connect_change = port.connected();
-        }
-    }
-
-    /// Processes active Control, Bulk, and Periodic ED lists when Operational.
-    pub fn process(&mut self, ram: &mut Ram) {
-        self.bus.tick(self.clock.now());
-        if ((self.control >> 6) & 3) != 2 {
-            return; // Not Operational
-        }
-        self.fm_number = self.fm_number.wrapping_add(1) & 0xffff;
-        if self.hcca != 0 {
-            self.dma
-                .write_u32(ram, "ohci_hcca_fn", u64::from(self.hcca) + 0x80, 4, self.fm_number);
-        }
-
-        if self.control & (1 << 4) != 0 && self.ctrl_head_ed != 0 {
-            self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
-        }
-        if self.control & (1 << 5) != 0 && self.bulk_head_ed != 0 {
-            self.process_ed_list(ram, u64::from(self.bulk_head_ed));
-        }
-        if self.control & (1 << 2) != 0 && self.hcca != 0 {
-            let slot = u64::from(self.fm_number & 31);
-            if let Some(head) = self.dma.read_u32(ram, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
-                && head != 0
+        self.pipes.clear();
+        let mut bus = self.bus.borrow_mut();
+        for i in 0..usize::from(self.num_ports) {
+            if let Some(port) = bus.ports.get_mut(self.port_offset + i)
+                && port.owner == self.owner
             {
-                self.process_ed_list(ram, u64::from(head));
+                port.disable();
+                port.connect_change = port.is_connected();
             }
         }
     }
 
-    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) {
+    pub fn process(&mut self, ram: &mut Ram) {
+        let now = self.clock.now();
+        self.bus.borrow_mut().tick(now);
+        if ((self.control >> 6) & 3) != 2 {
+            return;
+        }
+
+        // Advance frame counter at real 1 ms intervals.
+        let mut new_frame = false;
+        if now >= self.last_frame_ns + FRAME_NS {
+            let steps = ((now - self.last_frame_ns) / FRAME_NS) as u32;
+            self.last_frame_ns += u64::from(steps) * FRAME_NS;
+            self.fm_number = self.fm_number.wrapping_add(steps) & 0xffff;
+            self.int_status |= 1 << 2; // SF (StartOfFrame)
+            new_frame = true;
+            if self.hcca != 0 {
+                self.dma.write_u32(
+                    ram,
+                    "ohci_hcca_fn",
+                    u64::from(self.hcca) + 0x80,
+                    4,
+                    self.fm_number,
+                );
+            }
+        }
+
+        let mut retired_any = false;
+        if self.control & (1 << 4) != 0 && self.ctrl_head_ed != 0 {
+            retired_any |= self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
+        }
+        if self.control & (1 << 5) != 0 && self.bulk_head_ed != 0 {
+            retired_any |= self.process_ed_list(ram, u64::from(self.bulk_head_ed));
+        }
+        if new_frame && self.control & (1 << 2) != 0 && self.hcca != 0 {
+            let slot = u64::from(self.fm_number & 31);
+            if let Some(head) =
+                self.dma
+                    .read_u32(ram, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
+                && head != 0
+            {
+                retired_any |= self.process_ed_list(ram, u64::from(head));
+            }
+        }
+
+        // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9).
+        if retired_any && self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0 {
+            self.dma.write_u32(
+                ram,
+                "ohci_hcca_dh",
+                u64::from(self.hcca) + 0x84,
+                4,
+                self.done_head,
+            );
+            self.done_head = 0;
+            self.int_status |= 1 << 1; // WDH
+        }
+    }
+
+    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) -> bool {
+        let mut retired_any = false;
         for _ in 0..32 {
             if ed_addr == 0 {
                 break;
@@ -239,16 +336,41 @@ impl OhciController {
                     let Some((next_td, halt)) =
                         self.execute_td(ram, td_addr, dev_addr, endpoint, ed_dir)
                     else {
-                        break; // NAK
+                        break;
                     };
+                    // Link retired TD onto Done Queue.
+                    self.dma
+                        .write_u32(ram, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
+                    self.done_head = td_addr as u32;
+                    retired_any = true;
+
                     head_p = (next_td & !0xf) | (head_p & 2) | u32::from(halt);
-                    self.dma.write_u32(ram, "ohci_ed_head_wb", ed_addr + 8, 4, head_p);
+                    self.dma
+                        .write_u32(ram, "ohci_ed_head_wb", ed_addr + 8, 4, head_p);
                     if halt {
                         break;
                     }
                 }
             }
             ed_addr = u64::from(next_ed & !0xf);
+        }
+        retired_any
+    }
+
+    /// Computes OHCI 1.0a §4.3.1.3.1 two-page buffer segments for `(cbp, be)`.
+    fn td_segments(cbp: u32, be: u32) -> [(u64, usize); 2] {
+        if cbp == 0 {
+            return [(0, 0), (0, 0)];
+        }
+        let cbp_page = cbp & !0xfff;
+        let be_page = be & !0xfff;
+        if cbp_page == be_page {
+            let len = (be - cbp) as usize + 1;
+            [(u64::from(cbp), len), (0, 0)]
+        } else {
+            let first_len = (0x1000 - (cbp & 0xfff)) as usize;
+            let second_len = (be & 0xfff) as usize + 1;
+            [(u64::from(cbp), first_len), (u64::from(be_page), second_len)]
         }
     }
 
@@ -268,37 +390,41 @@ impl OhciController {
         let dp = if ed_dir == 1 || ed_dir == 2 {
             ed_dir
         } else {
-            (ctrl >> 19) & 3 // 0=SETUP, 1=OUT, 2=IN
+            (ctrl >> 19) & 3
         };
-        let len = if cbp == 0 {
-            0
-        } else {
-            (be.wrapping_sub(cbp)).wrapping_add(1) as usize
-        };
+        let segs = Self::td_segments(cbp, be);
+        let total_len = segs[0].1 + segs[1].1;
 
-        let result = self.dispatch_td(ram, dev_addr, endpoint, dp, len, u64::from(cbp));
+        let result = self.dispatch_td(ram, dev_addr, endpoint, dp, total_len, &segs);
         match result {
             TransferResult::Nak => None,
-            TransferResult::Ack => {
-                let new_ctrl = ctrl & 0x0fff_ffff; // CC = 0 (NoError)
-                self.dma.write_u32(ram, "ohci_td_wb", td_addr, 4, new_ctrl);
-                self.dma.write_u32(ram, "ohci_td_cbp_wb", td_addr + 4, 4, 0);
-                Some((next_td, false))
-            }
-            TransferResult::Data(data) => {
-                let copied = data.len().min(len);
-                if copied > 0 {
-                    self.dma
-                        .write_bytes(ram, "ohci_td_in", u64::from(cbp), 1, &data[..copied]);
-                }
-                let new_cbp = if copied == len {
-                    0
+            TransferResult::Done(data) => {
+                let new_cbp = if dp == 2 {
+                    let copied = data.len().min(total_len);
+                    let mut done = 0;
+                    for &(addr, seg_len) in &segs {
+                        if done >= copied || seg_len == 0 {
+                            break;
+                        }
+                        let take = seg_len.min(copied - done);
+                        self.dma
+                            .write_bytes(ram, "ohci_td_in", addr, 1, &data[done..done + take]);
+                        done += take;
+                    }
+                    if copied == total_len {
+                        0
+                    } else if copied < segs[0].1 {
+                        cbp.wrapping_add(copied as u32)
+                    } else {
+                        (be & !0xfff).wrapping_add((copied - segs[0].1) as u32)
+                    }
                 } else {
-                    cbp.wrapping_add(copied as u32)
+                    0
                 };
                 let new_ctrl = ctrl & 0x0fff_ffff;
                 self.dma.write_u32(ram, "ohci_td_wb", td_addr, 4, new_ctrl);
-                self.dma.write_u32(ram, "ohci_td_cbp_wb", td_addr + 4, 4, new_cbp);
+                self.dma
+                    .write_u32(ram, "ohci_td_cbp_wb", td_addr + 4, 4, new_cbp);
                 Some((next_td, false))
             }
             TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
@@ -314,88 +440,64 @@ impl OhciController {
         }
     }
 
+    fn read_segments(&mut self, ram: &mut Ram, segs: &[(u64, usize); 2], total: usize) -> Vec<u8> {
+        let mut out = vec![0u8; total];
+        let mut done = 0;
+        for &(addr, seg_len) in segs {
+            if seg_len == 0 {
+                continue;
+            }
+            self.dma
+                .read_bytes(ram, "ohci_out", addr, 1, &mut out[done..done + seg_len]);
+            done += seg_len;
+        }
+        out
+    }
+
     fn dispatch_td(
         &mut self,
         ram: &mut Ram,
         dev_addr: u8,
         endpoint: u8,
         dp: u32,
-        len: usize,
-        cbp: u64,
+        total_len: usize,
+        segs: &[(u64, usize); 2],
     ) -> TransferResult {
+        if endpoint == 0 && dp == 0 {
+            let raw = self.read_segments(ram, segs, total_len.min(8));
+            let Some(setup) = SetupPacket::from_bytes(&raw) else {
+                return TransferResult::TransactionError;
+            };
+            return self.pipes.entry(dev_addr).or_default().on_setup(setup);
+        }
+
+        let out_buf = if dp == 1 && total_len > 0 {
+            self.read_segments(ram, segs, total_len)
+        } else {
+            Vec::new()
+        };
+
+        let mut bus = self.bus.borrow_mut();
+        let dev = match bus.find_by_address_for_owner_mut(self.owner, dev_addr) {
+            Ok(Some(d)) => d,
+            Ok(None) => return TransferResult::TransactionError,
+            Err(v) => {
+                self.violations.push(v);
+                return TransferResult::TransactionError;
+            }
+        };
+
         if endpoint == 0 {
+            let pipe = self.pipes.entry(dev_addr).or_default();
             match dp {
-                0 => {
-                    let mut raw = [0u8; 8];
-                    self.dma.read_bytes(ram, "ohci_setup", cbp, 1, &mut raw);
-                    let Some(setup) = SetupPacket::from_bytes(&raw) else {
-                        return TransferResult::TransactionError;
-                    };
-                    self.pending_setup = Some((dev_addr, endpoint, setup));
-                    TransferResult::Ack
-                }
-                2 => {
-                    let Some((s_addr, s_ep, setup)) = self.pending_setup else {
-                        return TransferResult::TransactionError;
-                    };
-                    if s_addr != dev_addr || s_ep != endpoint {
-                        return TransferResult::TransactionError;
-                    }
-                    if len == 0 && !setup.is_in() {
-                        self.pending_setup = None;
-                        let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                            return TransferResult::TransactionError;
-                        };
-                        return match dev.control(setup, &[]) {
-                            TransferResult::Ack | TransferResult::Data(_) => {
-                                TransferResult::Data(Vec::new())
-                            }
-                            other => other,
-                        };
-                    }
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    dev.control(setup, &[])
-                }
-                1 => {
-                    let Some((s_addr, s_ep, setup)) = self.pending_setup else {
-                        return TransferResult::TransactionError;
-                    };
-                    if s_addr != dev_addr || s_ep != endpoint {
-                        return TransferResult::TransactionError;
-                    }
-                    if len == 0 && setup.is_in() {
-                        self.pending_setup = None;
-                        return TransferResult::Ack;
-                    }
-                    let mut out = vec![0u8; len];
-                    self.dma.read_bytes(ram, "ohci_ep0_out", cbp, 1, &mut out);
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    let res = dev.control(setup, &out);
-                    self.pending_setup = None;
-                    res
-                }
+                2 => pipe.on_in(dev, total_len),
+                1 => pipe.on_out(dev, &out_buf),
                 _ => TransferResult::TransactionError,
             }
         } else {
             match dp {
-                2 => {
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    dev.transfer_in(endpoint, len)
-                }
-                1 => {
-                    let mut out = vec![0u8; len];
-                    self.dma.read_bytes(ram, "ohci_out", cbp, 1, &mut out);
-                    let Some(dev) = self.bus.find_by_address_mut(dev_addr) else {
-                        return TransferResult::TransactionError;
-                    };
-                    dev.transfer_out(endpoint, &out)
-                }
+                2 => dev.transfer_in(endpoint, total_len),
+                1 => dev.transfer_out(endpoint, &out_buf),
                 _ => TransferResult::TransactionError,
             }
         }
@@ -405,7 +507,7 @@ impl OhciController {
 impl Device for OhciController {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let val: u32 = match offset & !3 {
-            0x00 => 0x10, // OHCI 1.0
+            0x00 => 0x10,
             0x04 => self.control,
             0x08 => self.cmd_status,
             0x0c => self.int_status,
@@ -413,11 +515,10 @@ impl Device for OhciController {
             0x18 => self.hcca,
             0x20 => self.ctrl_head_ed,
             0x28 => self.bulk_head_ed,
+            0x30 => self.done_head,
             0x34 => self.fm_interval,
             0x3c => self.fm_number,
-            0x48 => u32::from(self.num_ports) | (0x02 << 24), // HcRhDescriptorA
-            0x4c => 0,
-            0x50 => 0,
+            0x48 => u32::from(self.num_ports) | (0x02 << 24),
             off if (0x54..0x54 + u64::from(self.num_ports) * 4).contains(&off) => {
                 self.read_port(((off - 0x54) / 4) as usize)
             }
@@ -446,8 +547,13 @@ impl Device for OhciController {
             0x34 => self.fm_interval = val,
             0x50 => {
                 if val & (1 << 16) != 0 {
-                    for port in &mut self.bus.ports {
-                        port.set_power(true);
+                    let mut bus = self.bus.borrow_mut();
+                    for i in 0..usize::from(self.num_ports) {
+                        if let Some(port) = bus.ports.get_mut(self.port_offset + i)
+                            && port.owner == self.owner
+                        {
+                            port.set_power(true);
+                        }
                     }
                 }
             }
