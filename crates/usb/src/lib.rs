@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bus;
+pub mod chipset;
 pub mod ehci;
 pub mod fault;
 pub mod hid;
@@ -13,6 +14,10 @@ pub mod uhci;
 pub mod xhci;
 
 pub use bus::{PortPath, PortState, SetupPacket, TransferResult, UsbBus, UsbDevice, UsbSpeed};
+pub use chipset::{
+    LoadSegment, SerialCapture, UsbHost, UsbTestChipset, build_coreboot_machine,
+    build_coreboot_table, test_cpu_model,
+};
 pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController, EhciViolation};
 pub use ohci::{OHCI_MMIO_LEN, OhciController};
 pub use uhci::{UHCI_IO_LEN, UhciController};
