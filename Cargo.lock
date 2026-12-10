@@ -83,6 +83,15 @@ name = "femu-smbus"
 version = "0.1.0"
 
 [[package]]
+name = "femu-usb"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-pci",
+ "tock-registers",
+]
+
+[[package]]
 name = "femu-x86"
 version = "0.1.0"
 dependencies = [
