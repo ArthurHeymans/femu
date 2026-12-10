@@ -56,7 +56,25 @@ pub struct Smn {
     pub smu_resp_alt: u32,
     /// MPIO C2P mailbox response register.
     pub mpio_resp: u32,
+    /// What the MPIO firmware model keeps between requests: the ASK count
+    /// of the last TRANSFER_ASK and the phase of the last SETUP_LINK.
+    mpio_asks: u32,
+    mpio_phase: u32,
+    /// A GET_ASK waiting for [`Smn::take_mpio_get_ask`]: the ASK buffer.
+    mpio_get_ask: Option<u64>,
 }
+
+/// A GET_ASK the chipset completes against RAM: the ASKs at `buffer`, the
+/// SETUP_LINK `phase` they come back from.
+#[derive(Debug, Clone, Copy)]
+pub struct MpioGetAsk {
+    pub buffer: u64,
+    pub count: u32,
+    pub phase: u32,
+}
+
+/// MPIO argument registers (`0x0c91_09cc + 4 * n`).
+const MPIO_ARG: u32 = 0x0c91_09cc;
 
 impl Smn {
     pub fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
@@ -73,6 +91,9 @@ impl Smn {
             smu_resp: SMU_RESP_OK,
             smu_resp_alt: SMU_RESP_OK,
             mpio_resp: MPIO_READY_OK,
+            mpio_asks: 0,
+            mpio_phase: 0,
+            mpio_get_ask: None,
         }
     }
 }
@@ -151,7 +172,21 @@ impl Smn {
             MPIO_C2P_CMD => {
                 let cmd = (value >> 8) & 0xff;
                 eprintln!("[smn] MPIO cmd={cmd:#04x}");
-                self.mpio_resp = MPIO_READY_OK;
+                let arg = |n: u32| self.regs.get(&(MPIO_ARG + 4 * n)).copied().unwrap_or(0);
+                match cmd {
+                    // TRANSFER_ASK: the ASK count in argument 4.
+                    0x07 => self.mpio_asks = arg(4),
+                    // SETUP_LINK: the phase in argument 0.
+                    0x04 => self.mpio_phase = arg(0),
+                    // GET_ASK: the buffer in argument 1, filled by the chipset.
+                    0x03 => self.mpio_get_ask = Some(u64::from(arg(1))),
+                    _ => {}
+                }
+                self.mpio_resp = if self.mpio_get_ask.is_some() {
+                    0
+                } else {
+                    MPIO_READY_OK
+                };
                 // MPIO cmd 0x07 returns status=1 in arg0 (0x0c91_09cc).
                 if cmd == 0x07 {
                     self.regs.insert(0x0c91_09cc, 1);
@@ -159,12 +194,30 @@ impl Smn {
                 self.regs.insert(aligned, value);
             }
             MPIO_C2P_DOORBELL => {
-                self.mpio_resp = MPIO_READY_OK;
+                if self.mpio_get_ask.is_none() {
+                    self.mpio_resp = MPIO_READY_OK;
+                }
             }
             _ => {
                 self.regs.insert(aligned, value);
             }
         }
+    }
+
+    /// The GET_ASK MPIO is busy with, for the chipset to complete against
+    /// RAM; [`Smn::mpio_done`] then reports it.
+    pub fn take_mpio_get_ask(&mut self) -> Option<MpioGetAsk> {
+        let buffer = self.mpio_get_ask.take()?;
+        Some(MpioGetAsk {
+            buffer,
+            count: self.mpio_asks,
+            phase: self.mpio_phase,
+        })
+    }
+
+    /// MPIO finished its request.
+    pub fn mpio_done(&mut self) {
+        self.mpio_resp = MPIO_READY_OK;
     }
 
     pub fn set(&mut self, addr: u32, value: u32) {

@@ -18,6 +18,10 @@ const QUANTUM: u64 = 64;
 const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
+/// CPUID 0 EBX of an AMD processor ("Auth").
+const AUTHENTIC_AMD: u32 = 0x6874_7541;
+/// AMD's microcode patch loader (MSR C001_0020).
+const AMD_PATCH_LOADER: u32 = 0xc001_0020;
 const AMD_SMM_BASE: u32 = 0xc001_0111;
 
 fn suffix(width: Width) -> char {
@@ -528,9 +532,14 @@ impl<C: Chipset> Env for System<C> {
         if leaf == 1 {
             // CPUID loads the revision of the microcode update in effect
             // into the signature register, which software zeroes first.
-            let rev = self.cores[self.current].microcode_revision;
-            self.msrs
-                .set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
+            // Intel's: the revision in bits 63:32 of IA32_BIOS_SIGN_ID. AMD's
+            // PATCH_LEVEL holds the patch ID the loader took (bits 31:0)
+            // and CPUID leaves it alone.
+            if (self.cpuid)(0, 0)[1] != AUTHENTIC_AMD {
+                let rev = self.cores[self.current].microcode_revision;
+                self.msrs
+                    .set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
+            }
             // Each processor reports its own initial APIC ID.
             regs[1] = regs[1] & 0x00ff_ffff | (self.current as u32) << 24;
         }
@@ -563,6 +572,13 @@ impl<C: Chipset> Env for System<C> {
         self.log(format_args!("MSR write  {index:08x} <= {value:016x}{note}"));
         if car::is_range_register(index) {
             self.update_cache();
+        }
+        if index == AMD_PATCH_LOADER {
+            // The value is the patch's address; its header has the patch ID
+            // at +4, which PATCH_LEVEL (8Bh) reports in bits 31:0. The patch
+            // is not checked or applied.
+            let revision = self.access(Space::Memory, value + 4, Width::B4, None);
+            self.msrs.set_raw(self.current, IA32_BIOS_SIGN_ID, revision);
         }
         if index == IA32_BIOS_UPDT_TRIG && value >= 48 {
             // The value points at the update's data, 48 bytes into it; the
