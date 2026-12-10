@@ -12,6 +12,7 @@ pub mod ata;
 mod car;
 pub mod chromeec;
 pub mod cmos;
+pub mod coreboot;
 pub mod ec;
 pub mod i8042;
 pub mod ioapic;
