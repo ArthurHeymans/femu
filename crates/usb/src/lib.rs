@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 pub mod bus;
+pub mod ehci;
 pub mod fault;
 pub mod hid;
 pub mod hub;
 pub mod mass_storage;
 
 pub use bus::{PortPath, PortState, SetupPacket, TransferResult, UsbBus, UsbDevice, UsbSpeed};
+pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController, EhciViolation};
 pub use fault::{FaultEvent, FaultScript};
 pub use hid::{HidKeyboard, HidMouse, KeyboardProfile};
 pub use hub::{Hub, HubKind};
