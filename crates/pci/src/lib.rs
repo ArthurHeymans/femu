@@ -3,6 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod fabric;
+
+pub use fabric::{
+    CMD_BUS_MASTER, CMD_IO_ENABLE, CMD_MEM_ENABLE, DeviceViolation, EcamWindow, EndpointViolation,
+    PCI_CRS_ID, PciDma, PciEndpoint, PciFabric, PciFabricStats, PciViolation, QuiesceIssue,
+    QuiescePolicy, STATUS_W1C_MASK, StrictFunctionConfig, StrictPcieFunction,
+};
+
 use std::fmt;
 
 use femu_bus::{Device, Latch, Reg, Width};

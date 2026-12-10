@@ -23,6 +23,7 @@ pub mod nvme;
 pub mod pic;
 pub mod pit;
 pub mod superio;
+pub mod test_board;
 pub mod tpm;
 mod trace;
 pub mod uart;

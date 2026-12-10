@@ -266,3 +266,9 @@ impl fmt::Display for Violation {
         }
     }
 }
+
+impl femu_pci::DeviceViolation for Violation {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

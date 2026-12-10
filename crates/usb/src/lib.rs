@@ -18,7 +18,7 @@ pub use bus::{
     ControlPipe, Link, PortOwner, PortPath, PortState, SetupPacket, SharedBus, TransferResult,
     UsbBus, UsbDevice, UsbSpeed,
 };
-pub use chipset::{HostController, SerialCapture, UsbTestChipset};
+pub use chipset::{SerialCapture, TestBoard, UsbTestChipset};
 pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController};
 pub use fault::{FaultEvent, FaultScript};
 pub use hid::{

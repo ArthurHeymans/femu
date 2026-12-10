@@ -115,6 +115,10 @@ impl OhciController {
         }
     }
 
+    pub fn set_dma_bme_enabled(&mut self, enabled: bool) {
+        self.dma.set_bme_enabled(enabled);
+    }
+
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }

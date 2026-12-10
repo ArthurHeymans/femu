@@ -142,11 +142,18 @@ impl fmt::Display for DmaViolation {
 }
 
 /// Records DMA contract violations while reading and writing guest [`Ram`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DmaBus {
     config: DmaConfig,
+    bme_enabled: bool,
     quiesced: bool,
     violations: Vec<DmaViolation>,
+}
+
+impl Default for DmaBus {
+    fn default() -> Self {
+        Self::new(DmaConfig::default())
+    }
 }
 
 /// Borrowed DMA accessor binding a [`DmaBus`], guest [`Ram`], and a
@@ -199,6 +206,7 @@ impl DmaBus {
     pub fn new(config: DmaConfig) -> Self {
         Self {
             config,
+            bme_enabled: true,
             quiesced: false,
             violations: Vec::new(),
         }
@@ -210,6 +218,17 @@ impl DmaBus {
 
     pub fn set_config(&mut self, config: DmaConfig) {
         self.config = config;
+    }
+
+    /// Gates whether upstream DMA transactions are permitted by PCI Bus Master
+    /// Enable (endpoint + ancestor bridges). When `false`, DMA reads return
+    /// `None` / all-ones and writes are dropped without touching [`Ram`].
+    pub fn set_bme_enabled(&mut self, enabled: bool) {
+        self.bme_enabled = enabled;
+    }
+
+    pub fn is_bme_enabled(&self) -> bool {
+        self.bme_enabled
     }
 
     /// Marks the platform as handed off to the OS; any subsequent DMA access
@@ -251,6 +270,9 @@ impl DmaBus {
         align: u64,
         write: bool,
     ) -> bool {
+        if !self.bme_enabled {
+            return false;
+        }
         if self.quiesced {
             self.violations.push(DmaViolation::AccessAfterHandoff {
                 label,
