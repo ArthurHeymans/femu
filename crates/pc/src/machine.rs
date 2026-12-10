@@ -96,6 +96,8 @@ pub struct System<C: Chipset> {
     /// Instructions executed, counting the time spent halted as if it had
     /// been spent executing.
     pub instructions: u64,
+    fast_forward: bool,
+    idle_time_reads: u32,
     fetched_unmapped: Option<u64>,
     trace_error: Option<io::Error>,
 }
@@ -131,10 +133,23 @@ impl<C: Chipset> Machine<C> {
                 clock,
                 trace,
                 instructions: 0,
+                fast_forward: false,
+                idle_time_reads: 0,
                 fetched_unmapped: None,
                 trace_error: None,
             },
         }
+    }
+
+    /// Enables or disables spin-wait and halt clock fast-forwarding.
+    ///
+    /// When enabled, repeated `rdtsc` polls without device writes and
+    /// interruptible `HLT` states advance the virtual clock toward
+    /// [`Chipset::next_event_ns`] (or in up to 1 ms steps) so multi-second
+    /// firmware timeouts finish in milliseconds of wall time.
+    pub fn set_fast_forward(&mut self, enabled: bool) {
+        self.system.fast_forward = enabled;
+        self.system.idle_time_reads = 0;
     }
 
     /// Runs one instruction on every running processor, advances the shared
@@ -173,6 +188,16 @@ impl<C: Chipset> Machine<C> {
         let elapsed = if any_retired {
             1
         } else if any_interruptible_halt {
+            if self.system.fast_forward {
+                let now = self.system.clock.now();
+                if let Some(next) = self.system.chipset.next_event_ns()
+                    && next > now
+                {
+                    self.system.instructions += QUANTUM;
+                    self.system.clock.advance(next - now);
+                    return Ok(());
+                }
+            }
             QUANTUM
         } else {
             return Err(Stop::Halted);
@@ -216,6 +241,7 @@ impl<C: Chipset> Machine<C> {
                     .then(|| system.chipset.acknowledge_interrupt())
             });
             if let Some(vector) = vector {
+                system.idle_time_reads = 0;
                 system.log(format_args!("INT {vector:02x}"));
                 cpu.interrupt(system, vector).map_err(Stop::Trap)?;
                 system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
@@ -426,6 +452,9 @@ impl<C: Chipset> System<C> {
                 if hit.quiet {
                     return value & width.mask();
                 }
+                if write.is_some() {
+                    self.idle_time_reads = 0;
+                }
                 let target = match hit.device.name(hit.offset) {
                     Some(register) => format!("{} {register}", hit.label),
                     None => format!("{} +{:x}", hit.label, hit.offset),
@@ -541,12 +570,32 @@ impl<C: Chipset> Env for System<C> {
             let revision = self.access(Space::Memory, value - 48 + 4, Width::B4, None);
             self.cores[self.current].microcode_revision = revision;
         }
+        self.idle_time_reads = 0;
         self.chipset.msr_written(index, value);
         Some(())
     }
 
     fn rdtsc(&mut self) -> u64 {
-        self.clock.advance(NANOSECONDS_PER_IO);
+        if !self.fast_forward {
+            self.clock.advance(NANOSECONDS_PER_IO);
+        } else {
+            self.idle_time_reads = self.idle_time_reads.saturating_add(1);
+            let max_step = match self.idle_time_reads {
+                0..=15 => NANOSECONDS_PER_IO,
+                16..=31 => 10_000,
+                32..=63 => 100_000,
+                _ => 1_000_000,
+            };
+            let now = self.clock.now();
+            let step = match self.chipset.next_event_ns() {
+                Some(next) if next > now => (next - now).min(max_step),
+                _ => max_step,
+            };
+            self.clock.advance(step);
+            if step > NANOSECONDS_PER_IO {
+                self.chipset.tick();
+            }
+        }
         self.clock.now() * self.tsc_mhz / 1000
     }
 
@@ -857,6 +906,39 @@ mod tests {
         assert!(
             machine.system.clock.now() > before,
             "clock advanced while AP ran"
+        );
+    }
+
+    #[test]
+    fn fast_forward_completes_ten_second_rdtsc_spin_in_milliseconds() {
+        // Real-mode loop:
+        //   loop: rdtsc          ; 0f 31  (tsc_mhz = 1000 => 1 tick/ns; 10s = 0x2_540b_e400)
+        //   cmp edx, 2           ; 66 83 fa 02
+        //   jb loop              ; 72 f8
+        //   cli; hlt             ; fa f4
+        let code = [
+            0x0f, 0x31, // rdtsc
+            0x66, 0x83, 0xfa, 0x02, // cmp edx, 2 (>= ~8.59s at 1 GHz)
+            0x72, 0xf8, // jb -8
+            0xfa, 0xf4, // cli; hlt
+        ];
+        let mut machine = machine(&[(0x0100, &code)]);
+        machine.set_fast_forward(true);
+        let stop = loop {
+            if let Err(stop) = machine.step() {
+                break stop;
+            }
+            assert!(
+                machine.system.instructions < 50_000,
+                "spin-wait did not fast-forward (clock={} ns)",
+                machine.system.clock.now()
+            );
+        };
+        assert!(matches!(stop, Stop::Halted), "{stop:?}");
+        assert!(
+            machine.system.clock.now() >= 8_500_000_000,
+            "clock did not reach target: {} ns",
+            machine.system.clock.now()
         );
     }
 }
