@@ -453,6 +453,13 @@ impl UsbBus {
         Ok(())
     }
 
+    /// Injects a HID key press/release into the device at `path`.
+    pub fn inject_key(&mut self, path: &PortPath, modifiers: u8, usage: u8) -> bool {
+        self.port_mut(path)
+            .and_then(|port| port.device.as_mut())
+            .is_some_and(|dev| dev.inject_key(modifiers, usage))
+    }
+
     pub fn detach(&mut self, path: &PortPath) -> Option<Box<dyn UsbDevice>> {
         self.port_mut(path)?.detach()
     }
@@ -607,11 +614,7 @@ impl UsbBus {
                     modifiers,
                     usage,
                 } => {
-                    if let Some(port) = self.port_mut(&path)
-                        && let Some(dev) = port.device.as_mut()
-                    {
-                        dev.inject_key(modifiers, usage);
-                    }
+                    self.inject_key(&path, modifiers, usage);
                 }
             }
         }

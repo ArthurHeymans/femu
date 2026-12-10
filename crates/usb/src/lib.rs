@@ -21,7 +21,7 @@ pub use bus::{
 pub use chipset::{HostController, SerialCapture, UsbTestChipset};
 pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController};
 pub use fault::{FaultEvent, FaultScript};
-pub use hid::{HidKeyboard, KeyboardProfile};
+pub use hid::{HidKeyboard, HidMouse, KeyboardProfile, KeyboardReportMode, MouseProfile, MouseReportMode};
 pub use hub::{Hub, HubKind};
 pub use mass_storage::{MassStorage, StorageFaults};
 pub use ohci::{OHCI_MMIO_LEN, OhciController};
