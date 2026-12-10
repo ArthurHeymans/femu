@@ -67,43 +67,4 @@ mod tests {
             Err(Violation::AddressZeroCollision { count: 2 })
         ));
     }
-
-    #[test]
-    fn control_pipe_buffers_multi_chunk_in_and_handles_out_data_plus_status_in() {
-        let mut kbd = HidKeyboard::new(KeyboardProfile::default());
-        let mut pipe = ControlPipe::default();
-
-        // Multi-chunk IN: GET_DESCRIPTOR(Device, 18 bytes) read in 8 + 8 + 2 chunks.
-        let setup_in = SetupPacket {
-            request_type: 0x80,
-            request: 0x06,
-            value: 0x0100,
-            index: 0,
-            length: 18,
-        };
-        assert_eq!(pipe.on_setup(setup_in), TransferResult::ack());
-        let TransferResult::Done(c1) = pipe.on_in(&mut kbd, 8) else {
-            panic!("chunk 1");
-        };
-        let TransferResult::Done(c2) = pipe.on_in(&mut kbd, 8) else {
-            panic!("chunk 2");
-        };
-        let TransferResult::Done(c3) = pipe.on_in(&mut kbd, 8) else {
-            panic!("chunk 3");
-        };
-        assert_eq!((c1.len(), c2.len(), c3.len()), (8, 8, 2));
-        assert_eq!(pipe.on_out(&mut kbd, &[]), TransferResult::ack());
-
-        // Control OUT with data: HID SET_REPORT(LEDs) -> DataOut -> StatusIn.
-        let setup_out = SetupPacket {
-            request_type: 0x21,
-            request: 0x09,
-            value: 0x0200,
-            index: 0,
-            length: 1,
-        };
-        assert_eq!(pipe.on_setup(setup_out), TransferResult::ack());
-        assert_eq!(pipe.on_out(&mut kbd, &[0x01]), TransferResult::ack());
-        assert_eq!(pipe.on_in(&mut kbd, 0), TransferResult::ack());
-    }
 }

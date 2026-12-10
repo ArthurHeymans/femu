@@ -340,28 +340,50 @@ impl UsbTestChipset {
         })
     }
 
-    /// Checks whether MMIO address `addr` on `bus` is forwarded by an enabled bridge memory window.
+    /// Checks whether every bridge forwarding `bus` has BME enabled.
+    fn bme_forwarded(&self, bus: u8) -> bool {
+        if bus == 0 {
+            return true;
+        }
+        let mut matched = false;
+        for b in self.bridges.values() {
+            let bus_reg = b.header.bar[2].get();
+            let sec = ((bus_reg >> 8) & 0xff) as u8;
+            let sub = ((bus_reg >> 16) & 0xff) as u8;
+            if sec != 0 && (sec..=sub).contains(&bus) {
+                matched = true;
+                if b.header.command.get() & 0x04 == 0 {
+                    return false;
+                }
+            }
+        }
+        matched
+    }
+
+    /// Checks whether MMIO address `addr` on `bus` is forwarded by every enclosing bridge window.
     fn mmio_forwarded(&self, bus: u8, addr: u64) -> bool {
         if bus == 0 {
             return true;
         }
-        self.bridges.values().any(|b| {
-            let cmd = b.header.command.get();
-            if cmd & 0x02 == 0 {
-                return false;
-            }
+        let mut matched = false;
+        for b in self.bridges.values() {
             let bus_reg = b.header.bar[2].get();
             let sec = ((bus_reg >> 8) & 0xff) as u8;
             let sub = ((bus_reg >> 16) & 0xff) as u8;
-            if sec == 0 || !(sec..=sub).contains(&bus) {
-                return false;
+            if sec != 0 && (sec..=sub).contains(&bus) {
+                matched = true;
+                if b.header.command.get() & 0x02 == 0 {
+                    return false;
+                }
+                let mem_reg = b.header.bar[4].get();
+                let base = u64::from((mem_reg & 0xfff0) << 16);
+                let limit = u64::from(mem_reg & 0xfff0_0000) | 0x000f_ffff;
+                if base > limit || !(base..=limit).contains(&addr) {
+                    return false;
+                }
             }
-            // Type-1 PCIe Memory Base (bits 15:4 -> 31:20) and Memory Limit (bits 31:20).
-            let mem_reg = b.header.bar[4].get();
-            let base = u64::from((mem_reg & 0xfff0) << 16);
-            let limit = u64::from(mem_reg & 0xfff0_0000) | 0x000f_ffff;
-            base <= limit && (base..=limit).contains(&addr)
-        })
+        }
+        matched
     }
 
     pub fn take_all_violations(&mut self) -> Vec<(Bdf, Violation)> {
@@ -463,9 +485,16 @@ impl Chipset for UsbTestChipset {
     }
 
     fn tick(&mut self) {
-        let ram = &mut self.ram;
-        for host in self.hosts.values_mut() {
-            host.process(ram);
+        let allowed: Vec<Bdf> = self
+            .hosts
+            .keys()
+            .copied()
+            .filter(|bdf| self.bme_forwarded(bdf.bus))
+            .collect();
+        for bdf in allowed {
+            if let Some(host) = self.hosts.get_mut(&bdf) {
+                host.process(&mut self.ram);
+            }
         }
     }
 
