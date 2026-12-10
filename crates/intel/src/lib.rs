@@ -11,5 +11,6 @@ pub mod i801;
 pub mod i945;
 pub mod ich;
 pub mod merom;
+pub mod model_206ax;
 pub mod spi;
 pub mod yonah;
