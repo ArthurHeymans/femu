@@ -1,7 +1,9 @@
 //! The I/O APIC: its registers, reached through an index and a data window.
 //!
 //! The redirection table holds what firmware and the operating system
-//! program. Interrupts are not yet delivered through it.
+//! program. Edge interrupts on unmasked entries are delivered; an edge on
+//! a masked entry is ignored, as the 82093AA does, so an interrupt routed
+//! to a pin the OS never enabled is lost as on hardware.
 
 use femu_bus::{Device, Width};
 
@@ -37,9 +39,9 @@ impl IoApic {
     const INDEX: u64 = 0x00;
     const DATA: u64 = 0x10;
 
-    /// Asserts an interrupt input pin (`0..PINS`).
+    /// An edge on interrupt input pin (`0..PINS`).
     pub fn raise(&mut self, pin: u8) {
-        if usize::from(pin) < PINS {
+        if usize::from(pin) < PINS && self.redirection[usize::from(pin)] & MASKED == 0 {
             self.pending |= 1u32 << pin;
         }
     }
@@ -147,9 +149,11 @@ mod tests {
         assert!(!apic.pending(), "masked pin stays quiet");
         assert_eq!(apic.acknowledge(), None);
 
-        // Unmask pin 22 with vector 0x56.
+        // Unmask pin 22 with vector 0x56: the earlier edge was lost.
         apic.write(0x00, Width::B1, 0x10 + 22 * 2);
         apic.write(0x10, Width::B4, 0x56);
+        assert!(!apic.pending(), "an edge on a masked pin is ignored");
+        apic.raise(22);
         assert!(apic.pending());
         assert_eq!(apic.acknowledge(), Some(0x56));
         assert!(!apic.pending());

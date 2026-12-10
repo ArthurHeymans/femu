@@ -124,6 +124,8 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x8000_000a, 0),
         [0x0000_0001, 0x0000_8000, 0x0000_0000, 0x1ebf_9cff],
     ),
+    // IBS (0x8000_001b): the 8945HS's features (PPR 57019 IbsIdEax, 0BFFh).
+    ((0x8000_001b, 0), [0x0000_0bff, 0, 0, 0]),
     // Extended topology (0x8000_001e): 1 core / 1 thread per core in single-core emulation
     ((0x8000_001e, 0), [0, 0, 0, 0]),
     // SME/SEV (0x8000_001f): none active
@@ -175,6 +177,24 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_0117, 0),                     // VM_HSAVE_PA
         MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO (1.0)
         MsrSpec::rw(0xc001_0140, 0),                     // OS_VW_ID_LENGTH
+        // IBS. The registers are there; femu takes no samples, so nothing
+        // ever sets their valid bits. IBS_CTL is read-only with the IBS
+        // interrupt on extended LVT 0 (APIC500, the PPR's convention):
+        // firmware doesn't program it (openSIL Phoenix doesn't), and Linux
+        // finds it valid on both the vendor firmware and coreboot.
+        MsrSpec::rw(0xc001_1030, 0),     // IBS_FETCH_CTL
+        MsrSpec::rw(0xc001_1031, 0),     // IBS_FETCH_LINADDR
+        MsrSpec::rw(0xc001_1032, 0),     // IBS_FETCH_PHYSADDR
+        MsrSpec::rw(0xc001_1033, 0),     // IBS_OP_CTL
+        MsrSpec::rw(0xc001_1034, 0),     // IBS_OP_RIP
+        MsrSpec::rw(0xc001_1035, 0),     // IBS_OP_DATA
+        MsrSpec::rw(0xc001_1036, 0),     // IBS_OP_DATA2
+        MsrSpec::rw(0xc001_1037, 0),     // IBS_OP_DATA3
+        MsrSpec::rw(0xc001_1038, 0),     // IBS_DC_LINADDR
+        MsrSpec::rw(0xc001_1039, 0),     // IBS_DC_PHYSADDR
+        MsrSpec::ro(0xc001_103a, 0x100), // IBS_CTL: LvtOffsetVal, LvtOffset 0
+        MsrSpec::rw(0xc001_103b, 0),     // BP_IBSTGT_RIP
+        MsrSpec::rw(0xc001_103c, 0),     // IC_IBS_EXTD_CTL
     ];
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));

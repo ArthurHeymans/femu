@@ -114,17 +114,24 @@ impl Device for FchUarts {
 /// PCI_INTR: an index at C00h and the route of that index at C01h.
 /// Indices below 80h give a source's PIC IRQ, the same index | 80h its
 /// IOAPIC input; 1Fh (or anything past the controller) is unrouted.
+///
+/// The public PPR 55570 (Family 17h Model 18h, FCH::IO::PciIntrIndex and
+/// PciIntrData, the same index list as Phoenix's) has a route in bits 4:0,
+/// reset 1Fh, and four control registers at indices 08h-0Bh: IntrMiscMap
+/// (00h), IntrMisc0Map (E7h) and the HPET map (00h, 00h).
 pub struct PciIntr {
     index: u8,
     routes: [u8; 256],
 }
 
+/// The control registers among the indices.
+const MISC: std::ops::RangeInclusive<usize> = 0x08..=0x0b;
+
 impl Default for PciIntr {
     fn default() -> Self {
-        Self {
-            index: 0,
-            routes: [0x1f; 256],
-        }
+        let mut routes = [0x1f; 256];
+        routes[MISC].copy_from_slice(&[0x00, 0xe7, 0x00, 0x00]);
+        Self { index: 0, routes }
     }
 }
 
@@ -167,7 +174,11 @@ impl Device for PciIntr {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         match offset {
             0 => self.index = value as u8,
-            _ => self.routes[usize::from(self.index)] = value as u8,
+            _ => {
+                let index = usize::from(self.index);
+                let writable = if MISC.contains(&index) { 0xff } else { 0x1f };
+                self.routes[index] = value as u8 & writable;
+            }
         }
     }
 
@@ -208,5 +219,20 @@ mod tests {
         uart.write(offset, Width::B1, 0x10);
         let (uart, offset) = uarts.memory(UART_BASES[0] + 0x10).unwrap();
         assert_eq!(uart.read(offset, Width::B4), 0x10, "the same UART");
+    }
+
+    #[test]
+    fn pci_intr_resets_as_the_ppr_has_it() {
+        let mut intr = PciIntr::default();
+        let mut read = |index: u8| {
+            intr.write(0, Width::B1, u64::from(index));
+            intr.read(1, Width::B1)
+        };
+        assert_eq!(read(0x00), 0x1f, "INTA# unrouted");
+        assert_eq!(read(0x09), 0xe7, "IntrMisc0Map");
+        assert_eq!(read(0xf4), 0x1f, "UART0 IOAPIC unrouted");
+        intr.write(0, Width::B1, 0xf4);
+        intr.write(1, Width::B1, 0xff);
+        assert_eq!(intr.read(1, Width::B1), 0x1f, "bits 7:5 reserved");
     }
 }
