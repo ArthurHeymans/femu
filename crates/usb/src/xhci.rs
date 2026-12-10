@@ -189,6 +189,7 @@ struct EndpointRing {
     dequeue: u64,
     cycle: bool,
     halted: bool,
+    skipping_td: bool,
     pipe: ControlPipe,
 }
 
@@ -741,8 +742,12 @@ impl XhciController {
             return (CC_SLOT_NOT_ENABLED, slot_id);
         }
         let stride = self.context_stride();
-        let slot_ctx = input_ctx + stride;
-        let ep0_ctx = input_ctx + stride * 2;
+        let (Some(slot_ctx), Some(ep0_ctx)) = (
+            input_ctx.checked_add(stride),
+            stride.checked_mul(2).and_then(|o| input_ctx.checked_add(o)),
+        ) else {
+            return (CC_TRB_ERROR, slot_id);
+        };
 
         let (Some(sc0), Some(sc1), Some(sc2)) = (
             self.dma.read_u32(ram, "xhci_sc0", slot_ctx, 32),
@@ -810,6 +815,33 @@ impl XhciController {
             };
             (is_hub, tt_parent)
         };
+
+        // Check immediate parent hub configuration for any routed child (including HS/SS).
+        if route_string != 0 {
+            let parent_route = {
+                // Clear the highest non-zero nibble of route_string to get the parent hub's route.
+                let mut mask = 0xf_0000u32;
+                let mut pr = 0u32;
+                while mask != 0 {
+                    if route_string & mask != 0 {
+                        pr = route_string & !mask;
+                        break;
+                    }
+                    mask >>= 4;
+                }
+                pr
+            };
+            if let Some((&parent_slot, parent)) = self.slots.iter().find(|(_, s)| {
+                s.root_port == root_port && s.route_string == parent_route && s.is_hub
+            }) && !parent.hub_configured
+            {
+                self.violations.push(Violation::XhciHubSlotContextInvalid {
+                    slot_id: parent_slot,
+                    hub_flag: false,
+                    num_ports: 0,
+                });
+            }
+        }
 
         if let Some((expected_hub_addr, expected_port)) = tt_parent {
             let parent_slot = self
@@ -931,17 +963,22 @@ impl XhciController {
 
     fn cmd_evaluate_context(&mut self, ram: &mut Ram, slot_id: u8, input_ctx: u64) -> (u32, u8) {
         let stride = self.context_stride();
-        let Some(add_flags) = self.dma.read_u32(ram, "xhci_eval_add", input_ctx + 4, 4) else {
+        let (Some(add_addr), Some(sc0_addr), Some(sc1_addr)) = (
+            input_ctx.checked_add(4),
+            input_ctx.checked_add(stride),
+            input_ctx.checked_add(stride).and_then(|a| a.checked_add(4)),
+        ) else {
+            return (CC_TRB_ERROR, slot_id);
+        };
+        let Some(add_flags) = self.dma.read_u32(ram, "xhci_eval_add", add_addr, 4) else {
             return (CC_TRB_ERROR, slot_id);
         };
         if add_flags & 1 != 0
-            && let Some(slot) = self.slots.get(&slot_id)
+            && let Some(slot) = self.slots.get_mut(&slot_id)
             && slot.is_hub
             && let (Some(sc0), Some(sc1)) = (
-                self.dma
-                    .read_u32(ram, "xhci_eval_sc0", input_ctx + stride, 32),
-                self.dma
-                    .read_u32(ram, "xhci_eval_sc1", input_ctx + stride + 4, 4),
+                self.dma.read_u32(ram, "xhci_eval_sc0", sc0_addr, 32),
+                self.dma.read_u32(ram, "xhci_eval_sc1", sc1_addr, 4),
             )
         {
             let hub_flag = (sc0 & (1 << 26)) != 0;
@@ -952,6 +989,8 @@ impl XhciController {
                     hub_flag,
                     num_ports,
                 });
+            } else {
+                slot.hub_configured = true;
             }
         }
         (CC_SUCCESS, slot_id)
@@ -960,7 +999,7 @@ impl XhciController {
     /// Returns `true` if this endpoint still has a pending (NAK'd) TRB that must be retried.
     fn process_transfer_ring(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) -> bool {
         for _ in 0..64 {
-            let (trb_addr, cycle, root_port, route_string, halted) = {
+            let (trb_addr, cycle, root_port, route_string, halted, skipping_td) = {
                 let Some(slot) = self.slots.get(&slot_id) else {
                     return false;
                 };
@@ -973,10 +1012,17 @@ impl XhciController {
                     slot.root_port,
                     slot.route_string,
                     ep.halted,
+                    ep.skipping_td,
                 )
             };
             if halted || trb_addr == 0 {
                 return false;
+            }
+            if skipping_td {
+                if !self.skip_chained_td(ram, slot_id, dci) {
+                    return true;
+                }
+                continue;
             }
             let Some(dw3) = self.dma.read_u32(ram, "xhci_trb_dw3", trb_addr + 12, 4) else {
                 return false;
@@ -1238,12 +1284,21 @@ impl XhciController {
                 }
             }
         }
-        false
+        // Budget exhausted with TRBs potentially still runnable: keep ring active for next tick.
+        true
     }
 
     /// xHCI §4.10.1.1: after a short packet on a chained TRB (CH=1), advance dequeue
     /// past all remaining TRBs of the same TD (including Link TRBs) to the next TD.
-    fn skip_chained_td(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) {
+    /// Returns `true` once the end of the TD is reached, or `false` if skipping must continue next tick.
+    fn skip_chained_td(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) -> bool {
+        if let Some(ep) = self
+            .slots
+            .get_mut(&slot_id)
+            .and_then(|s| s.endpoints.get_mut(&dci))
+        {
+            ep.skipping_td = true;
+        }
         for _ in 0..64 {
             let Some((trb_addr, cycle)) = self
                 .slots
@@ -1251,17 +1306,17 @@ impl XhciController {
                 .and_then(|s| s.endpoints.get(&dci))
                 .map(|e| (e.dequeue, e.cycle))
             else {
-                return;
+                return true;
             };
             let (Some(dw0), Some(dw1), Some(dw3)) = (
                 self.dma.read_u32(ram, "xhci_skip_dw0", trb_addr, 16),
                 self.dma.read_u32(ram, "xhci_skip_dw1", trb_addr + 4, 4),
                 self.dma.read_u32(ram, "xhci_skip_dw3", trb_addr + 12, 4),
             ) else {
-                return;
+                return false;
             };
             if (dw3 & 1 != 0) != cycle {
-                return;
+                return false;
             }
             let trb_type = (dw3 >> 10) & 0x3f;
             let ep = self
@@ -1280,10 +1335,11 @@ impl XhciController {
             }
             ep.dequeue += 16;
             if dw3 & (1 << 4) == 0 {
-                // Reached final TRB (CH=0) of this TD.
-                return;
+                ep.skipping_td = false;
+                return true;
             }
         }
+        false
     }
 
     fn read_xecp(&self, off: u64) -> u32 {
@@ -1340,7 +1396,13 @@ impl Device for XhciController {
             0x14 => DB_OFFSET as u32,
             0x18 => RTS_OFFSET as u32,
             0x20 => self.usbcmd,
-            0x24 => (self.usbsts_w1c & 0x0c) | u32::from(self.usbcmd & 1 == 0),
+            0x24 => {
+                let pcd = self.bus.borrow().ports.iter().any(|p| {
+                    p.owner == PortOwner::Xhci
+                        && (p.connect_change || p.enable_change || p.reset_change)
+                });
+                (self.usbsts_w1c & 0x0c) | (u32::from(pcd) << 4) | u32::from(self.usbcmd & 1 == 0)
+            }
             0x28 => 1,
             0x34 => self.dnctrl,
             0x38 => self.crcr as u32,

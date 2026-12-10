@@ -122,6 +122,10 @@ impl MassStorage {
         csw
     }
 
+    fn msc_interface(&self) -> u8 {
+        if self.faults.non_zero_interface { 1 } else { 0 }
+    }
+
     fn bulk_in_ep(&self) -> u8 {
         if self.faults.non_zero_interface { 3 } else { 1 }
     }
@@ -449,13 +453,18 @@ impl UsbDevice for MassStorage {
                 }
             }
             (0xa1, 0xfe) => {
-                if self.faults.stall_get_max_lun {
+                if setup.index != u16::from(self.msc_interface()) || self.faults.stall_get_max_lun {
                     TransferResult::Stall
                 } else {
                     TransferResult::Done(vec![0u8; req_len.min(1)])
                 }
             }
             (0x21, 0xff) => {
+                if setup.index != u16::from(self.msc_interface()) {
+                    return TransferResult::Stall;
+                }
+                // BOT §5.3.4: Reset Recovery clears protocol phase but leaves bulk halts
+                // latched until the host issues CLEAR_FEATURE(ENDPOINT_HALT).
                 self.phase = BotPhase::Command;
                 TransferResult::ack()
             }
@@ -542,7 +551,10 @@ impl UsbDevice for MassStorage {
                 }
                 TransferResult::Done(out)
             }
-            BotPhase::StallThenStatus { .. } => TransferResult::Stall,
+            BotPhase::StallThenStatus { .. } => {
+                self.bulk_in_halted = true;
+                TransferResult::Stall
+            }
             BotPhase::Status { csw } => {
                 let out = csw[..csw.len().min(max_len)].to_vec();
                 self.phase = BotPhase::Command;

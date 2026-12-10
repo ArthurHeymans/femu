@@ -547,7 +547,7 @@ impl UsbDevice for HidKeyboard {
                 let mask = match expected_id {
                     Some(id) => {
                         if setup.value != (0x0200 | u16::from(id))
-                            || out_data.len() < 2
+                            || out_data.len() != 2
                             || out_data[0] != id
                         {
                             return TransferResult::Stall;

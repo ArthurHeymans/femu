@@ -289,9 +289,10 @@ impl OhciController {
             }
         }
 
-        // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9).
-        if retired_any && self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0
-        {
+        // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9),
+        // including any TDs that retired while WDH was previously latched.
+        let _ = retired_any;
+        if self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0 {
             self.dma.write_u32(
                 ram,
                 "ohci_hcca_dh",
@@ -475,7 +476,10 @@ impl OhciController {
         segs: &[(u64, usize); 2],
     ) -> TransferResult {
         if endpoint == 0 && dp == 0 {
-            let raw = self.read_segments(ram, segs, total_len.min(8));
+            if total_len != 8 {
+                return TransferResult::TransactionError;
+            }
+            let raw = self.read_segments(ram, segs, 8);
             let Some(setup) = SetupPacket::from_bytes(&raw) else {
                 return TransferResult::TransactionError;
             };

@@ -384,8 +384,16 @@ impl EhciController {
         }
     }
 
+    fn seg_addr(&self, lo: u32) -> u64 {
+        if self.config.ac64 {
+            (u64::from(self.ctrldssegment) << 32) | u64::from(lo)
+        } else {
+            u64::from(lo)
+        }
+    }
+
     fn process_async_schedule(&mut self, ram: &mut Ram) {
-        let start = u64::from(self.asynclistaddr & !0x1f);
+        let start = self.seg_addr(self.asynclistaddr & !0x1f);
         let mut qh_addr = start;
         for _ in 0..64 {
             let Some(next_link) = self.dma.read_u32(ram, "ehci_qh_link", qh_addr, 32) else {
@@ -397,7 +405,7 @@ impl EhciController {
                     .push(Violation::EhciAsyncNotCircular { qh_addr });
                 break;
             }
-            let next = u64::from(next_link & !0x1f);
+            let next = self.seg_addr(next_link & !0x1f);
             if next == start || next == 0 {
                 break;
             }
@@ -413,7 +421,7 @@ impl EhciController {
             _ => 1024u32,
         };
         let frame = (self.frindex >> 3) % list_len;
-        let entry_addr = u64::from(self.periodiclistbase & !0xfff) + u64::from(frame) * 4;
+        let entry_addr = self.seg_addr(self.periodiclistbase & !0xfff) + u64::from(frame) * 4;
         let Some(mut link) = self.dma.read_u32(ram, "ehci_frame_list", entry_addr, 4) else {
             return;
         };
@@ -422,7 +430,7 @@ impl EhciController {
                 break;
             }
             let typ = (link >> 1) & 3;
-            let qh_addr = u64::from(link & !0x1f);
+            let qh_addr = self.seg_addr(link & !0x1f);
             if typ != 1 || qh_addr == 0 {
                 break;
             }

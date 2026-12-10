@@ -220,9 +220,17 @@ impl ControlPipe {
             Self::DataOut {
                 setup,
                 buf,
-                expected: _,
+                expected,
             } if max_len == 0 => match dev.control(setup, &buf) {
                 TransferResult::Done(_) => TransferResult::ack(),
+                TransferResult::Nak => {
+                    *self = Self::DataOut {
+                        setup,
+                        buf,
+                        expected,
+                    };
+                    TransferResult::Nak
+                }
                 other => other,
             },
             _ => TransferResult::TransactionError,
