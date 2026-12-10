@@ -11,12 +11,26 @@ const CSW_SIGNATURE: u32 = 0x5342_5355;
 
 #[derive(Debug, Default, Clone)]
 pub struct StorageFaults {
-    /// Next N `TEST UNIT READY` commands fail with UNIT ATTENTION.
+    /// Next N `TEST UNIT READY` commands fail with UNIT ATTENTION (0x06).
     pub unit_attention_count: u32,
+    /// Next N `TEST UNIT READY` commands fail with NOT READY (0x02, becoming ready).
+    pub not_ready_count: u32,
     /// Next N bulk IN transfers return STALL.
     pub stall_bulk_in_count: u32,
     /// Next N bulk IN transfers return BABBLE.
     pub babble_bulk_in_count: u32,
+    /// Next N `READ(10)` commands return CSW PHASE_ERROR (status=2).
+    pub phase_error_on_read_count: u32,
+    /// Linux `US_FL_NO_WP_DETECT`: fail MODE SENSE(6) and MODE SENSE(10) with CHECK CONDITION.
+    pub fail_mode_sense: bool,
+    /// Linux `US_FL_MAX_SECTORS_64`: cap `READ(10)` data phase to N sectors with accurate residue.
+    pub max_read_sectors: Option<u16>,
+    /// BOT §3.2: STALL `GET_MAX_LUN` on single-LUN devices.
+    pub stall_get_max_lun: bool,
+    /// Override `bMaxPacketSize0` (e.g. `Some(8)` on Full-Speed, Linux `hub_port_init`).
+    pub ep0_mps_override: Option<u8>,
+    /// Place Mass Storage on interface 1 with non-1 bulk endpoints (`0x83`/`0x04`).
+    pub non_zero_interface: bool,
 }
 
 enum BotPhase {
@@ -98,11 +112,20 @@ impl MassStorage {
         csw
     }
 
+    fn bulk_in_ep(&self) -> u8 {
+        if self.faults.non_zero_interface { 3 } else { 1 }
+    }
+
+    fn bulk_out_ep(&self) -> u8 {
+        if self.faults.non_zero_interface { 4 } else { 2 }
+    }
+
     fn device_descriptor(&self) -> [u8; 18] {
-        let (bcd_lo, bcd_hi, ep0_mps) = match self.speed {
+        let (bcd_lo, bcd_hi, default_mps) = match self.speed {
             UsbSpeed::Super => (0x00, 0x03, 9),
             _ => (0x00, 0x02, 64),
         };
+        let ep0_mps = self.faults.ep0_mps_override.unwrap_or(default_mps);
         [
             18, 0x01, bcd_lo, bcd_hi, 0x00, 0x00, 0x00, ep0_mps, 0xf4, 0x46, 0x01, 0x00, 0x00,
             0x01, 0, 0, 0, 1,
@@ -117,43 +140,52 @@ impl MassStorage {
         };
         let is_ss = self.speed == UsbSpeed::Super;
         let ep_len: u16 = if is_ss { 7 + 6 } else { 7 };
-        let total_len: u16 = 9 + 9 + ep_len * 2;
+        let extra_if = self.faults.non_zero_interface;
+        let num_if: u8 = if extra_if { 2 } else { 1 };
+        let msc_if_num: u8 = if extra_if { 1 } else { 0 };
+        let total_len: u16 = 9 + (if extra_if { 9 } else { 0 }) + 9 + ep_len * 2;
         let mut out = vec![
             9,
             0x02,
             (total_len & 0xff) as u8,
             (total_len >> 8) as u8,
-            1,
+            num_if,
             1,
             0,
             0x80,
             50,
+        ];
+        if extra_if {
+            // Dummy vendor-specific interface 0 before Mass Storage interface 1.
+            out.extend_from_slice(&[9, 0x04, 0, 0, 0, 0xff, 0x00, 0x00, 0]);
+        }
+        out.extend_from_slice(&[
             9,
             0x04,
-            0,
+            msc_if_num,
             0,
             2,
             0x08,
             0x06,
             0x50,
             0,
-            // Endpoint 1 IN (Bulk)
+            // Bulk IN endpoint
             7,
             0x05,
-            0x81,
+            0x80 | self.bulk_in_ep(),
             0x02,
             (bulk_mps & 0xff) as u8,
             (bulk_mps >> 8) as u8,
             0,
-        ];
+        ]);
         if is_ss {
             out.extend_from_slice(&[6, 0x30, 0, 0, 0, 0]);
         }
-        // Endpoint 2 OUT (Bulk)
+        // Bulk OUT endpoint
         out.extend_from_slice(&[
             7,
             0x05,
-            0x02,
+            self.bulk_out_ep(),
             0x02,
             (bulk_mps & 0xff) as u8,
             (bulk_mps >> 8) as u8,
@@ -180,7 +212,13 @@ impl MassStorage {
 
         match cb[0] {
             0x00 => {
-                if self.faults.unit_attention_count > 0 {
+                if self.faults.not_ready_count > 0 {
+                    self.faults.not_ready_count -= 1;
+                    self.sense = (0x02, 0x04, 0x01);
+                    self.phase = BotPhase::Status {
+                        csw: Self::make_csw(tag, 0, 1),
+                    };
+                } else if self.faults.unit_attention_count > 0 {
                     self.faults.unit_attention_count -= 1;
                     self.sense = (0x06, 0x28, 0x00);
                     self.phase = BotPhase::Status {
@@ -233,15 +271,25 @@ impl MassStorage {
                 TransferResult::ack()
             }
             0x1a => {
-                let mut buf = vec![3, 0, 0, 0];
-                buf.truncate(transfer_len);
-                self.phase = BotPhase::DataIn {
-                    tag,
-                    buf,
-                    offset: 0,
-                    expected: transfer_len,
-                    status: 0,
-                };
+                if self.faults.fail_mode_sense {
+                    self.sense = (0x05, 0x20, 0x00);
+                    let csw = Self::make_csw(tag, transfer_len as u32, 1);
+                    self.phase = if transfer_len > 0 {
+                        BotPhase::StallThenStatus { csw }
+                    } else {
+                        BotPhase::Status { csw }
+                    };
+                } else {
+                    let mut buf = vec![3, 0, 0, 0];
+                    buf.truncate(transfer_len);
+                    self.phase = BotPhase::DataIn {
+                        tag,
+                        buf,
+                        offset: 0,
+                        expected: transfer_len,
+                        status: 0,
+                    };
+                }
                 TransferResult::ack()
             }
             0x25 => {
@@ -263,7 +311,12 @@ impl MassStorage {
                 let blocks = u16::from_be_bytes(cb[7..9].try_into().unwrap()) as usize;
                 let start = lba.saturating_mul(SECTOR_SIZE);
                 let len = blocks.saturating_mul(SECTOR_SIZE);
-                if len == 0 {
+                if self.faults.phase_error_on_read_count > 0 {
+                    self.faults.phase_error_on_read_count -= 1;
+                    self.phase = BotPhase::StallThenStatus {
+                        csw: Self::make_csw(tag, transfer_len as u32, 2),
+                    };
+                } else if len == 0 {
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, transfer_len as u32, 0),
                     };
@@ -273,10 +326,14 @@ impl MassStorage {
                         csw: Self::make_csw(tag, transfer_len as u32, 1),
                     };
                 } else {
+                    let capped_len = self
+                        .faults
+                        .max_read_sectors
+                        .map_or(len, |max_s| len.min(usize::from(max_s) * SECTOR_SIZE));
                     self.reads.set(self.reads.get() + 1);
                     self.phase = BotPhase::DataIn {
                         tag,
-                        buf: self.disk[start..start + len].to_vec(),
+                        buf: self.disk[start..start + capped_len].to_vec(),
                         offset: 0,
                         expected: transfer_len,
                         status: 0,
@@ -362,7 +419,13 @@ impl UsbDevice for MassStorage {
                 }
                 TransferResult::ack()
             }
-            (0xa1, 0xfe) => TransferResult::Done(vec![0u8; req_len.min(1)]),
+            (0xa1, 0xfe) => {
+                if self.faults.stall_get_max_lun {
+                    TransferResult::Stall
+                } else {
+                    TransferResult::Done(vec![0u8; req_len.min(1)])
+                }
+            }
             (0x21, 0xff) => {
                 self.phase = BotPhase::Command;
                 TransferResult::ack()
@@ -372,7 +435,7 @@ impl UsbDevice for MassStorage {
     }
 
     fn transfer_out(&mut self, endpoint: u8, data: &[u8]) -> TransferResult {
-        if endpoint != 2 || !self.configured {
+        if endpoint != self.bulk_out_ep() || !self.configured {
             return TransferResult::Stall;
         }
         match &mut self.phase {
@@ -407,7 +470,7 @@ impl UsbDevice for MassStorage {
     }
 
     fn transfer_in(&mut self, endpoint: u8, max_len: usize) -> TransferResult {
-        if endpoint != 1 || !self.configured {
+        if endpoint != self.bulk_in_ep() || !self.configured {
             return TransferResult::Stall;
         }
         if self.faults.babble_bulk_in_count > 0 {

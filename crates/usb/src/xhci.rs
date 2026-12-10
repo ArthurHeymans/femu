@@ -58,6 +58,12 @@ pub struct XhciConfig {
     pub context_size_64: bool,
     pub ac64: bool,
     pub hci_version: u16,
+    /// Number of scratchpad buffers requested in HCSPARAMS2 (validated in DCBAA[0] on start).
+    pub max_scratchpad: u16,
+    /// Linux `XHCI_SPURIOUS_SUCCESS`: short packets report CC_SUCCESS with non-zero residual.
+    pub spurious_success: bool,
+    /// Expose USBLEGSUP extended cap with BIOS_OWNED=1 until firmware sets OS_OWNED=1.
+    pub bios_owned_handoff: bool,
     pub pci_identity: Identity,
 }
 
@@ -71,6 +77,9 @@ impl XhciConfig {
             context_size_64: false,
             ac64: true,
             hci_version: 0x0100,
+            max_scratchpad: 0,
+            spurious_success: false,
+            bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x8086,
                 device: 0x1e31,
@@ -90,6 +99,9 @@ impl XhciConfig {
             context_size_64: true,
             ac64: true,
             hci_version: 0x0110,
+            max_scratchpad: 0,
+            spurious_success: false,
+            bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1022,
                 device: 0x15b9,
@@ -109,6 +121,9 @@ impl XhciConfig {
             context_size_64: false,
             ac64: true,
             hci_version: 0x0100,
+            max_scratchpad: 0,
+            spurious_success: false,
+            bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1912,
                 device: 0x0014,
@@ -128,6 +143,9 @@ impl XhciConfig {
             context_size_64: false,
             ac64: true,
             hci_version: 0x0110,
+            max_scratchpad: 0,
+            spurious_success: false,
+            bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1b21,
                 device: 0x2142,
@@ -147,6 +165,9 @@ impl XhciConfig {
             context_size_64: false,
             ac64: true,
             hci_version: 0x0100,
+            max_scratchpad: 0,
+            spurious_success: false,
+            bios_owned_handoff: false,
             pci_identity: Identity {
                 vendor: 0x1106,
                 device: 0x3483,
@@ -213,6 +234,8 @@ pub struct XhciController {
     active_endpoints: BTreeSet<(u8, u8)>,
     last_xusb2pr: u32,
     last_usb3_pssen: u32,
+    usblegsup: u32,
+    scratchpad_checked: bool,
 }
 
 impl XhciController {
@@ -247,6 +270,12 @@ impl XhciController {
             DmaConfig::BIT32
         });
 
+        let usblegsup = if config.bios_owned_handoff {
+            0x0001_0001 // Cap ID=1 (USB Legacy Support), Next=0, HC BIOS Owned=1 (bit 16)
+        } else {
+            0
+        };
+
         Self {
             pci,
             bus,
@@ -278,6 +307,8 @@ impl XhciController {
             active_endpoints: BTreeSet::new(),
             last_xusb2pr: 0,
             last_usb3_pssen: 0,
+            usblegsup,
+            scratchpad_checked: false,
         }
     }
 
@@ -454,6 +485,7 @@ impl XhciController {
         self.next_usb_addr = 1;
         self.pending_cmd_doorbell = false;
         self.active_endpoints.clear();
+        self.scratchpad_checked = false;
         self.sync_intel_routing();
         let mut bus = self.bus.borrow_mut();
         for port in &mut bus.ports {
@@ -486,6 +518,38 @@ impl XhciController {
 
         if self.usbcmd & 1 == 0 {
             return;
+        }
+
+        if self.config.bios_owned_handoff && (self.usblegsup & (1 << 16)) != 0 {
+            self.violations.push(Violation::XhciBiosOwnedActive);
+            self.usblegsup &= !(1 << 16); // report once
+        }
+
+        if self.config.max_scratchpad > 0 && !self.scratchpad_checked {
+            self.scratchpad_checked = true;
+            let array_ptr = self
+                .dma
+                .read_u64(ram, "xhci_dcbaa0", self.dcbaap, 64)
+                .unwrap_or(0);
+            let mut valid = array_ptr != 0 && array_ptr.is_multiple_of(64);
+            if valid {
+                for i in 0..u64::from(self.config.max_scratchpad) {
+                    let buf = self
+                        .dma
+                        .read_u64(ram, "xhci_scratchpad_entry", array_ptr + i * 8, 8)
+                        .unwrap_or(0);
+                    if buf == 0 || !buf.is_multiple_of(4096) {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                self.violations.push(Violation::XhciMissingScratchpad {
+                    expected: self.config.max_scratchpad,
+                    array_ptr,
+                });
+            }
         }
 
         if self.pending_cmd_doorbell {
@@ -924,7 +988,11 @@ impl XhciController {
                             };
                             self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap().dequeue += 16;
                             if (residual > 0 && (isp || ioc)) || (trb_type == TRB_STATUS && ioc) {
-                                let cc = if residual > 0 { CC_SHORT_PACKET } else { CC_SUCCESS };
+                                let cc = if residual > 0 && !self.config.spurious_success {
+                                    CC_SHORT_PACKET
+                                } else {
+                                    CC_SUCCESS
+                                };
                                 self.post_event(ram, trb_addr, (cc << 24) | residual, TRB_TRANSFER_EVENT, slot_id, dci);
                             }
                         }
@@ -974,7 +1042,11 @@ impl XhciController {
                                 0
                             };
                             self.slots.get_mut(&slot_id).unwrap().endpoints.get_mut(&dci).unwrap().dequeue += 16;
-                            let cc = if residual > 0 { CC_SHORT_PACKET } else { CC_SUCCESS };
+                            let cc = if residual > 0 && !self.config.spurious_success {
+                                CC_SHORT_PACKET
+                            } else {
+                                CC_SUCCESS
+                            };
                             if ioc || (residual > 0 && isp) {
                                 self.post_event(ram, trb_addr, (cc << 24) | residual, TRB_TRANSFER_EVENT, slot_id, dci);
                             }
@@ -1006,12 +1078,19 @@ impl XhciController {
             0x04 => u32::from_le_bytes(*b"USB "),
             0x08 => 1 | (u32::from(self.config.usb2_ports) << 8),
             0x0c => 0,
-            0x10 => 0x0300_0002,
+            0x10 => {
+                if self.config.bios_owned_handoff {
+                    0x0300_0402 // Next cap at +0x10 (offset 0x20 = USBLEGSUP)
+                } else {
+                    0x0300_0002
+                }
+            }
             0x14 => u32::from_le_bytes(*b"USB "),
             0x18 => {
                 u32::from(self.config.usb2_ports + 1) | (u32::from(self.config.usb3_ports) << 8)
             }
             0x1c => 0,
+            0x20 if self.config.bios_owned_handoff => self.usblegsup,
             _ => 0,
         }
     }
@@ -1033,7 +1112,11 @@ impl Device for XhciController {
                     | (1 << 8)
                     | (u32::from(self.config.total_ports()) << 24)
             }
-            0x08 => 0x0000_000f,
+            0x08 => {
+                let lo = u32::from(self.config.max_scratchpad & 0x1f);
+                let hi = u32::from((self.config.max_scratchpad >> 5) & 0x1f);
+                0x0000_000f | (lo << 27) | (hi << 21)
+            }
             0x0c => 0,
             0x10 => {
                 u32::from(self.config.ac64)
@@ -1105,6 +1188,13 @@ impl Device for XhciController {
                 let port_idx = ((r - PORT_BASE) / 0x10) as usize;
                 if (r - PORT_BASE).is_multiple_of(0x10) {
                     self.write_portsc(port_idx, val);
+                }
+            }
+            r if self.config.bios_owned_handoff && (XECP_OFFSET + 0x20..XECP_OFFSET + 0x24).contains(&r) => {
+                let shift = (r - (XECP_OFFSET + 0x20)) * 8;
+                let os_owned = ((val << shift) & (1 << 24)) != 0;
+                if os_owned {
+                    self.usblegsup = (self.usblegsup | (1 << 24)) & !(1 << 16);
                 }
             }
             r if r == RTS_OFFSET + 0x20 => {

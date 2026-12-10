@@ -110,6 +110,13 @@ pub enum Violation {
     XhciUnknownCommandTrb {
         trb_type: u32,
     },
+    /// xHCI started (USBCMD.RS=1) with MaxScratchpadBufs > 0 but missing/unaligned DCBAA[0] scratchpad array.
+    XhciMissingScratchpad {
+        expected: u16,
+        array_ptr: u64,
+    },
+    /// xHCI started (USBCMD.RS=1) while USBLEGSUP BIOS_OWNED semaphore was still set.
+    XhciBiosOwnedActive,
 }
 
 impl fmt::Display for Violation {
@@ -226,6 +233,17 @@ impl fmt::Display for Violation {
             Self::XhciUnknownCommandTrb { trb_type } => {
                 write!(f, "xHCI unknown command TRB type {trb_type}")
             }
+            Self::XhciMissingScratchpad {
+                expected,
+                array_ptr,
+            } => write!(
+                f,
+                "xHCI started with MaxScratchpadBufs={expected} but invalid DCBAA[0] scratchpad array {array_ptr:#x}"
+            ),
+            Self::XhciBiosOwnedActive => write!(
+                f,
+                "xHCI started (USBCMD.RS=1) while USBLEGSUP BIOS_OWNED semaphore was still set"
+            ),
         }
     }
 }
