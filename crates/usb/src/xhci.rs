@@ -1,7 +1,7 @@
 //! Strict xHCI (USB 3.x) host controller model with shared topology, Intel PCH
 //! routing, AMD FCH 64-byte contexts, and external PCIe personalities.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Identity, PcieFunction};
@@ -184,12 +184,20 @@ impl XhciConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EpState {
+    #[default]
+    Stopped,
+    Running,
+    SkippingTd,
+    Halted,
+}
+
 #[derive(Default)]
 struct EndpointRing {
     dequeue: u64,
     cycle: bool,
-    halted: bool,
-    skipping_td: bool,
+    state: EpState,
     pipe: ControlPipe,
 }
 
@@ -234,8 +242,6 @@ pub struct XhciController {
     slots: BTreeMap<u8, SlotState>,
     next_usb_addr: u8,
     pending_cmd_doorbell: bool,
-    /// Active (slot_id, dci) rings that have pending TRBs (including NAK'd interrupt IN).
-    active_endpoints: BTreeSet<(u8, u8)>,
     last_xusb2pr: u32,
     last_usb3_pssen: u32,
     usblegsup: u32,
@@ -308,7 +314,6 @@ impl XhciController {
             slots: BTreeMap::new(),
             next_usb_addr: 1,
             pending_cmd_doorbell: false,
-            active_endpoints: BTreeSet::new(),
             last_xusb2pr: 0,
             last_usb3_pssen: 0,
             usblegsup,
@@ -488,7 +493,6 @@ impl XhciController {
         self.slots.clear();
         self.next_usb_addr = 1;
         self.pending_cmd_doorbell = false;
-        self.active_endpoints.clear();
         self.scratchpad_checked = false;
         self.sync_intel_routing();
         let usb2_ports = usize::from(self.config.usb2_ports);
@@ -569,13 +573,19 @@ impl XhciController {
             self.process_command_ring(ram);
         }
 
-        // Poll all active transfer rings (including NAK'd periodic interrupt IN endpoints).
-        let eps: Vec<(u8, u8)> = self.active_endpoints.iter().copied().collect();
+        // Poll all active transfer rings (Running or SkippingTd).
+        let eps: Vec<(u8, u8)> = self
+            .slots
+            .iter()
+            .flat_map(|(&slot_id, slot)| {
+                slot.endpoints
+                    .iter()
+                    .filter(|(_, ep)| matches!(ep.state, EpState::Running | EpState::SkippingTd))
+                    .map(move |(&dci, _)| (slot_id, dci))
+            })
+            .collect();
         for (slot_id, dci) in eps {
-            let keep = self.process_transfer_ring(ram, slot_id, dci);
-            if !keep {
-                self.active_endpoints.remove(&(slot_id, dci));
-            }
+            self.process_transfer_ring(ram, slot_id, dci);
         }
     }
 
@@ -665,7 +675,6 @@ impl XhciController {
                 TRB_ENABLE_SLOT => self.cmd_enable_slot(),
                 TRB_DISABLE_SLOT => {
                     self.slots.remove(&slot_id);
-                    self.active_endpoints.retain(|&(s, _)| s != slot_id);
                     (CC_SUCCESS, slot_id)
                 }
                 TRB_ADDRESS_DEVICE => self.cmd_address_device(ram, slot_id, param),
@@ -676,7 +685,7 @@ impl XhciController {
                     if let Some(slot) = self.slots.get_mut(&slot_id)
                         && let Some(ep) = slot.endpoints.get_mut(&ep_id)
                     {
-                        if !ep.halted {
+                        if ep.state != EpState::Halted {
                             self.violations.push(Violation::XhciInvalidEndpointState {
                                 slot_id,
                                 dci: ep_id,
@@ -684,7 +693,7 @@ impl XhciController {
                                 halted: false,
                             });
                         }
-                        ep.halted = false;
+                        ep.state = EpState::Stopped;
                         (CC_SUCCESS, slot_id)
                     } else {
                         (CC_SLOT_NOT_ENABLED, slot_id)
@@ -692,14 +701,30 @@ impl XhciController {
                 }
                 TRB_STOP_EP => {
                     let ep_id = ((dw3 >> 16) & 0x1f) as u8;
-                    self.active_endpoints.remove(&(slot_id, ep_id));
-                    (CC_SUCCESS, slot_id)
+                    if let Some(slot) = self.slots.get_mut(&slot_id)
+                        && let Some(ep) = slot.endpoints.get_mut(&ep_id)
+                    {
+                        if matches!(ep.state, EpState::Running | EpState::SkippingTd) {
+                            ep.state = EpState::Stopped;
+                        }
+                        (CC_SUCCESS, slot_id)
+                    } else {
+                        (CC_SLOT_NOT_ENABLED, slot_id)
+                    }
                 }
                 TRB_SET_TR_DEQ => {
                     let ep_id = ((dw3 >> 16) & 0x1f) as u8;
                     if let Some(slot) = self.slots.get_mut(&slot_id)
                         && let Some(ep) = slot.endpoints.get_mut(&ep_id)
                     {
+                        if ep.state != EpState::Stopped {
+                            self.violations.push(Violation::XhciInvalidEndpointState {
+                                slot_id,
+                                dci: ep_id,
+                                cmd: "SetTrDequeue",
+                                halted: ep.state == EpState::Halted,
+                            });
+                        }
                         ep.dequeue = param & !0xf;
                         ep.cycle = param & 1 != 0;
                         (CC_SUCCESS, slot_id)
@@ -996,46 +1021,51 @@ impl XhciController {
         (CC_SUCCESS, slot_id)
     }
 
-    /// Returns `true` if this endpoint still has a pending (NAK'd) TRB that must be retried.
-    fn process_transfer_ring(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) -> bool {
+    fn process_transfer_ring(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) {
         for _ in 0..64 {
-            let (trb_addr, cycle, root_port, route_string, halted, skipping_td) = {
+            let (trb_addr, cycle, root_port, route_string, state) = {
                 let Some(slot) = self.slots.get(&slot_id) else {
-                    return false;
+                    return;
                 };
                 let Some(ep) = slot.endpoints.get(&dci) else {
-                    return false;
+                    return;
                 };
                 (
                     ep.dequeue,
                     ep.cycle,
                     slot.root_port,
                     slot.route_string,
-                    ep.halted,
-                    ep.skipping_td,
+                    ep.state,
                 )
             };
-            if halted || trb_addr == 0 {
-                return false;
+            if matches!(state, EpState::Stopped | EpState::Halted) || trb_addr == 0 {
+                return;
             }
-            if skipping_td {
+            if state == EpState::SkippingTd {
                 if !self.skip_chained_td(ram, slot_id, dci) {
-                    return true;
+                    return;
                 }
                 continue;
             }
             let Some(dw3) = self.dma.read_u32(ram, "xhci_trb_dw3", trb_addr + 12, 4) else {
-                return false;
+                return;
             };
             if (dw3 & 1 != 0) != cycle {
-                return false;
+                if let Some(ep) = self
+                    .slots
+                    .get_mut(&slot_id)
+                    .and_then(|s| s.endpoints.get_mut(&dci))
+                {
+                    ep.state = EpState::Stopped;
+                }
+                return;
             }
             let (Some(dw0), Some(dw1), Some(dw2)) = (
                 self.dma.read_u32(ram, "xhci_trb_dw0", trb_addr, 16),
                 self.dma.read_u32(ram, "xhci_trb_dw1", trb_addr + 4, 4),
                 self.dma.read_u32(ram, "xhci_trb_dw2", trb_addr + 8, 4),
             ) else {
-                return false;
+                return;
             };
             let trb_type = (dw3 >> 10) & 0x3f;
             let ioc = dw3 & (1 << 5) != 0;
@@ -1159,7 +1189,7 @@ impl XhciController {
                                 .endpoints
                                 .get_mut(&dci)
                                 .unwrap();
-                            ep.halted = true;
+                            ep.state = EpState::Halted;
                             let cc = match res {
                                 TransferResult::Stall => CC_STALL,
                                 TransferResult::Babble => CC_BABBLE,
@@ -1173,9 +1203,9 @@ impl XhciController {
                                 slot_id,
                                 dci,
                             );
-                            return false;
+                            return;
                         }
-                        TransferResult::Nak => return true,
+                        TransferResult::Nak => return,
                     }
                 }
                 TRB_NORMAL => {
@@ -1202,7 +1232,7 @@ impl XhciController {
                         }
                     };
                     match res {
-                        TransferResult::Nak => return true, // Keep in active_endpoints for retry!
+                        TransferResult::Nak => return, // Stay EpState::Running for next tick retry!
                         TransferResult::Done(data) => {
                             let residual = if is_in {
                                 let copied = data.len().min(len);
@@ -1255,7 +1285,7 @@ impl XhciController {
                                 .endpoints
                                 .get_mut(&dci)
                                 .unwrap();
-                            ep.halted = true;
+                            ep.state = EpState::Halted;
                             let cc = match res {
                                 TransferResult::Stall => CC_STALL,
                                 TransferResult::Babble => CC_BABBLE,
@@ -1269,7 +1299,7 @@ impl XhciController {
                                 slot_id,
                                 dci,
                             );
-                            return false;
+                            return;
                         }
                     }
                 }
@@ -1284,8 +1314,7 @@ impl XhciController {
                 }
             }
         }
-        // Budget exhausted with TRBs potentially still runnable: keep ring active for next tick.
-        true
+        // Budget exhausted with TRBs potentially still runnable: stay EpState::Running.
     }
 
     /// xHCI §4.10.1.1: after a short packet on a chained TRB (CH=1), advance dequeue
@@ -1297,7 +1326,7 @@ impl XhciController {
             .get_mut(&slot_id)
             .and_then(|s| s.endpoints.get_mut(&dci))
         {
-            ep.skipping_td = true;
+            ep.state = EpState::SkippingTd;
         }
         for _ in 0..64 {
             let Some((trb_addr, cycle)) = self
@@ -1335,7 +1364,7 @@ impl XhciController {
             }
             ep.dequeue += 16;
             if dw3 & (1 << 4) == 0 {
-                ep.skipping_td = false;
+                ep.state = EpState::Running;
                 return true;
             }
         }
@@ -1516,8 +1545,13 @@ impl Device for XhciController {
                         .push(Violation::XhciDoorbellWhileHalted { slot_id, target });
                 } else if slot_id == 0 {
                     self.pending_cmd_doorbell = true;
-                } else {
-                    self.active_endpoints.insert((slot_id, target));
+                } else if let Some(ep) = self
+                    .slots
+                    .get_mut(&slot_id)
+                    .and_then(|s| s.endpoints.get_mut(&target))
+                    && ep.state == EpState::Stopped
+                {
+                    ep.state = EpState::Running;
                 }
             }
             _ => {}
