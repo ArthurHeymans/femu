@@ -72,9 +72,9 @@ struct CoreState {
 }
 
 impl CoreState {
-    fn new(id: u8) -> Self {
+    fn new(id: u8, clock: Clock) -> Self {
         Self {
-            lapic: LocalApic::new(id),
+            lapic: LocalApic::new(id, clock),
             // Caches are off after reset.
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
@@ -127,7 +127,7 @@ impl<C: Chipset> Machine<C> {
             system: System {
                 chipset,
                 cores: (0..model.cores)
-                    .map(|id| CoreState::new(id as u8))
+                    .map(|id| CoreState::new(id as u8, clock.clone()))
                     .collect(),
                 current: 0,
                 smm: false,
@@ -167,6 +167,9 @@ impl<C: Chipset> Machine<C> {
             .all(|(_, cpu)| cpu.halted);
         if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
             self.system.chipset.tick();
+            for core in &mut self.system.cores {
+                core.lapic.tick();
+            }
         }
 
         let mut any_retired = false;
@@ -194,7 +197,7 @@ impl<C: Chipset> Machine<C> {
         } else if any_interruptible_halt {
             if self.system.fast_forward {
                 let now = self.system.clock.now();
-                if let Some(next) = self.system.chipset.next_event_ns()
+                if let Some(next) = self.system.next_event_ns()
                     && next > now
                 {
                     self.system.instructions += QUANTUM;
@@ -221,7 +224,7 @@ impl<C: Chipset> Machine<C> {
             *cpu = Cpu::reset(self.signature);
             self.waiting[index] = index != 0;
             self.smi[index] = false;
-            self.system.cores[index] = CoreState::new(index as u8);
+            self.system.cores[index] = CoreState::new(index as u8, self.system.clock.clone());
         }
         self.system.smm = false;
     }
@@ -361,6 +364,16 @@ impl<C: Chipset> Machine<C> {
 }
 
 impl<C: Chipset> System<C> {
+    /// The earliest scheduled event of the chipset and the local APIC
+    /// timers, for clock fast-forwarding.
+    fn next_event_ns(&self) -> Option<u64> {
+        let timers = self
+            .cores
+            .iter()
+            .filter_map(|core| core.lapic.next_event_ns());
+        self.chipset.next_event_ns().into_iter().chain(timers).min()
+    }
+
     fn log(&mut self, what: std::fmt::Arguments<'_>) {
         if let Err(error) = self.trace.event(what) {
             self.trace_error.get_or_insert(error);
@@ -603,7 +616,7 @@ impl<C: Chipset> Env for System<C> {
                 _ => 1_000_000,
             };
             let now = self.clock.now();
-            match self.chipset.next_event_ns() {
+            match self.next_event_ns() {
                 Some(next) if next <= now => {
                     self.chipset.tick();
                     self.clock.advance(NANOSECONDS_PER_IO);
