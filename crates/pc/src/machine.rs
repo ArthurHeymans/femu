@@ -587,13 +587,24 @@ impl<C: Chipset> Env for System<C> {
                 _ => 1_000_000,
             };
             let now = self.clock.now();
-            let step = match self.chipset.next_event_ns() {
-                Some(next) if next > now => (next - now).min(max_step),
-                _ => max_step,
-            };
-            self.clock.advance(step);
-            if step > NANOSECONDS_PER_IO {
-                self.chipset.tick();
+            match self.chipset.next_event_ns() {
+                Some(next) if next <= now => {
+                    self.chipset.tick();
+                    self.clock.advance(NANOSECONDS_PER_IO);
+                }
+                Some(next) => {
+                    let step = (next - now).min(max_step);
+                    self.clock.advance(step);
+                    if step > NANOSECONDS_PER_IO {
+                        self.chipset.tick();
+                    }
+                }
+                None => {
+                    self.clock.advance(max_step);
+                    if max_step > NANOSECONDS_PER_IO {
+                        self.chipset.tick();
+                    }
+                }
             }
         }
         self.clock.now() * self.tsc_mhz / 1000
