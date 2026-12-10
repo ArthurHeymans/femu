@@ -87,7 +87,7 @@ mod reg;
 mod signal;
 
 pub use block::Latch;
-pub use dma::{DmaBus, DmaConfig, DmaViolation};
+pub use dma::{DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma};
 /// Implements [`Device`] for a struct from its `#[reg]` and `#[block]`
 /// fields. See the [crate documentation](crate#writing-a-device).
 pub use femu_derive::Device;
