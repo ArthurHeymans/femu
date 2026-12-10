@@ -1,7 +1,7 @@
-//! Shared Intel ICH7/ICH8 southbridge and legacy PC peripherals.
+//! Shared Intel ICH7/ICH8 southbridge, 6-series PCH, and legacy PC peripherals.
 //!
-//! Northbridge chipsets (`i945`, `gm965`) compose [`IchSouthbridge`] with their
-//! own host bridge and MCHBAR decoders.
+//! Northbridge chipsets (`i945`, `gm965`, `sandybridge`) compose
+//! [`IchSouthbridge`] with their own host bridge and MCHBAR decoders.
 
 use std::collections::BTreeMap;
 
@@ -75,17 +75,54 @@ pub fn within(addr: u64, base: u64, len: u64) -> Option<u64> {
     addr.checked_sub(base).filter(|offset| *offset < len)
 }
 
-/// Which ICH SPI register layout is wired into RCBA+0x3020.
+/// The southbridge generation: decides register layouts that moved between
+/// otherwise compatible parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IchGeneration {
+    /// ICH7 (82801GBM): ICH7 SPI at RCBA+0x3020, UHCI/EHCI at function 0..3/7.
+    Ich7,
+    /// ICH8 (82801HBM): ICH8 SPI at RCBA+0x3020.
+    Ich8,
+    /// 6-series PCH (Cougar Point): ICH9-style SPI at RCBA+0x3800, 128-byte
+    /// GPIO block, EHCI-only USB at function 0 of devices 1Ah and 1Dh.
+    Pch6,
+}
+
+impl IchGeneration {
+    /// The function number of the EHCI controllers in devices 1Ah and 1Dh.
+    pub const fn ehci_function(self) -> u8 {
+        match self {
+            Self::Pch6 => 0,
+            Self::Ich7 | Self::Ich8 => 7,
+        }
+    }
+
+    /// Bytes decoded at GPIOBASE.
+    pub const fn gpio_len(self) -> u64 {
+        match self {
+            Self::Pch6 => 0x80,
+            Self::Ich7 | Self::Ich8 => 0x40,
+        }
+    }
+}
+
+/// Which ICH SPI register layout is wired into RCBA.
 pub enum IchSpi {
     Ich7(Box<Ich7Spi>),
     Ich8(Box<Ich8Spi>),
+    /// The ICH9 and later layout is the ICH8 one, moved to RCBA+0x3800.
+    Pch(Box<Ich8Spi>),
 }
 
 impl IchSpi {
+    /// The SPI host controller's offset in RCBA on ICH9 and later.
+    pub const PCH_RCBA_OFFSET: u64 = 0x3800;
+
     pub fn rcba_window(&self) -> (u64, u64) {
         match self {
             Self::Ich7(_) => (Ich7Spi::RCBA_OFFSET, Ich7Spi::LEN),
             Self::Ich8(_) => (Ich8Spi::RCBA_OFFSET, Ich8Spi::LEN),
+            Self::Pch(_) => (Self::PCH_RCBA_OFFSET, Ich8Spi::LEN),
         }
     }
 }
@@ -94,21 +131,21 @@ impl Device for IchSpi {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         match self {
             Self::Ich7(spi) => spi.read(offset, width),
-            Self::Ich8(spi) => spi.read(offset, width),
+            Self::Ich8(spi) | Self::Pch(spi) => spi.read(offset, width),
         }
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         match self {
             Self::Ich7(spi) => spi.write(offset, width, value),
-            Self::Ich8(spi) => spi.write(offset, width, value),
+            Self::Ich8(spi) | Self::Pch(spi) => spi.write(offset, width, value),
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
         match self {
             Self::Ich7(spi) => spi.name(offset),
-            Self::Ich8(spi) => spi.name(offset),
+            Self::Ich8(spi) | Self::Pch(spi) => spi.name(offset),
         }
     }
 }
@@ -359,7 +396,7 @@ impl Device for Bmide {
 
 /// Common Intel ICH southbridge, PCI bus, RAM/VRAM, and legacy PC peripherals.
 pub struct IchSouthbridge {
-    ich8: bool,
+    pub generation: IchGeneration,
     pub flash: SpiFlash,
     pub spi: IchSpi,
     pub config_address: ConfigAddress,
@@ -387,7 +424,8 @@ pub struct IchSouthbridge {
     pub power_management: PowerManagement,
     pub apm: Apm,
     smi: bool,
-    pub gpio: Latch<0x40>,
+    /// GPIO registers at GPIOBASE (64 bytes on ICH, 128 on the PCH).
+    pub gpio: Latch<0x80>,
     pub smbus: Smbus,
     pub gma: Gma950,
     pub vga_io: VgaIo,
@@ -405,7 +443,7 @@ impl IchSouthbridge {
         flash: Vec<u8>,
         lpc: Identity,
         functions: impl IntoIterator<Item = (Bdf, Identity)>,
-        ich8: bool,
+        generation: IchGeneration,
         clock: Clock,
     ) -> Self {
         let interrupts: [Line; 16] = std::array::from_fn(|_| Line::new());
@@ -414,13 +452,13 @@ impl IchSouthbridge {
         let ata_secondary_irq = Line::new();
         let jedec_id = SpiFlash::default_jedec_id(flash.len());
         let flash = SpiFlash::new(flash, jedec_id);
-        let spi = if ich8 {
-            IchSpi::Ich8(Box::new(Ich8Spi::new(flash.clone())))
-        } else {
-            IchSpi::Ich7(Box::new(Ich7Spi::new(flash.clone())))
+        let spi = match generation {
+            IchGeneration::Ich7 => IchSpi::Ich7(Box::new(Ich7Spi::new(flash.clone()))),
+            IchGeneration::Ich8 => IchSpi::Ich8(Box::new(Ich8Spi::new(flash.clone()))),
+            IchGeneration::Pch6 => IchSpi::Pch(Box::new(Ich8Spi::new(flash.clone()))),
         };
         let mut sb = Self {
-            ich8,
+            generation,
             flash,
             spi,
             config_address: ConfigAddress::default(),
@@ -486,14 +524,16 @@ impl IchSouthbridge {
         if let Some(hda) = self.functions.get_mut(&HDA) {
             hda.header.set_mmio_bar(0, 16 * 1024);
         }
-        // UHCI (00:1a.0..1, 00:1d.0..3) and EHCI (00:1a.7, 00:1d.7)
+        // UHCI (00:1a.0..1, 00:1d.0..3) and EHCI (00:1a.7, 00:1d.7); the
+        // PCH has no UHCI and its EHCI controllers are function 0.
+        let ehci = self.generation.ehci_function();
         for dev in [0x1a, 0x1d] {
-            for func in 0..4 {
+            for func in (0..4).filter(|&func| func != ehci) {
                 if let Some(uhci) = self.functions.get_mut(&Bdf::new(0, dev, func)) {
                     uhci.header.set_io_bar(4, 32);
                 }
             }
-            if let Some(ehci) = self.functions.get_mut(&Bdf::new(0, dev, 7)) {
+            if let Some(ehci) = self.functions.get_mut(&Bdf::new(0, dev, ehci)) {
                 ehci.header.set_mmio_bar(0, 1024);
             }
         }
@@ -505,6 +545,9 @@ impl IchSouthbridge {
             ide.header.set_io_bar(4, 16);
         }
         if let Some(smbus) = self.functions.get_mut(&SMBUS) {
+            if self.generation == IchGeneration::Pch6 {
+                smbus.header.set_mmio64_bar(0, 256, false);
+            }
             smbus.header.set_io_bar(4, 32);
         }
         if let Some(sata) = self.functions.get_mut(&SATA) {
@@ -558,7 +601,7 @@ impl IchSouthbridge {
                             | u64::from(self.ata_secondary.has_drive(0)) << 1
                             | u64::from(self.ata_primary.has_drive(1)) << 2
                             | u64::from(self.ata_secondary.has_drive(1)) << 3;
-                        if self.ich8 {
+                        if self.generation != IchGeneration::Ich7 {
                             let pcs_hi = function.specific.read(0x53, Width::B1) & 0xc0;
                             function.specific.write(0x53, Width::B1, pcs_hi | present);
                         } else {
@@ -952,9 +995,10 @@ impl IchSouthbridge {
             }
         }
 
+        let ehci = self.generation.ehci_function();
         for (bdf, ehci, label) in [
-            (Bdf::new(0, 0x1a, 7), &mut self.ehci_1a, "ehci1a"),
-            (Bdf::new(0, 0x1d, 7), &mut self.ehci_1d, "ehci1d"),
+            (Bdf::new(0, 0x1a, ehci), &mut self.ehci_1a, "ehci1a"),
+            (Bdf::new(0, 0x1d, ehci), &mut self.ehci_1d, "ehci1d"),
         ] {
             if let Some(func) = self.functions.get(&bdf)
                 && func.header.command.get() & 2 != 0
@@ -986,7 +1030,7 @@ impl IchSouthbridge {
         let gpiobase = u64::from(self.lpc.gpiobase.get() & 0xffc0);
         if gpiobase != 0
             && self.lpc.gpio_cntl.get() & 0x10 != 0
-            && let Some(offset) = within(port64, gpiobase, 0x40)
+            && let Some(offset) = within(port64, gpiobase, self.generation.gpio_len())
         {
             return Some(Hit::new(&mut self.gpio, offset, "gpio"));
         }
@@ -1005,7 +1049,11 @@ impl IchSouthbridge {
         {
             // 945GM places IOBAR in BAR1; GM965 places IOBAR in BAR4 (BAR1 is
             // the high dword of 64-bit GTTMMADR and must not be decoded as I/O).
-            let bar_idx = if self.ich8 { 4 } else { 1 };
+            let bar_idx = if self.generation == IchGeneration::Ich7 {
+                1
+            } else {
+                4
+            };
             let raw = igd.header.bar[bar_idx].get();
             if raw & 1 != 0 {
                 let base = u64::from(raw & 0xfff8);
@@ -1131,7 +1179,7 @@ mod tests {
             vec![0; 0x1000],
             id(0x2815, 0x06_01_00),
             [(SATA, id(0x2828, 0x01_01_8f))],
-            true,
+            IchGeneration::Ich8,
             Clock::new(),
         );
         ich8.ata_primary.attach(0, drive());
@@ -1144,7 +1192,7 @@ mod tests {
             vec![0; 0x1000],
             id(0x27b9, 0x06_01_00),
             [(SATA, id(0x27c4, 0x01_01_8a))],
-            false,
+            IchGeneration::Ich7,
             Clock::new(),
         );
         ich7.ata_primary.attach(0, drive());
@@ -1160,7 +1208,7 @@ mod tests {
             vec![0; 0x1000],
             id(0x27b9, 0x06_01_00),
             [(SATA, id(0x27c4, 0x01_01_8a))],
-            false,
+            IchGeneration::Ich7,
             Clock::new(),
         );
         ich7.ata_primary_irq.pulse();
@@ -1173,7 +1221,7 @@ mod tests {
             vec![0; 0x1000],
             id(0x2815, 0x06_01_00),
             [(SATA, id(0x2828, 0x01_01_8f))],
-            true,
+            IchGeneration::Ich8,
             Clock::new(),
         );
         // SIP=2 (INTB#), D31IR INTB# -> PIRQC (2), PIRQC -> PIC IRQ 11.

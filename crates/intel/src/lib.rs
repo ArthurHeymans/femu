@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bd82x6x;
 pub mod ehci;
 pub mod gm965;
 pub mod gma950;

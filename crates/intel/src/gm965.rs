@@ -6,7 +6,7 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
-use crate::ich::{ESMRAMC, HOST_BRIDGE, IchSouthbridge, PEG, SMRAMC, within};
+use crate::ich::{ESMRAMC, HOST_BRIDGE, IchGeneration, IchSouthbridge, PEG, SMRAMC, within};
 
 /// GM965 rank boundary registers count in 32 MiB units.
 const RANK_BOUNDARY_UNIT: u64 = 32 << 20;
@@ -229,7 +229,7 @@ impl Gm965Ich8 {
             epbar: Latch::default(),
             dmibar: Latch::default(),
             peg_ext: Latch::default(),
-            ich: IchSouthbridge::new(flash, lpc, functions, true, clock),
+            ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Ich8, clock),
         };
         chipset.host.reset();
         chipset.mchbar.reset();
