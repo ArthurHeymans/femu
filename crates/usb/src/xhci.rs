@@ -204,6 +204,7 @@ pub struct XhciController {
     event_ring_size: u32,
     event_enqueue: u32,
     event_cycle: bool,
+    events_since_erdp: u32,
 
     slots: BTreeMap<u8, SlotState>,
     next_usb_addr: u8,
@@ -270,6 +271,7 @@ impl XhciController {
             event_ring_size: 0,
             event_enqueue: 0,
             event_cycle: true,
+            events_since_erdp: 0,
             slots: BTreeMap::new(),
             next_usb_addr: 1,
             pending_cmd_doorbell: false,
@@ -447,6 +449,7 @@ impl XhciController {
         self.event_ring_size = 0;
         self.event_enqueue = 0;
         self.event_cycle = true;
+        self.events_since_erdp = 0;
         self.slots.clear();
         self.next_usb_addr = 1;
         self.pending_cmd_doorbell = false;
@@ -512,6 +515,14 @@ impl XhciController {
         if self.event_ring_base == 0 || self.event_ring_size == 0 {
             return;
         }
+        if self.events_since_erdp >= self.event_ring_size {
+            self.violations.push(Violation::XhciEventRingFull {
+                enqueue: self.event_enqueue,
+                erdp: self.erdp,
+            });
+            return;
+        }
+        self.events_since_erdp += 1;
         let addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
         let dw3 = (trb_type << 10)
             | (u32::from(ep_id) << 16)
@@ -576,6 +587,14 @@ impl XhciController {
                     if let Some(slot) = self.slots.get_mut(&slot_id)
                         && let Some(ep) = slot.endpoints.get_mut(&ep_id)
                     {
+                        if !ep.halted {
+                            self.violations.push(Violation::XhciInvalidEndpointState {
+                                slot_id,
+                                dci: ep_id,
+                                cmd: "ResetEndpoint",
+                                halted: false,
+                            });
+                        }
                         ep.halted = false;
                         (CC_SUCCESS, slot_id)
                     } else {
@@ -650,15 +669,50 @@ impl XhciController {
         let tt_port_num = ((sc2 >> 8) & 0xff) as u8;
 
         if route_string != 0 && (speed_id == 1 || speed_id == 2) {
-            let parent_is_hs_hub = self
+            let parent_hub = self
                 .slots
-                .values()
-                .any(|s| s.root_port == root_port && s.is_hub);
-            if parent_is_hs_hub && (tt_hub_slot_id == 0 || tt_port_num == 0) {
-                self.violations.push(Violation::XhciSplitDeviceMissingTt {
+                .iter()
+                .find(|(_, s)| s.root_port == root_port && s.route_string == 0 && s.is_hub)
+                .map(|(&id, _)| (id, (route_string & 0x0f) as u8));
+            if let Some((expected_slot, expected_port)) = parent_hub {
+                if tt_hub_slot_id == 0 || tt_port_num == 0 {
+                    self.violations.push(Violation::XhciSplitDeviceMissingTt {
+                        slot_id,
+                        tt_hub_slot_id,
+                        tt_port_num,
+                    });
+                } else if tt_hub_slot_id != expected_slot || tt_port_num != expected_port {
+                    self.violations.push(Violation::XhciSplitWrongTt {
+                        slot_id,
+                        expected_slot,
+                        expected_port,
+                        actual_slot: tt_hub_slot_id,
+                        actual_port: tt_port_num,
+                    });
+                }
+            }
+        }
+
+        // Validate EP0 Max Packet Size in EP0 Context DW1 bits 31:16 against port speed.
+        if let Some(ep0_dw1) = self.dma.read_u32(ram, "xhci_ep0_dw1", ep0_ctx + 4, 4) {
+            let actual_mps = (ep0_dw1 >> 16) as u16;
+            let valid = match speed_id {
+                2 => actual_mps == 8,                                      // Low-Speed
+                1 => matches!(actual_mps, 8 | 16 | 32 | 64),               // Full-Speed
+                3 => actual_mps == 64,                                     // High-Speed
+                4 | 5 => actual_mps == 512,                                // SuperSpeed
+                _ => actual_mps > 0,
+            };
+            if !valid {
+                let expected = match speed_id {
+                    2 => 8,
+                    4 | 5 => 512,
+                    _ => 64,
+                };
+                self.violations.push(Violation::XhciWrongEp0Mps {
                     slot_id,
-                    tt_hub_slot_id,
-                    tt_port_num,
+                    expected,
+                    actual: actual_mps,
                 });
             }
         }
@@ -1070,9 +1124,11 @@ impl Device for XhciController {
             }
             r if r == RTS_OFFSET + 0x38 => {
                 self.erdp = (self.erdp & 0xffff_ffff_0000_0000) | u64::from(val & !0xf);
+                self.events_since_erdp = 0;
             }
             r if r == RTS_OFFSET + 0x3c => {
                 self.erdp = (self.erdp & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                self.events_since_erdp = 0;
             }
             r if (DB_OFFSET..DB_OFFSET + 0x400).contains(&r) => {
                 let slot_id = ((r - DB_OFFSET) / 4) as u8;

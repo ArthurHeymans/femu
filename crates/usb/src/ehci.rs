@@ -386,6 +386,8 @@ impl EhciController {
             };
             self.execute_qh(ram, qh_addr, false);
             if next_link & 1 != 0 {
+                self.violations
+                    .push(Violation::EhciAsyncNotCircular { qh_addr });
                 break;
             }
             let next = u64::from(next_link & !0x1f);
@@ -481,6 +483,23 @@ impl EhciController {
         let hub_addr = ((ep_caps >> 16) & 0x7f) as u8;
         let port_num = ((ep_caps >> 23) & 0x7f) as u8;
         let is_split = eps == 0 || eps == 1;
+
+        if is_split
+            && let Some((expected_hub, expected_port)) = self
+                .bus
+                .borrow()
+                .split_parent_for_owner(PortOwner::Ehci, dev_addr)
+            && (hub_addr != expected_hub || port_num != expected_port)
+        {
+            self.violations.push(Violation::EhciSplitWrongHubOrPort {
+                qh_addr,
+                dev_addr,
+                expected_hub,
+                expected_port,
+                actual_hub: hub_addr,
+                actual_port: port_num,
+            });
+        }
 
         if periodic {
             if rl != 0 {
@@ -736,6 +755,9 @@ impl Device for EhciController {
         match offset {
             0x20 => {
                 if val & 2 != 0 {
+                    if self.usbcmd & 1 != 0 {
+                        self.violations.push(Violation::EhciHcresetWhileRunning);
+                    }
                     self.hcreset();
                 } else {
                     self.usbcmd = val;
