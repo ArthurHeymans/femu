@@ -1,12 +1,32 @@
-//! Minimal TPM 1.2 TIS (TPM Interface Specification) MMIO device at `0xFED4_0000`.
-//!
-//! Handles locality request/release, command FIFO reception, and returns a
-//! standard 10-byte TPM 1.2 success response (`TPM_TAG_RSP_COMMAND`, `TPM_SUCCESS`)
-//! so early CRTM/bootblock probes proceed past TPM startup/extend.
+//! TPM 1.2 legacy TIS device and strict TPM 2.0 (TIS, CRB, I2C GSC) models.
+
+pub mod crb;
+pub mod engine;
+pub mod event_log;
+pub mod i2c;
+pub mod tis;
 
 use std::collections::VecDeque;
 
 use femu_bus::{Device, Width};
+
+pub use crb::{CrbMode, CrbState, Tpm2Crb, Tpm2CrbConfig};
+pub use engine::{
+    PCR_COUNT, PcrExtendRecord, TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_RC_CANCELED, TPM_RC_COMMAND_CODE,
+    TPM_RC_FAILURE, TPM_RC_INITIALIZE, TPM_RC_RETRY, TPM_RC_SIZE, TPM_RC_SUCCESS, TPM_RC_TESTING,
+    TPM_RC_VALUE, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS, TPM2_CC_GET_CAPABILITY, TPM2_CC_GET_RANDOM,
+    TPM2_CC_PCR_EXTEND, TPM2_CC_PCR_READ, TPM2_CC_SELF_TEST, TPM2_CC_STARTUP, Tpm2Config,
+    Tpm2Engine, Tpm2Faults, sha1, sha256,
+};
+pub use event_log::{
+    ReplayedEventLog, build_prepopulated_tpm2_log, parse_tpm2_log_area, replay_tcg2_event_log,
+};
+pub use i2c::{GscI2cConfig, GscI2cTpm};
+pub use tis::{Tpm2Tis, Tpm2TisConfig, TpmViolation};
+
+// ============================================================================
+// Legacy TPM 1.2 TIS MMIO device (preserved for x61 / existing callers)
+// ============================================================================
 
 const ACCESS_ESTABLISHMENT: u8 = 1 << 0;
 const ACCESS_REQUEST_USE: u8 = 1 << 1;
@@ -19,6 +39,7 @@ const STS_TPM_GO: u32 = 1 << 5;
 const STS_COMMAND_READY: u32 = 1 << 6;
 const STS_VALID: u32 = 1 << 7;
 
+/// Minimal TPM 1.2 TIS MMIO device at `0xFED4_0000`.
 pub struct TpmTis {
     did_vid: u32,
     access: u8,

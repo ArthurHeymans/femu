@@ -22,6 +22,7 @@ todo = "warn"
 femu-amd = { path = "crates/amd" }
 femu-bus = { path = "crates/bus" }
 femu-derive = { path = "crates/derive" }
+femu-i2c = { path = "crates/i2c" }
 femu-intel = { path = "crates/intel" }
 femu-pc = { path = "crates/pc" }
 femu-pci = { path = "crates/pci" }
@@ -29,6 +30,8 @@ femu-smbus = { path = "crates/smbus" }
 femu-usb = { path = "crates/usb" }
 femu-x86 = { path = "crates/x86" }
 miniz_oxide = "0.8"
+sha1 = "0.10"
+sha2 = "0.10"
 tock-registers = { version = "0.10", default-features = false }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "op_code_info", "instr_info", "nasm"] }
 
