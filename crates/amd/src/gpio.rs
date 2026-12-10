@@ -1,0 +1,300 @@
+//! Strict AMD FCH GPIO controller (`AMD0030`) matching `drivers/pinctrl/pinctrl-amd.c`.
+//!
+//! Each pin has a 32-bit control register at `offset = pin * 4`:
+//! - Bit 16: `PinSts` (live physical pin level; 0 = low, 1 = high; RO)
+//! - Bit 28: `InterruptSts` (W1C interrupt latch)
+//! - Bit 29: `WakeSts` (W1C wake latch)
+//!
+//! External devices (HID-over-I2C, ELAN touchpad, I2C GSC TPM, etc.) signal
+//! pins via [`femu_bus::Line`] handles obtained from [`AmdGpio::pin_line`].
+
+use std::any::Any;
+use std::fmt;
+
+use femu_bus::{Device, DeviceViolation, DmaContext, Line, MmioPeripheral, Width};
+
+/// Default AMD FCH GPIO MMIO window size (256 pins * 4 bytes = 0x400).
+pub const AMD_GPIO_MMIO_LEN: u64 = 0x400;
+
+const BIT_PIN_STS: u32 = 1 << 16;
+const BIT_INT_STS: u32 = 1 << 28;
+const BIT_WAKE_STS: u32 = 1 << 29;
+const STATUS_MASK: u32 = BIT_INT_STS | BIT_WAKE_STS;
+
+/// Typed hardware contract violations recorded by [`AmdGpio`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmdGpioViolation {
+    /// Write clobbered pending `WakeSts` (bit 29) while acknowledging `InterruptSts` (bit 28).
+    WakeStatusClobbered { pin: u16, value: u32 },
+    /// Access outside the controller's MMIO bank.
+    OutOfRange { offset: u64 },
+}
+
+impl DeviceViolation for AmdGpioViolation {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl fmt::Display for AmdGpioViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WakeStatusClobbered { pin, value } => write!(
+                f,
+                "AMD GPIO pin {pin} write {value:#x} clobbered pending WakeSts (bit 29)"
+            ),
+            Self::OutOfRange { offset } => {
+                write!(
+                    f,
+                    "AMD GPIO access out of bank bounds at offset {offset:#x}"
+                )
+            }
+        }
+    }
+}
+
+/// Per-pin trigger configuration (normally set up by coreboot before handoff).
+#[derive(Debug, Clone, Copy)]
+pub struct PinConfig {
+    pub active_low: bool,
+    pub edge_triggered: bool,
+    /// Initial non-status configuration bits (preserved across W1C clears).
+    pub config_bits: u32,
+}
+
+impl Default for PinConfig {
+    fn default() -> Self {
+        Self {
+            active_low: true,
+            edge_triggered: false,
+            config_bits: 0x0000_1000, // Typical coreboot input/interrupt-enabled pad
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PinState {
+    config: PinConfig,
+    /// Shared interrupt wire driven by an external peripheral (true = logically asserted).
+    line: Line,
+    /// Latched `InterruptSts` (bit 28).
+    interrupt_sts: bool,
+    /// Latched `WakeSts` (bit 29).
+    wake_sts: bool,
+}
+
+impl PinState {
+    fn sync_from_line(&mut self) {
+        let rose = self.line.take_edge();
+        let asserted = self.line.level();
+        if self.config.edge_triggered {
+            if rose {
+                self.interrupt_sts = true;
+            }
+        } else if asserted {
+            self.interrupt_sts = true;
+        }
+    }
+
+    fn pin_level_high(&self) -> bool {
+        let asserted = self.line.level();
+        if self.config.active_low {
+            !asserted
+        } else {
+            asserted
+        }
+    }
+
+    fn read_u32(&mut self) -> u32 {
+        self.sync_from_line();
+        let mut val = self.config.config_bits & !(BIT_PIN_STS | STATUS_MASK);
+        if self.pin_level_high() {
+            val |= BIT_PIN_STS;
+        }
+        if self.interrupt_sts {
+            val |= BIT_INT_STS;
+        }
+        if self.wake_sts {
+            val |= BIT_WAKE_STS;
+        }
+        val
+    }
+}
+
+/// AMD FCH GPIO bank (`AMD0030`) signalling over [`Line`] and implementing [`MmioPeripheral`].
+pub struct AmdGpio {
+    pins: Vec<PinState>,
+    violations: Vec<AmdGpioViolation>,
+}
+
+impl AmdGpio {
+    pub fn new(num_pins: usize) -> Self {
+        let pins = (0..num_pins)
+            .map(|_| PinState {
+                config: PinConfig::default(),
+                line: Line::new(),
+                interrupt_sts: false,
+                wake_sts: false,
+            })
+            .collect();
+        Self {
+            pins,
+            violations: Vec::new(),
+        }
+    }
+
+    /// Configure a pin's trigger mode (as coreboot would before payload handoff).
+    pub fn configure_pin(&mut self, pin: u16, config: PinConfig) {
+        if let Some(p) = self.pins.get_mut(usize::from(pin)) {
+            p.config = config;
+        }
+    }
+
+    /// Returns a shared [`Line`] handle for `pin` so an external peripheral can
+    /// assert or deassert its logical IRQ level directly.
+    pub fn pin_line(&self, pin: u16) -> Option<Line> {
+        self.pins.get(usize::from(pin)).map(|p| p.line.clone())
+    }
+
+    /// Set a pin's `WakeSts` bit (bit 29) to verify that interrupt acknowledgement
+    /// does not accidentally clobber pending wake status.
+    pub fn set_wake_status(&mut self, pin: u16, wake: bool) {
+        if let Some(p) = self.pins.get_mut(usize::from(pin)) {
+            p.wake_sts = wake;
+        }
+    }
+
+    /// Drive a pin's logical interrupt assertion directly (equivalent to setting its [`Line`]).
+    pub fn set_line(&mut self, pin: u16, asserted: bool) {
+        if let Some(p) = self.pins.get_mut(usize::from(pin)) {
+            p.line.set(asserted);
+            p.sync_from_line();
+        }
+    }
+
+    /// Sample all pin [`Line`]s to latch any edges or active levels.
+    pub fn sync_lines(&mut self) {
+        for p in &mut self.pins {
+            p.sync_from_line();
+        }
+    }
+
+    /// Returns whether `WakeSts` (bit 29) is currently set on `pin`.
+    pub fn wake_status(&self, pin: u16) -> bool {
+        self.pins.get(usize::from(pin)).is_some_and(|p| p.wake_sts)
+    }
+
+    pub fn take_violations(&mut self) -> Vec<AmdGpioViolation> {
+        std::mem::take(&mut self.violations)
+    }
+}
+
+impl Device for AmdGpio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let pin_idx = (offset / 4) as usize;
+        let Some(pin) = self.pins.get_mut(pin_idx) else {
+            self.violations
+                .push(AmdGpioViolation::OutOfRange { offset });
+            return width.mask();
+        };
+        let word = pin.read_u32();
+        let shift = (offset % 4) * 8;
+        (u64::from(word) >> shift) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let pin_idx = (offset / 4) as usize;
+        let Some(pin) = self.pins.get_mut(pin_idx) else {
+            self.violations
+                .push(AmdGpioViolation::OutOfRange { offset });
+            return;
+        };
+        pin.sync_from_line();
+        let val = if width == Width::B4 && offset.is_multiple_of(4) {
+            value as u32
+        } else {
+            let shift = (offset % 4) * 8;
+            let mask = (width.mask() as u32) << shift;
+            (pin.read_u32() & !mask) | (((value as u32) << shift) & mask)
+        };
+
+        // Check for WakeSts clobber when acknowledging InterruptSts.
+        if pin.wake_sts && (val & BIT_INT_STS) != 0 && (val & BIT_WAKE_STS) != 0 {
+            self.violations.push(AmdGpioViolation::WakeStatusClobbered {
+                pin: pin_idx as u16,
+                value: val,
+            });
+        }
+
+        // Update RW config bits (ignoring RO PinSts and W1C status bits).
+        pin.config.config_bits = val & !(BIT_PIN_STS | STATUS_MASK);
+
+        // W1C status bits.
+        if (val & BIT_INT_STS) != 0 {
+            // Real AMD GPIO level-trigger quirk: if line is still asserted on a
+            // level-triggered pin, InterruptSts immediately re-asserts.
+            pin.interrupt_sts = !pin.config.edge_triggered && pin.line.level();
+        }
+        if (val & BIT_WAKE_STS) != 0 {
+            pin.wake_sts = false;
+        }
+    }
+}
+
+impl MmioPeripheral for AmdGpio {
+    fn label(&self) -> &'static str {
+        "amd_gpio"
+    }
+
+    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+        self.sync_lines();
+    }
+
+    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
+        AmdGpio::take_violations(self)
+            .into_iter()
+            .map(|v| Box::new(v) as Box<dyn DeviceViolation>)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amd_gpio_line_signalling_and_wake_status_clobber() {
+        let mut gpio = AmdGpio::new(16);
+        gpio.configure_pin(
+            3,
+            PinConfig {
+                active_low: true,
+                edge_triggered: true,
+                config_bits: 0x1000,
+            },
+        );
+        gpio.set_wake_status(3, true);
+        let line = gpio.pin_line(3).expect("pin 3 exists");
+        line.set(true);
+
+        let reg = gpio.read(3 * 4, Width::B4) as u32;
+        assert_eq!(reg & BIT_PIN_STS, 0, "active-low asserted => PinSts=0");
+        assert_ne!(reg & BIT_INT_STS, 0);
+        assert_ne!(reg & BIT_WAKE_STS, 0);
+
+        // Proper W1C: mask out WakeSts (bit 29) before writing back.
+        gpio.write(3 * 4, Width::B4, u64::from(reg & !BIT_WAKE_STS));
+        assert!(gpio.take_violations().is_empty());
+        assert!(gpio.wake_status(3));
+
+        // Buggy W1C: writing back raw reg clobbers WakeSts.
+        line.set(false);
+        line.set(true);
+        let reg2 = gpio.read(3 * 4, Width::B4) as u32;
+        gpio.write(3 * 4, Width::B4, u64::from(reg2));
+        assert!(matches!(
+            gpio.take_violations().as_slice(),
+            [AmdGpioViolation::WakeStatusClobbered { pin: 3, .. }]
+        ));
+    }
+}

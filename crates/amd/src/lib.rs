@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apob;
+pub mod gpio;
 pub mod phoenix;
 pub mod psp_boot;
 pub mod smn;

@@ -1,0 +1,615 @@
+//! Strict Synopsys DesignWare APB I2C controller (`AMDI0010`) matching
+//! Linux `drivers/i2c/busses/i2c-designware-master.c` and `crabefi-hw/src/designware.rs`.
+
+use std::collections::VecDeque;
+
+use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width};
+
+use crate::bus::{I2cAbort, I2cSpeed, SharedI2cBus};
+use crate::violation::I2cViolation;
+
+/// Standard DesignWare APB I2C MMIO window size (4 KiB).
+pub const DESIGNWARE_MMIO_LEN: u64 = 0x1000;
+
+/// `IC_COMP_TYPE` ("DW" 0x0140).
+const IC_COMP_TYPE_VALUE: u32 = 0x4457_0140;
+/// `IC_COMP_VERSION` ("121*").
+const IC_COMP_VERSION_VALUE: u32 = 0x3132_312a;
+
+// Register offsets
+const REG_IC_CON: u64 = 0x00;
+const REG_IC_TAR: u64 = 0x04;
+const REG_IC_DATA_CMD: u64 = 0x10;
+const REG_IC_SS_SCL_HCNT: u64 = 0x14;
+const REG_IC_SS_SCL_LCNT: u64 = 0x18;
+const REG_IC_FS_SCL_HCNT: u64 = 0x1c;
+const REG_IC_FS_SCL_LCNT: u64 = 0x20;
+const REG_IC_INTR_STAT: u64 = 0x2c;
+const REG_IC_INTR_MASK: u64 = 0x30;
+const REG_IC_RAW_INTR_STAT: u64 = 0x34;
+const REG_IC_RX_TL: u64 = 0x38;
+const REG_IC_TX_TL: u64 = 0x3c;
+const REG_IC_CLR_INTR: u64 = 0x40;
+const REG_IC_CLR_TX_ABRT: u64 = 0x54;
+const REG_IC_CLR_STOP_DET: u64 = 0x60;
+const REG_IC_ENABLE: u64 = 0x6c;
+const REG_IC_STATUS: u64 = 0x70;
+const REG_IC_TXFLR: u64 = 0x74;
+const REG_IC_RXFLR: u64 = 0x78;
+const REG_IC_SDA_HOLD: u64 = 0x7c;
+const REG_IC_TX_ABRT_SOURCE: u64 = 0x80;
+const REG_IC_ENABLE_STATUS: u64 = 0x9c;
+const REG_IC_FS_SPKLEN: u64 = 0xa0;
+const REG_IC_COMP_PARAM_1: u64 = 0xf4;
+const REG_IC_COMP_VERSION: u64 = 0xf8;
+const REG_IC_COMP_TYPE: u64 = 0xfc;
+
+// IC_RAW_INTR_STAT bits
+const INTR_RX_FULL: u32 = 1 << 2;
+const INTR_TX_EMPTY: u32 = 1 << 4;
+const INTR_TX_ABRT: u32 = 1 << 6;
+const INTR_STOP_DET: u32 = 1 << 9;
+
+// IC_STATUS bits
+const STAT_ACTIVITY: u32 = 1 << 0;
+const STAT_TFNF: u32 = 1 << 1;
+const STAT_TFE: u32 = 1 << 2;
+const STAT_RFNE: u32 = 1 << 3;
+const STAT_RFF: u32 = 1 << 4;
+const STAT_MST_ACTIVITY: u32 = 1 << 5;
+
+// IC_TX_ABRT_SOURCE bits
+const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
+const ABRT_TXDATA_NOACK: u32 = 1 << 3;
+const ABRT_ARB_LOST: u32 = 1 << 12;
+
+/// Configuration for a DesignWare APB I2C controller instance.
+#[derive(Debug, Clone, Copy)]
+pub struct DesignWareConfig {
+    /// Expected bus speed (used to pre-configure `IC_CON` and SCL counts when
+    /// `preconfigured` is true, and for shared-bus speed mismatch detection).
+    pub speed: I2cSpeed,
+    /// Whether coreboot has already configured `IC_CON`, SCL counts, `IC_SDA_HOLD`,
+    /// and `IC_FS_SPKLEN` before payload handoff.
+    pub preconfigured: bool,
+    /// TX/RX FIFO depth (typically 16 or 32 on AMD FCH).
+    pub fifo_depth: usize,
+    /// Simulated delay between `IC_ENABLE = 0` and `IC_ENABLE_STATUS.IC_EN` clearing.
+    pub disable_delay_ns: u64,
+    /// Override per-byte wire time (defaults to `speed.byte_time_ns()` if `None`).
+    pub byte_time_override_ns: Option<u64>,
+    /// Optional initial `MST_ACTIVITY` busy window at boot (ns) to test idle wait.
+    pub initial_busy_until_ns: u64,
+}
+
+impl DesignWareConfig {
+    pub fn amd_fch(speed: I2cSpeed) -> Self {
+        Self {
+            speed,
+            preconfigured: true,
+            fifo_depth: 16,
+            disable_delay_ns: 5_000, // 5 us delayed disable
+            byte_time_override_ns: None,
+            initial_busy_until_ns: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TxCmd {
+    data: u8,
+    is_read: bool,
+    stop: bool,
+    restart: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InFlightOutcome {
+    WriteOk { stop: bool },
+    ReadOk { byte: u8, stop: bool },
+    Abort(I2cAbort),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    complete_at_ns: u64,
+    outcome: InFlightOutcome,
+}
+
+/// Strict Synopsys DesignWare APB I2C controller (`AMDI0010`).
+pub struct DesignWareI2c {
+    config: DesignWareConfig,
+    clock: Clock,
+    pub bus: SharedI2cBus,
+
+    // Registers
+    ic_con: u32,
+    ic_tar: u32,
+    ss_scl_hcnt: u32,
+    ss_scl_lcnt: u32,
+    fs_scl_hcnt: u32,
+    fs_scl_lcnt: u32,
+    intr_mask: u32,
+    raw_intr_stat: u32,
+    rx_tl: u32,
+    tx_tl: u32,
+    ic_enable: u32,
+    enable_status: bool,
+    disable_complete_ns: Option<u64>,
+    sda_hold: u32,
+    tx_abrt_source: u32,
+    fs_spklen: u32,
+
+    // FIFOs & bus state machine
+    tx_fifo: VecDeque<TxCmd>,
+    rx_fifo: VecDeque<u8>,
+    bus_active: bool,
+    current_dir_is_read: Option<bool>,
+    in_flight: Option<InFlight>,
+
+    violations: Vec<I2cViolation>,
+}
+
+impl DesignWareI2c {
+    pub fn new(config: DesignWareConfig, clock: Clock, bus: SharedI2cBus) -> Self {
+        let (ic_con, ss_h, ss_l, fs_h, fs_l, sda_hold, fs_spklen) = if config.preconfigured {
+            let con = 1 | (config.speed.ic_con_bits() << 1) | (1 << 5) | (1 << 6);
+            match config.speed {
+                I2cSpeed::Standard100k => (con, 600, 700, 0, 0, 45, 2),
+                I2cSpeed::Fast400k => (con, 0, 0, 117, 245, 45, 2),
+            }
+        } else {
+            (0, 0, 0, 0, 0, 0, 0)
+        };
+
+        Self {
+            config,
+            clock,
+            bus,
+            ic_con,
+            ic_tar: 0x55,
+            ss_scl_hcnt: ss_h,
+            ss_scl_lcnt: ss_l,
+            fs_scl_hcnt: fs_h,
+            fs_scl_lcnt: fs_l,
+            intr_mask: 0x242, // Typical coreboot/reset mask; polling driver must zero it
+            raw_intr_stat: 0,
+            rx_tl: 0,
+            tx_tl: 0,
+            ic_enable: 0,
+            enable_status: false,
+            disable_complete_ns: None,
+            sda_hold,
+            tx_abrt_source: 0,
+            fs_spklen,
+            tx_fifo: VecDeque::new(),
+            rx_fifo: VecDeque::new(),
+            bus_active: false,
+            current_dir_is_read: None,
+            in_flight: None,
+            violations: Vec::new(),
+        }
+    }
+
+    pub fn take_violations(&mut self) -> Vec<I2cViolation> {
+        std::mem::take(&mut self.violations)
+    }
+
+    fn byte_time_ns(&self) -> u64 {
+        if let Some(ov) = self.config.byte_time_override_ns {
+            return ov;
+        }
+        let speed_bits = (self.ic_con >> 1) & 3;
+        match speed_bits {
+            1 => I2cSpeed::Standard100k.byte_time_ns(),
+            _ => I2cSpeed::Fast400k.byte_time_ns(),
+        }
+    }
+
+    fn target_addr(&self) -> u8 {
+        (self.ic_tar & 0x7f) as u8
+    }
+
+    fn record_abort(&mut self, abort: I2cAbort, now_ns: u64) {
+        let bit = match abort {
+            I2cAbort::AddressNack => ABRT_7B_ADDR_NOACK,
+            I2cAbort::DataNack => ABRT_TXDATA_NOACK,
+            I2cAbort::ArbitrationLost => ABRT_ARB_LOST,
+        };
+        self.tx_abrt_source |= bit;
+        self.raw_intr_stat |= INTR_TX_ABRT;
+        self.tx_fifo.clear();
+        if self.bus_active {
+            self.bus.borrow_mut().stop(self.target_addr(), now_ns);
+            self.bus_active = false;
+            self.current_dir_is_read = None;
+        }
+    }
+
+    /// Advance timed disable, in-flight byte transfers, and attached slaves.
+    pub fn process(&mut self) {
+        let now = self.clock.now();
+        self.bus.borrow_mut().tick(now);
+
+        // Complete pending delayed disable.
+        if let Some(deadline) = self.disable_complete_ns
+            && now >= deadline
+        {
+            self.disable_complete_ns = None;
+            self.enable_status = false;
+            self.tx_fifo.clear();
+            self.in_flight = None;
+            if self.bus_active {
+                self.bus.borrow_mut().stop(self.target_addr(), now);
+                self.bus_active = false;
+                self.current_dir_is_read = None;
+            }
+        }
+
+        // Complete any finished in-flight byte transfer.
+        loop {
+            if let Some(flight) = self.in_flight {
+                if now < flight.complete_at_ns {
+                    break;
+                }
+                self.in_flight = None;
+                match flight.outcome {
+                    InFlightOutcome::WriteOk { stop } => {
+                        if stop {
+                            self.bus.borrow_mut().stop(self.target_addr(), now);
+                            self.bus_active = false;
+                            self.current_dir_is_read = None;
+                            self.raw_intr_stat |= INTR_STOP_DET;
+                        }
+                    }
+                    InFlightOutcome::ReadOk { byte, stop } => {
+                        if self.rx_fifo.len() < self.config.fifo_depth {
+                            self.rx_fifo.push_back(byte);
+                        }
+                        if stop {
+                            self.bus.borrow_mut().stop(self.target_addr(), now);
+                            self.bus_active = false;
+                            self.current_dir_is_read = None;
+                            self.raw_intr_stat |= INTR_STOP_DET;
+                        }
+                    }
+                    InFlightOutcome::Abort(abort) => {
+                        self.record_abort(abort, now);
+                        break;
+                    }
+                }
+            }
+
+            // Start next queued TX FIFO command if enabled and not aborted.
+            if !self.enable_status || (self.raw_intr_stat & INTR_TX_ABRT) != 0 {
+                break;
+            }
+            let Some(cmd) = self.tx_fifo.pop_front() else {
+                break;
+            };
+            self.launch_cmd(cmd, now);
+        }
+    }
+
+    fn launch_cmd(&mut self, cmd: TxCmd, now: u64) {
+        let addr = self.target_addr();
+        let need_start =
+            !self.bus_active || cmd.restart || self.current_dir_is_read != Some(cmd.is_read);
+        let mut total_stretch = 0u64;
+
+        if need_start {
+            // If restart is disabled while bus is active, issue STOP first.
+            let restart_en = (self.ic_con & (1 << 5)) != 0;
+            if self.bus_active && !restart_en {
+                self.bus.borrow_mut().stop(addr, now);
+                self.bus_active = false;
+            }
+            match self.bus.borrow_mut().start(addr, cmd.is_read, now) {
+                Ok(stretch) => {
+                    self.bus_active = true;
+                    self.current_dir_is_read = Some(cmd.is_read);
+                    total_stretch = total_stretch.saturating_add(stretch);
+                }
+                Err(abort) => {
+                    self.in_flight = Some(InFlight {
+                        complete_at_ns: now.saturating_add(self.byte_time_ns()),
+                        outcome: InFlightOutcome::Abort(abort),
+                    });
+                    return;
+                }
+            }
+        }
+
+        if cmd.is_read {
+            match self.bus.borrow_mut().read_byte(addr, now) {
+                Ok((byte, stretch)) => {
+                    total_stretch = total_stretch.saturating_add(stretch);
+                    self.in_flight = Some(InFlight {
+                        complete_at_ns: now
+                            .saturating_add(self.byte_time_ns())
+                            .saturating_add(total_stretch),
+                        outcome: InFlightOutcome::ReadOk {
+                            byte,
+                            stop: cmd.stop,
+                        },
+                    });
+                }
+                Err(abort) => {
+                    self.in_flight = Some(InFlight {
+                        complete_at_ns: now.saturating_add(self.byte_time_ns()),
+                        outcome: InFlightOutcome::Abort(abort),
+                    });
+                }
+            }
+        } else {
+            match self.bus.borrow_mut().write_byte(addr, cmd.data, now) {
+                Ok(stretch) => {
+                    total_stretch = total_stretch.saturating_add(stretch);
+                    self.in_flight = Some(InFlight {
+                        complete_at_ns: now
+                            .saturating_add(self.byte_time_ns())
+                            .saturating_add(total_stretch),
+                        outcome: InFlightOutcome::WriteOk { stop: cmd.stop },
+                    });
+                }
+                Err(abort) => {
+                    self.in_flight = Some(InFlight {
+                        complete_at_ns: now.saturating_add(self.byte_time_ns()),
+                        outcome: InFlightOutcome::Abort(abort),
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn next_event_ns(&self) -> Option<u64> {
+        let now = self.clock.now();
+        let initial_busy =
+            (self.config.initial_busy_until_ns > now).then_some(self.config.initial_busy_until_ns);
+        let flight = self.in_flight.map(|f| f.complete_at_ns);
+        let disable = self.disable_complete_ns;
+        let slave = self.bus.borrow().next_event_ns();
+        [initial_busy, flight, disable, slave]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn compute_raw_intr(&self) -> u32 {
+        let mut raw = self.raw_intr_stat;
+        if self.rx_fifo.len() > self.rx_tl as usize {
+            raw |= INTR_RX_FULL;
+        }
+        if self.enable_status && self.tx_fifo.len() <= self.tx_tl as usize {
+            raw |= INTR_TX_EMPTY;
+        }
+        raw
+    }
+
+    fn compute_status(&self) -> u32 {
+        let now = self.clock.now();
+        let initial_busy = now < self.config.initial_busy_until_ns;
+        let mst_activity =
+            initial_busy || self.bus_active || self.in_flight.is_some() || !self.tx_fifo.is_empty();
+        let mut status = 0u32;
+        if mst_activity {
+            status |= STAT_ACTIVITY | STAT_MST_ACTIVITY;
+        }
+        if self.tx_fifo.len() < self.config.fifo_depth {
+            status |= STAT_TFNF;
+        }
+        if self.tx_fifo.is_empty() && self.in_flight.is_none() {
+            status |= STAT_TFE;
+        }
+        if !self.rx_fifo.is_empty() {
+            status |= STAT_RFNE;
+        }
+        if self.rx_fifo.len() >= self.config.fifo_depth {
+            status |= STAT_RFF;
+        }
+        status
+    }
+
+    fn check_disabled(&mut self, reg: &'static str, offset: u64, value: u32) -> bool {
+        if self.enable_status {
+            self.violations
+                .push(I2cViolation::ConfigWhileEnabled { reg, offset, value });
+            return false;
+        }
+        true
+    }
+}
+
+impl Device for DesignWareI2c {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.process();
+        let aligned = offset & !3;
+        let word = match aligned {
+            REG_IC_CON => self.ic_con,
+            REG_IC_TAR => self.ic_tar,
+            REG_IC_DATA_CMD => {
+                if let Some(b) = self.rx_fifo.pop_front() {
+                    u32::from(b)
+                } else {
+                    self.violations.push(I2cViolation::RxFifoUnderflow);
+                    0
+                }
+            }
+            REG_IC_SS_SCL_HCNT => self.ss_scl_hcnt,
+            REG_IC_SS_SCL_LCNT => self.ss_scl_lcnt,
+            REG_IC_FS_SCL_HCNT => self.fs_scl_hcnt,
+            REG_IC_FS_SCL_LCNT => self.fs_scl_lcnt,
+            REG_IC_INTR_STAT => self.compute_raw_intr() & self.intr_mask,
+            REG_IC_INTR_MASK => self.intr_mask,
+            REG_IC_RAW_INTR_STAT => self.compute_raw_intr(),
+            REG_IC_RX_TL => self.rx_tl,
+            REG_IC_TX_TL => self.tx_tl,
+            REG_IC_CLR_INTR => {
+                self.raw_intr_stat = 0;
+                self.tx_abrt_source = 0;
+                0
+            }
+            REG_IC_CLR_TX_ABRT => {
+                self.raw_intr_stat &= !INTR_TX_ABRT;
+                self.tx_abrt_source = 0;
+                0
+            }
+            REG_IC_CLR_STOP_DET => {
+                self.raw_intr_stat &= !INTR_STOP_DET;
+                0
+            }
+            REG_IC_ENABLE => self.ic_enable,
+            REG_IC_STATUS => self.compute_status(),
+            REG_IC_TXFLR => self.tx_fifo.len() as u32,
+            REG_IC_RXFLR => self.rx_fifo.len() as u32,
+            REG_IC_SDA_HOLD => self.sda_hold,
+            REG_IC_TX_ABRT_SOURCE => self.tx_abrt_source,
+            REG_IC_ENABLE_STATUS => u32::from(self.enable_status),
+            REG_IC_FS_SPKLEN => self.fs_spklen,
+            REG_IC_COMP_PARAM_1 => {
+                let depth = (self.config.fifo_depth.saturating_sub(1) as u32) & 0xff;
+                (depth << 16) | (depth << 8) | 0x02 // 32-bit APB width
+            }
+            REG_IC_COMP_VERSION => IC_COMP_VERSION_VALUE,
+            REG_IC_COMP_TYPE => IC_COMP_TYPE_VALUE,
+            _ => 0,
+        };
+        let shift = (offset & 3) * 8;
+        (u64::from(word) >> shift) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        self.process();
+        let val = value as u32;
+        match offset & !3 {
+            REG_IC_CON => {
+                if self.check_disabled("IC_CON", offset, val) {
+                    let speed_bits = (val >> 1) & 3;
+                    if self.config.preconfigured
+                        && speed_bits != 0
+                        && speed_bits != self.config.speed.ic_con_bits()
+                    {
+                        let actual_hz = match speed_bits {
+                            1 => 100_000,
+                            2 => 400_000,
+                            _ => 0,
+                        };
+                        self.violations.push(I2cViolation::SpeedMismatch {
+                            expected_hz: self.config.speed.hz(),
+                            actual_hz,
+                        });
+                    }
+                    self.ic_con = val;
+                }
+            }
+            REG_IC_TAR => {
+                if self.check_disabled("IC_TAR", offset, val) {
+                    self.ic_tar = val & 0x3fff;
+                }
+            }
+            REG_IC_DATA_CMD => {
+                if !self.enable_status {
+                    self.violations
+                        .push(I2cViolation::DataCmdWhileDisabled { value: val });
+                    return;
+                }
+                if (self.raw_intr_stat & INTR_TX_ABRT) != 0 {
+                    self.violations
+                        .push(I2cViolation::DataCmdWhileTxAbortPending { value: val });
+                    return;
+                }
+                if self.tx_fifo.len() >= self.config.fifo_depth {
+                    self.violations
+                        .push(I2cViolation::TxFifoOverflow { value: val });
+                    return;
+                }
+                let cmd = TxCmd {
+                    data: (val & 0xff) as u8,
+                    is_read: (val & (1 << 8)) != 0,
+                    stop: (val & (1 << 9)) != 0,
+                    restart: (val & (1 << 10)) != 0,
+                };
+                self.tx_fifo.push_back(cmd);
+                self.process();
+            }
+            REG_IC_SS_SCL_HCNT => {
+                if self.check_disabled("IC_SS_SCL_HCNT", offset, val) {
+                    self.ss_scl_hcnt = val & 0xffff;
+                }
+            }
+            REG_IC_SS_SCL_LCNT => {
+                if self.check_disabled("IC_SS_SCL_LCNT", offset, val) {
+                    self.ss_scl_lcnt = val & 0xffff;
+                }
+            }
+            REG_IC_FS_SCL_HCNT => {
+                if self.check_disabled("IC_FS_SCL_HCNT", offset, val) {
+                    self.fs_scl_hcnt = val & 0xffff;
+                }
+            }
+            REG_IC_FS_SCL_LCNT => {
+                if self.check_disabled("IC_FS_SCL_LCNT", offset, val) {
+                    self.fs_scl_lcnt = val & 0xffff;
+                }
+            }
+            REG_IC_INTR_MASK => {
+                self.intr_mask = val & 0x3fff;
+            }
+            REG_IC_RX_TL => {
+                self.rx_tl = val & 0xff;
+            }
+            REG_IC_TX_TL => {
+                self.tx_tl = val & 0xff;
+            }
+            REG_IC_ENABLE => {
+                self.ic_enable = val & 0x3;
+                if (val & 1) != 0 {
+                    self.enable_status = true;
+                    self.disable_complete_ns = None;
+                } else if self.enable_status {
+                    if self.config.disable_delay_ns == 0 {
+                        self.enable_status = false;
+                        self.tx_fifo.clear();
+                        self.in_flight = None;
+                    } else if self.disable_complete_ns.is_none() {
+                        self.disable_complete_ns = Some(
+                            self.clock
+                                .now()
+                                .saturating_add(self.config.disable_delay_ns),
+                        );
+                    }
+                }
+            }
+            REG_IC_SDA_HOLD => {
+                if self.check_disabled("IC_SDA_HOLD", offset, val) {
+                    self.sda_hold = val & 0x00ff_ffff;
+                }
+            }
+            REG_IC_FS_SPKLEN if self.check_disabled("IC_FS_SPKLEN", offset, val) => {
+                self.fs_spklen = val & 0xff;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl MmioPeripheral for DesignWareI2c {
+    fn label(&self) -> &'static str {
+        "designware_i2c"
+    }
+
+    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+        self.process();
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        DesignWareI2c::next_event_ns(self)
+    }
+
+    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
+        DesignWareI2c::take_violations(self)
+            .into_iter()
+            .map(|v| Box::new(v) as Box<dyn DeviceViolation>)
+            .collect()
+    }
+}

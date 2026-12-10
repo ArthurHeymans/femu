@@ -1,0 +1,11 @@
+[package]
+name = "femu-i2c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+femu-bus.workspace = true
+
+[lints]
+workspace = true

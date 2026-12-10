@@ -59,6 +59,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-i2c"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+]
+
+[[package]]
 name = "femu-intel"
 version = "0.1.0"
 dependencies = [
