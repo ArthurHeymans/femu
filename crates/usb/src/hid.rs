@@ -50,6 +50,10 @@ pub struct KeyboardProfile {
     pub failing_extra_interface: bool,
     /// Stall SET_PROTOCOL(Boot) so firmware must fall back to Report protocol.
     pub stall_boot_protocol: bool,
+    /// Stall HID SET_IDLE (common on real keyboards; Linux ignores SET_IDLE STALL).
+    pub stall_set_idle: bool,
+    /// Override `bMaxPacketSize0` (e.g. `Some(8)` on Full-Speed, Linux `hub_port_init`).
+    pub ep0_mps_override: Option<u8>,
 }
 
 impl Default for KeyboardProfile {
@@ -58,6 +62,8 @@ impl Default for KeyboardProfile {
             speed: UsbSpeed::Low,
             failing_extra_interface: false,
             stall_boot_protocol: false,
+            stall_set_idle: false,
+            ep0_mps_override: None,
         }
     }
 }
@@ -96,7 +102,10 @@ impl HidKeyboard {
     }
 
     fn device_descriptor(&self) -> [u8; 18] {
-        let ep0_mps = self.profile.speed.default_ep0_mps().min(64) as u8;
+        let ep0_mps = self
+            .profile
+            .ep0_mps_override
+            .unwrap_or_else(|| self.profile.speed.default_ep0_mps().min(64) as u8);
         [
             18, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, ep0_mps, 0x27, 0x06, 0x01, 0x00, 0x00, 0x01, 0,
             0, 0, 1,
@@ -225,7 +234,13 @@ impl UsbDevice for HidKeyboard {
             // HID SET_REPORT (LED output report)
             (0x21, 0x09) => TransferResult::ack(),
             // HID SET_IDLE
-            (0x21, 0x0a) => TransferResult::ack(),
+            (0x21, 0x0a) => {
+                if self.profile.stall_set_idle {
+                    TransferResult::Stall
+                } else {
+                    TransferResult::ack()
+                }
+            }
             // HID SET_PROTOCOL
             (0x21, 0x0b) => {
                 if setup.index == 1 && self.profile.failing_extra_interface {
