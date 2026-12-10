@@ -635,13 +635,13 @@ impl Cpu {
         }
         let base = self.smbase;
         if self.smm_format == crate::SmmFormat::Amd64 {
-            for index in 0..6 {
+            for (index, seg) in self.seg.iter_mut().enumerate() {
                 let off = base + 0xfe00 + 16 * index as u64;
                 let selector = env.mem_read(off, Width::B2) as u16;
                 let attrib = env.mem_read(off + 2, Width::B2) as u16;
                 let limit = env.mem_read(off + 4, Width::B4) as u32;
                 let seg_base = env.mem_read(off + 8, Width::B8);
-                self.seg[index] = Segment {
+                *seg = Segment {
                     selector,
                     base: seg_base,
                     limit,
@@ -681,8 +681,8 @@ impl Cpu {
             self.dr[6] = env.mem_read(base + 0xff68, Width::B8);
             self.flags = env.mem_read(base + 0xff70, Width::B8) as u32 | 2;
             self.ip = env.mem_read(base + 0xff78, Width::B8);
-            for index in 0..16 {
-                self.gpr[index] = env.mem_read(base + 0xfff8 - 8 * index as u64, Width::B8);
+            for (index, reg) in self.gpr.iter_mut().enumerate() {
+                *reg = env.mem_read(base + 0xfff8 - 8 * index as u64, Width::B8);
             }
             if self.cr0 & crate::cpu::CR0_PG != 0 && self.efer & crate::cpu::EFER_LME != 0 {
                 self.efer |= crate::cpu::EFER_LMA;
@@ -694,20 +694,20 @@ impl Cpu {
             return Ok(());
         }
         let rip64 = env.mem_read(base + save::RIP64, Width::B8);
-        for index in 0..16 {
-            self.gpr[index] = env.mem_read(base + save::GPR64 + 8 * index as u64, Width::B8);
+        for (index, reg) in self.gpr.iter_mut().enumerate() {
+            *reg = env.mem_read(base + save::GPR64 + 8 * index as u64, Width::B8);
         }
         let mut get = |offset: u64| env.mem_read(base + offset, Width::B4);
         self.efer = get(save::EFER);
         if self.efer & crate::cpu::EFER_LME == 0 {
-            for index in 0..8 {
-                self.gpr[index] = get(save::GENERAL + 4 * index as u64);
+            for (index, reg) in self.gpr[..8].iter_mut().enumerate() {
+                *reg = get(save::GENERAL + 4 * index as u64);
             }
         }
-        for index in 0..6 {
+        for (index, seg) in self.seg.iter_mut().enumerate() {
             let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
             let flags_bits = get(hidden + 8);
-            self.seg[index] = Segment {
+            *seg = Segment {
                 selector: get(save::SELECTORS + 4 * index as u64) as u16,
                 base: get(hidden),
                 limit: get(hidden + 4) as u32,
