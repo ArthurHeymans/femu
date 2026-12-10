@@ -117,6 +117,7 @@ dependencies = [
  "femu-pc",
  "femu-pci",
  "femu-smbus",
+ "femu-spi",
  "tock-registers",
 ]
 
@@ -151,6 +152,14 @@ dependencies = [
 [[package]]
 name = "femu-smbus"
 version = "0.1.0"
+
+[[package]]
+name = "femu-spi"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-pci",
+]
 
 [[package]]
 name = "femu-usb"

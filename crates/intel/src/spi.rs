@@ -5,15 +5,11 @@
 //! window (at the top of 4 GiB) and the SPI controller so that software
 //! reads, programs, and erases are immediately coherent.
 
-use std::cell::RefCell;
 use std::ops::Range;
-use std::rc::Rc;
 
 use femu_bus::{Device, Latch, Reg, Width};
+use femu_spi::{IFD_SIGNATURE, NorFlash, NorFlashConfig};
 use tock_registers::register_bitfields;
-
-/// Intel Flash Descriptor signature (`0x0FF0_A55A`).
-const IFD_SIGNATURE: u32 = 0x0ff0_a55a;
 
 /// Parsed Intel Flash Descriptor header (present on ICH8 and newer).
 #[derive(Clone, Debug)]
@@ -94,12 +90,10 @@ impl FlashDescriptor {
 }
 
 /// Shared SPI NOR flash chip backing both memory-mapped BIOS fetches and the
-/// ICH SPI controller.
+/// ICH SPI controller, delegating storage/program/erase semantics to [`NorFlash`].
 #[derive(Clone)]
 pub struct SpiFlash {
-    data: Rc<RefCell<Vec<u8>>>,
-    jedec_id: [u8; 3],
-    status: Rc<RefCell<u8>>,
+    nor: NorFlash,
     descriptor: Option<FlashDescriptor>,
     bios_region: Range<usize>,
 }
@@ -117,13 +111,24 @@ impl SpiFlash {
             .and_then(|d| d.region(1))
             .filter(|r| r.end <= len)
             .unwrap_or(0..len);
+        let nor = NorFlash::from_bytes(
+            data,
+            NorFlashConfig {
+                jedec_id,
+                strict_program_without_erase: false,
+                strict_mmap_writes: false,
+            },
+        );
         Self {
-            data: Rc::new(RefCell::new(data)),
-            jedec_id,
-            status: Rc::new(RefCell::new(0)),
+            nor,
             descriptor,
             bios_region,
         }
+    }
+
+    /// Underlying shared [`NorFlash`] instance.
+    pub fn nor(&self) -> &NorFlash {
+        &self.nor
     }
 
     /// Default JEDEC ID for a given flash size (Macronix MX25L series).
@@ -143,67 +148,36 @@ impl SpiFlash {
 
     /// Copies bytes from the memory-mapped BIOS region into `buf`.
     pub fn peek_bios(&self, offset: u64, buf: &mut [u8]) -> usize {
-        let data = self.data.borrow();
-        let start = self.bios_region.start + offset as usize;
-        if start >= self.bios_region.end {
-            return 0;
-        }
-        let slice = &data[start..self.bios_region.end];
-        let n = slice.len().min(buf.len());
-        buf[..n].copy_from_slice(&slice[..n]);
-        n
+        let start = self.bios_region.start.saturating_add(offset as usize);
+        self.nor.peek_range(start, self.bios_region.end, buf)
     }
 
     pub fn read_raw(&self, addr: u32, out: &mut [u8]) {
-        let data = self.data.borrow();
-        let len = data.len();
-        if len == 0 {
-            out.fill(0xff);
-            return;
-        }
-        for (i, slot) in out.iter_mut().enumerate() {
-            let idx = (addr as usize + i) % len;
-            *slot = data[idx];
-        }
+        self.nor.read_raw(addr, out);
     }
 
     pub fn program_raw(&self, addr: u32, bytes: &[u8]) {
-        let mut data = self.data.borrow_mut();
-        let len = data.len();
-        if len == 0 {
-            return;
-        }
-        for (i, &b) in bytes.iter().enumerate() {
-            let idx = (addr as usize + i) % len;
-            // NOR flash programming only clears 1-bits to 0.
-            data[idx] &= b;
-        }
+        self.nor.program_raw(addr, bytes);
     }
 
     pub fn erase_raw(&self, addr: u32, block_size: usize) {
-        let mut data = self.data.borrow_mut();
-        let len = data.len();
-        if len == 0 || block_size == 0 {
-            return;
-        }
-        let base = ((addr as usize) & !(block_size - 1)) % len;
-        let end = (base + block_size).min(len);
-        data[base..end].fill(0xff);
+        self.nor.erase_raw(addr, block_size);
     }
 
     /// Executes one SPI NOR opcode against the flash part.
     pub fn execute(&self, opcode: u8, addr: u32, write_data: &[u8], read_buf: &mut [u8]) -> bool {
+        let jedec_id = self.nor.jedec_id();
         match opcode {
             0x9f => {
                 // RDID (JEDEC ID)
                 for (i, slot) in read_buf.iter_mut().enumerate() {
-                    *slot = *self.jedec_id.get(i).unwrap_or(&0xff);
+                    *slot = *jedec_id.get(i).unwrap_or(&0xff);
                 }
                 true
             }
             0x90 => {
                 // REMS (Manufacturer / Device ID)
-                let pair = [self.jedec_id[0], self.jedec_id[2]];
+                let pair = [jedec_id[0], jedec_id[2]];
                 for (i, slot) in read_buf.iter_mut().enumerate() {
                     *slot = pair[i & 1];
                 }
@@ -211,64 +185,64 @@ impl SpiFlash {
             }
             0xab => {
                 // RES (Electronic Signature)
-                read_buf.fill(self.jedec_id[2]);
+                read_buf.fill(jedec_id[2]);
                 true
             }
             0x05 => {
                 // RDSR (Read Status Register)
-                read_buf.fill(*self.status.borrow());
+                read_buf.fill(self.nor.status());
                 true
             }
             0x01 => {
                 // WRSR (Write Status Register)
                 if let Some(&v) = write_data.first() {
-                    *self.status.borrow_mut() = v & !0x03;
+                    self.nor.write_status(v);
                 }
                 true
             }
             0x06 | 0x50 => {
                 // WREN / EWSR
-                *self.status.borrow_mut() |= 0x02;
+                self.nor.set_wel(true);
                 true
             }
             0x04 => {
                 // WRDI
-                *self.status.borrow_mut() &= !0x02;
+                self.nor.set_wel(false);
                 true
             }
             0x03 | 0x0b => {
                 // Read / Fast Read
-                self.read_raw(addr, read_buf);
+                self.nor.read_raw(addr, read_buf);
                 true
             }
             0x02 => {
                 // Page / Byte Program
-                self.program_raw(addr, write_data);
-                *self.status.borrow_mut() &= !0x02;
+                self.nor.program_raw(addr, write_data);
+                self.nor.set_wel(false);
                 true
             }
             0x20 => {
                 // 4 KiB Sector Erase
-                self.erase_raw(addr, 4 * 1024);
-                *self.status.borrow_mut() &= !0x02;
+                self.nor.erase_raw(addr, 4 * 1024);
+                self.nor.set_wel(false);
                 true
             }
             0x52 => {
                 // 32 KiB Block Erase
-                self.erase_raw(addr, 32 * 1024);
-                *self.status.borrow_mut() &= !0x02;
+                self.nor.erase_raw(addr, 32 * 1024);
+                self.nor.set_wel(false);
                 true
             }
             0xd8 => {
                 // 64 KiB Block Erase
-                self.erase_raw(addr, 64 * 1024);
-                *self.status.borrow_mut() &= !0x02;
+                self.nor.erase_raw(addr, 64 * 1024);
+                self.nor.set_wel(false);
                 true
             }
             0xc7 | 0x60 => {
                 // Chip Erase
-                self.data.borrow_mut().fill(0xff);
-                *self.status.borrow_mut() &= !0x02;
+                self.nor.erase_chip();
+                self.nor.set_wel(false);
                 true
             }
             _ => {
@@ -280,7 +254,23 @@ impl SpiFlash {
 
     pub fn read_fdoc(&self, fdoc: u32) -> u32 {
         match &self.descriptor {
-            Some(desc) => desc.read_fdoc(&self.data.borrow(), fdoc),
+            Some(desc) => {
+                let section = (fdoc >> 12) & 0x7;
+                let index = ((fdoc >> 2) & 0x3ff) as usize;
+                let base = match section {
+                    0 => desc.sig_offset,
+                    1 => desc.fcba,
+                    2 => desc.frba,
+                    3 => desc.fmba,
+                    4 => desc.fisba,
+                    _ => return 0xffff_ffff,
+                };
+                let bytes = self.nor.snapshot(base + index * 4, 4);
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_or(0xffff_ffff, u32::from_le_bytes)
+            }
             None => 0xffff_ffff,
         }
     }

@@ -1,0 +1,468 @@
+//! Strict AMD FCH SPI100 host controller (`00:14.0` SMBus `1022:790b`, `00:14.3` LPC `1022:790e`,
+//! MMIO `0xFEC1_0000`) with 71-byte FIFO, RX-after-TX framing, 3B/4B opcodes, and ROM Armor / slot bounds.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width};
+use femu_pci::Bdf;
+
+use crate::flash::NorFlash;
+use crate::violation::SpiViolation;
+
+/// AMD SPI100 MMIO register block size (256 bytes, mapped in a 4 KiB page).
+pub const AMD_SPI100_MMIO_LEN: u64 = 0x1000;
+/// AMD SPI100 hardware FIFO capacity in bytes (`0x80..0xC7`).
+pub const AMD_SPI100_FIFO_SIZE: usize = 71;
+
+/// Configuration for [`AmdSpi100Controller`].
+#[derive(Debug, Clone)]
+pub struct AmdSpi100Config {
+    /// PCI revision of `1022:790b` SMBus (`0x51` Renoir/Cezanne, `0x71` Phoenix/Rembrandt).
+    pub smbus_rev: u8,
+    /// Physical address of `SPI_BAR` (typically `0xFEC1_0000`).
+    pub spibar_addr: u32,
+    /// Host physical base of ROM Range 2 (`0xFF00_0000` for 16 MiB, or `0` to disable mmap).
+    pub rom_range2_base: u32,
+    /// Size of ROM Range 2 in bytes (at most 16 MiB).
+    pub rom_range2_len: u32,
+    /// Deterministic virtual-clock delay before `SPI_STATUS.BUSY` clears (nanoseconds).
+    pub cycle_delay_ns: u64,
+    /// Simulate ROM Armor / write protection (`SPI_CNTRL0.ILLEGAL_ACCESS` on write/erase opcodes).
+    pub write_protected: bool,
+    /// Enforce `WREN` (0x06) before every program/erase opcode.
+    pub require_wren: bool,
+    /// Optional list of write-protected flash byte ranges (e.g., active PSP A/B slot bounds).
+    pub protected_ranges: Vec<(String, Range<u32>)>,
+}
+
+impl AmdSpi100Config {
+    pub fn phoenix() -> Self {
+        Self {
+            smbus_rev: 0x71,
+            spibar_addr: 0xfec1_0000,
+            rom_range2_base: 0xff00_0000,
+            rom_range2_len: 16 * 1024 * 1024,
+            cycle_delay_ns: 2_000,
+            write_protected: false,
+            require_wren: true,
+            protected_ranges: Vec::new(),
+        }
+    }
+
+    pub fn renoir() -> Self {
+        Self {
+            smbus_rev: 0x51,
+            ..Self::phoenix()
+        }
+    }
+}
+
+/// Statistics for [`AmdSpi100Controller`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AmdSpi100Stats {
+    pub commands: u64,
+    pub reads: u64,
+    pub programs: u64,
+    pub erases_4k: u64,
+    pub erases_64k: u64,
+    pub illegal_accesses: u64,
+}
+
+struct PendingAmdCmd {
+    complete_at_ns: u64,
+    rx_offset: usize,
+    rx_data: Vec<u8>,
+}
+
+struct AmdSpi100State {
+    config: AmdSpi100Config,
+    flash: NorFlash,
+    clock: Clock,
+    regs: [u8; 0x100],
+    pending: Option<PendingAmdCmd>,
+    stats: AmdSpi100Stats,
+    violations: Vec<SpiViolation>,
+}
+
+impl AmdSpi100State {
+    fn new(config: AmdSpi100Config, flash: NorFlash, clock: Clock) -> Self {
+        let mut regs = [0u8; 0x100];
+        // SPI_CNTRL0: SpiHostAccessRomEn (bit 23) = 1
+        regs[0x02] = 0x80;
+        // SPEED_CFG: default 33.33 MHz
+        regs[0x22] = 0x11;
+        Self {
+            config,
+            flash,
+            clock,
+            regs,
+            pending: None,
+            stats: AmdSpi100Stats::default(),
+            violations: Vec::new(),
+        }
+    }
+
+    fn poll_pending(&mut self) {
+        let ready = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| self.clock.now() >= p.complete_at_ns);
+        if !ready {
+            return;
+        }
+        if let Some(p) = self.pending.take() {
+            for (i, &b) in p.rx_data.iter().enumerate() {
+                let dst = p.rx_offset + i;
+                if dst < self.regs.len() {
+                    self.regs[dst] = b;
+                }
+            }
+            // Clear SPI_STATUS.BUSY (bit 31 at 0x4f) and CMD_TRIGGER.EXECUTE (bit 7 at 0x47)
+            self.regs[0x4f] &= !0x80;
+            self.regs[0x47] &= !0x80;
+            self.regs[0x03] &= !0x80;
+        }
+    }
+
+    fn addr_from_fifo(&self, force_4b: bool) -> (u32, usize) {
+        if force_4b || self.flash.four_byte_mode() {
+            let a = (u32::from(self.regs[0x80]) << 24)
+                | (u32::from(self.regs[0x81]) << 16)
+                | (u32::from(self.regs[0x82]) << 8)
+                | u32::from(self.regs[0x83]);
+            (a, 4)
+        } else {
+            let a = (u32::from(self.flash.ext_addr()) << 24)
+                | (u32::from(self.regs[0x80]) << 16)
+                | (u32::from(self.regs[0x81]) << 8)
+                | u32::from(self.regs[0x82]);
+            (a, 3)
+        }
+    }
+
+    fn check_write_bounds(&mut self, addr: u32, len: u32) -> bool {
+        if self.config.write_protected {
+            self.regs[0x02] |= 1 << 5; // ILLEGAL_ACCESS (bit 21 = byte 2 bit 5)
+            self.stats.illegal_accesses += 1;
+            return false;
+        }
+        let end = addr.saturating_add(len);
+        for (slot_name, range) in &self.config.protected_ranges {
+            if addr < range.end && end > range.start {
+                self.regs[0x02] |= 1 << 5;
+                self.stats.illegal_accesses += 1;
+                self.violations.push(SpiViolation::SlotBoundsViolation {
+                    slot: if slot_name.contains('B') { "B" } else { "A" },
+                    addr,
+                    len,
+                });
+                return false;
+            }
+        }
+        true
+    }
+
+    fn execute(&mut self) {
+        let cmd = self.regs[0x45];
+        let tx = usize::from(self.regs[0x48]);
+        let rx = usize::from(self.regs[0x4b]);
+        self.stats.commands += 1;
+
+        if tx + rx > AMD_SPI100_FIFO_SIZE {
+            self.violations.push(SpiViolation::AmdFifoOverflow {
+                tx,
+                rx,
+                limit: AMD_SPI100_FIFO_SIZE,
+            });
+            self.regs[0x47] &= !0x80;
+            return;
+        }
+
+        // Assert BUSY while in flight
+        self.regs[0x4f] |= 0x80;
+        self.regs[0x03] |= 0x80;
+
+        let mut rx_data = vec![0xffu8; rx];
+        match cmd {
+            // RDID
+            0x9f => {
+                let id = self.flash.jedec_id();
+                for (i, slot) in rx_data.iter_mut().enumerate() {
+                    if let Some(&b) = id.get(i) {
+                        *slot = b;
+                    }
+                }
+            }
+            // REMS
+            0x90 => {
+                let id = self.flash.jedec_id();
+                let pair = [id[0], id[2]];
+                for (i, slot) in rx_data.iter_mut().enumerate() {
+                    *slot = pair[i & 1];
+                }
+            }
+            // WREN / WRDI
+            0x06 => self.flash.set_wel(true),
+            0x04 => self.flash.set_wel(false),
+            // EN4B / EX4B
+            0xb7 => self.flash.set_four_byte_mode(true),
+            0xe9 => self.flash.set_four_byte_mode(false),
+            // WREAR / RDEAR
+            0xc5 if tx >= 1 => self.flash.set_ext_addr(self.regs[0x80]),
+            0xc8 if rx >= 1 => rx_data[0] = self.flash.ext_addr(),
+            // RDSR
+            0x05 => rx_data.fill(self.flash.status()),
+            // RDSR2 / RDSR3
+            0x35 => rx_data.fill(0),
+            0x15 => rx_data.fill(u8::from(self.flash.four_byte_mode())),
+            // WRSR
+            0x01 if tx >= 1 => {
+                self.flash.write_status(self.regs[0x80]);
+                self.flash.set_wel(false);
+            }
+            // SFDP (0x5a: 3-byte address + 1 dummy byte)
+            0x5a if tx >= 4 => {
+                let addr = (u32::from(self.regs[0x80]) << 16)
+                    | (u32::from(self.regs[0x81]) << 8)
+                    | u32::from(self.regs[0x82]);
+                self.flash.read_sfdp(addr, &mut rx_data);
+            }
+            // READ / FAST_READ (3B or 4B)
+            0x03 | 0x0b | 0x13 | 0x0c => {
+                let force_4b = matches!(cmd, 0x13 | 0x0c);
+                let (addr, hdr) = self.addr_from_fifo(force_4b);
+                if tx >= hdr {
+                    self.stats.reads += 1;
+                    self.flash.read_raw(addr, &mut rx_data);
+                }
+            }
+            // Page Program (3B or 4B)
+            0x02 | 0x12 => {
+                let (addr, hdr) = self.addr_from_fifo(cmd == 0x12);
+                let payload_len = tx.saturating_sub(hdr);
+                if self.config.require_wren && !self.flash.wel() {
+                    self.violations
+                        .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                } else if self.check_write_bounds(addr, payload_len as u32) && payload_len > 0 {
+                    self.stats.programs += 1;
+                    let data = self.regs[0x80 + hdr..0x80 + hdr + payload_len].to_vec();
+                    self.flash.program_raw(addr, &data);
+                }
+                self.flash.set_wel(false);
+            }
+            // 4 KiB Sector Erase (3B or 4B)
+            0x20 | 0x21 => {
+                let (addr, hdr) = self.addr_from_fifo(cmd == 0x21);
+                if tx >= hdr {
+                    if self.config.require_wren && !self.flash.wel() {
+                        self.violations
+                            .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                    } else {
+                        if !addr.is_multiple_of(4096) {
+                            self.violations.push(SpiViolation::UnalignedErase {
+                                addr,
+                                size: 4096,
+                                granularity: 4096,
+                            });
+                        }
+                        if self.check_write_bounds(addr & !0xfff, 4096) {
+                            self.stats.erases_4k += 1;
+                            self.flash.erase_raw(addr, 4096);
+                        }
+                    }
+                }
+                self.flash.set_wel(false);
+            }
+            // 64 KiB Block Erase (3B or 4B)
+            0xd8 | 0xdc => {
+                let (addr, hdr) = self.addr_from_fifo(cmd == 0xdc);
+                if tx >= hdr {
+                    if self.config.require_wren && !self.flash.wel() {
+                        self.violations
+                            .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                    } else {
+                        if !addr.is_multiple_of(65536) {
+                            self.violations.push(SpiViolation::UnalignedErase {
+                                addr,
+                                size: 65536,
+                                granularity: 65536,
+                            });
+                        }
+                        if self.check_write_bounds(addr & !0xffff, 65536) {
+                            self.stats.erases_64k += 1;
+                            self.flash.erase_raw(addr, 65536);
+                        }
+                    }
+                }
+                self.flash.set_wel(false);
+            }
+            _ => {}
+        }
+
+        let complete_at_ns = self.clock.now().saturating_add(self.config.cycle_delay_ns);
+        self.pending = Some(PendingAmdCmd {
+            complete_at_ns,
+            rx_offset: 0x80 + tx,
+            rx_data,
+        });
+        if self.config.cycle_delay_ns == 0 {
+            self.poll_pending();
+        }
+    }
+
+    fn rom_range2_reg(&self) -> u32 {
+        if self.config.rom_range2_len == 0 || self.config.rom_range2_base == 0 {
+            return 0;
+        }
+        let start = self.config.rom_range2_base;
+        let end = start.saturating_add(self.config.rom_range2_len.saturating_sub(1));
+        ((start >> 16) & 0xffff) | (end & 0xffff_0000)
+    }
+}
+
+/// Shared handle to an AMD FCH SPI100 controller implementing [`MmioPeripheral`].
+#[derive(Clone)]
+pub struct AmdSpi100Controller {
+    state: Rc<RefCell<AmdSpi100State>>,
+}
+
+impl AmdSpi100Controller {
+    pub fn new(config: AmdSpi100Config, flash: NorFlash, clock: Clock) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(AmdSpi100State::new(config, flash, clock))),
+        }
+    }
+
+    pub fn mmio_window(&self) -> (u64, u64) {
+        (
+            u64::from(self.state.borrow().config.spibar_addr & !0xff),
+            AMD_SPI100_MMIO_LEN,
+        )
+    }
+
+    pub fn stats(&self) -> AmdSpi100Stats {
+        self.state.borrow().stats
+    }
+
+    pub fn tick(&self) {
+        self.state.borrow_mut().poll_pending();
+    }
+
+    pub fn next_event_ns(&self) -> Option<u64> {
+        self.state
+            .borrow()
+            .pending
+            .as_ref()
+            .map(|p| p.complete_at_ns)
+    }
+
+    pub fn take_violations(&self) -> Vec<SpiViolation> {
+        std::mem::take(&mut self.state.borrow_mut().violations)
+    }
+
+    /// Handles PCI config reads for AMD FCH SMBus (`00:14.0` `1022:790b`) and LPC (`00:14.3` `1022:790e`).
+    pub fn pci_read(&self, bdf: Bdf, reg: u64, width: Width) -> Option<u64> {
+        let s = self.state.borrow();
+        let is_smbus = bdf == Bdf::new(0, 0x14, 0);
+        let is_lpc = bdf == Bdf::new(0, 0x14, 3);
+        if !is_smbus && !is_lpc {
+            return None;
+        }
+        let spibar_reg = (s.config.spibar_addr & !0xff) | (1 << 1); // SpiRomEnable = 1
+        let rom_range2 = s.rom_range2_reg();
+        let mut out = 0u64;
+        for i in 0..width.bytes() as usize {
+            let off = reg as usize + i;
+            let b = if is_smbus {
+                match off {
+                    0x00 => 0x22,
+                    0x01 => 0x10,
+                    0x02 => 0x0b, // 0x790b FCH SMBus
+                    0x03 => 0x79,
+                    0x08 => s.config.smbus_rev,
+                    0x0a => 0x05,
+                    0x0b => 0x0c, // SMBus controller
+                    0x0e => 0x80, // multi-function
+                    _ => 0,
+                }
+            } else {
+                match off {
+                    0x00 => 0x22,
+                    0x01 => 0x10,
+                    0x02 => 0x0e, // 0x790e FCH LPC
+                    0x03 => 0x79,
+                    0x08 => 0x51,
+                    0x0a => 0x01,
+                    0x0b => 0x06, // ISA/LPC bridge
+                    0x0e => 0x80,
+                    0x6c..=0x6f => (rom_range2 >> ((off - 0x6c) * 8)) as u8,
+                    0xa0..=0xa3 => (spibar_reg >> ((off - 0xa0) * 8)) as u8,
+                    _ => 0,
+                }
+            };
+            out |= u64::from(b) << (i * 8);
+        }
+        Some(out)
+    }
+}
+
+impl Device for AmdSpi100Controller {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut s = self.state.borrow_mut();
+        s.poll_pending();
+        let mut val = 0u64;
+        for i in 0..width.bytes() as usize {
+            let off = offset as usize + i;
+            let b = s.regs.get(off).copied().unwrap_or(0);
+            val |= u64::from(b) << (i * 8);
+        }
+        val
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let mut s = self.state.borrow_mut();
+        s.poll_pending();
+        let mut trigger = false;
+        for i in 0..width.bytes() as usize {
+            let off = offset as usize + i;
+            let b = ((value >> (i * 8)) & 0xff) as u8;
+            if off < s.regs.len() {
+                if off == 0x02 {
+                    // ILLEGAL_ACCESS (bit 5 of byte 2) is W1C.
+                    s.regs[0x02] &= !(b & (1 << 5));
+                } else {
+                    s.regs[off] = b;
+                    if off == 0x47 && (b & 0x80) != 0 {
+                        trigger = true;
+                    }
+                }
+            }
+        }
+        if trigger {
+            s.execute();
+        }
+    }
+}
+
+impl MmioPeripheral for AmdSpi100Controller {
+    fn label(&self) -> &'static str {
+        "amd_spi100"
+    }
+
+    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+        AmdSpi100Controller::tick(self);
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        AmdSpi100Controller::next_event_ns(self)
+    }
+
+    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
+        AmdSpi100Controller::take_violations(self)
+            .into_iter()
+            .map(|v| Box::new(v) as Box<dyn DeviceViolation>)
+            .collect()
+    }
+}

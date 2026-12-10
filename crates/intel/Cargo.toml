@@ -9,6 +9,7 @@ femu-bus.workspace = true
 femu-pc.workspace = true
 femu-pci.workspace = true
 femu-smbus.workspace = true
+femu-spi.workspace = true
 tock-registers.workspace = true
 
 [lints]
