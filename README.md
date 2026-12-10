@@ -11,11 +11,12 @@ than speed.
 ## Running
 
 ```
-cargo run --release -- <flash image> [--trace <file> | --no-trace] [--spd 0x50=<file>] [--disk <file>] [--cmos <file>] [--max-instructions <n>] [--instructions] [--routes]
+cargo run --release -- <flash image> [--machine <x60|x61|x220>] [--trace <file> | --no-trace] [--spd 0x50=<file>] [--disk <file>] [--cmos <file>] [--max-instructions <n>] [--instructions] [--routes]
 ```
 
-The machine is a ThinkPad X60 (945GM, ICH7-M, Yonah). The image is its flash
-part. Every access that reaches a device is logged with the register it hit;
+The machine is a ThinkPad X60 (945GM, ICH7-M, Yonah) by default; `--machine`
+picks an X61 (GM965, ICH8-M, Merom) or an X220 (Sandy Bridge i5-2540M, QM67).
+The image is its flash part. Every access that reaches a device is logged with the register it hit;
 an access nothing decodes is logged too and answered as an undriven bus would
 (all ones on a read). What firmware prints on the serial port goes to stderr.
 
@@ -76,6 +77,18 @@ INIT, start-up and SMI delivery, and the interrupt request to the boot
 processor. A board picks the chipset, the processor and what is
 plugged in (`crates/femu/src/x60.rs`).
 
+### Sandy Bridge memory training
+
+coreboot trains DDR3 on every X220 boot (native raminit), so the DRAM
+controller cannot just accept writes. `snb_dram.rs` runs the IOSAV command
+sequences firmware submits and answers them from a `Calibration`: the true
+receive-enable, read DQS, write DQS/DQ and command timings of each lane and
+rank. Receive enable, write leveling, read and write eye scans, and command
+training are then decided against those timings, so training converges on
+the calibrated values. The X220 board uses the values trained on a real
+X220 (`crates/femu/src/x220.rs`). Pass `--spd 0x50=… --spd 0x51=…` with
+the DIMMs' SPD images.
+
 ## Layout
 
 - `crates/bus`: `Device`, `Reg`, `Latch`, `Line`, `Clock`, RAM and ROM.
@@ -88,8 +101,12 @@ plugged in (`crates/femu/src/x60.rs`).
   and ACPI `_PRT` verification.
 - `crates/pci`: configuration header, BAR sizing, generic function, mechanism #1.
 - `crates/smbus`: the bus at protocol level and a serial EEPROM.
-- `crates/intel`: 945GM/ICH7 decode, GMA950 display/GMBUS EDID, the ICH SMBus host, Yonah.
-- `crates/femu`: the X60 board and the command line.
+- `crates/intel`: 945GM and GM965 with ICH7/ICH8, GMA950 display/GMBUS EDID,
+  the ICH SMBus host, Yonah and Merom; Sandy Bridge (`sandybridge.rs`) with a
+  6-series PCH (`bd82x6x.rs`: ME interface, HPET), its DRAM controller with a
+  memory-training model (`snb_dram.rs`), graphics MMIO (`snb_igd.rs`) and the
+  i5-2540M (`model_206ax.rs`).
+- `crates/femu`: the X60, X61 and X220 boards and the command line.
 
 ## The x86 interpreter
 
