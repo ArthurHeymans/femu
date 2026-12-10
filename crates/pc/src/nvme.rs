@@ -1,24 +1,33 @@
-//! Minimal PCIe NVMe 1.4 controller model for UEFI boot firmware.
+//! PCIe NVMe 1.4/2.0 controller model for UEFI boot firmware and Linux bring-up.
 //!
 //! Supports Admin queues (Identify Controller/Namespace/NSList, Create/Delete
 //! I/O SQ/CQ, Set/Get Features, Get Log Page) and NVM I/O queues (Read, Write,
 //! Flush) with PRP1, PRP2, and single-level PRP lists.
 //!
-//! Doorbell writes set a pending flag; the chipset calls [`Nvme::process`]
-//! with mutable access to guest [`Ram`] to perform DMA and post completions.
+//! Default construction via [`Nvme::new`] preserves instant, lenient semantics
+//! for fast Linux/firmware boots. [`Nvme::with_config`] enables opt-in strict
+//! spec validation, virtual-time `CSTS.RDY`/`CSTS.SHST` transitions,
+//! multi-namespace geometries (including 4 KiB LBA and sparse NSIDs), and
+//! real-world Linux `NVME_QUIRK_*` personalities.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use femu_bus::{
-    Device, DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma, Ram, Width,
+    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma, Ram, Width,
 };
-use femu_pci::{Identity, PcieFunction};
+use femu_pci::{
+    Bdf, CMD_MEM_ENABLE, DeviceViolation, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
+    PcieFunction, QuiesceIssue,
+};
 
 /// NVMe controller MMIO BAR0 size (16 KiB).
 pub const BAR0_SIZE: u32 = 0x4000;
 
-/// Sector size in bytes (512 bytes, `2^9`).
-const SECTOR_SIZE: usize = 512;
+/// Default sector size in bytes (512 bytes, `2^9`).
+const DEFAULT_LBA_SHIFT: u8 = 9;
+const DEFAULT_SECTOR_SIZE: usize = 1 << DEFAULT_LBA_SHIFT;
 
 // NVMe controller register offsets.
 const REG_CAP_LO: u64 = 0x00;
@@ -33,6 +42,7 @@ const REG_ASQ_LO: u64 = 0x28;
 const REG_ASQ_HI: u64 = 0x2c;
 const REG_ACQ_LO: u64 = 0x30;
 const REG_ACQ_HI: u64 = 0x34;
+const REG_CRTO: u64 = 0x68;
 
 // Admin opcodes.
 const ADMIN_DELETE_SQ: u8 = 0x00;
@@ -51,10 +61,367 @@ const NVM_FLUSH: u8 = 0x00;
 const NVM_WRITE: u8 = 0x01;
 const NVM_READ: u8 = 0x02;
 
+// NVMe CQE Status Field encodings (bits 31:17 of DW3, shifted down by 17).
+// Bits 7:0 = SC, bits 10:8 = SCT, bit 14 = DNR.
+const STATUS_SUCCESS: u16 = 0x0000;
+const STATUS_INVALID_FIELD: u16 = 0x0002;
+const STATUS_DATA_TRANSFER_ERROR: u16 = 0x0004;
+const STATUS_INTERNAL_ERROR: u16 = 0x0006;
+const STATUS_INVALID_NAMESPACE: u16 = 0x000b;
+const STATUS_LBA_OUT_OF_RANGE: u16 = 0x0080;
+const STATUS_INVALID_QUEUE_ID: u16 = 0x0101;
+const STATUS_INVALID_QUEUE_SIZE: u16 = 0x0102;
+const STATUS_INVALID_QUEUE_DELETION: u16 = 0x010c;
+const STATUS_UNRECOVERED_READ_RETRYABLE: u16 = (2 << 8) | 0x81;
+const STATUS_UNRECOVERED_READ_DNR: u16 = (1 << 14) | (2 << 8) | 0x81;
+
+/// Which doorbell register was rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doorbell {
+    Sq,
+    Cq,
+}
+
+impl fmt::Display for Doorbell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sq => f.write_str("SQ"),
+            Self::Cq => f.write_str("CQ"),
+        }
+    }
+}
+
+/// An NVMe specification or DMA contract violation observed during emulation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NvmeViolation {
+    Dma(DmaViolation),
+    /// ASQ or ACQ written with width other than 32-bit DWORD when strict split-writes are required.
+    Non32BitQueueBaseWrite {
+        reg: &'static str,
+        width: Width,
+    },
+    /// Controller enabled without writing both low and high 32-bit halves of ASQ or ACQ.
+    PartialQueueBaseWrite {
+        reg: &'static str,
+    },
+    /// High DWORD of ASQ or ACQ written before its low DWORD.
+    QueueBaseWriteOrder {
+        reg: &'static str,
+    },
+    /// ASQ or ACQ base address is not 4 KiB page-aligned.
+    QueueBaseUnaligned {
+        reg: &'static str,
+        value: u64,
+    },
+    /// AQA, ASQ, or ACQ written while `CC.EN == 1` or `CSTS.RDY == 1`.
+    RegisterWriteWhileEnabled {
+        reg: &'static str,
+    },
+    /// Doorbell rung while controller is not genuinely ready.
+    DoorbellWhileNotReady {
+        qid: u16,
+        kind: Doorbell,
+    },
+    /// Doorbell value >= queue size.
+    DoorbellOutOfRange {
+        qid: u16,
+        kind: Doorbell,
+        value: u16,
+        queue_size: u16,
+    },
+    /// Doorbell rung for a non-existent queue.
+    DoorbellInvalidQueue {
+        qid: u16,
+        kind: Doorbell,
+    },
+    /// PRP2, PRP-list entry, or queue creation PRP1 is not properly aligned.
+    PrpUnaligned {
+        label: &'static str,
+        addr: u64,
+    },
+    /// Required PRP address is zero.
+    PrpZeroAddress {
+        label: &'static str,
+    },
+    /// Transfer size exceeds controller `MDTS`.
+    MdtsExceeded {
+        transfer_bytes: usize,
+        max_bytes: usize,
+    },
+    /// `CC.EN=1` programmed with unsupported `IOSQES` or `IOCQES`.
+    InvalidIoQueueEntrySize {
+        iosqes: u8,
+        iocqes: u8,
+    },
+    /// Attempted to delete an I/O CQ while an I/O SQ still references it.
+    DeleteCqWithActiveSq {
+        cqid: u16,
+        sqid: u16,
+    },
+}
+
+impl fmt::Display for NvmeViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dma(v) => write!(f, "{v}"),
+            Self::Non32BitQueueBaseWrite { reg, width } => {
+                write!(f, "NVMe {reg} written with non-32-bit width {width:?}")
+            }
+            Self::PartialQueueBaseWrite { reg } => {
+                write!(f, "NVMe {reg} partially written before CC.EN=1")
+            }
+            Self::QueueBaseWriteOrder { reg } => {
+                write!(f, "NVMe {reg} high DWORD written before low DWORD")
+            }
+            Self::QueueBaseUnaligned { reg, value } => {
+                write!(f, "NVMe {reg} base {value:#x} is not 4 KiB aligned")
+            }
+            Self::RegisterWriteWhileEnabled { reg } => {
+                write!(f, "NVMe {reg} written while controller enabled/ready")
+            }
+            Self::DoorbellWhileNotReady { qid, kind } => {
+                write!(
+                    f,
+                    "NVMe {kind} doorbell qid={qid} rung while controller not ready"
+                )
+            }
+            Self::DoorbellOutOfRange {
+                qid,
+                kind,
+                value,
+                queue_size,
+            } => write!(
+                f,
+                "NVMe {kind} doorbell qid={qid} value {value} >= queue size {queue_size}"
+            ),
+            Self::DoorbellInvalidQueue { qid, kind } => {
+                write!(f, "NVMe {kind} doorbell rung for non-existent qid={qid}")
+            }
+            Self::PrpUnaligned { label, addr } => {
+                write!(f, "NVMe misaligned PRP ({label}): {addr:#x}")
+            }
+            Self::PrpZeroAddress { label } => {
+                write!(f, "NVMe zero PRP address ({label})")
+            }
+            Self::MdtsExceeded {
+                transfer_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "NVMe transfer {transfer_bytes} bytes exceeds MDTS limit {max_bytes} bytes"
+            ),
+            Self::InvalidIoQueueEntrySize { iosqes, iocqes } => write!(
+                f,
+                "NVMe CC.EN=1 with invalid IOSQES={iosqes} IOCQES={iocqes}"
+            ),
+            Self::DeleteCqWithActiveSq { cqid, sqid } => write!(
+                f,
+                "NVMe Delete CQ {cqid} attempted while SQ {sqid} is still bound"
+            ),
+        }
+    }
+}
+
+impl DeviceViolation for NvmeViolation {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Configuration for one NVMe namespace.
+#[derive(Clone, Debug)]
+pub struct NvmeNamespaceConfig {
+    /// 1-based Namespace ID (sparse IDs such as NSID 2 without NSID 1 are supported).
+    pub nsid: u32,
+    /// Backing storage bytes (automatically padded to a multiple of the active LBA size).
+    pub disk: Vec<u8>,
+    /// Active LBA size exponent (`9` = 512 B, `12` = 4096 B).
+    pub lba_shift: u8,
+    /// Whether the namespace is active (inactive namespaces are omitted from CNS 0x02).
+    pub active: bool,
+    /// Optional LBA format table `(lbads_shift, metadata_bytes)`; if empty, uses `[(lba_shift, 0)]`.
+    pub lba_formats: Vec<(u8, u16)>,
+    /// Index into `lba_formats` reported in `FLBAS`.
+    pub flbas_index: u8,
+}
+
+impl NvmeNamespaceConfig {
+    /// Active 512-byte-sector namespace.
+    pub fn new_512(nsid: u32, disk: Vec<u8>) -> Self {
+        Self {
+            nsid,
+            disk,
+            lba_shift: 9,
+            active: true,
+            lba_formats: vec![(9, 0)],
+            flbas_index: 0,
+        }
+    }
+
+    /// Active 4 KiB-sector namespace (advertising LBAF0=512 B, LBAF1=4096 B with FLBAS=1).
+    pub fn new_4k(nsid: u32, disk: Vec<u8>) -> Self {
+        Self {
+            nsid,
+            disk,
+            lba_shift: 12,
+            active: true,
+            lba_formats: vec![(9, 0), (12, 0)],
+            flbas_index: 1,
+        }
+    }
+
+    /// Inactive namespace slot (counts toward `NN`, omitted from active list CNS `0x02`).
+    pub fn inactive(nsid: u32) -> Self {
+        Self {
+            nsid,
+            disk: Vec::new(),
+            lba_shift: 9,
+            active: false,
+            lba_formats: vec![(9, 0)],
+            flbas_index: 0,
+        }
+    }
+}
+
+/// Command error / quirk fault-injection settings.
+#[derive(Clone, Debug, Default)]
+pub struct NvmeFaultConfig {
+    /// Number of initial NVM Read commands that fail with retryable Media Error (`DNR=0`, `SCT=2`, `SC=0x81`).
+    pub retryable_media_errors: u32,
+    /// If set, NVM Read commands targeting this NSID always fail with `DNR=1` Media Error.
+    pub dnr_media_error_nsid: Option<u32>,
+    /// Reject Identify CNS `0x02` (Active NSID List) with Invalid Field (`NVME_QUIRK_IDENTIFY_CNS` / NVMe 1.0).
+    pub fail_identify_cns02: bool,
+    /// Number of initial NVM I/O commands that return transient Internal Error (`DNR=0`, `SCT=0`, `SC=0x06`).
+    pub transient_io_errors: u32,
+}
+
+/// Configuration & quirk personality for [`Nvme::with_config`].
+#[derive(Clone, Debug)]
+pub struct NvmeConfig {
+    pub vendor: u16,
+    pub device: u16,
+    pub version: u32,
+    pub model: String,
+    pub serial: String,
+    pub firmware: String,
+    /// Zero-based `CAP.MQES` (default `255` = 256 entries; `1` models `NVME_QUIRK_QDEPTH_ONE`).
+    pub mqes: u16,
+    /// `CAP.DSTRD` doorbell stride exponent (`4 << dstrd` bytes).
+    pub dstrd: u8,
+    /// `CAP.TO` controller ready timeout in 500 ms units.
+    pub cap_to: u8,
+    /// Optional NVMe 2.0 `CRTO.CRWMT` (in 500 ms units). `Some(0)` models buggy drives reporting `CRTO=0`.
+    pub crto_crwmt: Option<u16>,
+    /// Identify Controller `MDTS` (`0` = unlimited, otherwise `2^mdts * 4 KiB`).
+    pub mdts: u8,
+    /// DMA bus addressing policy (`BIT64` or `BIT32`).
+    pub dma_config: DmaConfig,
+    /// Enforce 32-bit ordered low-then-high writes to `ASQ` and `ACQ`.
+    pub strict_32bit_queue_base: bool,
+    /// Enforce strict PRP1/PRP2/PRP-list alignment, non-zero pointers, and `MDTS`.
+    pub strict_prp: bool,
+    /// Enforce controller lifecycle rules (no config writes while enabled, valid IOSQES/IOCQES, CQ delete order).
+    pub strict_lifecycle: bool,
+    /// Virtual-time delay from `CC.EN=1` until `CSTS.RDY=1` (honoring `CAP.TO`/`CRTO`).
+    pub enable_delay_ns: u64,
+    /// Virtual-time delay from `CC.EN=0` until `CSTS.RDY=0`.
+    pub disable_delay_ns: u64,
+    /// Virtual-time delay from `CC.SHN=1/2` until `CSTS.SHST=2`.
+    pub shutdown_delay_ns: u64,
+    /// Require clean `CC.SHN` -> `CSTS.SHST=2` shutdown in [`Nvme::check_quiesced`].
+    pub require_clean_shutdown: bool,
+    /// Command error injection settings.
+    pub faults: NvmeFaultConfig,
+}
+
+impl Default for NvmeConfig {
+    fn default() -> Self {
+        Self {
+            vendor: 0x144d,
+            device: 0xa808,
+            version: 0x0001_0400,
+            model: "FEMU NVMe SSD".to_owned(),
+            serial: "FEMU-NVME-0001".to_owned(),
+            firmware: "1.0".to_owned(),
+            mqes: 255,
+            dstrd: 0,
+            cap_to: 0x14,
+            crto_crwmt: None,
+            mdts: 5,
+            dma_config: DmaConfig::BIT64,
+            strict_32bit_queue_base: false,
+            strict_prp: false,
+            strict_lifecycle: false,
+            enable_delay_ns: 0,
+            disable_delay_ns: 0,
+            shutdown_delay_ns: 0,
+            require_clean_shutdown: false,
+            faults: NvmeFaultConfig::default(),
+        }
+    }
+}
+
+impl NvmeConfig {
+    /// Strict spec-enforcing NVMe 1.4 configuration.
+    ///
+    /// Note: `strict_32bit_queue_base` stays `false` by default because the NVMe
+    /// specification permits 64-bit and high-first DWORD writes to `ASQ`/`ACQ`;
+    /// enable it explicitly to test controllers with a split low-first quirk.
+    pub fn strict() -> Self {
+        Self {
+            strict_32bit_queue_base: false,
+            strict_prp: true,
+            strict_lifecycle: true,
+            require_clean_shutdown: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NamespaceState {
+    disk: Vec<u8>,
+    lba_shift: u8,
+    active: bool,
+    lba_formats: Vec<(u8, u16)>,
+    flbas_index: u8,
+}
+
+impl NamespaceState {
+    fn from_config(mut cfg: NvmeNamespaceConfig) -> Self {
+        let block_size = 1usize << cfg.lba_shift;
+        if cfg.active {
+            if cfg.disk.is_empty() {
+                cfg.disk.resize(block_size * 256, 0);
+            } else if !cfg.disk.len().is_multiple_of(block_size) {
+                let rem = block_size - (cfg.disk.len() % block_size);
+                cfg.disk.resize(cfg.disk.len() + rem, 0);
+            }
+        }
+        let lba_formats = if cfg.lba_formats.is_empty() {
+            vec![(cfg.lba_shift, 0)]
+        } else {
+            cfg.lba_formats
+        };
+        Self {
+            disk: cfg.disk,
+            lba_shift: cfg.lba_shift,
+            active: cfg.active,
+            lba_formats,
+            flbas_index: cfg.flbas_index,
+        }
+    }
+
+    fn block_size(&self) -> usize {
+        1usize << self.lba_shift
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SubQueue {
     base: u64,
-    size: u16, // number of entries (1-based)
+    size: u16,
     head: u16,
     tail: u16,
     cqid: u16,
@@ -63,7 +430,7 @@ struct SubQueue {
 #[derive(Clone, Debug)]
 struct CompQueue {
     base: u64,
-    size: u16, // number of entries (1-based)
+    size: u16,
     head: u16,
     tail: u16,
     phase: bool,
@@ -78,69 +445,179 @@ struct Cqe {
     status: u16,
 }
 
-/// NVMe controller state + PCIe configuration space + backing disk image.
+/// Ordered 32-bit low-then-high write state for `ASQ` and `ACQ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QBase {
+    Unset,
+    LoOnly(u32),
+    Ready(u64),
+}
+
+impl QBase {
+    const fn addr(self) -> u64 {
+        match self {
+            Self::Unset => 0,
+            Self::LoOnly(lo) => lo as u64,
+            Self::Ready(addr) => addr,
+        }
+    }
+
+    fn write_lo(&mut self, lo: u32) {
+        *self = Self::LoOnly(lo);
+    }
+
+    fn write_hi(
+        &mut self,
+        hi: u32,
+        reg: &'static str,
+        strict: bool,
+        violations: &mut Vec<NvmeViolation>,
+    ) {
+        match *self {
+            Self::Unset => {
+                if strict {
+                    violations.push(NvmeViolation::QueueBaseWriteOrder { reg });
+                }
+                *self = Self::Ready(u64::from(hi) << 32);
+            }
+            Self::LoOnly(lo) => {
+                *self = Self::Ready(u64::from(lo) | (u64::from(hi) << 32));
+            }
+            Self::Ready(prev) => {
+                *self = Self::Ready((prev & 0xffff_ffff) | (u64::from(hi) << 32));
+            }
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        *self = Self::Ready(value);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownKind {
+    Clean,
+    Unclean,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtrlState {
+    /// Never enabled since reset.
+    Reset,
+    /// `CC.EN=1` written, waiting for `CSTS.RDY=1`.
+    Enabling { ready_at_ns: u64 },
+    /// `CSTS.RDY=1`, accepting admin and I/O commands.
+    Ready,
+    /// `CC.SHN=1/2` written, waiting for `CSTS.SHST=2`.
+    ShuttingDown { complete_at_ns: u64 },
+    /// `CSTS.SHST=2` reached; awaiting `CC.EN=0` disable.
+    ShutdownComplete,
+    /// `CC.EN=0` written, waiting for `CSTS.RDY=0`.
+    Disabling {
+        disabled_at_ns: u64,
+        shutdown: ShutdownKind,
+    },
+    /// Disabled after clean `CC.SHN -> CSTS.SHST=2`.
+    DisabledClean,
+    /// Disabled after being enabled without completing `CC.SHN`.
+    DisabledUnclean,
+}
+
+/// NVMe controller state + PCIe configuration space + backing namespaces.
 pub struct Nvme {
     pub pci: PcieFunction,
-    disk: Vec<u8>,
+    config: NvmeConfig,
+    clock: Option<Clock>,
+    namespaces: BTreeMap<u32, NamespaceState>,
     intms: u32,
     cc: u32,
     csts: u32,
     aqa: u32,
-    asq: u64,
-    acq: u64,
+    asq: QBase,
+    acq: QBase,
+    state: CtrlState,
     sqs: BTreeMap<u16, SubQueue>,
     cqs: BTreeMap<u16, CompQueue>,
     pending: bool,
     pub reads: u64,
     pub writes: u64,
+    pub retries_injected: u64,
+    pub dnr_errors_injected: u64,
     dma: DmaBus,
+    violations: Vec<NvmeViolation>,
 }
 
 impl Nvme {
-    /// Creates a new NVMe controller backed by `disk` (padded to a 512-byte multiple).
+    /// Creates a new default NVMe controller backed by a single 512-byte-sector
+    /// namespace (NSID 1), padded to a 512-byte multiple.
     pub fn new(mut disk: Vec<u8>) -> Self {
         if disk.is_empty() {
-            disk.resize(SECTOR_SIZE * 2048, 0);
-        } else if !disk.len().is_multiple_of(SECTOR_SIZE) {
-            let rem = SECTOR_SIZE - (disk.len() % SECTOR_SIZE);
+            disk.resize(DEFAULT_SECTOR_SIZE * 2048, 0);
+        } else if !disk.len().is_multiple_of(DEFAULT_SECTOR_SIZE) {
+            let rem = DEFAULT_SECTOR_SIZE - (disk.len() % DEFAULT_SECTOR_SIZE);
             disk.resize(disk.len() + rem, 0);
         }
+        Self::with_config(
+            NvmeConfig::default(),
+            vec![NvmeNamespaceConfig::new_512(1, disk)],
+            None,
+        )
+    }
+
+    /// Creates an NVMe controller with custom configuration, namespaces, and optional virtual clock.
+    pub fn with_config(
+        config: NvmeConfig,
+        namespaces: Vec<NvmeNamespaceConfig>,
+        clock: Option<Clock>,
+    ) -> Self {
         let mut pci = PcieFunction::new(Identity {
-            vendor: 0x144d, // Samsung
-            device: 0xa808, // NVMe SSD Controller
+            vendor: config.vendor,
+            device: config.device,
             revision: 0x00,
-            class: 0x01_08_02, // Mass Storage / Non-Volatile Memory / NVM Express
+            class: 0x01_08_02,
             header_type: 0x00,
         });
-        // BAR0/BAR1: 16 KiB 64-bit non-prefetchable MMIO; BAR2..BAR5 unimplemented.
         pci.header.set_mmio64_bar(0, BAR0_SIZE, false);
         for i in 2..6 {
             pci.header.set_unused_bar(i);
         }
-        // Subsystem vendor/device ID.
-        pci.header.write(0x2c, Width::B4, 0xa808_144d);
+        let subsys = u32::from(config.vendor) | (u32::from(config.device) << 16);
+        pci.header.write(0x2c, Width::B4, u64::from(subsys));
+
+        let mut ns_map = BTreeMap::new();
+        for ns in namespaces {
+            ns_map.insert(ns.nsid, NamespaceState::from_config(ns));
+        }
+
+        let dma = DmaBus::new(config.dma_config);
         Self {
             pci,
-            disk,
+            config,
+            clock,
+            namespaces: ns_map,
             intms: 0,
             cc: 0,
             csts: 0,
             aqa: 0,
-            asq: 0,
-            acq: 0,
+            asq: QBase::Unset,
+            acq: QBase::Unset,
+            state: CtrlState::Reset,
             sqs: BTreeMap::new(),
             cqs: BTreeMap::new(),
             pending: false,
             reads: 0,
             writes: 0,
-            dma: DmaBus::new(DmaConfig::BIT64),
+            retries_injected: 0,
+            dnr_errors_injected: 0,
+            dma,
+            violations: Vec::new(),
         }
     }
 
     /// Returns the enabled BAR0 MMIO base address, if Memory Space Enable (bit 1) is set.
     pub fn bar0(&self) -> Option<u64> {
         let cmd = self.pci.header.command.get();
-        if cmd & 0x2 == 0 {
+        if cmd & CMD_MEM_ENABLE == 0 {
             return None;
         }
         let lo = u64::from(self.pci.header.bar[0].get() & !0xf);
@@ -156,35 +633,152 @@ impl Nvme {
         self.pending
     }
 
+    /// Returns a copy of NSID 1's backing disk bytes (or empty if NSID 1 does not exist).
     pub fn disk_bytes(&self) -> Vec<u8> {
-        self.disk.clone()
+        self.namespaces
+            .get(&1)
+            .map(|ns| ns.disk.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns a copy of the given namespace's backing disk bytes.
+    pub fn namespace_bytes(&self, nsid: u32) -> Option<Vec<u8>> {
+        self.namespaces.get(&nsid).map(|ns| ns.disk.clone())
     }
 
     pub fn dma_violations(&self) -> &[DmaViolation] {
         self.dma.violations()
     }
 
-    const MAX_QUEUE_ENTRIES: u16 = 256;
+    /// Drains all controller and DMA violations recorded so far.
+    pub fn take_violations(&mut self) -> Vec<NvmeViolation> {
+        let mut out = std::mem::take(&mut self.violations);
+        out.extend(
+            self.dma
+                .take_violations()
+                .into_iter()
+                .map(NvmeViolation::Dma),
+        );
+        out
+    }
+
+    /// Arms or disarms the post-handoff DMA trap on this controller's [`DmaBus`].
+    pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
+        self.dma.set_quiesced(quiesced);
+    }
+
+    /// Verifies that the controller is completely quiesced for OS handoff.
+    pub fn check_quiesced(&mut self) -> Result<(), Vec<String>> {
+        self.tick_clock();
+        let mut errs = Vec::new();
+        if self.cc & 1 != 0 {
+            errs.push(format!("CC.EN still set (CC={:#x})", self.cc));
+        }
+        if self.csts & 1 != 0 {
+            errs.push(format!("CSTS.RDY still set (CSTS={:#x})", self.csts));
+        }
+        if self.pci.header.command.get() & 0x04 != 0 {
+            errs.push(format!(
+                "PCI Bus Master Enable still set (CMD={:#x})",
+                self.pci.header.command.get()
+            ));
+        }
+        if self.pending {
+            errs.push("controller still has pending submission queue work".to_owned());
+        }
+        if self.config.require_clean_shutdown && self.state == CtrlState::DisabledUnclean {
+            errs.push(
+                "controller was disabled without completing CC.SHN -> CSTS.SHST=2 shutdown"
+                    .to_owned(),
+            );
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// Earliest virtual timestamp (ns) at which a controller state transition completes.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        match self.state {
+            CtrlState::Enabling { ready_at_ns } => Some(ready_at_ns),
+            CtrlState::ShuttingDown { complete_at_ns } => Some(complete_at_ns),
+            CtrlState::Disabling { disabled_at_ns, .. } => Some(disabled_at_ns),
+            CtrlState::Reset
+            | CtrlState::Ready
+            | CtrlState::ShutdownComplete
+            | CtrlState::DisabledClean
+            | CtrlState::DisabledUnclean => None,
+        }
+    }
+
+    /// Advances any virtual-time state transitions (enable, shutdown, disable).
+    pub fn tick_clock(&mut self) {
+        let Some(now) = self.clock.as_ref().map(Clock::now) else {
+            return;
+        };
+        match self.state {
+            CtrlState::Enabling { ready_at_ns } => {
+                if now >= ready_at_ns {
+                    self.finish_enable();
+                }
+            }
+            CtrlState::ShuttingDown { complete_at_ns } => {
+                if now >= complete_at_ns {
+                    self.state = CtrlState::ShutdownComplete;
+                    self.csts = (self.csts & !0x0c) | (2 << 2);
+                }
+            }
+            CtrlState::Disabling {
+                disabled_at_ns,
+                shutdown,
+            } => {
+                if now >= disabled_at_ns {
+                    self.state = match shutdown {
+                        ShutdownKind::Clean => CtrlState::DisabledClean,
+                        ShutdownKind::Unclean => CtrlState::DisabledUnclean,
+                    };
+                    self.csts = 0;
+                    self.reset_queues();
+                }
+            }
+            CtrlState::Reset
+            | CtrlState::Ready
+            | CtrlState::ShutdownComplete
+            | CtrlState::DisabledClean
+            | CtrlState::DisabledUnclean => {}
+        }
+    }
+
     const MAX_COMMANDS_PER_TICK: usize = 64;
 
+    fn max_queue_entries(&self) -> u16 {
+        self.config.mqes.saturating_add(1).max(2)
+    }
+
     fn cap(&self) -> u64 {
-        // MQES=255 (256 entries), CQR=1, TO=20 (10s), DSTRD=0, CSS=1 (NVM), MPSMIN=0, MPSMAX=0
-        0x00ff | (1u64 << 16) | (0x14u64 << 24) | (1u64 << 37)
+        let mut cap = u64::from(self.config.mqes)
+            | (1u64 << 16)
+            | (u64::from(self.config.cap_to) << 24)
+            | (u64::from(self.config.dstrd & 0x0f) << 32)
+            | (1u64 << 37);
+        if self.config.crto_crwmt.is_some() {
+            cap |= 1u64 << 59;
+        }
+        cap
     }
 
     fn reset_queues(&mut self) {
         self.sqs.clear();
         self.cqs.clear();
         self.pending = false;
+        // NVMe Controller Reset (CC.EN 1->0) preserves AQA, ASQ, and ACQ.
     }
 
-    fn enable_controller(&mut self) {
+    fn finish_enable(&mut self) {
         let asqs = (((self.aqa & 0x0fff) as u16) + 1).max(2);
         let acqs = ((((self.aqa >> 16) & 0x0fff) as u16) + 1).max(2);
         self.sqs.insert(
             0,
             SubQueue {
-                base: self.asq & !0xfff,
+                base: self.asq.addr() & !0xfff,
                 size: asqs,
                 head: 0,
                 tail: 0,
@@ -194,14 +788,99 @@ impl Nvme {
         self.cqs.insert(
             0,
             CompQueue {
-                base: self.acq & !0xfff,
+                base: self.acq.addr() & !0xfff,
                 size: acqs,
                 head: 0,
                 tail: 0,
                 phase: true,
             },
         );
-        self.csts = 1; // RDY = 1
+        self.state = CtrlState::Ready;
+        self.csts = 1;
+    }
+
+    fn begin_enable(&mut self) {
+        if self.config.strict_32bit_queue_base {
+            if !matches!(self.asq, QBase::Ready(_)) {
+                self.violations
+                    .push(NvmeViolation::PartialQueueBaseWrite { reg: "ASQ" });
+            }
+            if !matches!(self.acq, QBase::Ready(_)) {
+                self.violations
+                    .push(NvmeViolation::PartialQueueBaseWrite { reg: "ACQ" });
+            }
+        }
+        if self.config.strict_32bit_queue_base || self.config.strict_prp {
+            let asq = self.asq.addr();
+            if asq & 0xfff != 0 {
+                self.violations.push(NvmeViolation::QueueBaseUnaligned {
+                    reg: "ASQ",
+                    value: asq,
+                });
+            }
+            let acq = self.acq.addr();
+            if acq & 0xfff != 0 {
+                self.violations.push(NvmeViolation::QueueBaseUnaligned {
+                    reg: "ACQ",
+                    value: acq,
+                });
+            }
+        }
+        if self.config.strict_lifecycle {
+            let iosqes = ((self.cc >> 16) & 0xf) as u8;
+            let iocqes = ((self.cc >> 20) & 0xf) as u8;
+            if iosqes != 6 || iocqes != 4 {
+                self.violations
+                    .push(NvmeViolation::InvalidIoQueueEntrySize { iosqes, iocqes });
+            }
+        }
+
+        if let Some(clock) = self.clock.as_ref()
+            && self.config.enable_delay_ns > 0
+        {
+            let ready_at_ns = clock.now().saturating_add(self.config.enable_delay_ns);
+            self.state = CtrlState::Enabling { ready_at_ns };
+            self.csts = 0;
+        } else {
+            self.finish_enable();
+        }
+    }
+
+    fn begin_disable(&mut self) {
+        let shutdown = if self.state == CtrlState::ShutdownComplete {
+            ShutdownKind::Clean
+        } else {
+            ShutdownKind::Unclean
+        };
+        if let Some(clock) = self.clock.as_ref()
+            && self.config.disable_delay_ns > 0
+        {
+            let disabled_at_ns = clock.now().saturating_add(self.config.disable_delay_ns);
+            self.state = CtrlState::Disabling {
+                disabled_at_ns,
+                shutdown,
+            };
+        } else {
+            self.state = match shutdown {
+                ShutdownKind::Clean => CtrlState::DisabledClean,
+                ShutdownKind::Unclean => CtrlState::DisabledUnclean,
+            };
+            self.csts = 0;
+            self.reset_queues();
+        }
+    }
+
+    fn begin_shutdown(&mut self) {
+        if let Some(clock) = self.clock.as_ref()
+            && self.config.shutdown_delay_ns > 0
+        {
+            let complete_at_ns = clock.now().saturating_add(self.config.shutdown_delay_ns);
+            self.csts = (self.csts & !0x0c) | (1 << 2);
+            self.state = CtrlState::ShuttingDown { complete_at_ns };
+        } else {
+            self.csts = (self.csts & !0x0c) | (2 << 2);
+            self.state = CtrlState::ShutdownComplete;
+        }
     }
 
     /// Processes pending submission queue entries using DMA against `ram`
@@ -214,10 +893,10 @@ impl Nvme {
     /// entries using [`DmaBus`] against `ram`, translating device IOVAs through
     /// `xlat`. Returns early if PCI Bus Master Enable is off.
     pub fn process_dma(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) {
-        if !self.pending || self.csts & 1 == 0 {
+        self.tick_clock();
+        if !self.pending || self.state != CtrlState::Ready {
             return;
         }
-        // PCI Command bit 2 = Bus Master Enable.
         if self.pci.header.command.get() & 0x4 == 0 {
             return;
         }
@@ -311,6 +990,10 @@ impl Nvme {
         }
     }
 
+    fn max_nsid(&self) -> u32 {
+        self.namespaces.keys().next_back().copied().unwrap_or(0)
+    }
+
     fn exec_admin<T: DmaTranslator>(
         &mut self,
         sqe: &[u32; 16],
@@ -329,47 +1012,92 @@ impl Nvme {
                 let mut buf = [0u8; 4096];
                 match cns {
                     0x01 => {
-                        // Identify Controller
-                        buf[0..2].copy_from_slice(&0x144du16.to_le_bytes()); // VID
-                        buf[2..4].copy_from_slice(&0x144du16.to_le_bytes()); // SSVID
-                        write_ascii(&mut buf[4..24], b"FEMU-NVME-0001"); // SN
-                        write_ascii(&mut buf[24..64], b"FEMU NVMe SSD"); // MN
-                        write_ascii(&mut buf[64..72], b"1.0"); // FR
-                        buf[77] = 5; // MDTS = 2^5 * 4 KiB = 128 KiB
-                        buf[80..84].copy_from_slice(&0x0001_0400u32.to_le_bytes()); // VER 1.4
-                        buf[512] = 0x66; // SQES (64 bytes min/max)
-                        buf[513] = 0x44; // CQES (16 bytes min/max)
-                        buf[516..520].copy_from_slice(&1u32.to_le_bytes()); // NN = 1 namespace
+                        buf[0..2].copy_from_slice(&self.config.vendor.to_le_bytes());
+                        buf[2..4].copy_from_slice(&self.config.vendor.to_le_bytes());
+                        write_ascii(&mut buf[4..24], self.config.serial.as_bytes());
+                        write_ascii(&mut buf[24..64], self.config.model.as_bytes());
+                        write_ascii(&mut buf[64..72], self.config.firmware.as_bytes());
+                        buf[77] = self.config.mdts;
+                        buf[80..84].copy_from_slice(&self.config.version.to_le_bytes());
+                        buf[512] = 0x66;
+                        buf[513] = 0x44;
+                        buf[516..520].copy_from_slice(&self.max_nsid().to_le_bytes());
                     }
                     0x00 => {
-                        // Identify Namespace
-                        if nsid == 1 {
-                            let sectors = (self.disk.len() / SECTOR_SIZE) as u64;
-                            buf[0..8].copy_from_slice(&sectors.to_le_bytes()); // NSZE
-                            buf[8..16].copy_from_slice(&sectors.to_le_bytes()); // NCAP
-                            buf[16..24].copy_from_slice(&sectors.to_le_bytes()); // NUSE
-                            buf[25] = 0; // NLBAF = 0 (1 format)
-                            buf[26] = 0; // FLBAS = format 0
-                            // LBAF0 at offset 128: LBADS = 9 (512 bytes) in bits 23:16
-                            buf[128..132].copy_from_slice(&(9u32 << 16).to_le_bytes());
+                        let max_nn = self.max_nsid();
+                        if nsid == 0 || (self.config.strict_lifecycle && nsid > max_nn) {
+                            return (Some(STATUS_INVALID_NAMESPACE), 0);
+                        }
+                        if let Some(ns) = self.namespaces.get(&nsid)
+                            && ns.active
+                        {
+                            let block_size = ns.block_size();
+                            let sectors = (ns.disk.len() / block_size) as u64;
+                            buf[0..8].copy_from_slice(&sectors.to_le_bytes());
+                            buf[8..16].copy_from_slice(&sectors.to_le_bytes());
+                            buf[16..24].copy_from_slice(&sectors.to_le_bytes());
+                            let nlbaf = ns.lba_formats.len().saturating_sub(1).min(15) as u8;
+                            buf[25] = nlbaf;
+                            buf[26] = ns.flbas_index & 0x0f;
+                            for (i, &(lbads, ms)) in ns.lba_formats.iter().take(16).enumerate() {
+                                let entry = (u32::from(lbads) << 16) | u32::from(ms);
+                                let off = 128 + i * 4;
+                                buf[off..off + 4].copy_from_slice(&entry.to_le_bytes());
+                            }
                         }
                     }
                     0x02 => {
-                        // Active Namespace ID List
-                        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                        if self.config.faults.fail_identify_cns02 {
+                            return (Some(STATUS_INVALID_FIELD), 0);
+                        }
+                        if nsid >= 0xffff_fffe {
+                            return (Some(STATUS_INVALID_NAMESPACE), 0);
+                        }
+                        let mut slot = 0usize;
+                        for (&id, ns) in &self.namespaces {
+                            if ns.active && id > nsid {
+                                if slot >= 1024 {
+                                    break;
+                                }
+                                let off = slot * 4;
+                                buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
+                                slot += 1;
+                            }
+                        }
                     }
                     _ => {}
                 }
-                if !dma_write_prp(dma, prp1, prp2, &buf) {
-                    return (Some(0x0004), 0); // Data Transfer Error
+                if !dma_write_prp(
+                    dma,
+                    prp1,
+                    prp2,
+                    &buf,
+                    self.config.strict_prp,
+                    &mut self.violations,
+                ) {
+                    return (Some(STATUS_DATA_TRANSFER_ERROR), 0);
                 }
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
             ADMIN_CREATE_CQ => {
                 let qid = (cdw10 & 0xffff) as u16;
                 let size = ((cdw10 >> 16) & 0xffff) + 1;
-                if qid == 0 || size < 2 || size > u32::from(Self::MAX_QUEUE_ENTRIES) {
-                    return (Some(0x0102), 0); // Invalid Queue Size / Identifier
+                if qid == 0 || size < 2 || size > u32::from(self.max_queue_entries()) {
+                    return (Some(STATUS_INVALID_QUEUE_SIZE), 0);
+                }
+                if self.config.strict_prp {
+                    if prp1 == 0 {
+                        self.violations
+                            .push(NvmeViolation::PrpZeroAddress { label: "create_cq" });
+                        return (Some(STATUS_INVALID_FIELD), 0);
+                    }
+                    if prp1 & 0xfff != 0 {
+                        self.violations.push(NvmeViolation::PrpUnaligned {
+                            label: "create_cq",
+                            addr: prp1,
+                        });
+                        return (Some(STATUS_INVALID_FIELD), 0);
+                    }
                 }
                 self.cqs.insert(
                     qid,
@@ -381,7 +1109,7 @@ impl Nvme {
                         phase: true,
                     },
                 );
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
             ADMIN_CREATE_SQ => {
                 let qid = (cdw10 & 0xffff) as u16;
@@ -389,10 +1117,24 @@ impl Nvme {
                 let cqid = (cdw11 >> 16) as u16;
                 if qid == 0
                     || size < 2
-                    || size > u32::from(Self::MAX_QUEUE_ENTRIES)
+                    || size > u32::from(self.max_queue_entries())
                     || !self.cqs.contains_key(&cqid)
                 {
-                    return (Some(0x0102), 0);
+                    return (Some(STATUS_INVALID_QUEUE_SIZE), 0);
+                }
+                if self.config.strict_prp {
+                    if prp1 == 0 {
+                        self.violations
+                            .push(NvmeViolation::PrpZeroAddress { label: "create_sq" });
+                        return (Some(STATUS_INVALID_FIELD), 0);
+                    }
+                    if prp1 & 0xfff != 0 {
+                        self.violations.push(NvmeViolation::PrpUnaligned {
+                            label: "create_sq",
+                            addr: prp1,
+                        });
+                        return (Some(STATUS_INVALID_FIELD), 0);
+                    }
                 }
                 self.sqs.insert(
                     qid,
@@ -404,48 +1146,60 @@ impl Nvme {
                         cqid,
                     },
                 );
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
             ADMIN_DELETE_SQ => {
                 let qid = (cdw10 & 0xffff) as u16;
+                if qid == 0 || !self.sqs.contains_key(&qid) {
+                    return (Some(STATUS_INVALID_QUEUE_ID), 0);
+                }
                 self.sqs.remove(&qid);
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
             ADMIN_DELETE_CQ => {
                 let qid = (cdw10 & 0xffff) as u16;
+                if qid == 0 || !self.cqs.contains_key(&qid) {
+                    return (Some(STATUS_INVALID_QUEUE_ID), 0);
+                }
+                if let Some((&sqid, _)) = self.sqs.iter().find(|(_, sq)| sq.cqid == qid) {
+                    if self.config.strict_lifecycle {
+                        self.violations
+                            .push(NvmeViolation::DeleteCqWithActiveSq { cqid: qid, sqid });
+                    }
+                    return (Some(STATUS_INVALID_QUEUE_DELETION), 0);
+                }
                 self.cqs.remove(&qid);
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
             ADMIN_SET_FEATURES => {
                 let fid = cdw10 & 0xff;
-                let dw0 = if fid == 0x07 {
-                    // Number of Queues: report 15 (16 queues) for both SQ and CQ.
-                    0x000f_000f
-                } else {
-                    0
-                };
-                (Some(0), dw0)
+                let dw0 = if fid == 0x07 { 0x000f_000f } else { 0 };
+                (Some(STATUS_SUCCESS), dw0)
             }
             ADMIN_GET_FEATURES => {
                 let fid = cdw10 & 0xff;
                 let dw0 = if fid == 0x07 { 0x000f_000f } else { 0 };
-                (Some(0), dw0)
+                (Some(STATUS_SUCCESS), dw0)
             }
             ADMIN_GET_LOG_PAGE => {
                 let numdl = (cdw10 >> 16) as usize;
                 let len = ((numdl + 1) * 4).min(4096);
                 let zeros = vec![0u8; len];
-                if !dma_write_prp(dma, prp1, prp2, &zeros) {
-                    return (Some(0x0004), 0);
+                if !dma_write_prp(
+                    dma,
+                    prp1,
+                    prp2,
+                    &zeros,
+                    self.config.strict_prp,
+                    &mut self.violations,
+                ) {
+                    return (Some(STATUS_DATA_TRANSFER_ERROR), 0);
                 }
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
-            ADMIN_ASYNC_EVENT => {
-                // Leave asynchronous event request outstanding (no immediate CQE).
-                (None, 0)
-            }
-            ADMIN_ABORT => (Some(0), 0),
-            _ => (Some(0), 0),
+            ADMIN_ASYNC_EVENT => (None, 0),
+            ADMIN_ABORT => (Some(STATUS_SUCCESS), 0),
+            _ => (Some(STATUS_SUCCESS), 0),
         }
     }
 
@@ -455,57 +1209,126 @@ impl Nvme {
         dma: &mut DmaView<'_, T>,
     ) -> (Option<u16>, u32) {
         let opcode = (sqe[0] & 0xff) as u8;
+        let nsid = sqe[1];
         let prp1 = u64::from(sqe[6]) | (u64::from(sqe[7]) << 32);
         let prp2 = u64::from(sqe[8]) | (u64::from(sqe[9]) << 32);
         let slba = u64::from(sqe[10]) | (u64::from(sqe[11]) << 32);
         let nlb = u64::from(sqe[12] & 0xffff) + 1;
 
+        if self.config.faults.transient_io_errors > 0 {
+            self.config.faults.transient_io_errors -= 1;
+            self.retries_injected += 1;
+            return (Some(STATUS_INTERNAL_ERROR), 0);
+        }
+
+        if opcode == NVM_FLUSH && nsid == 0xffff_ffff {
+            return (Some(STATUS_SUCCESS), 0);
+        }
+
+        let Some(ns) = self.namespaces.get(&nsid).filter(|ns| ns.active) else {
+            return (Some(STATUS_INVALID_NAMESPACE), 0);
+        };
+        let block_size = ns.block_size() as u64;
+        let disk_len = ns.disk.len() as u64;
+
         match opcode {
             NVM_READ => {
-                let Some(byte_off) = slba.checked_mul(SECTOR_SIZE as u64) else {
-                    return (Some(0x0080), 0); // LBA Out of Range
+                if self.config.faults.dnr_media_error_nsid == Some(nsid) {
+                    self.dnr_errors_injected += 1;
+                    return (Some(STATUS_UNRECOVERED_READ_DNR), 0);
+                }
+                if self.config.faults.retryable_media_errors > 0 {
+                    self.config.faults.retryable_media_errors -= 1;
+                    self.retries_injected += 1;
+                    return (Some(STATUS_UNRECOVERED_READ_RETRYABLE), 0);
+                }
+                let Some(byte_off) = slba.checked_mul(block_size) else {
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 };
-                let Some(byte_len) = nlb.checked_mul(SECTOR_SIZE as u64) else {
-                    return (Some(0x0080), 0);
+                let Some(byte_len) = nlb.checked_mul(block_size) else {
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 };
                 let Some(end) = byte_off.checked_add(byte_len) else {
-                    return (Some(0x0080), 0);
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 };
-                if end > self.disk.len() as u64 {
-                    return (Some(0x0080), 0);
+                if end > disk_len {
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 }
-                let data = &self.disk[byte_off as usize..end as usize];
-                if !dma_write_prp(dma, prp1, prp2, data) {
-                    return (Some(0x0004), 0); // Data Transfer Error
+                if self.config.strict_prp && self.config.mdts > 0 {
+                    let max_bytes = mdts_max_bytes(self.config.mdts);
+                    if byte_len as usize > max_bytes {
+                        self.violations.push(NvmeViolation::MdtsExceeded {
+                            transfer_bytes: byte_len as usize,
+                            max_bytes,
+                        });
+                        return (Some(STATUS_INVALID_FIELD), 0);
+                    }
+                }
+                let data = &self.namespaces[&nsid].disk[byte_off as usize..end as usize];
+                if !dma_write_prp(
+                    dma,
+                    prp1,
+                    prp2,
+                    data,
+                    self.config.strict_prp,
+                    &mut self.violations,
+                ) {
+                    return (Some(STATUS_DATA_TRANSFER_ERROR), 0);
                 }
                 self.reads += 1;
-                (Some(0), 0)
+                (Some(STATUS_SUCCESS), 0)
             }
             NVM_WRITE => {
-                let Some(byte_off) = slba.checked_mul(SECTOR_SIZE as u64) else {
-                    return (Some(0x0080), 0);
+                let Some(byte_off) = slba.checked_mul(block_size) else {
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 };
-                let Some(byte_len) = nlb.checked_mul(SECTOR_SIZE as u64) else {
-                    return (Some(0x0080), 0);
+                let Some(byte_len) = nlb.checked_mul(block_size) else {
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 };
                 let Some(end) = byte_off.checked_add(byte_len) else {
-                    return (Some(0x0080), 0);
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
                 };
-                if end > self.disk.len() as u64 {
-                    return (Some(0x0080), 0);
+                if end > disk_len {
+                    return (Some(STATUS_LBA_OUT_OF_RANGE), 0);
+                }
+                if self.config.strict_prp && self.config.mdts > 0 {
+                    let max_bytes = mdts_max_bytes(self.config.mdts);
+                    if byte_len as usize > max_bytes {
+                        self.violations.push(NvmeViolation::MdtsExceeded {
+                            transfer_bytes: byte_len as usize,
+                            max_bytes,
+                        });
+                        return (Some(STATUS_INVALID_FIELD), 0);
+                    }
                 }
                 let mut data = vec![0u8; byte_len as usize];
-                if !dma_read_prp(dma, prp1, prp2, &mut data) {
-                    return (Some(0x0004), 0); // Data Transfer Error
+                if !dma_read_prp(
+                    dma,
+                    prp1,
+                    prp2,
+                    &mut data,
+                    self.config.strict_prp,
+                    &mut self.violations,
+                ) {
+                    return (Some(STATUS_DATA_TRANSFER_ERROR), 0);
                 }
                 self.writes += 1;
-                self.disk[byte_off as usize..end as usize].copy_from_slice(&data);
-                (Some(0), 0)
+                self.namespaces.get_mut(&nsid).expect("checked above").disk
+                    [byte_off as usize..end as usize]
+                    .copy_from_slice(&data);
+                (Some(STATUS_SUCCESS), 0)
             }
-            NVM_FLUSH => (Some(0), 0),
-            _ => (Some(0), 0),
+            NVM_FLUSH => (Some(STATUS_SUCCESS), 0),
+            _ => (Some(STATUS_SUCCESS), 0),
         }
     }
+}
+
+fn mdts_max_bytes(mdts: u8) -> usize {
+    1usize
+        .checked_shl(u32::from(mdts))
+        .and_then(|pages| pages.checked_mul(4096))
+        .unwrap_or(usize::MAX)
 }
 
 fn write_ascii(dst: &mut [u8], s: &[u8]) {
@@ -520,7 +1343,22 @@ fn dma_write_prp<T: DmaTranslator>(
     prp1: u64,
     prp2: u64,
     data: &[u8],
+    strict_prp: bool,
+    violations: &mut Vec<NvmeViolation>,
 ) -> bool {
+    if strict_prp {
+        if prp1 == 0 {
+            violations.push(NvmeViolation::PrpZeroAddress { label: "prp1" });
+            return false;
+        }
+        if prp1 & 3 != 0 {
+            violations.push(NvmeViolation::PrpUnaligned {
+                label: "prp1",
+                addr: prp1,
+            });
+            return false;
+        }
+    }
     let mut done = 0usize;
     let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(data.len());
     if !dma.write_bytes("nvme_prp1_write", prp1, 1, &data[..first_chunk]) {
@@ -532,15 +1370,54 @@ fn dma_write_prp<T: DmaTranslator>(
     }
     let remaining = data.len() - done;
     if remaining <= 0x1000 {
-        // PRP2 is a direct second page address.
+        if strict_prp {
+            if prp2 == 0 {
+                violations.push(NvmeViolation::PrpZeroAddress { label: "prp2" });
+                return false;
+            }
+            if prp2 & 0xfff != 0 {
+                violations.push(NvmeViolation::PrpUnaligned {
+                    label: "prp2",
+                    addr: prp2,
+                });
+                return false;
+            }
+        }
         return dma.write_bytes("nvme_prp2_write", prp2, 1, &data[done..]);
     }
-    // PRP2 points to a PRP list of 64-bit page addresses.
+    if strict_prp {
+        if prp2 == 0 {
+            violations.push(NvmeViolation::PrpZeroAddress { label: "prp2_list" });
+            return false;
+        }
+        if prp2 & 0x7 != 0 {
+            violations.push(NvmeViolation::PrpUnaligned {
+                label: "prp2_list",
+                addr: prp2,
+            });
+            return false;
+        }
+    }
     let mut list_addr = prp2;
     while done < data.len() {
         let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
             return false;
         };
+        if strict_prp {
+            if entry == 0 {
+                violations.push(NvmeViolation::PrpZeroAddress {
+                    label: "prp_list_entry",
+                });
+                return false;
+            }
+            if entry & 0xfff != 0 {
+                violations.push(NvmeViolation::PrpUnaligned {
+                    label: "prp_list_entry",
+                    addr: entry,
+                });
+                return false;
+            }
+        }
         let Some(next_list) = list_addr.checked_add(8) else {
             return false;
         };
@@ -560,7 +1437,22 @@ fn dma_read_prp<T: DmaTranslator>(
     prp1: u64,
     prp2: u64,
     data: &mut [u8],
+    strict_prp: bool,
+    violations: &mut Vec<NvmeViolation>,
 ) -> bool {
+    if strict_prp {
+        if prp1 == 0 {
+            violations.push(NvmeViolation::PrpZeroAddress { label: "prp1" });
+            return false;
+        }
+        if prp1 & 3 != 0 {
+            violations.push(NvmeViolation::PrpUnaligned {
+                label: "prp1",
+                addr: prp1,
+            });
+            return false;
+        }
+    }
     let mut done = 0usize;
     let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(data.len());
     if !dma.read_bytes("nvme_prp1_read", prp1, 1, &mut data[..first_chunk]) {
@@ -572,13 +1464,54 @@ fn dma_read_prp<T: DmaTranslator>(
     }
     let remaining = data.len() - done;
     if remaining <= 0x1000 {
+        if strict_prp {
+            if prp2 == 0 {
+                violations.push(NvmeViolation::PrpZeroAddress { label: "prp2" });
+                return false;
+            }
+            if prp2 & 0xfff != 0 {
+                violations.push(NvmeViolation::PrpUnaligned {
+                    label: "prp2",
+                    addr: prp2,
+                });
+                return false;
+            }
+        }
         return dma.read_bytes("nvme_prp2_read", prp2, 1, &mut data[done..]);
+    }
+    if strict_prp {
+        if prp2 == 0 {
+            violations.push(NvmeViolation::PrpZeroAddress { label: "prp2_list" });
+            return false;
+        }
+        if prp2 & 0x7 != 0 {
+            violations.push(NvmeViolation::PrpUnaligned {
+                label: "prp2_list",
+                addr: prp2,
+            });
+            return false;
+        }
     }
     let mut list_addr = prp2;
     while done < data.len() {
         let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
             return false;
         };
+        if strict_prp {
+            if entry == 0 {
+                violations.push(NvmeViolation::PrpZeroAddress {
+                    label: "prp_list_entry",
+                });
+                return false;
+            }
+            if entry & 0xfff != 0 {
+                violations.push(NvmeViolation::PrpUnaligned {
+                    label: "prp_list_entry",
+                    addr: entry,
+                });
+                return false;
+            }
+        }
         let Some(next_list) = list_addr.checked_add(8) else {
             return false;
         };
@@ -594,43 +1527,62 @@ fn dma_read_prp<T: DmaTranslator>(
 
 impl Device for Nvme {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.tick_clock();
         if width == Width::B8 && offset == REG_CAP_LO {
             return self.cap();
         }
         if width == Width::B8 && offset == REG_ASQ_LO {
-            return self.asq;
+            return self.asq.addr();
         }
         if width == Width::B8 && offset == REG_ACQ_LO {
-            return self.acq;
+            return self.acq.addr();
         }
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
         let val = match aligned {
             REG_CAP_LO => self.cap() as u32,
             REG_CAP_HI => (self.cap() >> 32) as u32,
-            REG_VS => 0x0001_0400,
+            REG_VS => self.config.version,
             REG_INTMS | REG_INTMC => self.intms,
             REG_CC => self.cc,
             REG_CSTS => self.csts,
             REG_AQA => self.aqa,
-            REG_ASQ_LO => self.asq as u32,
-            REG_ASQ_HI => (self.asq >> 32) as u32,
-            REG_ACQ_LO => self.acq as u32,
-            REG_ACQ_HI => (self.acq >> 32) as u32,
+            REG_ASQ_LO => self.asq.addr() as u32,
+            REG_ASQ_HI => (self.asq.addr() >> 32) as u32,
+            REG_ACQ_LO => self.acq.addr() as u32,
+            REG_ACQ_HI => (self.acq.addr() >> 32) as u32,
+            REG_CRTO => u32::from(self.config.crto_crwmt.unwrap_or(0)),
             _ => 0,
         };
         (u64::from(val) >> shift) & width.mask()
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.tick_clock();
         if width == Width::B8 {
             match offset {
                 REG_ASQ_LO => {
-                    self.asq = value;
+                    if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                        self.violations
+                            .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ASQ" });
+                    }
+                    if self.config.strict_32bit_queue_base {
+                        self.violations
+                            .push(NvmeViolation::Non32BitQueueBaseWrite { reg: "ASQ", width });
+                    }
+                    self.asq.write_u64(value);
                     return;
                 }
                 REG_ACQ_LO => {
-                    self.acq = value;
+                    if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                        self.violations
+                            .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ACQ" });
+                    }
+                    if self.config.strict_32bit_queue_base {
+                        self.violations
+                            .push(NvmeViolation::Non32BitQueueBaseWrite { reg: "ACQ", width });
+                    }
+                    self.acq.write_u64(value);
                     return;
                 }
                 _ => {}
@@ -639,23 +1591,78 @@ impl Device for Nvme {
         let aligned = offset & !3;
         let val32 = value as u32;
         if aligned >= 0x1000 {
-            let db_index = ((aligned - 0x1000) / 4) as u16;
+            let stride = 4u64 << (self.config.dstrd & 0x0f);
+            let rel = aligned - 0x1000;
+            if !rel.is_multiple_of(stride) {
+                return;
+            }
+            let db_index = (rel / stride) as u16;
             let qid = db_index / 2;
-            let is_cq = db_index % 2 == 1;
-            if is_cq {
-                let head = (val32 & 0xffff) as u16;
-                if let Some(cq) = self.cqs.get_mut(&qid)
-                    && head < cq.size
-                {
-                    cq.head = head;
-                }
+            let kind = if db_index % 2 == 1 {
+                Doorbell::Cq
             } else {
-                let tail = (val32 & 0xffff) as u16;
-                if let Some(sq) = self.sqs.get_mut(&qid)
-                    && tail < sq.size
-                {
-                    sq.tail = tail;
-                    self.pending = true;
+                Doorbell::Sq
+            };
+            if self.state != CtrlState::Ready {
+                if self.config.strict_lifecycle {
+                    self.violations
+                        .push(NvmeViolation::DoorbellWhileNotReady { qid, kind });
+                }
+                return;
+            }
+            match kind {
+                Doorbell::Cq => {
+                    let head = (val32 & 0xffff) as u16;
+                    match self.cqs.get_mut(&qid) {
+                        Some(cq) if head < cq.size => {
+                            cq.head = head;
+                        }
+                        Some(cq) => {
+                            if self.config.strict_lifecycle {
+                                self.violations.push(NvmeViolation::DoorbellOutOfRange {
+                                    qid,
+                                    kind: Doorbell::Cq,
+                                    value: head,
+                                    queue_size: cq.size,
+                                });
+                            }
+                        }
+                        None => {
+                            if self.config.strict_lifecycle {
+                                self.violations.push(NvmeViolation::DoorbellInvalidQueue {
+                                    qid,
+                                    kind: Doorbell::Cq,
+                                });
+                            }
+                        }
+                    }
+                }
+                Doorbell::Sq => {
+                    let tail = (val32 & 0xffff) as u16;
+                    match self.sqs.get_mut(&qid) {
+                        Some(sq) if tail < sq.size => {
+                            sq.tail = tail;
+                            self.pending = true;
+                        }
+                        Some(sq) => {
+                            if self.config.strict_lifecycle {
+                                self.violations.push(NvmeViolation::DoorbellOutOfRange {
+                                    qid,
+                                    kind: Doorbell::Sq,
+                                    value: tail,
+                                    queue_size: sq.size,
+                                });
+                            }
+                        }
+                        None => {
+                            if self.config.strict_lifecycle {
+                                self.violations.push(NvmeViolation::DoorbellInvalidQueue {
+                                    qid,
+                                    kind: Doorbell::Sq,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             return;
@@ -665,20 +1672,87 @@ impl Device for Nvme {
             REG_INTMC => self.intms &= !val32,
             REG_CC => {
                 let was_en = self.cc & 1 != 0;
+                let was_shn = (self.cc >> 14) & 0x3;
                 self.cc = val32;
                 let now_en = self.cc & 1 != 0;
+                let now_shn = (self.cc >> 14) & 0x3;
                 if !was_en && now_en {
-                    self.enable_controller();
+                    self.begin_enable();
                 } else if was_en && !now_en {
-                    self.csts = 0;
-                    self.reset_queues();
+                    self.begin_disable();
+                } else if now_en && was_shn == 0 && (now_shn == 1 || now_shn == 2) {
+                    self.begin_shutdown();
                 }
             }
-            REG_AQA => self.aqa = val32,
-            REG_ASQ_LO => self.asq = (self.asq & 0xffff_ffff_0000_0000) | u64::from(val32),
-            REG_ASQ_HI => self.asq = (self.asq & 0x0000_0000_ffff_ffff) | (u64::from(val32) << 32),
-            REG_ACQ_LO => self.acq = (self.acq & 0xffff_ffff_0000_0000) | u64::from(val32),
-            REG_ACQ_HI => self.acq = (self.acq & 0x0000_0000_ffff_ffff) | (u64::from(val32) << 32),
+            REG_AQA => {
+                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                    self.violations
+                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "AQA" });
+                }
+                self.aqa = val32;
+            }
+            REG_ASQ_LO => {
+                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                    self.violations
+                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ASQ" });
+                }
+                if self.config.strict_32bit_queue_base && width != Width::B4 {
+                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
+                        reg: "ASQ_LO",
+                        width,
+                    });
+                }
+                self.asq.write_lo(val32);
+            }
+            REG_ASQ_HI => {
+                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                    self.violations
+                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ASQ" });
+                }
+                if self.config.strict_32bit_queue_base && width != Width::B4 {
+                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
+                        reg: "ASQ_HI",
+                        width,
+                    });
+                }
+                self.asq.write_hi(
+                    val32,
+                    "ASQ",
+                    self.config.strict_32bit_queue_base,
+                    &mut self.violations,
+                );
+            }
+            REG_ACQ_LO => {
+                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                    self.violations
+                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ACQ" });
+                }
+                if self.config.strict_32bit_queue_base && width != Width::B4 {
+                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
+                        reg: "ACQ_LO",
+                        width,
+                    });
+                }
+                self.acq.write_lo(val32);
+            }
+            REG_ACQ_HI => {
+                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
+                    self.violations
+                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ACQ" });
+                }
+                if self.config.strict_32bit_queue_base && width != Width::B4 {
+                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
+                        reg: "ACQ_HI",
+                        width,
+                    });
+                }
+                self.acq.write_hi(
+                    val32,
+                    "ACQ",
+                    self.config.strict_32bit_queue_base,
+                    &mut self.violations,
+                );
+            }
             _ => {}
         }
     }
@@ -695,15 +1769,99 @@ impl Device for Nvme {
             REG_ASQ_HI => Some("asq_hi".into()),
             REG_ACQ_LO => Some("acq_lo".into()),
             REG_ACQ_HI => Some("acq_hi".into()),
+            REG_CRTO => Some("crto".into()),
             off if off >= 0x1000 => Some(format!("doorbell[{:#x}]", (off - 0x1000) / 4)),
             _ => None,
         }
     }
 }
 
+impl PciEndpoint for Nvme {
+    fn label(&self) -> &'static str {
+        "nvme"
+    }
+
+    fn config(&self) -> &Header {
+        &self.pci.header
+    }
+
+    fn config_mut(&mut self) -> &mut dyn Device {
+        &mut self.pci
+    }
+
+    fn mmio_window(&self) -> Option<(u64, u64)> {
+        self.bar0().map(|base| (base, u64::from(BAR0_SIZE)))
+    }
+
+    fn bar_device(&mut self) -> Option<&mut dyn Device> {
+        Some(self)
+    }
+
+    fn assign_bars(&mut self, next_mmio32: &mut u64, _next_io: &mut u16) {
+        let size = u64::from(BAR0_SIZE);
+        let base = (*next_mmio32 + (size - 1)) & !(size - 1);
+        *next_mmio32 = base + size;
+        self.pci.write(0x10, Width::B4, base & 0xffff_ffff);
+        self.pci.write(0x14, Width::B4, base >> 32);
+        self.pci.write(0x04, Width::B2, u64::from(CMD_MEM_ENABLE));
+    }
+
+    fn tick(&mut self, dma: &mut PciDma<'_>) {
+        self.dma.set_bme_enabled(dma.bme_allowed());
+        self.process(dma.ram_mut());
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        Nvme::next_event_ns(self)
+    }
+
+    fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
+        self.take_violations()
+            .into_iter()
+            .map(|v| match v {
+                NvmeViolation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
+                other => EndpointViolation::Device {
+                    bdf,
+                    label: "nvme",
+                    detail: Box::new(other),
+                },
+            })
+            .collect()
+    }
+
+    fn arm_handoff(&mut self) {
+        self.set_handoff_quiesced(true);
+    }
+
+    fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
+        match Nvme::check_quiesced(self) {
+            Ok(()) => Vec::new(),
+            Err(list) => list
+                .into_iter()
+                .map(|detail| QuiesceIssue::ControllerStillRunning {
+                    bdf,
+                    label: "nvme",
+                    detail,
+                })
+                .collect(),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_board::{BoardViolation, TestBoard};
+    use crate::{Access, Chipset};
+    use femu_pci::CMD_BUS_MASTER;
 
     fn write_sqe(ram: &mut Ram, base: u64, slot: u64, dwords: &[u32; 16]) {
         for (i, &dw) in dwords.iter().enumerate() {
@@ -716,7 +1874,7 @@ mod tests {
         let mut disk = vec![0u8; 4096];
         disk[512..520].copy_from_slice(b"EFI PART");
         let mut nvme = Nvme::new(disk);
-        nvme.pci.header.command.set(0x6); // Memory Space + Bus Master Enable
+        nvme.pci.header.command.set(0x6);
         let mut ram = Ram::new(0x2_0000);
 
         let asq = 0x1000u64;
@@ -726,14 +1884,12 @@ mod tests {
         let id_buf = 0x5000u64;
         let io_buf = 0x6000u64;
 
-        // Configure Admin Queues (size 8 each) and enable controller.
         nvme.write(REG_AQA, Width::B4, (7 << 16) | 7);
         nvme.write(REG_ASQ_LO, Width::B4, asq);
         nvme.write(REG_ACQ_LO, Width::B4, acq);
         nvme.write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | 1);
         assert_eq!(nvme.read(REG_CSTS, Width::B4) & 1, 1);
 
-        // Admin Identify Controller (CNS=1), Create I/O CQ (qid=1), Create I/O SQ (qid=1).
         let mut id = [0u32; 16];
         id[0] = u32::from(ADMIN_IDENTIFY) | (1 << 16);
         id[6] = id_buf as u32;
@@ -754,12 +1910,10 @@ mod tests {
         csq[11] = (1 << 16) | 1;
         write_sqe(&mut ram, asq, 2, &csq);
 
-        // Ring Admin SQ tail doorbell = 3 and process.
         nvme.write(0x1000, Width::B4, 3);
         assert!(nvme.has_pending());
         nvme.process(&mut ram);
 
-        // Verify Identify Controller VID=0x144d and 3 Admin CQEs with phase=1, status=0.
         assert_eq!(ram.read(id_buf, Width::B2), 0x144d);
         for slot in 0..3u64 {
             let dw3 = ram.read(acq + slot * 16 + 12, Width::B4) as u32;
@@ -767,13 +1921,12 @@ mod tests {
             assert_eq!(dw3 >> 16, 1, "phase=1, status=0");
         }
 
-        // Issue NVM Read for LBA 1 (1 sector = 512 bytes) -> io_buf.
         let mut rd = [0u32; 16];
         rd[0] = u32::from(NVM_READ) | (0x42 << 16);
         rd[1] = 1;
         rd[6] = io_buf as u32;
         rd[10] = 1;
-        rd[12] = 0; // 0-based => 1 sector
+        rd[12] = 0;
         write_sqe(&mut ram, iosq, 0, &rd);
 
         nvme.write(0x1008, Width::B4, 1);
@@ -786,13 +1939,11 @@ mod tests {
         }
         assert_eq!(&got, b"EFI PART");
 
-        // Out-of-range doorbell tail must be ignored (no infinite loop).
         nvme.write(0x1008, Width::B4, 999);
         assert!(!nvme.has_pending());
         nvme.process(&mut ram);
         assert_eq!(nvme.reads, 1);
 
-        // Out-of-range LBA read returns status 0x0080 (LBA Out of Range).
         let mut bad_rd = [0u32; 16];
         bad_rd[0] = u32::from(NVM_READ) | (0x43 << 16);
         bad_rd[1] = 1;
@@ -804,5 +1955,214 @@ mod tests {
         let dw3 = ram.read(iocq + 16 + 12, Width::B4) as u32;
         assert_eq!(dw3 & 0xffff, 0x43);
         assert_eq!(dw3 >> 17, 0x0080);
+    }
+
+    #[test]
+    fn strict_split_writes_virtual_delays_and_test_board_shutdown() {
+        let clock = Clock::new();
+        let mut board = TestBoard::new(0x2_0000, clock.clone());
+        let bdf = Bdf::new(0, 4, 0);
+        let cfg = NvmeConfig {
+            strict_32bit_queue_base: true,
+            enable_delay_ns: 1_500_000_000,
+            shutdown_delay_ns: 100_000_000,
+            disable_delay_ns: 50_000_000,
+            ..NvmeConfig::strict()
+        };
+        let nvme = Nvme::with_config(
+            cfg,
+            vec![
+                NvmeNamespaceConfig::inactive(1),
+                NvmeNamespaceConfig::new_4k(2, vec![0xaa; 8192]),
+            ],
+            Some(clock.clone()),
+        );
+        board.pci.add_endpoint(bdf, Box::new(nvme));
+        let (bar0, _) = board.pci.endpoint(bdf).unwrap().mmio_window().unwrap();
+
+        // 64-bit write to ASQ is flagged in strict mode via TestBoard::take_violations.
+        board
+            .memory(bar0 + REG_AQA, Access::default())
+            .unwrap()
+            .device
+            .write(REG_AQA, Width::B4, (7 << 16) | 7);
+        board
+            .memory(bar0 + REG_ASQ_LO, Access::default())
+            .unwrap()
+            .device
+            .write(REG_ASQ_LO, Width::B8, 0x1000);
+        board
+            .memory(bar0 + REG_ACQ_LO, Access::default())
+            .unwrap()
+            .device
+            .write(REG_ACQ_LO, Width::B4, 0x2000);
+        board
+            .memory(bar0 + REG_ACQ_HI, Access::default())
+            .unwrap()
+            .device
+            .write(REG_ACQ_HI, Width::B4, 0);
+        assert!(board.take_violations().iter().any(|v| matches!(
+            v,
+            BoardViolation::Pci(EndpointViolation::Device { label: "nvme", detail, .. })
+                if matches!(
+                    detail.as_any().downcast_ref::<NvmeViolation>(),
+                    Some(NvmeViolation::Non32BitQueueBaseWrite { reg: "ASQ", .. })
+                )
+        )));
+
+        // Enable controller: RDY stays 0 until enable_delay_ns elapses.
+        board
+            .memory(bar0 + REG_CC, Access::default())
+            .unwrap()
+            .device
+            .write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | 1);
+        assert_eq!(
+            board
+                .memory(bar0 + REG_CSTS, Access::default())
+                .unwrap()
+                .device
+                .read(REG_CSTS, Width::B4)
+                & 1,
+            0
+        );
+        assert_eq!(board.next_event_ns(), Some(1_500_000_000));
+
+        clock.advance(1_500_000_000);
+        assert_eq!(
+            board
+                .memory(bar0 + REG_CSTS, Access::default())
+                .unwrap()
+                .device
+                .read(REG_CSTS, Width::B4)
+                & 1,
+            1
+        );
+        assert_eq!(board.next_event_ns(), None);
+
+        // Normal shutdown: SHST=1 then SHST=2 after 100 ms.
+        board
+            .memory(bar0 + REG_CC, Access::default())
+            .unwrap()
+            .device
+            .write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | (1 << 14) | 1);
+        assert_eq!(
+            (board
+                .memory(bar0 + REG_CSTS, Access::default())
+                .unwrap()
+                .device
+                .read(REG_CSTS, Width::B4)
+                >> 2)
+                & 3,
+            1
+        );
+        clock.advance(100_000_000);
+        assert_eq!(
+            (board
+                .memory(bar0 + REG_CSTS, Access::default())
+                .unwrap()
+                .device
+                .read(REG_CSTS, Width::B4)
+                >> 2)
+                & 3,
+            2
+        );
+
+        // Disable: RDY=1 then RDY=0 after 50 ms.
+        board
+            .memory(bar0 + REG_CC, Access::default())
+            .unwrap()
+            .device
+            .write(REG_CC, Width::B4, (4 << 20) | (6 << 16));
+        assert_eq!(
+            board
+                .memory(bar0 + REG_CSTS, Access::default())
+                .unwrap()
+                .device
+                .read(REG_CSTS, Width::B4)
+                & 1,
+            1
+        );
+        clock.advance(50_000_000);
+        assert_eq!(
+            board
+                .memory(bar0 + REG_CSTS, Access::default())
+                .unwrap()
+                .device
+                .read(REG_CSTS, Width::B4)
+                & 1,
+            0
+        );
+
+        // Clear BME and verify clean handoff audit.
+        board.pci.endpoint_mut(bdf).unwrap().config_mut().write(
+            0x04,
+            Width::B2,
+            u64::from(CMD_MEM_ENABLE),
+        );
+        let report = board.audit_post_handoff(10_000_000, 16);
+        assert!(report.is_clean(), "expected clean report, got: {report:?}");
+    }
+
+    #[test]
+    fn strict_prp_mdts_and_fault_injection() {
+        let mut cfg = NvmeConfig::strict();
+        cfg.mdts = 1; // 2^1 * 4 KiB = 8 KiB max transfer
+        cfg.faults.retryable_media_errors = 1;
+        let mut nvme = Nvme::with_config(
+            cfg,
+            vec![NvmeNamespaceConfig::new_4k(2, vec![0x5a; 32 * 1024])],
+            None,
+        );
+        nvme.pci.header.command.set(CMD_MEM_ENABLE | CMD_BUS_MASTER);
+        let mut ram = Ram::new(0x2_0000);
+
+        nvme.write(REG_AQA, Width::B4, (7 << 16) | 7);
+        nvme.write(REG_ASQ_LO, Width::B4, 0x1000);
+        nvme.write(REG_ASQ_HI, Width::B4, 0);
+        nvme.write(REG_ACQ_LO, Width::B4, 0x2000);
+        nvme.write(REG_ACQ_HI, Width::B4, 0);
+        nvme.write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | 1);
+
+        let mut ccq = [0u32; 16];
+        ccq[0] = u32::from(ADMIN_CREATE_CQ) | (1 << 16);
+        ccq[6] = 0x4000;
+        ccq[10] = (7 << 16) | 1;
+        ccq[11] = 1;
+        write_sqe(&mut ram, 0x1000, 0, &ccq);
+
+        let mut csq = [0u32; 16];
+        csq[0] = u32::from(ADMIN_CREATE_SQ) | (2 << 16);
+        csq[6] = 0x3000;
+        csq[10] = (7 << 16) | 1;
+        csq[11] = (1 << 16) | 1;
+        write_sqe(&mut ram, 0x1000, 1, &csq);
+
+        nvme.write(0x1000, Width::B4, 2);
+        nvme.process(&mut ram);
+        assert!(nvme.take_violations().is_empty());
+
+        let mut rd = [0u32; 16];
+        rd[0] = u32::from(NVM_READ) | (10 << 16);
+        rd[1] = 2;
+        rd[6] = 0x6000;
+        rd[12] = 0;
+        write_sqe(&mut ram, 0x3000, 0, &rd);
+        nvme.write(0x1008, Width::B4, 1);
+        nvme.process(&mut ram);
+        let dw3 = ram.read(0x4000 + 12, Width::B4) as u32;
+        assert_eq!(dw3 >> 17, u32::from(STATUS_UNRECOVERED_READ_RETRYABLE));
+
+        rd[0] = u32::from(NVM_READ) | (11 << 16);
+        rd[12] = 2; // 3 x 4 KiB = 12 KiB > MDTS 8 KiB
+        write_sqe(&mut ram, 0x3000, 1, &rd);
+        nvme.write(0x1008, Width::B4, 2);
+        nvme.process(&mut ram);
+        assert!(nvme.take_violations().iter().any(|v| matches!(
+            v,
+            NvmeViolation::MdtsExceeded {
+                transfer_bytes: 12288,
+                max_bytes: 8192
+            }
+        )));
     }
 }
