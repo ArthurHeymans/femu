@@ -40,6 +40,7 @@ options:
                            writes stay in memory and are not written back
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
+  --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
   --key <hex>@<n>          inject PS/2 set-1 scancode <hex> after <n> instructions
   --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
   --initrd <file>          attach an initramfs image for --kernel
@@ -75,6 +76,7 @@ struct Options {
     cmos: Option<PathBuf>,
     /// Optional path to save the 256-byte CMOS NVRAM image after the run.
     save_cmos: Option<PathBuf>,
+    dumps: Vec<(u64, usize, PathBuf)>,
     /// Scheduled PS/2 set-1 scancode injections `(instruction_count, scancode)`.
     keys: Vec<(u64, u8)>,
 }
@@ -90,6 +92,17 @@ fn parse_key(arg: &str) -> Result<(u64, u8), String> {
     let scancode = u8::from_str_radix(digits, 16).map_err(|e| format!("--key {code}: {e}"))?;
     let when = at.parse().map_err(|e| format!("--key {at}: {e}"))?;
     Ok((when, scancode))
+}
+
+fn parse_dump(arg: &str) -> Result<(u64, usize, PathBuf), String> {
+    let usage = || "--dump takes <addr>+<len>=<file>".to_string();
+    let (range, file) = arg.split_once('=').ok_or_else(usage)?;
+    let (addr, len) = range.split_once('+').ok_or_else(usage)?;
+    let number = |text: &str| {
+        let text = text.trim_start_matches("0x");
+        u64::from_str_radix(text, 16).map_err(|e| format!("--dump {arg}: {e}"))
+    };
+    Ok((number(addr)?, number(len)? as usize, PathBuf::from(file)))
 }
 
 fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
@@ -116,6 +129,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut disk = None;
     let mut cmos = None;
     let mut save_cmos = None;
+    let mut dumps = Vec::new();
     let mut keys = Vec::new();
     let mut routes = false;
     while let Some(arg) = args.next() {
@@ -145,6 +159,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--disk" => disk = Some(PathBuf::from(value()?)),
             "--cmos" => cmos = Some(PathBuf::from(value()?)),
             "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
+            "--dump" => dumps.push(parse_dump(&value()?)?),
             "--key" => keys.push(parse_key(&value()?)?),
             "--kernel" => kernel = Some(PathBuf::from(value()?)),
             "--initrd" => initrd = Some(PathBuf::from(value()?)),
@@ -172,6 +187,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         disk,
         cmos,
         save_cmos,
+        dumps,
         keys,
     })
 }
@@ -180,6 +196,7 @@ fn run_loop<C: Chipset>(
     mut machine: Machine<C>,
     max_instructions: u64,
     log_instructions: bool,
+    dumps: &[(u64, usize, PathBuf)],
     mut on_step: impl FnMut(&mut Machine<C>) -> bool,
     after: impl FnOnce(&mut Machine<C>) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
@@ -205,6 +222,16 @@ fn run_loop<C: Chipset>(
         }
     };
     machine.system.trace.flush()?;
+    for (addr, len, path) in dumps {
+        let mut bytes = vec![0u8; *len];
+        let access = femu_pc::Access {
+            write: false,
+            fetch: false,
+            smm: false,
+        };
+        let got = machine.system.chipset.peek(*addr, access, &mut bytes);
+        std::fs::write(path, &bytes[..got]).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
 
     let reason = match stop {
         None => "instruction limit reached".into(),
@@ -286,6 +313,7 @@ where
         machine,
         options.max_instructions,
         options.instructions,
+        &options.dumps,
         |machine| {
             while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
                 machine.system.chipset.i8042.push_scancode(keys[next_key].1);
@@ -412,6 +440,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     machine,
                     remaining,
                     options.instructions,
+                    &options.dumps,
                     |m| boot_num < 2 && m.system.chipset.reset_pending(),
                     |machine| {
                         ran = machine.system.instructions;

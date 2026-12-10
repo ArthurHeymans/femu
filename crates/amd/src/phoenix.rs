@@ -12,11 +12,11 @@ use femu_pc::ioapic::IoApic;
 use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
-use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, MsrSpec};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity, PcieFunction};
 
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::fch::{FchUarts, PciIntr};
 use crate::psp_boot::PspBootImage;
 use crate::smn::Smn;
 
@@ -48,6 +48,17 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x7, 0),
         [0x0000_0000, 0x219c_91a9, 0x0040_0004, 0x0000_0000],
     ),
+    // Leaf 5: MONITOR/MWAIT, 64-byte lines, one C0 and one C1 sub-state
+    // (the 8945HS's values).
+    (
+        (0x5, 0),
+        [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
+    ),
+    // Leaf 6: the APIC timer runs in every C-state (ARAT).
+    (
+        (0x6, 0),
+        [0x0000_0004, 0x0000_0000, 0x0000_0000, 0x0000_0000],
+    ),
     // Leaf 0xb: topology
     (
         (0xb, 0),
@@ -75,7 +86,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x8000_0000, 0),
         [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
-    // Leaf 0x8000_0001: signature + package nibble 5 in EBX, LM/NX/SYSCALL/RDTSCP/1GB pages in EDX
+    // Leaf 0x8000_0001: signature + package nibble 5 in EBX, LM/NX/SYSCALL/RDTSCP/1GB pages in EDX.
     (
         (0x8000_0001, 0),
         [SIGNATURE, 0x5000_0000, 0x75c2_37ff, 0x2fd3_fbff],
@@ -107,6 +118,12 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ((0x8000_0007, 0), [0, 0, 0, 0x0000_6599]),
     // Address sizes: 48-bit physical, 48-bit virtual; 1 core reported initially
     ((0x8000_0008, 0), [0x0000_3030, 0x3193_f257, 0x0000_4000, 0]),
+    // SVM (0x8000_000a): revision 1, 32768 ASIDs, the 8945HS's features.
+    // VMRUN isn't implemented; enabling SVM is (EFER.SVME, VM_HSAVE_PA).
+    (
+        (0x8000_000a, 0),
+        [0x0000_0001, 0x0000_8000, 0x0000_0000, 0x1ebf_9cff],
+    ),
     // Extended topology (0x8000_001e): 1 core / 1 thread per core in single-core emulation
     ((0x8000_001e, 0), [0, 0, 0, 0]),
     // SME/SEV (0x8000_001f): none active
@@ -128,6 +145,7 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::ro(0xfe, 0x0000_0000_0000_0508), // IA32_MTRRCAP
         MsrSpec::rw(0x277, 0x0007_0406_0007_0406), // IA32_PAT
         MsrSpec::rw(0x2ff, 0x0000_0000_0000_0c06), // IA32_MTRR_DEF_TYPE (WB + FE + E)
+        MsrSpec::rw(0xda0, 0),                    // IA32_XSS
         MsrSpec::rw(0xc000_0080, 0),              // IA32_EFER
         MsrSpec::rw(0xc000_0081, 0),              // STAR
         MsrSpec::rw(0xc000_0082, 0),              // LSTAR
@@ -154,6 +172,8 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_0114, 0),                     // VM_CR
         MsrSpec::rw(0xc001_0115, 0),                     // IGNNE
         MsrSpec::rw(0xc001_0116, 0),                     // SMM_CTL
+        MsrSpec::rw(0xc001_0117, 0),                     // VM_HSAVE_PA
+        MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO (1.0)
         MsrSpec::rw(0xc001_0140, 0),                     // OS_VW_ID_LENGTH
     ];
     // Fixed-range MTRRs + 8 variable MTRR pairs.
@@ -381,63 +401,6 @@ impl Device for AcpiPmTimer {
 
     fn name(&self, _offset: u64) -> Option<String> {
         Some("pm_tmr".into())
-    }
-}
-
-/// FCH MMIO DesignWare 8250 UART at `0xfedc_9000` (32-bit register stride).
-struct FchUart {
-    output: Box<dyn Write>,
-    lcr: u8,
-    ier: u8,
-    mcr: u8,
-    scr: u8,
-}
-
-impl FchUart {
-    fn new(output: Box<dyn Write>) -> Self {
-        Self {
-            output,
-            lcr: 0,
-            ier: 0,
-            mcr: 0,
-            scr: 0,
-        }
-    }
-}
-
-impl Device for FchUart {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset >> 2 {
-            0 => 0,
-            1 => u64::from(self.ier),
-            2 => 0x01, // IIR: no interrupt pending
-            3 => u64::from(self.lcr),
-            4 => u64::from(self.mcr),
-            5 => 0x60, // LSR: THRE | TEMT
-            6 => 0xf0, // MSR: DCD | RI | DSR | CTS (also satisfies MCR=0x1f loopback)
-            7 => u64::from(self.scr),
-            31 => 0x06, // DW8250 USR (+0x7c): TFNF | TFE
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let byte = value as u8;
-        match offset >> 2 {
-            0 if self.lcr & 0x80 == 0 => {
-                let _ = self.output.write_all(&[byte]);
-                let _ = self.output.flush();
-            }
-            1 if self.lcr & 0x80 == 0 => self.ier = byte,
-            3 => self.lcr = byte,
-            4 => self.mcr = byte,
-            7 => self.scr = byte,
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("fch_uart[{:#x}]", offset))
     }
 }
 
@@ -911,6 +874,14 @@ impl Device for FchAcpiMmio {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        // PMxC0 S5_RESET_STATUS is write-1-to-clear. A normal power-on leaves
+        // no reason (Linux on the vendor firmware prints none).
+        const S5_RESET_STATUS: std::ops::Range<u64> = 0x3c0..0x3c4;
+        if S5_RESET_STATUS.contains(&offset) {
+            let current = self.0.read(offset, width);
+            self.0.write(offset, width, current & !value);
+            return;
+        }
         self.0.write(offset, width, value);
         // AOAC device control/status pairs live at 0x1e40..0x1e80:
         // even byte = DEVCTRL (bit 3 = PWR_ON_DEV), odd byte = DEVSTS (0x07 = powered on).
@@ -1167,8 +1138,13 @@ pub struct Phoenix {
     pub pit: Pit,
     pub cmos: Cmos,
     pub ioapic: IoApic,
-    pub uart: Uart,
-    fch_uart: FchUart,
+    /// The NBIO IOAPIC, where IOHC's IOAPIC BAR puts it. Nothing interrupts
+    /// through it yet (it serves PCIe INTx).
+    pub nbio_ioapic: IoApic,
+    /// The PIC's inputs, for FCH interrupts routed to it.
+    isa_irqs: [Line; 16],
+    pub uarts: FchUarts,
+    pci_intr: PciIntr,
     post: PostPort,
     pmio_port: FchPmioPort,
     pm1: Latch<8>,
@@ -1299,24 +1275,22 @@ impl Phoenix {
         //    holes causes MemDetect's [1M..TOM-TSEG) SystemMemory HOB to overlap
         //    and get dropped by DxeCore GCD init).
         if let Some(apob_dst) = boot.apob_dst {
-            let holes = [
-                MemoryHole {
-                    base: DEFAULT_TOM,
-                    size: 0x1_0000_0000 - DEFAULT_TOM,
-                    kind: HoleType::Mmio,
-                },
-            ];
+            let holes = [MemoryHole {
+                base: DEFAULT_TOM,
+                size: 0x1_0000_0000 - DEFAULT_TOM,
+                kind: HoleType::Mmio,
+            }];
             let apob_bytes = apob::build_apob(DEFAULT_TOM, &holes);
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
         let irq_lines: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit = Pit::new(clock.clone(), irq_lines[0].clone());
+        let isa_irqs = irq_lines.clone();
         let pic = Pic::new(irq_lines);
         let ioapic = IoApic::default();
         let cmos = Cmos::default();
-        let uart = Uart::new(Box::new(std::io::sink()));
-        let fch_uart = FchUart::new(console);
+        let uarts = FchUarts::new(console);
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
 
         let mut pci_functions = BTreeMap::new();
@@ -1440,8 +1414,10 @@ impl Phoenix {
             pit,
             cmos,
             ioapic,
-            uart,
-            fch_uart,
+            nbio_ioapic: IoApic::default(),
+            isa_irqs,
+            uarts,
+            pci_intr: PciIntr::default(),
             post: PostPort::default(),
             pmio_port: FchPmioPort::default(),
             pm1: Latch::default(),
@@ -1655,7 +1631,11 @@ fn mpio_get_ask(ram: &mut Ram, get_ask: crate::smn::MpioGetAsk) {
             0x30 => 8,
             _ => 0,
         };
-        ram.write(ask + 0x20, Width::B4, u64::from(state | local[wrapper] << 16));
+        ram.write(
+            ask + 0x20,
+            Width::B4,
+            u64::from(state | local[wrapper] << 16),
+        );
         local[wrapper] += 1;
     }
 }
@@ -1687,6 +1667,12 @@ impl Chipset for Phoenix {
         // IOAPIC
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
+        }
+        // NBIO IOAPIC
+        if let Some(base) = self.host_bridge.smn.borrow().ioapic_bar_base()
+            && (base..base + 0x100).contains(&addr)
+        {
+            return Some(Hit::new(&mut self.nbio_ioapic, addr - base, "nbio_ioapic"));
         }
         // FCH SPI MMIO
         if (0xfec1_0000..0xfec1_1000).contains(&addr) {
@@ -1725,9 +1711,10 @@ impl Chipset for Phoenix {
         if (0xfed8_0000..0xfed8_2000).contains(&addr) {
             return Some(Hit::new(&mut self.fch_mmio, addr - 0xfed8_0000, "fch_mmio"));
         }
-        // FCH UART0 MMIO at 0xfedc_9000
-        if (0xfedc_9000..0xfedc_9100).contains(&addr) {
-            return Some(Hit::new(&mut self.fch_uart, addr - 0xfedc_9000, "fch_uart"));
+        // FCH UARTs and their legacy decode
+        if FchUarts::decodes(addr) {
+            let (uart, offset) = self.uarts.memory(addr)?;
+            return Some(Hit::new(uart, offset, "fch_uart"));
         }
         // PSP BAR MMIO (1 MiB window configured via SMN 0x13b1_02e0)
         if let Some(psp_base) = self.host_bridge.smn.borrow().psp_bar_base()
@@ -1780,7 +1767,15 @@ impl Chipset for Phoenix {
             0x61 => Some(Hit::new(&mut self.port61, 0, "port61")),
             0x70..=0x73 => Some(Hit::new(&mut self.cmos, u64::from(port - 0x70), "cmos")),
             0x80..=0x83 => Some(Hit::new(&mut self.post, u64::from(port - 0x80), "post")),
-            0x3f8..=0x3ff => Some(Hit::new(&mut self.uart, u64::from(port - 0x3f8), "uart")),
+            _ if self.uarts.decodes_port(port) => {
+                let (uart, offset) = self.uarts.port(port)?;
+                Some(Hit::new(uart, offset, "fch_uart"))
+            }
+            0xc00..=0xc01 => Some(Hit::new(
+                &mut self.pci_intr,
+                u64::from(port - 0xc00),
+                "pci_intr",
+            )),
             0xcd6..=0xcd7 => Some(Hit::new(
                 &mut self.pmio_port,
                 u64::from(port - 0xcd6),
@@ -1850,6 +1845,8 @@ impl Chipset for Phoenix {
     fn tick(&mut self) {
         self.pit.tick();
         self.hpet.tick(&mut self.ioapic);
+        self.pci_intr
+            .deliver_uarts(&self.uarts, &mut self.ioapic, &self.isa_irqs);
         let get_ask = self.host_bridge.smn.borrow_mut().take_mpio_get_ask();
         if let Some(get_ask) = get_ask {
             mpio_get_ask(&mut self.ram, get_ask);

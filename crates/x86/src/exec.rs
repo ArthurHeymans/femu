@@ -255,7 +255,7 @@ impl Cpu {
         self.flags = self.flags & !STATUS | status & STATUS;
     }
 
-    fn set_flag(&mut self, bit: u32, on: bool) {
+    pub(crate) fn set_flag(&mut self, bit: u32, on: bool) {
         self.flags = if on {
             self.flags | bit
         } else {
@@ -1436,6 +1436,10 @@ impl Cpu {
             M::Iret | M::Iretd | M::Iretq => {
                 let width = self.operand_width(instr);
                 self.interrupt_return(env, width)?;
+            }
+            M::Verr | M::Verw => {
+                let selector = self.read(env, instr, 0)? as u16;
+                self.verify_segment(env, selector, instr.mnemonic() == M::Verw)?;
             }
             M::Swapgs => {
                 std::mem::swap(&mut self.seg[seg::GS].base, &mut self.kernel_gs_base);

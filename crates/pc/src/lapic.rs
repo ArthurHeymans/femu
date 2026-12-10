@@ -1,11 +1,11 @@
 //! The local APIC of a P6-family processor: its registers, so far.
 //!
 //! An interrupt command completes at once, so the delivery status bit never
-//! reads pending; the machine carries out INIT and start-up commands. No
-//! interrupt reaches the processor through this model yet and the timer does
-//! not count.
+//! reads pending; the machine carries out INIT and start-up commands. The
+//! timer counts on the machine's clock at [`TIMER_HZ`] before the divider,
+//! in one-shot and periodic mode, and interrupts through the IRR.
 
-use femu_bus::{Device, Reg};
+use femu_bus::{Clock, Device, Reg};
 use tock_registers::register_bitfields;
 
 register_bitfields![u32,
@@ -35,6 +35,12 @@ register_bitfields![u32,
 
 /// A local vector table entry is masked after reset.
 const MASKED: u32 = 1 << 16;
+/// LVT timer mode bits 18:17: periodic is 01b.
+const TIMER_PERIODIC: u32 = 1 << 17;
+
+/// The timer's input clock. AMD's APIC timer runs on the 100 MHz reference
+/// clock (an assumption for Zen; there is no CPUID for it).
+pub const TIMER_HZ: u64 = 100_000_000;
 
 /// The 4 KiB register page at the address in IA32_APIC_BASE.
 #[derive(Device, Default)]
@@ -73,12 +79,17 @@ pub struct LocalApic {
     pub lvt_lint1: Reg<u32>,
     #[reg(0x370, mask = 0x0001_00ff, reset = MASKED)]
     pub lvt_error: Reg<u32>,
-    #[reg(0x380)]
+    #[reg(0x380, write = Self::timer_armed)]
     pub timer_initial_count: Reg<u32>,
-    #[reg(0x390, ro)]
+    #[reg(0x390, ro, read = Self::timer_count)]
     pub timer_current_count: Reg<u32>,
-    #[reg(0x3e0, mask = 0xb)]
+    #[reg(0x3e0, mask = 0xb, write = Self::timer_divided)]
     pub timer_divide: Reg<u32>,
+
+    clock: Clock,
+    /// When the current count was last the initial count, in nanoseconds;
+    /// `None` while the timer is stopped.
+    timer_start: Option<u64>,
 
     /// An interrupt command written and not yet carried out by the machine.
     command: Option<u32>,
@@ -91,12 +102,89 @@ pub struct LocalApic {
 impl LocalApic {
     pub const LEN: u64 = 0x1000;
 
-    /// The local APIC of the processor with this APIC ID.
-    pub fn new(id: u8) -> Self {
-        let mut apic = Self::default();
+    /// The local APIC of the processor with this APIC ID, timed by `clock`.
+    pub fn new(id: u8, clock: Clock) -> Self {
+        let mut apic = Self {
+            clock,
+            ..Self::default()
+        };
         apic.reset();
         apic.id.set(u32::from(id) << 24);
         apic
+    }
+
+    /// Nanoseconds per count with divide configuration `bits`.
+    fn count_ns(bits: u32) -> f64 {
+        let code = (bits & 3) | (bits >> 1 & 4);
+        let divide = if code == 7 { 1 } else { 2u64 << code };
+        1e9 * divide as f64 / TIMER_HZ as f64
+    }
+
+    fn timer_armed(&mut self, _old: u32) {
+        self.timer_start = (self.timer_initial_count.get() != 0).then(|| self.clock.now());
+    }
+
+    /// A new divider keeps the counts already done.
+    fn timer_divided(&mut self, old: u32) {
+        let Some(start) = self.timer_start else {
+            return;
+        };
+        let now = self.clock.now();
+        let done = (now - start) as f64 / Self::count_ns(old);
+        self.timer_start = Some(now - (done * Self::count_ns(self.timer_divide.get())) as u64);
+    }
+
+    /// Counts done since the timer started.
+    fn timer_done(&self, start: u64) -> u64 {
+        ((self.clock.now() - start) as f64 / Self::count_ns(self.timer_divide.get())) as u64
+    }
+
+    fn timer_count(&mut self) -> u32 {
+        let Some(start) = self.timer_start else {
+            return 0;
+        };
+        let initial = u64::from(self.timer_initial_count.get());
+        let done = self.timer_done(start);
+        let left = if self.lvt_timer.get() & TIMER_PERIODIC != 0 {
+            initial - done % initial
+        } else {
+            initial.saturating_sub(done)
+        };
+        left as u32
+    }
+
+    /// When the timer reaches zero next, in clock nanoseconds.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        let start = self.timer_start?;
+        let initial = u64::from(self.timer_initial_count.get());
+        let period = initial as f64 * Self::count_ns(self.timer_divide.get());
+        let mut deadline = start + period as u64;
+        if self.lvt_timer.get() & TIMER_PERIODIC != 0 && deadline <= self.clock.now() {
+            let periods = (self.clock.now() - start) as f64 / period;
+            deadline = start + ((periods.floor() + 1.0) * period) as u64;
+        }
+        Some(deadline)
+    }
+
+    /// Raises the timer interrupt if the count reached zero since the last
+    /// call. A periodic timer starts over; a one-shot timer stops.
+    pub fn tick(&mut self) {
+        let Some(start) = self.timer_start else {
+            return;
+        };
+        let initial = u64::from(self.timer_initial_count.get());
+        let done = self.timer_done(start);
+        if done < initial {
+            return;
+        }
+        let lvt = self.lvt_timer.get();
+        if lvt & MASKED == 0 {
+            self.raise(lvt as u8);
+        }
+        self.timer_start = (lvt & TIMER_PERIODIC != 0).then(|| {
+            let periods = done / initial * initial;
+            start + (periods as f64 * Self::count_ns(self.timer_divide.get())) as u64
+        });
     }
 
     fn command_written(&mut self, _old: u32) {
@@ -160,7 +248,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_command_is_never_left_pending() {
-        let mut apic = LocalApic::new(0);
+        let mut apic = LocalApic::new(0, Clock::new());
         // INIT to all but self, with every reserved and read-only bit set.
         apic.write(0x300, Width::B4, 0xfff3_3000 | 0x000c_4500);
         let command = &apic.interrupt_command;
@@ -171,5 +259,22 @@ mod tests {
         );
         assert_eq!(apic.read(0x320, Width::B4), u64::from(MASKED));
         assert_eq!(apic.name(0x300).as_deref(), Some("interrupt_command"));
+    }
+
+    #[test]
+    fn the_periodic_timer_counts_down_and_interrupts_every_period() {
+        let clock = Clock::new();
+        let mut apic = LocalApic::new(0, clock.clone());
+        apic.write(0x3e0, Width::B4, 0xb); // divide by 1: 10 ns a count
+        apic.write(0x320, Width::B4, u64::from(TIMER_PERIODIC) | 0x40);
+        apic.write(0x380, Width::B4, 1000);
+        clock.advance(4_000);
+        assert_eq!(apic.read(0x390, Width::B4), 600);
+        apic.tick();
+        assert_eq!(apic.next_vector(), None);
+        clock.advance(6_000);
+        apic.tick();
+        assert_eq!(apic.next_vector(), Some(0x40));
+        assert_eq!(apic.read(0x390, Width::B4), 1000, "started over");
     }
 }

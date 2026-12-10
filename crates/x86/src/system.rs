@@ -2,7 +2,7 @@
 
 use femu_bus::Width;
 
-use crate::alu::{IF, TF};
+use crate::alu::{IF, TF, ZF};
 use crate::cpu::{Cpu, Env, Exec, Fault, Segment, unimplemented};
 use crate::seg;
 
@@ -42,6 +42,11 @@ impl Descriptor {
         self.hi & 1 << 9 != 0
     }
 
+    /// Bit 10 of a code segment: conforming.
+    fn conforming(&self) -> bool {
+        self.is_code() && self.hi & 1 << 10 != 0
+    }
+
     fn system_type(&self) -> u32 {
         self.hi >> 8 & 0xf
     }
@@ -79,6 +84,40 @@ impl Cpu {
             lo: self.read_supervisor_linear(env, at, Width::B4)? as u32,
             hi: self.read_supervisor_linear(env, at + 4, Width::B4)? as u32,
         })
+    }
+
+    /// VERR and VERW: ZF says whether the segment `selector` names can be
+    /// read (or written) from the current privilege level. A selector past
+    /// the table's limit clears ZF rather than faulting.
+    pub(crate) fn verify_segment(
+        &mut self,
+        env: &mut impl Env,
+        selector: u16,
+        write: bool,
+    ) -> Exec {
+        let accessible = if selector & !3 == 0 {
+            false
+        } else {
+            match self.descriptor(env, selector) {
+                Ok(d) => {
+                    let privileged = d.dpl() >= u16::from(self.cpl()) && d.dpl() >= selector & 3;
+                    let usable = match (write, d.is_code()) {
+                        (true, true) => false,
+                        (true, false) => d.rw(),
+                        (false, true) => d.rw(),
+                        (false, false) => true,
+                    };
+                    d.present()
+                        && d.is_memory()
+                        && usable
+                        && (privileged || (!write && d.conforming()))
+                }
+                Err(crate::cpu::Trap::Fault(Fault::GeneralProtection(_))) => false,
+                Err(other) => return Err(other),
+            }
+        };
+        self.set_flag(ZF, accessible);
+        Ok(())
     }
 
     /// Loads a data or stack segment register.

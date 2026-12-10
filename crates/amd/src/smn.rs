@@ -38,6 +38,7 @@ const MPIO_READY_OK: u32 = 0x8000_0001;
 
 /// NBIO PSP BAR low/high SMN addresses (`NBIFMM::PSP_BASE_ADDR_LO/HI`).
 pub const NBIO_PSP_BAR_LO: u32 = 0x13b1_02e0;
+const NBIO_IOAPIC_BAR_LO: u32 = 0x13b1_02f0;
 pub const NBIO_PSP_BAR_HI: u32 = 0x13b1_02e4;
 
 /// State of the SMN register fabric for one die.
@@ -227,6 +228,18 @@ impl Smn {
     pub fn complete_psp_cmd(&mut self, status: u16) {
         self.pending_psp_cmd = None;
         self.psp_cmd = C2P_READY | u32::from(status);
+    }
+
+    /// The NBIO IOAPIC's base from `IOAPIC_BASE_ADDR_LO`/`HI` (IOHC 2F0h),
+    /// if enabled.
+    pub fn ioapic_bar_base(&self) -> Option<u64> {
+        let lo = self.regs.get(&NBIO_IOAPIC_BAR_LO).copied().unwrap_or(0);
+        let hi = self
+            .regs
+            .get(&(NBIO_IOAPIC_BAR_LO + 4))
+            .copied()
+            .unwrap_or(0);
+        (lo & 1 != 0).then(|| u64::from(hi) << 32 | u64::from(lo & 0xffff_ff00))
     }
 
     /// Returns the enabled 32-bit PSP BAR base address from `NBIO_PSP_BAR_LO`, if enabled.
