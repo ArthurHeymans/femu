@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Ram, Width};
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
 use femu_pc::nvme::{self, Nvme};
@@ -44,14 +44,32 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     // Leaf 1: signature 00a70f52, 16 logical CPUs, SSE3..AVX/AES/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC
     ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x7ed8_320b, 0x178b_fbff]),
     // Leaf 7.0: FSGSBASE, BMI1, AVX2, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA
-    ((0x7, 0), [0x0000_0000, 0x219c_91a9, 0x0040_0004, 0x0000_0000]),
+    (
+        (0x7, 0),
+        [0x0000_0000, 0x219c_91a9, 0x0040_0004, 0x0000_0000],
+    ),
     // Leaf 0xb: topology
-    ((0xb, 0), [0x0000_0001, 0x0000_0002, 0x0000_0100, 0x0000_0000]),
-    ((0xb, 1), [0x0000_0004, 0x0000_0010, 0x0000_0201, 0x0000_0000]),
+    (
+        (0xb, 0),
+        [0x0000_0001, 0x0000_0002, 0x0000_0100, 0x0000_0000],
+    ),
+    (
+        (0xb, 1),
+        [0x0000_0004, 0x0000_0010, 0x0000_0201, 0x0000_0000],
+    ),
     // Leaf 0xd.0..2: XSAVE (x87 + SSE + AVX YMM_Hi128 at offset 0x240, size 0x100 -> total 0x340)
-    ((0xd, 0), [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000]),
-    ((0xd, 1), [0x0000_0001, 0x0000_0340, 0x0000_0000, 0x0000_0000]),
-    ((0xd, 2), [0x0000_0100, 0x0000_0240, 0x0000_0000, 0x0000_0000]),
+    (
+        (0xd, 0),
+        [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000],
+    ),
+    (
+        (0xd, 1),
+        [0x0000_0001, 0x0000_0340, 0x0000_0000, 0x0000_0000],
+    ),
+    (
+        (0xd, 2),
+        [0x0000_0100, 0x0000_0240, 0x0000_0000, 0x0000_0000],
+    ),
     // Extended leaf 0x8000_0000: "AuthenticAMD", max extended leaf 0x8000_0021
     (
         (0x8000_0000, 0),
@@ -106,37 +124,37 @@ fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
 
 fn msrs() -> Vec<MsrSpec> {
     let mut msrs = vec![
-        MsrSpec::rw(0x1b, 0x0000_0000_fee0_0900),         // IA32_APIC_BASE (BSP + EN)
-        MsrSpec::ro(0xfe, 0x0000_0000_0000_0508),         // IA32_MTRRCAP
-        MsrSpec::rw(0x277, 0x0007_0406_0007_0406),        // IA32_PAT
-        MsrSpec::rw(0x2ff, 0x0000_0000_0000_0c06),        // IA32_MTRR_DEF_TYPE (WB + FE + E)
-        MsrSpec::rw(0xc000_0080, 0),                      // IA32_EFER
-        MsrSpec::rw(0xc000_0081, 0),                      // STAR
-        MsrSpec::rw(0xc000_0082, 0),                      // LSTAR
-        MsrSpec::rw(0xc000_0083, 0),                      // CSTAR
-        MsrSpec::rw(0xc000_0084, 0),                      // SFMASK
-        MsrSpec::rw(0xc000_0100, 0),                      // FS_BASE
-        MsrSpec::rw(0xc000_0101, 0),                      // GS_BASE
-        MsrSpec::rw(0xc000_0102, 0),                      // KERNEL_GS_BASE
-        MsrSpec::rw(0xc000_0103, 0),                      // TSC_AUX
+        MsrSpec::rw(0x1b, 0x0000_0000_fee0_0900), // IA32_APIC_BASE (BSP + EN)
+        MsrSpec::ro(0xfe, 0x0000_0000_0000_0508), // IA32_MTRRCAP
+        MsrSpec::rw(0x277, 0x0007_0406_0007_0406), // IA32_PAT
+        MsrSpec::rw(0x2ff, 0x0000_0000_0000_0c06), // IA32_MTRR_DEF_TYPE (WB + FE + E)
+        MsrSpec::rw(0xc000_0080, 0),              // IA32_EFER
+        MsrSpec::rw(0xc000_0081, 0),              // STAR
+        MsrSpec::rw(0xc000_0082, 0),              // LSTAR
+        MsrSpec::rw(0xc000_0083, 0),              // CSTAR
+        MsrSpec::rw(0xc000_0084, 0),              // SFMASK
+        MsrSpec::rw(0xc000_0100, 0),              // FS_BASE
+        MsrSpec::rw(0xc000_0101, 0),              // GS_BASE
+        MsrSpec::rw(0xc000_0102, 0),              // KERNEL_GS_BASE
+        MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         // AMD Family 19h MSRs (PSP leaves DRAM + MTRRs + MMCONF initialized)
-        MsrSpec::rw(0xc001_0010, 0x001c_0000),            // SYS_CFG (MtrrFixDramEn|ModEn|VarDramEn)
-        MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000),  // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM),            // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),                      // TOP_MEM2
-        MsrSpec::rw(0xc001_0020, 0),                      // PATCH_LOADER
-        MsrSpec::rw(MSR_MMIO_CONF_BASE, MMCONF_MSR_RESET),// MMIO_CONF_BASE
-        MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070),  // PSTATE_CUR_LIM
-        MsrSpec::rw(0xc001_0062, 0),                      // PSTATE_CTL
-        MsrSpec::ro(0xc001_0063, 0),                      // PSTATE_STAT
-        MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_08a0),  // PSTATE_0 (En=1, DfsId=8, Fid=0xa0 -> 4000 MHz)
-        MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000),  // SMM_BASE
-        MsrSpec::rw(0xc001_0112, 0),                      // SMM_TSEG_BASE
-        MsrSpec::rw(0xc001_0113, 0),                      // SMM_TSEG_MASK
-        MsrSpec::rw(0xc001_0114, 0),                      // VM_CR
-        MsrSpec::rw(0xc001_0115, 0),                      // IGNNE
-        MsrSpec::rw(0xc001_0116, 0),                      // SMM_CTL
-        MsrSpec::rw(0xc001_0140, 0),                      // OS_VW_ID_LENGTH
+        MsrSpec::rw(0xc001_0010, 0x001c_0000), // SYS_CFG (MtrrFixDramEn|ModEn|VarDramEn)
+        MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
+        MsrSpec::rw(0xc001_001a, DEFAULT_TOM), // TOP_MEM
+        MsrSpec::rw(0xc001_001d, 0),           // TOP_MEM2
+        MsrSpec::rw(0xc001_0020, 0),           // PATCH_LOADER
+        MsrSpec::rw(MSR_MMIO_CONF_BASE, MMCONF_MSR_RESET), // MMIO_CONF_BASE
+        MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
+        MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
+        MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
+        MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_08a0), // PSTATE_0 (En=1, DfsId=8, Fid=0xa0 -> 4000 MHz)
+        MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000), // SMM_BASE
+        MsrSpec::rw(0xc001_0112, 0),                     // SMM_TSEG_BASE
+        MsrSpec::rw(0xc001_0113, 0),                     // SMM_TSEG_MASK
+        MsrSpec::rw(0xc001_0114, 0),                     // VM_CR
+        MsrSpec::rw(0xc001_0115, 0),                     // IGNNE
+        MsrSpec::rw(0xc001_0116, 0),                     // SMM_CTL
+        MsrSpec::rw(0xc001_0140, 0),                     // OS_VW_ID_LENGTH
     ];
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
@@ -803,7 +821,9 @@ impl Device for Hpet {
         let shift = (offset & 7) * 8;
         let val = match aligned {
             // General Capabilities & ID: 69841279 fs period (14.31818 MHz), 64-bit counter, 3 timers, AMD vendor
-            0x00 => (69_841_279u64 << 32) | (0x1022u64 << 16) | (1 << 15) | (1 << 13) | (2 << 8) | 1,
+            0x00 => {
+                (69_841_279u64 << 32) | (0x1022u64 << 16) | (1 << 15) | (1 << 13) | (2 << 8) | 1
+            }
             0x10 => self.config,
             0x20 => self.int_status,
             0xf0 => self.counter(),
@@ -1033,8 +1053,7 @@ impl AmdIommu {
             if opcode == 1 {
                 // COMPLETION_WAIT
                 if dw0 & 1 != 0 {
-                    let store_addr =
-                        u64::from(dw0 & !7) | (u64::from(dw1 & 0x000f_ffff) << 32);
+                    let store_addr = u64::from(dw0 & !7) | (u64::from(dw1 & 0x000f_ffff) << 32);
                     ram.write(store_addr, Width::B4, u64::from(dw2));
                     ram.write(store_addr + 4, Width::B4, u64::from(dw3));
                 }
@@ -1087,6 +1106,18 @@ impl AmdIommu {
             level = next_level;
         }
         None
+    }
+}
+
+/// Adapts [`AmdIommu`] for a single PCIe requester ID to [`DmaTranslator`].
+struct IommuTranslator<'a> {
+    iommu: &'a AmdIommu,
+    dev_id: u16,
+}
+
+impl DmaTranslator for IommuTranslator<'_> {
+    fn translate(&self, ram: &mut Ram, iova: u64, _write: bool) -> Option<u64> {
+        self.iommu.translate(ram, self.dev_id, iova)
     }
 }
 
@@ -1545,7 +1576,9 @@ impl Phoenix {
         }
         // AMD DF4 Fabric Indirect Config Access Data (FICAD0..3 at 00:18.4 0xa0..0xc0),
         // addressed by FICAA0..3 at 00:18.4 0x80..0x90 (bits 13:11 = func, bits 10:1 = dword reg).
-        if bdf == Bdf::new(0, 0x18, 4) && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0
+        if bdf == Bdf::new(0, 0x18, 4)
+            && (0xa0..0xc0).contains(&offset)
+            && ((offset - 0xa0) & 4) == 0
         {
             let pair = (offset - 0xa0) / 8;
             let ficaa = self
@@ -1603,7 +1636,9 @@ impl Chipset for Phoenix {
             return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
         }
         // ECAM / MMCONF
-        if self.mmconf_enabled && addr >= self.mmconf_base && addr < self.mmconf_base + self.mmconf_len
+        if self.mmconf_enabled
+            && addr >= self.mmconf_base
+            && addr < self.mmconf_base + self.mmconf_len
         {
             let rel = addr - self.mmconf_base;
             let bus = ((rel >> 20) & 0xff) as u8;
@@ -1622,7 +1657,11 @@ impl Chipset for Phoenix {
         }
         // FCH eSPI MMIO
         if (0xfec2_0000..0xfec2_1000).contains(&addr) {
-            return Some(Hit::new(&mut self.espi_mmio, addr - 0xfec2_0000, "fch_espi"));
+            return Some(Hit::new(
+                &mut self.espi_mmio,
+                addr - 0xfec2_0000,
+                "fch_espi",
+            ));
         }
         // HPET
         if (0xfed0_0000..0xfed0_0400).contains(&addr) {
@@ -1651,11 +1690,7 @@ impl Chipset for Phoenix {
         }
         // FCH UART0 MMIO at 0xfedc_9000
         if (0xfedc_9000..0xfedc_9100).contains(&addr) {
-            return Some(Hit::new(
-                &mut self.fch_uart,
-                addr - 0xfedc_9000,
-                "fch_uart",
-            ));
+            return Some(Hit::new(&mut self.fch_uart, addr - 0xfedc_9000, "fch_uart"));
         }
         // PSP BAR MMIO (1 MiB window configured via SMN 0x13b1_02e0)
         if let Some(psp_base) = self.host_bridge.smn.borrow().psp_bar_base()
@@ -1698,7 +1733,11 @@ impl Chipset for Phoenix {
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
         match port {
-            0x20..=0x21 => Some(Hit::new(&mut self.pic.master, u64::from(port - 0x20), "pic")),
+            0x20..=0x21 => Some(Hit::new(
+                &mut self.pic.master,
+                u64::from(port - 0x20),
+                "pic",
+            )),
             0xa0..=0xa1 => Some(Hit::new(&mut self.pic.slave, u64::from(port - 0xa0), "pic")),
             0x40..=0x43 => Some(Hit::new(&mut self.pit, u64::from(port - 0x40), "pit")),
             0x61 => Some(Hit::new(&mut self.port61, 0, "port61")),
@@ -1740,11 +1779,7 @@ impl Chipset for Phoenix {
                 }
                 let pm1_base = self.fch_mmio.read(0x360, Width::B2) as u16;
                 if pm1_base != 0 && (pm1_base..pm1_base.saturating_add(8)).contains(&port) {
-                    return Some(Hit::new(
-                        &mut self.pm1,
-                        u64::from(port - pm1_base),
-                        "pm1",
-                    ));
+                    return Some(Hit::new(&mut self.pm1, u64::from(port - pm1_base), "pm1"));
                 }
                 if let Some((dev, off, _name)) = self.io.lookup(u64::from(port)) {
                     return Some(Hit::new(dev, off, "io"));
@@ -1784,11 +1819,11 @@ impl Chipset for Phoenix {
             && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
         {
-            let nvme_dev_id = u16::from(nvme_bus) << 8;
-            let iommu = &self.iommu;
-            nvme.process_dma(&mut self.ram, |ram, iova| {
-                iommu.translate(ram, nvme_dev_id, iova)
-            });
+            let xlat = IommuTranslator {
+                iommu: &self.iommu,
+                dev_id: u16::from(nvme_bus) << 8,
+            };
+            nvme.process_dma(&mut self.ram, &xlat);
         }
     }
 

@@ -416,7 +416,12 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     |machine| {
                         ran = machine.system.instructions;
                         if let Some(nvme) = &machine.system.chipset.nvme {
-                            eprintln!("nvme: {} reads, {} writes", nvme.reads, nvme.writes);
+                            eprintln!(
+                                "nvme: {} reads, {} writes ({} dma violations)",
+                                nvme.reads,
+                                nvme.writes,
+                                nvme.dma_violations().len()
+                            );
                         }
                         trace = Some(std::mem::replace(
                             &mut machine.system.trace,
