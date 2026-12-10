@@ -1,5 +1,8 @@
-//! Minimal ACPI table and AML `_PRT` reader for verifying firmware interrupt
-//! routing against the chipset's programmed registers.
+//! ACPI table & AML support: `_PRT` reader for firmware interrupt verification,
+//! plus a shared ACPI table builder (`builder`) and AML combinators (`aml`).
+
+pub mod aml;
+pub mod builder;
 
 use femu_pci::Route;
 
