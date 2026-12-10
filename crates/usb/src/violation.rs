@@ -43,6 +43,21 @@ pub enum Violation {
     EhciResetUnpoweredPort {
         port: u8,
     },
+    /// EHCI 1.0 §2.3.1: HCRESET must not be asserted while USBCMD.RS == 1.
+    EhciHcresetWhileRunning,
+    /// EHCI 1.0 §4.8: Async Schedule must be a circular QH ring (T=1 is illegal).
+    EhciAsyncNotCircular {
+        qh_addr: u64,
+    },
+    /// EHCI split-transaction QH Hub Addr / Port Number does not match the actual HS hub.
+    EhciSplitWrongHubOrPort {
+        qh_addr: u64,
+        dev_addr: u8,
+        expected_hub: u8,
+        expected_port: u8,
+        actual_hub: u8,
+        actual_port: u8,
+    },
     /// xHCI PORTSC write set PED=1 alongside W1C change bits (disables port on silicon).
     XhciPortscPedClobber {
         port: u8,
@@ -59,6 +74,32 @@ pub enum Violation {
         slot_id: u8,
         tt_hub_slot_id: u8,
         tt_port_num: u8,
+    },
+    /// xHCI LS/FS device behind HS hub has wrong TT Hub Slot ID or TT Port Number.
+    XhciSplitWrongTt {
+        slot_id: u8,
+        expected_slot: u8,
+        expected_port: u8,
+        actual_slot: u8,
+        actual_port: u8,
+    },
+    /// xHCI Address Device EP0 Max Packet Size is invalid for the device speed.
+    XhciWrongEp0Mps {
+        slot_id: u8,
+        expected: u16,
+        actual: u16,
+    },
+    /// xHCI endpoint command issued in an illegal endpoint state.
+    XhciInvalidEndpointState {
+        slot_id: u8,
+        dci: u8,
+        cmd: &'static str,
+        halted: bool,
+    },
+    /// xHCI event ring wrapped onto unread events because ERDP was never advanced.
+    XhciEventRingFull {
+        enqueue: u32,
+        erdp: u64,
     },
     /// xHCI doorbell rung while USBCMD.RS == 0.
     XhciDoorbellWhileHalted {
@@ -110,6 +151,23 @@ impl fmt::Display for Violation {
             Self::EhciResetUnpoweredPort { port } => {
                 write!(f, "EHCI port {port} reset attempted while PP=0 (PPC=1)")
             }
+            Self::EhciHcresetWhileRunning => {
+                write!(f, "EHCI HCRESET written while USBCMD.RS == 1 (EHCI 1.0 §2.3.1)")
+            }
+            Self::EhciAsyncNotCircular { qh_addr } => {
+                write!(f, "EHCI async QH {qh_addr:#x} has T=1 horizontal link (EHCI 1.0 §4.8)")
+            }
+            Self::EhciSplitWrongHubOrPort {
+                qh_addr,
+                dev_addr,
+                expected_hub,
+                expected_port,
+                actual_hub,
+                actual_port,
+            } => write!(
+                f,
+                "EHCI split QH {qh_addr:#x} for dev {dev_addr}: expected hub={expected_hub} port={expected_port}, got hub={actual_hub} port={actual_port}"
+            ),
             Self::XhciPortscPedClobber { port, value } => write!(
                 f,
                 "xHCI PORTSC[{port}] write {value:#x} sets PED=1 while clearing change bits"
@@ -129,6 +187,37 @@ impl fmt::Display for Violation {
             } => write!(
                 f,
                 "xHCI LS/FS slot {slot_id} behind HS hub missing TT (tt_slot={tt_hub_slot_id}, tt_port={tt_port_num})"
+            ),
+            Self::XhciSplitWrongTt {
+                slot_id,
+                expected_slot,
+                expected_port,
+                actual_slot,
+                actual_port,
+            } => write!(
+                f,
+                "xHCI slot {slot_id} wrong TT: expected slot={expected_slot} port={expected_port}, got slot={actual_slot} port={actual_port}"
+            ),
+            Self::XhciWrongEp0Mps {
+                slot_id,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "xHCI slot {slot_id} invalid EP0 MPS: expected {expected}, got {actual}"
+            ),
+            Self::XhciInvalidEndpointState {
+                slot_id,
+                dci,
+                cmd,
+                halted,
+            } => write!(
+                f,
+                "xHCI {cmd} on slot {slot_id} dci {dci} in invalid state (halted={halted})"
+            ),
+            Self::XhciEventRingFull { enqueue, erdp } => write!(
+                f,
+                "xHCI event ring wrapped onto unread ERDP {erdp:#x} at enqueue {enqueue}"
             ),
             Self::XhciDoorbellWhileHalted { slot_id, target } => write!(
                 f,

@@ -553,6 +553,21 @@ impl UsbBus {
         Some(dev)
     }
 
+    /// Returns `(hs_hub_address, child_port_1based)` for a LS/FS device behind a HS hub.
+    pub fn split_parent_for_owner(&self, owner: PortOwner, dev_addr: u8) -> Option<(u8, u8)> {
+        for port in &self.ports {
+            if port.owner != owner || !port.is_enabled() {
+                continue;
+            }
+            if let Some(dev) = port.device.as_deref()
+                && let Some(found) = find_split_parent(dev, dev_addr, None)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     pub fn tick(&mut self, now_ns: u64) {
         if now_ns < self.last_tick_ns {
             return;
@@ -646,6 +661,34 @@ fn count_addr_zero(dev: &dyn UsbDevice) -> usize {
         }
     }
     n
+}
+
+fn find_split_parent(
+    dev: &dyn UsbDevice,
+    target_addr: u8,
+    hs_parent: Option<(u8, u8)>,
+) -> Option<(u8, u8)> {
+    if dev.address() == target_addr {
+        return hs_parent;
+    }
+    if let Some(hub) = dev.as_hub() {
+        for (idx, child) in hub.ports().iter().enumerate() {
+            if !child.is_enabled() {
+                continue;
+            }
+            let next_parent = if dev.speed() == UsbSpeed::High {
+                Some((dev.address(), idx as u8 + 1))
+            } else {
+                hs_parent
+            };
+            if let Some(child_dev) = child.device.as_deref()
+                && let Some(found) = find_split_parent(child_dev, target_addr, next_parent)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn find_in_subtree_mut(dev: &mut dyn UsbDevice, addr: u8) -> Option<&mut dyn UsbDevice> {

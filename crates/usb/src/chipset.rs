@@ -245,11 +245,27 @@ impl HostController for UhciController {
     }
 }
 
+#[derive(Default)]
+struct DebugExit {
+    code: Option<u32>,
+}
+
+impl Device for DebugExit {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        0
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
+        self.code = Some(value as u32);
+    }
+}
+
 /// Minimal x86 PCI/PCIe chipset for running CrabEFI against pluggable USB controllers.
 pub struct UsbTestChipset {
     pub ram: Ram,
     pub uart: Uart,
     pub serial: SerialCapture,
+    debug_exit: DebugExit,
     pci_addr: ConfigAddress,
     host_bridge: PcieFunction,
     bridges: BTreeMap<Bdf, PcieFunction>,
@@ -273,6 +289,7 @@ impl UsbTestChipset {
             ram: Ram::new(ram_bytes),
             uart,
             serial,
+            debug_exit: DebugExit::default(),
             pci_addr: ConfigAddress::default(),
             host_bridge,
             bridges: BTreeMap::new(),
@@ -280,6 +297,11 @@ impl UsbTestChipset {
             next_mmio32: 0xe000_0000,
             next_io: 0xc000,
         }
+    }
+
+    /// Returns the exit code written to QEMU-compatible `isa-debug-exit` port `0xf4`, if any.
+    pub fn debug_exit_code(&self) -> Option<u32> {
+        self.debug_exit.code
     }
 
     pub fn add_pcie_bridge(&mut self, bdf: Bdf, secondary_bus: u8, subordinate_bus: u8) {
@@ -364,6 +386,9 @@ impl Chipset for UsbTestChipset {
     }
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
+        if port == 0xf4 {
+            return Some(Hit::new(&mut self.debug_exit, 0, "debug_exit").quiet());
+        }
         if (0x3f8..0x400).contains(&port) {
             return Some(Hit::new(&mut self.uart, u64::from(port - 0x3f8), "uart").quiet());
         }
