@@ -273,12 +273,13 @@ impl Function {
 }
 
 /// A PCIe function with 4 KiB extended configuration space (`0x000..0xfff`).
-#[derive(Device)]
 pub struct PcieFunction {
-    #[block(0x00, len = 0x40)]
     pub header: Header,
-    #[block(0x40, len = 0xfc0)]
     pub specific: Latch<0xfc0>,
+    /// Optional PCIe Capability base offset (`>= 0x40`) and read-only Link Status
+    /// (`cap + 0x12`, e.g. speed/width/DLLLA) preserved across dword writes to
+    /// Link Control (`cap + 0x10`).
+    pcie_link_status: Option<(u64, u16)>,
 }
 
 impl PcieFunction {
@@ -286,6 +287,53 @@ impl PcieFunction {
         Self {
             header: Header::new(identity),
             specific: Latch::default(),
+            pcie_link_status: None,
+        }
+    }
+
+    /// Configures a PCIe Root Port capability (`cap_id = 0x10`) at `cap_offset`
+    /// (`>= 0x40`) with a read-only Link Status (`cap_offset + 0x12`) so 32-bit
+    /// writes to Link Control (`cap_offset + 0x10`) cannot clobber speed, width,
+    /// Link Training, or DLLLA.
+    pub fn configure_pcie_root_port(
+        &mut self,
+        cap_offset: u64,
+        link_cap: u32,
+        link_status: u16,
+        slot_status: u16,
+    ) {
+        self.header.status.set(0x0010); // Capabilities List
+        self.header.write(0x34, Width::B1, cap_offset);
+        self.specific
+            .write(cap_offset - 0x40, Width::B4, 0x0042_0010);
+        self.specific
+            .write(cap_offset + 0x0c - 0x40, Width::B4, u64::from(link_cap));
+        self.specific
+            .write(cap_offset + 0x12 - 0x40, Width::B2, u64::from(link_status));
+        self.specific
+            .write(cap_offset + 0x1a - 0x40, Width::B2, u64::from(slot_status));
+        self.pcie_link_status = Some((cap_offset, link_status));
+    }
+}
+
+impl Device for PcieFunction {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if offset < 0x40 {
+            self.header.read(offset, width)
+        } else {
+            self.specific.read(offset - 0x40, width)
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if offset < 0x40 {
+            self.header.write(offset, width, value);
+        } else {
+            self.specific.write(offset - 0x40, width, value);
+            if let Some((cap, status)) = self.pcie_link_status {
+                self.specific
+                    .write(cap + 0x12 - 0x40, Width::B2, u64::from(status));
+            }
         }
     }
 }
@@ -400,5 +448,23 @@ mod tests {
         function.header.set_unused_bar(0);
         function.write(0x10, Width::B4, 0xffff_ffff);
         assert_eq!(function.read(0x10, Width::B4), 0);
+    }
+
+    #[test]
+    fn pcie_root_port_preserves_readonly_link_status() {
+        let mut rp = PcieFunction::new(Identity {
+            vendor: 0x1022,
+            device: 0x14ed,
+            class: 0x06_04_00,
+            header_type: 0x01,
+            ..Identity::default()
+        });
+        rp.header.configure_type1_bridge();
+        rp.configure_pcie_root_port(0x58, 0x0010_0044, 0x2044, 0x0040);
+        // 32-bit write to Link Control (0x68) + Link Status (0x6a) must not clobber Link Status.
+        rp.write(0x68, Width::B4, 0xffff_ffff);
+        assert_eq!(rp.read(0x68, Width::B2), 0xffff);
+        assert_eq!(rp.read(0x6a, Width::B2), 0x2044);
+        assert_eq!(rp.read(0x6b, Width::B1) & 0x28, 0x20); // DLLLA=1, LT=0
     }
 }

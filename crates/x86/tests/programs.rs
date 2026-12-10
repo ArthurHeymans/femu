@@ -804,3 +804,48 @@ fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
     // TSS.RSP0 (0x1_8000) minus 4 pushed qwords (SS, RSP, CS, RIP) = 0x1_7fe0
     assert_eq!(cpu.gpr[9], 0x1_7fe0, "Call Gate switched to TSS.RSP0");
 }
+
+#[test]
+fn amd64_smm_preserves_tr_and_ldtr() {
+    let mut env = Flat {
+        ram: vec![0; 0x10_0000],
+        port_writes: Vec::new(),
+    };
+    // SMM handler at SMBASE (0x3_0000) + 0x8000: just RSM (0f aa).
+    env.ram[0x3_8000..0x3_8002].copy_from_slice(&[0x0f, 0xaa]);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.smm_format = femu_x86::SmmFormat::Amd64;
+    cpu.tr = femu_x86::Segment {
+        selector: 0x40,
+        base: 0xffff_fe00_0000_3000,
+        limit: 0x2087,
+        big: false,
+        long: false,
+    };
+    cpu.ldtr = femu_x86::Segment {
+        selector: 0x48,
+        base: 0xffff_8880_0010_0000,
+        limit: 0x0fff,
+        big: false,
+        long: false,
+    };
+    let saved_tr = cpu.tr;
+    let saved_ldtr = cpu.ldtr;
+
+    cpu.enter_smm(&mut env);
+    // Simulate SMM handler loading its own TSS/LDT before RSM.
+    cpu.tr = femu_x86::Segment {
+        selector: 0x20,
+        base: 0x0000_0000_7f00_1000,
+        limit: 0x67,
+        big: false,
+        long: false,
+    };
+    cpu.ldtr = femu_x86::Segment::default();
+
+    cpu.step(&mut env).unwrap(); // RSM
+    assert!(!cpu.smm);
+    assert_eq!(cpu.tr, saved_tr);
+    assert_eq!(cpu.ldtr, saved_ldtr);
+}

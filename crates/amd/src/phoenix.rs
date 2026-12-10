@@ -48,8 +48,10 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     // Leaf 0xb: topology
     ((0xb, 0), [0x0000_0001, 0x0000_0002, 0x0000_0100, 0x0000_0000]),
     ((0xb, 1), [0x0000_0004, 0x0000_0010, 0x0000_0201, 0x0000_0000]),
-    // Leaf 0xd.0: XSAVE (x87 + SSE + AVX)
+    // Leaf 0xd.0..2: XSAVE (x87 + SSE + AVX YMM_Hi128 at offset 0x240, size 0x100 -> total 0x340)
     ((0xd, 0), [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000]),
+    ((0xd, 1), [0x0000_0001, 0x0000_0340, 0x0000_0000, 0x0000_0000]),
+    ((0xd, 2), [0x0000_0100, 0x0000_0240, 0x0000_0000, 0x0000_0000]),
     // Extended leaf 0x8000_0000: "AuthenticAMD", max extended leaf 0x8000_0021
     (
         (0x8000_0000, 0),
@@ -1336,24 +1338,13 @@ impl Phoenix {
             func.header.configure_type1_bridge();
             func
         });
-        rp.header.status.set(0x0010); // Capabilities List
-        rp.write(0x34, Width::B1, 0x58); // CapPtr -> 0x58
-        // PCIe Cap (ID=0x10, next=0x00, Root Port of PCIe Root Complex = 0x0042)
-        rp.write(0x58, Width::B4, 0x0042_0010);
-        // Link Capabilities (+0x0c = 0x64): Gen4 (4), x4 (0x40), DLLLA capable (1 << 20)
-        rp.write(0x64, Width::B4, 0x0010_0044);
-        // Link Status (+0x12 = 0x6a): Gen4 (4), x4 (0x40), Data Link Layer Link Active (1 << 13)
-        rp.write(0x6a, Width::B2, 0x2044);
-        // Slot Status (+0x1a = 0x72): Presence Detect State (1 << 6)
-        rp.write(0x72, Width::B2, 0x0040);
+        // PCIe Cap at 0x58: Gen4 x4, DLLLA=1 (0x2044), Slot Presence Detect=1 (0x0040).
+        // Link Status (0x6a..0x6b) stays read-only across 32-bit writes to Link Control (0x68).
+        rp.configure_pcie_root_port(0x58, 0x0010_0044, 0x2044, 0x0040);
 
         // Internal PCIe GPP Bridge 0 to Bus A (00:08.1): PCIe capability + Link Active.
         if let Some(bus_a_br) = pci_functions.get_mut(&Bdf::new(0, 0x08, 1)) {
-            bus_a_br.header.status.set(0x0010);
-            bus_a_br.write(0x34, Width::B1, 0x58);
-            bus_a_br.write(0x58, Width::B4, 0x0042_0010);
-            bus_a_br.write(0x64, Width::B4, 0x0010_0104);
-            bus_a_br.write(0x6a, Width::B2, 0x2104);
+            bus_a_br.configure_pcie_root_port(0x58, 0x0010_0104, 0x2104, 0x0000);
         }
         // Minimal Display Controller on Internal Bus A (bus_a:00.0):
         // BAR0 = 16 MiB 64-bit prefetchable, BAR2 = 2 MiB 64-bit prefetchable,
@@ -1943,5 +1934,17 @@ mod tests {
         assert!(!cf9.triggered);
         cf9.write(0, Width::B1, 0x06); // byte write with SYS_RST|RST_CPU triggers reset
         assert!(cf9.triggered);
+    }
+
+    #[test]
+    fn xsave_cpuid_subleaves_match_advertised_xcr0_size() {
+        let model = ryzen_8945hs();
+        let [xcr0_lo, cur_size, max_size, _] = (model.cpuid)(0xd, 0);
+        assert_eq!(xcr0_lo, 0x7); // x87 + SSE + AVX
+        let [avx_size, avx_offset, _, _] = (model.cpuid)(0xd, 2);
+        assert_eq!(avx_offset, 576);
+        assert_eq!(avx_size, 256);
+        assert_eq!(avx_offset + avx_size, cur_size);
+        assert_eq!(cur_size, max_size);
     }
 }

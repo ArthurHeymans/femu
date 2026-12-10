@@ -841,6 +841,11 @@ impl Cpu {
                     for off in (528..576u64).step_by(8) {
                         self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
                     }
+                    if bv & (1 << 2) != 0 {
+                        for off in (576..832u64).step_by(8) {
+                            self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                        }
+                    }
                 }
             }
             M::Fxrstor | M::Fxrstor64 | M::Xrstor | M::Xrstor64 | M::Xrstors | M::Xrstors64 => {

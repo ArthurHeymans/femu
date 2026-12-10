@@ -505,11 +505,19 @@ impl Cpu {
                     env.mem_write(off + 4, Width::B4, segment.limit.into());
                     env.mem_write(off + 8, Width::B8, segment.base);
                 }
-                // GDTR (+0xfe60) and IDTR (+0xfe80): limit at +4, base at +8.
+                // GDTR (+0xfe60), LDTR (+0xfe70), IDTR (+0xfe80), TR (+0xfe90).
                 env.mem_write(base + 0xfe64, Width::B2, self.gdtr.limit.into());
                 env.mem_write(base + 0xfe68, Width::B8, self.gdtr.base);
+                env.mem_write(base + 0xfe70, Width::B2, self.ldtr.selector.into());
+                env.mem_write(base + 0xfe72, Width::B2, 0x0082);
+                env.mem_write(base + 0xfe74, Width::B4, self.ldtr.limit.into());
+                env.mem_write(base + 0xfe78, Width::B8, self.ldtr.base);
                 env.mem_write(base + 0xfe84, Width::B2, self.idtr.limit.into());
                 env.mem_write(base + 0xfe88, Width::B8, self.idtr.base);
+                env.mem_write(base + 0xfe90, Width::B2, self.tr.selector.into());
+                env.mem_write(base + 0xfe92, Width::B2, 0x008b);
+                env.mem_write(base + 0xfe94, Width::B4, self.tr.limit.into());
+                env.mem_write(base + 0xfe98, Width::B8, self.tr.base);
                 env.mem_write(base + 0xfec8, Width::B1, 0); // IO_RESTART
                 env.mem_write(base + 0xfec9, Width::B1, self.halted.into()); // AUTO_HALT_RESTART
                 env.mem_write(base + 0xfed0, Width::B8, self.efer);
@@ -630,9 +638,23 @@ impl Cpu {
                 base: env.mem_read(base + 0xfe68, Width::B8),
                 limit: env.mem_read(base + 0xfe64, Width::B2) as u16,
             };
+            self.ldtr = Segment {
+                selector: env.mem_read(base + 0xfe70, Width::B2) as u16,
+                base: env.mem_read(base + 0xfe78, Width::B8),
+                limit: env.mem_read(base + 0xfe74, Width::B4) as u32,
+                big: false,
+                long: false,
+            };
             self.idtr = crate::Table {
                 base: env.mem_read(base + 0xfe88, Width::B8),
                 limit: env.mem_read(base + 0xfe84, Width::B2) as u16,
+            };
+            self.tr = Segment {
+                selector: env.mem_read(base + 0xfe90, Width::B2) as u16,
+                base: env.mem_read(base + 0xfe98, Width::B8),
+                limit: env.mem_read(base + 0xfe94, Width::B4) as u32,
+                big: false,
+                long: false,
             };
             self.halted = env.mem_read(base + 0xfec9, Width::B1) & 1 != 0;
             self.efer = env.mem_read(base + 0xfed0, Width::B8);
