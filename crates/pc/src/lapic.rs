@@ -38,8 +38,8 @@ const MASKED: u32 = 1 << 16;
 /// LVT timer mode bits 18:17: periodic is 01b.
 const TIMER_PERIODIC: u32 = 1 << 17;
 
-/// The timer's input clock. AMD's APIC timer runs on the 100 MHz reference
-/// clock (an assumption for Zen; there is no CPUID for it).
+/// The timer's input clock. AMD's PPR (57019 §2.1.9) has it at 2×CLKIN
+/// without saying what CLKIN is; 100 MHz is an assumption.
 pub const TIMER_HZ: u64 = 100_000_000;
 
 /// The 4 KiB register page at the address in IA32_APIC_BASE.
@@ -47,8 +47,9 @@ pub const TIMER_HZ: u64 = 100_000_000;
 pub struct LocalApic {
     #[reg(0x20, mask = 0xff00_0000)]
     pub id: Reg<u32>,
-    /// Version 14h with six local vector table entries.
-    #[reg(0x30, ro, reset = 0x0005_0014)]
+    /// Version 14h with six local vector table entries; an AMD APIC is
+    /// version 10h with extended APIC space and directed EOI (PPR APICx030).
+    #[reg(0x30, ro, reset = if self.extended.present { 0x8105_0010u32 } else { 0x0005_0014 })]
     pub version: Reg<u32>,
     #[reg(0x80, mask = 0xff)]
     pub task_priority: Reg<u32>,
@@ -85,6 +86,9 @@ pub struct LocalApic {
     pub timer_current_count: Reg<u32>,
     #[reg(0x3e0, mask = 0xb, write = Self::timer_divided)]
     pub timer_divide: Reg<u32>,
+    /// AMD's extended APIC space, APIC400 to APIC53F.
+    #[block(0x400, len = 0x140)]
+    pub extended: ExtendedApic,
 
     clock: Clock,
     /// When the current count was last the initial count, in nanoseconds;
@@ -99,13 +103,92 @@ pub struct LocalApic {
     isr: [u32; 8],
 }
 
+/// AMD's extended APIC registers (PPR 57019 APICx400-APICx530): the feature
+/// and control registers, the interrupt enables, and the four extended
+/// local vector table entries (IBS, error thresholding, deferred errors).
+/// Nothing raises interrupts through them yet. Without `present` the space
+/// is reserved, as on Intel.
+#[derive(Default)]
+pub struct ExtendedApic {
+    present: bool,
+    control: u32,
+    interrupt_enable: [u32; 8],
+    lvt: [u32; 4],
+}
+
+impl ExtendedApic {
+    /// ExtLvtCount 4, extended APIC ID, SEOI and IER capable.
+    const FEATURE: u32 = 0x0004_0007;
+    const LVT_WRITABLE: u32 = 0x0001_07ff;
+
+    fn register(&mut self, offset: u64) -> Option<(&mut u32, u32)> {
+        match offset & !0xf {
+            0x10 => Some((&mut self.control, 0x7)),
+            0x80..=0xf0 => Some((
+                &mut self.interrupt_enable[(offset as usize - 0x80) / 0x10],
+                !0,
+            )),
+            0x100..=0x130 => Some((
+                &mut self.lvt[(offset as usize - 0x100) / 0x10],
+                Self::LVT_WRITABLE,
+            )),
+            _ => None,
+        }
+    }
+}
+
+impl Device for ExtendedApic {
+    fn read(&mut self, offset: u64, width: femu_bus::Width) -> u64 {
+        if !self.present || offset & 0xf != 0 {
+            return 0;
+        }
+        let value = match offset {
+            0x00 => Self::FEATURE,
+            _ => self.register(offset).map_or(0, |(value, _)| *value),
+        };
+        u64::from(value) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, _width: femu_bus::Width, value: u64) {
+        if !self.present || offset & 0xf != 0 {
+            return;
+        }
+        if let Some((register, writable)) = self.register(offset) {
+            *register = *register & !writable | value as u32 & writable;
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        let name = match offset & !0xf {
+            0x00 => "feature".into(),
+            0x10 => "control".into(),
+            0x20 => "specific_eoi".into(),
+            o @ 0x80..=0xf0 => format!("interrupt_enable[{}]", (o - 0x80) / 0x10),
+            o @ 0x100..=0x130 => format!("extended_lvt[{}]", (o - 0x100) / 0x10),
+            _ => return None,
+        };
+        Some(name)
+    }
+
+    fn reset(&mut self) {
+        self.control = 0;
+        self.interrupt_enable = [!0; 8];
+        self.lvt = [MASKED; 4];
+    }
+}
+
 impl LocalApic {
     pub const LEN: u64 = 0x1000;
 
-    /// The local APIC of the processor with this APIC ID, timed by `clock`.
-    pub fn new(id: u8, clock: Clock) -> Self {
+    /// The local APIC of the processor with this APIC ID, timed by `clock`;
+    /// `amd` adds AMD's extended APIC space.
+    pub fn new(id: u8, clock: Clock, amd: bool) -> Self {
         let mut apic = Self {
             clock,
+            extended: ExtendedApic {
+                present: amd,
+                ..ExtendedApic::default()
+            },
             ..Self::default()
         };
         apic.reset();
@@ -248,7 +331,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_command_is_never_left_pending() {
-        let mut apic = LocalApic::new(0, Clock::new());
+        let mut apic = LocalApic::new(0, Clock::new(), false);
         // INIT to all but self, with every reserved and read-only bit set.
         apic.write(0x300, Width::B4, 0xfff3_3000 | 0x000c_4500);
         let command = &apic.interrupt_command;
@@ -264,7 +347,7 @@ mod tests {
     #[test]
     fn the_periodic_timer_counts_down_and_interrupts_every_period() {
         let clock = Clock::new();
-        let mut apic = LocalApic::new(0, clock.clone());
+        let mut apic = LocalApic::new(0, clock.clone(), false);
         apic.write(0x3e0, Width::B4, 0xb); // divide by 1: 10 ns a count
         apic.write(0x320, Width::B4, u64::from(TIMER_PERIODIC) | 0x40);
         apic.write(0x380, Width::B4, 1000);
@@ -276,5 +359,19 @@ mod tests {
         apic.tick();
         assert_eq!(apic.next_vector(), Some(0x40));
         assert_eq!(apic.read(0x390, Width::B4), 1000, "started over");
+    }
+
+    #[test]
+    fn an_amd_apic_has_four_extended_lvt_entries_masked_after_reset() {
+        let mut amd = LocalApic::new(0, Clock::new(), true);
+        assert_eq!(amd.read(0x30, Width::B4) >> 31, 1, "extended APIC space");
+        assert_eq!(amd.read(0x400, Width::B4) >> 16 & 0xff, 4);
+        assert_eq!(amd.read(0x500, Width::B4), u64::from(MASKED));
+        amd.write(0x500, Width::B4, 0x0400);
+        assert_eq!(amd.read(0x500, Width::B4), 0x0400, "NMI, unmasked");
+        let mut intel = LocalApic::new(0, Clock::new(), false);
+        assert_eq!(intel.read(0x400, Width::B4), 0);
+        intel.write(0x500, Width::B4, 0x0400);
+        assert_eq!(intel.read(0x500, Width::B4), 0);
     }
 }

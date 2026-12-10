@@ -72,9 +72,9 @@ struct CoreState {
 }
 
 impl CoreState {
-    fn new(id: u8, clock: Clock) -> Self {
+    fn new(id: u8, clock: Clock, amd: bool) -> Self {
         Self {
-            lapic: LocalApic::new(id, clock),
+            lapic: LocalApic::new(id, clock, amd),
             // Caches are off after reset.
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
@@ -127,7 +127,13 @@ impl<C: Chipset> Machine<C> {
             system: System {
                 chipset,
                 cores: (0..model.cores)
-                    .map(|id| CoreState::new(id as u8, clock.clone()))
+                    .map(|id| {
+                        CoreState::new(
+                            id as u8,
+                            clock.clone(),
+                            (model.cpuid)(0, 0)[1] == AUTHENTIC_AMD,
+                        )
+                    })
                     .collect(),
                 current: 0,
                 smm: false,
@@ -224,7 +230,11 @@ impl<C: Chipset> Machine<C> {
             *cpu = Cpu::reset(self.signature);
             self.waiting[index] = index != 0;
             self.smi[index] = false;
-            self.system.cores[index] = CoreState::new(index as u8, self.system.clock.clone());
+            self.system.cores[index] = CoreState::new(
+                index as u8,
+                self.system.clock.clone(),
+                (self.system.cpuid)(0, 0)[1] == AUTHENTIC_AMD,
+            );
         }
         self.system.smm = false;
     }
