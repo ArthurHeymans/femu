@@ -39,6 +39,12 @@ const STS_TPM_GO: u32 = 1 << 5;
 const STS_COMMAND_READY: u32 = 1 << 6;
 const STS_VALID: u32 = 1 << 7;
 
+const TPM_ORD_EXTEND: u32 = 0x14;
+const TPM_ORD_GET_CAPABILITY: u32 = 0x65;
+const TPM_CAP_FLAG: u32 = 4;
+const TPM_CAP_FLAG_PERMANENT: u32 = 0x108;
+const TPM_CAP_FLAG_VOLATILE: u32 = 0x109;
+
 /// Minimal TPM 1.2 TIS MMIO device at `0xFED4_0000`.
 pub struct TpmTis {
     did_vid: u32,
@@ -66,7 +72,7 @@ impl TpmTis {
         let mut sts = STS_VALID | (0x0040 << 8); // burstCount = 64
         if self.command_ready {
             sts |= STS_COMMAND_READY;
-            if self.rx.is_empty() {
+            if self.rx.is_empty() && !self.command_complete() {
                 sts |= STS_EXPECT;
             }
         }
@@ -74,6 +80,16 @@ impl TpmTis {
             sts |= STS_DATA_AVAIL;
         }
         sts
+    }
+
+    /// Whether the whole command, as sized by its header, has arrived.
+    fn command_complete(&self) -> bool {
+        let size = self
+            .tx
+            .get(2..6)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_be_bytes);
+        size.is_some_and(|size| self.tx.len() >= size as usize)
     }
 
     fn execute_command(&mut self) {
@@ -84,19 +100,43 @@ impl TpmTis {
             .and_then(|s| s.try_into().ok())
             .map(u32::from_be_bytes)
             .unwrap_or(0);
-        self.tx.clear();
         self.rx.clear();
 
-        // Standard 10-byte TPM 1.2 header: tag=0x00c4, size, returnCode=0 (TPM_SUCCESS).
-        let extra: usize = match ordinal {
-            0x0000_0014 => 20, // TPM_ORD_Extend returns 20-byte SHA-1 digest
-            _ => 0,
+        let body = match ordinal {
+            TPM_ORD_EXTEND => vec![0; 20], // the new PCR value (SHA-1)
+            TPM_ORD_GET_CAPABILITY => Self::capability(&self.tx),
+            _ => Vec::new(),
         };
-        let total = (10 + extra) as u32;
+        self.tx.clear();
+
+        // Standard 10-byte TPM 1.2 header: tag=0x00c4, size, returnCode=0 (TPM_SUCCESS).
+        let total = (10 + body.len()) as u32;
         self.rx.extend([0x00, 0xc4]);
         self.rx.extend(total.to_be_bytes());
         self.rx.extend(0u32.to_be_bytes());
-        self.rx.extend(std::iter::repeat_n(0u8, extra));
+        self.rx.extend(body);
+    }
+
+    /// TPM_GetCapability: the permanent and volatile flags of an enabled,
+    /// activated, unowned TPM. Anything else answers with no data.
+    fn capability(command: &[u8]) -> Vec<u8> {
+        let word = |at: usize| {
+            command
+                .get(at..at + 4)
+                .and_then(|s| s.try_into().ok())
+                .map(u32::from_be_bytes)
+        };
+        // TPM_STRUCTURE_TAG then the flags, all clear.
+        let flags: Vec<u8> = match (word(10), word(18)) {
+            (Some(TPM_CAP_FLAG), Some(TPM_CAP_FLAG_PERMANENT)) => {
+                [&[0x00, 0x1f][..], &[0; 20]].concat()
+            }
+            (Some(TPM_CAP_FLAG), Some(TPM_CAP_FLAG_VOLATILE)) => {
+                [&[0x00, 0x20][..], &[0; 5]].concat()
+            }
+            _ => Vec::new(),
+        };
+        [&(flags.len() as u32).to_be_bytes()[..], &flags].concat()
     }
 }
 
@@ -117,6 +157,10 @@ impl Device for TpmTis {
                 }
                 return out & width.mask();
             }
+            // TIS 1.3 interface capability: interface version 1.3 (TPM 1.2).
+            0x014 => 2 << 28 | 0xff,
+            // Interface type 0xf: a TIS 1.2 FIFO; the capability says which.
+            0x030 => 0xffff_ffff,
             0xf00 => u64::from(self.did_vid),
             0xf04 => 0,
             _ => 0,
@@ -160,10 +204,49 @@ impl Device for TpmTis {
         match offset & 0xfff {
             0x000 => Some("access".into()),
             0x018..=0x01b => Some("sts".into()),
+            0x014..=0x017 => Some("intf_capability".into()),
             0x024 => Some("fifo".into()),
+            0x030..=0x033 => Some("interface_id".into()),
             0xf00..=0xf03 => Some("did_vid".into()),
             0xf04 => Some("rid".into()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send(tpm: &mut TpmTis, command: &[u8]) -> Vec<u8> {
+        tpm.write(0x18, Width::B1, u64::from(STS_COMMAND_READY));
+        for (i, byte) in command.iter().enumerate() {
+            assert_ne!(tpm.read(0x18, Width::B1) as u32 & STS_EXPECT, 0, "byte {i}");
+            tpm.write(0x24, Width::B1, u64::from(*byte));
+        }
+        // The whole command is in: the TPM expects no more.
+        assert_eq!(tpm.read(0x18, Width::B1) as u32 & STS_EXPECT, 0);
+        tpm.write(0x18, Width::B1, u64::from(STS_TPM_GO));
+        let mut response = Vec::new();
+        while tpm.read(0x18, Width::B1) as u32 & STS_DATA_AVAIL != 0 {
+            response.push(tpm.read(0x24, Width::B1) as u8);
+        }
+        response
+    }
+
+    #[test]
+    fn get_capability_returns_permanent_flags() {
+        let mut tpm = TpmTis::new(0x0000_104a);
+        // TIS 1.2 interface reporting TPM 1.2.
+        assert_eq!(tpm.read(0x30, Width::B4) & 0xf, 0xf);
+        assert_eq!(tpm.read(0x14, Width::B4) >> 28 & 7, 2);
+        let command = [
+            0x00, 0xc1, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0x65, // header
+            0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x01, 0x08,
+        ];
+        let response = send(&mut tpm, &command);
+        assert_eq!(response.len(), 10 + 4 + 22);
+        assert_eq!(&response[6..10], &[0; 4]);
+        assert_eq!(&response[10..16], &[0, 0, 0, 22, 0x00, 0x1f]);
     }
 }
