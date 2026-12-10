@@ -12,5 +12,8 @@ pub mod i945;
 pub mod ich;
 pub mod merom;
 pub mod model_206ax;
+pub mod sandybridge;
+pub mod snb_dram;
+pub mod snb_igd;
 pub mod spi;
 pub mod yonah;
