@@ -771,6 +771,11 @@ impl IchSouthbridge {
         enabled.then_some(addr)
     }
 
+    /// Returns a handle to ISA PIC IRQ line `irq` (`0..16`).
+    pub fn irq_line(&self, irq: usize) -> Line {
+        self.irqs[irq].clone()
+    }
+
     pub fn tick(&mut self) {
         self.pit.tick();
         self.poll_ata_irqs();

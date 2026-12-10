@@ -7,7 +7,7 @@ pub struct Cmos {
     index: u8,
     ext_index: u8,
     ram: [u8; 256],
-    uip: bool,
+    uip_phase: u8,
 }
 
 impl Default for Cmos {
@@ -31,7 +31,7 @@ impl Default for Cmos {
             index: 0,
             ext_index: 0,
             ram,
-            uip: true,
+            uip_phase: 0,
         }
     }
 }
@@ -61,11 +61,17 @@ impl Device for Cmos {
             1 => {
                 let reg = usize::from(self.index & 0x7f);
                 if reg == 0x0a {
-                    // Lightweight RTC-alive tick: toggle UIP on each read of Status A
-                    // and advance seconds when UIP falls (unless RegB.SET freezes updates).
+                    // Lightweight RTC-alive tick: pulse UIP=1 on 1 of every 4 reads
+                    // of Status A and advance seconds when UIP falls (unless RegB.SET
+                    // freezes updates). Leaving UIP=0 for consecutive reads lets Linux
+                    // mc146818_get_time() complete its bracketed UIP check while BIOS
+                    // POST still observes UIP transitions and advancing seconds.
+                    let mut uip = false;
                     if self.ram[0x0b] & 0x80 == 0 {
-                        self.uip = !self.uip;
-                        if !self.uip {
+                        let was_uip = self.uip_phase == 3;
+                        self.uip_phase = (self.uip_phase + 1) & 3;
+                        uip = self.uip_phase == 3;
+                        if was_uip && !uip {
                             self.ram[0x00] = if self.ram[0x0b] & 0x04 != 0 {
                                 (self.ram[0x00].wrapping_add(1)) % 60
                             } else {
@@ -73,7 +79,7 @@ impl Device for Cmos {
                             };
                         }
                     }
-                    return u64::from((self.ram[0x0a] & 0x7f) | if self.uip { 0x80 } else { 0 });
+                    return u64::from((self.ram[0x0a] & 0x7f) | if uip { 0x80 } else { 0 });
                 }
                 u64::from(self.ram[reg])
             }
@@ -142,14 +148,13 @@ mod tests {
         cmos.write(0, Width::B1, 0x00);
         cmos.write(1, Width::B1, 0x59);
 
-        // First read clears UIP and wraps 59 -> 00; second read sets UIP without ticking.
+        // Two consecutive reads see UIP=0 (allowing bracketed RTC reads), then UIP=1,
+        // and the falling edge wraps 59 -> 00.
         cmos.write(0, Width::B1, 0x0a);
         assert_eq!(cmos.read(1, Width::B1) & 0x80, 0x00);
-        cmos.write(0, Width::B1, 0x00);
-        assert_eq!(cmos.read(1, Width::B1), 0x00);
-
-        cmos.write(0, Width::B1, 0x0a);
+        assert_eq!(cmos.read(1, Width::B1) & 0x80, 0x00);
         assert_eq!(cmos.read(1, Width::B1) & 0x80, 0x80);
+        assert_eq!(cmos.read(1, Width::B1) & 0x80, 0x00);
         cmos.write(0, Width::B1, 0x00);
         assert_eq!(cmos.read(1, Width::B1), 0x00);
     }

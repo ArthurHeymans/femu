@@ -1,5 +1,6 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 
+mod linux;
 mod thinkpad;
 mod x60;
 mod x61;
@@ -38,6 +39,9 @@ options:
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
   --key <hex>@<n>          inject PS/2 set-1 scancode <hex> after <n> instructions
+  --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
+  --initrd <file>          attach an initramfs image for --kernel
+  --cmdline <string>       kernel command line for --kernel
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -50,7 +54,10 @@ enum Board {
 
 struct Options {
     board: Board,
-    image: PathBuf,
+    image: Option<PathBuf>,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    cmdline: String,
     max_instructions: u64,
     trace: Option<PathBuf>,
     no_trace: bool,
@@ -94,6 +101,9 @@ fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut board = Board::X60;
     let mut image = None;
+    let mut kernel = None;
+    let mut initrd = None;
+    let mut cmdline = String::from("console=ttyS0 earlyprintk=serial,0x3f8,115200");
     let mut max_instructions = 100_000_000;
     let mut trace = None;
     let mut no_trace = false;
@@ -126,14 +136,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--cmos" => cmos = Some(PathBuf::from(value()?)),
             "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
             "--key" => keys.push(parse_key(&value()?)?),
+            "--kernel" => kernel = Some(PathBuf::from(value()?)),
+            "--initrd" => initrd = Some(PathBuf::from(value()?)),
+            "--cmdline" => cmdline = value()?,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
         }
     }
+    if image.is_none() && kernel.is_none() {
+        return Err("no image or --kernel given".into());
+    }
     Ok(Options {
         board,
-        image: image.ok_or("no image given")?,
+        image,
+        kernel,
+        initrd,
+        cmdline,
         max_instructions,
         trace,
         no_trace,
@@ -178,6 +197,20 @@ where
             .attach(0, AtaDrive::new(data, "FEMU HDD"));
     }
     let mut machine = Machine::new(chipset, cpu, clock, trace);
+    if let Some(path) = &options.kernel {
+        let bzimage = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let initrd = match &options.initrd {
+            Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+            None => None,
+        };
+        linux::load_bzimage(
+            &mut machine,
+            &bzimage,
+            initrd.as_deref(),
+            &options.cmdline,
+            256 << 20,
+        )?;
+    }
     let mut recent = VecDeque::with_capacity(64);
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
@@ -265,7 +298,10 @@ where
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
-    let flash = std::fs::read(&options.image)?;
+    let flash = match &options.image {
+        Some(path) => std::fs::read(path)?,
+        None => vec![0xff; 64 * 1024],
+    };
     let trace = if options.no_trace {
         Trace::discard()
     } else {
@@ -278,11 +314,17 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let clock = Clock::new();
     match options.board {
         Board::X60 => {
-            let chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            if options.kernel.is_some() {
+                chipset.enable_direct_ram(256);
+            }
             run_machine(chipset, yonah::t2400(), clock, trace, options)
         }
         Board::X61 => {
-            let chipset = x61::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            let mut chipset = x61::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            if options.kernel.is_some() {
+                chipset.enable_direct_ram(256);
+            }
             run_machine(chipset, merom::t7300(), clock, trace, options)
         }
     }

@@ -11,6 +11,8 @@ use femu_bus::{Device, Line, Width};
 /// Status register bits (port 64h read).
 const OBF: u8 = 1 << 0;
 const SYS: u8 = 1 << 2;
+/// Keyboard not inhibited (keylock unlocked).
+const INH: u8 = 1 << 4;
 
 pub struct I8042 {
     status: u8,
@@ -31,8 +33,8 @@ impl Default for I8042 {
 impl I8042 {
     pub fn new(interrupt: Line) -> Self {
         Self {
-            // Cold reset: OBF=0, IBF=0, SYS=0.
-            status: 0,
+            // Cold reset: OBF=0, IBF=0, SYS=0, INH=1 (keylock unlocked).
+            status: INH,
             command_byte: 0,
             output_port: 0x03, // A20 enabled, not in reset
             output: VecDeque::new(),
@@ -131,7 +133,7 @@ impl Device for I8042 {
     }
 
     fn reset(&mut self) {
-        self.status = 0;
+        self.status = INH;
         self.command_byte = 0;
         self.output_port = 0x03;
         self.output.clear();

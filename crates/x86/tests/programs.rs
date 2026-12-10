@@ -538,3 +538,86 @@ fn a_fault_leaves_the_instruction_unexecuted() {
     assert!(matches!(cpu.step(&mut env), Err(Trap::Unimplemented(what)) if what.contains("fld1")));
     assert_eq!(cpu, before);
 }
+
+#[test]
+fn long_mode_page_fault_swapgs_and_syscall_sysret() {
+    use femu_x86::{Segment, Table};
+
+    let mut env = Flat {
+        ram: vec![0; 0x20_000],
+        port_writes: Vec::new(),
+    };
+    let put_u64 = |ram: &mut [u8], addr: usize, val: u64| {
+        ram[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    // Identity-map 0..2 MiB with 2 MiB leaf page (Present | Writable | User).
+    put_u64(&mut env.ram, 0x1000, 0x2000 | 0x7); // PML4[0] -> PDPT
+    put_u64(&mut env.ram, 0x2000, 0x3000 | 0x7); // PDPT[0] -> PD
+    put_u64(&mut env.ram, 0x3000, 0x87); // PD[0] -> 2 MiB identity
+
+    // Code at 0x4000 (64-bit):
+    //   0x4000: swapgs                  (0f 01 f8)
+    //   0x4003: sysretq                 (48 0f 07)
+    //   0x4010: mov rax, [0x200000]     (48 8b 04 25 00 00 20 00) -> #PF!
+    //   0x4018: syscall                 (0f 05)
+    //   0x4020: hlt                     (f4)
+    env.ram[0x4000..0x4006].copy_from_slice(&[0x0f, 0x01, 0xf8, 0x48, 0x0f, 0x07]);
+    env.ram[0x4010..0x401a]
+        .copy_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x20, 0x00, 0x0f, 0x05]);
+    env.ram[0x4020] = 0xf4;
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8005_0033;
+    cpu.cr3 = 0x1000;
+    cpu.cr4 = 0x20;
+    cpu.efer = 0x0501; // LME | LMA | SCE
+    cpu.seg[seg::CS] = Segment {
+        selector: 0x10,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: false,
+        long: true,
+    };
+    cpu.gdtr = Table {
+        base: 0x5000,
+        limit: 0x3f,
+    };
+    cpu.star = (0x0010u64 << 32) | (0x0018u64 << 48);
+    cpu.lstar = 0x4020;
+    cpu.fmask = 0x200;
+    cpu.seg[seg::GS].base = 0x1111_2222;
+    cpu.kernel_gs_base = 0xaaaa_bbbb;
+    cpu.gpr[gpr::CX] = 0x4010; // SYSRET RIP
+    cpu.gpr[11] = 0x202; // SYSRET RFLAGS (IF=1)
+    cpu.ip = 0x4000;
+
+    // SWAPGS exchanges GS.base and KERNEL_GS_BASE.
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.seg[seg::GS].base, 0xaaaa_bbbb);
+    assert_eq!(cpu.kernel_gs_base, 0x1111_2222);
+
+    // SYSRETQ transitions to ring 3 at RCX (0x4010) with CS=0x2b, SS=0x23.
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.cpl(), 3);
+    assert_eq!(cpu.ip, 0x4010);
+    assert_eq!(cpu.seg[seg::CS].selector, 0x2b);
+    assert_eq!(cpu.seg[seg::SS].selector, 0x23);
+
+    // Accessing unmapped 0x20_0000 in ring 3 raises #PF with error=4 (user read, not present).
+    assert_eq!(
+        cpu.step(&mut env),
+        Err(Trap::Fault(Fault::PageFault {
+            addr: 0x20_0000,
+            error: 4,
+        }))
+    );
+
+    // SYSCALL returns to ring 0 at LSTAR (0x4020) and masks IF via FMASK.
+    cpu.ip = 0x4018;
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.cpl(), 0);
+    assert_eq!(cpu.ip, 0x4020);
+    assert_eq!(cpu.gpr[gpr::CX], 0x401a);
+    assert_eq!(cpu.flags & 0x200, 0);
+}

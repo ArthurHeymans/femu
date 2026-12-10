@@ -5,7 +5,8 @@ use iced_x86::{Code, ConditionCode, Instruction, Mnemonic, OpKind, Register};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
-    CR0_PG, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_EFER, Table, unimplemented,
+    CR0_PG, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
+    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, Table, unimplemented,
 };
 use crate::{gpr, seg};
 
@@ -184,7 +185,7 @@ impl Cpu {
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let width = width_of(instr.memory_size().size())?;
-                Ok(self.read_linear(env, self.linear(segment, offset), width))
+                self.read_linear(env, self.linear(segment, offset), width)
             }
             OpKind::Immediate8
             | OpKind::Immediate8_2nd
@@ -210,8 +211,7 @@ impl Cpu {
                     self.linear(segment, offset),
                     width,
                     value & width.mask(),
-                );
-                Ok(())
+                )
             }
             kind => unimplemented(format!("write of operand kind {kind:?}")),
         }
@@ -222,9 +222,9 @@ impl Cpu {
             OpKind::Register => Ok(self.xmm[instr.op_register(op).number()]),
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
-                let lo = self.read_linear(env, self.linear(segment, offset), Width::B8);
+                let lo = self.read_linear(env, self.linear(segment, offset), Width::B8)?;
                 let hi =
-                    self.read_linear(env, self.linear(segment, offset.wrapping_add(8)), Width::B8);
+                    self.read_linear(env, self.linear(segment, offset.wrapping_add(8)), Width::B8)?;
                 Ok(u128::from(lo) | u128::from(hi) << 64)
             }
             kind => unimplemented(format!("xmm read of operand kind {kind:?}")),
@@ -239,14 +239,13 @@ impl Cpu {
             }
             OpKind::Memory => {
                 let (segment, offset) = self.effective_address(instr)?;
-                self.write_linear(env, self.linear(segment, offset), Width::B8, value as u64);
+                self.write_linear(env, self.linear(segment, offset), Width::B8, value as u64)?;
                 self.write_linear(
                     env,
                     self.linear(segment, offset.wrapping_add(8)),
                     Width::B8,
                     (value >> 64) as u64,
-                );
-                Ok(())
+                )
             }
             kind => unimplemented(format!("xmm write of operand kind {kind:?}")),
         }
@@ -310,8 +309,9 @@ impl Cpu {
         width: Width,
     ) -> Exec<(u16, u64)> {
         let (segment, at) = self.effective_address(instr)?;
-        let offset = self.read_linear(env, self.linear(segment, at), width);
-        let selector = self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2);
+        let offset = self.read_linear(env, self.linear(segment, at), width)?;
+        let selector =
+            self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2)?;
         Ok((selector as u16, offset))
     }
 
@@ -346,7 +346,13 @@ impl Cpu {
             | M::Lfence
             | M::Sfence
             | M::Monitor
-            | M::Mwait => {}
+            | M::Mwait
+            | M::Prefetcht0
+            | M::Prefetcht1
+            | M::Prefetcht2
+            | M::Prefetchnta
+            | M::Prefetchw
+            | M::Clflushopt => {}
             M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // Between MMX/XMM registers, general registers and memory. The
@@ -365,9 +371,113 @@ impl Cpu {
                 let value = self.read(env, instr, 1)? & width.mask();
                 self.write(env, instr, 0, value)?;
             }
-            M::Movdqa | M::Movdqu => {
+            M::Movdqa | M::Movdqu | M::Movaps | M::Movups => {
                 let value = self.read_xmm(env, instr, 1)?;
                 self.write_xmm(env, instr, 0, value)?;
+            }
+            M::Paddd | M::Psubd => {
+                let dst = self.read_xmm(env, instr, 0)?;
+                let src = self.read_xmm(env, instr, 1)?;
+                let add = instr.mnemonic() == M::Paddd;
+                let mut res = 0u128;
+                for i in 0..4u32 {
+                    let a = (dst >> (i * 32)) as u32;
+                    let b = (src >> (i * 32)) as u32;
+                    let c = if add {
+                        a.wrapping_add(b)
+                    } else {
+                        a.wrapping_sub(b)
+                    };
+                    res |= u128::from(c) << (i * 32);
+                }
+                self.write_xmm(env, instr, 0, res)?;
+            }
+            M::Paddq | M::Psubq => {
+                let dst = self.read_xmm(env, instr, 0)?;
+                let src = self.read_xmm(env, instr, 1)?;
+                let add = instr.mnemonic() == M::Paddq;
+                let lo = if add {
+                    (dst as u64).wrapping_add(src as u64)
+                } else {
+                    (dst as u64).wrapping_sub(src as u64)
+                };
+                let hi = if add {
+                    ((dst >> 64) as u64).wrapping_add((src >> 64) as u64)
+                } else {
+                    ((dst >> 64) as u64).wrapping_sub((src >> 64) as u64)
+                };
+                self.write_xmm(env, instr, 0, u128::from(lo) | (u128::from(hi) << 64))?;
+            }
+            M::Pslld | M::Psrld => {
+                let reg = instr.op_register(0);
+                let count = match instr.op_kind(1) {
+                    OpKind::Immediate8 => u32::from(instr.immediate8()),
+                    _ => (self.read_xmm(env, instr, 1)? as u64).min(32) as u32,
+                };
+                let left = instr.mnemonic() == M::Pslld;
+                let cur = self.xmm[reg.number()];
+                let mut res = 0u128;
+                for i in 0..4u32 {
+                    let lane = (cur >> (i * 32)) as u32;
+                    let shifted = if count >= 32 {
+                        0
+                    } else if left {
+                        lane << count
+                    } else {
+                        lane >> count
+                    };
+                    res |= u128::from(shifted) << (i * 32);
+                }
+                self.xmm[reg.number()] = res;
+            }
+            M::Punpckldq | M::Punpckhdq => {
+                let dst = self.read_xmm(env, instr, 0)?;
+                let src = self.read_xmm(env, instr, 1)?;
+                let shift = if instr.mnemonic() == M::Punpckhdq {
+                    64
+                } else {
+                    0
+                };
+                let d0 = ((dst >> shift) as u32) as u128;
+                let d1 = ((dst >> (shift + 32)) as u32) as u128;
+                let s0 = ((src >> shift) as u32) as u128;
+                let s1 = ((src >> (shift + 32)) as u32) as u128;
+                let res = d0 | (s0 << 32) | (d1 << 64) | (s1 << 96);
+                self.write_xmm(env, instr, 0, res)?;
+            }
+            M::Punpcklqdq | M::Punpckhqdq => {
+                let dst = self.read_xmm(env, instr, 0)?;
+                let src = self.read_xmm(env, instr, 1)?;
+                let res = if instr.mnemonic() == M::Punpckhqdq {
+                    (dst >> 64) | (src & (!0u128 << 64))
+                } else {
+                    (dst & u128::from(u64::MAX)) | (src << 64)
+                };
+                self.write_xmm(env, instr, 0, res)?;
+            }
+            M::Pshufd => {
+                let src = self.read_xmm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let mut res = 0u128;
+                for i in 0..4u32 {
+                    let sel = u32::from((imm >> (i * 2)) & 3);
+                    let lane = ((src >> (sel * 32)) as u32) as u128;
+                    res |= lane << (i * 32);
+                }
+                self.write_xmm(env, instr, 0, res)?;
+            }
+            M::Pshufb => {
+                let dst = self.read_xmm(env, instr, 0)?.to_le_bytes();
+                let mask = self.read_xmm(env, instr, 1)?.to_le_bytes();
+                let mut out = [0u8; 16];
+                for i in 0..16 {
+                    out[i] = if mask[i] & 0x80 != 0 {
+                        0
+                    } else {
+                        dst[usize::from(mask[i] & 0x0f)]
+                    };
+                }
+                self.write_xmm(env, instr, 0, u128::from_le_bytes(out))?;
             }
             M::Pslldq => {
                 let reg = instr.op_register(0);
@@ -456,6 +566,53 @@ impl Cpu {
                 }
             }
             M::Emms => {}
+            M::Ldmxcsr => {
+                self.mxcsr = self.read(env, instr, 0)? as u32;
+            }
+            M::Stmxcsr => {
+                self.write(env, instr, 0, u64::from(self.mxcsr))?;
+            }
+            M::Fxsave | M::Fxsave64 => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let base = self.linear(segment, offset);
+                for off in (0..512u64).step_by(8) {
+                    self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                }
+                self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
+                self.write_linear(env, base.wrapping_add(2), Width::B2, u64::from(self.fpu_sw))?;
+                self.write_linear(
+                    env,
+                    base.wrapping_add(0x18),
+                    Width::B4,
+                    u64::from(self.mxcsr),
+                )?;
+                self.write_linear(env, base.wrapping_add(0x1c), Width::B4, 0x0000_ffff)?;
+                for (i, &m) in self.mm.iter().enumerate() {
+                    self.write_linear(env, base.wrapping_add(0x20 + i as u64 * 16), Width::B8, m)?;
+                }
+                for (i, &x) in self.xmm.iter().enumerate() {
+                    let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                    self.write_linear(env, at, Width::B8, x as u64)?;
+                    self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
+                }
+            }
+            M::Fxrstor | M::Fxrstor64 => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let base = self.linear(segment, offset);
+                self.fpu_cw = self.read_linear(env, base, Width::B2)? as u16;
+                self.fpu_sw = self.read_linear(env, base.wrapping_add(2), Width::B2)? as u16;
+                self.mxcsr = self.read_linear(env, base.wrapping_add(0x18), Width::B4)? as u32;
+                for i in 0..8 {
+                    self.mm[i] =
+                        self.read_linear(env, base.wrapping_add(0x20 + i as u64 * 16), Width::B8)?;
+                }
+                for i in 0..16 {
+                    let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                    let lo = self.read_linear(env, at, Width::B8)?;
+                    let hi = self.read_linear(env, at.wrapping_add(8), Width::B8)?;
+                    self.xmm[i] = u128::from(lo) | (u128::from(hi) << 64);
+                }
+            }
             M::Fninit => {
                 self.fpu_cw = 0x037f;
                 self.fpu_sw = 0;
@@ -525,13 +682,13 @@ impl Cpu {
             M::Push => {
                 let width = self.operand_width(instr);
                 let value = self.read(env, instr, 0)?;
-                self.push(env, width, value);
+                self.push(env, width, value)?;
             }
             M::Pop => {
                 let width = self.operand_width(instr);
                 // The stack pointer moves first: POP [ESP+n] addresses with
                 // the new value and POP ESP keeps what was popped.
-                let value = self.pop(env, width);
+                let value = self.pop(env, width)?;
                 let reg = instr.op0_register();
                 if instr.op0_kind() == OpKind::Register && reg.is_segment_register() {
                     self.load_data_segment(env, reg, value as u16)?;
@@ -548,26 +705,26 @@ impl Cpu {
                     } else {
                         self.gpr[index]
                     };
-                    self.push(env, width, value);
+                    self.push(env, width, value)?;
                 }
             }
             M::Popa | M::Popad => {
                 let width = self.operand_width(instr);
                 for index in (0..8).rev() {
-                    let value = self.pop(env, width);
+                    let value = self.pop(env, width)?;
                     if index != gpr::SP {
                         self.set_reg(index, width, value);
                     }
                 }
             }
-            M::Pushf | M::Pushfd => {
+            M::Pushf | M::Pushfd | M::Pushfq => {
                 // The saved image never has VM or RF set.
                 let image = u64::from(self.flags & 0x00fc_ffff);
-                self.push(env, self.operand_width(instr), image);
+                self.push(env, self.operand_width(instr), image)?;
             }
-            M::Popf | M::Popfd => {
+            M::Popf | M::Popfd | M::Popfq => {
                 let width = self.operand_width(instr);
-                self.pop_flags(env, width);
+                self.pop_flags(env, width)?;
             }
             M::Lahf => {
                 let image = u64::from(self.flags & 0xff);
@@ -719,6 +876,36 @@ impl Cpu {
                     self.write(env, instr, 0, u64::from(index))?;
                 }
             }
+            M::Tzcnt => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let bits = w.bits();
+                let count = if src == 0 { bits } else { src.trailing_zeros() };
+                self.set_flag(CF, src == 0);
+                self.set_flag(ZF, count == 0);
+                self.write(env, instr, 0, u64::from(count))?;
+            }
+            M::Lzcnt => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let bits = w.bits();
+                let count = if src == 0 {
+                    bits
+                } else {
+                    src.leading_zeros() - (64 - bits)
+                };
+                self.set_flag(CF, src == 0);
+                self.set_flag(ZF, count == 0);
+                self.write(env, instr, 0, u64::from(count))?;
+            }
+            M::Popcnt => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let count = src.count_ones();
+                self.flags &= !(CF | OF | SF | AF | PF);
+                self.set_flag(ZF, count == 0);
+                self.write(env, instr, 0, u64::from(count))?;
+            }
             M::Bswap => {
                 let w = self.width(instr, 0)?;
                 let value = self.read(env, instr, 0)?;
@@ -817,12 +1004,12 @@ impl Cpu {
             M::Call => {
                 let width = self.operand_width(instr);
                 let target = self.near_target(env, instr)?;
-                self.push(env, width, self.ip);
+                self.push(env, width, self.ip)?;
                 self.jump(target, width);
             }
             M::Ret => {
                 let width = self.operand_width(instr);
-                let target = self.pop(env, width);
+                let target = self.pop(env, width)?;
                 self.release(instr);
                 self.jump(target, width);
             }
@@ -874,9 +1061,55 @@ impl Cpu {
                     self.enter_handler(env, 4, None, true)?;
                 }
             }
-            M::Iret | M::Iretd => {
+            M::Iret | M::Iretd | M::Iretq => {
                 let width = self.operand_width(instr);
                 self.interrupt_return(env, width)?;
+            }
+            M::Swapgs => {
+                std::mem::swap(&mut self.seg[seg::GS].base, &mut self.kernel_gs_base);
+            }
+            M::Syscall => {
+                self.gpr[gpr::CX] = self.ip;
+                self.gpr[11] = u64::from(self.flags);
+                self.ip = self.lstar;
+                self.flags = (self.flags & !(self.fmask as u32)) | 2;
+                let cs_sel = ((self.star >> 32) as u16) & !3;
+                let ss_sel = cs_sel.wrapping_add(8);
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs_sel,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: false,
+                    long: true,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: ss_sel,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+            }
+            M::Sysret | M::Sysretq => {
+                self.ip = self.gpr[gpr::CX];
+                self.flags = ((self.gpr[11] as u32) & 0x003c_7fd7) | 2;
+                let base_sel = (self.star >> 48) as u16;
+                let cs_sel = base_sel.wrapping_add(16) | 3;
+                let ss_sel = base_sel.wrapping_add(8) | 3;
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs_sel,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: false,
+                    long: true,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: ss_sel,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
             }
             M::Enter => {
                 if instr.immediate8_2nd() != 0 {
@@ -884,7 +1117,7 @@ impl Cpu {
                 }
                 let width = self.operand_width(instr);
                 let sw = self.stack_width();
-                self.push(env, width, self.gpr[gpr::BP]);
+                self.push(env, width, self.gpr[gpr::BP])?;
                 let frame = self.reg(gpr::SP, sw);
                 self.set_reg(gpr::BP, sw, frame);
                 self.set_stack_pointer(frame.wrapping_sub(instr.immediate(0)));
@@ -893,7 +1126,7 @@ impl Cpu {
                 let width = self.operand_width(instr);
                 let sw = self.stack_width();
                 self.set_stack_pointer(self.reg(gpr::BP, sw));
-                let value = self.pop(env, width);
+                let value = self.pop(env, width)?;
                 self.set_reg(gpr::BP, width, value);
             }
 
@@ -938,11 +1171,11 @@ impl Cpu {
             }
             M::Lgdt | M::Lidt => {
                 let (segment, at) = self.effective_address(instr)?;
-                let limit = self.read_linear(env, self.linear(segment, at), Width::B2) as u16;
+                let limit = self.read_linear(env, self.linear(segment, at), Width::B2)? as u16;
                 let base = if self.long_mode() {
-                    self.read_linear(env, self.linear(segment, at + 2), Width::B8)
+                    self.read_linear(env, self.linear(segment, at + 2), Width::B8)?
                 } else {
-                    let mut b = self.read_linear(env, self.linear(segment, at + 2), Width::B4);
+                    let mut b = self.read_linear(env, self.linear(segment, at + 2), Width::B4)?;
                     if self.operand_width(instr) == Width::B2 {
                         b &= 0x00ff_ffff;
                     }
@@ -967,13 +1200,13 @@ impl Cpu {
                     self.linear(segment, at),
                     Width::B2,
                     u64::from(table.limit),
-                );
+                )?;
                 let base_w = if self.long_mode() {
                     Width::B8
                 } else {
                     Width::B4
                 };
-                self.write_linear(env, self.linear(segment, at + 2), base_w, table.base);
+                self.write_linear(env, self.linear(segment, at + 2), base_w, table.base)?;
             }
             M::Lldt | M::Ltr => {
                 if !self.protected() {
@@ -1017,10 +1250,16 @@ impl Cpu {
             }
             M::Rdmsr => {
                 let index = self.gpr[gpr::CX] as u32;
-                let value = if index == IA32_EFER {
-                    self.efer
-                } else {
-                    env.rdmsr(index).ok_or(Fault::GeneralProtection(0))?
+                let value = match index {
+                    IA32_EFER => self.efer,
+                    IA32_STAR => self.star,
+                    IA32_LSTAR => self.lstar,
+                    IA32_CSTAR => self.cstar,
+                    IA32_FMASK => self.fmask,
+                    IA32_FS_BASE => self.seg[seg::FS].base,
+                    IA32_GS_BASE => self.seg[seg::GS].base,
+                    IA32_KERNEL_GS_BASE => self.kernel_gs_base,
+                    _ => env.rdmsr(index).ok_or(Fault::GeneralProtection(0))?,
                 };
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
@@ -1028,10 +1267,21 @@ impl Cpu {
             M::Wrmsr => {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
-                env.wrmsr(index, value).ok_or(Fault::GeneralProtection(0))?;
-                if index == IA32_EFER {
-                    let lma = self.efer & EFER_LMA;
-                    self.efer = (value & !EFER_LMA) | lma;
+                match index {
+                    IA32_STAR => self.star = value,
+                    IA32_LSTAR => self.lstar = value,
+                    IA32_CSTAR => self.cstar = value,
+                    IA32_FMASK => self.fmask = value,
+                    IA32_FS_BASE => self.seg[seg::FS].base = value,
+                    IA32_GS_BASE => self.seg[seg::GS].base = value,
+                    IA32_KERNEL_GS_BASE => self.kernel_gs_base = value,
+                    _ => {
+                        env.wrmsr(index, value).ok_or(Fault::GeneralProtection(0))?;
+                        if index == IA32_EFER {
+                            let lma = self.efer & EFER_LMA;
+                            self.efer = (value & !EFER_LMA) | lma;
+                        }
+                    }
                 }
             }
             M::Rdtsc => {
@@ -1157,7 +1407,7 @@ impl Cpu {
             None
         };
         let value = match location {
-            Some(addr) => self.read_linear(env, addr, w),
+            Some(addr) => self.read_linear(env, addr, w)?,
             None => self.read(env, instr, 0)?,
         };
         let res = match instr.mnemonic() {
@@ -1168,7 +1418,7 @@ impl Cpu {
         };
         if instr.mnemonic() != Mnemonic::Bt {
             match location {
-                Some(addr) => self.write_linear(env, addr, w, res),
+                Some(addr) => self.write_linear(env, addr, w, res)?,
                 None => self.write(env, instr, 0, res)?,
             }
         }
@@ -1208,36 +1458,36 @@ impl Cpu {
             let di = self.linear(seg::ES, self.reg(gpr::DI, aw));
             let (uses_si, uses_di) = match op {
                 StringOp::Movs => {
-                    let value = self.read_linear(env, si, w);
-                    self.write_linear(env, di, w, value);
+                    let value = self.read_linear(env, si, w)?;
+                    self.write_linear(env, di, w, value)?;
                     (true, true)
                 }
                 StringOp::Stos => {
-                    self.write_linear(env, di, w, self.reg(gpr::AX, w));
+                    self.write_linear(env, di, w, self.reg(gpr::AX, w))?;
                     (false, true)
                 }
                 StringOp::Lods => {
-                    let value = self.read_linear(env, si, w);
+                    let value = self.read_linear(env, si, w)?;
                     self.set_reg(gpr::AX, w, value);
                     (true, false)
                 }
                 StringOp::Cmps => {
-                    let (a, b) = (self.read_linear(env, si, w), self.read_linear(env, di, w));
+                    let (a, b) = (self.read_linear(env, si, w)?, self.read_linear(env, di, w)?);
                     self.set_status(alu::sub(w, a, b, false).1);
                     (true, true)
                 }
                 StringOp::Scas => {
-                    let value = self.read_linear(env, di, w);
+                    let value = self.read_linear(env, di, w)?;
                     self.set_status(alu::sub(w, self.reg(gpr::AX, w), value, false).1);
                     (false, true)
                 }
                 StringOp::Ins => {
                     let value = env.io_read(port, w);
-                    self.write_linear(env, di, w, value);
+                    self.write_linear(env, di, w, value)?;
                     (false, true)
                 }
                 StringOp::Outs => {
-                    let value = self.read_linear(env, si, w);
+                    let value = self.read_linear(env, si, w)?;
                     env.io_write(port, w, value);
                     (true, false)
                 }

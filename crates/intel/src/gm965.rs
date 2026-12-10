@@ -237,6 +237,18 @@ impl Gm965Ich8 {
         chipset
     }
 
+    /// Pre-programs DRAM rank boundaries, TOLUD, and PAM0..6 for direct kernel
+    /// boot without running firmware raminit.
+    pub fn enable_direct_ram(&mut self, ram_mb: u16) {
+        let ranks = u64::from(ram_mb / 32).max(1);
+        self.mchbar.c0drb[0].set(ranks as u16);
+        self.host.tolud.set(ram_mb << 4);
+        for p in &mut self.host.pam {
+            p.set(0x33);
+        }
+        self.ich.ram.grow(usize::from(ram_mb) << 20);
+    }
+
     fn configure_gm965(&mut self) {
         // GM965 IGD (00:02.0) uses 64-bit BAR0 (GTTMMADR, 1 MiB), 64-bit BAR2
         // (GMADR, 256 MiB prefetchable), BAR4 (IOBAR, 8 B), and unused BAR5.

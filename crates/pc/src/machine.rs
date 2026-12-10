@@ -227,7 +227,16 @@ impl<C: Chipset> Machine<C> {
         if let Some(error) = system.trace_error.take() {
             return Err(Stop::Trace(error));
         }
-        let outcome = outcome.map_err(Stop::Trap)?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(Trap::Fault(fault)) if cpu.long_mode() => {
+                system.log(format_args!("FAULT {fault:?}"));
+                cpu.deliver(system, fault)
+                    .map_err(|_| Stop::Trap(Trap::Fault(fault)))?;
+                Outcome::Retired
+            }
+            Err(trap) => return Err(Stop::Trap(trap)),
+        };
         if system.chipset.take_smi() {
             self.smi.fill(true);
         }

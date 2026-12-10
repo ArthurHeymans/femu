@@ -100,8 +100,14 @@ pub fn attach_peripherals(
         },
     );
 
+    let uart_irq = ich.irq_line(4);
     ich.ports
-        .map(0x3f8, Uart::LEN, "uart", Uart::new(console))
+        .map(
+            0x3f8,
+            Uart::LEN,
+            "uart",
+            Uart::new(console).with_interrupt(uart_irq),
+        )
         .expect("uart 3f8");
     ich.ports
         .map(

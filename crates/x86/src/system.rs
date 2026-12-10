@@ -72,8 +72,8 @@ impl Cpu {
             base.wrapping_add(u64::from(index)) & 0xffff_ffff
         };
         Ok(Descriptor {
-            lo: self.read_linear(env, at, Width::B4) as u32,
-            hi: self.read_linear(env, at + 4, Width::B4) as u32,
+            lo: self.read_supervisor_linear(env, at, Width::B4)? as u32,
+            hi: self.read_supervisor_linear(env, at + 4, Width::B4)? as u32,
         })
     }
 
@@ -89,7 +89,7 @@ impl Cpu {
         }
         let code = selector & !3;
         if code == 0 {
-            if index == seg::SS {
+            if index == seg::SS && !self.long_mode() {
                 return Err(Fault::GeneralProtection(0).into());
             }
             self.seg[index] = Segment {
@@ -174,16 +174,16 @@ impl Cpu {
         width: Width,
     ) -> Exec {
         let cs = self.code_segment(env, selector)?;
-        self.push(env, width, u64::from(self.seg[seg::CS].selector));
-        self.push(env, width, self.ip);
+        self.push(env, width, u64::from(self.seg[seg::CS].selector))?;
+        self.push(env, width, self.ip)?;
         self.enter(cs, offset, width);
         Ok(())
     }
 
     /// RETF, releasing `release` further bytes of arguments.
     pub(crate) fn far_return(&mut self, env: &mut impl Env, width: Width, release: u64) -> Exec {
-        let offset = self.pop(env, width);
-        let selector = self.pop(env, width) as u16;
+        let offset = self.pop(env, width)?;
+        let selector = self.pop(env, width)? as u16;
         let cs = self.code_segment(env, selector)?;
         let sw = self.stack_width();
         self.set_stack_pointer(self.reg(crate::gpr::SP, sw).wrapping_add(release));
@@ -214,7 +214,18 @@ impl Cpu {
         if !d.present() {
             return Err(Fault::NotPresent(code).into());
         }
-        Ok(d.segment(selector))
+        let mut seg = d.segment(selector);
+        // In 64-bit mode, TSS/LDT descriptors are 16 bytes with base[63:32] at +8.
+        if self.long_mode() {
+            let index = u32::from(selector & !7);
+            if index + 15 > u32::from(self.gdtr.limit) {
+                return Err(Fault::GeneralProtection(code).into());
+            }
+            let at = self.gdtr.base.wrapping_add(u64::from(index));
+            let base_hi = self.read_supervisor_linear(env, at + 8, Width::B4)?;
+            seg.base |= base_hi << 32;
+        }
+        Ok(seg)
     }
 
     /// Pushes a return frame and jumps to the handler for `vector`.
@@ -237,9 +248,9 @@ impl Cpu {
             let offset = env.mem_read(at, Width::B2);
             let selector = env.mem_read(at + 2, Width::B2) as u16;
             let cs = self.code_segment(env, selector)?;
-            self.push(env, Width::B2, u64::from(self.flags));
-            self.push(env, Width::B2, u64::from(self.seg[seg::CS].selector));
-            self.push(env, Width::B2, self.ip);
+            self.push(env, Width::B2, u64::from(self.flags))?;
+            self.push(env, Width::B2, u64::from(self.seg[seg::CS].selector))?;
+            self.push(env, Width::B2, self.ip)?;
             self.flags &= !(IF | TF);
             self.enter(cs, offset, Width::B2);
             return Ok(());
@@ -254,9 +265,9 @@ impl Cpu {
                 return Err(Fault::GeneralProtection(bad_gate).into());
             }
             let at = self.idtr.base.wrapping_add(entry);
-            let lo = self.read_linear(env, at, Width::B4) as u32;
-            let hi = self.read_linear(env, at + 4, Width::B4) as u32;
-            let hi64 = self.read_linear(env, at + 8, Width::B4);
+            let lo = self.read_supervisor_linear(env, at, Width::B4)? as u32;
+            let hi = self.read_supervisor_linear(env, at + 4, Width::B4)? as u32;
+            let hi64 = self.read_supervisor_linear(env, at + 8, Width::B4)?;
             let gate_type = hi >> 8 & 0x1f;
             if gate_type != 14 && gate_type != 15 {
                 return Err(Fault::GeneralProtection(bad_gate).into());
@@ -268,19 +279,35 @@ impl Cpu {
             let cs = self.code_segment(env, (lo >> 16) as u16)?;
             let old_sp = self.gpr[crate::gpr::SP];
             let old_ss = u64::from(self.seg[seg::SS].selector);
+            let old_cs = u64::from(self.seg[seg::CS].selector);
+            let old_ip = self.ip;
+            let old_flags = u64::from(self.flags);
+            let old_cpl = self.cpl();
+            let new_cpl = (cs.selector & 3) as u8;
+            let ist = (hi & 7) as u64;
+            if ist != 0 {
+                let ist_addr = self.tr.base.wrapping_add(0x24 + (ist - 1) * 8);
+                self.gpr[crate::gpr::SP] = self.read_supervisor_linear(env, ist_addr, Width::B8)?;
+                self.seg[seg::SS] = Segment::default();
+            } else if new_cpl < old_cpl {
+                let rsp_addr = self.tr.base.wrapping_add(4 + u64::from(new_cpl) * 8);
+                self.gpr[crate::gpr::SP] = self.read_supervisor_linear(env, rsp_addr, Width::B8)?;
+                self.seg[seg::SS] = Segment::default();
+            }
+            // Switch to target CS (entering CPL 0) before pushing the frame.
+            self.enter(cs, offset, Width::B8);
             // Align RSP to 16 bytes before pushing the 64-bit interrupt frame.
             self.gpr[crate::gpr::SP] &= !0xf;
-            self.push(env, Width::B8, old_ss);
-            self.push(env, Width::B8, old_sp);
-            self.push(env, Width::B8, u64::from(self.flags));
-            self.push(env, Width::B8, u64::from(self.seg[seg::CS].selector));
-            self.push(env, Width::B8, self.ip);
+            self.push(env, Width::B8, old_ss)?;
+            self.push(env, Width::B8, old_sp)?;
+            self.push(env, Width::B8, old_flags)?;
+            self.push(env, Width::B8, old_cs)?;
+            self.push(env, Width::B8, old_ip)?;
             if let Some(code) = error_code {
-                self.push(env, Width::B8, u64::from(code));
+                self.push(env, Width::B8, u64::from(code))?;
             }
             let trap_gate = gate_type & 1 != 0;
             self.flags &= !(TF | NT | RF | if trap_gate { 0 } else { IF });
-            self.enter(cs, offset, Width::B8);
             return Ok(());
         }
         let entry = u64::from(vector) * 8;
@@ -288,8 +315,8 @@ impl Cpu {
             return Err(Fault::GeneralProtection(bad_gate).into());
         }
         let at = self.idtr.base.wrapping_add(entry) & 0xffff_ffff;
-        let lo = self.read_linear(env, at, Width::B4) as u32;
-        let hi = self.read_linear(env, at + 4, Width::B4) as u32;
+        let lo = self.read_linear(env, at, Width::B4)? as u32;
+        let hi = self.read_linear(env, at + 4, Width::B4)? as u32;
         // 6 and 7 are the 16-bit interrupt and trap gates, 14 and 15 the
         // 32-bit ones. Bit 0 set means trap: interrupts stay enabled.
         let (width, offset) = match hi >> 8 & 0x1f {
@@ -302,11 +329,11 @@ impl Cpu {
             return Err(Fault::NotPresent(bad_gate).into());
         }
         let cs = self.code_segment(env, (lo >> 16) as u16)?;
-        self.push(env, width, u64::from(self.flags));
-        self.push(env, width, u64::from(self.seg[seg::CS].selector));
-        self.push(env, width, self.ip);
+        self.push(env, width, u64::from(self.flags))?;
+        self.push(env, width, u64::from(self.seg[seg::CS].selector))?;
+        self.push(env, width, self.ip)?;
         if let Some(code) = error_code {
-            self.push(env, width, u64::from(code));
+            self.push(env, width, u64::from(code))?;
         }
         let trap_gate = hi >> 8 & 1 != 0;
         self.flags &= !(TF | NT | RF | if trap_gate { 0 } else { IF });
@@ -318,15 +345,15 @@ impl Cpu {
         if self.protected() && self.flags & NT != 0 {
             return unimplemented("IRET to a nested task");
         }
-        let offset = self.pop(env, width);
-        let selector = self.pop(env, width) as u16;
-        let flags = self.pop(env, width) as u32;
+        let offset = self.pop(env, width)?;
+        let selector = self.pop(env, width)? as u16;
+        let flags = self.pop(env, width)? as u32;
         if self.protected() && flags & VM != 0 {
             return unimplemented("IRET to virtual-8086 mode");
         }
         if self.long_mode() {
-            let new_sp = self.pop(env, width);
-            let new_ss = self.pop(env, width) as u16;
+            let new_sp = self.pop(env, width)?;
+            let new_ss = self.pop(env, width)? as u16;
             let cs = self.code_segment(env, selector)?;
             self.enter(cs, offset, width);
             self.set_flags(flags, width, WRITABLE | RF);
@@ -353,10 +380,11 @@ impl Cpu {
         self.flags = self.flags & !mask | value & mask | 2;
     }
 
-    pub(crate) fn pop_flags(&mut self, env: &mut impl Env, width: Width) {
-        let value = self.pop(env, width) as u32;
+    pub(crate) fn pop_flags(&mut self, env: &mut impl Env, width: Width) -> Exec {
+        let value = self.pop(env, width)? as u32;
         self.set_flags(value, width, WRITABLE);
         self.flags &= !RF;
+        Ok(())
     }
 }
 

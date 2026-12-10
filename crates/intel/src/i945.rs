@@ -195,6 +195,18 @@ impl I945Ich7 {
         chipset
     }
 
+    /// Pre-programs DRAM rank boundaries, TOLUD, and PAM0..6 for direct kernel
+    /// boot without running firmware raminit.
+    pub fn enable_direct_ram(&mut self, ram_mb: u16) {
+        let ranks = (ram_mb / 32).max(1) as u8;
+        self.mchbar.c0drb[0].set(ranks);
+        self.host.tolud.set(((ram_mb / 64) as u8) << 3);
+        for p in &mut self.host.pam {
+            p.set(0x33);
+        }
+        self.ich.ram.grow(usize::from(ram_mb) << 20);
+    }
+
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
         let label = format!("pci {bdf}");
         if bdf == PEG && self.host.specific.read(0x04, Width::B1) & 2 != 0 && register < 0x400 {

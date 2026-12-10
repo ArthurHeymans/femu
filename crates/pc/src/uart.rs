@@ -5,18 +5,19 @@
 
 use std::io::Write;
 
-use femu_bus::{Device, Reg};
+use femu_bus::{Device, Line, Reg};
 
 const DIVISOR_LATCH_ACCESS: u8 = 0x80;
+const IER_THRE: u8 = 1 << 1;
 
 #[derive(Device)]
 pub struct Uart {
     #[reg(0, write = Self::transmit)]
     data: Reg<u8>,
-    #[reg(1)]
+    #[reg(1, write = Self::ier_written)]
     interrupt_enable: Reg<u8>,
-    /// Reads as "no interrupt pending"; FIFO control writes go nowhere.
-    #[reg(2, ro, reset = 0x01)]
+    /// Interrupt Identification Register (bit 0 = 0 when pending, 0x02 = THRE).
+    #[reg(2, ro, reset = 0x01, read = Self::read_iir)]
     interrupt_identity: Reg<u8>,
     #[reg(3)]
     line_control: Reg<u8>,
@@ -31,6 +32,8 @@ pub struct Uart {
     scratch: Reg<u8>,
 
     output: Box<dyn Write>,
+    interrupt: Line,
+    thre_pending: bool,
 }
 
 impl Uart {
@@ -47,9 +50,43 @@ impl Uart {
             modem_status: Reg::default(),
             scratch: Reg::default(),
             output,
+            interrupt: Line::new(),
+            thre_pending: false,
         };
         uart.reset();
         uart
+    }
+
+    /// Connects the UART interrupt output (e.g. ISA IRQ 4 for COM1).
+    pub fn with_interrupt(mut self, interrupt: Line) -> Self {
+        self.interrupt = interrupt;
+        self
+    }
+
+    fn raise_thre(&mut self) {
+        if self.interrupt_enable.get() & IER_THRE != 0 {
+            self.thre_pending = true;
+            self.interrupt.pulse();
+        }
+    }
+
+    fn ier_written(&mut self, _old: u8) {
+        if self.line_control.get() & DIVISOR_LATCH_ACCESS != 0 {
+            return;
+        }
+        if self.interrupt_enable.get() & IER_THRE != 0 {
+            self.raise_thre();
+        } else {
+            self.thre_pending = false;
+        }
+    }
+
+    fn read_iir(&mut self) -> u8 {
+        if std::mem::take(&mut self.thre_pending) {
+            0x02
+        } else {
+            0x01
+        }
     }
 
     fn transmit(&mut self, _old: u8) {
@@ -63,6 +100,7 @@ impl Uart {
         if byte == b'\n' {
             let _ = self.output.flush();
         }
+        self.raise_thre();
     }
 }
 
@@ -99,5 +137,21 @@ mod tests {
         uart.write(0, Width::B1, b'o'.into());
         uart.write(0, Width::B1, b'k'.into());
         assert_eq!(*sent.borrow(), b"ok");
+    }
+
+    #[test]
+    fn thre_interrupt_fires_when_enabled_and_clears_on_iir_read() {
+        let irq = Line::new();
+        let mut uart = Uart::new(Box::new(std::io::sink())).with_interrupt(irq.clone());
+        assert_eq!(uart.read(2, Width::B1), 0x01);
+
+        uart.write(1, Width::B1, u64::from(IER_THRE));
+        assert!(irq.take_edge());
+        assert_eq!(uart.read(2, Width::B1), 0x02);
+        assert_eq!(uart.read(2, Width::B1), 0x01);
+
+        uart.write(0, Width::B1, u64::from(b'A'));
+        assert!(irq.take_edge());
+        assert_eq!(uart.read(2, Width::B1), 0x02);
     }
 }

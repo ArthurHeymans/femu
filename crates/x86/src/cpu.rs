@@ -68,6 +68,7 @@ pub enum Fault {
     NotPresent(u16),
     StackSegment(u16),
     GeneralProtection(u16),
+    PageFault { addr: u64, error: u16 },
 }
 
 impl Fault {
@@ -78,15 +79,17 @@ impl Fault {
             Self::NotPresent(_) => 11,
             Self::StackSegment(_) => 12,
             Self::GeneralProtection(_) => 13,
+            Self::PageFault { .. } => 14,
         }
     }
 
     pub const fn error_code(self) -> Option<u16> {
         match self {
             Self::DivideError | Self::InvalidOpcode => None,
-            Self::NotPresent(code) | Self::StackSegment(code) | Self::GeneralProtection(code) => {
-                Some(code)
-            }
+            Self::NotPresent(code)
+            | Self::StackSegment(code)
+            | Self::GeneralProtection(code)
+            | Self::PageFault { error: code, .. } => Some(code),
         }
     }
 }
@@ -122,10 +125,18 @@ pub enum Outcome {
 }
 
 pub(crate) const CR0_PE: u64 = 1 << 0;
+pub(crate) const CR0_WP: u64 = 1 << 16;
 pub(crate) const CR0_PG: u64 = 1 << 31;
 pub(crate) const EFER_LME: u64 = 1 << 8;
 pub(crate) const EFER_LMA: u64 = 1 << 10;
 pub(crate) const IA32_EFER: u32 = 0xc000_0080;
+pub(crate) const IA32_STAR: u32 = 0xc000_0081;
+pub(crate) const IA32_LSTAR: u32 = 0xc000_0082;
+pub(crate) const IA32_CSTAR: u32 = 0xc000_0083;
+pub(crate) const IA32_FMASK: u32 = 0xc000_0084;
+pub(crate) const IA32_FS_BASE: u32 = 0xc000_0100;
+pub(crate) const IA32_GS_BASE: u32 = 0xc000_0101;
+pub(crate) const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cpu {
@@ -142,15 +153,21 @@ pub struct Cpu {
     pub cr3: u64,
     pub cr4: u64,
     pub efer: u64,
+    pub star: u64,
+    pub lstar: u64,
+    pub cstar: u64,
+    pub fmask: u64,
+    pub kernel_gs_base: u64,
     pub dr: [u64; 8],
     /// The MMX registers. Early firmware keeps values in them while there is
     /// no memory to keep them in.
     pub mm: [u64; 8],
     /// The XMM registers, also used by pre-RAM firmware as a register stack.
     pub xmm: [u128; 16],
-    /// x87 FPU control and status words (for POST FPU detection).
+    /// x87 FPU control and status words (for POST FPU detection) and SSE MXCSR.
     pub fpu_cw: u16,
     pub fpu_sw: u16,
+    pub mxcsr: u32,
     /// In system management mode, between an SMI and RSM.
     pub smm: bool,
     /// Where an SMI saves state and starts the handler. RESET sets it; INIT
@@ -201,11 +218,17 @@ impl Cpu {
             cr3: 0,
             cr4: 0,
             efer: 0,
+            star: 0,
+            lstar: 0,
+            cstar: 0,
+            fmask: 0,
+            kernel_gs_base: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
             mm: [0; 8],
             xmm: [0; 16],
             fpu_cw: 0x037f,
             fpu_sw: 0,
+            mxcsr: 0x1f80,
             smm: false,
             smbase: 0x3_0000,
             halted: false,
@@ -257,67 +280,212 @@ impl Cpu {
         }
     }
 
+    /// Current privilege level (0 = kernel, 3 = user).
+    pub fn cpl(&self) -> u8 {
+        (self.seg[seg::CS].selector & 3) as u8
+    }
+
     /// Translates a linear address to a physical address through 4-level
     /// IA-32e page tables when paging is enabled in long mode.
-    pub(crate) fn translate(&self, env: &mut impl Env, vaddr: u64) -> u64 {
+    pub(crate) fn translate(
+        &self,
+        env: &mut impl Env,
+        vaddr: u64,
+        write: bool,
+        fetch: bool,
+    ) -> Exec<u64> {
+        self.translate_as(env, vaddr, write, fetch, self.cpl() == 3)
+    }
+
+    pub(crate) fn translate_as(
+        &self,
+        env: &mut impl Env,
+        vaddr: u64,
+        write: bool,
+        fetch: bool,
+        user: bool,
+    ) -> Exec<u64> {
         if self.cr0 & CR0_PG == 0 || self.efer & EFER_LMA == 0 {
-            return vaddr;
+            return Ok(vaddr);
         }
         const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
         const PRESENT: u64 = 1 << 0;
+        const WRITABLE: u64 = 1 << 1;
+        const USER: u64 = 1 << 2;
+        const ACCESSED: u64 = 1 << 5;
+        const DIRTY: u64 = 1 << 6;
         const PAGE_SIZE: u64 = 1 << 7;
 
-        let pml4 = self.cr3 & ADDR_MASK;
-        let pml4e = env.mem_read(pml4 + ((vaddr >> 39) & 0x1ff) * 8, Width::B8);
-        if pml4e & PRESENT == 0 {
-            return vaddr;
+        let check_write = write && (user || self.cr0 & CR0_WP != 0);
+        let base_err = (u16::from(write) << 1) | (u16::from(user) << 2) | (u16::from(fetch) << 4);
+        let pf = |present: bool| {
+            Err(Fault::PageFault {
+                addr: vaddr,
+                error: u16::from(present) | base_err,
+            }
+            .into())
+        };
+
+        let check = |entry: u64| -> Exec<()> {
+            if entry & PRESENT == 0 {
+                return pf(false);
+            }
+            if (user && entry & USER == 0) || (check_write && entry & WRITABLE == 0) {
+                return pf(true);
+            }
+            Ok(())
+        };
+
+        let pml4_addr = (self.cr3 & ADDR_MASK) + ((vaddr >> 39) & 0x1ff) * 8;
+        let pml4e = env.mem_read(pml4_addr, Width::B8);
+        check(pml4e)?;
+        if pml4e & ACCESSED == 0 {
+            env.mem_write(pml4_addr, Width::B8, pml4e | ACCESSED);
         }
-        let pdpt = pml4e & ADDR_MASK;
-        let pdpte = env.mem_read(pdpt + ((vaddr >> 30) & 0x1ff) * 8, Width::B8);
-        if pdpte & PRESENT == 0 {
-            return vaddr;
-        }
+
+        let pdpt_addr = (pml4e & ADDR_MASK) + ((vaddr >> 30) & 0x1ff) * 8;
+        let pdpte = env.mem_read(pdpt_addr, Width::B8);
+        check(pdpte)?;
         if pdpte & PAGE_SIZE != 0 {
-            return (pdpte & 0x000f_ffff_c000_0000) | (vaddr & 0x3fff_ffff);
+            let bits = ACCESSED | if write { DIRTY } else { 0 };
+            if pdpte & bits != bits {
+                env.mem_write(pdpt_addr, Width::B8, pdpte | bits);
+            }
+            return Ok((pdpte & 0x000f_ffff_c000_0000) | (vaddr & 0x3fff_ffff));
         }
-        let pd = pdpte & ADDR_MASK;
-        let pde = env.mem_read(pd + ((vaddr >> 21) & 0x1ff) * 8, Width::B8);
-        if pde & PRESENT == 0 {
-            return vaddr;
+        if pdpte & ACCESSED == 0 {
+            env.mem_write(pdpt_addr, Width::B8, pdpte | ACCESSED);
         }
+
+        let pd_addr = (pdpte & ADDR_MASK) + ((vaddr >> 21) & 0x1ff) * 8;
+        let pde = env.mem_read(pd_addr, Width::B8);
+        check(pde)?;
         if pde & PAGE_SIZE != 0 {
-            return (pde & 0x000f_ffff_ffe0_0000) | (vaddr & 0x1f_ffff);
+            let bits = ACCESSED | if write { DIRTY } else { 0 };
+            if pde & bits != bits {
+                env.mem_write(pd_addr, Width::B8, pde | bits);
+            }
+            return Ok((pde & 0x000f_ffff_ffe0_0000) | (vaddr & 0x1f_ffff));
         }
-        let pt = pde & ADDR_MASK;
-        let pte = env.mem_read(pt + ((vaddr >> 12) & 0x1ff) * 8, Width::B8);
-        if pte & PRESENT == 0 {
-            return vaddr;
+        if pde & ACCESSED == 0 {
+            env.mem_write(pd_addr, Width::B8, pde | ACCESSED);
         }
-        (pte & ADDR_MASK) | (vaddr & 0xfff)
+
+        let pt_addr = (pde & ADDR_MASK) + ((vaddr >> 12) & 0x1ff) * 8;
+        let pte = env.mem_read(pt_addr, Width::B8);
+        check(pte)?;
+        let bits = ACCESSED | if write { DIRTY } else { 0 };
+        if pte & bits != bits {
+            env.mem_write(pt_addr, Width::B8, pte | bits);
+        }
+        Ok((pte & ADDR_MASK) | (vaddr & 0xfff))
     }
 
-    pub(crate) fn read_linear(&self, env: &mut impl Env, vaddr: u64, width: Width) -> u64 {
-        let paddr = self.translate(env, vaddr);
-        env.mem_read(paddr, width)
+    /// Reads linear memory with supervisor privilege (for GDT/LDT/IDT/TSS).
+    pub(crate) fn read_supervisor_linear(
+        &self,
+        env: &mut impl Env,
+        vaddr: u64,
+        width: Width,
+    ) -> Exec<u64> {
+        let len = width.bytes();
+        if (vaddr & 0xfff) + len <= 0x1000 {
+            let paddr = self.translate_as(env, vaddr, false, false, false)?;
+            return Ok(env.mem_read(paddr, width));
+        }
+        let mut bytes = [0u8; 8];
+        for (i, slot) in bytes[..len as usize].iter_mut().enumerate() {
+            let paddr =
+                self.translate_as(env, vaddr.wrapping_add(i as u64), false, false, false)?;
+            *slot = env.mem_read(paddr, Width::B1) as u8;
+        }
+        Ok(u64::from_le_bytes(bytes))
     }
 
-    pub(crate) fn write_linear(&self, env: &mut impl Env, vaddr: u64, width: Width, value: u64) {
-        let paddr = self.translate(env, vaddr);
-        env.mem_write(paddr, width, value);
+    pub(crate) fn read_linear(&self, env: &mut impl Env, vaddr: u64, width: Width) -> Exec<u64> {
+        let len = width.bytes();
+        if (vaddr & 0xfff) + len <= 0x1000 {
+            let paddr = self.translate(env, vaddr, false, false)?;
+            return Ok(env.mem_read(paddr, width));
+        }
+        let mut bytes = [0u8; 8];
+        for (i, slot) in bytes[..len as usize].iter_mut().enumerate() {
+            let paddr = self.translate(env, vaddr.wrapping_add(i as u64), false, false)?;
+            *slot = env.mem_read(paddr, Width::B1) as u8;
+        }
+        Ok(u64::from_le_bytes(bytes))
     }
 
-    pub(crate) fn decode(&self, env: &mut impl Env) -> Instruction {
+    pub(crate) fn write_linear(
+        &self,
+        env: &mut impl Env,
+        vaddr: u64,
+        width: Width,
+        value: u64,
+    ) -> Exec {
+        let len = width.bytes();
+        if (vaddr & 0xfff) + len <= 0x1000 {
+            let paddr = self.translate(env, vaddr, true, false)?;
+            env.mem_write(paddr, width, value);
+            return Ok(());
+        }
+        let mut paddrs = [0u64; 8];
+        for (i, slot) in paddrs[..len as usize].iter_mut().enumerate() {
+            *slot = self.translate(env, vaddr.wrapping_add(i as u64), true, false)?;
+        }
+        let raw = value.to_le_bytes();
+        for i in 0..len as usize {
+            env.mem_write(paddrs[i], Width::B1, u64::from(raw[i]));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(&self, env: &mut impl Env) -> Exec<Instruction> {
+        let pc = self.pc();
         let mut code = [0u8; 15];
-        let paddr = self.translate(env, self.pc());
-        env.fetch(paddr, &mut code);
-        Decoder::with_ip(self.bitness(), &code, self.ip, DecoderOptions::NONE).decode()
+        if self.cr0 & CR0_PG == 0 || self.efer & EFER_LMA == 0 {
+            env.fetch(pc, &mut code);
+            return Ok(
+                Decoder::with_ip(self.bitness(), &code, self.ip, DecoderOptions::NONE).decode(),
+            );
+        }
+        let paddr0 = self.translate(env, pc, false, true)?;
+        let first_len = (0x1000 - (pc & 0xfff)).min(15) as usize;
+        env.fetch(paddr0, &mut code[..first_len]);
+        if first_len == 15 {
+            return Ok(
+                Decoder::with_ip(self.bitness(), &code, self.ip, DecoderOptions::NONE).decode(),
+            );
+        }
+        match self.translate(env, (pc & !0xfff).wrapping_add(0x1000), false, true) {
+            Ok(paddr1) => {
+                env.fetch(paddr1, &mut code[first_len..]);
+                Ok(Decoder::with_ip(self.bitness(), &code, self.ip, DecoderOptions::NONE).decode())
+            }
+            Err(pf) => {
+                let instr = Decoder::with_ip(
+                    self.bitness(),
+                    &code[..first_len],
+                    self.ip,
+                    DecoderOptions::NONE,
+                )
+                .decode();
+                if instr.is_invalid() || instr.len() > first_len {
+                    Err(pf)
+                } else {
+                    Ok(instr)
+                }
+            }
+        }
     }
 
     /// The next instruction as text, for traces and diagnostics.
     pub fn disassemble(&self, env: &mut impl Env) -> String {
-        let instr = self.decode(env);
         let mut text = String::new();
-        NasmFormatter::new().format(&instr, &mut text);
+        match self.decode(env) {
+            Ok(instr) => NasmFormatter::new().format(&instr, &mut text),
+            Err(_) => text.push_str("<unmapped>"),
+        }
         text
     }
 
@@ -326,7 +494,7 @@ impl Cpu {
         if self.halted {
             return Ok(Outcome::Halted);
         }
-        let instr = self.decode(env);
+        let instr = self.decode(env)?;
         let before = self.clone();
         self.interrupt_shadow = false;
         self.last_io = None;
@@ -376,6 +544,9 @@ impl Cpu {
     /// Enters the handler for a fault that [`Cpu::step`] reported.
     pub fn deliver(&mut self, env: &mut impl Env, fault: Fault) -> Result<(), Trap> {
         let before = self.clone();
+        if let Fault::PageFault { addr, .. } = fault {
+            self.cr2 = addr;
+        }
         self.enter_handler(env, fault.vector(), fault.error_code(), false)
             .inspect_err(|_| *self = before)
     }
@@ -417,19 +588,20 @@ impl Cpu {
         self.gpr[index] = self.gpr[index] & keep | value & width.mask();
     }
 
-    pub(crate) fn push(&mut self, env: &mut impl Env, width: Width, value: u64) {
+    pub(crate) fn push(&mut self, env: &mut impl Env, width: Width, value: u64) -> Exec {
         let sw = self.stack_width();
         let sp = self.reg(gpr::SP, sw).wrapping_sub(width.bytes()) & sw.mask();
-        self.write_linear(env, self.linear(seg::SS, sp), width, value & width.mask());
+        self.write_linear(env, self.linear(seg::SS, sp), width, value & width.mask())?;
         self.set_stack_pointer(sp);
+        Ok(())
     }
 
-    pub(crate) fn pop(&mut self, env: &mut impl Env, width: Width) -> u64 {
+    pub(crate) fn pop(&mut self, env: &mut impl Env, width: Width) -> Exec<u64> {
         let sw = self.stack_width();
         let sp = self.reg(gpr::SP, sw);
-        let value = self.read_linear(env, self.linear(seg::SS, sp), width);
+        let value = self.read_linear(env, self.linear(seg::SS, sp), width)?;
         self.set_stack_pointer(sp.wrapping_add(width.bytes()));
-        value
+        Ok(value)
     }
 
     /// A 16-bit stack leaves the upper half of ESP alone.
