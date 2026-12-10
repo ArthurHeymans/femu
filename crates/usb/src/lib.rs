@@ -8,10 +8,14 @@ pub mod fault;
 pub mod hid;
 pub mod hub;
 pub mod mass_storage;
+pub mod ohci;
+pub mod uhci;
 pub mod xhci;
 
 pub use bus::{PortPath, PortState, SetupPacket, TransferResult, UsbBus, UsbDevice, UsbSpeed};
 pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController, EhciViolation};
+pub use ohci::{OHCI_MMIO_LEN, OhciController};
+pub use uhci::{UHCI_IO_LEN, UhciController};
 pub use xhci::{XHCI_MMIO_LEN, XhciConfig, XhciController, XhciPersonality, XhciViolation};
 pub use fault::{FaultEvent, FaultScript};
 pub use hid::{HidKeyboard, HidMouse, KeyboardProfile};
