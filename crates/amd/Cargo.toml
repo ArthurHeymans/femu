@@ -1,0 +1,17 @@
+[package]
+name = "femu-amd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+femu-bus = { workspace = true }
+femu-derive = { workspace = true }
+femu-pc = { workspace = true }
+femu-pci = { workspace = true }
+miniz_oxide = { workspace = true }
+tock-registers = { workspace = true }

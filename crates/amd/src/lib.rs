@@ -1,0 +1,10 @@
+//! AMD Zen / Phoenix (Family 19h) platform models: PSP pre-x86 boot image
+//! loading (BIOS directory entry 0x62), synthetic APOB, SMN register fabric,
+//! PSP/SMU mailboxes, and the Phoenix SoC chipset.
+
+#![forbid(unsafe_code)]
+
+pub mod apob;
+pub mod phoenix;
+pub mod psp_boot;
+pub mod smn;

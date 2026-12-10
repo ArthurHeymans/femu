@@ -18,6 +18,7 @@ pub struct IoApic {
     index: u8,
     id: u32,
     pub redirection: [u64; PINS],
+    pending: u32,
 }
 
 impl Default for IoApic {
@@ -26,6 +27,7 @@ impl Default for IoApic {
             index: 0,
             id: 0,
             redirection: [MASKED; PINS],
+            pending: 0,
         }
     }
 }
@@ -34,6 +36,37 @@ impl IoApic {
     pub const LEN: u64 = 0x20;
     const INDEX: u64 = 0x00;
     const DATA: u64 = 0x10;
+
+    /// Asserts an interrupt input pin (`0..PINS`).
+    pub fn raise(&mut self, pin: u8) {
+        if usize::from(pin) < PINS {
+            self.pending |= 1u32 << pin;
+        }
+    }
+
+    /// True when at least one unmasked pin has a pending interrupt with a valid vector.
+    pub fn pending(&self) -> bool {
+        (0..PINS).any(|pin| {
+            (self.pending & (1u32 << pin)) != 0
+                && (self.redirection[pin] & MASKED) == 0
+                && (self.redirection[pin] & 0xff) >= 0x20
+        })
+    }
+
+    /// Acknowledges the lowest-numbered pending unmasked pin and returns its vector.
+    pub fn acknowledge(&mut self) -> Option<u8> {
+        for pin in 0..PINS {
+            let bit = 1u32 << pin;
+            if (self.pending & bit) != 0
+                && (self.redirection[pin] & MASKED) == 0
+                && (self.redirection[pin] & 0xff) >= 0x20
+            {
+                self.pending &= !bit;
+                return Some((self.redirection[pin] & 0xff) as u8);
+            }
+        }
+        None
+    }
 
     /// The redirection entry and which half of it `index` selects.
     fn entry(index: u8) -> Option<(usize, u32)> {
@@ -101,5 +134,20 @@ mod tests {
         apic.write(0x10, Width::B4, 0x0100_0000);
         assert_eq!(apic.redirection[2], 0x0100_0000_0001_afff);
         assert_eq!(apic.name(0x10).as_deref(), Some("redirection[2].high"));
+    }
+
+    #[test]
+    fn raises_and_acknowledges_unmasked_pin() {
+        let mut apic = IoApic::default();
+        apic.raise(22);
+        assert!(!apic.pending(), "masked pin stays quiet");
+        assert_eq!(apic.acknowledge(), None);
+
+        // Unmask pin 22 with vector 0x56.
+        apic.write(0x00, Width::B1, 0x10 + 22 * 2);
+        apic.write(0x10, Width::B4, 0x56);
+        assert!(apic.pending());
+        assert_eq!(apic.acknowledge(), Some(0x56));
+        assert!(!apic.pending());
     }
 }

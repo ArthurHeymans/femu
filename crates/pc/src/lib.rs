@@ -10,6 +10,7 @@
 pub mod acpi;
 pub mod ata;
 mod car;
+pub mod chromeec;
 pub mod cmos;
 pub mod ec;
 pub mod i8042;
@@ -17,6 +18,7 @@ pub mod ioapic;
 pub mod lapic;
 mod machine;
 pub mod msr;
+pub mod nvme;
 pub mod pic;
 pub mod pit;
 pub mod superio;
@@ -98,6 +100,9 @@ pub trait Chipset {
     fn acknowledge_interrupt(&mut self) -> u8 {
         unreachable!("no interrupt controller requested an interrupt")
     }
+
+    /// Notifies the chipset when software writes an MSR (e.g. AMD MMIO_CONF_BASE).
+    fn msr_written(&mut self, _index: u32, _value: u64) {}
 }
 
 /// The processor a board is fitted with.

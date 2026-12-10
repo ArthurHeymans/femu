@@ -309,9 +309,12 @@ impl Cpu {
         width: Width,
     ) -> Exec<(u16, u64)> {
         let (segment, at) = self.effective_address(instr)?;
-        let offset = self.read_linear(env, self.linear(segment, at), width)?;
+        // On AMD64, indirect far CALL/JMP (`FF /3`, `FF /5`) ignore `REX.W`
+        // and read a 6-byte `m16:32` pointer (4-byte offset + 2-byte selector).
+        let ptr_width = if width == Width::B8 { Width::B4 } else { width };
+        let offset = self.read_linear(env, self.linear(segment, at), ptr_width)?;
         let selector =
-            self.read_linear(env, self.linear(segment, at + width.bytes()), Width::B2)?;
+            self.read_linear(env, self.linear(segment, at + ptr_width.bytes()), Width::B2)?;
         Ok((selector as u16, offset))
     }
 
@@ -347,6 +350,8 @@ impl Cpu {
             | M::Sfence
             | M::Monitor
             | M::Mwait
+            | M::Monitorx
+            | M::Mwaitx
             | M::Prefetcht0
             | M::Prefetcht1
             | M::Prefetcht2
@@ -371,89 +376,47 @@ impl Cpu {
                 let value = self.read(env, instr, 1)? & width.mask();
                 self.write(env, instr, 0, value)?;
             }
-            M::Movdqa | M::Movdqu | M::Movaps | M::Movups => {
+            M::Movdqa
+            | M::Movdqu
+            | M::Movaps
+            | M::Movups
+            | M::Movapd
+            | M::Movupd
+            | M::Lddqu
+            | M::Movntdq
+            | M::Movntps
+            | M::Movntpd => {
                 let value = self.read_xmm(env, instr, 1)?;
                 self.write_xmm(env, instr, 0, value)?;
             }
-            M::Paddd | M::Psubd => {
-                let dst = self.read_xmm(env, instr, 0)?;
-                let src = self.read_xmm(env, instr, 1)?;
-                let add = instr.mnemonic() == M::Paddd;
-                let mut res = 0u128;
-                for i in 0..4u32 {
-                    let a = (dst >> (i * 32)) as u32;
-                    let b = (src >> (i * 32)) as u32;
-                    let c = if add {
-                        a.wrapping_add(b)
-                    } else {
-                        a.wrapping_sub(b)
-                    };
-                    res |= u128::from(c) << (i * 32);
+            M::Movsd | M::Movss => {
+                let is_64 = instr.mnemonic() == M::Movsd;
+                let width = if is_64 { Width::B8 } else { Width::B4 };
+                let src_val = match instr.op_kind(1) {
+                    OpKind::Register => self.xmm[instr.op_register(1).number()] as u64 & width.mask(),
+                    OpKind::Memory => {
+                        let (seg, off) = self.effective_address(instr)?;
+                        self.read_linear(env, self.linear(seg, off), width)?
+                    }
+                    _ => return unimplemented("movsd/movss src"),
+                };
+                match instr.op_kind(0) {
+                    OpKind::Register => {
+                        let dst = &mut self.xmm[instr.op_register(0).number()];
+                        if instr.op_kind(1) == OpKind::Memory {
+                            // Load from memory zeros upper bits.
+                            *dst = u128::from(src_val);
+                        } else {
+                            // Register-to-register preserves upper bits.
+                            *dst = (*dst & !u128::from(width.mask())) | u128::from(src_val);
+                        }
+                    }
+                    OpKind::Memory => {
+                        let (seg, off) = self.effective_address(instr)?;
+                        self.write_linear(env, self.linear(seg, off), width, src_val)?;
+                    }
+                    _ => return unimplemented("movsd/movss dst"),
                 }
-                self.write_xmm(env, instr, 0, res)?;
-            }
-            M::Paddq | M::Psubq => {
-                let dst = self.read_xmm(env, instr, 0)?;
-                let src = self.read_xmm(env, instr, 1)?;
-                let add = instr.mnemonic() == M::Paddq;
-                let lo = if add {
-                    (dst as u64).wrapping_add(src as u64)
-                } else {
-                    (dst as u64).wrapping_sub(src as u64)
-                };
-                let hi = if add {
-                    ((dst >> 64) as u64).wrapping_add((src >> 64) as u64)
-                } else {
-                    ((dst >> 64) as u64).wrapping_sub((src >> 64) as u64)
-                };
-                self.write_xmm(env, instr, 0, u128::from(lo) | (u128::from(hi) << 64))?;
-            }
-            M::Pslld | M::Psrld => {
-                let reg = instr.op_register(0);
-                let count = match instr.op_kind(1) {
-                    OpKind::Immediate8 => u32::from(instr.immediate8()),
-                    _ => (self.read_xmm(env, instr, 1)? as u64).min(32) as u32,
-                };
-                let left = instr.mnemonic() == M::Pslld;
-                let cur = self.xmm[reg.number()];
-                let mut res = 0u128;
-                for i in 0..4u32 {
-                    let lane = (cur >> (i * 32)) as u32;
-                    let shifted = if count >= 32 {
-                        0
-                    } else if left {
-                        lane << count
-                    } else {
-                        lane >> count
-                    };
-                    res |= u128::from(shifted) << (i * 32);
-                }
-                self.xmm[reg.number()] = res;
-            }
-            M::Punpckldq | M::Punpckhdq => {
-                let dst = self.read_xmm(env, instr, 0)?;
-                let src = self.read_xmm(env, instr, 1)?;
-                let shift = if instr.mnemonic() == M::Punpckhdq {
-                    64
-                } else {
-                    0
-                };
-                let d0 = ((dst >> shift) as u32) as u128;
-                let d1 = ((dst >> (shift + 32)) as u32) as u128;
-                let s0 = ((src >> shift) as u32) as u128;
-                let s1 = ((src >> (shift + 32)) as u32) as u128;
-                let res = d0 | (s0 << 32) | (d1 << 64) | (s1 << 96);
-                self.write_xmm(env, instr, 0, res)?;
-            }
-            M::Punpcklqdq | M::Punpckhqdq => {
-                let dst = self.read_xmm(env, instr, 0)?;
-                let src = self.read_xmm(env, instr, 1)?;
-                let res = if instr.mnemonic() == M::Punpckhqdq {
-                    (dst >> 64) | (src & (!0u128 << 64))
-                } else {
-                    (dst & u128::from(u64::MAX)) | (src << 64)
-                };
-                self.write_xmm(env, instr, 0, res)?;
             }
             M::Pshufd => {
                 let src = self.read_xmm(env, instr, 1)?;
@@ -478,6 +441,238 @@ impl Cpu {
                     };
                 }
                 self.write_xmm(env, instr, 0, u128::from_le_bytes(out))?;
+            }
+            M::Pshufw => {
+                let src = self.read(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let mut out = 0u64;
+                for lane in 0..4u32 {
+                    let sel = u32::from((imm >> (lane * 2)) & 3);
+                    let w = (src >> (sel * 16)) & 0xffff;
+                    out |= w << (lane * 16);
+                }
+                self.mm[instr.op_register(0).number()] = out;
+            }
+            M::Pshuflw => {
+                let src = self.read_xmm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let mut lo = 0u128;
+                for lane in 0..4u32 {
+                    let sel = u32::from((imm >> (lane * 2)) & 3);
+                    let w = (src >> (sel * 16)) & 0xffff;
+                    lo |= w << (lane * 16);
+                }
+                self.xmm[instr.op_register(0).number()] = (src & !0xffff_ffff_ffff_ffffu128) | lo;
+            }
+            M::Pshufhw => {
+                let src = self.read_xmm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let mut hi = 0u128;
+                for lane in 0..4u32 {
+                    let sel = u32::from((imm >> (lane * 2)) & 3);
+                    let w = (src >> (64 + sel * 16)) & 0xffff;
+                    hi |= w << (64 + lane * 16);
+                }
+                self.xmm[instr.op_register(0).number()] = (src & 0xffff_ffff_ffff_ffffu128) | hi;
+            }
+            M::Pcmpeqb => {
+                let dst_reg = instr.op_register(0);
+                if dst_reg.is_xmm() {
+                    let a = self.xmm[dst_reg.number()].to_le_bytes();
+                    let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
+                    let mut out = [0u8; 16];
+                    for i in 0..16 {
+                        out[i] = if a[i] == b[i] { 0xff } else { 0x00 };
+                    }
+                    self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
+                } else {
+                    let a = self.mm[dst_reg.number()].to_le_bytes();
+                    let b = self.read(env, instr, 1)?.to_le_bytes();
+                    let mut out = [0u8; 8];
+                    for i in 0..8 {
+                        out[i] = if a[i] == b[i] { 0xff } else { 0x00 };
+                    }
+                    self.mm[dst_reg.number()] = u64::from_le_bytes(out);
+                }
+            }
+            M::Pmovmskb => {
+                let src_reg = instr.op_register(1);
+                let mut mask = 0u64;
+                if src_reg.is_xmm() {
+                    let bytes = self.xmm[src_reg.number()].to_le_bytes();
+                    for (i, &b) in bytes.iter().enumerate() {
+                        if b & 0x80 != 0 {
+                            mask |= 1 << i;
+                        }
+                    }
+                } else {
+                    let bytes = self.mm[src_reg.number()].to_le_bytes();
+                    for (i, &b) in bytes.iter().enumerate() {
+                        if b & 0x80 != 0 {
+                            mask |= 1 << i;
+                        }
+                    }
+                }
+                self.write(env, instr, 0, mask)?;
+            }
+            M::Punpcklbw | M::Punpcklwd | M::Punpckldq | M::Punpcklqdq => {
+                let dst_reg = instr.op_register(0);
+                let a = self.xmm[dst_reg.number()].to_le_bytes();
+                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
+                let elem = match instr.mnemonic() {
+                    M::Punpcklbw => 1,
+                    M::Punpcklwd => 2,
+                    M::Punpckldq => 4,
+                    M::Punpcklqdq => 8,
+                    _ => unreachable!(),
+                };
+                let mut out = [0u8; 16];
+                for i in 0..(8 / elem) {
+                    out[i * 2 * elem..i * 2 * elem + elem]
+                        .copy_from_slice(&a[i * elem..(i + 1) * elem]);
+                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
+                        .copy_from_slice(&b[i * elem..(i + 1) * elem]);
+                }
+                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
+            }
+            M::Paddb | M::Paddw | M::Paddd | M::Paddq | M::Psubb | M::Psubw | M::Psubd | M::Psubq => {
+                let dst_reg = instr.op_register(0);
+                let add = matches!(instr.mnemonic(), M::Paddb | M::Paddw | M::Paddd | M::Paddq);
+                let elem = match instr.mnemonic() {
+                    M::Paddb | M::Psubb => 1,
+                    M::Paddw | M::Psubw => 2,
+                    M::Paddd | M::Psubd => 4,
+                    M::Paddq | M::Psubq => 8,
+                    _ => unreachable!(),
+                };
+                if dst_reg.is_xmm() {
+                    let a = self.xmm[dst_reg.number()].to_le_bytes();
+                    let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
+                    let mut out = [0u8; 16];
+                    for i in 0..(16 / elem) {
+                        let off = i * elem;
+                        match elem {
+                            1 => {
+                                out[off] = if add {
+                                    a[off].wrapping_add(b[off])
+                                } else {
+                                    a[off].wrapping_sub(b[off])
+                                };
+                            }
+                            2 => {
+                                let x = u16::from_le_bytes(a[off..off + 2].try_into().unwrap());
+                                let y = u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
+                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                out[off..off + 2].copy_from_slice(&r.to_le_bytes());
+                            }
+                            4 => {
+                                let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
+                                let y = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                            }
+                            8 => {
+                                let x = u64::from_le_bytes(a[off..off + 8].try_into().unwrap());
+                                let y = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                out[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
+                } else {
+                    let a = self.mm[dst_reg.number()].to_le_bytes();
+                    let b = self.read(env, instr, 1)?.to_le_bytes();
+                    let mut out = [0u8; 8];
+                    for i in 0..(8 / elem) {
+                        let off = i * elem;
+                        match elem {
+                            1 => {
+                                out[off] = if add {
+                                    a[off].wrapping_add(b[off])
+                                } else {
+                                    a[off].wrapping_sub(b[off])
+                                };
+                            }
+                            2 => {
+                                let x = u16::from_le_bytes(a[off..off + 2].try_into().unwrap());
+                                let y = u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
+                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                out[off..off + 2].copy_from_slice(&r.to_le_bytes());
+                            }
+                            4 => {
+                                let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
+                                let y = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                out[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                            }
+                            8 => {
+                                let x = u64::from_le_bytes(a);
+                                let y = u64::from_le_bytes(b);
+                                let r = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+                                out.copy_from_slice(&r.to_le_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    self.mm[dst_reg.number()] = u64::from_le_bytes(out);
+                }
+            }
+            M::Pslld | M::Psrld | M::Psrad => {
+                let reg = instr.op_register(0);
+                let count = match instr.op_kind(1) {
+                    OpKind::Immediate8 => u64::from(instr.immediate8()),
+                    _ => self.read(env, instr, 1)?,
+                };
+                let shift_lane = |lane: u32| -> u32 {
+                    match instr.mnemonic() {
+                        M::Pslld => if count >= 32 { 0 } else { lane << count },
+                        M::Psrld => if count >= 32 { 0 } else { lane >> count },
+                        M::Psrad => ((lane as i32) >> count.min(31)) as u32,
+                        _ => unreachable!(),
+                    }
+                };
+                let a = self.xmm[reg.number()].to_le_bytes();
+                let mut out = [0u8; 16];
+                for i in 0..4 {
+                    let off = i * 4;
+                    let x = u32::from_le_bytes(a[off..off + 4].try_into().unwrap());
+                    out[off..off + 4].copy_from_slice(&shift_lane(x).to_le_bytes());
+                }
+                self.xmm[reg.number()] = u128::from_le_bytes(out);
+            }
+            M::Movlhps => {
+                let dst = self.xmm[instr.op_register(0).number()];
+                let src = self.xmm[instr.op_register(1).number()];
+                self.xmm[instr.op_register(0).number()] = (dst & 0xffff_ffff_ffff_ffff) | (src << 64);
+            }
+            M::Movhlps => {
+                let dst = self.xmm[instr.op_register(0).number()];
+                let src = self.xmm[instr.op_register(1).number()];
+                self.xmm[instr.op_register(0).number()] =
+                    (dst & !0xffff_ffff_ffff_ffff) | (src >> 64);
+            }
+            M::Punpckhbw | M::Punpckhwd | M::Punpckhdq | M::Punpckhqdq => {
+                let dst_reg = instr.op_register(0);
+                let a = self.xmm[dst_reg.number()].to_le_bytes();
+                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
+                let elem = match instr.mnemonic() {
+                    M::Punpckhbw => 1,
+                    M::Punpckhwd => 2,
+                    M::Punpckhdq => 4,
+                    M::Punpckhqdq => 8,
+                    _ => unreachable!(),
+                };
+                let mut out = [0u8; 16];
+                for i in 0..(8 / elem) {
+                    let src_off = 8 + i * elem;
+                    out[i * 2 * elem..i * 2 * elem + elem]
+                        .copy_from_slice(&a[src_off..src_off + elem]);
+                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
+                        .copy_from_slice(&b[src_off..src_off + elem]);
+                }
+                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
             }
             M::Pslldq => {
                 let reg = instr.op_register(0);
@@ -541,16 +736,27 @@ impl Cpu {
                 };
                 self.write(env, instr, 0, word)?;
             }
-            M::Pxor | M::Por | M::Pand | M::Pandn => {
+            M::Pxor
+            | M::Xorps
+            | M::Xorpd
+            | M::Por
+            | M::Orps
+            | M::Orpd
+            | M::Pand
+            | M::Andps
+            | M::Andpd
+            | M::Pandn
+            | M::Andnps
+            | M::Andnpd => {
                 let dst_reg = instr.op_register(0);
                 if dst_reg.is_xmm() {
                     let a = self.xmm[dst_reg.number()];
                     let b = self.read_xmm(env, instr, 1)?;
                     self.xmm[dst_reg.number()] = match instr.mnemonic() {
-                        M::Pxor => a ^ b,
-                        M::Por => a | b,
-                        M::Pand => a & b,
-                        M::Pandn => !a & b,
+                        M::Pxor | M::Xorps | M::Xorpd => a ^ b,
+                        M::Por | M::Orps | M::Orpd => a | b,
+                        M::Pand | M::Andps | M::Andpd => a & b,
+                        M::Pandn | M::Andnps | M::Andnpd => !a & b,
                         _ => unreachable!(),
                     };
                 } else {
@@ -572,7 +778,33 @@ impl Cpu {
             M::Stmxcsr => {
                 self.write(env, instr, 0, u64::from(self.mxcsr))?;
             }
-            M::Fxsave | M::Fxsave64 => {
+            M::Xgetbv => {
+                if self.gpr[gpr::CX] as u32 != 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                self.set_reg(gpr::AX, Width::B4, self.xcr0);
+                self.set_reg(gpr::DX, Width::B4, self.xcr0 >> 32);
+            }
+            M::Xsetbv => {
+                if self.gpr[gpr::CX] as u32 != 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let val = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
+                if val & 1 == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                self.xcr0 = val;
+            }
+            M::Fxsave
+            | M::Fxsave64
+            | M::Xsave
+            | M::Xsave64
+            | M::Xsaveopt
+            | M::Xsaveopt64
+            | M::Xsavec
+            | M::Xsavec64
+            | M::Xsaves
+            | M::Xsaves64 => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
                 for off in (0..512u64).step_by(8) {
@@ -595,22 +827,56 @@ impl Cpu {
                     self.write_linear(env, at, Width::B8, x as u64)?;
                     self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
                 }
+                if !matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64) {
+                    let mask =
+                        (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
+                    let bv = self.xcr0 & mask;
+                    let compact = matches!(
+                        instr.mnemonic(),
+                        M::Xsavec | M::Xsavec64 | M::Xsaves | M::Xsaves64
+                    );
+                    let xcomp = if compact { (1u64 << 63) | bv } else { 0 };
+                    self.write_linear(env, base.wrapping_add(512), Width::B8, bv)?;
+                    self.write_linear(env, base.wrapping_add(520), Width::B8, xcomp)?;
+                    for off in (528..576u64).step_by(8) {
+                        self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                    }
+                }
             }
-            M::Fxrstor | M::Fxrstor64 => {
+            M::Fxrstor | M::Fxrstor64 | M::Xrstor | M::Xrstor64 | M::Xrstors | M::Xrstors64 => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
-                self.fpu_cw = self.read_linear(env, base, Width::B2)? as u16;
-                self.fpu_sw = self.read_linear(env, base.wrapping_add(2), Width::B2)? as u16;
-                self.mxcsr = self.read_linear(env, base.wrapping_add(0x18), Width::B4)? as u32;
-                for i in 0..8 {
-                    self.mm[i] =
-                        self.read_linear(env, base.wrapping_add(0x20 + i as u64 * 16), Width::B8)?;
+                let is_xrstor = !matches!(instr.mnemonic(), M::Fxrstor | M::Fxrstor64);
+                let xstate_bv = if is_xrstor {
+                    self.read_linear(env, base.wrapping_add(512), Width::B8)?
+                } else {
+                    0b11
+                };
+                if xstate_bv & 1 != 0 {
+                    self.fpu_cw = self.read_linear(env, base, Width::B2)? as u16;
+                    self.fpu_sw = self.read_linear(env, base.wrapping_add(2), Width::B2)? as u16;
+                    for i in 0..8 {
+                        self.mm[i] = self.read_linear(
+                            env,
+                            base.wrapping_add(0x20 + i as u64 * 16),
+                            Width::B8,
+                        )?;
+                    }
+                } else {
+                    self.fpu_cw = 0x037f;
+                    self.fpu_sw = 0;
+                    self.mm = [0; 8];
                 }
-                for i in 0..16 {
-                    let at = base.wrapping_add(0xa0 + i as u64 * 16);
-                    let lo = self.read_linear(env, at, Width::B8)?;
-                    let hi = self.read_linear(env, at.wrapping_add(8), Width::B8)?;
-                    self.xmm[i] = u128::from(lo) | (u128::from(hi) << 64);
+                self.mxcsr = self.read_linear(env, base.wrapping_add(0x18), Width::B4)? as u32;
+                if xstate_bv & 2 != 0 {
+                    for i in 0..16 {
+                        let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                        let lo = self.read_linear(env, at, Width::B8)?;
+                        let hi = self.read_linear(env, at.wrapping_add(8), Width::B8)?;
+                        self.xmm[i] = u128::from(lo) | (u128::from(hi) << 64);
+                    }
+                } else {
+                    self.xmm = [0; 16];
                 }
             }
             M::Fninit => {
@@ -720,10 +986,17 @@ impl Cpu {
             M::Pushf | M::Pushfd | M::Pushfq => {
                 // The saved image never has VM or RF set.
                 let image = u64::from(self.flags & 0x00fc_ffff);
-                self.push(env, self.operand_width(instr), image)?;
+                let width = match instr.mnemonic() {
+                    M::Pushfq => Width::B8,
+                    _ => self.operand_width(instr),
+                };
+                self.push(env, width, image)?;
             }
             M::Popf | M::Popfd | M::Popfq => {
-                let width = self.operand_width(instr);
+                let width = match instr.mnemonic() {
+                    M::Popfq => Width::B8,
+                    _ => self.operand_width(instr),
+                };
                 self.pop_flags(env, width)?;
             }
             M::Lahf => {
@@ -1044,11 +1317,12 @@ impl Cpu {
                     self.jump(instr.near_branch_target(), self.operand_width(instr));
                 }
             }
-            M::Jcxz | M::Jecxz => {
-                let cw = if instr.mnemonic() == M::Jcxz {
-                    Width::B2
-                } else {
-                    Width::B4
+            M::Jcxz | M::Jecxz | M::Jrcxz => {
+                let cw = match instr.mnemonic() {
+                    M::Jcxz => Width::B2,
+                    M::Jecxz => Width::B4,
+                    M::Jrcxz => Width::B8,
+                    _ => unreachable!(),
                 };
                 if self.reg(gpr::CX, cw) == 0 {
                     self.jump(instr.near_branch_target(), self.operand_width(instr));
@@ -1153,6 +1427,22 @@ impl Cpu {
                 self.interrupt_shadow = self.flags & IF == 0;
                 self.set_flag(IF, true);
             }
+            M::Clac => self.flags &= !(1 << 18),
+            M::Stac => self.flags |= 1 << 18,
+            M::Rdfsbase => {
+                let v = self.seg[seg::FS].base;
+                self.write(env, instr, 0, v)?;
+            }
+            M::Rdgsbase => {
+                let v = self.seg[seg::GS].base;
+                self.write(env, instr, 0, v)?;
+            }
+            M::Wrfsbase => {
+                self.seg[seg::FS].base = self.read(env, instr, 0)?;
+            }
+            M::Wrgsbase => {
+                self.seg[seg::GS].base = self.read(env, instr, 0)?;
+            }
             M::Hlt => self.halted = true,
             M::Rsm => self.resume_from_smm(env)?,
 
@@ -1239,7 +1529,15 @@ impl Cpu {
             }
             M::Clts => self.cr0 &= !(1 << 3),
             // No cache or TLB is modelled, so there is nothing to flush.
-            M::Invd | M::Wbinvd | M::Invlpg | M::Clflush => {}
+            M::Invd
+            | M::Wbinvd
+            | M::Invlpg
+            | M::Invpcid
+            | M::Clflush
+            | M::Prefetch
+            | M::Serialize
+            | M::Endbr32
+            | M::Endbr64 => {}
             M::Cpuid => {
                 let leaf = self.gpr[gpr::AX] as u32;
                 let subleaf = self.gpr[gpr::CX] as u32;
@@ -1288,6 +1586,25 @@ impl Cpu {
                 let value = env.rdtsc();
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            M::Rdtscp => {
+                let value = env.rdtsc();
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+                let aux = env.rdmsr(0xc000_0103).unwrap_or(0);
+                self.set_reg(gpr::CX, Width::B4, aux);
+            }
+            M::Rdrand | M::Rdseed => {
+                // Deterministic SplitMix64 mixing of TSC + RIP for reproducible runs.
+                let mut z = env
+                    .rdtsc()
+                    .wrapping_add(self.ip)
+                    .wrapping_add(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                self.write(env, instr, 0, z)?;
+                self.flags = (self.flags & !alu::STATUS) | alu::CF;
             }
             _ => return unimplemented("no semantics"),
         }
@@ -1354,6 +1671,7 @@ impl Cpu {
                 (true, 2) => self.cr2,
                 (true, 3) => self.cr3,
                 (true, 4) => self.cr4,
+                (true, 8) => self.cr8,
                 (false, n) => self.dr[n],
                 _ => return Err(Fault::InvalidOpcode.into()),
             };
@@ -1381,6 +1699,7 @@ impl Cpu {
             (true, 2) => self.cr2 = value,
             (true, 3) => self.cr3 = value,
             (true, 4) => self.cr4 = value,
+            (true, 8) => self.cr8 = value & 0xf,
             (false, n) => self.dr[n] = value,
             _ => return Err(Fault::InvalidOpcode.into()),
         }

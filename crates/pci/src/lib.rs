@@ -159,12 +159,20 @@ pub struct Header {
     pub header_type: Reg<u8>,
     #[block(0x10, len = 0x18)]
     pub bar: Bars,
+    #[reg(0x28)]
+    pub cardbus_cis: Reg<u32>,
     #[reg(0x2c)]
     pub subsystem: Reg<u32>,
+    #[reg(0x30)]
+    pub expansion_rom: Reg<u32>,
+    #[reg(0x34)]
+    pub capabilities_ptr: Reg<u8>,
     #[reg(0x3c)]
     pub interrupt_line: Reg<u8>,
     #[reg(0x3d)]
     pub interrupt_pin: Reg<u8>,
+    #[reg(0x3e)]
+    pub bridge_control: Reg<u16>,
 
     identity: Identity,
 }
@@ -221,6 +229,28 @@ impl Header {
         self.bar.flags[index + 1] = 0;
         self.bar.regs[index + 1].set(0);
     }
+
+    /// Marks `bar[index]` as unimplemented (read-only zero).
+    pub fn disable_bar(&mut self, index: usize) {
+        self.bar.mask[index] = 0;
+        self.bar.flags[index] = 0;
+        self.bar.regs[index].set(0);
+    }
+
+    /// Configures Type 1 PCI-to-PCI bridge header fields (`0x10..0x27`):
+    /// disables `BAR0`/`BAR1` and enforces standard alignment/64-bit bits on
+    /// Memory Base/Limit (`0x20`) and Prefetchable Memory Base/Limit (`0x24`).
+    pub fn configure_type1_bridge(&mut self) {
+        self.disable_bar(0);
+        self.disable_bar(1);
+        // 0x20: Memory Base/Limit (bits 3:0 read-only 0)
+        self.bar.mask[4] = 0xfff0_fff0;
+        self.bar.flags[4] = 0;
+        // 0x24: Prefetchable Memory Base/Limit (bits 3:0 read-only 1 => 64-bit capable)
+        self.bar.mask[5] = 0xfff0_fff0;
+        self.bar.flags[5] = 0x0001_0001;
+        self.bar.regs[5].set(0x0001_0001);
+    }
 }
 
 /// A function with nothing behind its device-specific registers: they hold
@@ -234,6 +264,24 @@ pub struct Function {
 }
 
 impl Function {
+    pub fn new(identity: Identity) -> Self {
+        Self {
+            header: Header::new(identity),
+            specific: Latch::default(),
+        }
+    }
+}
+
+/// A PCIe function with 4 KiB extended configuration space (`0x000..0xfff`).
+#[derive(Device)]
+pub struct PcieFunction {
+    #[block(0x00, len = 0x40)]
+    pub header: Header,
+    #[block(0x40, len = 0xfc0)]
+    pub specific: Latch<0xfc0>,
+}
+
+impl PcieFunction {
     pub fn new(identity: Identity) -> Self {
         Self {
             header: Header::new(identity),

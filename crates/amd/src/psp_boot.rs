@@ -1,0 +1,273 @@
+//! AMD PSP pre-x86 boot loader emulation.
+//!
+//! On AMD Family 17h/19h platforms, the Platform Security Processor (PSP)
+//! parses the Embedded Firmware Structure (EFS), traverses `$PSP` -> ISH ->
+//! `$PL2` -> `$BL2` (or `$BHD`), decompresses and copies BIOS directory entry
+//! `0x62` (the x86 reset image) into DRAM, copies the `$BL2` directory table
+//! directly after it, populates APOB at entry `0x61`'s destination, and
+//! releases x86 with `CS.base` pointing at the top 64 KiB of the reset image.
+
+use std::fmt;
+
+const EFS_SIGNATURE: u32 = 0x55aa_55aa;
+
+const PSP_COOKIE: &[u8; 4] = b"$PSP";
+const PL2_COOKIE: &[u8; 4] = b"$PL2";
+const BHD_COOKIE: &[u8; 4] = b"$BHD";
+const BL2_COOKIE: &[u8; 4] = b"$BL2";
+
+const PSP_ENTRY_RECOVERY_A: u8 = 0x48;
+const PSP_ENTRY_BIOS_TABLE: u8 = 0x49;
+const PSP_ENTRY_LEVEL2: u8 = 0x40;
+
+const BIOS_ENTRY_APOB: u8 = 0x61;
+const BIOS_ENTRY_RESET_IMAGE: u8 = 0x62;
+const BIOS_ENTRY_LEVEL2: u8 = 0x70;
+
+const BIOS_FLAG_RESET: u8 = 1 << 0;
+const BIOS_FLAG_COMPRESSED: u8 = 1 << 3;
+
+/// Result of PSP's pre-x86 flash parsing and reset-image preparation.
+#[derive(Debug, Clone)]
+pub struct PspBootImage {
+    /// Decompressed (or raw) x86 reset image bytes (entry `0x62`).
+    pub reset_image: Vec<u8>,
+    /// Physical RAM destination address of the reset image.
+    pub reset_dst: u64,
+    /// Initial `CS.base` programmed by PSP before releasing x86.
+    pub reset_cs_base: u64,
+    /// Physical RAM address where PSP copies the `$BL2` table (`reset_dst + len`).
+    pub bl2_ram_addr: u64,
+    /// Raw `$BL2` directory header + entries bytes.
+    pub bl2_bytes: Vec<u8>,
+    /// Physical RAM address where PSP places the APOB (entry `0x61` destination).
+    pub apob_dst: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct BootError(pub String);
+
+impl fmt::Display for BootError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BootError {}
+
+fn read_u32(data: &[u8], off: usize) -> Result<u32, BootError> {
+    let bytes: [u8; 4] = data
+        .get(off..off + 4)
+        .ok_or_else(|| BootError(format!("flash read out of bounds at {off:#x}")))?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(data: &[u8], off: usize) -> Result<u64, BootError> {
+    let bytes: [u8; 8] = data
+        .get(off..off + 8)
+        .ok_or_else(|| BootError(format!("flash read out of bounds at {off:#x}")))?
+        .try_into()
+        .unwrap();
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Resolves an AMD directory entry address (bits 63:62 encode the address mode).
+fn resolve_addr(raw: u64, dir_offset: usize, flash_len: usize) -> Result<usize, BootError> {
+    let mode = (raw >> 62) & 3;
+    let addr = (raw & 0x3fff_ffff_ffff_ffff) as usize;
+    let resolved = match mode {
+        // Mode 0: x86 physical address below 4 GiB (or raw flash offset if < flash_len).
+        0 => {
+            if addr < flash_len {
+                addr
+            } else if let Some(from_top) = 0x1_0000_0000usize.checked_sub(addr) {
+                flash_len
+                    .checked_sub(from_top)
+                    .ok_or_else(|| BootError(format!("mode 0 address {raw:#x} outside flash")))?
+            } else {
+                return Err(BootError(format!("mode 0 address {raw:#x} outside 4 GiB")));
+            }
+        }
+        // Mode 1: offset from start of BIOS flash.
+        1 => addr,
+        // Mode 2: offset relative to the containing directory header.
+        2 => dir_offset
+            .checked_add(addr)
+            .ok_or_else(|| BootError(format!("mode 2 offset overflow at {dir_offset:#x}+{addr:#x}")))?,
+        _ => return Err(BootError(format!("unsupported AMD address mode {mode} ({raw:#x})"))),
+    };
+    if resolved >= flash_len {
+        return Err(BootError(format!(
+            "resolved flash offset {resolved:#x} exceeds flash size {flash_len:#x}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn find_efs(flash: &[u8]) -> Result<usize, BootError> {
+    // Standard AMD EFS search offsets (plus 64 KiB scan fallback).
+    for &off in &[0x2_0000usize, 0x22_0000, 0x42_0000, 0x82_0000, 0x102_0000] {
+        if off + 64 <= flash.len() && read_u32(flash, off)? == EFS_SIGNATURE {
+            return Ok(off);
+        }
+    }
+    for off in (0..flash.len().saturating_sub(64)).step_by(0x1_0000) {
+        if read_u32(flash, off)? == EFS_SIGNATURE {
+            return Ok(off);
+        }
+    }
+    Err(BootError("AMD EFS signature (0x55aa55aa) not found in flash".into()))
+}
+
+fn find_bl2_from_psp(flash: &[u8], psp_off: usize) -> Result<usize, BootError> {
+    let cookie = flash
+        .get(psp_off..psp_off + 4)
+        .ok_or_else(|| BootError(format!("PSP directory out of bounds at {psp_off:#x}")))?;
+    if cookie != PSP_COOKIE && cookie != PL2_COOKIE {
+        return Err(BootError(format!(
+            "unexpected PSP cookie {:?} at {psp_off:#x}",
+            cookie
+        )));
+    }
+    let count = read_u32(flash, psp_off + 8)? as usize;
+
+    // First look for BIOS_TABLE (0x49) directly in this directory.
+    for i in 0..count {
+        let eoff = psp_off + 16 + i * 16;
+        let kind = flash[eoff];
+        let raw_addr = read_u64(flash, eoff + 8)?;
+        if kind == PSP_ENTRY_BIOS_TABLE {
+            return resolve_addr(raw_addr, psp_off, flash.len());
+        }
+    }
+
+    // Otherwise follow ISH (0x48 RECOVERY_A) or LEVEL2 (0x40).
+    for i in 0..count {
+        let eoff = psp_off + 16 + i * 16;
+        let kind = flash[eoff];
+        let raw_addr = read_u64(flash, eoff + 8)?;
+        if kind == PSP_ENTRY_RECOVERY_A {
+            let ish_off = resolve_addr(raw_addr, psp_off, flash.len())?;
+            // Image Slot Header: +0x10 is the $PL2 flash offset.
+            let pl2_off = read_u32(flash, ish_off + 0x10)? as usize;
+            if let Ok(bl2) = find_bl2_from_psp(flash, pl2_off) {
+                return Ok(bl2);
+            }
+        } else if kind == PSP_ENTRY_LEVEL2 {
+            let pl2_off = resolve_addr(raw_addr, psp_off, flash.len())?;
+            if let Ok(bl2) = find_bl2_from_psp(flash, pl2_off) {
+                return Ok(bl2);
+            }
+        }
+    }
+
+    Err(BootError(format!(
+        "no BIOS directory found from PSP table at {psp_off:#x}"
+    )))
+}
+
+/// Parses an AMD flash image and extracts the x86 reset image (entry `0x62`),
+/// `$BL2` table, and APOB destination (entry `0x61`).
+pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
+    let efs_off = find_efs(flash)?;
+    // EFS +0x14 is the primary PSP directory pointer (L1A).
+    let psp_ptr = read_u32(flash, efs_off + 0x14)? as usize;
+    let mut bios_dir_off = find_bl2_from_psp(flash, psp_ptr)?;
+
+    let cookie = flash
+        .get(bios_dir_off..bios_dir_off + 4)
+        .ok_or_else(|| BootError(format!("BIOS directory out of bounds at {bios_dir_off:#x}")))?;
+    if cookie != BHD_COOKIE && cookie != BL2_COOKIE {
+        return Err(BootError(format!(
+            "unexpected BIOS directory cookie {:?} at {bios_dir_off:#x}",
+            cookie
+        )));
+    }
+
+    // If we landed on $BHD (L1), follow entry 0x70 to $BL2 if present.
+    if cookie == BHD_COOKIE {
+        let count = read_u32(flash, bios_dir_off + 8)? as usize;
+        for i in 0..count {
+            let eoff = bios_dir_off + 16 + i * 24;
+            if flash[eoff] == BIOS_ENTRY_LEVEL2 {
+                let raw_src = read_u64(flash, eoff + 8)?;
+                bios_dir_off = resolve_addr(raw_src, bios_dir_off, flash.len())?;
+                break;
+            }
+        }
+    }
+
+    let count = read_u32(flash, bios_dir_off + 8)? as usize;
+    let bl2_len = 16 + count * 24;
+    let bl2_bytes = flash
+        .get(bios_dir_off..bios_dir_off + bl2_len)
+        .ok_or_else(|| BootError(format!("$BL2 table truncated at {bios_dir_off:#x}")))?
+        .to_vec();
+
+    let mut apob_dst = None;
+    let mut reset_entry = None;
+
+    for i in 0..count {
+        let eoff = bios_dir_off + 16 + i * 24;
+        let kind = flash[eoff];
+        let flags = flash[eoff + 2];
+        let size = read_u32(flash, eoff + 4)? as usize;
+        let src = read_u64(flash, eoff + 8)?;
+        let dst = read_u64(flash, eoff + 16)?;
+
+        if kind == BIOS_ENTRY_APOB && apob_dst.is_none() && dst != u64::MAX {
+            apob_dst = Some(dst);
+        }
+        if kind == BIOS_ENTRY_RESET_IMAGE && (flags & BIOS_FLAG_RESET != 0) && reset_entry.is_none()
+        {
+            reset_entry = Some((flags, size, src, dst));
+        }
+    }
+
+    let (flags, expected_size, raw_src, reset_dst) =
+        reset_entry.ok_or_else(|| BootError("BIOS directory has no 0x62 reset image".into()))?;
+    let src_off = resolve_addr(raw_src, bios_dir_off, flash.len())?;
+
+    let reset_image = if flags & BIOS_FLAG_COMPRESSED != 0 {
+        // AMD compressed BIOS images carry a 0x100-byte header followed by a zlib stream.
+        let zlib_off = src_off + 0x100;
+        let compressed_len = read_u32(flash, src_off + 0x14)? as usize;
+        let compressed = if compressed_len > 0 && zlib_off + compressed_len <= flash.len() {
+            &flash[zlib_off..zlib_off + compressed_len]
+        } else {
+            &flash[zlib_off..]
+        };
+        let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(compressed)
+            .map_err(|e| BootError(format!("zlib decompress 0x62 at {zlib_off:#x} failed: {e:?}")))?;
+        if expected_size != 0 && decompressed.len() != expected_size {
+            return Err(BootError(format!(
+                "0x62 decompressed size {:#x} != directory size {expected_size:#x}",
+                decompressed.len()
+            )));
+        }
+        decompressed
+    } else {
+        flash
+            .get(src_off..src_off + expected_size)
+            .ok_or_else(|| BootError(format!("raw 0x62 image out of bounds at {src_off:#x}")))?
+            .to_vec()
+    };
+
+    let end = reset_dst
+        .checked_add(reset_image.len() as u64)
+        .ok_or_else(|| BootError("reset image end overflow".into()))?;
+    let reset_cs_base = end
+        .checked_sub(0x1_0000)
+        .ok_or_else(|| BootError("reset image smaller than 64 KiB".into()))?;
+
+    Ok(PspBootImage {
+        reset_image,
+        reset_dst,
+        reset_cs_base,
+        bl2_ram_addr: end,
+        bl2_bytes,
+        apob_dst,
+    })
+}

@@ -138,6 +138,14 @@ pub(crate) const IA32_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const IA32_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
+/// SMM state-save area layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmmFormat {
+    #[default]
+    Intel,
+    Amd64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cpu {
     pub gpr: [u64; 16],
@@ -152,6 +160,7 @@ pub struct Cpu {
     pub cr2: u64,
     pub cr3: u64,
     pub cr4: u64,
+    pub cr8: u64,
     pub efer: u64,
     pub star: u64,
     pub lstar: u64,
@@ -168,11 +177,15 @@ pub struct Cpu {
     pub fpu_cw: u16,
     pub fpu_sw: u16,
     pub mxcsr: u32,
+    /// Extended Control Register 0 (XCR0, bit 0 = x87 always set).
+    pub xcr0: u64,
     /// In system management mode, between an SMI and RSM.
     pub smm: bool,
     /// Where an SMI saves state and starts the handler. RESET sets it; INIT
     /// does not.
     pub smbase: u64,
+    /// Layout of the SMM state-save area (Intel vs AMD64).
+    pub smm_format: SmmFormat,
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -188,6 +201,38 @@ pub(crate) struct IoState {
     pub edi: u64,
     pub ecx: u64,
     pub esi: u64,
+}
+
+/// Direct-mapped decoded instruction cache. Verifies fetched bytes on every
+/// hit so self-modifying code and relocated modules never execute stale decodes.
+pub struct DecodeCache {
+    entries: Vec<CacheEntry>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheEntry {
+    paddr: u64,
+    ip: u64,
+    bitness: u32,
+    len: u8,
+    bytes: [u8; 15],
+    instr: Instruction,
+}
+
+impl DecodeCache {
+    const MASK: usize = 4095;
+
+    pub fn new() -> Self {
+        Self {
+            entries: vec![CacheEntry::default(); Self::MASK + 1],
+        }
+    }
+}
+
+impl Default for DecodeCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Cpu {
@@ -217,6 +262,7 @@ impl Cpu {
             cr2: 0,
             cr3: 0,
             cr4: 0,
+            cr8: 0,
             efer: 0,
             star: 0,
             lstar: 0,
@@ -229,8 +275,10 @@ impl Cpu {
             fpu_cw: 0x037f,
             fpu_sw: 0,
             mxcsr: 0x1f80,
+            xcr0: 1,
             smm: false,
             smbase: 0x3_0000,
+            smm_format: SmmFormat::Intel,
             halted: false,
             interrupt_shadow: false,
             last_io: None,
@@ -479,6 +527,40 @@ impl Cpu {
         }
     }
 
+    fn decode_cached(
+        &self,
+        env: &mut impl Env,
+        cache: &mut DecodeCache,
+    ) -> Result<Instruction, Trap> {
+        let pc = self.pc();
+        if self.cr0 & CR0_PG != 0 && (pc & 0xfff) > (0x1000 - 15) {
+            return self.decode(env);
+        }
+        let mut code = [0u8; 15];
+        let paddr = self.translate(env, pc, false, true)?;
+        let bitness = self.bitness();
+        env.fetch(paddr, &mut code);
+        let slot = &mut cache.entries[(paddr as usize) & DecodeCache::MASK];
+        let len = usize::from(slot.len);
+        if len != 0
+            && slot.paddr == paddr
+            && slot.ip == self.ip
+            && slot.bitness == bitness
+            && slot.bytes[..len] == code[..len]
+        {
+            return Ok(slot.instr);
+        }
+        let instr = Decoder::with_ip(bitness, &code, self.ip, DecoderOptions::NONE).decode();
+        let new_len = instr.len().min(15);
+        slot.paddr = paddr;
+        slot.ip = self.ip;
+        slot.bitness = bitness;
+        slot.len = new_len as u8;
+        slot.bytes[..new_len].copy_from_slice(&code[..new_len]);
+        slot.instr = instr;
+        Ok(instr)
+    }
+
     /// The next instruction as text, for traces and diagnostics.
     pub fn disassemble(&self, env: &mut impl Env) -> String {
         let mut text = String::new();
@@ -495,6 +577,23 @@ impl Cpu {
             return Ok(Outcome::Halted);
         }
         let instr = self.decode(env)?;
+        self.step_instr(env, instr)
+    }
+
+    /// Runs one instruction using a caller-owned decode cache.
+    pub fn step_cached(
+        &mut self,
+        env: &mut impl Env,
+        cache: &mut DecodeCache,
+    ) -> Result<Outcome, Trap> {
+        if self.halted {
+            return Ok(Outcome::Halted);
+        }
+        let instr = self.decode_cached(env, cache)?;
+        self.step_instr(env, instr)
+    }
+
+    fn step_instr(&mut self, env: &mut impl Env, instr: Instruction) -> Result<Outcome, Trap> {
         let before = self.clone();
         self.interrupt_shadow = false;
         self.last_io = None;

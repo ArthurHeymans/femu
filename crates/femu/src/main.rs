@@ -1,5 +1,7 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 
+mod fw16;
+mod k11;
 mod linux;
 mod thinkpad;
 mod x60;
@@ -19,7 +21,7 @@ use femu_intel::{merom, yonah};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
 use femu_smbus::Eeprom;
-use femu_x86::{Trap, seg};
+use femu_x86::{SmmFormat, Trap, seg};
 
 const USAGE: &str = "\
 usage: femu [options] <flash image>
@@ -27,7 +29,7 @@ usage: femu [options] <flash image>
 The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
-  --machine <x60|x61>      machine to emulate (default x60)
+  --machine <x60|x61|k11|fw16>  machine to emulate (default x60)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
@@ -50,6 +52,8 @@ options:
 enum Board {
     X60,
     X61,
+    K11,
+    Fw16,
 }
 
 struct Options {
@@ -121,7 +125,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 board = match value()?.as_str() {
                     "x60" => Board::X60,
                     "x61" => Board::X61,
-                    other => return Err(format!("unknown machine {other} (expected x60 or x61)")),
+                    "k11" => Board::K11,
+                    "fw16" => Board::Fw16,
+                    other => {
+                        return Err(format!(
+                            "unknown machine {other} (expected x60, x61, k11, or fw16)"
+                        ));
+                    }
                 };
             }
             "--max-instructions" => {
@@ -164,6 +174,64 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         save_cmos,
         keys,
     })
+}
+
+fn run_loop<C: Chipset>(
+    mut machine: Machine<C>,
+    max_instructions: u64,
+    log_instructions: bool,
+    mut on_step: impl FnMut(&mut Machine<C>) -> bool,
+    after: impl FnOnce(&mut Machine<C>) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let mut recent = VecDeque::with_capacity(64);
+
+    // `None` is the instruction limit.
+    let stop = loop {
+        if machine.system.instructions >= max_instructions || on_step(&mut machine) {
+            break None;
+        }
+        let at = (machine.cpus[0].seg[seg::CS].selector, machine.cpus[0].ip);
+        if recent.len() == recent.capacity() {
+            recent.pop_front();
+        }
+        recent.push_back(at);
+        if log_instructions {
+            let text = machine.disassemble();
+            let note = format_args!("[{:04x}:{:08x}] {text}", at.0, at.1);
+            machine.system.trace.note(note)?;
+        }
+        if let Err(stop) = machine.step() {
+            break Some(stop);
+        }
+    };
+    machine.system.trace.flush()?;
+
+    let reason = match stop {
+        None => "instruction limit reached".into(),
+        Some(Stop::Halted) => "processor halted with interrupts disabled".into(),
+        Some(Stop::Trap(Trap::Fault(fault))) => format!("fault {fault:?}"),
+        Some(Stop::Trap(Trap::Unimplemented(what))) => format!("unimplemented: {what}"),
+        Some(Stop::FetchedUnmapped(addr)) => {
+            format!("executed unmapped memory at {addr:#010x}")
+        }
+        Some(Stop::Trace(error)) => return Err(error.into()),
+    };
+    eprintln!("stopped: {reason}");
+    eprintln!(
+        "{} instructions, {} logged accesses",
+        machine.system.instructions, machine.system.trace.events
+    );
+    let path: Vec<_> = recent
+        .iter()
+        .map(|(cs, ip)| format!("{cs:04x}:{ip:x}"))
+        .collect();
+    eprintln!("last instructions: {}", path.join(" "));
+    eprintln!("next: {}", machine.disassemble());
+    eprintln!("{}", machine.cpus[0]);
+    if machine.cpus.len() > 1 {
+        eprintln!("cpu1:\n{}", machine.cpus[1]);
+    }
+    after(&mut machine)
 }
 
 fn run_machine<C>(
@@ -211,90 +279,54 @@ where
             256 << 20,
         )?;
     }
-    let mut recent = VecDeque::with_capacity(64);
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
-
-    // `None` is the instruction limit.
-    let stop = loop {
-        if machine.system.instructions >= options.max_instructions {
-            break None;
-        }
-        while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
-            machine.system.chipset.i8042.push_scancode(keys[next_key].1);
-            next_key += 1;
-        }
-        let at = (machine.cpus[0].seg[seg::CS].selector, machine.cpus[0].ip);
-        if recent.len() == recent.capacity() {
-            recent.pop_front();
-        }
-        recent.push_back(at);
-        if options.instructions {
-            let text = machine.disassemble();
-            let note = format_args!("[{:04x}:{:08x}] {text}", at.0, at.1);
-            machine.system.trace.note(note)?;
-        }
-        if let Err(stop) = machine.step() {
-            break Some(stop);
-        }
-    };
-    if let Some(path) = &options.save_cmos {
-        std::fs::write(path, machine.system.chipset.cmos.dump())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    machine.system.trace.flush()?;
-
-    let reason = match stop {
-        None => "instruction limit reached".into(),
-        Some(Stop::Halted) => "processor halted with interrupts disabled".into(),
-        Some(Stop::Trap(Trap::Fault(fault))) => format!("fault {fault:?}"),
-        Some(Stop::Trap(Trap::Unimplemented(what))) => format!("unimplemented: {what}"),
-        Some(Stop::FetchedUnmapped(addr)) => {
-            format!("executed unmapped memory at {addr:#010x}")
-        }
-        Some(Stop::Trace(error)) => return Err(error.into()),
-    };
-    eprintln!("stopped: {reason}");
-    eprintln!(
-        "{} instructions, {} logged accesses",
-        machine.system.instructions, machine.system.trace.events
-    );
-    let path: Vec<_> = recent
-        .iter()
-        .map(|(cs, ip)| format!("{cs:04x}:{ip:x}"))
-        .collect();
-    eprintln!("last instructions: {}", path.join(" "));
-    eprintln!("next: {}", machine.disassemble());
-    eprintln!("{}", machine.cpus[0]);
-    if machine.cpus.len() > 1 {
-        eprintln!("cpu1:\n{}", machine.cpus[1]);
-    }
-    let vga = machine.system.chipset.vga_text();
-    if !vga.is_empty() {
-        eprintln!("vga text:");
-        for line in &vga {
-            eprintln!("  {line}");
-        }
-    }
-    if options.routes {
-        let routes = machine.system.chipset.interrupt_routes();
-        for route in &routes {
-            eprintln!("route: {route}");
-        }
-        if let Some(prt) = femu_pc::acpi::read_prt_from_ram(machine.system.chipset.ram_bytes()) {
-            let mismatches = femu_pc::acpi::verify_root_routes(&routes, &prt);
-            eprintln!(
-                "acpi _PRT: {} entries parsed, {} mismatches",
-                prt.len(),
-                mismatches.len()
-            );
-            for mismatch in mismatches {
-                eprintln!("  mismatch: {mismatch:?}");
+    run_loop(
+        machine,
+        options.max_instructions,
+        options.instructions,
+        |machine| {
+            while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
+                machine.system.chipset.i8042.push_scancode(keys[next_key].1);
+                next_key += 1;
             }
-        }
-    }
-    Ok(())
+            false
+        },
+        |machine| {
+            if let Some(path) = &options.save_cmos {
+                std::fs::write(path, machine.system.chipset.cmos.dump())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            let vga = machine.system.chipset.vga_text();
+            if !vga.is_empty() {
+                eprintln!("vga text:");
+                for line in &vga {
+                    eprintln!("  {line}");
+                }
+            }
+            if options.routes {
+                let routes = machine.system.chipset.interrupt_routes();
+                for route in &routes {
+                    eprintln!("route: {route}");
+                }
+                if let Some(prt) =
+                    femu_pc::acpi::read_prt_from_ram(machine.system.chipset.ram_bytes())
+                {
+                    let mismatches = femu_pc::acpi::verify_root_routes(&routes, &prt);
+                    eprintln!(
+                        "acpi _PRT: {} entries parsed, {} mismatches",
+                        prt.len(),
+                        mismatches.len()
+                    );
+                    for mismatch in mismatches {
+                        eprintln!("  mismatch: {mismatch:?}");
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -326,6 +358,70 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 chipset.enable_direct_ram(256);
             }
             run_machine(chipset, merom::t7300(), clock, trace, options)
+        }
+        Board::K11 | Board::Fw16 => {
+            let disk_data = match &options.disk {
+                Some(path) => {
+                    Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+                }
+                None => None,
+            };
+            let mut current_flash = flash;
+            let mut remaining = options.max_instructions;
+            let mut trace = Some(trace);
+            for boot_num in 0..=2u32 {
+                let clock = Clock::new();
+                let mut chipset = match options.board {
+                    Board::K11 => {
+                        k11::chipset(current_flash, clock.clone(), Box::new(io::stderr()))?
+                    }
+                    Board::Fw16 => {
+                        fw16::chipset(current_flash, clock.clone(), Box::new(io::stderr()))?
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(data) = &disk_data {
+                    chipset.attach_nvme(data.clone());
+                }
+                let reset_cs_base = chipset.boot.reset_cs_base;
+                let mut machine = Machine::new(
+                    chipset,
+                    femu_amd::phoenix::ryzen_8945hs(),
+                    clock,
+                    trace.take().unwrap_or_else(Trace::discard),
+                );
+                machine.cpus[0].seg[seg::CS].base = reset_cs_base;
+                machine.cpus[0].smm_format = SmmFormat::Amd64;
+
+                let mut next_flash = None;
+                let mut ran = 0u64;
+                run_loop(
+                    machine,
+                    remaining,
+                    options.instructions,
+                    |m| boot_num < 2 && m.system.chipset.reset_pending(),
+                    |machine| {
+                        ran = machine.system.instructions;
+                        if let Some(nvme) = &machine.system.chipset.nvme {
+                            eprintln!("nvme: {} reads, {} writes", nvme.reads, nvme.writes);
+                        }
+                        if boot_num < 2 && machine.system.chipset.take_reset() {
+                            next_flash = Some(machine.system.chipset.flash_bytes());
+                        }
+                        Ok(())
+                    },
+                )?;
+                remaining = remaining.saturating_sub(ran);
+                if let Some(updated) = next_flash
+                    && remaining > 0
+                {
+                    eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
+                    current_flash = updated;
+                    continue;
+                }
+                break;
+            }
+            Ok(())
         }
     }
 }

@@ -16,7 +16,7 @@ mod exec;
 mod system;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};
-pub use cpu::{Cpu, Env, Fault, Outcome, Segment, Table, Trap};
+pub use cpu::{Cpu, DecodeCache, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
 pub use femu_bus::Width;
 
 pub mod arith {

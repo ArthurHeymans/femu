@@ -1,0 +1,89 @@
+//! Synthetic AMD PSP Output Block (APOB) builder.
+//!
+//! ABL populates the APOB in DRAM at BIOS directory entry `0x61`'s destination
+//! before releasing x86. PEI modules (such as `ApobPhxPei` and fabric/memory
+//! PEIMs) read the system memory map and topology entries from it.
+
+const APOB_SIGNATURE: &[u8; 4] = b"APOB";
+const APOB_VERSION: u32 = 0x0018;
+const APOB_HEADER_SIZE: usize = 0x10;
+const APOB_ENTRY_HEADER_SIZE: usize = 0x30;
+
+pub const GROUP_MEMORY: u32 = 1;
+pub const GROUP_CCX: u32 = 3;
+pub const GROUP_GENERAL: u32 = 7;
+pub const GROUP_FABRIC: u32 = 9;
+
+pub const TYPE_SYS_MEM_MAP: u32 = 9;
+
+/// Memory hole types in APOB Group 9 / Type 9 (`MEMORY_HOLE_TYPES`).
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum HoleType {
+    Uma = 0,
+    Mmio = 1,
+    PrivilegedDram = 2,
+    Reserved1Tb = 3,
+    Reserved1 = 4,
+    ReservedSmuFeatures = 8,
+    ReservedBios = 11,
+}
+
+pub struct MemoryHole {
+    pub base: u64,
+    pub size: u64,
+    pub kind: HoleType,
+}
+
+/// Builds a minimal valid APOB image with a Group 9 / Type 9 system memory map.
+pub fn build_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Header placeholder: signature, version, size, first_entry_offset.
+    out.extend_from_slice(APOB_SIGNATURE);
+    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
+    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
+
+    // Entry: Group 9 (FABRIC), Type 9 (SYS_MEM_MAP), Instance 0.
+    // Layout (Phoenix / openSIL):
+    //   +0x00..+0x30: APOB_TYPE_HEADER (group, type, instance, size, 32-byte HMAC)
+    //   +0x30: TopOfSystemMemory (u64)
+    //   +0x38: NumberOfHoles (u32)
+    //   +0x3c: reserved (u32)
+    //   +0x40 + i*0x18: MEMORY_HOLE_DESCRIPTOR { base: u64, size: u64, type: u32, pad: u32 }
+    let entry_size = (0x40 + holes.len() * 0x18) as u32;
+    out.extend_from_slice(&GROUP_FABRIC.to_le_bytes());
+    out.extend_from_slice(&TYPE_SYS_MEM_MAP.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // instance 0
+    out.extend_from_slice(&entry_size.to_le_bytes());
+    out.extend_from_slice(&[0u8; APOB_ENTRY_HEADER_SIZE - 0x10]); // HMAC
+
+    out.extend_from_slice(&top_of_system_memory.to_le_bytes());
+    out.extend_from_slice(&(holes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for hole in holes {
+        out.extend_from_slice(&hole.base.to_le_bytes());
+        out.extend_from_slice(&hole.size.to_le_bytes());
+        out.extend_from_slice(&(hole.kind as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    // Entry: Group 1 (MEMORY), Type 0x10 (APOB_MEM_GENERAL_CONFIGURATION_INFO_TYPE), Instance 0.
+    // Queried by ApobPhxDxe / AmdMemRestoreDxeV2 (ApcbRecoveryFlag +0xf5, ApcbInstance +0x30, etc.).
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
+    // Entry: Group 7 (GENERAL), Type 1 (APOB_GEN_CONFIGURATION_INFO_TYPE), Instance 0.
+    push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
+
+    let total_size = out.len() as u32;
+    out[8..12].copy_from_slice(&total_size.to_le_bytes());
+    out
+}
+
+fn push_zero_entry(out: &mut Vec<u8>, group: u32, kind: u32, instance: u32, total_size: u32) {
+    assert!(total_size as usize >= APOB_ENTRY_HEADER_SIZE);
+    out.extend_from_slice(&group.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&instance.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.resize(out.len() + total_size as usize - 0x10, 0);
+}

@@ -4,7 +4,7 @@
 use std::io;
 
 use femu_bus::{Clock, Hit, Width};
-use femu_x86::{Cpu, Env, Outcome, Segment, Trap, seg};
+use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
 use crate::car::{self, CacheAsRam};
 use crate::lapic::{ICR, LocalApic};
@@ -18,6 +18,7 @@ const QUANTUM: u64 = 64;
 const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
+const AMD_SMM_BASE: u32 = 0xc001_0111;
 
 fn suffix(width: Width) -> char {
     match width {
@@ -53,6 +54,7 @@ pub struct Machine<C: Chipset> {
     /// Processors with a system management interrupt to take.
     smi: Vec<bool>,
     signature: u32,
+    decode_cache: DecodeCache,
     pub system: System<C>,
 }
 
@@ -115,6 +117,7 @@ impl<C: Chipset> Machine<C> {
             waiting: (0..model.cores).map(|index| index != 0).collect(),
             smi: vec![false; model.cores],
             signature: model.signature,
+            decode_cache: DecodeCache::new(),
             system: System {
                 chipset,
                 cores: (0..model.cores)
@@ -218,7 +221,11 @@ impl<C: Chipset> Machine<C> {
                 system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
             }
         }
-        let outcome = cpu.step(system);
+        let prev_smbase = cpu.smbase;
+        let outcome = cpu.step_cached(system, &mut self.decode_cache);
+        if cpu.smbase != prev_smbase {
+            system.msrs.set_raw(index, AMD_SMM_BASE, cpu.smbase);
+        }
         // Checked first: what was fetched there is not an instruction, so
         // whatever the processor made of it means nothing.
         if let Some(addr) = system.fetched_unmapped.take() {
@@ -516,16 +523,18 @@ impl<C: Chipset> Env for System<C> {
         if car::is_range_register(index) {
             self.update_cache();
         }
-        if index == IA32_BIOS_UPDT_TRIG {
+        if index == IA32_BIOS_UPDT_TRIG && value >= 48 {
             // The value points at the update's data, 48 bytes into it; the
             // header has the revision. The update is not checked or applied.
             let revision = self.access(Space::Memory, value - 48 + 4, Width::B4, None);
             self.cores[self.current].microcode_revision = revision;
         }
+        self.chipset.msr_written(index, value);
         Some(())
     }
 
     fn rdtsc(&mut self) -> u64 {
+        self.clock.advance(NANOSECONDS_PER_IO);
         self.clock.now() * self.tsc_mhz / 1000
     }
 

@@ -173,6 +173,57 @@ impl Cpu {
         offset: u64,
         width: Width,
     ) -> Exec {
+        if self.long_mode() && (selector & !3) != 0 {
+            let d = self.descriptor(env, selector)?;
+            if !d.is_memory() && d.system_type() == 0xc {
+                // 64-bit Call Gate (16-byte GDT/LDT descriptor).
+                if !d.present() {
+                    return Err(Fault::NotPresent(selector & !3).into());
+                }
+                let table_base = if selector & 4 != 0 {
+                    self.ldtr.base
+                } else {
+                    self.gdtr.base
+                };
+                let at = table_base.wrapping_add(u64::from(selector & !7));
+                let hi64 = self.read_supervisor_linear(env, at + 8, Width::B4)?;
+                let target_offset =
+                    u64::from((d.lo & 0xffff) | (d.hi & 0xffff_0000)) | (hi64 << 32);
+                let target_cs = (d.lo >> 16) as u16;
+                let cs = self.code_segment(env, target_cs)?;
+                let old_cpl = self.seg[seg::CS].selector & 3;
+                let new_cpl = target_cs & 3;
+                let old_cs = u64::from(self.seg[seg::CS].selector);
+                let old_ip = self.ip;
+                let old_ss = u64::from(self.seg[seg::SS].selector);
+                let old_sp = self.gpr[crate::gpr::SP];
+                if new_cpl < old_cpl {
+                    let rsp_off = 4 + 8 * u64::from(new_cpl);
+                    let new_sp = self.read_supervisor_linear(
+                        env,
+                        self.tr.base.wrapping_add(rsp_off),
+                        Width::B8,
+                    )?;
+                    self.seg[seg::SS] = Segment {
+                        selector: new_cpl,
+                        base: 0,
+                        limit: u32::MAX,
+                        big: true,
+                        long: false,
+                    };
+                    self.gpr[crate::gpr::SP] = new_sp;
+                }
+                // Switch to target CS (entering target CPL) before pushing onto the new stack.
+                self.enter(cs, target_offset, Width::B8);
+                if new_cpl < old_cpl {
+                    self.push(env, Width::B8, old_ss)?;
+                    self.push(env, Width::B8, old_sp)?;
+                }
+                self.push(env, Width::B8, old_cs)?;
+                self.push(env, Width::B8, old_ip)?;
+                return Ok(());
+            }
+        }
         let cs = self.code_segment(env, selector)?;
         self.push(env, width, u64::from(self.seg[seg::CS].selector))?;
         self.push(env, width, self.ip)?;
@@ -182,11 +233,21 @@ impl Cpu {
 
     /// RETF, releasing `release` further bytes of arguments.
     pub(crate) fn far_return(&mut self, env: &mut impl Env, width: Width, release: u64) -> Exec {
+        let old_cpl = self.seg[seg::CS].selector & 3;
         let offset = self.pop(env, width)?;
         let selector = self.pop(env, width)? as u16;
         let cs = self.code_segment(env, selector)?;
         let sw = self.stack_width();
         self.set_stack_pointer(self.reg(crate::gpr::SP, sw).wrapping_add(release));
+        if self.protected() && (selector & 3) > old_cpl {
+            let new_sp = self.pop(env, width)?;
+            let new_ss = self.pop(env, width)? as u16;
+            self.load_segment(env, seg::SS, new_ss)?;
+            self.enter(cs, offset, width);
+            let new_sw = self.stack_width();
+            self.set_stack_pointer(new_sp.wrapping_add(release) & new_sw.mask());
+            return Ok(());
+        }
         self.enter(cs, offset, width);
         Ok(())
     }
@@ -431,57 +492,94 @@ impl Cpu {
     /// 16-bit environment. A halted processor is woken for the duration.
     pub fn enter_smm(&mut self, env: &mut impl Env) {
         let base = self.smbase;
-        for (index, value) in self.gpr.iter().enumerate() {
-            env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
+        match self.smm_format {
+            crate::SmmFormat::Amd64 => {
+                // AMD64 APM Vol 2 Table 10-1 SMM State-Save Area (SMBASE + 0xfe00..0xffff).
+                for (index, segment) in self.seg.iter().enumerate() {
+                    let off = base + 0xfe00 + 16 * index as u64;
+                    let attrib: u16 = 0x0093
+                        | if segment.big { 1 << 14 } else { 0 }
+                        | if segment.long { 1 << 13 } else { 0 };
+                    env.mem_write(off, Width::B2, segment.selector.into());
+                    env.mem_write(off + 2, Width::B2, attrib.into());
+                    env.mem_write(off + 4, Width::B4, segment.limit.into());
+                    env.mem_write(off + 8, Width::B8, segment.base);
+                }
+                // GDTR (+0xfe60) and IDTR (+0xfe80): limit at +4, base at +8.
+                env.mem_write(base + 0xfe64, Width::B2, self.gdtr.limit.into());
+                env.mem_write(base + 0xfe68, Width::B8, self.gdtr.base);
+                env.mem_write(base + 0xfe84, Width::B2, self.idtr.limit.into());
+                env.mem_write(base + 0xfe88, Width::B8, self.idtr.base);
+                env.mem_write(base + 0xfec8, Width::B1, 0); // IO_RESTART
+                env.mem_write(base + 0xfec9, Width::B1, self.halted.into()); // AUTO_HALT_RESTART
+                env.mem_write(base + 0xfed0, Width::B8, self.efer);
+                env.mem_write(base + 0xfefc, Width::B4, 0x0003_0064); // AMD64 SMM Revision ID
+                env.mem_write(base + 0xff00, Width::B4, base);
+                env.mem_write(base + 0xff48, Width::B8, self.cr4);
+                env.mem_write(base + 0xff50, Width::B8, self.cr3);
+                env.mem_write(base + 0xff58, Width::B8, self.cr0);
+                env.mem_write(base + 0xff60, Width::B8, self.dr[7]);
+                env.mem_write(base + 0xff68, Width::B8, self.dr[6]);
+                env.mem_write(base + 0xff70, Width::B8, self.flags.into());
+                env.mem_write(base + 0xff78, Width::B8, self.ip);
+                for (index, value) in self.gpr.iter().enumerate() {
+                    env.mem_write(base + 0xfff8 - 8 * index as u64, Width::B8, *value);
+                }
+            }
+            crate::SmmFormat::Intel => {
+                for (index, value) in self.gpr.iter().enumerate() {
+                    env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
+                }
+                env.mem_write(base + save::RIP64, Width::B8, self.ip);
+                let mut put = |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
+                for (index, value) in self.gpr[..8].iter().enumerate() {
+                    put(save::GENERAL + 4 * index as u64, *value);
+                }
+                for (index, segment) in self.seg.iter().enumerate() {
+                    let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
+                    put(save::SELECTORS + 4 * index as u64, segment.selector.into());
+                    put(hidden, segment.base);
+                    put(hidden + 4, segment.limit.into());
+                    put(
+                        hidden + 8,
+                        u64::from(segment.big) | (u64::from(segment.long) << 1),
+                    );
+                }
+                put(save::GDTR, self.gdtr.base);
+                put(save::GDTR + 4, self.gdtr.limit.into());
+                put(save::IDTR, self.idtr.base);
+                put(save::IDTR + 4, self.idtr.limit.into());
+                put(save::CR4, self.cr4);
+                put(save::EFER, self.efer);
+                let revision = if self.efer & crate::cpu::EFER_LME != 0 {
+                    SMM_REVISION_EM64T
+                } else {
+                    SMM_REVISION_LEGACY
+                };
+                put(save::SMBASE, base);
+                put(save::REVISION, revision);
+                put(save::DR7, self.dr[7]);
+                put(save::DR6, self.dr[6]);
+                put(save::EIP, self.ip);
+                put(save::EFLAGS, self.flags.into());
+                put(save::CR3, self.cr3);
+                put(save::CR0, self.cr0);
+                let (io_edi, io_ecx, io_esi, io_eip) = match self.last_io {
+                    Some(io) => (io.edi, io.ecx, io.esi, io.ip),
+                    None => (0, 0, 0, 0),
+                };
+                put(save::IO_EDI, io_edi);
+                put(save::IO_ECX, io_ecx);
+                put(save::IO_ESI, io_esi);
+                put(save::IO_EIP, io_eip);
+                env.mem_write(base + save::IO_RESTART, Width::B2, 0);
+                env.mem_write(
+                    base + save::AUTO_HALT_RESTART,
+                    Width::B2,
+                    self.halted.into(),
+                );
+            }
         }
-        env.mem_write(base + save::RIP64, Width::B8, self.ip);
-        let mut put = |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
-        for (index, value) in self.gpr[..8].iter().enumerate() {
-            put(save::GENERAL + 4 * index as u64, *value);
-        }
-        for (index, segment) in self.seg.iter().enumerate() {
-            let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
-            put(save::SELECTORS + 4 * index as u64, segment.selector.into());
-            put(hidden, segment.base);
-            put(hidden + 4, segment.limit.into());
-            put(
-                hidden + 8,
-                u64::from(segment.big) | (u64::from(segment.long) << 1),
-            );
-        }
-        put(save::GDTR, self.gdtr.base);
-        put(save::GDTR + 4, self.gdtr.limit.into());
-        put(save::IDTR, self.idtr.base);
-        put(save::IDTR + 4, self.idtr.limit.into());
-        put(save::CR4, self.cr4);
-        put(save::EFER, self.efer);
-        let revision = if self.efer & crate::cpu::EFER_LME != 0 {
-            SMM_REVISION_EM64T
-        } else {
-            SMM_REVISION_LEGACY
-        };
-        put(save::SMBASE, base);
-        put(save::REVISION, revision);
-        put(save::DR7, self.dr[7]);
-        put(save::DR6, self.dr[6]);
-        put(save::EIP, self.ip);
-        put(save::EFLAGS, self.flags.into());
-        put(save::CR3, self.cr3);
-        put(save::CR0, self.cr0);
-        let (io_edi, io_ecx, io_esi, io_eip) = match self.last_io {
-            Some(io) => (io.edi, io.ecx, io.esi, io.ip),
-            None => (0, 0, 0, 0),
-        };
-        put(save::IO_EDI, io_edi);
-        put(save::IO_ECX, io_ecx);
-        put(save::IO_ESI, io_esi);
-        put(save::IO_EIP, io_eip);
-        env.mem_write(base + save::IO_RESTART, Width::B2, 0);
-        env.mem_write(
-            base + save::AUTO_HALT_RESTART,
-            Width::B2,
-            self.halted.into(),
-        );
 
         let flat = Segment {
             limit: 0xffff_ffff,
@@ -513,6 +611,51 @@ impl Cpu {
             return Err(Fault::InvalidOpcode.into());
         }
         let base = self.smbase;
+        if self.smm_format == crate::SmmFormat::Amd64 {
+            for index in 0..6 {
+                let off = base + 0xfe00 + 16 * index as u64;
+                let selector = env.mem_read(off, Width::B2) as u16;
+                let attrib = env.mem_read(off + 2, Width::B2) as u16;
+                let limit = env.mem_read(off + 4, Width::B4) as u32;
+                let seg_base = env.mem_read(off + 8, Width::B8);
+                self.seg[index] = Segment {
+                    selector,
+                    base: seg_base,
+                    limit,
+                    big: attrib & (1 << 14) != 0,
+                    long: attrib & (1 << 13) != 0,
+                };
+            }
+            self.gdtr = crate::Table {
+                base: env.mem_read(base + 0xfe68, Width::B8),
+                limit: env.mem_read(base + 0xfe64, Width::B2) as u16,
+            };
+            self.idtr = crate::Table {
+                base: env.mem_read(base + 0xfe88, Width::B8),
+                limit: env.mem_read(base + 0xfe84, Width::B2) as u16,
+            };
+            self.halted = env.mem_read(base + 0xfec9, Width::B1) & 1 != 0;
+            self.efer = env.mem_read(base + 0xfed0, Width::B8);
+            self.smbase = env.mem_read(base + 0xff00, Width::B4);
+            self.cr4 = env.mem_read(base + 0xff48, Width::B8);
+            self.cr3 = env.mem_read(base + 0xff50, Width::B8);
+            self.cr0 = env.mem_read(base + 0xff58, Width::B8);
+            self.dr[7] = env.mem_read(base + 0xff60, Width::B8);
+            self.dr[6] = env.mem_read(base + 0xff68, Width::B8);
+            self.flags = env.mem_read(base + 0xff70, Width::B8) as u32 | 2;
+            self.ip = env.mem_read(base + 0xff78, Width::B8);
+            for index in 0..16 {
+                self.gpr[index] = env.mem_read(base + 0xfff8 - 8 * index as u64, Width::B8);
+            }
+            if self.cr0 & crate::cpu::CR0_PG != 0 && self.efer & crate::cpu::EFER_LME != 0 {
+                self.efer |= crate::cpu::EFER_LMA;
+            } else {
+                self.efer &= !crate::cpu::EFER_LMA;
+            }
+            self.smm = false;
+            env.cr0_written(self.cr0);
+            return Ok(());
+        }
         let rip64 = env.mem_read(base + save::RIP64, Width::B8);
         for index in 0..16 {
             self.gpr[index] = env.mem_read(base + save::GPR64 + 8 * index as u64, Width::B8);
