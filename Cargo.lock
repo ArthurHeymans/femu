@@ -87,7 +87,9 @@ name = "femu-usb"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
+ "femu-pc",
  "femu-pci",
+ "femu-x86",
  "tock-registers",
 ]
 
