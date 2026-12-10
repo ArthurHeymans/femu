@@ -654,6 +654,10 @@ impl<C: Chipset> Env for System<C> {
             regs[1] = self.current as u32;
             regs[2] = 0; // NodeId = 0, NodesPerProcessor = 0 (1 node)
         }
+        if leaf == 0xb && regs[1] != 0 {
+            // Extended topology reports the processor's own x2APIC ID.
+            regs[3] = self.current as u32;
+        }
         let [a, b, c, d] = regs;
         self.log(format_args!(
             "CPUID {leaf:08x}.{subleaf:x} => {a:08x} {b:08x} {c:08x} {d:08x}"
