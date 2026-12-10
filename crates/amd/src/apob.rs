@@ -68,6 +68,14 @@ pub fn build_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
         out.extend_from_slice(&0u32.to_le_bytes());
     }
 
+    // Entry: Group 3 (CCX), Type 3, Instance 0: the CCD logical-to-physical
+    // map of the Phoenix die (openSIL
+    // `APOB_CCD_LOGICAL_TO_PHYSICAL_MAP_TYPE_STRUCT_PHX`): eight CCD slots of
+    // { id, one complex { id, eight cores { id, thread present[2] } } },
+    // 0xff where absent. One core with one thread: the machine's one CPU.
+    let mut map = vec![0xffu8; 8 * (1 + 1 + 8 * 3)];
+    map[..5].copy_from_slice(&[0, 0, 0, 1, 0]);
+    push_entry(&mut out, GROUP_CCX, 3, 0, &map);
     // Entry: Group 1 (MEMORY), Type 0x10 (APOB_MEM_GENERAL_CONFIGURATION_INFO_TYPE), Instance 0.
     // Queried by ApobPhxDxe / AmdMemRestoreDxeV2 (ApcbRecoveryFlag +0xf5, ApcbInstance +0x30, etc.).
     push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
@@ -77,6 +85,16 @@ pub fn build_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
     let total_size = out.len() as u32;
     out[8..12].copy_from_slice(&total_size.to_le_bytes());
     out
+}
+
+fn push_entry(out: &mut Vec<u8>, group: u32, kind: u32, instance: u32, data: &[u8]) {
+    let total_size = (APOB_ENTRY_HEADER_SIZE + data.len()) as u32;
+    out.extend_from_slice(&group.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&instance.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.resize(out.len() + APOB_ENTRY_HEADER_SIZE - 0x10, 0);
+    out.extend_from_slice(data);
 }
 
 fn push_zero_entry(out: &mut Vec<u8>, group: u32, kind: u32, instance: u32, total_size: u32) {

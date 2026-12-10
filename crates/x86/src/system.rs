@@ -93,7 +93,9 @@ impl Cpu {
         }
         let code = selector & !3;
         if code == 0 {
-            if index == seg::SS && !self.long_mode() {
+            // 64-bit mode takes a null SS below CPL 3 (Linux's startup_64
+            // clears it), everything else faults on one.
+            if index == seg::SS && !(self.long_mode() && self.cpl() < 3) {
                 return Err(Fault::GeneralProtection(0).into());
             }
             self.seg[index] = Segment {

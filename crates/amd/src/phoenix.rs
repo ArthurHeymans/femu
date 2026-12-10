@@ -1299,11 +1299,13 @@ impl Phoenix {
         //    holes causes MemDetect's [1M..TOM-TSEG) SystemMemory HOB to overlap
         //    and get dropped by DxeCore GCD init).
         if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
+            let holes = [
+                MemoryHole {
+                    base: DEFAULT_TOM,
+                    size: 0x1_0000_0000 - DEFAULT_TOM,
+                    kind: HoleType::Mmio,
+                },
+            ];
             let apob_bytes = apob::build_apob(DEFAULT_TOM, &holes);
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
@@ -1367,6 +1369,14 @@ impl Phoenix {
         if let Some(df4) = pci_functions.get_mut(&Bdf::new(0, 0x18, 4)) {
             df4.write(0x180, Width::B4, 0x0000_0000);
             df4.write(0x184, Width::B4, 0x0000_0101);
+        }
+        // IOMMU (00:00.2): the IOMMU (secure device) capability at 0x40 that
+        // firmware walks to for the IOMMU BAR (base low/high at +0x04/+0x08).
+        if let Some(iommu) = pci_functions.get_mut(&Bdf::new(0, 0x00, 2)) {
+            iommu.header.status.set(0x0010); // Capabilities List
+            iommu.header.capabilities_ptr.set(0x40);
+            // ID 0x0F, next 0, CapType 3, CapRev 1, EFRSup.
+            iommu.write(0x40, Width::B4, 0x080b_000f);
         }
         // M.2 NVMe GPP Bridge: expose PCIe capability at 0x58 with Link Active (Gen4 x4).
         if nvme_bridge != DEFAULT_NVME_BRIDGE {
@@ -1623,6 +1633,33 @@ impl Phoenix {
     }
 }
 
+/// The MPIO firmware's GET_ASK: every ASK (13 dwords) gets its state for
+/// the SETUP_LINK phase (map 1, configure 2, PERST 4, train 6 if the port
+/// trained, 8 if its slot is empty) and its wrapper-local port ID at +0x20
+/// (wrapper 0 is PHY lanes 0-19, wrapper 1 the rest), as fstart's own MPIO
+/// session model has it. The one port with a device is femu's NVMe bridge,
+/// 02.5.
+fn mpio_get_ask(ram: &mut Ram, get_ask: crate::smn::MpioGetAsk) {
+    const ASK: u64 = 0x34;
+    let mut local = [0u32; 2];
+    for i in 0..u64::from(get_ask.count) {
+        let ask = get_ask.buffer + i * ASK;
+        let lane = ram.read(ask, Width::B4) as u32;
+        let device = ram.read(ask + 8, Width::B4) as u32;
+        let wrapper = usize::from((lane & 0xffff) >= 20);
+        let state = match get_ask.phase {
+            1 => 1,
+            6 => 2,
+            8 => 4,
+            0x30 if device == (2 << 3 | 5) => 6,
+            0x30 => 8,
+            _ => 0,
+        };
+        ram.write(ask + 0x20, Width::B4, u64::from(state | local[wrapper] << 16));
+        local[wrapper] += 1;
+    }
+}
+
 fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
     for (i, &b) in bytes.iter().enumerate() {
         ram.write(addr + i as u64, Width::B1, u64::from(b));
@@ -1813,6 +1850,11 @@ impl Chipset for Phoenix {
     fn tick(&mut self) {
         self.pit.tick();
         self.hpet.tick(&mut self.ioapic);
+        let get_ask = self.host_bridge.smn.borrow_mut().take_mpio_get_ask();
+        if let Some(get_ask) = get_ask {
+            mpio_get_ask(&mut self.ram, get_ask);
+            self.host_bridge.smn.borrow_mut().mpio_done();
+        }
         self.process_psp_cmd();
         self.iommu.process_commands(&mut self.ram);
         if let Some(nvme_bus) = self.nvme_bus()
