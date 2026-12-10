@@ -93,10 +93,16 @@ fn resolve_addr(raw: u64, dir_offset: usize, flash_len: usize) -> Result<usize, 
         // Mode 1: offset from start of BIOS flash.
         1 => addr,
         // Mode 2: offset relative to the containing directory header.
-        2 => dir_offset
-            .checked_add(addr)
-            .ok_or_else(|| BootError(format!("mode 2 offset overflow at {dir_offset:#x}+{addr:#x}")))?,
-        _ => return Err(BootError(format!("unsupported AMD address mode {mode} ({raw:#x})"))),
+        2 => dir_offset.checked_add(addr).ok_or_else(|| {
+            BootError(format!(
+                "mode 2 offset overflow at {dir_offset:#x}+{addr:#x}"
+            ))
+        })?,
+        _ => {
+            return Err(BootError(format!(
+                "unsupported AMD address mode {mode} ({raw:#x})"
+            )));
+        }
     };
     if resolved >= flash_len {
         return Err(BootError(format!(
@@ -118,7 +124,9 @@ fn find_efs(flash: &[u8]) -> Result<usize, BootError> {
             return Ok(off);
         }
     }
-    Err(BootError("AMD EFS signature (0x55aa55aa) not found in flash".into()))
+    Err(BootError(
+        "AMD EFS signature (0x55aa55aa) not found in flash".into(),
+    ))
 }
 
 const MAX_DIR_DEPTH: usize = 4;
@@ -215,7 +223,9 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
             .and_then(|bytes| bios_dir_off.checked_add(16)?.checked_add(bytes))
             .ok_or_else(|| BootError(format!("$BHD size overflow at {bios_dir_off:#x}")))?;
         if table_end > flash.len() {
-            return Err(BootError(format!("$BHD table truncated at {bios_dir_off:#x}")));
+            return Err(BootError(format!(
+                "$BHD table truncated at {bios_dir_off:#x}"
+            )));
         }
         for i in 0..count {
             let eoff = bios_dir_off + 16 + i * 24;
@@ -267,7 +277,11 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
         let zlib_off = src_off
             .checked_add(0x100)
             .filter(|&o| o <= flash.len())
-            .ok_or_else(|| BootError(format!("compressed 0x62 header out of bounds at {src_off:#x}")))?;
+            .ok_or_else(|| {
+                BootError(format!(
+                    "compressed 0x62 header out of bounds at {src_off:#x}"
+                ))
+            })?;
         let compressed_len = read_u32(flash, src_off + 0x14)? as usize;
         let compressed = if compressed_len > 0 {
             zlib_off
@@ -282,10 +296,14 @@ pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
         } else {
             MAX_RESET_IMAGE_LEN
         };
-        let decompressed =
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, limit).map_err(
-                |e| BootError(format!("zlib decompress 0x62 at {zlib_off:#x} failed: {e:?}")),
-            )?;
+        let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+            compressed, limit,
+        )
+        .map_err(|e| {
+            BootError(format!(
+                "zlib decompress 0x62 at {zlib_off:#x} failed: {e:?}"
+            ))
+        })?;
         if expected_size != 0 && decompressed.len() != expected_size {
             return Err(BootError(format!(
                 "0x62 decompressed size {:#x} != directory size {expected_size:#x}",
