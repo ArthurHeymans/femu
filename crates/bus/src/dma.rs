@@ -73,7 +73,10 @@ impl fmt::Display for DmaViolation {
                 addr.saturating_add(len as u64)
             ),
             Self::Misaligned { label, addr, align } => {
-                write!(f, "misaligned DMA ({label}): {addr:#x} not {align}-byte aligned")
+                write!(
+                    f,
+                    "misaligned DMA ({label}): {addr:#x} not {align}-byte aligned"
+                )
             }
             Self::AboveAddressLimit {
                 label,

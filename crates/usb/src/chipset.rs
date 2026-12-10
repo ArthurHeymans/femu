@@ -89,7 +89,7 @@ impl HostController for XhciController {
         *next_mmio32 = base + XHCI_MMIO_LEN;
         self.pci.write(0x10, Width::B4, base & 0xffff_ffff);
         self.pci.write(0x14, Width::B4, base >> 32);
-        self.pci.write(0x04, Width::B2, 0x0006); // MEM | BME
+        self.pci.write(0x04, Width::B2, 0x0002); // MEM only; payload must enable BME
     }
     fn process(&mut self, ram: &mut Ram) {
         if self.pci_command() & 0x04 != 0 {
@@ -134,7 +134,7 @@ impl HostController for EhciController {
         let base = (*next_mmio32 + (EHCI_MMIO_LEN - 1)) & !(EHCI_MMIO_LEN - 1);
         *next_mmio32 = base + EHCI_MMIO_LEN;
         self.pci.write(0x10, Width::B4, base);
-        self.pci.write(0x04, Width::B2, 0x0006);
+        self.pci.write(0x04, Width::B2, 0x0002); // MEM only; payload must enable BME
     }
     fn process(&mut self, ram: &mut Ram) {
         if self.pci_command() & 0x04 != 0 {
@@ -179,7 +179,7 @@ impl HostController for OhciController {
         let base = (*next_mmio32 + (OHCI_MMIO_LEN - 1)) & !(OHCI_MMIO_LEN - 1);
         *next_mmio32 = base + OHCI_MMIO_LEN;
         self.pci.write(0x10, Width::B4, base);
-        self.pci.write(0x04, Width::B2, 0x0006);
+        self.pci.write(0x04, Width::B2, 0x0002); // MEM only; payload must enable BME
     }
     fn process(&mut self, ram: &mut Ram) {
         if self.pci_command() & 0x04 != 0 {
@@ -224,7 +224,7 @@ impl HostController for UhciController {
         let base = (*next_io + 31) & !31;
         *next_io = base + 32;
         self.pci.write(0x20, Width::B4, u64::from(base));
-        self.pci.write(0x04, Width::B2, 0x0005); // IO | BME
+        self.pci.write(0x04, Width::B2, 0x0001); // IO only; payload must enable BME
     }
     fn process(&mut self, ram: &mut Ram) {
         if self.pci_command() & 0x04 != 0 {
@@ -340,6 +340,30 @@ impl UsbTestChipset {
         })
     }
 
+    /// Checks whether MMIO address `addr` on `bus` is forwarded by an enabled bridge memory window.
+    fn mmio_forwarded(&self, bus: u8, addr: u64) -> bool {
+        if bus == 0 {
+            return true;
+        }
+        self.bridges.values().any(|b| {
+            let cmd = b.header.command.get();
+            if cmd & 0x02 == 0 {
+                return false;
+            }
+            let bus_reg = b.header.bar[2].get();
+            let sec = ((bus_reg >> 8) & 0xff) as u8;
+            let sub = ((bus_reg >> 16) & 0xff) as u8;
+            if sec == 0 || !(sec..=sub).contains(&bus) {
+                return false;
+            }
+            // Type-1 PCIe Memory Base (bits 15:4 -> 31:20) and Memory Limit (bits 31:20).
+            let mem_reg = b.header.bar[4].get();
+            let base = u64::from((mem_reg & 0xfff0) << 16);
+            let limit = u64::from(mem_reg & 0xfff0_0000) | 0x000f_ffff;
+            base <= limit && (base..=limit).contains(&addr)
+        })
+    }
+
     pub fn take_all_violations(&mut self) -> Vec<(Bdf, Violation)> {
         let mut out = Vec::new();
         for (&bdf, host) in &mut self.hosts {
@@ -374,13 +398,15 @@ impl Chipset for UsbTestChipset {
         if addr < self.ram.len() as u64 {
             return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
         }
-        for host in self.hosts.values_mut() {
-            if let Some((base, len)) = host.mmio_window()
-                && let Some(off) = addr.checked_sub(base).filter(|o| *o < len)
-            {
-                let label = host.label();
-                return Some(Hit::new(host.reg_device(), off, label));
-            }
+        let target_bdf = self.hosts.iter().find_map(|(&bdf, host)| {
+            let (base, len) = host.mmio_window()?;
+            let off = addr.checked_sub(base).filter(|o| *o < len)?;
+            self.mmio_forwarded(bdf.bus, addr).then_some((bdf, off))
+        });
+        if let Some((bdf, off)) = target_bdf {
+            let host = self.hosts.get_mut(&bdf).unwrap();
+            let label = host.label();
+            return Some(Hit::new(host.reg_device(), off, label));
         }
         None
     }
@@ -444,9 +470,6 @@ impl Chipset for UsbTestChipset {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.hosts
-            .values()
-            .filter_map(|h| h.next_event_ns())
-            .min()
+        self.hosts.values().filter_map(|h| h.next_event_ns()).min()
     }
 }

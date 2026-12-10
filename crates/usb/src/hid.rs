@@ -75,23 +75,96 @@ const BOOT_MOUSE_REPORT_DESC: &[u8] = &[
 
 fn report_id_kbd_desc(id: u8) -> Vec<u8> {
     vec![
-        0x05, 0x01, // Usage Page (Generic Desktop)
-        0x09, 0x06, // Usage (Keyboard)
-        0xa1, 0x01, // Collection (Application)
-        0x85, id,   //   Report ID (id)
-        0x05, 0x07, //   Usage Page (Keyboard/Keypad)
-        0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
-        0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
-        0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
-        0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
-        0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
-        0x81, 0x00,
+        0x05,
+        0x01, // Usage Page (Generic Desktop)
+        0x09,
+        0x06, // Usage (Keyboard)
+        0xa1,
+        0x01, // Collection (Application)
+        0x85,
+        id, //   Report ID (id)
+        0x05,
+        0x07, //   Usage Page (Keyboard/Keypad)
+        0x19,
+        0xe0,
+        0x29,
+        0xe7,
+        0x15,
+        0x00,
+        0x25,
+        0x01,
+        0x75,
+        0x01,
+        0x95,
+        0x08,
+        0x81,
+        0x02,
+        0x95,
+        0x01,
+        0x75,
+        0x08,
+        0x81,
+        0x01,
+        0x95,
+        0x05,
+        0x75,
+        0x01,
+        0x05,
+        0x08,
+        0x19,
+        0x01,
+        0x29,
+        0x05,
+        0x91,
+        0x02,
+        0x95,
+        0x01,
+        0x75,
+        0x03,
+        0x91,
+        0x01,
+        0x95,
+        0x06,
+        0x75,
+        0x08,
+        0x15,
+        0x00,
+        0x25,
+        0x65,
+        0x05,
+        0x07,
+        0x19,
+        0x00,
+        0x29,
+        0x65,
+        0x81,
+        0x00,
         0xc0, // End Collection
         // Secondary Consumer Control collection on the same interface (Report ID = id + 1).
-        0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
-        0x85, id.wrapping_add(1),
-        0x15, 0x00, 0x26, 0xff, 0x03, 0x19, 0x00, 0x2a, 0xff, 0x03, 0x75, 0x10, 0x95, 0x01,
-        0x81, 0x00,
+        0x05,
+        0x0c,
+        0x09,
+        0x01,
+        0xa1,
+        0x01,
+        0x85,
+        id.wrapping_add(1),
+        0x15,
+        0x00,
+        0x26,
+        0xff,
+        0x03,
+        0x19,
+        0x00,
+        0x2a,
+        0xff,
+        0x03,
+        0x75,
+        0x10,
+        0x95,
+        0x01,
+        0x81,
+        0x00,
         0xc0,
     ]
 }
@@ -101,43 +174,31 @@ fn nkro_kbd_desc(id: u8) -> Vec<u8> {
         0x05, 0x01, // Usage Page (Generic Desktop)
         0x09, 0x06, // Usage (Keyboard)
         0xa1, 0x01, // Collection (Application)
-        0x85, id,   //   Report ID (id)
+        0x85, id, //   Report ID (id)
         0x05, 0x07, //   Usage Page (Keyboard/Keypad)
-        0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
-        0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
-        0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
-        // 120-bit (15-byte) NKRO key bitmap covering usages 0x00..=0x77.
-        0x05, 0x07, 0x19, 0x00, 0x29, 0x77, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x78,
-        0x81, 0x02,
-        0xc0, // End Collection
+        0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95,
+        0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03,
+        0x91, 0x01, // 120-bit (15-byte) NKRO key bitmap covering usages 0x00..=0x77.
+        0x05, 0x07, 0x19, 0x00, 0x29, 0x77, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x78, 0x81,
+        0x02, 0xc0, // End Collection
     ]
 }
 
 fn report_id_wheel_mouse_desc(id: u8) -> Vec<u8> {
     vec![
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
-        0x09, 0x01, 0xa1, 0x00,
-        0x85, id,
-        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01,
-        0x81, 0x02,
-        0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
-        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
-        0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
-        0xc0, 0xc0,
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x85, id, 0x05, 0x09, 0x19,
+        0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+        0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25,
+        0x7f, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xc0, 0xc0,
     ]
 }
 
 fn absolute_mouse_desc(id: u8) -> Vec<u8> {
     vec![
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
-        0x09, 0x01, 0xa1, 0x00,
-        0x85, id,
-        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01,
-        0x81, 0x02,
-        0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
-        0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
-        0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
-        0xc0, 0xc0,
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x85, id, 0x05, 0x09, 0x19,
+        0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01,
+        0x75, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f,
+        0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xc0, 0xc0,
     ]
 }
 
@@ -187,6 +248,12 @@ impl Default for KeyboardProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum KbdEvent {
+    Key(u8, u8),
+    Rollover,
+}
+
 /// Virtual USB HID keyboard with observable report and LED delivery counters.
 pub struct HidKeyboard {
     profile: KeyboardProfile,
@@ -194,7 +261,8 @@ pub struct HidKeyboard {
     configured: bool,
     protocol: u8,
     stall_interrupt_in_left: u32,
-    reports: VecDeque<Vec<u8>>,
+    int_in_halted: bool,
+    reports: VecDeque<KbdEvent>,
     delivered: Rc<Cell<u64>>,
     led_reports: Rc<Cell<u64>>,
     last_led_mask: Rc<Cell<u8>>,
@@ -204,6 +272,7 @@ impl HidKeyboard {
     pub fn new(profile: KeyboardProfile) -> Self {
         Self {
             stall_interrupt_in_left: profile.stall_interrupt_in_count,
+            int_in_halted: false,
             profile,
             address: 0,
             configured: false,
@@ -231,11 +300,19 @@ impl HidKeyboard {
     }
 
     fn int_in_ep(&self) -> u8 {
-        if self.profile.non_zero_interface { 3 } else { 1 }
+        if self.profile.non_zero_interface {
+            3
+        } else {
+            1
+        }
     }
 
     fn kbd_interface(&self) -> u8 {
-        if self.profile.non_zero_interface { 1 } else { 0 }
+        if self.profile.non_zero_interface {
+            1
+        } else {
+            0
+        }
     }
 
     fn report_descriptor(&self) -> Vec<u8> {
@@ -246,17 +323,25 @@ impl HidKeyboard {
         }
     }
 
-    fn format_report(&self, modifiers: u8, usage: u8) -> Vec<u8> {
-        match self.profile.report_mode {
-            KeyboardReportMode::Boot => vec![modifiers, 0, usage, 0, 0, 0, 0, 0],
-            KeyboardReportMode::ReportId { id } => {
-                if self.protocol == 0 {
-                    vec![modifiers, 0, usage, 0, 0, 0, 0, 0]
-                } else {
-                    vec![id, modifiers, 0, usage, 0, 0, 0, 0, 0]
-                }
+    fn format_event(&self, event: KbdEvent) -> Vec<u8> {
+        if self.protocol == 0 {
+            return match event {
+                KbdEvent::Key(modifiers, usage) => vec![modifiers, 0, usage, 0, 0, 0, 0, 0],
+                KbdEvent::Rollover => vec![0, 0, 1, 1, 1, 1, 1, 1],
+            };
+        }
+        match (self.profile.report_mode, event) {
+            (KeyboardReportMode::Boot, KbdEvent::Key(modifiers, usage)) => {
+                vec![modifiers, 0, usage, 0, 0, 0, 0, 0]
             }
-            KeyboardReportMode::NkroBitmap { id } => {
+            (KeyboardReportMode::Boot, KbdEvent::Rollover) => vec![0, 0, 1, 1, 1, 1, 1, 1],
+            (KeyboardReportMode::ReportId { id }, KbdEvent::Key(modifiers, usage)) => {
+                vec![id, modifiers, 0, usage, 0, 0, 0, 0, 0]
+            }
+            (KeyboardReportMode::ReportId { id }, KbdEvent::Rollover) => {
+                vec![id, 0, 0, 1, 1, 1, 1, 1, 1]
+            }
+            (KeyboardReportMode::NkroBitmap { id }, KbdEvent::Key(modifiers, usage)) => {
                 let mut pkt = vec![0u8; 17];
                 pkt[0] = id;
                 pkt[1] = modifiers;
@@ -265,26 +350,23 @@ impl HidKeyboard {
                 }
                 pkt
             }
+            (KeyboardReportMode::NkroBitmap { id }, KbdEvent::Rollover) => {
+                let mut pkt = vec![0u8; 17];
+                pkt[0] = id;
+                pkt
+            }
         }
     }
 
     /// Queues a key press followed by an all-keys-released report.
     pub fn push_key(&mut self, modifiers: u8, usage: u8) {
-        self.reports.push_back(self.format_report(modifiers, usage));
-        self.reports.push_back(self.format_report(0, 0));
+        self.reports.push_back(KbdEvent::Key(modifiers, usage));
+        self.reports.push_back(KbdEvent::Key(0, 0));
     }
 
     /// Queues a Phantom State rollover error report (`0x01` in all 6 key slots).
     pub fn push_rollover(&mut self) {
-        match self.profile.report_mode {
-            KeyboardReportMode::Boot => {
-                self.reports.push_back(vec![0, 0, 1, 1, 1, 1, 1, 1]);
-            }
-            KeyboardReportMode::ReportId { id } => {
-                self.reports.push_back(vec![id, 0, 0, 1, 1, 1, 1, 1, 1]);
-            }
-            KeyboardReportMode::NkroBitmap { .. } => {}
-        }
+        self.reports.push_back(KbdEvent::Rollover);
     }
 
     fn device_descriptor(&self) -> [u8; 18] {
@@ -407,10 +489,14 @@ impl UsbDevice for HidKeyboard {
         self.configured = false;
         self.protocol = 1;
         self.stall_interrupt_in_left = self.profile.stall_interrupt_in_count;
+        self.int_in_halted = false;
     }
 
     fn control(&mut self, setup: SetupPacket, out_data: &[u8]) -> TransferResult {
         let req_len = usize::from(setup.length);
+        let kbd_if = u16::from(self.kbd_interface());
+        let valid_hid_if = setup.index == kbd_if
+            || (self.profile.failing_extra_interface && setup.index == kbd_if + 1);
         match (setup.request_type, setup.request) {
             (0x80, 0x06) => {
                 let desc_type = (setup.value >> 8) as u8;
@@ -422,6 +508,9 @@ impl UsbDevice for HidKeyboard {
                 TransferResult::Done(data[..data.len().min(req_len)].to_vec())
             }
             (0x81, 0x06) if (setup.value >> 8) == 0x22 => {
+                if !valid_hid_if {
+                    return TransferResult::Stall;
+                }
                 let rdesc = self.report_descriptor();
                 TransferResult::Done(rdesc[..rdesc.len().min(req_len)].to_vec())
             }
@@ -433,19 +522,52 @@ impl UsbDevice for HidKeyboard {
                 self.configured = (setup.value & 0xff) != 0;
                 TransferResult::ack()
             }
-            // CLEAR_FEATURE(ENDPOINT_HALT)
-            (0x02, 0x01) if setup.value == 0 => TransferResult::ack(),
-            // HID SET_REPORT (LED output report)
-            (0x21, 0x09) => {
-                self.led_reports.set(self.led_reports.get() + 1);
-                if let Some(&mask) = out_data.last() {
-                    self.last_led_mask.set(mask);
+            // CLEAR_FEATURE(ENDPOINT_HALT) must match the interrupt-IN endpoint address.
+            (0x02, 0x01) if setup.value == 0 => {
+                if setup.index != u16::from(0x80 | self.int_in_ep()) {
+                    return TransferResult::Stall;
                 }
+                self.int_in_halted = false;
+                TransferResult::ack()
+            }
+            // HID SET_REPORT (LED output report): validate interface and Report ID per HID 1.11 §7.2.2.
+            (0x21, 0x09) => {
+                if setup.index != kbd_if {
+                    return TransferResult::Stall;
+                }
+                let expected_id = if self.protocol == 0 {
+                    None
+                } else {
+                    match self.profile.report_mode {
+                        KeyboardReportMode::Boot => None,
+                        KeyboardReportMode::ReportId { id }
+                        | KeyboardReportMode::NkroBitmap { id } => Some(id),
+                    }
+                };
+                let mask = match expected_id {
+                    Some(id) => {
+                        if setup.value != (0x0200 | u16::from(id))
+                            || out_data.len() < 2
+                            || out_data[0] != id
+                        {
+                            return TransferResult::Stall;
+                        }
+                        out_data[1]
+                    }
+                    None => {
+                        if setup.value != 0x0200 || out_data.len() != 1 {
+                            return TransferResult::Stall;
+                        }
+                        out_data[0]
+                    }
+                };
+                self.led_reports.set(self.led_reports.get() + 1);
+                self.last_led_mask.set(mask);
                 TransferResult::ack()
             }
             // HID SET_IDLE
             (0x21, 0x0a) => {
-                if self.profile.stall_set_idle {
+                if !valid_hid_if || self.profile.stall_set_idle {
                     TransferResult::Stall
                 } else {
                     TransferResult::ack()
@@ -453,9 +575,10 @@ impl UsbDevice for HidKeyboard {
             }
             // HID SET_PROTOCOL
             (0x21, 0x0b) => {
-                if setup.index == u16::from(self.kbd_interface() + 1)
-                    && self.profile.failing_extra_interface
-                {
+                if !valid_hid_if {
+                    return TransferResult::Stall;
+                }
+                if setup.index == kbd_if + 1 && self.profile.failing_extra_interface {
                     return TransferResult::Stall;
                 }
                 if setup.value == 0 && self.profile.stall_boot_protocol {
@@ -466,10 +589,11 @@ impl UsbDevice for HidKeyboard {
             }
             // HID GET_REPORT
             (0xa1, 0x01) => {
-                let report = self
-                    .reports
-                    .pop_front()
-                    .unwrap_or_else(|| self.format_report(0, 0));
+                if setup.index != kbd_if {
+                    return TransferResult::Stall;
+                }
+                let ev = self.reports.pop_front().unwrap_or(KbdEvent::Key(0, 0));
+                let report = self.format_event(ev);
                 self.delivered.set(self.delivered.get() + 1);
                 TransferResult::Done(report[..report.len().min(req_len)].to_vec())
             }
@@ -481,13 +605,18 @@ impl UsbDevice for HidKeyboard {
         if endpoint != self.int_in_ep() || !self.configured {
             return TransferResult::Stall;
         }
-        if self.stall_interrupt_in_left > 0 {
-            self.stall_interrupt_in_left -= 1;
+        if self.int_in_halted {
             return TransferResult::Stall;
         }
-        let Some(report) = self.reports.pop_front() else {
+        if self.stall_interrupt_in_left > 0 {
+            self.stall_interrupt_in_left -= 1;
+            self.int_in_halted = true;
+            return TransferResult::Stall;
+        }
+        let Some(ev) = self.reports.pop_front() else {
             return TransferResult::Nak;
         };
+        let report = self.format_event(ev);
         self.delivered.set(self.delivered.get() + 1);
         TransferResult::Done(report[..report.len().min(max_len)].to_vec())
     }
@@ -540,7 +669,8 @@ pub struct HidMouse {
     configured: bool,
     protocol: u8,
     stall_interrupt_in_left: u32,
-    reports: VecDeque<Vec<u8>>,
+    int_in_halted: bool,
+    reports: VecDeque<(u8, i16, i16, i8)>,
     delivered: Rc<Cell<u64>>,
 }
 
@@ -548,6 +678,7 @@ impl HidMouse {
     pub fn new(profile: MouseProfile) -> Self {
         Self {
             stall_interrupt_in_left: profile.stall_interrupt_in_count,
+            int_in_halted: false,
             profile,
             address: 0,
             configured: false,
@@ -562,11 +693,19 @@ impl HidMouse {
     }
 
     fn int_in_ep(&self) -> u8 {
-        if self.profile.non_zero_interface { 2 } else { 1 }
+        if self.profile.non_zero_interface {
+            2
+        } else {
+            1
+        }
     }
 
     fn mouse_interface(&self) -> u8 {
-        if self.profile.non_zero_interface { 1 } else { 0 }
+        if self.profile.non_zero_interface {
+            1
+        } else {
+            0
+        }
     }
 
     fn report_descriptor(&self) -> Vec<u8> {
@@ -577,9 +716,11 @@ impl HidMouse {
         }
     }
 
-    /// Queues a relative or absolute pointer report.
-    pub fn push_move(&mut self, buttons: u8, x: i16, y: i16, wheel: i8) {
-        let pkt = match self.profile.report_mode {
+    fn format_move(&self, buttons: u8, x: i16, y: i16, wheel: i8) -> Vec<u8> {
+        if self.protocol == 0 {
+            return vec![buttons & 7, x as i8 as u8, y as i8 as u8];
+        }
+        match self.profile.report_mode {
             MouseReportMode::Boot => vec![buttons & 7, x as i8 as u8, y as i8 as u8],
             MouseReportMode::ReportIdWheel { id } => {
                 vec![id, buttons & 7, x as i8 as u8, y as i8 as u8, wheel as u8]
@@ -589,8 +730,12 @@ impl HidMouse {
                 let [yl, yh] = (y.max(0) as u16).to_le_bytes();
                 vec![id, buttons & 7, xl, xh, yl, yh]
             }
-        };
-        self.reports.push_back(pkt);
+        }
+    }
+
+    /// Queues a relative or absolute pointer report.
+    pub fn push_move(&mut self, buttons: u8, x: i16, y: i16, wheel: i8) {
+        self.reports.push_back((buttons, x, y, wheel));
     }
 
     fn device_descriptor(&self) -> [u8; 18] {
@@ -675,10 +820,12 @@ impl UsbDevice for HidMouse {
         self.configured = false;
         self.protocol = 1;
         self.stall_interrupt_in_left = self.profile.stall_interrupt_in_count;
+        self.int_in_halted = false;
     }
 
     fn control(&mut self, setup: SetupPacket, _out_data: &[u8]) -> TransferResult {
         let req_len = usize::from(setup.length);
+        let mouse_if = u16::from(self.mouse_interface());
         match (setup.request_type, setup.request) {
             (0x80, 0x06) => {
                 let desc_type = (setup.value >> 8) as u8;
@@ -690,6 +837,9 @@ impl UsbDevice for HidMouse {
                 TransferResult::Done(data[..data.len().min(req_len)].to_vec())
             }
             (0x81, 0x06) if (setup.value >> 8) == 0x22 => {
+                if setup.index != mouse_if {
+                    return TransferResult::Stall;
+                }
                 let rdesc = self.report_descriptor();
                 TransferResult::Done(rdesc[..rdesc.len().min(req_len)].to_vec())
             }
@@ -701,15 +851,24 @@ impl UsbDevice for HidMouse {
                 self.configured = (setup.value & 0xff) != 0;
                 TransferResult::ack()
             }
-            (0x02, 0x01) if setup.value == 0 => TransferResult::ack(),
+            (0x02, 0x01) if setup.value == 0 => {
+                if setup.index != u16::from(0x80 | self.int_in_ep()) {
+                    return TransferResult::Stall;
+                }
+                self.int_in_halted = false;
+                TransferResult::ack()
+            }
             (0x21, 0x0a) => {
-                if self.profile.stall_set_idle {
+                if setup.index != mouse_if || self.profile.stall_set_idle {
                     TransferResult::Stall
                 } else {
                     TransferResult::ack()
                 }
             }
             (0x21, 0x0b) => {
+                if setup.index != mouse_if {
+                    return TransferResult::Stall;
+                }
                 if setup.value == 0 && self.profile.stall_boot_protocol {
                     return TransferResult::Stall;
                 }
@@ -717,7 +876,11 @@ impl UsbDevice for HidMouse {
                 TransferResult::ack()
             }
             (0xa1, 0x01) => {
-                let report = self.reports.pop_front().unwrap_or_else(|| vec![0; 3]);
+                if setup.index != mouse_if {
+                    return TransferResult::Stall;
+                }
+                let (b, x, y, w) = self.reports.pop_front().unwrap_or((0, 0, 0, 0));
+                let report = self.format_move(b, x, y, w);
                 self.delivered.set(self.delivered.get() + 1);
                 TransferResult::Done(report[..report.len().min(req_len)].to_vec())
             }
@@ -729,13 +892,18 @@ impl UsbDevice for HidMouse {
         if endpoint != self.int_in_ep() || !self.configured {
             return TransferResult::Stall;
         }
-        if self.stall_interrupt_in_left > 0 {
-            self.stall_interrupt_in_left -= 1;
+        if self.int_in_halted {
             return TransferResult::Stall;
         }
-        let Some(report) = self.reports.pop_front() else {
+        if self.stall_interrupt_in_left > 0 {
+            self.stall_interrupt_in_left -= 1;
+            self.int_in_halted = true;
+            return TransferResult::Stall;
+        }
+        let Some((b, x, y, w)) = self.reports.pop_front() else {
             return TransferResult::Nak;
         };
+        let report = self.format_move(b, x, y, w);
         self.delivered.set(self.delivered.get() + 1);
         TransferResult::Done(report[..report.len().min(max_len)].to_vec())
     }

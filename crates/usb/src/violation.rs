@@ -117,6 +117,12 @@ pub enum Violation {
     },
     /// xHCI started (USBCMD.RS=1) while USBLEGSUP BIOS_OWNED semaphore was still set.
     XhciBiosOwnedActive,
+    /// OHCI TD has Buffer End < Current Buffer Pointer on the same 4 KiB page.
+    OhciMalformedTd {
+        td_addr: u64,
+        cbp: u32,
+        be: u32,
+    },
 }
 
 impl fmt::Display for Violation {
@@ -124,7 +130,10 @@ impl fmt::Display for Violation {
         match self {
             Self::Dma(v) => write!(f, "{v}"),
             Self::AddressZeroCollision { count } => {
-                write!(f, "USB address 0 collision: {count} enabled devices at address 0")
+                write!(
+                    f,
+                    "USB address 0 collision: {count} enabled devices at address 0"
+                )
             }
             Self::EhciAsyncNonZeroSMask { qh_addr, s_mask } => write!(
                 f,
@@ -159,10 +168,16 @@ impl fmt::Display for Violation {
                 write!(f, "EHCI port {port} reset attempted while PP=0 (PPC=1)")
             }
             Self::EhciHcresetWhileRunning => {
-                write!(f, "EHCI HCRESET written while USBCMD.RS == 1 (EHCI 1.0 §2.3.1)")
+                write!(
+                    f,
+                    "EHCI HCRESET written while USBCMD.RS == 1 (EHCI 1.0 §2.3.1)"
+                )
             }
             Self::EhciAsyncNotCircular { qh_addr } => {
-                write!(f, "EHCI async QH {qh_addr:#x} has T=1 horizontal link (EHCI 1.0 §4.8)")
+                write!(
+                    f,
+                    "EHCI async QH {qh_addr:#x} has T=1 horizontal link (EHCI 1.0 §4.8)"
+                )
             }
             Self::EhciSplitWrongHubOrPort {
                 qh_addr,
@@ -243,6 +258,10 @@ impl fmt::Display for Violation {
             Self::XhciBiosOwnedActive => write!(
                 f,
                 "xHCI started (USBCMD.RS=1) while USBLEGSUP BIOS_OWNED semaphore was still set"
+            ),
+            Self::OhciMalformedTd { td_addr, cbp, be } => write!(
+                f,
+                "OHCI malformed TD {td_addr:#x}: BE ({be:#x}) < CBP ({cbp:#x}) on same page"
             ),
         }
     }

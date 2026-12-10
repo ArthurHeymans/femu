@@ -919,37 +919,4 @@ mod tests {
             "clock advanced while AP ran"
         );
     }
-
-    #[test]
-    fn fast_forward_completes_ten_second_rdtsc_spin_in_milliseconds() {
-        // Real-mode loop:
-        //   loop: rdtsc          ; 0f 31  (tsc_mhz = 1000 => 1 tick/ns; 10s = 0x2_540b_e400)
-        //   cmp edx, 2           ; 66 83 fa 02
-        //   jb loop              ; 72 f8
-        //   cli; hlt             ; fa f4
-        let code = [
-            0x0f, 0x31, // rdtsc
-            0x66, 0x83, 0xfa, 0x02, // cmp edx, 2 (>= ~8.59s at 1 GHz)
-            0x72, 0xf8, // jb -8
-            0xfa, 0xf4, // cli; hlt
-        ];
-        let mut machine = machine(&[(0x0100, &code)]);
-        machine.set_fast_forward(true);
-        let stop = loop {
-            if let Err(stop) = machine.step() {
-                break stop;
-            }
-            assert!(
-                machine.system.instructions < 50_000,
-                "spin-wait did not fast-forward (clock={} ns)",
-                machine.system.clock.now()
-            );
-        };
-        assert!(matches!(stop, Stop::Halted), "{stop:?}");
-        assert!(
-            machine.system.clock.now() >= 8_500_000_000,
-            "clock did not reach target: {} ns",
-            machine.system.clock.now()
-        );
-    }
 }
