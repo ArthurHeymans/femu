@@ -881,22 +881,20 @@ impl Hpet {
         let now = self.counter();
         let legacy_rt = self.config & 2 != 0;
         for (i, t) in self.timers.iter_mut().enumerate() {
-            if !t.armed || (t.config & (1 << 2)) == 0 {
-                continue;
-            }
-            if now >= t.comparator {
-                let level = t.config & (1 << 1) != 0;
+            let level = t.config & (1 << 1) != 0;
+            let irq = if legacy_rt && i == 0 {
+                2
+            } else if legacy_rt && i == 1 {
+                8
+            } else {
+                ((t.config >> 9) & 0x1f) as u8
+            };
+            if t.armed && (t.config & (1 << 2)) != 0 && now >= t.comparator {
                 if level {
                     self.int_status |= 1 << i;
-                }
-                let irq = if legacy_rt && i == 0 {
-                    2
-                } else if legacy_rt && i == 1 {
-                    8
                 } else {
-                    ((t.config >> 9) & 0x1f) as u8
-                };
-                ioapic.raise(irq);
+                    ioapic.raise(irq);
+                }
                 let periodic = t.config & (1 << 3) != 0;
                 if periodic && t.period > 0 {
                     let next = t.comparator.wrapping_add(t.period);
@@ -908,6 +906,10 @@ impl Hpet {
                 } else {
                     t.armed = false;
                 }
+            }
+            if level {
+                let asserted = (self.int_status & (1 << i)) != 0 && (t.config & (1 << 2)) != 0;
+                ioapic.set_level(irq, asserted);
             }
         }
     }
@@ -2432,6 +2434,40 @@ mod tests {
     }
 
     #[test]
+    fn hpet_level_periodic_timer_deasserts_on_sts_clear() {
+        let clock = Clock::new();
+        let mut hpet = Hpet::new(clock.clone());
+        let mut ioapic = IoApic::default();
+
+        // Unmask IOAPIC pin 22 as level-triggered (bit 15) with vector 0x51.
+        ioapic.write(0x00, Width::B1, 0x10 + 22 * 2);
+        ioapic.write(0x10, Width::B4, 0x0000_8051);
+
+        // Configure Timer 0: IRQ 22, level-triggered (bit 1), periodic (bit 3),
+        // VAL_SET_CNF (bit 6), INT_ENB (bit 2).
+        let cfg = (22u64 << 9) | (1 << 6) | (1 << 3) | (1 << 2) | (1 << 1);
+        hpet.write(0x100, Width::B8, cfg);
+        hpet.write(0x108, Width::B8, 100);
+        hpet.write(0x108, Width::B8, 100);
+        hpet.write(0x10, Width::B8, 1);
+
+        clock.advance(10_000);
+        hpet.tick(&mut ioapic);
+        assert_eq!(ioapic.acknowledge(), Some(0x51));
+
+        // Clear HPET_STS bit 0 (W1C) before EOI: line must deassert (no storm).
+        hpet.write(0x20, Width::B8, 1);
+        hpet.tick(&mut ioapic);
+        ioapic.eoi(0x51);
+        assert!(!ioapic.pending());
+
+        // Next period fires cleanly.
+        clock.advance(10_000);
+        hpet.tick(&mut ioapic);
+        assert_eq!(ioapic.acknowledge(), Some(0x51));
+    }
+
+    #[test]
     fn fch_aoac_espi_and_cf9_behave_like_hardware() {
         let mut aoac = FchAcpiMmio::default();
         aoac.write(0x1e40, Width::B1, 0x08); // PWR_ON_DEV=1
@@ -2497,6 +2533,8 @@ mod tests {
             apob_dst: None,
             boot_slot: crate::psp_boot::PspBootSlot::Single,
             bios_dir_off: 0,
+            rom_page: 0,
+            efs_off: 0,
         };
         let mut phx = Phoenix::new(
             vec![0xff; 0x1000],

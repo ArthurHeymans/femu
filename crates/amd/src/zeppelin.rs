@@ -2787,6 +2787,8 @@ mod tests {
             apob_dst: None,
             boot_slot: crate::psp_boot::PspBootSlot::Single,
             bios_dir_off: 0,
+            rom_page: 0,
+            efs_off: 0,
         };
         let mut zp = Zeppelin::with_config(
             vec![0xff; 0x10_0000],
@@ -2881,6 +2883,8 @@ mod tests {
             apob_dst: None,
             boot_slot: crate::psp_boot::PspBootSlot::Single,
             bios_dir_off: 0,
+            rom_page: 0,
+            efs_off: 0,
         };
         let mut zp = Zeppelin::with_config(
             vec![0xff; 0x10_0000],
@@ -2945,6 +2949,8 @@ mod tests {
             apob_dst: None,
             boot_slot: crate::psp_boot::PspBootSlot::Single,
             bios_dir_off: 0,
+            rom_page: 0,
+            efs_off: 0,
         };
         let mut zp = Zeppelin::with_config(
             vec![0xff; 0x10_0000],

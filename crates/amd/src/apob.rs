@@ -107,6 +107,81 @@ pub fn build_apob_with_cores(
     out
 }
 
+/// Builds a synthetic SP3 (Rome or Milan) APOB image with:
+/// - Group 9 / Type 9 (`SYS_MEM_MAP`)
+/// - Group 3 / Type 3 (`APOB_CCD_LOGICAL_TO_PHYSICAL_MAP_TYPE`: 8 CCDs × 2 CCXs × N cores,
+///   N=4 on Rome / N=8 on Milan)
+/// - Group 9 / Type 0x13 (NPS info) and Type 0x14 (SLink/CXL region info)
+/// - Group 1 / Type 0x10 (APCB boot info)
+/// - Group 7 / Type 1 (general configuration info)
+pub fn build_sp3_apob(
+    generation: crate::psp_boot::Sp3Gen,
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(APOB_SIGNATURE);
+    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
+    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
+
+    // Group 9 / Type 9: System memory map
+    let entry_size = (0x40 + holes.len() * 0x18) as u32;
+    out.extend_from_slice(&GROUP_FABRIC.to_le_bytes());
+    out.extend_from_slice(&TYPE_SYS_MEM_MAP.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&entry_size.to_le_bytes());
+    out.extend_from_slice(&[0u8; APOB_ENTRY_HEADER_SIZE - 0x10]);
+
+    out.extend_from_slice(&top_of_system_memory.to_le_bytes());
+    out.extend_from_slice(&(holes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for hole in holes {
+        out.extend_from_slice(&hole.base.to_le_bytes());
+        out.extend_from_slice(&hole.size.to_le_bytes());
+        out.extend_from_slice(&(hole.kind as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    // Group 3 / Type 3: 8 CCDs × { id; 2 CCXs × { id; N cores × { id, thr[2] } } }
+    let per_ccx = match generation {
+        crate::psp_boot::Sp3Gen::Rome => 4usize,
+        crate::psp_boot::Sp3Gen::Milan => 8usize,
+    };
+    let core_count = cores.clamp(1, per_ccx);
+    let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + per_ccx * 3)));
+    for ccd in 0..8u8 {
+        let on = ccd == 0;
+        map.push(if on { 0 } else { 0xff });
+        // CCX 0
+        map.push(if on { 0 } else { 0xff });
+        for c in 0..per_ccx {
+            if on && c < core_count {
+                map.extend_from_slice(&[c as u8, 1, 0]);
+            } else {
+                map.extend_from_slice(&[0xff, 0, 0]);
+            }
+        }
+        // CCX 1 (absent)
+        map.push(0xff);
+        for _ in 0..per_ccx {
+            map.extend_from_slice(&[0xff, 0, 0]);
+        }
+    }
+    push_entry(&mut out, GROUP_CCX, 3, 0, &map);
+    // Group 9 / Type 0x13: NPS info (+0x30 RequestedNps=1, +0x31 ActualNps=1 -> 1 domain/socket).
+    push_entry(&mut out, GROUP_FABRIC, 0x13, 0, &[1, 1, 0, 0, 0, 0, 0, 0]);
+    // Group 9 / Type 0x14: SLink/CXL region info (none present).
+    push_zero_entry(&mut out, GROUP_FABRIC, 0x14, 0, 0x100);
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
+    push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
+
+    let total_size = out.len() as u32;
+    out[8..12].copy_from_slice(&total_size.to_le_bytes());
+    out
+}
+
 /// Builds a Zeppelin (Family 17h SP4/SP4r2) APOB image with the groups/types
 /// queried by `AmdMemAm4Pei`, `AmdFabricZpPei`, `AmdMemSmbiosV2Pei`,
 /// `AmdNbioSmuV9Dxe`, `AmdPspPeiV2/DxeV2`, and `fstart`.
