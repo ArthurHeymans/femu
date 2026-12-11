@@ -13,12 +13,16 @@ use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::{Access, Chipset, CpuModel, MsrSpec};
-use femu_pci::{Bdf, ConfigAddress, Header, Identity, PcieFunction};
+use femu_pci::{
+    Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PcieFunction,
+};
+use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fch::{FchUarts, PciIntr};
+use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::psp_boot::PspBootImage;
-use crate::smn::Smn;
+use crate::smn::{MpioTransferAsk, Smn};
 
 /// AMD Ryzen 9 8945HS (Phoenix / Hawk Point, Family 19h Model 75h Stepping 2).
 pub const SIGNATURE: u32 = 0x00a7_0f52;
@@ -116,7 +120,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     // Advanced power management (invariant TSC)
     ((0x8000_0007, 0), [0, 0, 0, 0x0000_6599]),
-    // Address sizes: 48-bit physical, 48-bit virtual; 1 core reported initially
+    // Address sizes: 48-bit physical, 48-bit virtual (NC/ApicIdSize patched per core count in System::cpuid)
     ((0x8000_0008, 0), [0x0000_3030, 0x3193_f257, 0x0000_4000, 0]),
     // SVM (0x8000_000a): revision 1, 32768 ASIDs, the 8945HS's features.
     // VMRUN isn't implemented; enabling SVM is (EFER.SVME, VM_HSAVE_PA).
@@ -126,7 +130,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     // IBS (0x8000_001b): the 8945HS's features (PPR 57019 IbsIdEax, 0BFFh).
     ((0x8000_001b, 0), [0x0000_0bff, 0, 0, 0]),
-    // Extended topology (0x8000_001e): 1 core / 1 thread per core in single-core emulation
+    // Extended topology (0x8000_001e): ExtendedApicId/CoreId patched per core in System::cpuid
     ((0x8000_001e, 0), [0, 0, 0, 0]),
     // SME/SEV (0x8000_001f): none active
     ((0x8000_001f, 0), [0, 0, 0, 0]),
@@ -205,14 +209,46 @@ fn msrs() -> Vec<MsrSpec> {
     msrs
 }
 
-/// AMD Ryzen 9 8945HS CPU model (1 core initially for clean sequential boot).
+/// Validated Phoenix core count (`1..=8`, 1 thread per core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreCount(usize);
+
+impl CoreCount {
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(count: usize) -> Option<Self> {
+        if count >= 1 && count <= 8 {
+            Some(Self(count))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for CoreCount {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+
+/// AMD Ryzen 9 8945HS CPU model (single-core default).
 pub fn ryzen_8945hs() -> CpuModel {
+    ryzen_8945hs_with_cores(CoreCount::ONE)
+}
+
+/// AMD Ryzen 9 8945HS CPU model with `cores` logical cores (`1..=8`).
+pub fn ryzen_8945hs_with_cores(cores: CoreCount) -> CpuModel {
     CpuModel {
         signature: SIGNATURE,
         cpuid,
         msrs: msrs(),
-        cores: 1,
+        cores: cores.get(),
         tsc_mhz: 4000,
+        smm_format: femu_pc::SmmFormat::Amd64,
     }
 }
 
@@ -554,11 +590,18 @@ struct FchSpi {
 
 impl FchSpi {
     fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
+        let len = flash.borrow().len();
         // On 32 MiB AMD platforms, ROM2 (0xff00_0000..) maps the top 16 MiB bank
         // so 3-byte SPI commands default to the top 16 MiB Extended Address bank.
-        let ext_addr = (flash.borrow().len() >> 24).saturating_sub(1) as u8;
+        let ext_addr = (len >> 24).saturating_sub(1) as u8;
+        let mut regs = [0u8; 0x100];
+        // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing
+        // (SPIx50 SPI_ROM_ADDR32_CTRL0 bit 0 = 1).
+        if len > 16 * 1024 * 1024 {
+            regs[0x50] = 0x01;
+        }
         Self {
-            regs: [0; 0x100],
+            regs,
             flash,
             wel: false,
             ext_addr,
@@ -630,8 +673,12 @@ impl FchSpi {
                 let force_4b = matches!(cmd, 0x13 | 0x0c);
                 let (addr, hdr) = self.addr_from_fifo(force_4b);
                 if tx >= hdr {
+                    // AMD SPI100 FIFO spans 0x80..0xc8 (72 bytes); stop before control regs.
                     for i in 0..rx {
-                        self.regs[0x80 + i] = flash[(addr + i) % len];
+                        let dst = 0x80 + tx + i;
+                        if dst < 0xc8 {
+                            self.regs[dst] = flash[(addr + i) % len];
+                        }
                     }
                 }
             }
@@ -917,38 +964,192 @@ impl Device for FchAcpiMmio {
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        self.0.name(offset)
+        let name = match offset {
+            0x200..0x300 => format!("fch_smi[{:#x}]", offset - 0x200),
+            0x304..0x308 => "fch_pmio[acpi_mmio_en]".into(),
+            0x360..0x362 => "fch_pmio[pm1_evt_blk]".into(),
+            0x362..0x364 => "fch_pmio[pm1_cnt_blk]".into(),
+            0x364..0x366 => "fch_pmio[pm_tmr_blk]".into(),
+            0x36a..0x36c => "fch_pmio[smi_cmd]".into(),
+            0x3c0..0x3c4 => "fch_pmio[s5_reset_status]".into(),
+            0x300..0x400 => format!("fch_pmio[{:#x}]", offset - 0x300),
+            0xd00..0xe00 => format!("fch_iomux[{}]", offset - 0xd00),
+            0xe00..0xf00 => format!("fch_misc[{:#x}]", offset - 0xe00),
+            0x1e40..0x1e80 if offset & 1 == 0 => {
+                format!("fch_aoac[dev{}_ctrl]", (offset - 0x1e40) / 2)
+            }
+            0x1e40..0x1e80 => format!("fch_aoac[dev{}_sts]", (offset - 0x1e40) / 2),
+            0x1e00..0x1f00 => format!("fch_aoac[{:#x}]", offset - 0x1e00),
+            _ => format!("fch_mmio[{offset:#x}]"),
+        };
+        Some(name)
     }
 }
 
-/// FCH eSPI controller MMIO at `0xfec2_0000` (4 KiB): clears `DNCMD_STATUS` on launch.
+/// eSPI slave configuration register space (general + four channels).
+///
+/// Per the eSPI specification, only Channel 0 (Peripheral) is enabled and ready
+/// out of reset; VW, OOB, and Flash channels start disabled until firmware
+/// enables them via `SET_CONFIGURATION`.
+struct EspiSlaveCfg {
+    /// General Capabilities (`0x0008`): Peripheral/VW/OOB/Flash supported, 66 MHz, Quad I/O.
+    general: u32,
+    /// Channel 0 Peripheral (`0x0010`).
+    peripheral: u32,
+    /// Channel 1 Virtual Wire (`0x0020`).
+    vw: u32,
+    /// Channel 2 OOB (`0x0030`).
+    oob: u32,
+    /// Channel 3 Flash (`0x0040`).
+    flash: u32,
+}
+
+impl Default for EspiSlaveCfg {
+    fn default() -> Self {
+        Self {
+            general: 0x0304_000f,
+            peripheral: 0x0000_0003,
+            vw: 0x0000_3f00,
+            oob: 0x0000_0000,
+            flash: 0x0000_0000,
+        }
+    }
+}
+
+impl EspiSlaveCfg {
+    fn read(&self, reg: u16) -> u32 {
+        match reg {
+            0x0008 => self.general,
+            0x0010 => self.peripheral,
+            0x0020 => self.vw,
+            0x0030 => self.oob,
+            0x0040 => self.flash,
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, reg: u16, mut value: u32) -> u32 {
+        // Enabling a channel (bit 0) makes it immediately ready (bit 1).
+        if matches!(reg, 0x0010 | 0x0020 | 0x0030 | 0x0040) && (value & 1) != 0 {
+            value |= 1 << 1;
+        }
+        match reg {
+            0x0008 => self.general = value,
+            0x0010 => self.peripheral = value,
+            0x0020 => self.vw = value,
+            0x0030 => self.oob = value,
+            0x0040 => self.flash = value,
+            _ => {}
+        }
+        value
+    }
+}
+
+/// FCH eSPI controller MMIO at `0xfec2_0000` (4 KiB).
+///
+/// Models downstream command framing (`DN_TXHDR_0..2`, `DN_TXDATA`,
+/// `SLAVE0_INT_STS`) using AMD FCH `DN_TXHDR_0[2:0]` command types
+/// (`0` = `SET_CONFIGURATION`, `1` = `GET_CONFIGURATION`, `2` = `IN_BAND_RESET`,
+/// `4` = `PERIPHERAL`, `5` = `VW`, `6` = `OOB`, `7` = `FLASH`).
 #[derive(Default)]
-struct FchEspiMmio(Latch<0x1000>);
+struct FchEspiMmio {
+    regs: Latch<0x1000>,
+    slave_cfg: EspiSlaveCfg,
+    trace_events: Vec<String>,
+}
+
+impl FchEspiMmio {
+    fn take_trace_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.trace_events)
+    }
+
+    fn execute_downstream(&mut self) {
+        let hdr0 = self.regs.read(0x00, Width::B4) as u32;
+        let hdr1 = self.regs.read(0x04, Width::B4) as u32;
+        let cmd_type = (hdr0 & 0x07) as u8;
+        let reg_addr = (((hdr0 >> 8) & 0xff) << 8 | ((hdr0 >> 16) & 0xff)) as u16;
+        match cmd_type {
+            // SET_CONFIGURATION
+            0x00 => {
+                let val = self.slave_cfg.write(reg_addr, hdr1);
+                self.trace_events
+                    .push(format!("eSPI SET_CFG reg={reg_addr:#06x} <= {val:#010x}"));
+            }
+            // GET_CONFIGURATION
+            0x01 => {
+                let val = self.slave_cfg.read(reg_addr);
+                self.regs.write(0x04, Width::B4, u64::from(val));
+                self.regs.write(0x0c, Width::B4, u64::from(val));
+                self.trace_events
+                    .push(format!("eSPI GET_CFG reg={reg_addr:#06x} => {val:#010x}"));
+            }
+            // IN_BAND_RESET
+            0x02 => {
+                self.slave_cfg = EspiSlaveCfg::default();
+                self.trace_events.push("eSPI IN_BAND_RESET".into());
+            }
+            0x04 => self.trace_events.push(format!(
+                "eSPI PERIPHERAL hdr0={hdr0:#010x} hdr1={hdr1:#010x}"
+            )),
+            0x05 => self
+                .trace_events
+                .push(format!("eSPI VW hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
+            0x06 => self
+                .trace_events
+                .push(format!("eSPI OOB hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
+            0x07 => self
+                .trace_events
+                .push(format!("eSPI FLASH hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
+            other => {
+                self.trace_events.push(format!(
+                    "eSPI cmd={other:#x} hdr0={hdr0:#010x} hdr1={hdr1:#010x}"
+                ));
+            }
+        }
+        // Clear DNCMD_STATUS (bit 3) and assert DNCMD_INT (bit 28) in SLAVE0_INT_STS.
+        self.regs
+            .write(0x00, Width::B4, u64::from(hdr0 & !(1 << 3)));
+        let sts = self.regs.read(0x70, Width::B4);
+        self.regs.write(0x70, Width::B4, sts | (1 << 28));
+    }
+}
 
 impl Device for FchEspiMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.read(offset, width)
+        self.regs.read(offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         if offset == 0x70 && width == Width::B4 {
             // ESPI_SLAVE0_INT_STS: write-1-to-clear.
-            let cur = self.0.read(0x70, Width::B4);
-            self.0.write(0x70, Width::B4, cur & !value);
+            let cur = self.regs.read(0x70, Width::B4);
+            self.regs.write(0x70, Width::B4, cur & !value);
             return;
         }
-        self.0.write(offset, width, value);
+        self.regs.write(offset, width, value);
         if offset == 0x00 && (value & (1 << 3)) != 0 {
-            // DN_TXHDR_0 bit 3 (DNCMD_STATUS): complete downstream command immediately.
-            let cur = self.0.read(0x00, Width::B4);
-            self.0.write(0x00, Width::B4, cur & !(1 << 3));
-            let sts = self.0.read(0x70, Width::B4);
-            self.0.write(0x70, Width::B4, sts | (1 << 28));
+            self.execute_downstream();
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        self.0.name(offset)
+        let name = match offset & !3 {
+            0x00 => "espi[dn_txhdr_0]".into(),
+            0x04 => "espi[dn_txhdr_1]".into(),
+            0x08 => "espi[dn_txhdr_2]".into(),
+            0x0c => "espi[dn_txdata]".into(),
+            0x30 => "espi[global_ctrl0]".into(),
+            0x34 => "espi[global_ctrl1]".into(),
+            0x40 => "espi[slave0_decode_en]".into(),
+            0x44 => "espi[slave0_io_base0]".into(),
+            0x48 => "espi[slave0_io_base1]".into(),
+            0x4c => "espi[slave0_io_size]".into(),
+            0x68 => "espi[slave0_config]".into(),
+            0x6c => "espi[slave0_int_en]".into(),
+            0x70 => "espi[slave0_int_sts]".into(),
+            _ => format!("espi[{offset:#x}]"),
+        };
+        Some(name)
     }
 }
 
@@ -1142,6 +1343,24 @@ impl Device for AmdIommu {
     }
 }
 
+fn psp_cmd_name(cmd: u8) -> &'static str {
+    match cmd {
+        0x02 => "SMM_INFO",
+        0x05 => "FTPM_QUERY",
+        0x06 => "BOOT_DONE",
+        0x14 => "HSTI_QUERY",
+        0x1b => "LOCK_DF_REG",
+        0x27 => "PSP_CAPS_QUERY",
+        0x36 => "GET_BOOTPARTITION",
+        0x38 => "LOAD_UCODE",
+        0x39 => "SET_RPMC_ADDRESS",
+        0x50 => "ARMOR_ENTER_SMM_MODE",
+        0x51 => "ARMOR_SPI_TRANSACTION",
+        0x6c => "SMM_LOCK",
+        _ => "UNKNOWN",
+    }
+}
+
 /// AMD Phoenix SoC chipset.
 pub struct Phoenix {
     pub ram: Ram,
@@ -1164,6 +1383,8 @@ pub struct Phoenix {
     /// The PIC's inputs, for FCH interrupts routed to it.
     isa_irqs: [Line; 16],
     pub uarts: FchUarts,
+    /// FCH GPIO controller (`AMD0030`) at `0xfed8_1500..0xfed8_1900` (256 pins).
+    pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
     pmio_port: FchPmioPort,
@@ -1191,6 +1412,8 @@ pub struct Phoenix {
     pub nvme: Option<Nvme>,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
     igpu: PcieFunction,
+    /// Internal Phoenix USB 3.x xHCI0 controller (`1022:15b9`) at `bus_a:00.3`.
+    pub xhci: XhciController,
     /// AMD IOMMU MMIO controller (`00:00.2`).
     iommu: AmdIommu,
     /// Backing wrapper for PSP BAR MMIO (forwarded to `host_bridge.smn` on access).
@@ -1266,6 +1489,24 @@ const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
 
 const DEFAULT_NVME_BRIDGE: Bdf = Bdf::new(0, 0x02, 5);
 
+/// Board-level configuration for [`Phoenix`].
+#[derive(Debug, Clone, Copy)]
+pub struct PhoenixConfig {
+    /// PCIe GPP Root Port BDF hosting the NVMe SSD (`00:02.5` on K11, `00:02.4` on Framework 16).
+    pub nvme_bridge: Bdf,
+    /// Number of logical CPU cores (`1..=8`).
+    pub cores: CoreCount,
+}
+
+impl Default for PhoenixConfig {
+    fn default() -> Self {
+        Self {
+            nvme_bridge: DEFAULT_NVME_BRIDGE,
+            cores: CoreCount::ONE,
+        }
+    }
+}
+
 impl Phoenix {
     pub fn new(
         flash_bytes: Vec<u8>,
@@ -1273,16 +1514,18 @@ impl Phoenix {
         clock: Clock,
         console: Box<dyn Write>,
     ) -> Self {
-        Self::with_nvme_bridge(flash_bytes, boot, clock, console, DEFAULT_NVME_BRIDGE)
+        Self::with_config(flash_bytes, boot, clock, console, PhoenixConfig::default())
     }
 
-    pub fn with_nvme_bridge(
+    pub fn with_config(
         flash_bytes: Vec<u8>,
         boot: PspBootImage,
         clock: Clock,
         console: Box<dyn Write>,
-        nvme_bridge: Bdf,
+        config: PhoenixConfig,
     ) -> Self {
+        let cores = config.cores.get();
+        let nvme_bridge = config.nvme_bridge;
         let mut ram = Ram::new(DEFAULT_TOM as usize);
 
         // 1. Copy decompressed BIOS entry 0x62 into RAM at reset_dst.
@@ -1300,7 +1543,7 @@ impl Phoenix {
                 size: 0x1_0000_0000 - DEFAULT_TOM,
                 kind: HoleType::Mmio,
             }];
-            let apob_bytes = apob::build_apob(DEFAULT_TOM, &holes);
+            let apob_bytes = apob::build_apob_with_cores(DEFAULT_TOM, &holes, cores);
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
@@ -1308,7 +1551,7 @@ impl Phoenix {
         let pit = Pit::new(clock.clone(), irq_lines[0].clone());
         let isa_irqs = irq_lines.clone();
         let pic = Pic::new(irq_lines);
-        let ioapic = IoApic::default();
+        let ioapic = IoApic::with_8bit_id();
         let cmos = Cmos::default();
         let uarts = FchUarts::new(console);
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
@@ -1346,9 +1589,10 @@ impl Phoenix {
             df0.write(0xd88, Width::B4, (0x13 << 16) | 0x3);
         }
         // Data Fabric F1 (00:18.1):
-        //   0x140..0x14c Core/Thread enable bitmask (bit 0 = Core 0 enabled).
+        //   0x140..0x14c Core/Thread enable bitmask (bits 0..cores enabled).
         if let Some(df1) = pci_functions.get_mut(&Bdf::new(0, 0x18, 1)) {
-            df1.write(0x140, Width::B4, 0x0000_0001);
+            let core_mask = (1u32 << cores) - 1;
+            df1.write(0x140, Width::B4, u64::from(core_mask));
         }
         // Data Fabric F7 (00:18.7): DRAM Hole (0x8000_0000) & DRAM Rule 0 (0..2 GiB).
         if let Some(df7) = pci_functions.get_mut(&Bdf::new(0, 0x18, 7)) {
@@ -1399,12 +1643,15 @@ impl Phoenix {
             device: 0x0000,
             revision: 0x00,
             class: 0x03_80_00,
-            header_type: 0x00,
+            header_type: 0x80,
         });
         igpu.header.set_mmio64_bar(0, 0x0100_0000, true);
         igpu.header.set_mmio64_bar(2, 0x0020_0000, true);
         igpu.header.set_unused_bar(4);
         igpu.header.set_mmio_bar(5, 0x0008_0000);
+
+        // Internal Phoenix USB 3.x xHCI0 controller (1022:15b9) on Internal Bus A (bus_a:00.3).
+        let xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
 
         // Pre-initialize FCH MMIO ACPI timer/power defaults.
         let mut fch_mmio = FchAcpiMmio::default();
@@ -1417,7 +1664,10 @@ impl Phoenix {
         fch_mmio.write(0x36a, Width::B2, 0x00b2);
 
         let shared_flash = Rc::new(RefCell::new(flash_bytes));
-        let smn = Rc::new(RefCell::new(Smn::new(Rc::clone(&shared_flash))));
+        let smn = Rc::new(RefCell::new(Smn::with_cores(
+            Rc::clone(&shared_flash),
+            cores,
+        )));
         let spi_mmio = FchSpi::new(Rc::clone(&shared_flash));
 
         Self {
@@ -1434,9 +1684,10 @@ impl Phoenix {
             pit,
             cmos,
             ioapic,
-            nbio_ioapic: IoApic::default(),
+            nbio_ioapic: IoApic::with_8bit_id(),
             isa_irqs,
             uarts,
+            gpio: AmdGpio::new(256),
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
             pmio_port: FchPmioPort::default(),
@@ -1458,6 +1709,7 @@ impl Phoenix {
             nvme_bridge,
             nvme: None,
             igpu,
+            xhci,
             iommu: AmdIommu::default(),
             psp_mmio_proxy: PspBarProxy { smn },
         }
@@ -1516,68 +1768,173 @@ impl Phoenix {
         (base != 0).then_some(base)
     }
 
+    fn xhci_bar0(&self) -> Option<u64> {
+        if self.xhci.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
+            return None;
+        }
+        let lo = u64::from(self.xhci.pci.header.bar[0].get() & !0xf);
+        let hi = u64::from(self.xhci.pci.header.bar[1].get());
+        let base = lo | (hi << 32);
+        (base != 0).then_some(base)
+    }
+
     fn process_psp_cmd(&mut self) {
+        const MBOX_PSP_INVALID_PARAMETER: u32 = 1;
         let pending = self.host_bridge.smn.borrow().pending_psp_cmd;
         let Some((cmd, buf)) = pending else {
             return;
         };
-        let mut status = 0u32;
-        match cmd {
-            // MBOX_BIOS_CMD_ARMOR_ENTER_SMM_MODE: report SPI flash size at buf+0x08.
-            0x50 => {
-                let flash_size = self.flash.len() as u32;
-                self.ram.write(buf + 4, Width::B4, 0);
-                self.ram.write(buf + 8, Width::B4, u64::from(flash_size));
-            }
-            // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: execute READ(1)/WRITE(2)/ERASE(3) against flash.
-            0x51 => {
-                let tx = self.ram.read(buf + 8, Width::B4) as u32;
-                let ptr = self.ram.read(buf + 12, Width::B8);
-                let off = self.ram.read(buf + 20, Width::B4) as usize;
-                let len = self.ram.read(buf + 24, Width::B4) as usize;
-                let mut flash = self.flash.0.borrow_mut();
-                let flash_len = flash.len();
-                match tx {
-                    1 => {
-                        // RA_READ
-                        for i in 0..len {
-                            let b = if off + i < flash_len {
-                                flash[off + i]
-                            } else {
-                                0xff
-                            };
-                            self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
-                        }
+        let ram_len = self.ram.len() as u64;
+        let valid_buf = buf != 0 && buf.saturating_add(8) <= ram_len;
+        let total_size = if valid_buf {
+            self.ram.read(buf, Width::B4) as u32
+        } else {
+            0
+        };
+        let mut status = if buf != 0 && !valid_buf {
+            MBOX_PSP_INVALID_PARAMETER
+        } else {
+            0
+        };
+        let detail = if status != 0 {
+            "bad_buf".into()
+        } else {
+            match cmd {
+                // MBOX_BIOS_CMD_SMM_INFO: log SMM/PSP region configuration from DRAM buffer.
+                0x02 => {
+                    if valid_buf && buf + 0x20 <= ram_len {
+                        let smm_base = self.ram.read(buf + 8, Width::B8);
+                        let smm_mask = self.ram.read(buf + 16, Width::B8);
+                        let psp_smm_data = self.ram.read(buf + 24, Width::B8);
+                        format!(
+                            "smm_base={smm_base:#x} smm_mask={smm_mask:#x} psp_smm_data={psp_smm_data:#x}"
+                        )
+                    } else {
+                        String::new()
                     }
-                    2 => {
-                        // RA_WRITE
-                        for i in 0..len {
-                            if off + i < flash_len {
-                                flash[off + i] = self.ram.read(ptr + i as u64, Width::B1) as u8;
+                }
+                // MBOX_BIOS_CMD_FTPM_QUERY / BOOT_DONE / LOCK_DF_REG / SMM_LOCK
+                0x05 | 0x06 | 0x1b | 0x6c => String::new(),
+                // MBOX_BIOS_CMD_HSTI_QUERY
+                0x14 => {
+                    if valid_buf && buf + 12 <= ram_len {
+                        self.ram.write(buf + 8, Width::B4, 0);
+                    }
+                    "hsti=0".into()
+                }
+                // MBOX_BIOS_CMD_PSP_CAPS_QUERY: K11 donor AmdPspFtpmPei checks bit 0
+                // of buf+8 (NVRAM healthy) before scheduling AmiPspNvramDxe clear + reset.
+                0x27 => {
+                    if valid_buf && buf + 12 <= ram_len {
+                        self.ram.write(buf + 8, Width::B4, 1);
+                    }
+                    "caps=0x1".into()
+                }
+                // MBOX_BIOS_CMD_GET_BOOTPARTITION
+                0x36 => {
+                    if valid_buf && buf + 12 <= ram_len {
+                        self.ram.write(buf + 8, Width::B4, 0);
+                    }
+                    "partition=0".into()
+                }
+                // MBOX_BIOS_CMD_ARMOR_ENTER_SMM_MODE: report SPI flash size at buf+0x08.
+                0x50 => {
+                    let flash_size = self.flash.len() as u32;
+                    if valid_buf && buf + 12 <= ram_len {
+                        self.ram.write(buf + 8, Width::B4, u64::from(flash_size));
+                    }
+                    format!("flash_size={flash_size:#x}")
+                }
+                // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: execute READ(1)/WRITE(2)/ERASE(3) against flash.
+                0x51 => {
+                    if !valid_buf || buf.saturating_add(28) > ram_len {
+                        status = MBOX_PSP_INVALID_PARAMETER;
+                        "bad_armor_buf".into()
+                    } else {
+                        let tx = self.ram.read(buf + 8, Width::B4) as u32;
+                        let ptr = self.ram.read(buf + 12, Width::B8);
+                        let off = self.ram.read(buf + 20, Width::B4) as usize;
+                        let len = self.ram.read(buf + 24, Width::B4) as usize;
+                        let mut flash = self.flash.0.borrow_mut();
+                        let flash_len = flash.len();
+                        let op = match tx {
+                            1 => {
+                                for i in 0..len {
+                                    let b = if off + i < flash_len {
+                                        flash[off + i]
+                                    } else {
+                                        0xff
+                                    };
+                                    self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
+                                }
+                                "READ"
+                            }
+                            2 => {
+                                for i in 0..len {
+                                    if off + i < flash_len {
+                                        flash[off + i] =
+                                            self.ram.read(ptr + i as u64, Width::B1) as u8;
+                                    }
+                                }
+                                "WRITE"
+                            }
+                            3 => {
+                                let end = (off + len).min(flash_len);
+                                if off < end {
+                                    flash[off..end].fill(0xff);
+                                }
+                                "ERASE"
+                            }
+                            _ => {
+                                status = MBOX_PSP_INVALID_PARAMETER;
+                                "INVALID"
+                            }
+                        };
+                        format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
+                    }
+                }
+                _ => {
+                    if valid_buf && total_size >= 12 {
+                        let words = ((total_size.saturating_sub(8) / 4).min(4)) as u64;
+                        let mut preview = Vec::with_capacity(words as usize);
+                        for i in 0..words {
+                            if buf + 8 + i * 4 + 4 <= ram_len {
+                                preview.push(format!(
+                                    "{:#x}",
+                                    self.ram.read(buf + 8 + i * 4, Width::B4) as u32
+                                ));
                             }
                         }
-                    }
-                    3 => {
-                        // RA_ERASE
-                        let end = (off + len).min(flash_len);
-                        if off < end {
-                            flash[off..end].fill(0xff);
+                        if preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!("data=[{}]", preview.join(", "))
                         }
+                    } else {
+                        String::new()
                     }
-                    _ => status = 1,
                 }
-                self.ram.write(buf + 4, Width::B4, u64::from(status));
             }
-            _ => {}
+        };
+        if valid_buf {
+            self.ram.write(buf + 4, Width::B4, u64::from(status));
         }
-        self.host_bridge
-            .smn
-            .borrow_mut()
-            .complete_psp_cmd(status as u16);
+        let name = psp_cmd_name(cmd);
+        let sep = if detail.is_empty() { "" } else { " " };
+        let event = format!(
+            "PSP cmd={cmd:#04x}({name}) buf={buf:#x} size={total_size:#x} => status={status:#x}{sep}{detail}"
+        );
+        let mut smn = self.host_bridge.smn.borrow_mut();
+        smn.push_trace(event);
+        smn.complete_psp_cmd(status as u16);
     }
 
     fn pci_device(&mut self, bdf: Bdf, offset: u64) -> Option<Hit<'_>> {
         if bdf == Bdf::new(0, 0, 0) {
+            self.host_bridge
+                .smn
+                .borrow_mut()
+                .sync_nbio_ioapic_id(self.nbio_ioapic.id());
             return Some(Hit::new(&mut self.host_bridge, offset, "pci 00:00.0"));
         }
         // AMD DF4 Fabric Indirect Config Access Data (FICAD0..3 at 00:18.4 0xa0..0xc0),
@@ -1596,13 +1953,17 @@ impl Phoenix {
             let target = self.pci_functions.get_mut(&Bdf::new(0, 0x18, func))?;
             return Some(Hit::new(target, reg, "df_ficad"));
         }
-        if bdf.bus != 0 && bdf.device == 0 && bdf.function == 0 {
-            if self.nvme_bus() == Some(bdf.bus) {
+        if bdf.bus != 0 && bdf.device == 0 {
+            if bdf.function == 0 && self.nvme_bus() == Some(bdf.bus) {
                 let nvme = self.nvme.as_mut()?;
                 return Some(Hit::new(&mut nvme.pci, offset, "nvme_pci"));
             }
             if self.internal_bus_a() == Some(bdf.bus) {
-                return Some(Hit::new(&mut self.igpu, offset, "igpu_pci"));
+                match bdf.function {
+                    0 => return Some(Hit::new(&mut self.igpu, offset, "igpu_pci")),
+                    3 => return Some(Hit::new(&mut self.xhci.pci, offset, "xhci_pci")),
+                    _ => {}
+                }
             }
         }
         let func = self.pci_functions.get_mut(&bdf)?;
@@ -1627,6 +1988,34 @@ impl Phoenix {
         }
         None
     }
+}
+
+/// Decodes and formats the ASK descriptors (`0x34` bytes each) submitted via
+/// MPIO `TRANSFER_ASK` (`0x07`) for trace logging.
+fn mpio_trace_transfer_ask(ram: &mut Ram, xfer: MpioTransferAsk) -> Vec<String> {
+    const ASK: u64 = 0x34;
+    let ram_len = ram.len() as u64;
+    let count = xfer.count.min(32);
+    let mut lines = Vec::new();
+    for i in 0..u64::from(count) {
+        let ask = xfer.buffer.saturating_add(i * ASK);
+        if ask.saturating_add(ASK) > ram_len {
+            lines.push(format!("MPIO ASK[{i}] out-of-range addr={ask:#x}"));
+            break;
+        }
+        let dw0 = ram.read(ask, Width::B4) as u32;
+        let dw2 = ram.read(ask + 8, Width::B4) as u32;
+        let dw3 = ram.read(ask + 12, Width::B4) as u32;
+        let start_lane = dw0 & 0xff;
+        let end_lane = (dw0 >> 8) & 0xff;
+        let engine_type = (dw0 >> 16) & 0xff;
+        let dev = (dw2 >> 3) & 0x1f;
+        let fun = dw2 & 0x07;
+        lines.push(format!(
+            "MPIO ASK[{i}] start={start_lane} end={end_lane} type={engine_type:#x} bdf=00:{dev:02x}.{fun} attr={dw3:#x}"
+        ));
+    }
+    lines
 }
 
 /// The MPIO firmware's GET_ASK: every ASK (13 dwords) gets its state for
@@ -1689,9 +2078,13 @@ impl Chipset for Phoenix {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
         }
         // NBIO IOAPIC
-        if let Some(base) = self.host_bridge.smn.borrow().ioapic_bar_base()
+        let nbio_base = self.host_bridge.smn.borrow().ioapic_bar_base();
+        if let Some(base) = nbio_base
             && (base..base + 0x100).contains(&addr)
         {
+            if let Some(id) = self.host_bridge.smn.borrow_mut().take_nbio_ioapic_id() {
+                self.nbio_ioapic.set_id(id);
+            }
             return Some(Hit::new(&mut self.nbio_ioapic, addr - base, "nbio_ioapic"));
         }
         // FCH SPI MMIO
@@ -1726,6 +2119,10 @@ impl Chipset for Phoenix {
         // FCH ACPI MMIO PM Timer at 0xfed8_0808
         if (0xfed8_0808..0xfed8_080c).contains(&addr) {
             return Some(Hit::new(&mut self.pm_tmr, addr - 0xfed8_0808, "fch_pm_tmr"));
+        }
+        // FCH GPIO (AMD0030) at 0xfed8_1500..0xfed8_1900 (256 pins)
+        if (0xfed8_1500..0xfed8_1500 + AMD_GPIO_MMIO_LEN).contains(&addr) {
+            return Some(Hit::new(&mut self.gpio, addr - 0xfed8_1500, "fch_gpio"));
         }
         // FCH ACPI MMIO
         if (0xfed8_0000..0xfed8_2000).contains(&addr) {
@@ -1763,6 +2160,13 @@ impl Chipset for Phoenix {
                 .nvme
                 .as_mut()
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
+        }
+        // Internal Phoenix xHCI0 controller BAR0 MMIO (64 KiB)
+        if let Some(bar0) = self.xhci_bar0()
+            && addr >= bar0
+            && addr < bar0 + XHCI_MMIO_LEN
+        {
+            return Some(Hit::new(&mut self.xhci, addr - bar0, "xhci"));
         }
         // Top-16 MiB SPI ROM2 window
         if let Some(off) = self.flash_offset(addr) {
@@ -1867,6 +2271,14 @@ impl Chipset for Phoenix {
         self.hpet.tick(&mut self.ioapic);
         self.pci_intr
             .deliver_uarts(&self.uarts, &mut self.ioapic, &self.isa_irqs);
+        let transfer_ask = self.host_bridge.smn.borrow_mut().take_mpio_transfer_ask();
+        if let Some(xfer) = transfer_ask {
+            let lines = mpio_trace_transfer_ask(&mut self.ram, xfer);
+            let mut smn = self.host_bridge.smn.borrow_mut();
+            for line in lines {
+                smn.push_trace(line);
+            }
+        }
         let get_ask = self.host_bridge.smn.borrow_mut().take_mpio_get_ask();
         if let Some(get_ask) = get_ask {
             mpio_get_ask(&mut self.ram, get_ask);
@@ -1884,6 +2296,25 @@ impl Chipset for Phoenix {
             };
             nvme.process_dma(&mut self.ram, &xlat);
         }
+        if self.xhci_bar0().is_some() {
+            let xhci_bme = self.xhci.pci.header.command.get() & CMD_BUS_MASTER != 0;
+            self.xhci.set_dma_bme_enabled(xhci_bme);
+            self.xhci.process(&mut self.ram);
+        }
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        self.xhci.next_event_ns()
+    }
+
+    fn take_trace_events(&mut self) -> Vec<String> {
+        let mut events = self.host_bridge.smn.borrow_mut().take_trace_events();
+        events.extend(self.espi_mmio.take_trace_events());
+        events
+    }
+
+    fn take_released_cores(&mut self) -> u64 {
+        self.host_bridge.smn.borrow_mut().take_released_cores()
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -1960,6 +2391,42 @@ mod tests {
         spi.write(0x48, Width::B1, 3);
         spi.write(0x47, Width::B1, 1 << 7);
         assert_eq!(backing.borrow()[0x0100_2000], 0xff);
+
+        // 32 MiB flash advertises SPI_ROM_ADDR32_CTRL0 (0x50 bit 0).
+        assert_eq!(spi.read(0x50, Width::B1) & 1, 1);
+
+        // EN4B (0xb7) + 4-byte Page Program (0x02) in lower half + 4-byte READ (0x03)
+        // returns RX bytes at FIFO offset 0x80 + tx.
+        spi.write(0x45, Width::B1, 0xb7);
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x4b, Width::B1, 0);
+        spi.write(0x47, Width::B1, 1 << 7);
+
+        spi.write(0x45, Width::B1, 0x06);
+        spi.write(0x47, Width::B1, 1 << 7);
+
+        spi.write(0x45, Width::B1, 0x02);
+        spi.write(0x80, Width::B1, 0x00);
+        spi.write(0x81, Width::B1, 0x48);
+        spi.write(0x82, Width::B1, 0x50);
+        spi.write(0x83, Width::B1, 0x00);
+        spi.write(0x84, Width::B1, 0x41);
+        spi.write(0x85, Width::B1, 0x50);
+        spi.write(0x48, Width::B1, 6);
+        spi.write(0x4b, Width::B1, 0);
+        spi.write(0x47, Width::B1, 1 << 7);
+        assert_eq!(&backing.borrow()[0x0048_5000..0x0048_5002], &[0x41, 0x50]);
+
+        spi.write(0x45, Width::B1, 0x03);
+        spi.write(0x80, Width::B1, 0x00);
+        spi.write(0x81, Width::B1, 0x48);
+        spi.write(0x82, Width::B1, 0x50);
+        spi.write(0x83, Width::B1, 0x00);
+        spi.write(0x48, Width::B1, 4);
+        spi.write(0x4b, Width::B1, 2);
+        spi.write(0x47, Width::B1, 1 << 7);
+        assert_eq!(spi.read(0x84, Width::B1), 0x41);
+        assert_eq!(spi.read(0x85, Width::B1), 0x50);
     }
 
     #[test]
@@ -2045,14 +2512,115 @@ mod tests {
         assert_eq!(aoac.read(0x1e41, Width::B1), 0x00);
 
         let mut espi = FchEspiMmio::default();
-        espi.write(0x00, Width::B4, 0x08 | 0x01); // DNCMD_STATUS bit 3 auto-clears
-        assert_eq!(espi.read(0x00, Width::B4), 0x01);
+        // GET_CONFIGURATION (cmd=1) for General Capabilities (0x0008):
+        espi.write(0x00, Width::B4, (0x08 << 16) | 0x08 | 0x01);
+        assert_eq!(espi.read(0x00, Width::B4) & 0x08, 0);
+        assert_eq!(espi.read(0x04, Width::B4), 0x0304_000f);
+        assert_ne!(espi.read(0x70, Width::B4) & (1 << 28), 0);
+
+        // Out of reset: Peripheral (0x0010) is enabled+ready (0x3), VW (0x0020) is disabled.
+        espi.write(0x00, Width::B4, (0x10 << 16) | 0x08 | 0x01);
+        assert_eq!(espi.read(0x04, Width::B4), 0x0000_0003);
+        espi.write(0x00, Width::B4, (0x20 << 16) | 0x08 | 0x01);
+        assert_eq!(espi.read(0x04, Width::B4) & 0x3, 0);
+
+        // SET_CONFIGURATION (cmd=0) enables VW (0x0020) -> ready bit (bit 1) asserts.
+        espi.write(0x04, Width::B4, 0x0000_3f01);
+        espi.write(0x00, Width::B4, (0x20 << 16) | 0x08);
+        espi.write(0x00, Width::B4, (0x20 << 16) | 0x08 | 0x01);
+        assert_eq!(espi.read(0x04, Width::B4), 0x0000_3f03);
+
+        // IN_BAND_RESET (cmd=2) disables VW again while keeping Peripheral enabled.
+        espi.write(0x00, Width::B4, 0x08 | 0x02);
+        espi.write(0x00, Width::B4, (0x20 << 16) | 0x08 | 0x01);
+        assert_eq!(espi.read(0x04, Width::B4) & 0x3, 0);
 
         let mut cf9 = Cf9Reset::default();
         cf9.write(0, Width::B4, 0x06); // dword write must not trigger reset
         assert!(!cf9.triggered);
         cf9.write(0, Width::B1, 0x06); // byte write with SYS_RST|RST_CPU triggers reset
         assert!(cf9.triggered);
+    }
+
+    #[test]
+    fn apob_encodes_configured_core_count() {
+        let bytes = apob::build_apob_with_cores(DEFAULT_TOM, &[], 4);
+        // Header (0x10) + Group 9 Type 9 (0x40 with 0 holes) + Group 3 Type 3 header (0x30).
+        let ccx_data = &bytes[0x10 + 0x40 + 0x30..];
+        assert_eq!(ccx_data[0], 0); // CCD 0
+        assert_eq!(ccx_data[1], 0); // Complex 0
+        for core in 0..4 {
+            assert_eq!(
+                &ccx_data[2 + core * 3..2 + (core + 1) * 3],
+                &[core as u8, 1, 0]
+            );
+        }
+        assert_eq!(ccx_data[2 + 4 * 3], 0xff); // Core 4 absent
+    }
+
+    #[test]
+    fn psp_rejects_bad_buffer_and_nbio_ioapic_id_syncs_both_ways() {
+        let boot = PspBootImage {
+            reset_image: Vec::new(),
+            reset_dst: 0x0100_0000,
+            reset_cs_base: 0x0100_0000,
+            bl2_ram_addr: 0x0100_1000,
+            bl2_bytes: Vec::new(),
+            apob_dst: None,
+        };
+        let mut phx = Phoenix::new(
+            vec![0xff; 0x1000],
+            boot,
+            Clock::new(),
+            Box::new(std::io::sink()),
+        );
+
+        // PSP ARMOR_SPI_TRANSACTION (0x51) with buf=0 must return status=1 (invalid parameter).
+        phx.host_bridge.smn.borrow_mut().write(0x0381_0574, 0);
+        phx.host_bridge.smn.borrow_mut().write(0x0381_0578, 0);
+        phx.host_bridge
+            .smn
+            .borrow_mut()
+            .write(0x0381_0570, 0x0051_0000);
+        phx.tick();
+        assert_eq!(
+            phx.host_bridge.smn.borrow_mut().read(0x0381_0570) & 0xffff,
+            1
+        );
+
+        // Enable NBIO IOAPIC BAR at 0xfec0_1000 and verify SMN <-> MMIO ID sync.
+        phx.host_bridge
+            .smn
+            .borrow_mut()
+            .write(0x13b1_02f0, 0xfec0_1001);
+        phx.host_bridge
+            .smn
+            .borrow_mut()
+            .write(0x0280_1000, 0x2200_0000);
+        {
+            let hit = phx.memory(0xfec0_1000, Access::default()).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0); // index 0 = IOAPIC_ID
+        }
+        let mmio_id = {
+            let hit = phx.memory(0xfec0_1010, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(mmio_id, 0x2200_0000);
+
+        // Writing a new ID via MMIO is reflected when read back through SMN 0x0280_1000.
+        {
+            let hit = phx.memory(0xfec0_1010, Access::default()).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0x2300_0000);
+        }
+        {
+            let hit = phx.pci_device(Bdf::new(0, 0, 0), 0xb8).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0x0280_1000);
+        }
+        let smn_id = {
+            let hit = phx.pci_device(Bdf::new(0, 0, 0), 0xbc).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(smn_id, 0x2300_0000);
     }
 
     #[test]
