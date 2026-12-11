@@ -3,6 +3,7 @@
 mod fw16;
 mod k11;
 mod linux;
+mod mj11;
 mod thinkpad;
 mod x220;
 mod x60;
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use femu_amd::phoenix::CoreCount;
+use femu_amd::psp_boot::PspBootSlot;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
@@ -33,16 +35,16 @@ usage: femu [options] <flash image>
 The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
-  --machine <x60|x61|x220|k11|fw16>  machine to emulate (default x60)
-  --cores <n>              CPU core count on AMD Phoenix boards (1..=8, default 1)
+  --machine <x60|x61|x220|k11|fw16|mj11>  machine to emulate (default x60)
+  --cores <n>              CPU core count on AMD boards (1..=8, default 1)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
-  --disk <file>            attach a raw disk image as primary ATA master (HDD0);
-                           writes stay in memory and are not written back
+  --disk <file>            attach a raw disk image (ATA HDD0 on Intel, NVMe on
+                           AMD boards); writes stay in memory
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
   --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
@@ -50,6 +52,10 @@ options:
   --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
   --initrd <file>          attach an initramfs image for --kernel
   --cmdline <string>       kernel command line for --kernel
+  --pxe <file>             serve <file> over in-process DHCP+ARP+TFTP (mj11)
+  --boot-slot <a|b>        select preferred AMD PSP A/B firmware slot (mj11)
+  --spi-lock               start SPI100 write-protected (mj11, approx LockSpi)
+  --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11)
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -61,6 +67,7 @@ enum Board {
     X220,
     K11,
     Fw16,
+    Mj11,
 }
 
 struct Options {
@@ -90,6 +97,14 @@ struct Options {
     nic: Option<(MacFamily, Option<u16>)>,
     /// Link speed/state for `--nic`.
     nic_link: LinkMode,
+    /// Optional PXE bootfile served over in-process DHCP+ARP+TFTP (`--pxe <file>`).
+    pxe: Option<PathBuf>,
+    /// Optional preferred AMD PSP A/B slot (`--boot-slot <a|b>`).
+    boot_slot: Option<PspBootSlot>,
+    /// Start SPI100 in write-protected / ROM-Armor locked state (`--spi-lock`).
+    spi_lock: bool,
+    /// Optional SPI100 write-protected flash byte ranges (`--spi-protect <start>+<len>`).
+    spi_protect: Vec<(String, std::ops::Range<u32>)>,
 }
 
 fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
@@ -193,6 +208,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut nic_arg: Option<String> = None;
     let mut nic_ulp = false;
     let mut nic_link = LinkMode::Speed1000Full;
+    let mut pxe = None;
+    let mut boot_slot = None;
+    let mut spi_lock = false;
+    let mut spi_protect = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -203,9 +222,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     "x220" => Board::X220,
                     "k11" => Board::K11,
                     "fw16" => Board::Fw16,
+                    "mj11" => Board::Mj11,
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, or fw16)"
+                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, or mj11)"
                         ));
                     }
                 };
@@ -234,6 +254,35 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--nic" => nic_arg = Some(value()?),
             "--nic-ulp" => nic_ulp = true,
             "--nic-link" => nic_link = parse_nic_link(&value()?)?,
+            "--pxe" => pxe = Some(PathBuf::from(value()?)),
+            "--boot-slot" => {
+                boot_slot = Some(match value()?.as_str() {
+                    "a" | "A" => PspBootSlot::SlotA,
+                    "b" | "B" => PspBootSlot::SlotB,
+                    other => return Err(format!("unknown --boot-slot {other} (expected a or b)")),
+                });
+            }
+            "--spi-lock" => spi_lock = true,
+            "--spi-protect" => {
+                let raw = value()?;
+                let (s, l) = raw
+                    .split_once('+')
+                    .ok_or("--spi-protect takes <hex_start>+<hex_len>")?;
+                fn strip_hex(v: &str) -> &str {
+                    v.strip_prefix("0x")
+                        .or_else(|| v.strip_prefix("0X"))
+                        .unwrap_or(v)
+                }
+                let start = u32::from_str_radix(strip_hex(s), 16)
+                    .map_err(|e| format!("--spi-protect {raw}: {e}"))?;
+                let len = u32::from_str_radix(strip_hex(l), 16)
+                    .map_err(|e| format!("--spi-protect {raw}: {e}"))?;
+                if len == 0 {
+                    return Err(format!("--spi-protect {raw}: length must be non-zero"));
+                }
+                let idx = spi_protect.len();
+                spi_protect.push((format!("range{idx}"), start..start.saturating_add(len)));
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -241,6 +290,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     if image.is_none() && kernel.is_none() {
         return Err("no image or --kernel given".into());
+    }
+    if !matches!(board, Board::Mj11)
+        && (pxe.is_some() || boot_slot.is_some() || spi_lock || !spi_protect.is_empty())
+    {
+        return Err(
+            "options --pxe/--boot-slot/--spi-lock/--spi-protect are only supported on --machine mj11"
+                .into(),
+        );
     }
     let nic = match nic_arg {
         Some(ref s) => Some(parse_nic(s, nic_ulp)?),
@@ -266,6 +323,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         keys,
         nic,
         nic_link,
+        pxe,
+        boot_slot,
+        spi_lock,
+        spi_protect,
     })
 }
 
@@ -589,6 +650,161 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         let xhci_violations = machine.system.chipset.xhci.take_violations();
                         for v in &xhci_violations {
                             eprintln!("xhci violation: {v}");
+                        }
+                        trace = Some(std::mem::replace(
+                            &mut machine.system.trace,
+                            Trace::discard(),
+                        ));
+                        disk_data = machine.system.chipset.nvme_disk_bytes();
+                        current_cmos = Some(*machine.system.chipset.cmos.dump());
+                        if boot_num < MAX_RESETS && machine.system.chipset.take_reset() {
+                            next_flash = Some(machine.system.chipset.flash_bytes());
+                        }
+                        Ok(())
+                    },
+                )?;
+                remaining = remaining.saturating_sub(ran);
+                if let Some(updated) = next_flash
+                    && remaining > 0
+                {
+                    eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
+                    current_flash = updated;
+                    continue;
+                }
+                if let (Some(path), Some(cmos)) = (&options.save_cmos, &current_cmos) {
+                    std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                break;
+            }
+            Ok(())
+        }
+        Board::Mj11 => {
+            if options.kernel.is_some()
+                || options.initrd.is_some()
+                || !options.spd.is_empty()
+                || !options.keys.is_empty()
+                || options.routes
+            {
+                return Err(
+                    "options --kernel/--initrd/--spd/--key/--routes are not supported on AMD MJ11"
+                        .into(),
+                );
+            }
+            let mut disk_data = match &options.disk {
+                Some(path) => {
+                    Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+                }
+                None => None,
+            };
+            let mut current_flash = flash;
+            let mut current_cmos: Option<[u8; 256]> = match &options.cmos {
+                Some(path) => {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let arr: [u8; 256] = bytes.try_into().map_err(|v: Vec<u8>| {
+                        format!(
+                            "{}: CMOS image must be 256 bytes, got {}",
+                            path.display(),
+                            v.len()
+                        )
+                    })?;
+                    Some(arr)
+                }
+                None => None,
+            };
+            let pxe_payload = match &options.pxe {
+                Some(path) => {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("bootx64.efi")
+                        .to_string();
+                    Some((name, bytes))
+                }
+                None => None,
+            };
+            let mj11_opts = mj11::Mj11Options {
+                cores: options.cores,
+                slot: options.boot_slot,
+                spi_locked: options.spi_lock,
+                spi_protected_ranges: options.spi_protect.clone(),
+                nic: options.nic,
+                nic_link: options.nic_link,
+                pxe_payload,
+            };
+            const MAX_RESETS: u32 = 4;
+            let mut remaining = options.max_instructions;
+            let mut trace = Some(trace);
+            for boot_num in 0..=MAX_RESETS {
+                let clock = Clock::new();
+                let mut chipset = mj11::chipset(
+                    current_flash,
+                    clock.clone(),
+                    Box::new(io::stderr()),
+                    &mj11_opts,
+                )?;
+                if let Some(cmos) = &current_cmos {
+                    chipset.cmos.load(cmos);
+                }
+                if let Some(data) = disk_data.take() {
+                    chipset.attach_nvme(data);
+                }
+                let reset_cs_base = chipset.boot.reset_cs_base;
+                let mut machine = Machine::new(
+                    chipset,
+                    femu_amd::zeppelin::epyc_3151_with_cores(options.cores),
+                    clock,
+                    trace.take().unwrap_or_else(Trace::discard),
+                );
+                machine.set_reset_cs_base(reset_cs_base);
+
+                let mut next_flash = None;
+                let mut ran = 0u64;
+                run_loop(
+                    machine,
+                    remaining,
+                    options.instructions,
+                    &options.dumps,
+                    |m| boot_num < MAX_RESETS && m.system.chipset.reset_pending(),
+                    |machine| {
+                        ran = machine.system.instructions;
+                        let spi_stats = machine.system.chipset.spi.stats();
+                        eprintln!(
+                            "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, locked={})",
+                            spi_stats.commands,
+                            spi_stats.reads,
+                            spi_stats.programs,
+                            spi_stats.erases_4k,
+                            spi_stats.erases_64k,
+                            spi_stats.illegal_accesses,
+                            machine.system.chipset.spi.is_write_protected(),
+                        );
+                        for v in machine.system.chipset.spi.take_violations() {
+                            eprintln!("spi100 violation: {v}");
+                        }
+                        if let Some(nic) = &mut machine.system.chipset.nic1 {
+                            eprintln!(
+                                "nic1: {} tx, {} rx, {} resets",
+                                nic.tx_frames(),
+                                nic.rx_frames(),
+                                nic.resets(),
+                            );
+                            for v in nic.take_violations() {
+                                eprintln!("nic1 violation: {v}");
+                            }
+                        }
+                        if let Some(nvme) = &machine.system.chipset.nvme {
+                            eprintln!(
+                                "nvme: {} reads, {} writes ({} dma violations)",
+                                nvme.reads,
+                                nvme.writes,
+                                nvme.dma_violations().len()
+                            );
+                        }
+                        for v in machine.system.chipset.gpio.take_violations() {
+                            eprintln!("gpio violation: {v}");
                         }
                         trace = Some(std::mem::replace(
                             &mut machine.system.trace,

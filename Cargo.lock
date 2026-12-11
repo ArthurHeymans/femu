@@ -63,6 +63,7 @@ dependencies = [
  "femu-pc",
  "femu-pci",
  "femu-smbus",
+ "femu-spi",
  "femu-x86",
 ]
 
@@ -80,8 +81,11 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-derive",
+ "femu-i2c",
+ "femu-net",
  "femu-pc",
  "femu-pci",
+ "femu-spi",
  "femu-usb",
  "miniz_oxide",
  "tock-registers",

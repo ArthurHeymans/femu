@@ -12,6 +12,7 @@ const APOB_ENTRY_HEADER_SIZE: usize = 0x30;
 pub const GROUP_MEMORY: u32 = 1;
 pub const GROUP_CCX: u32 = 3;
 pub const GROUP_GENERAL: u32 = 7;
+pub const GROUP_SMBIOS: u32 = 8;
 pub const GROUP_FABRIC: u32 = 9;
 
 pub const TYPE_SYS_MEM_MAP: u32 = 9;
@@ -100,6 +101,55 @@ pub fn build_apob_with_cores(
     push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
     // Entry: Group 7 (GENERAL), Type 1 (APOB_GEN_CONFIGURATION_INFO_TYPE), Instance 0.
     push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
+
+    let total_size = out.len() as u32;
+    out[8..12].copy_from_slice(&total_size.to_le_bytes());
+    out
+}
+
+/// Builds a Zeppelin (Family 17h SP4/SP4r2) APOB image with the groups/types
+/// queried by `AmdMemAm4Pei`, `AmdFabricZpPei`, `AmdMemSmbiosV2Pei`,
+/// `AmdNbioSmuV9Dxe`, `AmdPspPeiV2/DxeV2`, and `fstart`.
+pub fn build_zeppelin_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(APOB_SIGNATURE);
+    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
+    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
+
+    // Group 9 / Type 9 (Instance 0): System memory map.
+    let mut mem_map = Vec::with_capacity(0x10 + holes.len() * 0x18);
+    mem_map.extend_from_slice(&top_of_system_memory.to_le_bytes());
+    mem_map.extend_from_slice(&(holes.len() as u32).to_le_bytes());
+    mem_map.extend_from_slice(&0u32.to_le_bytes());
+    for hole in holes {
+        mem_map.extend_from_slice(&hole.base.to_le_bytes());
+        mem_map.extend_from_slice(&hole.size.to_le_bytes());
+        mem_map.extend_from_slice(&(hole.kind as u32).to_le_bytes());
+        mem_map.extend_from_slice(&0u32.to_le_bytes());
+    }
+    push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_MEM_MAP, 0, &mem_map);
+
+    // Group 1 / Type 2 (Instance 0): Memory general config (memclk = 1333 MHz DDR4-2667).
+    let mut mem_cfg = vec![0u8; 0x100];
+    mem_cfg[0x04..0x06].copy_from_slice(&1333u16.to_le_bytes());
+    mem_cfg[0x06..0x08].copy_from_slice(&1333u16.to_le_bytes());
+    push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
+
+    // Group 1 / Type 0x0f (Instance 0): NVDIMM / SMU feature gate info (0x138 bytes).
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x0f, 0, 0x138);
+    // Group 1 / Type 0x10 (Instance 0): APCB boot info (0x200 bytes).
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x200);
+    // Group 1 / Type 0x11 (Instance 0): SPD/DIMM info (0x884 bytes).
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x11, 0, 0x884);
+    // Group 1 / Type 0x12 (Instance 0): MBIST results (0x100 bytes).
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x12, 0, 0x100);
+    // Group 7 / Type 3 (Instance 0): General config info (0x100 bytes).
+    push_zero_entry(&mut out, GROUP_GENERAL, 3, 0, 0x100);
+    // Group 7 / Type 6 (Instance 0): Event log (count = 0).
+    push_zero_entry(&mut out, GROUP_GENERAL, 6, 0, 0x100);
+    // Group 8 / Type 8 (Instance 0): SMBIOS memory info.
+    push_zero_entry(&mut out, GROUP_SMBIOS, 8, 0, 0x200);
 
     let total_size = out.len() as u32;
     out[8..12].copy_from_slice(&total_size.to_le_bytes());
