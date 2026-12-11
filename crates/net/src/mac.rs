@@ -1,0 +1,908 @@
+//! Intel GbE MAC/PCI endpoint model (82573/82574 and ICH8–SPT integrated LAN).
+
+use std::any::Any;
+
+use femu_bus::{Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
+use femu_pci::{Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue};
+
+use crate::model::{IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind};
+use crate::nvm::Nvm;
+use crate::phy::{IntelPhy, PhyError};
+use crate::regs::{
+    CTRL, CTRL_EXT, EECD, EERD, EXTCNF_CTRL, FWSM, H2ME, ICR, MDIC, RAH, RCTL, RFCTL, STATUS, TCTL,
+};
+use crate::ring::{Engine, Ring, RxEngine, TxAssembler};
+use crate::violation::NetViolation;
+use crate::wire::WireBackend;
+
+const INTEL_VENDOR_ID: u16 = 0x8086;
+const BAR0_LEN: u64 = 128 * 1024;
+const BAR1_LEN: u64 = 4 * 1024;
+const NUM_RAR: usize = 15;
+const NUM_MTA: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwFlagOwner {
+    Software,
+    Firmware,
+}
+
+/// Complete Intel GbE controller model implementing [`Device`] and [`PciEndpoint`].
+pub struct IntelGbE {
+    family: MacFamily,
+    spec: MacSpec,
+    mac: [u8; 6],
+    active_nvm_bank: NvmBank,
+    ral0_preloaded: bool,
+    fwsm_rspciphy: bool,
+
+    pci: Header,
+    irq_line: Option<Line>,
+    dma: DmaBus,
+    wire: Box<dyn WireBackend>,
+
+    // Core CSRs
+    ctrl: Reg<u32, CTRL::Register>,
+    ctrl_ext: Reg<u32, CTRL_EXT::Register>,
+    eecd: Reg<u32, EECD::Register>,
+    fextnvm6: u32,
+    fextnvm: u32,
+    fcal: u32,
+    fcah: u32,
+    fct: u32,
+    fcttv: u32,
+    eerd: Reg<u32, EERD::Register>,
+    mdic: Reg<u32, MDIC::Register>,
+    extcnf_ctrl: Reg<u32, EXTCNF_CTRL::Register>,
+    fwsm: Reg<u32, FWSM::Register>,
+    h2me: Reg<u32, H2ME::Register>,
+    icr: Reg<u32, ICR::Register>,
+    ims: u32,
+    itr: u32,
+    rctl: Reg<u32, RCTL::Register>,
+    tctl: Reg<u32, TCTL::Register>,
+    tipg: u32,
+    rfctl: Reg<u32, RFCTL::Register>,
+    ledctl: u32,
+    pba: u32,
+    pbs: u32,
+    kumeran_ctrl: u32,
+    kabgtxd: u32,
+    fextnvm3: u32,
+    fextnvm4: u32,
+    fextnvm7: u32,
+    fextnvm11: u32,
+    lan_init_done: bool,
+    swflag_owner: Option<SwFlagOwner>,
+
+    // Receive address filters
+    ral: [u32; NUM_RAR],
+    rah: [u32; NUM_RAR],
+    mta: [u32; NUM_MTA],
+
+    // Subsystems
+    rx_ring: Ring,
+    tx_ring: Ring,
+    tx_asm: TxAssembler,
+    rx_engine: RxEngine,
+    phy: IntelPhy,
+    nvm: Nvm,
+
+    // Counters & violations
+    tx_frames: u64,
+    rx_frames: u64,
+    resets: u64,
+    violations: Vec<NetViolation>,
+}
+
+impl IntelGbE {
+    pub fn new(config: IntelGbEConfig, wire: Box<dyn WireBackend>) -> Self {
+        let spec = config.family.spec();
+        let mut pci = Header::new(Identity {
+            vendor: INTEL_VENDOR_ID,
+            device: config.device_id,
+            revision: spec.revision,
+            class: 0x02_00_00,
+            header_type: 0x00,
+        });
+        pci.subsystem
+            .set(u32::from(INTEL_VENDOR_ID) | (u32::from(config.device_id) << 16));
+        pci.interrupt_pin.set(1);
+        pci.interrupt_line.set(config.interrupt_line);
+
+        pci.set_mmio_bar(0, BAR0_LEN as u32);
+        pci.write(0x10, Width::B4, config.bar0_base);
+        if spec.nvm == NvmKind::FlashBar1 {
+            pci.set_mmio_bar(1, BAR1_LEN as u32);
+            pci.write(0x14, Width::B4, config.bar1_base);
+        }
+
+        let nvm = Nvm::build(config.family, config.mac, config.active_nvm_bank);
+        let phy = IntelPhy::new(
+            spec.phy,
+            config.link,
+            config.family.ulp_boot(),
+            config.family.me_mode(),
+        );
+
+        let mut dev = Self {
+            family: config.family,
+            spec,
+            mac: config.mac,
+            active_nvm_bank: config.active_nvm_bank,
+            ral0_preloaded: config.ral0_preloaded,
+            fwsm_rspciphy: config.fwsm_rspciphy,
+            pci,
+            irq_line: None,
+            dma: DmaBus::new(DmaConfig::default()),
+            wire,
+            ctrl: Reg::new(0),
+            ctrl_ext: Reg::new(0),
+            eecd: Reg::new(0),
+            fextnvm6: 0,
+            fextnvm: 0x4000_0000,
+            fcal: 0,
+            fcah: 0,
+            fct: 0,
+            fcttv: 0,
+            eerd: Reg::new(0),
+            mdic: Reg::new(0),
+            extcnf_ctrl: Reg::new(0),
+            fwsm: Reg::new(0),
+            h2me: Reg::new(0),
+            icr: Reg::new(0),
+            ims: 0,
+            itr: 0,
+            rctl: Reg::new(0),
+            tctl: Reg::new(0),
+            tipg: 0x0060_200A,
+            rfctl: Reg::new(0),
+            ledctl: 0,
+            pba: 0x0000_0014,
+            pbs: 0x0000_0028,
+            kumeran_ctrl: 0,
+            kabgtxd: 0,
+            fextnvm3: 0,
+            fextnvm4: 0,
+            fextnvm7: 0,
+            fextnvm11: 0,
+            lan_init_done: true,
+            swflag_owner: if config.swflag_held_by_fw && spec.has_swflag {
+                Some(SwFlagOwner::Firmware)
+            } else {
+                None
+            },
+            ral: [0; NUM_RAR],
+            rah: [0; NUM_RAR],
+            mta: [0; NUM_MTA],
+            rx_ring: Ring::new(Engine::Rx),
+            tx_ring: Ring::new(Engine::Tx),
+            tx_asm: TxAssembler::default(),
+            rx_engine: RxEngine::default(),
+            phy,
+            nvm,
+            tx_frames: 0,
+            rx_frames: 0,
+            resets: 0,
+            violations: Vec::new(),
+        };
+
+        dev.init_power_on_regs();
+        dev
+    }
+
+    pub fn with_irq_line(mut self, line: Line) -> Self {
+        self.irq_line = Some(line);
+        self
+    }
+
+    pub fn set_link(&mut self, link: LinkMode) {
+        self.phy.set_link(link);
+        self.raise_icr(ICR::LSC::SET.value);
+    }
+
+    pub fn tx_frames(&self) -> u64 {
+        self.tx_frames
+    }
+
+    pub fn rx_frames(&self) -> u64 {
+        self.rx_frames
+    }
+
+    pub fn resets(&self) -> u64 {
+        self.resets
+    }
+
+    pub fn ulp_active(&self) -> bool {
+        self.phy.ulp().is_active()
+    }
+
+    pub fn dma_master_enabled(&self) -> bool {
+        !self.ctrl.is_set(CTRL::GIO_MASTER_DISABLE)
+    }
+
+    /// Verify that the controller is fully quiesced (RX/TX disabled, interrupts masked,
+    /// and PCI bus mastering off).
+    pub fn check_quiesced(&self) -> Result<(), Vec<&'static str>> {
+        let mut issues = Vec::new();
+        if self.rctl.is_set(RCTL::EN) {
+            issues.push("RCTL.EN still set");
+        }
+        if self.tctl.is_set(TCTL::EN) {
+            issues.push("TCTL.EN still set");
+        }
+        if self.ims != 0 {
+            issues.push("IMS non-zero");
+        }
+        if self.pci.command.get() & 0x0004 != 0 {
+            issues.push("PCI Bus Master Enable still set");
+        }
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues)
+        }
+    }
+
+    pub fn take_violations(&mut self) -> Vec<NetViolation> {
+        let mut out = std::mem::take(&mut self.violations);
+        out.extend(self.rx_ring.take_violations());
+        out.extend(self.tx_ring.take_violations());
+        if let Some(flash) = self.nvm.flash_mut() {
+            out.extend(flash.take_violations());
+        }
+        out.extend(
+            self.dma
+                .take_violations()
+                .into_iter()
+                .map(NetViolation::Dma),
+        );
+        out
+    }
+
+    fn init_power_on_regs(&mut self) {
+        self.ctrl
+            .write(CTRL::FD::SET + CTRL::SLU::SET + CTRL::SPEED::Speed1000);
+        self.eecd.write(
+            EECD::PRES::SET
+                + EECD::AUTO_RD::SET
+                + EECD::SIZE::SET
+                + if self.active_nvm_bank == NvmBank::Bank1 {
+                    EECD::SEC1VAL::SET
+                } else {
+                    EECD::SEC1VAL::CLEAR
+                },
+        );
+        self.mdic.write(MDIC::READY::SET);
+        self.fextnvm = 0x4000_0000;
+        self.lan_init_done = true;
+
+        self.fwsm.set(0);
+        if self.fwsm_rspciphy {
+            self.fwsm.modify(FWSM::RSPCIPHY::SET);
+        }
+        if self.family.me_mode() == MeMode::Present {
+            self.fwsm.modify(FWSM::FW_VALID::SET + FWSM::FW_MODE.val(2));
+            if self.phy.ulp().is_active() {
+                self.fwsm.modify(FWSM::ULP_CFG_DONE::SET);
+            }
+        }
+
+        if self.phy.ulp().is_active() {
+            self.h2me.write(H2ME::ULP::SET);
+        } else {
+            self.h2me.set(0);
+        }
+
+        self.ral.fill(0);
+        self.rah.fill(0);
+        if self.ral0_preloaded {
+            self.load_ral0_from_mac();
+        }
+    }
+
+    fn load_ral0_from_mac(&mut self) {
+        let m = self.mac;
+        self.ral[0] = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
+        let mut rah = Reg::<u32, RAH::Register>::new(0);
+        rah.write(RAH::RAH.val(u32::from(u16::from_le_bytes([m[4], m[5]]))) + RAH::AV::SET);
+        self.rah[0] = rah.get();
+    }
+
+    fn hardware_reset(&mut self) {
+        self.rctl.set(0);
+        self.tctl.set(0);
+        self.icr.set(0);
+        self.ims = 0;
+        self.rx_ring.reset();
+        self.tx_ring.reset();
+        self.tx_asm.clear();
+        self.rx_engine.clear();
+        self.phy.reset();
+        self.swflag_owner = None;
+        self.init_power_on_regs();
+        self.update_irq();
+    }
+
+    fn perform_mac_reset(&mut self, with_phy_rst: bool) {
+        if self.spec.has_swflag && self.swflag_owner != Some(SwFlagOwner::Software) {
+            self.violations.push(NetViolation::MissingSwFlag {
+                operation: "CTRL.RST",
+            });
+        }
+        if with_phy_rst {
+            if self.spec.has_swflag && !self.fwsm.is_set(FWSM::RSPCIPHY) {
+                self.violations.push(NetViolation::PhyResetBlockedByMe);
+            } else {
+                self.phy.reset();
+            }
+        }
+        self.resets += 1;
+        // Hardware auto-clears EXTCNF_CTRL.SWFLAG on MAC reset.
+        if self.swflag_owner == Some(SwFlagOwner::Software) {
+            self.swflag_owner = None;
+        }
+        self.ctrl
+            .write(CTRL::FD::SET + CTRL::SLU::SET + CTRL::SPEED::Speed1000);
+        self.rctl.set(0);
+        self.tctl.set(0);
+        self.icr.set(0);
+        self.ims = 0;
+        self.rx_ring.reset();
+        self.tx_ring.reset();
+        self.tx_asm.clear();
+        self.rx_engine.clear();
+        self.lan_init_done = true;
+        if self.ral0_preloaded {
+            self.load_ral0_from_mac();
+        }
+        self.update_irq();
+    }
+
+    fn read_status(&self) -> u32 {
+        let link = self.phy.link();
+        let mut st = Reg::<u32, STATUS::Register>::new(0);
+        if link.is_up() {
+            st.modify(STATUS::LU::SET + STATUS::FD::SET + STATUS::SPEED.val(link.mac_speed_code()));
+        }
+        if self.lan_init_done {
+            st.modify(STATUS::LAN_INIT_DONE::SET);
+        }
+        if self.dma_master_enabled() {
+            st.modify(STATUS::GIO_MASTER_ENABLE::SET);
+        }
+        st.get()
+    }
+
+    fn read_extcnf_ctrl(&self) -> u32 {
+        let mut r = Reg::<u32, EXTCNF_CTRL::Register>::new(self.extcnf_ctrl.get());
+        if self.swflag_owner.is_some() {
+            r.modify(EXTCNF_CTRL::MDIO_SW_OWNERSHIP::SET);
+        } else {
+            r.modify(EXTCNF_CTRL::MDIO_SW_OWNERSHIP::CLEAR);
+        }
+        r.get()
+    }
+
+    fn write_extcnf_ctrl(&mut self, val: u32) {
+        let incoming = Reg::<u32, EXTCNF_CTRL::Register>::new(val);
+        let req_sw = incoming.is_set(EXTCNF_CTRL::MDIO_SW_OWNERSHIP);
+        match (self.swflag_owner, req_sw) {
+            (None, true) => {
+                self.swflag_owner = Some(SwFlagOwner::Software);
+            }
+            (Some(SwFlagOwner::Software), false) => {
+                self.swflag_owner = None;
+            }
+            (Some(SwFlagOwner::Firmware), false) => {
+                // Firmware still owns the flag; software tried to clear it.
+                self.violations.push(NetViolation::SpuriousSwFlagRelease);
+            }
+            (None, false)
+            | (Some(SwFlagOwner::Software), true)
+            | (Some(SwFlagOwner::Firmware), true) => {}
+        }
+        self.extcnf_ctrl.set(val);
+    }
+
+    fn handle_mdic_write(&mut self, val: u32) {
+        let req = Reg::<u32, MDIC::Register>::new(val);
+        let phy_addr = req.read(MDIC::PHYADD) as u8;
+        let reg = req.read(MDIC::REGADD) as u8;
+        let data = req.read(MDIC::DATA) as u16;
+
+        if self.spec.has_swflag && self.swflag_owner != Some(SwFlagOwner::Software) {
+            self.violations
+                .push(NetViolation::MissingSwFlag { operation: "MDIC" });
+        }
+
+        let res = match req.read_as_enum(MDIC::OP) {
+            Some(MDIC::OP::Value::Read) => self.phy.read(phy_addr, reg),
+            Some(MDIC::OP::Value::Write) => self.phy.write(phy_addr, reg, data).map(|()| data),
+            None => Err(PhyError::WrongAddress),
+        };
+
+        let mut out = Reg::<u32, MDIC::Register>::new(val);
+        out.modify(MDIC::READY::SET);
+        match res {
+            Ok(d) => {
+                out.modify(MDIC::DATA.val(u32::from(d)) + MDIC::ERROR::CLEAR);
+            }
+            Err(PhyError::InUlp) => {
+                // Hardware signals MDIC.ERROR when the PHY is unreachable in ULP mode;
+                // drivers probe MDIC before setting CTRL_EXT.FORCE_SMBUS to detect ULP.
+                out.modify(MDIC::ERROR::SET + MDIC::DATA.val(0xFFFF));
+            }
+            Err(PhyError::WrongAddress) => {
+                // Reading MII_PHYSID1/2 (regs 2/3) on unpopulated MDIO addresses is a normal
+                // bus discovery scan; only flag non-probe reads or writes as a violation.
+                let is_id_probe = matches!(req.read_as_enum(MDIC::OP), Some(MDIC::OP::Value::Read))
+                    && matches!(reg, 2 | 3);
+                if !is_id_probe {
+                    self.violations
+                        .push(NetViolation::WrongPhyAddress { phy_addr, reg });
+                }
+                out.modify(MDIC::ERROR::SET + MDIC::DATA.val(0xFFFF));
+            }
+        }
+        self.mdic.set(out.get());
+        if req.is_set(MDIC::INT_EN) {
+            self.raise_icr(ICR::MDAC::SET.value);
+        }
+    }
+
+    fn rx_buf_size(&self) -> usize {
+        let bsex = self.rctl.is_set(RCTL::BSEX);
+        match (bsex, self.rctl.read(RCTL::BSIZE)) {
+            (false, 0) => 2048,
+            (false, 1) => 1024,
+            (false, 2) => 512,
+            (false, 3) => 256,
+            (true, 1) => 16384,
+            (true, 2) => 8192,
+            (true, 3) => 4096,
+            _ => 2048,
+        }
+    }
+
+    fn frame_accepted(&self, frame: &[u8]) -> bool {
+        if frame.len() < 6 {
+            return false;
+        }
+        let dst = &frame[0..6];
+        if self.rctl.is_set(RCTL::UPE) {
+            return true;
+        }
+        if dst == [0xFF; 6] {
+            return self.rctl.is_set(RCTL::BAM);
+        }
+        if dst[0] & 1 != 0 && self.rctl.is_set(RCTL::MPE) {
+            return true;
+        }
+        for i in 0..NUM_RAR {
+            let rah = Reg::<u32, RAH::Register>::new(self.rah[i]);
+            if !rah.is_set(RAH::AV) {
+                continue;
+            }
+            let lo = self.ral[i].to_le_bytes();
+            let hi = (rah.read(RAH::RAH) as u16).to_le_bytes();
+            if dst == [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]] {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn raise_icr(&mut self, bits: u32) {
+        let next = self.icr.get() | bits;
+        self.icr.set(next);
+        self.update_irq();
+    }
+
+    fn update_irq(&self) {
+        if let Some(line) = &self.irq_line {
+            line.set((self.icr.get() & self.ims) != 0);
+        }
+    }
+
+    /// Run one TX + RX DMA cycle against guest RAM.
+    pub fn process(&mut self, ram: &mut Ram) {
+        if !self.dma_master_enabled() {
+            return;
+        }
+
+        if self.tctl.is_set(TCTL::EN) {
+            let pad = self.tctl.is_set(TCTL::PSP);
+            let res = self.tx_asm.process(
+                &mut self.tx_ring,
+                pad,
+                &mut self.dma,
+                ram,
+                &mut self.violations,
+            );
+            for frame in res.frames {
+                self.tx_frames += 1;
+                self.wire.on_tx(&frame);
+            }
+            let mut irq = 0u32;
+            if res.txdw {
+                irq |= ICR::TXDW::SET.value;
+            }
+            if res.txqe {
+                irq |= ICR::TXQE::SET.value;
+            }
+            if irq != 0 {
+                self.raise_icr(irq);
+            }
+        }
+
+        if self.rctl.is_set(RCTL::EN) && self.phy.link().is_up() {
+            while let Some(frame) = self.wire.poll_rx() {
+                if self.frame_accepted(&frame) && !self.rx_engine.enqueue(frame) {
+                    self.raise_icr(ICR::RXO::SET.value);
+                }
+            }
+            let buf_size = self.rx_buf_size();
+            let extended_rx = self.rfctl.is_set(RFCTL::EXSTEN);
+            let res = self.rx_engine.process(
+                &mut self.rx_ring,
+                buf_size,
+                extended_rx,
+                &mut self.dma,
+                ram,
+                &mut self.violations,
+            );
+            self.rx_frames += res.delivered as u64;
+            let mut irq = 0u32;
+            if res.rxt0 {
+                irq |= ICR::RXT0::SET.value;
+            }
+            if res.rxo {
+                irq |= ICR::RXO::SET.value;
+            }
+            if irq != 0 {
+                self.raise_icr(irq);
+            }
+        }
+    }
+
+    fn read_csr32(&mut self, offset: u64) -> u32 {
+        match offset {
+            0x0000 => self.ctrl.get(),
+            0x0008 => self.read_status(),
+            0x000C => {
+                // STRAP: on SPT+, bits [5:1] encode (nvm_size_4k - 1). 1 => 8 KiB (two 4 KiB banks).
+                if self.family.is_spt() { 1 << 1 } else { 0 }
+            }
+            0x0010 => {
+                if self.spec.has_eecd {
+                    self.eecd.get()
+                } else {
+                    self.fextnvm6
+                }
+            }
+            0x0014 => self.eerd.get(),
+            0x0018 => self.ctrl_ext.get(),
+            0x0020 => self.mdic.get(),
+            0x0028 => {
+                if self.spec.has_fextnvm {
+                    self.fextnvm
+                } else {
+                    self.fcal
+                }
+            }
+            0x002C => self.fcah,
+            0x0030 => self.fct,
+            0x0034 => self.kumeran_ctrl,
+            0x00C0 => {
+                let v = self.icr.get();
+                self.icr.set(0);
+                self.update_irq();
+                v
+            }
+            0x00C4 => self.itr,
+            0x00D0 => self.ims,
+            0x0100 => self.rctl.get(),
+            0x0170 => self.fcttv,
+            0x0400 => self.tctl.get(),
+            0x0410 => self.tipg,
+            0x0E00 => self.ledctl,
+            0x0F00 => self.read_extcnf_ctrl(),
+            0x1000 => self.pba,
+            0x1008 => self.pbs,
+            0x003C => self.fextnvm3,
+            0x0024 => self.fextnvm4,
+            0x00E4 => self.fextnvm7,
+            0x5B38 => self.fextnvm11,
+            0x5B54 => self.fwsm.get(),
+            0x5B50 => self.h2me.get(),
+            0x5008 => self.rfctl.get(),
+            0x3004 => self.kabgtxd,
+            0x2800..=0x2830 => self.rx_ring.read_reg(offset - 0x2800),
+            0x3800..=0x3830 => self.tx_ring.read_reg(offset - 0x3800),
+            0x5200..=0x53FC => {
+                let idx = ((offset - 0x5200) / 4) as usize;
+                self.mta.get(idx).copied().unwrap_or(0)
+            }
+            0x5400..=0x5474 => {
+                let idx = ((offset - 0x5400) / 8) as usize;
+                if offset.is_multiple_of(8) {
+                    self.ral.get(idx).copied().unwrap_or(0)
+                } else {
+                    self.rah.get(idx).copied().unwrap_or(0)
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn write_csr32(&mut self, offset: u64, val: u32) {
+        match offset {
+            0x0000 => {
+                let req = Reg::<u32, CTRL::Register>::new(val);
+                if req.is_set(CTRL::RST) {
+                    self.perform_mac_reset(req.is_set(CTRL::PHY_RST));
+                    return;
+                }
+                if req.is_set(CTRL::PHY_RST) {
+                    if self.spec.has_swflag && !self.fwsm.is_set(FWSM::RSPCIPHY) {
+                        self.violations.push(NetViolation::PhyResetBlockedByMe);
+                    } else {
+                        self.phy.reset();
+                    }
+                    // PHY_RST is self-clearing.
+                    self.ctrl.set(val & !CTRL::PHY_RST::SET.value);
+                    return;
+                }
+                self.ctrl.set(val);
+            }
+            0x0008 => {
+                // Software clears STATUS.LAN_INIT_DONE by writing 0 to bit 9.
+                if self.spec.uses_lan_init_done
+                    && !Reg::<u32, STATUS::Register>::new(val).is_set(STATUS::LAN_INIT_DONE)
+                {
+                    self.lan_init_done = false;
+                }
+            }
+            0x0010 => {
+                if self.spec.has_eecd {
+                    // Preserve read-only PRES/AUTO_RD/SIZE/SEC1VAL bits.
+                    let ro_mask = (EECD::PRES::SET
+                        + EECD::AUTO_RD::SET
+                        + EECD::SIZE::SET
+                        + EECD::SEC1VAL::SET)
+                        .value;
+                    let rw = val & !ro_mask;
+                    let ro = self.eecd.get() & ro_mask;
+                    let gnt = if Reg::<u32, EECD::Register>::new(val).is_set(EECD::REQ) {
+                        EECD::GNT::SET.value
+                    } else {
+                        0
+                    };
+                    self.eecd.set((rw & !EECD::GNT::SET.value) | gnt | ro);
+                } else {
+                    self.fextnvm6 = val;
+                }
+            }
+            0x0014 => {
+                let req = Reg::<u32, EERD::Register>::new(val);
+                if req.is_set(EERD::START) && self.spec.nvm == NvmKind::Eerd {
+                    let addr = req.read(EERD::ADDR) as u16;
+                    let word = self.nvm.read_eeprom_word(addr);
+                    self.eerd.write(
+                        EERD::ADDR.val(u32::from(addr))
+                            + EERD::DATA.val(u32::from(word))
+                            + EERD::DONE::SET,
+                    );
+                } else {
+                    self.eerd.set(val);
+                }
+            }
+            0x0018 => {
+                let req = Reg::<u32, CTRL_EXT::Register>::new(val);
+                self.phy
+                    .ulp_mut()
+                    .set_mac_force_smbus(req.is_set(CTRL_EXT::FORCE_SMBUS));
+                self.ctrl_ext.set(val & !CTRL_EXT::EE_RST::SET.value);
+            }
+            0x0020 => self.handle_mdic_write(val),
+            0x0028 => {
+                if self.spec.has_fextnvm {
+                    self.fextnvm = val;
+                } else {
+                    self.fcal = val;
+                }
+            }
+            0x002C => self.fcah = val,
+            0x0030 => self.fct = val,
+            0x0034 => self.kumeran_ctrl = val,
+            0x003C => self.fextnvm3 = val,
+            0x0024 => self.fextnvm4 = val,
+            0x00E4 => self.fextnvm7 = val,
+            0x00C0 => {
+                let next = self.icr.get() & !val;
+                self.icr.set(next);
+                self.update_irq();
+            }
+            0x00C4 => self.itr = val,
+            0x00C8 => self.raise_icr(val),
+            0x00D0 => {
+                self.ims |= val;
+                self.update_irq();
+            }
+            0x00D8 => {
+                self.ims &= !val;
+                self.update_irq();
+            }
+            0x0100 => self.rctl.set(val),
+            0x0170 => self.fcttv = val,
+            0x0400 => self.tctl.set(val),
+            0x0410 => self.tipg = val,
+            0x0E00 => self.ledctl = val,
+            0x0F00 => self.write_extcnf_ctrl(val),
+            0x1000 => self.pba = val,
+            0x1008 => self.pbs = val,
+            0x3004 => self.kabgtxd = val,
+            0x5008 => self.rfctl.set(val),
+            0x5B38 => self.fextnvm11 = val,
+            0x5B50 => {
+                let req = Reg::<u32, H2ME::Register>::new(val);
+                if req.is_set(H2ME::ENFORCE_SETTINGS)
+                    && !req.is_set(H2ME::ULP)
+                    && self.phy.ulp_mut().me_enforce_exit()
+                {
+                    // ME cleared ULP, FWSM.ULP_CFG_DONE, and ENFORCE_SETTINGS.
+                    self.fwsm.modify(FWSM::ULP_CFG_DONE::CLEAR);
+                    self.h2me.set(0);
+                    return;
+                }
+                self.h2me.set(val);
+            }
+            0x2800..=0x2830 => self.rx_ring.write_reg(offset - 0x2800, val),
+            0x3800..=0x3830 => self.tx_ring.write_reg(offset - 0x3800, val),
+            0x5200..=0x53FC => {
+                let idx = ((offset - 0x5200) / 4) as usize;
+                if let Some(slot) = self.mta.get_mut(idx) {
+                    *slot = val;
+                }
+            }
+            0x5400..=0x5474 => {
+                let idx = ((offset - 0x5400) / 8) as usize;
+                if offset.is_multiple_of(8) {
+                    if let Some(slot) = self.ral.get_mut(idx) {
+                        *slot = val;
+                    }
+                } else if let Some(slot) = self.rah.get_mut(idx) {
+                    *slot = val;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Device for IntelGbE {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if self.spec.nvm == NvmKind::FlashBar0E000
+            && (0xE000..0xF000).contains(&offset)
+            && let Some(flash) = self.nvm.flash_mut()
+        {
+            return flash.read_reg(offset - 0xE000, width);
+        }
+        u64::from(self.read_csr32(offset))
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if self.spec.nvm == NvmKind::FlashBar0E000
+            && (0xE000..0xF000).contains(&offset)
+            && let Some(flash) = self.nvm.flash_mut()
+        {
+            flash.write_reg(offset - 0xE000, width, value);
+            return;
+        }
+        self.write_csr32(offset, value as u32);
+    }
+
+    fn reset(&mut self) {
+        self.hardware_reset();
+    }
+}
+
+impl PciEndpoint for IntelGbE {
+    fn label(&self) -> &'static str {
+        "intel-gbe"
+    }
+
+    fn config(&self) -> &Header {
+        &self.pci
+    }
+
+    fn config_mut(&mut self) -> &mut dyn Device {
+        &mut self.pci
+    }
+
+    fn mmio_window(&self) -> Option<(u64, u64)> {
+        if self.pci.command.get() & 2 == 0 {
+            return None;
+        }
+        let base = u64::from(self.pci.bar[0].get() & !0xF);
+        (base != 0).then_some((base, BAR0_LEN))
+    }
+
+    fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
+        if self.pci.command.get() & 2 == 0 {
+            return Vec::new();
+        }
+        let mut wins = Vec::with_capacity(2);
+        let b0 = u64::from(self.pci.bar[0].get() & !0xF);
+        if b0 != 0 {
+            wins.push((0, b0, BAR0_LEN));
+        }
+        if self.spec.nvm == NvmKind::FlashBar1 {
+            let b1 = u64::from(self.pci.bar[1].get() & !0xF);
+            if b1 != 0 {
+                wins.push((1, b1, BAR1_LEN));
+            }
+        }
+        wins
+    }
+
+    fn bar_device(&mut self) -> Option<&mut dyn Device> {
+        Some(self)
+    }
+
+    fn bar_device_for(&mut self, bar: u8) -> Option<&mut dyn Device> {
+        match bar {
+            0 => Some(self),
+            1 if self.spec.nvm == NvmKind::FlashBar1 => {
+                self.nvm.flash_mut().map(|f| f as &mut dyn Device)
+            }
+            _ => None,
+        }
+    }
+
+    fn tick(&mut self, dma: &mut PciDma<'_>) {
+        self.dma.set_bme_enabled(dma.bme_allowed());
+        self.process(dma.ram_mut());
+    }
+
+    fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
+        IntelGbE::take_violations(self)
+            .into_iter()
+            .map(|v| match v {
+                NetViolation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
+                other => EndpointViolation::Device {
+                    bdf,
+                    label: "intel-gbe",
+                    detail: Box::new(other),
+                },
+            })
+            .collect()
+    }
+
+    fn arm_handoff(&mut self) {
+        self.dma.set_quiesced(true);
+    }
+
+    fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
+        match IntelGbE::check_quiesced(self) {
+            Ok(()) => Vec::new(),
+            Err(issues) => issues
+                .into_iter()
+                .map(|detail| QuiesceIssue::ControllerStillRunning {
+                    bdf,
+                    label: "intel-gbe",
+                    detail: detail.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}

@@ -59,6 +59,7 @@ dependencies = [
  "femu-amd",
  "femu-bus",
  "femu-intel",
+ "femu-net",
  "femu-pc",
  "femu-pci",
  "femu-smbus",
@@ -119,6 +120,15 @@ dependencies = [
  "femu-pci",
  "femu-smbus",
  "femu-spi",
+ "tock-registers",
+]
+
+[[package]]
+name = "femu-net"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-pci",
  "tock-registers",
 ]
 

@@ -20,8 +20,10 @@ use femu_amd::phoenix::CoreCount;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
+use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, MeMode, UlpBoot};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
+use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 use femu_x86::{Trap, seg};
 
@@ -84,6 +86,56 @@ struct Options {
     dumps: Vec<(u64, usize, PathBuf)>,
     /// Scheduled PS/2 set-1 scancode injections `(instruction_count, scancode)`.
     keys: Vec<(u64, u8)>,
+    /// Optional Intel GbE NIC attached at `00:19.0` (loopback wire).
+    nic: Option<(MacFamily, Option<u16>)>,
+    /// Link speed/state for `--nic`.
+    nic_link: LinkMode,
+}
+
+fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
+    let ulp_boot = if ulp {
+        UlpBoot::Active
+    } else {
+        UlpBoot::Disabled
+    };
+    match arg {
+        "82573l" => Ok((MacFamily::Discrete82573L, None)),
+        "82574l" => Ok((MacFamily::Discrete82574L, None)),
+        "82566mm" => Ok((MacFamily::Ich8, None)),
+        "82567lm" => Ok((MacFamily::Ich9, None)),
+        "82577lm" => Ok((MacFamily::Pch, None)),
+        "82579lm" => Ok((MacFamily::Pch2, None)),
+        "i217lm" => Ok((MacFamily::Lpt, None)),
+        "i219lm" => Ok((
+            MacFamily::Spt {
+                ulp: ulp_boot,
+                me: MeMode::Absent,
+            },
+            Some(0x156F),
+        )),
+        "i219v" => Ok((
+            MacFamily::Spt {
+                ulp: ulp_boot,
+                me: MeMode::Absent,
+            },
+            Some(0x1570),
+        )),
+        other => Err(format!(
+            "unknown --nic {other} (expected 82573l, 82574l, 82566mm, 82567lm, 82577lm, 82579lm, i217lm, i219lm, or i219v)"
+        )),
+    }
+}
+
+fn parse_nic_link(arg: &str) -> Result<LinkMode, String> {
+    match arg {
+        "down" => Ok(LinkMode::Down),
+        "10" => Ok(LinkMode::Speed10Full),
+        "100" => Ok(LinkMode::Speed100Full),
+        "1000" => Ok(LinkMode::Speed1000Full),
+        other => Err(format!(
+            "unknown --nic-link {other} (expected down, 10, 100, or 1000)"
+        )),
+    }
 }
 
 fn parse_key(arg: &str) -> Result<(u64, u8), String> {
@@ -138,6 +190,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut dumps = Vec::new();
     let mut keys = Vec::new();
     let mut routes = false;
+    let mut nic_arg: Option<String> = None;
+    let mut nic_ulp = false;
+    let mut nic_link = LinkMode::Speed1000Full;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -176,6 +231,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--kernel" => kernel = Some(PathBuf::from(value()?)),
             "--initrd" => initrd = Some(PathBuf::from(value()?)),
             "--cmdline" => cmdline = value()?,
+            "--nic" => nic_arg = Some(value()?),
+            "--nic-ulp" => nic_ulp = true,
+            "--nic-link" => nic_link = parse_nic_link(&value()?)?,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -184,6 +242,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if image.is_none() && kernel.is_none() {
         return Err("no image or --kernel given".into());
     }
+    let nic = match nic_arg {
+        Some(ref s) => Some(parse_nic(s, nic_ulp)?),
+        None => None,
+    };
     Ok(Options {
         board,
         cores,
@@ -202,6 +264,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         save_cmos,
         dumps,
         keys,
+        nic,
+        nic_link,
     })
 }
 
@@ -304,6 +368,21 @@ where
             .ata_primary
             .attach(0, AtaDrive::new(data, "FEMU HDD"));
     }
+    if let Some((family, dev_id)) = options.nic {
+        let mut cfg = IntelGbEConfig::new(family)
+            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x01])
+            .with_link(options.nic_link)
+            .with_bar0_base(0xE000_0000)
+            .with_bar1_base(0xE002_0000)
+            .with_interrupt_line(11);
+        if let Some(id) = dev_id {
+            cfg = cfg.with_device_id(id);
+        }
+        let nic_bdf = Bdf::new(0, 0x19, 0);
+        let gbe = IntelGbE::new(cfg, Box::new(LoopbackWire::new()))
+            .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
+        chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
+    }
     let mut machine = Machine::new(chipset, cpu, clock, trace);
     if let Some(path) = &options.kernel {
         let bzimage = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -344,6 +423,15 @@ where
                 eprintln!("vga text:");
                 for line in &vga {
                     eprintln!("  {line}");
+                }
+            }
+            for (&bdf, ep) in &mut machine.system.chipset.pci_endpoints {
+                let violations = ep.take_violations(bdf);
+                if !violations.is_empty() {
+                    eprintln!("pci endpoint {bdf} violations ({}):", violations.len());
+                    for v in &violations {
+                        eprintln!("  {v}");
+                    }
                 }
             }
             if options.routes {
