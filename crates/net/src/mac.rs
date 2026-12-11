@@ -613,7 +613,7 @@ impl IntelGbE {
             0x003C => self.fextnvm3,
             0x0024 => self.fextnvm4,
             0x00E4 => self.fextnvm7,
-            0x5B38 => self.fextnvm11,
+            0x5BBC => self.fextnvm11,
             0x5B54 => self.fwsm.get(),
             0x5B50 => self.h2me.get(),
             0x5008 => self.rfctl.get(),
@@ -744,7 +744,7 @@ impl IntelGbE {
             0x1008 => self.pbs = val,
             0x3004 => self.kabgtxd = val,
             0x5008 => self.rfctl.set(val),
-            0x5B38 => self.fextnvm11 = val,
+            0x5BBC => self.fextnvm11 = val,
             0x5B50 => {
                 let req = Reg::<u32, H2ME::Register>::new(val);
                 if req.is_set(H2ME::ENFORCE_SETTINGS)
