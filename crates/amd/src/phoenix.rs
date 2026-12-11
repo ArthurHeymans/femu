@@ -361,7 +361,13 @@ fn cpuid_epyc(
     regs
 }
 
-fn brand_words(s: &str) -> [[u32; 4]; 3] {
+pub(crate) fn epyc_brand(soc: AmdSoc) -> [[u32; 4]; 3] {
+    let s = match soc {
+        AmdSoc::Siena => "AMD EPYC 8324P 32-Core Processor",
+        AmdSoc::Genoa => "AMD EPYC 9354 32-Core Processor",
+        AmdSoc::Turin => "AMD EPYC 9355 32-Core Processor",
+        AmdSoc::Phoenix => unreachable!("client CPU uses a different brand interface"),
+    };
     let mut buf = [0u8; 48];
     let bytes = s.as_bytes();
     let n = bytes.len().min(48);
@@ -383,7 +389,7 @@ fn cpuid_siena(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         topology,
         SIENA_SIGNATURE,
         8, // SP6 package nibble
-        brand_words("AMD EPYC 8324P 32-Core Processor"),
+        epyc_brand(AmdSoc::Siena),
         0x8000_0026,
     )
 }
@@ -395,7 +401,7 @@ fn cpuid_genoa(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         topology,
         GENOA_SIGNATURE,
         4, // SP5 package nibble
-        brand_words("AMD EPYC 9354 32-Core Processor"),
+        epyc_brand(AmdSoc::Genoa),
         0x8000_0026,
     )
 }
@@ -407,7 +413,7 @@ fn cpuid_turin(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         topology,
         TURIN_SIGNATURE,
         4, // SP5 package nibble
-        brand_words("AMD EPYC 9355 32-Core Processor"),
+        epyc_brand(AmdSoc::Turin),
         0x8000_0026,
     )
 }
@@ -2520,13 +2526,16 @@ fn mpio_trace_transfer_ask(ram: &mut Ram, xfer: MpioTransferAsk) -> Vec<String> 
         let dw0 = ram.read(ask, Width::B4) as u32;
         let dw2 = ram.read(ask + 8, Width::B4) as u32;
         let dw3 = ram.read(ask + 12, Width::B4) as u32;
-        let start_lane = dw0 & 0xff;
-        let end_lane = (dw0 >> 8) & 0xff;
-        let engine_type = (dw0 >> 16) & 0xff;
+        // openSIL FW3_LINK_STRUCT: the high half contains a width,
+        // reversal, status and controller type, not an end lane.
+        let start_lane = dw0 & 0xffff;
+        let width = (dw0 >> 16) & 0x3f;
+        let reversed = dw0 & (1 << 22) != 0;
+        let engine_type = dw0 >> 28;
         let dev = (dw2 >> 3) & 0x1f;
         let fun = dw2 & 0x07;
         lines.push(format!(
-            "MPIO ASK[{i}] start={start_lane} end={end_lane} type={engine_type:#x} bdf=00:{dev:02x}.{fun} attr={dw3:#x}"
+            "MPIO ASK[{i}] start={start_lane} width={width} reversed={reversed} type={engine_type:#x} requested={dev:02x}.{fun} attr={dw3:#x}"
         ));
     }
     lines

@@ -25,6 +25,16 @@ pub enum AmdSoc {
 }
 
 impl AmdSoc {
+    /// THREAD_ENABLE on the single populated CCD in the synthetic APOB.
+    /// openSIL NbioBaseReg.h (RS) and SmuInitBrh.c (Brh).
+    const fn thread_enable(self) -> u32 {
+        match self {
+            Self::Phoenix => SMU_THREAD_ENABLE,
+            Self::Siena | Self::Genoa => 0x3008_1018,
+            Self::Turin => 0x203c_0020,
+        }
+    }
+
     /// EFS generation word at `EFS + 0x24` for paired SP5 flash selection.
     pub const fn efs_gen_word(self) -> Option<u32> {
         match self {
@@ -184,58 +194,35 @@ pub fn smu_msg_name_for(soc: AmdSoc, msg: u32) -> &'static str {
             0x02 => "GetSmuVersion",
             0x03 => "EnableSmuFeatures",
             0x04 => "DisableSmuFeatures",
-            0x05 => "SetBiosInterfaceTableDramAddrHigh",
-            0x06 => "SetBiosInterfaceTableDramAddrLow",
-            0x07 => "SetToolsDramAddrHigh",
-            0x08 => "SetToolsDramAddrLow",
-            0x09 => "SetSystemTempRange",
-            0x0a => "SetPPTLimit",
-            0x0b => "SetTdcLimit",
-            0x0c => "SetEdcLimit",
-            0x0d => "SetTjMax",
-            0x0e => "SetPcieSpeed",
-            0x0f => "PowerUpGfx",
-            0x10 => "SetFclkPstate",
-            0x12 => "EnableHsmpInterrupts",
-            0x13 => "SetBistCoreMask",
-            0x14 => "SetDldoPsmMargin",
-            0x15 => "SetAllDldoPsmMargin",
-            0x16 => "SetFllBtcEnable",
-            0x17 => "SetOverclockFreqAllCores",
-            0x18 => "SetOverclockFreqPerCore",
-            0x19 => "SetOverclockVid",
-            0x1a => "SetBoostLimitFrequency",
-            0x1b => "SetBoostLimitFrequencyAllCores",
-            0x1c => "GetOverclockCap",
-            0x1d => "GetPB2Max",
-            0x1e => "SetFmax",
-            0x1f => "EnableDeterminism",
-            0x20 => "SetXgmiLinkWidthRange",
-            0x21 => "SetDfPstateRange",
-            0x22 => "SetCppcEnable",
-            0x23 => "GetCppcNominalFrequency",
-            0x24 => "GetCppcLowestFrequency",
-            0x25 => "SetCppcPreferredCores",
-            0x26 => "UsbInit",
-            0x27 => "UsbConfigUpdate",
-            0x28 => "SetBiosDramAddrHigh",
-            0x29 => "SetBiosDramAddrLow",
-            0x2a => "TransferBiosIfTableToSmu",
-            0x2b => "UsbInitPhx",
-            0x2c => "UsbConfigUpdatePhx",
-            0x2e => "GetEnabledSmuFeaturesLow",
-            0x2f => "GetEnabledSmuFeaturesHigh",
-            0x30 => "SetLclkDpmLevelRange",
-            0x34 => "SetCxlQos",
-            0x36 => "SendPcieHotplugConfig",
-            0x38 => "SetApbDisable",
-            0x39 => "SetApbEnable",
-            0x3c => "GetBrandString",
-            0x40 => "SetGmi3LinkWidthRange",
-            0x42 => "SetPcieLinkSpeed",
-            0x46 => "SetVddmRail",
-            0x4a => "SetSvi3Telemetry",
-            0x50 => "SendSmuBootDone",
+            // openSIL SmuDefs.h (RS) and SmuInitBrh.c (Turin). Leave
+            // reserved IDs unnamed rather than borrowing client opcodes.
+            0x05 => "SetBiosDramAddr",
+            0x06 => "SetToolsDramAddr",
+            0x0a => "UsbInit",
+            0x0d => "GetNameString",
+            0x10 => "TransferBiosIfTableToSmu",
+            0x13 => "UsbConfigUpdate",
+            0x41 if soc == AmdSoc::Turin => "EnableHsmpInterrupts",
+            0x42 => "SetSyncFloodToApml",
+            _ if soc != AmdSoc::Turin => match msg {
+                0x07 => "SetDebugDramAddr",
+                0x08 => "DxioTestMessage",
+                0x09 => "ReadCoreCacWeightRegister",
+                0x0b => "SleepEntry",
+                0x0c => "DcBtc",
+                0x0e => "GetClusterOnDieMode",
+                0x0f => "GetPerSrcBistPF",
+                0x12 => "TransferPcieHotPlugConfigTableToSmu",
+                0x14 => "UsbS3Entry",
+                0x15 => "UsbS3Exit",
+                0x16 => "SetCPPCTableAddr",
+                0x17 => "GetCPPCSupportedRegisters",
+                0x37 => "FllBootTimeCalibration",
+                0x39 => "GetCPPCNominalFrequency",
+                0x3a => "GetCPPCLowestFrequency",
+                0x3b => "SetResetCpuOnSyncFlood",
+                _ => "Unknown",
+            },
             _ => "Unknown",
         },
     }
@@ -268,14 +255,14 @@ pub fn psp_cmd_name(cmd: u8) -> &'static str {
         0x37 => "SET_BOOTPARTITION",
         0x38 => "GET_HSTI_STATE",
         0x40 => "SET_SPL_FUSE",
-        0x41 => "MANAGE_ABL_BOOT_CFG",
+        0x41 => "RAS_EINJ",
         0x44 => "GET_APOB_INFO",
         0x4a => "PSB_DISABLE",
-        0x4e => "SEND_RAS_EINJ",
         0x50 => "ARMOR_ENTER_SMM_MODE",
         0x51 => "ARMOR_SPI_TRANSACTION",
         0x52 => "ARMOR_SWITCH_CS_MODE",
         0x53 => "ARMOR_ENFORCE_LOCK",
+        0x62 => "DISABLE_DRTM_CAPABILITY",
         0x6c => "SMM_LOCK",
         _ => "UNKNOWN",
     }
@@ -284,24 +271,32 @@ pub fn psp_cmd_name(cmd: u8) -> &'static str {
 /// Human-readable name for an AMD MPIO mailbox command ID.
 pub fn mpio_cmd_name(cmd: u32) -> &'static str {
     match cmd {
-        0x01 => "GET_FIRMWARE_VERSION",
-        0x02 => "GET_STATUS",
+        // openSIL MpioInitLib.h, FW3 message list.
+        0x00 => "GET_FIRMWARE_VERSION",
+        0x01 => "GET_STATUS",
+        0x02 => "SET_GLOBAL_CONFIG",
         0x03 => "GET_ASK",
         0x04 => "SETUP_LINK",
-        0x05 => "EXEC_PIPELINE",
+        0x05 => "ENABLE_CG",
+        0x06 => "RECOVER_ASK",
         0x07 => "TRANSFER_ASK",
         0x08 => "TRANSFER_EXT_ATTR",
-        0x09 => "GET_UBM_DATA",
-        0x0a => "POLL_AND_WAIT",
-        0x0b => "GET_ANCILLARY_DATA",
-        0x0c => "SET_PORT_PARAM",
-        0x0d => "SET_ANCILLARY_DATA",
+        0x09 => "PCIE_SPEED_CHANGE",
+        0x0a => "PCIE_INITIALIZE_ESM",
+        0x0b => "PCIE_RESET_CONTROLLER",
+        0x0c => "PCIE_WRITE_STRAP",
+        0x0d => "CXL_INITIALIZE",
+        0x0e => "GET_DELI_INFO",
         0x10 => "I2C_ENUMERATE",
         0x11 => "I2C_DEVICE",
-        0x13 => "SET_GLOBAL_CONFIG",
-        0x14 => "PCIE_EARLY_TRAIN",
-        0x16 => "CNLI_CONFIG",
-        0x26 => "PCIE_PROXY",
+        0x13 => "HOTPLUG_CONFIG_TABLE_SET",
+        0x14 => "HOTPLUG_ENABLE",
+        0x15 => "HOTPLUG_DISABLE",
+        0x16 => "HOTPLUG_I2C_SWITCH_ADDR_SET",
+        0x22 => "UPDATE_LINK",
+        0x26 => "PCIE_PROXY_WRITE",
+        0x2a => "UBM_PERST_RELEASE",
+        0x2c => "CNLI_INITIALIZE",
         _ => "Unknown",
     }
 }
@@ -339,6 +334,9 @@ pub struct Smn {
     /// of the last TRANSFER_ASK and the phase of the last SETUP_LINK.
     mpio_asks: u32,
     mpio_phase: u32,
+    /// Firmware-programmed strap values by (core instance, strap index).
+    /// PCI capability exposure is not yet derived from these values.
+    mpio_straps: BTreeMap<(u16, u16), u32>,
     /// A TRANSFER_ASK waiting for the chipset to inspect and trace the ASK buffer.
     mpio_transfer_ask: Option<MpioTransferAsk>,
     /// A GET_ASK waiting for [`Smn::take_mpio_get_ask`]: the ASK buffer.
@@ -396,6 +394,7 @@ impl Smn {
             mpio_resp: MPIO_READY_OK,
             mpio_asks: 0,
             mpio_phase: 0,
+            mpio_straps: BTreeMap::new(),
             mpio_transfer_ask: None,
             mpio_get_ask: None,
             pending_nbio_ioapic_id: None,
@@ -478,6 +477,16 @@ impl Smn {
                     self.set_smu_arg_at(arg_base, 0, version);
                     (SMU_RESP_OK, version)
                 }
+                0x0d if enforce_limit && self.soc != AmdSoc::Phoenix => {
+                    let brand = crate::phoenix::epyc_brand(self.soc);
+                    match brand.as_flattened().get(args[0] as usize) {
+                        Some(&word) => {
+                            self.set_smu_arg_at(arg_base, 0, word);
+                            (SMU_RESP_OK, word)
+                        }
+                        None => (SMU_RESP_UNKNOWN_CMD, args[0]),
+                    }
+                }
                 _ => {
                     // Mirror primary args if different.
                     let _ = primary_args;
@@ -539,7 +548,7 @@ impl Smn {
             MP1_C2P_RESP_RS => self.smu_resp_alt,
             MP1_C2P_RESP_BRH => self.smu_resp_brh,
             MPIO_C2P_CMD => self.mpio_resp,
-            SMU_THREAD_ENABLE => self.thread_enable,
+            addr if addr == self.soc.thread_enable() => self.thread_enable,
             _ => self.regs.get(&aligned).copied().unwrap_or(0),
         }
     }
@@ -629,6 +638,15 @@ impl Smn {
                             mpio_phase_name(self.mpio_phase)
                         ));
                     }
+                    0x0c => {
+                        let core = (args[0] >> 16) as u16;
+                        let index = args[0] as u16;
+                        self.mpio_straps.insert((core, index), args[1]);
+                        self.trace_events.push(format!(
+                            "MPIO cmd={cmd:#04x}({name}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}] core={core} index={index:#x} phase={:#x}",
+                            args[0], args[1], args[2], args[3], args[4], args[5], self.mpio_phase
+                        ));
+                    }
                     // I2C_DEVICE (UBM DFC query): report 0 DFCs for the requested HFC index.
                     0x11 => {
                         let hfc = args[0] & 0xff;
@@ -678,16 +696,19 @@ impl Smn {
                     self.mpio_resp = MPIO_READY_OK;
                 }
             }
-            SMU_THREAD_ENABLE => {
-                // Donor contract: low 16 bits are the thread enable field; upper 16 bits preserved.
-                let low16 = value & 0xffff;
-                let newly_enabled = low16 & !(self.thread_enable & 0xffff);
-                self.thread_enable =
-                    (self.thread_enable & !0xffff) | (self.thread_enable & 0xffff) | low16;
+            addr if addr == self.soc.thread_enable() => {
+                // Phoenix has a 16-bit field. The server CCD has a full word.
+                let enabled = if self.soc == AmdSoc::Phoenix {
+                    value & 0xffff
+                } else {
+                    value
+                };
+                let newly_enabled = enabled & !self.thread_enable;
+                self.thread_enable |= enabled;
                 if newly_enabled != 0 {
                     self.pending_released_cores |= newly_enabled;
                     self.trace_events.push(format!(
-                        "SMN THREAD_ENABLE <= {low16:#x} (released={newly_enabled:#x})"
+                        "SMN THREAD_ENABLE <= {enabled:#x} (released={newly_enabled:#x})"
                     ));
                 }
             }
@@ -744,7 +765,7 @@ impl Smn {
         }
     }
 
-    /// Consumes newly enabled AP thread bits from `SMU::THREAD_ENABLE` (`0x0005_a818`).
+    /// Consumes newly enabled AP thread bits from the populated CCD.
     pub fn take_released_cores(&mut self) -> u64 {
         u64::from(std::mem::take(&mut self.pending_released_cores))
     }
@@ -870,6 +891,24 @@ mod tests {
     }
 
     #[test]
+    fn server_ap_release_uses_ccd_zero_not_the_phoenix_register() {
+        for (soc, addr) in [
+            (AmdSoc::Siena, 0x3008_1018),
+            (AmdSoc::Genoa, 0x3008_1018),
+            (AmdSoc::Turin, 0x203c_0020),
+        ] {
+            let mut smn = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 2, soc);
+            smn.write(SMU_THREAD_ENABLE, 3);
+            assert_eq!(smn.take_released_cores(), 0);
+            assert_eq!(smn.read(addr), 1);
+            smn.write(addr, 3);
+            assert_eq!(smn.take_released_cores(), 2);
+            smn.write(addr, 3);
+            assert_eq!(smn.take_released_cores(), 0);
+        }
+    }
+
+    #[test]
     fn siena_and_turin_mailboxes_use_generation_specific_addresses() {
         // Siena: SMU RS (0x03b1_0530/057c/09c4) with ID limit 0x51.
         let mut siena = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 1, AmdSoc::Siena);
@@ -889,6 +928,17 @@ mod tests {
         assert_eq!(turin.read(MP1_C2P_RESP_BRH), SMU_RESP_OK);
         assert_eq!(turin.read(MP1_C2P_ARG_BASE_SERVER), 0x0058_3200);
 
+        for index in 0..12 {
+            turin.write(MP1_C2P_RESP_BRH, 0);
+            turin.write(MP1_C2P_ARG_BASE_SERVER, index);
+            turin.write(MP1_C2P_MSG_BRH, 0x0d);
+            assert_eq!(turin.read(MP1_C2P_RESP_BRH), SMU_RESP_OK);
+            assert_eq!(
+                turin.read(MP1_C2P_ARG_BASE_SERVER),
+                crate::phoenix::epyc_brand(AmdSoc::Turin).as_flattened()[index as usize]
+            );
+        }
+
         turin.write(MP0_C2P_BUF_LO_BRH, 0x4000);
         turin.write(MP0_C2P_BUF_HI_BRH, 0);
         turin.write(MP0_C2P_CMD_BRH, 0x0006_0000);
@@ -896,6 +946,15 @@ mod tests {
         turin.complete_psp_cmd(0);
         assert_ne!(turin.read(MP0_C2P_CMD_BRH) & C2P_READY, 0);
 
+        // V241 programs both AER capability straps on RB2 before CONFIGURE.
+        for selector in [0x20007, 0x200f1] {
+            turin.write(MPIO_ARG, selector);
+            turin.write(MPIO_ARG + 4, 1);
+            turin.write(MPIO_C2P_CMD, 0x0c << 8);
+            turin.write(MPIO_C2P_DOORBELL_BRH, 1);
+        }
+        assert_eq!(turin.mpio_straps.get(&(2, 7)), Some(&1));
+        assert_eq!(turin.mpio_straps.get(&(2, 0xf1)), Some(&1));
         turin.write(MPIO_C2P_CMD, 0x01 << 8);
         turin.write(MPIO_C2P_DOORBELL_BRH, 1);
         assert_eq!(turin.read(MPIO_C2P_CMD), MPIO_READY_OK);
