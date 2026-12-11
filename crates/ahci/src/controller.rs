@@ -5,7 +5,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
 use femu_pci::{
     Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
@@ -13,7 +13,7 @@ use femu_pci::{
 
 use crate::device::{
     ATA_CMD_IDENTIFY_PACKET, ATA_CMD_PACKET, ATA_STS_BSY, ATA_STS_DRDY, ATA_STS_DRQ, ATA_STS_ERR,
-    AhciDevice, CommandOutcome, LinkProfile,
+    AhciDevice, CommandOutcome, LinkProfile, TransferKind,
 };
 use crate::violation::AhciViolation;
 
@@ -83,6 +83,7 @@ const PXCMD_ICC_SHIFT: u32 = 28;
 
 // PxIS bits
 const PXIS_DHRS: u32 = 1 << 0;
+const PXIS_PSS: u32 = 1 << 1;
 const PXIS_DPS: u32 = 1 << 5;
 const PXIS_TFES: u32 = 1 << 30;
 
@@ -253,6 +254,13 @@ impl Device for AhciPci {
         }
         self.func.write(offset, width, value);
     }
+
+    fn reset(&mut self) {
+        let pin = self.func.header.interrupt_pin.get();
+        self.func.reset();
+        self.func.header.interrupt_pin.set(pin);
+        self.pcs.borrow_mut().enable_mask = 0;
+    }
 }
 
 /// Decoy BAR trap device: any read or write records [`AhciViolation::WrongBarAccess`].
@@ -313,6 +321,13 @@ enum PortActivity {
     ErrorHalted,
 }
 
+/// Per-port software reset state (AHCI 1.3.1 §10.4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SoftReset {
+    Idle,
+    Asserted,
+}
+
 struct PortState {
     clb: u32,
     clbu: u32,
@@ -340,6 +355,7 @@ struct PortState {
     clo_done_at_ns: Option<u64>,
     /// Pending command latency `(slot, ready_at_ns)`.
     pending_cmd: Option<(u8, u64)>,
+    soft_reset: SoftReset,
 }
 
 impl PortState {
@@ -370,6 +386,7 @@ impl PortState {
             fr_clear_at_ns: None,
             clo_done_at_ns: None,
             pending_cmd: None,
+            soft_reset: SoftReset::Idle,
         }
     }
 
@@ -386,6 +403,10 @@ impl PortState {
                 cmd |= PXCMD_HPCP;
             }
         }
+        self.clb = 0;
+        self.clbu = 0;
+        self.fb = 0;
+        self.fbu = 0;
         self.is = 0;
         self.ie = 0;
         self.cmd = cmd;
@@ -402,6 +423,7 @@ impl PortState {
         self.fr_clear_at_ns = None;
         self.clo_done_at_ns = None;
         self.pending_cmd = None;
+        self.soft_reset = SoftReset::Idle;
     }
 
     fn evaluate_det(&self, now: u64, pcs_ok: bool) -> (u32, Option<u64>) {
@@ -455,6 +477,7 @@ pub struct AhciController {
     pub pci: AhciPci,
     clock: Clock,
     dma: DmaBus,
+    irq_line: Option<Line>,
     pcs: Rc<RefCell<PcsState>>,
     violations: Rc<RefCell<Vec<AhciViolation>>>,
     decoy_traps: [DecoyBarTrap; 5],
@@ -504,6 +527,7 @@ impl AhciController {
             pci,
             clock,
             dma: DmaBus::new(dma_cfg),
+            irq_line: None,
             pcs,
             violations,
             decoy_traps,
@@ -513,6 +537,19 @@ impl AhciController {
             hba_reset_done_ns: None,
             bohc_handoff_done_ns: None,
             ports,
+        }
+    }
+
+    /// Connects an interrupt line driven by `GHC.IE && (IS != 0)`.
+    pub fn with_irq_line(mut self, line: Line) -> Self {
+        self.irq_line = Some(line);
+        self
+    }
+
+    fn update_irq(&mut self) {
+        if let Some(line) = &self.irq_line {
+            let active = (self.ghc & GHC_IE) != 0 && self.hba_is != 0;
+            line.set(active);
         }
     }
 
@@ -873,15 +910,58 @@ impl AhciController {
             return;
         }
 
-        if cfis[0] != 0x27 || (cfis[1] & 0x80) == 0 {
+        if cfis[0] != 0x27 {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::InvalidCommand {
                     port: port_u8,
                     slot,
-                    reason: "CFIS must be H2D Register FIS (0x27) with C=1",
+                    reason: "CFIS must be H2D Register FIS (0x27)",
                 });
             self.fail_port_tfe(ram, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
+            return;
+        }
+
+        // AHCI 1.3.1 §10.4.1 Software Reset: H2D Register FIS with C=0.
+        if (cfis[1] & 0x80) == 0 {
+            let srst = (cfis[15] & 0x04) != 0;
+            let clear_bsy = (dw0 & (1 << 10)) != 0;
+            let p = &mut self.ports[port_idx];
+            if srst {
+                p.soft_reset = SoftReset::Asserted;
+                p.tfd = u32::from(if clear_bsy { ATA_STS_DRDY } else { ATA_STS_BSY });
+                p.ci &= !(1u32 << slot);
+            } else {
+                p.ci &= !(1u32 << slot);
+                if p.soft_reset == SoftReset::Asserted {
+                    p.soft_reset = SoftReset::Idle;
+                    if let Some(dev) = p.device.as_ref() {
+                        let sig = dev.signature();
+                        p.sig = sig;
+                        p.tfd = u32::from(ATA_STS_DRDY);
+                        let fre = (p.cmd & PXCMD_FRE) != 0;
+                        p.is |= PXIS_DHRS;
+                        let raise_irq = p.is & p.ie != 0;
+                        if fre {
+                            let mut d2h = [0u8; 20];
+                            d2h[0] = 0x34;
+                            d2h[1] = 0x40; // I=1
+                            d2h[2] = ATA_STS_DRDY;
+                            d2h[3] = 0x01; // diagnostic passed
+                            // PxSIG = [7:0]=count, [15:8]=LBA low, [23:16]=LBA mid, [31:24]=LBA high.
+                            d2h[12] = (sig & 0xff) as u8;
+                            d2h[4] = ((sig >> 8) & 0xff) as u8;
+                            d2h[5] = ((sig >> 16) & 0xff) as u8;
+                            d2h[6] = ((sig >> 24) & 0xff) as u8;
+                            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
+                        }
+                        if raise_irq {
+                            self.hba_is |= 1 << port_idx;
+                            self.update_irq();
+                        }
+                    }
+                }
+            }
             return;
         }
 
@@ -988,7 +1068,12 @@ impl AhciController {
         };
 
         match outcome {
-            CommandOutcome::Success { read_data, status } => {
+            CommandOutcome::Success {
+                read_data,
+                status,
+                transfer,
+                sector_count,
+            } => {
                 let mut transferred: usize = 0;
                 if !is_write && !read_data.is_empty() {
                     let mut src_off = 0;
@@ -1019,22 +1104,59 @@ impl AhciController {
                     .write_u32(ram, "ahci.prdbc", hdr_addr + 4, 4, transferred as u32);
 
                 if fre {
-                    let mut d2h = [0u8; 20];
-                    d2h[0] = 0x34;
-                    d2h[1] = 0x40;
-                    d2h[2] = status;
-                    let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
+                    match transfer {
+                        TransferKind::PioIn => {
+                            let mut pio = [0u8; 20];
+                            pio[0] = 0x5f; // PIO Setup FIS - Device to Host
+                            pio[1] = 0x60; // I=1, D=1 (read)
+                            pio[2] = status;
+                            pio[15] = status; // E_Status
+                            let tc = transferred.min(512) as u16;
+                            pio[16..18].copy_from_slice(&tc.to_le_bytes());
+                            let _ = self.dma.write_bytes(ram, "ahci.psfis", fb + 0x20, 4, &pio);
+                        }
+                        TransferKind::PioOut => {
+                            let mut pio = [0u8; 20];
+                            pio[0] = 0x5f;
+                            pio[1] = 0x00; // I=0, D=0 (write)
+                            pio[2] = status;
+                            pio[15] = status;
+                            let tc = transferred.min(512) as u16;
+                            pio[16..18].copy_from_slice(&tc.to_le_bytes());
+                            let _ = self.dma.write_bytes(ram, "ahci.psfis", fb + 0x20, 4, &pio);
+                            let mut d2h = [0u8; 20];
+                            d2h[0] = 0x34;
+                            d2h[1] = 0x40;
+                            d2h[2] = status;
+                            d2h[12] = sector_count;
+                            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
+                        }
+                        TransferKind::Dma | TransferKind::NonData => {
+                            let mut d2h = [0u8; 20];
+                            d2h[0] = 0x34;
+                            d2h[1] = 0x40;
+                            d2h[2] = status;
+                            d2h[12] = sector_count;
+                            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
+                        }
+                    }
                 }
 
                 let p = &mut self.ports[port_idx];
                 p.tfd = u32::from(status);
                 p.ci &= !(1 << slot);
-                p.is |= PXIS_DHRS;
+                match transfer {
+                    TransferKind::PioIn => p.is |= PXIS_PSS,
+                    TransferKind::PioOut | TransferKind::Dma | TransferKind::NonData => {
+                        p.is |= PXIS_DHRS;
+                    }
+                }
                 if any_ioc {
                     p.is |= PXIS_DPS;
                 }
                 if p.is & p.ie != 0 {
                     self.hba_is |= 1 << port_idx;
+                    self.update_irq();
                 }
             }
             CommandOutcome::TaskFileError { status, error } => {
@@ -1118,9 +1240,11 @@ impl AhciController {
                 } else {
                     self.ghc &= !GHC_IE;
                 }
+                self.update_irq();
             }
             HBA_IS => {
                 self.hba_is &= !value;
+                self.update_irq();
             }
             HBA_BOHC if self.config.bios_handoff_delay_ns > 0 => {
                 if value & BOHC_OOC != 0 {
@@ -1462,6 +1586,28 @@ impl Device for AhciController {
             let reg = rel % PORT_SIZE;
             self.write_port_reg(port_idx, reg, write_val);
         }
+    }
+
+    fn reset(&mut self) {
+        self.ghc = if self.config.supports_ahci_only {
+            GHC_AE
+        } else {
+            0
+        };
+        self.hba_is = 0;
+        self.bohc = if self.config.bios_handoff_delay_ns > 0 {
+            BOHC_BOS
+        } else {
+            0
+        };
+        self.hba_reset_done_ns = None;
+        self.bohc_handoff_done_ns = None;
+        self.dma.set_quiesced(false);
+        let supports_sss = self.config.supports_sss;
+        for port in &mut self.ports {
+            port.reset_hw(supports_sss);
+        }
+        self.update_irq();
     }
 }
 

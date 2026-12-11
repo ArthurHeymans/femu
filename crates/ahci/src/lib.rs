@@ -179,4 +179,70 @@ mod tests {
             } if *b == bdf
         )));
     }
+
+    #[test]
+    fn software_reset_and_pio_identify_write_fis_without_violations() {
+        let clock = Clock::new();
+        let irq = femu_bus::Line::default();
+        let mut cfg = AhciConfig::intel_cougar_point(1);
+        cfg.supports_sss = false;
+        cfg.stop_delay_ns = 0;
+        let mut ctrl = AhciController::new(cfg, clock.clone()).with_irq_line(irq.clone());
+        ctrl.pci.func.header.interrupt_pin.set(2);
+        ctrl.attach(0, AhciDevice::Sata(SataDisk::new("TESTSSD", vec![0; 4096])));
+        ctrl.pci.write(0x92, Width::B2, 0x0001);
+        clock.advance(5_000_000);
+        ctrl.write(0x04, Width::B4, (1 << 31) | (1 << 1)); // AE | IE
+        setup_port(&mut ctrl, 0, 0x1000, 0x2000);
+        ctrl.write(0x114, Width::B4, 0x3); // PxIE: DHRS | PSS
+
+        let mut ram = Ram::new(64 * 1024);
+        // 1. Software Reset (H2D Register FIS, C=0, SRST=1 then SRST=0).
+        write_cmd_header(&mut ram, 0x1000, 0, false, 0, 0x3000);
+        ram.write(0x3000, Width::B4, 0x0000_0027);
+        ram.write(0x300c, Width::B4, 0x0400_0000); // Control.SRST = 1
+        ctrl.write(0x138, Width::B4, 1);
+        ctrl.process(&mut ram);
+        assert_eq!(ctrl.read(0x138, Width::B4), 0);
+        assert_ne!(ctrl.read(0x120, Width::B4) & 0x80, 0); // BSY while SRST asserted
+
+        ram.write(0x300c, Width::B4, 0x0000_0000); // Control.SRST = 0
+        ctrl.write(0x138, Width::B4, 1);
+        ctrl.process(&mut ram);
+        assert_eq!(ctrl.read(0x138, Width::B4), 0);
+        assert_eq!(ctrl.read(0x124, Width::B4), 0x0000_0101); // SATA_SIG_ATA
+        assert_eq!(ram.read(0x2040, Width::B4), 0x0140_4034); // D2H FIS, I=1, DRDY, diag=1
+        assert_eq!(ram.read(0x2044, Width::B1), 0x01); // LBA low = (sig >> 8)
+        assert_eq!(ram.read(0x204c, Width::B1), 0x01); // count = sig & 0xff
+        assert!(irq.level());
+
+        // Clear PxIS + HBA_IS -> IRQ deasserts.
+        ctrl.write(0x110, Width::B4, 0xffff_ffff);
+        ctrl.write(0x08, Width::B4, 0xffff_ffff);
+        assert!(!irq.level());
+
+        // 2. PIO IDENTIFY DEVICE writes PIO Setup FIS (0x5f) at FB+0x20 and asserts IRQ.
+        write_cmd_header(&mut ram, 0x1000, 0, false, 1, 0x3000);
+        ram.write(
+            0x3000,
+            Width::B4,
+            u64::from(0x0000_8027 | (u32::from(device::ATA_CMD_IDENTIFY) << 16)),
+        );
+        write_prdt(&mut ram, 0x3000, 0, 0x4000, 512);
+        ctrl.write(0x138, Width::B4, 1);
+        ctrl.process(&mut ram);
+        assert_eq!(ctrl.read(0x138, Width::B4), 0);
+        assert_eq!(ram.read(0x2020, Width::B1), 0x5f);
+        assert_ne!(ctrl.read(0x110, Width::B4) & (1 << 1), 0);
+        assert!(irq.level());
+        assert!(ctrl.take_violations().is_empty());
+
+        // 3. Platform reset clears HBA/port state, PCS enable, and IRQ, keeping interrupt_pin.
+        ctrl.pci.reset();
+        ctrl.reset();
+        assert!(!irq.level());
+        assert_eq!(ctrl.read(0x04, Width::B4), 0);
+        assert_eq!(ctrl.pci.func.header.interrupt_pin.get(), 2);
+        assert_eq!(ctrl.pci.read(0x92, Width::B2), 0);
+    }
 }
