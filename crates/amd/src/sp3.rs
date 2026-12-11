@@ -20,7 +20,7 @@ use femu_pci::{Bdf, ConfigAddress, Header, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fch::{FchUarts, PciIntr};
+use crate::fch::{AcpiPmTimer, Cf9Reset, FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::phoenix::{CoreCount, DEFAULT_MMCONF_BASE, DEFAULT_TOM, Hpet};
 use crate::psp_boot::{PspBootImage, Sp3Gen};
@@ -64,7 +64,11 @@ const NBIO_IOAPIC_ID_REG: u32 = 0x0280_1000;
 
 /// Human-readable name for an SP3 SMU v11 BIOS mailbox message ID.
 pub fn smu_v11_msg_name(msg: u32, generation: Sp3Gen) -> &'static str {
-    match msg {
+    known_message(msg, generation).unwrap_or("Unknown")
+}
+
+fn known_message(msg: u32, generation: Sp3Gen) -> Option<&'static str> {
+    Some(match msg {
         0x01 => "TestMessage",
         0x02 => "GetSmuVersion",
         0x03 => "EnableSmuFeatures",
@@ -99,8 +103,8 @@ pub fn smu_v11_msg_name(msg: u32, generation: Sp3Gen) -> &'static str {
         0x43 if generation == Sp3Gen::Milan => "FddBtc",
         0x46 if generation == Sp3Gen::Milan => "SetDfIrritator",
         0x47 if generation == Sp3Gen::Milan => "SetHotplugTableAddr",
-        _ => "Unknown",
-    }
+        _ => return None,
+    })
 }
 
 /// Human-readable name for an SP3 DXIO service request (`SMU msg 0x08`, `arg0`).
@@ -344,6 +348,7 @@ pub struct Sp3Smn {
     pub psp_buf_hi: u32,
     pub pending_psp_cmd: Option<(u8, u64)>,
     pub smu_resp: u32,
+    assumptions: crate::Assumptions,
     /// DXIO state machine tracking (`SET_VARIABLE` flags & current SM state).
     dxio_ret_after_map: bool,
     dxio_ret_after_conf: bool,
@@ -384,6 +389,7 @@ impl Sp3Smn {
             psp_buf_hi: 0,
             pending_psp_cmd: None,
             smu_resp: SMU_RESP_OK,
+            assumptions: Default::default(),
             dxio_ret_after_map: false,
             dxio_ret_after_conf: false,
             dxio_sm_state: 0x0d, // DONE
@@ -538,7 +544,13 @@ impl Sp3Smn {
                     self.set_smu_arg(0, 0);
                     (SMU_RESP_OK, 0, String::new())
                 }
-                _ => (SMU_RESP_OK, args[0], String::new()),
+                _ if known_message(msg, self.generation).is_none() => {
+                    (SMU_RESP_UNKNOWN_CMD, args[0], String::new())
+                }
+                _ => {
+                    self.assumptions.record("SMU_V11", msg);
+                    (SMU_RESP_OK, args[0], " (assumed success)".into())
+                }
             }
         };
         self.smu_resp = resp;
@@ -998,10 +1010,7 @@ impl IpmiKcs {
                 self.tx_buf
                     .extend_from_slice(&[0x00, 0xfd, 0x19, 0x00, 0x00]);
             }
-            // Generic OK response for SetAcpiPowerState, PlatformEvent, BmcSync, etc.
-            _ => {
-                self.tx_buf.push(0x00);
-            }
+            _ => self.tx_buf.push(0xc1), // Invalid command
         }
     }
 }
@@ -1210,49 +1219,6 @@ impl Device for FchAcpiMmio {
 
     fn name(&self, offset: u64) -> Option<String> {
         Some(format!("fch_mmio[{offset:#06x}]"))
-    }
-}
-
-/// ACPI PM Timer (3.579545 MHz, 24-bit) on I/O port (typically `0x808`).
-struct AcpiPmTimer {
-    clock: Clock,
-}
-
-impl Device for AcpiPmTimer {
-    fn read(&mut self, _offset: u64, width: Width) -> u64 {
-        let ticks = (self.clock.now().saturating_mul(3_579_545)) / 1_000_000_000;
-        (ticks & 0x00ff_ffff) & width.mask()
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("acpi_pm_tmr".into())
-    }
-}
-
-/// CF9 reset control port (`0xcf9`).
-#[derive(Default)]
-struct Cf9Reset {
-    value: u8,
-    reset_pending: bool,
-}
-
-impl Device for Cf9Reset {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        u64::from(self.value)
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
-        let b = value as u8;
-        self.value = b;
-        if (b & 0x04) != 0 && (b & 0x02) != 0 {
-            self.reset_pending = true;
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("cf9_reset".into())
     }
 }
 
@@ -1593,9 +1559,7 @@ impl Sp3 {
             pmio: FchPmio::default(),
             abcfg: Latch::default(),
             pm1: Latch::default(),
-            pm_tmr: AcpiPmTimer {
-                clock: clock.clone(),
-            },
+            pm_tmr: AcpiPmTimer::legacy(clock.clone()),
             hpet: Hpet::new(clock.clone()),
             apm_port: ApmPort::default(),
             port61: Latch::default(),
@@ -1628,11 +1592,11 @@ impl Sp3 {
     }
 
     pub fn reset_pending(&self) -> bool {
-        self.cf9.reset_pending
+        self.cf9.triggered
     }
 
     pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.reset_pending)
+        std::mem::take(&mut self.cf9.triggered)
     }
 
     pub fn flash_bytes(&self) -> Vec<u8> {
@@ -1740,7 +1704,7 @@ impl Sp3 {
                         String::new()
                     }
                 }
-                0x05 | 0x06 | 0x1b | 0x61 | 0x62 | 0x67 | 0x6c => String::new(),
+
                 0x14 => {
                     if valid_buf && buf + 12 <= ram_len {
                         self.ram.write(buf + 8, Width::B4, 0);
@@ -1820,7 +1784,14 @@ impl Sp3 {
                         format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
                     }
                 }
-                _ => String::new(),
+                _ => {
+                    self.host_bridge
+                        .smn
+                        .borrow_mut()
+                        .assumptions
+                        .record("SP3_PSP", cmd.into());
+                    "(assumed success)".into()
+                }
             }
         };
         if valid_buf {
@@ -2112,6 +2083,10 @@ impl Chipset for Sp3 {
         self.ioapic.set_level(11, nic_level);
     }
 
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.host_bridge.smn.borrow().assumptions.report(audit);
+    }
+
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = std::mem::take(&mut self.extra_trace);
         events.extend(self.host_bridge.smn.borrow_mut().take_trace_events());
@@ -2318,6 +2293,9 @@ mod tests {
         // Exercise SMU v11 GetSmuVersion + DXIO SM_START -> MAPPED -> DONE.
         {
             let mut smn = sp3.host_bridge.smn.borrow_mut();
+            smn.write(SMU_V11_RESP, 0);
+            smn.write(SMU_V11_MSG, 0x00);
+            assert_eq!(smn.read(SMU_V11_RESP), SMU_RESP_UNKNOWN_CMD);
             smn.write(SMU_V11_RESP, 0);
             smn.write(SMU_V11_MSG, 0x02);
             assert_eq!(smn.read(SMU_V11_ARG_BASE), SMU_MILAN_VERSION);

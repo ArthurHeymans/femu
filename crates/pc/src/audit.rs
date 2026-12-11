@@ -1,0 +1,92 @@
+//! Optional access accounting before the text trace folds repeated polls.
+use femu_bus::Width;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Coverage {
+    Decoded,
+    Unmapped,
+    StorageOnly,
+    Unmodelled,
+    ReadOnly,
+    Locked,
+    AssumedSuccess,
+}
+
+/// The target is relative to the device, not the BAR chosen by firmware.
+/// For an undriven bus use the physical address and the address space instead.
+pub(crate) struct AccessEvent<'a> {
+    pub target: &'a str,
+    pub offset: u64,
+    pub width: Width,
+    pub write: bool,
+    pub value: u64,
+    pub coverage: Coverage,
+}
+
+#[derive(Default)]
+pub struct Audit {
+    pub gaps: BTreeMap<String, u64>,
+    /// Last attempted writes, not register contents. Width is part of the key.
+    pub writes: BTreeMap<String, u64>,
+    pub truncated: bool,
+    checkpoint: Option<(String, u64)>,
+    reached: bool,
+}
+
+impl Audit {
+    pub fn new(checkpoint: Option<(String, u64)>) -> Self {
+        Self {
+            checkpoint,
+            ..Self::default()
+        }
+    }
+
+    pub fn reached(&self) -> bool {
+        self.reached
+    }
+
+    pub(crate) fn record(&mut self, e: AccessEvent<'_>) {
+        if e.coverage == Coverage::Decoded && !e.write {
+            return;
+        }
+        // Bound memory if a guest scans an unmapped range. Never let a
+        // truncated report pass strict validation or become a baseline.
+        if self.gaps.len() + self.writes.len() >= 65536 {
+            self.truncated = true;
+            return;
+        }
+        let key = format!("{}+{:08x}/{}", e.target, e.offset, e.width.bytes());
+        if e.coverage != Coverage::Decoded {
+            let op = if e.write { "write" } else { "read" };
+            *self
+                .gaps
+                .entry(format!("{:?} {op} {key}", e.coverage))
+                .or_default() += 1;
+        }
+        if e.write {
+            if let Some((target, value)) = &self.checkpoint {
+                self.reached |= target == &key && *value == e.value;
+            }
+            self.writes.insert(key, e.value);
+        }
+    }
+
+    pub(crate) fn msr(
+        &mut self,
+        cpu: usize,
+        index: u32,
+        write: bool,
+        value: u64,
+        coverage: Coverage,
+    ) {
+        self.record(AccessEvent {
+            target: &format!("cpu{cpu}.msr"),
+            offset: index.into(),
+            width: Width::B8,
+            write,
+            value,
+            coverage,
+        });
+    }
+}

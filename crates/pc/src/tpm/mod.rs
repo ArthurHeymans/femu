@@ -40,6 +40,14 @@ const STS_COMMAND_READY: u32 = 1 << 6;
 const STS_VALID: u32 = 1 << 7;
 
 const TPM_ORD_EXTEND: u32 = 0x14;
+const TPM_ORD_PCR_READ: u32 = 0x15;
+const TPM_ORD_STARTUP: u32 = 0x99;
+const BAD_INDEX: u32 = 2;
+const BAD_PARAMETER: u32 = 3;
+const BAD_ORDINAL: u32 = 10;
+const BAD_PARAM_SIZE: u32 = 25;
+const BAD_TAG: u32 = 30;
+const INVALID_POSTINIT: u32 = 38;
 const TPM_ORD_GET_CAPABILITY: u32 = 0x65;
 const TPM_CAP_FLAG: u32 = 4;
 const TPM_CAP_FLAG_PERMANENT: u32 = 0x108;
@@ -48,6 +56,8 @@ const TPM_CAP_FLAG_VOLATILE: u32 = 0x109;
 /// Minimal TPM 1.2 TIS MMIO device at `0xFED4_0000`.
 pub struct TpmTis {
     did_vid: u32,
+    // Static PCR bank only. Dynamic launch and locality policy are not modelled.
+    pcrs: Option<[[u8; 20]; 16]>,
     access: u8,
     command_ready: bool,
     tx: Vec<u8>,
@@ -61,6 +71,7 @@ impl TpmTis {
     pub fn new(did_vid: u32) -> Self {
         Self {
             did_vid,
+            pcrs: None,
             access: ACCESS_VALID | ACCESS_ESTABLISHMENT,
             command_ready: false,
             tx: Vec::new(),
@@ -93,33 +104,63 @@ impl TpmTis {
     }
 
     fn execute_command(&mut self) {
-        // Parse TPM 1.2 ordinal (big-endian u32 at offset 6) if present.
-        let ordinal = self
-            .tx
-            .get(6..10)
-            .and_then(|s| s.try_into().ok())
-            .map(u32::from_be_bytes)
-            .unwrap_or(0);
-        self.rx.clear();
-
-        let body = match ordinal {
-            TPM_ORD_EXTEND => vec![0; 20], // the new PCR value (SHA-1)
-            TPM_ORD_GET_CAPABILITY => Self::capability(&self.tx),
-            _ => Vec::new(),
+        let (status, body) = match self.dispatch() {
+            Ok(body) => (0, body),
+            Err(status) => (status, Vec::new()),
         };
+        self.rx.clear();
         self.tx.clear();
-
-        // Standard 10-byte TPM 1.2 header: tag=0x00c4, size, returnCode=0 (TPM_SUCCESS).
         let total = (10 + body.len()) as u32;
         self.rx.extend([0x00, 0xc4]);
         self.rx.extend(total.to_be_bytes());
-        self.rx.extend(0u32.to_be_bytes());
+        self.rx.extend(status.to_be_bytes());
         self.rx.extend(body);
     }
 
-    /// TPM_GetCapability: the permanent and volatile flags of an enabled,
-    /// activated, unowned TPM. Anything else answers with no data.
-    fn capability(command: &[u8]) -> Vec<u8> {
+    fn dispatch(&mut self) -> Result<Vec<u8>, u32> {
+        let command = self.tx.as_slice();
+        if command.len() < 10
+            || u32::from_be_bytes(command[2..6].try_into().unwrap()) as usize != command.len()
+        {
+            return Err(BAD_PARAM_SIZE);
+        }
+        if command[..2] != [0, 0xc1] {
+            return Err(BAD_TAG);
+        }
+        let ordinal = u32::from_be_bytes(command[6..10].try_into().unwrap());
+        match ordinal {
+            TPM_ORD_STARTUP if command[10..] == [0, 1] => {
+                if self.pcrs.is_some() {
+                    return Err(INVALID_POSTINIT);
+                }
+                self.pcrs = Some([[0; 20]; 16]);
+                Ok(Vec::new())
+            }
+            TPM_ORD_STARTUP => Err(BAD_PARAMETER),
+            TPM_ORD_EXTEND | TPM_ORD_PCR_READ => {
+                if command.len() != if ordinal == TPM_ORD_EXTEND { 34 } else { 14 } {
+                    return Err(BAD_PARAM_SIZE);
+                }
+                let index = u32::from_be_bytes(command[10..14].try_into().unwrap());
+                let bank = self.pcrs.as_mut().ok_or(INVALID_POSTINIT)?;
+                let pcr = bank.get_mut(index as usize).ok_or(BAD_INDEX)?;
+                if ordinal == TPM_ORD_EXTEND {
+                    *pcr = sha1(&[pcr.as_slice(), &command[14..]].concat());
+                }
+                Ok(pcr.to_vec())
+            }
+            TPM_ORD_GET_CAPABILITY
+                if command.len() == 22 && command[14..18] == 4u32.to_be_bytes() =>
+            {
+                Self::capability(command)
+            }
+            TPM_ORD_GET_CAPABILITY => Err(BAD_PARAM_SIZE),
+            _ => Err(BAD_ORDINAL),
+        }
+    }
+
+    /// Permanent and volatile flags of an enabled, activated, unowned TPM.
+    fn capability(command: &[u8]) -> Result<Vec<u8>, u32> {
         let word = |at: usize| {
             command
                 .get(at..at + 4)
@@ -134,13 +175,17 @@ impl TpmTis {
             (Some(TPM_CAP_FLAG), Some(TPM_CAP_FLAG_VOLATILE)) => {
                 [&[0x00, 0x20][..], &[0; 5]].concat()
             }
-            _ => Vec::new(),
+            _ => return Err(BAD_PARAMETER),
         };
-        [&(flags.len() as u32).to_be_bytes()[..], &flags].concat()
+        Ok([&(flags.len() as u32).to_be_bytes()[..], &flags].concat())
     }
 }
 
 impl Device for TpmTis {
+    fn reset(&mut self) {
+        *self = Self::new(self.did_vid);
+    }
+
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let reg = offset & 0xfff;
         let val = match reg {

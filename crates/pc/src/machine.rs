@@ -6,6 +6,7 @@ use std::io;
 use femu_bus::{Clock, Device, Hit, Width};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
+use crate::audit::{AccessEvent, Coverage};
 use crate::car::{self, CacheAsRam};
 use crate::lapic::{ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
@@ -75,6 +76,7 @@ struct CoreState {
     cache: CacheAsRam,
     /// Revision of the microcode update loaded on this core; zero for none.
     microcode_revision: u64,
+    tsc_offset: u64,
 }
 
 impl CoreState {
@@ -85,6 +87,7 @@ impl CoreState {
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
             microcode_revision: 0,
+            tsc_offset: 0,
         }
     }
 }
@@ -429,6 +432,15 @@ impl<C: Chipset> Machine<C> {
 impl<C: Chipset> System<C> {
     /// The earliest scheduled event of the chipset and the local APIC
     /// timers, for clock fast-forwarding.
+    fn clock_ticks(&self) -> u64 {
+        (u128::from(self.clock.now()) * u128::from(self.tsc_mhz) / 1000) as u64
+    }
+
+    fn tsc(&self) -> u64 {
+        self.clock_ticks()
+            .wrapping_add(self.cores[self.current].tsc_offset)
+    }
+
     fn next_event_ns(&self) -> Option<u64> {
         let timers = self
             .cores
@@ -501,7 +513,7 @@ impl<C: Chipset> System<C> {
             .filter(|offset| *offset < LocalApic::LEN);
         let cache_covers =
             matches!(space, Space::Memory) && self.cores[self.current].cache.holds(addr);
-        let hit = match (space, apic_page) {
+        let mut hit = match (space, apic_page) {
             (Space::Memory, Some(offset)) => {
                 let apic = &mut self.cores[self.current].lapic;
                 Some(Hit::new(apic, offset, "lapic"))
@@ -520,7 +532,11 @@ impl<C: Chipset> System<C> {
         if cache_covers && !written_back {
             return self.cached(addr, width, write);
         }
-        let (value, target) = match hit {
+        let (name, digits) = match space {
+            Space::Memory => ("MEM", 8),
+            Space::Io => ("IO ", 4),
+        };
+        let value = match &mut hit {
             Some(hit) => {
                 let value = match write {
                     Some(value) => {
@@ -535,18 +551,42 @@ impl<C: Chipset> System<C> {
                 if write.is_some() {
                     self.idle_time_reads = 0;
                 }
-                let target = match hit.device.name(hit.offset) {
-                    Some(register) => format!("{} {register}", hit.label),
-                    None => format!("{} +{:x}", hit.label, hit.offset),
-                };
-                (value, target)
+                value
             }
-            None => (write.unwrap_or(width.mask()), "(unmapped)".to_owned()),
-        };
-        let value = value & width.mask();
-        let (name, digits) = match space {
-            Space::Memory => ("MEM", 8),
-            Space::Io => ("IO ", 4),
+            None => write.unwrap_or(width.mask()),
+        } & width.mask();
+        if let Some(audit) = &mut self.trace.audit {
+            let (target, offset, coverage) = match &hit {
+                Some(h) => (
+                    h.label.as_ref(),
+                    h.offset,
+                    if h.device.storage_only(h.offset) {
+                        Coverage::StorageOnly
+                    } else {
+                        Coverage::Decoded
+                    },
+                ),
+                None => (name.trim(), addr, Coverage::Unmapped),
+            };
+            audit.record(AccessEvent {
+                target,
+                offset,
+                width,
+                write: write.is_some(),
+                value,
+                coverage,
+            });
+        }
+        if !self.trace.text_enabled() {
+            self.trace.events += 1;
+            return value;
+        }
+        let target = match hit {
+            Some(hit) => match hit.device.name(hit.offset) {
+                Some(register) => format!("{} {register}", hit.label),
+                None => format!("{} +{:x}", hit.label, hit.offset),
+            },
+            None => "(unmapped)".to_owned(),
         };
         let (op, arrow) = if write.is_some() {
             ("write", "<=")
@@ -653,8 +693,14 @@ impl<C: Chipset> Env for System<C> {
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
         let (value, note) = match self.msrs.read(self.current, index) {
+            _ if index == 0x10 => (self.tsc(), ""),
             Some(value) => (value, ""),
-            None => (0, "  (unmodelled)"),
+            None => {
+                if let Some(audit) = &mut self.trace.audit {
+                    audit.msr(self.current, index, false, 0, Coverage::Unmodelled);
+                }
+                (0, "  (unmodelled)")
+            }
         };
         self.log(format_args!("MSR read   {index:08x} => {value:016x}{note}"));
         Some(value)
@@ -676,18 +722,38 @@ impl<C: Chipset> Env for System<C> {
                     );
                 }
             }
+            if let Some(audit) = &mut self.trace.audit {
+                audit.msr(self.current, index, true, value, Coverage::Decoded);
+            }
             self.log(format_args!(
                 "MSR write  {index:08x} <= {value:016x}  (x2apic)"
             ));
             self.idle_time_reads = 0;
             return Some(());
         }
-        let note = match self.msrs.write(self.current, index, value) {
-            MsrWrite::Written => "",
-            MsrWrite::Locked => "  (locked)",
-            MsrWrite::ReadOnly => "  (read-only)",
-            MsrWrite::Unmodelled => "  (unmodelled)",
+        let result = if index == 0x10 {
+            // IA32_TIME_STAMP_COUNTER changes this core's epoch, not device time.
+            self.cores[self.current].tsc_offset = value.wrapping_sub(self.clock_ticks());
+            MsrWrite::Written
+        } else {
+            self.msrs.write(self.current, index, value)
         };
+        let (coverage, note) = match result {
+            MsrWrite::Written => (Coverage::Decoded, ""),
+            MsrWrite::Locked => (Coverage::Locked, "  (locked)"),
+            MsrWrite::ReadOnly => (Coverage::ReadOnly, "  (read-only)"),
+            MsrWrite::Unmodelled => (Coverage::Unmodelled, "  (unmodelled)"),
+        };
+        if let Some(audit) = &mut self.trace.audit {
+            let status = match index {
+                AMD_PATCH_LOADER | IA32_BIOS_UPDT_TRIG => Coverage::AssumedSuccess,
+                0x250 | 0x258..=0x259 | 0x268..=0x26f if coverage == Coverage::Decoded => {
+                    Coverage::StorageOnly
+                }
+                _ => coverage,
+            };
+            audit.msr(self.current, index, true, value, status);
+        }
         self.log(format_args!("MSR write  {index:08x} <= {value:016x}{note}"));
         if car::is_range_register(index) {
             self.update_cache();
@@ -742,7 +808,7 @@ impl<C: Chipset> Env for System<C> {
                 }
             }
         }
-        self.clock.now() * self.tsc_mhz / 1000
+        self.tsc()
     }
 
     fn cr0_written(&mut self, cr0: u64) {
@@ -868,6 +934,17 @@ mod tests {
 
     fn machine(code: &[(u16, &[u8])]) -> Machine<Minimal> {
         machine_with_cores(code, 1)
+    }
+
+    #[test]
+    fn resetting_the_tsc_does_not_rewind_devices_or_other_cores() {
+        let mut system = machine_with_cores(&[], 2).system;
+        system.clock.advance(500);
+        system.wrmsr(0x10, 0).unwrap();
+        assert_eq!(system.rdmsr(0x10), Some(0));
+        assert_eq!(system.rdtsc(), NANOSECONDS_PER_IO);
+        system.current = 1;
+        assert_eq!(system.rdmsr(0x10), Some(500 + NANOSECONDS_PER_IO));
     }
 
     /// The sequence firmware uses: a write-back range, ranges on, cache on.

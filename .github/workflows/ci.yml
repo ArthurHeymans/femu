@@ -15,3 +15,4 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo build -p femu && bash tests/boot.sh target/debug/femu

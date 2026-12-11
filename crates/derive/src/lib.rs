@@ -88,6 +88,7 @@ struct Member {
     constants: Tokens,
     read: Tokens,
     write: Tokens,
+    nested: bool,
     describe: Tokens,
     reset: Tokens,
 }
@@ -159,6 +160,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
                     }
                 }
             },
+            nested: false,
             describe: quote!(return Some(format!("{}[{}]", #label, (offset - #at) / #size));),
             reset: quote! {
                 let value = #reset;
@@ -195,6 +197,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
                 #after_write
             }
         },
+        nested: false,
         describe: quote!(return Some(::std::string::String::from(#label));),
         reset: quote! {
             let value = #reset;
@@ -226,6 +229,7 @@ fn block(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
         },
         read: quote!(access.forward(#at, #len, &mut self.#name);),
         write: quote!(access.forward(#at, #len, &mut self.#name);),
+        nested: true,
         // A byte the nested device has no name for stays unnamed, so the log
         // shows its offset in the outermost device.
         describe: quote! {
@@ -309,6 +313,12 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let reads = members.iter().map(|m| &m.read);
     let writes = members.iter().map(|m| &m.write);
     let resets = members.iter().map(|m| &m.reset);
+    let storage = members.iter().filter(|m| m.nested).map(|m| {
+        let (at, len, name) = (&m.at, &m.len, &m.name);
+        quote!(if offset >= Self::#at && offset - Self::#at < Self::#len {
+            return ::femu_bus::Device::storage_only(&self.#name, offset - Self::#at);
+        })
+    });
     let describes = members.iter().map(|m| {
         let (at, len, describe) = (&m.at, &m.len, &m.describe);
         quote!(if offset >= Self::#at && offset - Self::#at < Self::#len { #describe })
@@ -334,6 +344,11 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 fn write(&mut self, offset: u64, width: ::femu_bus::Width, value: u64) {
                     let access = ::femu_bus::block::Write::new(offset, width, value);
                     #(#writes)*
+                }
+
+                fn storage_only(&self, offset: u64) -> bool {
+                    #(#storage)*
+                    false
                 }
 
                 fn name(&self, offset: u64) -> Option<::std::string::String> {

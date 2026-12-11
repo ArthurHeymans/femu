@@ -8,6 +8,7 @@ license.workspace = true
 femu-bus.workspace = true
 femu-i2c.workspace = true
 femu-pci.workspace = true
+femu-nvme.workspace = true
 femu-x86.workspace = true
 sha1.workspace = true
 sha2.workspace = true

@@ -137,11 +137,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-nvme"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-pc",
+ "femu-pci",
+]
+
+[[package]]
 name = "femu-pc"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-i2c",
+ "femu-nvme",
  "femu-pci",
  "femu-x86",
  "sha1",

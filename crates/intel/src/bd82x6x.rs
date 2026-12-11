@@ -119,7 +119,7 @@ impl Mei {
 #[derive(Device)]
 #[device(reset = Self::reset_state)]
 pub struct Hpet {
-    /// General capabilities: 69.841279 ns period, 8 timers, 64-bit, legacy
+    /// General capabilities: 69.841279 ns period, 64-bit, legacy
     /// replacement capable, Intel vendor ID.
     #[reg(0x00, ro, reset = 0x0429_b17f_8086_a701)]
     pub capabilities: Reg<u64>,
@@ -139,6 +139,7 @@ pub struct Hpet {
     #[block(0xf8, len = 0x308)]
     pub timers: Latch<0x308>,
 
+    timer_count: u8,
     clock: Clock,
     /// Counter value at `since`, the clock time it was last started or set.
     base: u64,
@@ -152,7 +153,16 @@ impl Hpet {
     const HZ: u128 = 14_318_180;
 
     pub fn new(clock: Clock) -> Self {
+        Self::with_timers(clock, 8)
+    }
+
+    pub(crate) fn ich7(clock: Clock) -> Self {
+        Self::with_timers(clock, 3)
+    }
+
+    fn with_timers(clock: Clock, timer_count: u8) -> Self {
         let mut hpet = Self {
+            timer_count,
             capabilities: Reg::default(),
             reserved: Latch::default(),
             configuration: Reg::default(),
@@ -174,6 +184,9 @@ impl Hpet {
     }
 
     fn reset_state(&mut self) {
+        let count = u64::from(self.timer_count - 1);
+        let caps = self.capabilities.get() & !0x1f00;
+        self.capabilities.set(caps | count << 8);
         self.base = 0;
         self.since = 0;
     }

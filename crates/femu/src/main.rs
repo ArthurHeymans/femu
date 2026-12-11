@@ -12,7 +12,8 @@ mod x220;
 mod x60;
 mod x61;
 
-use std::collections::VecDeque;
+mod report;
+mod runner;
 use std::error::Error;
 use std::fs::File;
 use std::io;
@@ -31,10 +32,9 @@ use femu_net::{
     UlpBoot, WireBackend,
 };
 use femu_pc::ata::AtaDrive;
-use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
+use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
 use femu_smbus::Eeprom;
-use femu_x86::{Trap, seg};
 
 const USAGE: &str = "\
 usage: femu [options] <flash image>
@@ -53,6 +53,15 @@ options:
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
+  --coverage               count observable gaps even without tracing
+  --strict                 fail on unaccepted gaps
+  --allow-gaps <file>      exact gap keys, one per line (implies --strict)
+  --snapshot <file>        save last attempted writes by device, offset and width
+  --compare <file>         show differences against an earlier snapshot
+  --expect-write <key=hex> stop at the first matching snapshot write
+  --expect-serial <text>   stop successfully only when the console prints text
+  --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
+  --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
   --disk <file>            attach a raw disk image (ATA HDD0 on Intel, NVMe on
@@ -90,6 +99,8 @@ enum Board {
 }
 
 struct Options {
+    report: report::Report,
+    console: runner::Console,
     board: Board,
     cores: usize,
     spi_lock: bool,
@@ -102,6 +113,8 @@ struct Options {
     max_instructions: u64,
     trace: Option<PathBuf>,
     no_trace: bool,
+    x60_tpm: bool,
+    x60_preamble: Option<u8>,
     instructions: bool,
     routes: bool,
     /// SMBus address and contents of each SPD EEPROM.
@@ -223,6 +236,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut max_instructions = 100_000_000;
     let mut trace = None;
     let mut no_trace = false;
+    let mut report = report::Report::default();
+    let mut expect = None;
+    let mut x60_tpm = false;
+    let mut x60_preamble = None;
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
@@ -287,6 +304,32 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--trace" => trace = Some(PathBuf::from(value()?)),
             "--no-trace" => no_trace = true,
+            "--coverage" => report.coverage = true,
+            "--strict" => report.strict = true,
+            "--allow-gaps" => {
+                report.allow = Some(value()?.into());
+                report.strict = true;
+            }
+            "--snapshot" => report.snapshot = Some(value()?.into()),
+            "--compare" => report.compare = Some(value()?.into()),
+            "--expect-write" => {
+                let arg = value()?;
+                let (key, hex) = arg.rsplit_once('=').ok_or("expected snapshot key=hex")?;
+                let n = u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+                    .map_err(|_| "invalid write value")?;
+                report.checkpoint = Some((key.to_owned(), n));
+            }
+            "--expect-serial" => expect = Some(value()?),
+            "--x60-tpm" => x60_tpm = true,
+            "--x60-preamble" => {
+                x60_preamble = Some(
+                    value()?
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=51).contains(n))
+                        .ok_or("expected preamble in 1..=51")?,
+                )
+            }
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
@@ -370,7 +413,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         Some(ref s) => Some(parse_nic(s, nic_ulp)?),
         None => None,
     };
+    if expect.is_some() && report.checkpoint.is_some() {
+        return Err("choose one of --expect-write or --expect-serial".into());
+    }
+    if (x60_tpm || x60_preamble.is_some()) && !matches!(board, Board::X60) {
+        return Err("X60 options require --machine x60".into());
+    }
     Ok(Options {
+        report,
+        console: runner::Console::new(expect)?,
         board,
         cores,
         spi_lock,
@@ -383,6 +434,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         max_instructions,
         trace,
         no_trace,
+        x60_tpm,
+        x60_preamble,
         instructions,
         routes,
         spd,
@@ -400,77 +453,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     })
 }
 
-fn run_loop<C: Chipset>(
-    mut machine: Machine<C>,
-    max_instructions: u64,
-    log_instructions: bool,
-    dumps: &[(u64, usize, PathBuf)],
-    mut on_step: impl FnMut(&mut Machine<C>) -> bool,
-    after: impl FnOnce(&mut Machine<C>) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let mut recent = VecDeque::with_capacity(64);
-
-    // `None` is the instruction limit.
-    let stop = loop {
-        if machine.system.instructions >= max_instructions || on_step(&mut machine) {
-            break None;
-        }
-        let at = (machine.cpus[0].seg[seg::CS].selector, machine.cpus[0].ip);
-        if recent.len() == recent.capacity() {
-            recent.pop_front();
-        }
-        recent.push_back(at);
-        if log_instructions {
-            let text = machine.disassemble();
-            let note = format_args!("[{:04x}:{:08x}] {text}", at.0, at.1);
-            machine.system.trace.note(note)?;
-        }
-        if let Err(stop) = machine.step() {
-            break Some(stop);
-        }
-    };
-    machine.system.trace.flush()?;
-    for (addr, len, path) in dumps {
-        let mut bytes = vec![0u8; *len];
-        let access = femu_pc::Access {
-            write: false,
-            fetch: false,
-            smm: false,
-        };
-        let got = machine.system.chipset.peek(*addr, access, &mut bytes);
-        std::fs::write(path, &bytes[..got]).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-
-    let reason = match stop {
-        None => "instruction limit reached".into(),
-        Some(Stop::Halted) => "processor halted with interrupts disabled".into(),
-        Some(Stop::Trap(Trap::Fault(fault))) => format!("fault {fault:?}"),
-        Some(Stop::Trap(Trap::Unimplemented(what))) => format!("unimplemented: {what}"),
-        Some(Stop::FetchedUnmapped(addr)) => {
-            format!("executed unmapped memory at {addr:#010x}")
-        }
-        Some(Stop::Trace(error)) => return Err(error.into()),
-    };
-    eprintln!("stopped: {reason}");
-    eprintln!(
-        "{} instructions, {} logged accesses",
-        machine.system.instructions, machine.system.trace.events
-    );
-    let path: Vec<_> = recent
-        .iter()
-        .map(|(cs, ip)| format!("{cs:04x}:{ip:x}"))
-        .collect();
-    eprintln!("last instructions: {}", path.join(" "));
-    eprintln!("next: {}", machine.disassemble());
-    eprintln!("{}", machine.cpus[0]);
-    if machine.cpus.len() > 1 {
-        eprintln!("cpu1:\n{}", machine.cpus[1]);
-    }
-    after(&mut machine)
-}
-
 fn run_machine<C>(
     mut chipset: C,
+    spds: Vec<(u8, Vec<u8>)>,
     cpu: CpuModel,
     clock: Clock,
     trace: Trace,
@@ -479,12 +464,8 @@ fn run_machine<C>(
 where
     C: Chipset + DerefMut<Target = IchSouthbridge>,
 {
-    for (address, file) in &options.spd {
-        let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if contents.is_empty() {
-            return Err(format!("{}: empty SPD image", file.display()).into());
-        }
-        chipset.smbus.bus.attach(*address, Eeprom::new(contents));
+    for (address, contents) in spds {
+        chipset.smbus.bus.attach(address, Eeprom::new(contents));
     }
     if let Some(path) = &options.cmos {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -532,61 +513,51 @@ where
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
-    run_loop(
-        machine,
-        options.max_instructions,
-        options.instructions,
-        &options.dumps,
-        |machine| {
-            while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
-                machine.system.chipset.i8042.push_scancode(keys[next_key].1);
-                next_key += 1;
+    let outcome = runner::execute(&mut machine, options, options.max_instructions, |machine| {
+        while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
+            machine.system.chipset.i8042.push_scancode(keys[next_key].1);
+            next_key += 1;
+        }
+        false
+    })?;
+    if let Some(path) = &options.save_cmos {
+        std::fs::write(path, machine.system.chipset.cmos.dump())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let vga = machine.system.chipset.vga_text();
+    if !vga.is_empty() {
+        eprintln!("vga text:");
+        for line in &vga {
+            eprintln!("  {line}");
+        }
+    }
+    for (&bdf, ep) in &mut machine.system.chipset.pci_endpoints {
+        let violations = ep.take_violations(bdf);
+        if !violations.is_empty() {
+            eprintln!("pci endpoint {bdf} violations ({}):", violations.len());
+            for v in &violations {
+                eprintln!("  {v}");
             }
-            false
-        },
-        |machine| {
-            if let Some(path) = &options.save_cmos {
-                std::fs::write(path, machine.system.chipset.cmos.dump())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    if options.routes {
+        let routes = machine.system.chipset.interrupt_routes();
+        for route in &routes {
+            eprintln!("route: {route}");
+        }
+        if let Some(prt) = femu_pc::acpi::read_prt_from_ram(machine.system.chipset.ram_bytes()) {
+            let mismatches = femu_pc::acpi::verify_root_routes(&routes, &prt);
+            eprintln!(
+                "acpi _PRT: {} entries parsed, {} mismatches",
+                prt.len(),
+                mismatches.len()
+            );
+            for mismatch in mismatches {
+                eprintln!("  mismatch: {mismatch:?}");
             }
-            let vga = machine.system.chipset.vga_text();
-            if !vga.is_empty() {
-                eprintln!("vga text:");
-                for line in &vga {
-                    eprintln!("  {line}");
-                }
-            }
-            for (&bdf, ep) in &mut machine.system.chipset.pci_endpoints {
-                let violations = ep.take_violations(bdf);
-                if !violations.is_empty() {
-                    eprintln!("pci endpoint {bdf} violations ({}):", violations.len());
-                    for v in &violations {
-                        eprintln!("  {v}");
-                    }
-                }
-            }
-            if options.routes {
-                let routes = machine.system.chipset.interrupt_routes();
-                for route in &routes {
-                    eprintln!("route: {route}");
-                }
-                if let Some(prt) =
-                    femu_pc::acpi::read_prt_from_ram(machine.system.chipset.ram_bytes())
-                {
-                    let mismatches = femu_pc::acpi::verify_root_routes(&routes, &prt);
-                    eprintln!(
-                        "acpi _PRT: {} entries parsed, {} mismatches",
-                        prt.len(),
-                        mismatches.len()
-                    );
-                    for mismatch in mismatches {
-                        eprintln!("  mismatch: {mismatch:?}");
-                    }
-                }
-            }
-            Ok(())
-        },
-    )
+        }
+    }
+    outcome.check(options, &machine.system.trace)
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -607,27 +578,50 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         trace.set_event_log(Box::new(File::create(path)?));
     }
     let clock = Clock::new();
+    if options.report.enabled() {
+        trace.audit = Some(femu_pc::Audit::new(options.report.checkpoint.clone()));
+    }
+    let mut spds = Vec::new();
+    for (address, file) in &options.spd {
+        let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if contents.is_empty() {
+            return Err(format!("{}: empty SPD image", file.display()).into());
+        }
+        spds.push((*address, contents));
+    }
     match options.board {
         Board::X60 => {
-            let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            let mut chipset = x60::chipset(flash, clock.clone(), options.console.writer());
+            if options.x60_tpm {
+                x60::attach_tpm(&mut chipset);
+            }
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
+            } else {
+                x60::configure_memory(&mut chipset, &spds, options.x60_preamble.unwrap_or(8))?;
             }
-            run_machine(chipset, yonah::t2400(), clock, trace, options)
+            run_machine(chipset, spds, yonah::t2400(), clock, trace, options)
         }
         Board::X61 => {
-            let mut chipset = x61::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            let mut chipset = x61::chipset(flash, clock.clone(), options.console.writer());
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(chipset, merom::t7300(), clock, trace, options)
+            run_machine(chipset, spds, merom::t7300(), clock, trace, options)
         }
         Board::X220 => {
-            let mut chipset = x220::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            let mut chipset = x220::chipset(flash, clock.clone(), options.console.writer());
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(chipset, model_206ax::i5_2540m(), clock, trace, options)
+            run_machine(
+                chipset,
+                spds,
+                model_206ax::i5_2540m(),
+                clock,
+                trace,
+                options,
+            )
         }
         Board::K11 | Board::Fw16 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin => {
             if options.kernel.is_some()
@@ -648,178 +642,107 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 Board::S4056Turin => AmdSoc::Turin,
                 _ => unreachable!(),
             };
-            let mut disk_data = match &options.disk {
-                Some(path) => {
-                    Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
-                }
-                None => None,
-            };
-            let mut current_flash = flash;
-            let mut current_cmos: Option<[u8; 256]> = match &options.cmos {
-                Some(path) => {
-                    let bytes =
-                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    let arr: [u8; 256] = bytes.try_into().map_err(|v: Vec<u8>| {
+            runner::rebooting(
+                options,
+                flash,
+                trace,
+                |current_flash, clock| {
+                    let phoenix_cores = CoreCount::new(options.cores).ok_or_else(|| {
                         format!(
-                            "{}: CMOS image must be 256 bytes, got {}",
-                            path.display(),
-                            v.len()
+                            "--cores: {} supports 1..=8 cores (got {})",
+                            match options.board {
+                                Board::K11 => "k11",
+                                _ => "fw16",
+                            },
+                            options.cores
                         )
                     })?;
-                    Some(arr)
-                }
-                None => None,
-            };
-            const MAX_RESETS: u32 = 4;
-            let mut remaining = options.max_instructions;
-            let mut trace = Some(trace);
-            for boot_num in 0..=MAX_RESETS {
-                let clock = Clock::new();
-                let phoenix_cores = CoreCount::new(options.cores).ok_or_else(|| {
-                    format!(
-                        "--cores: {} supports 1..=8 cores (got {})",
-                        match options.board {
-                            Board::K11 => "k11",
-                            _ => "fw16",
-                        },
-                        options.cores
-                    )
-                })?;
-                let mut chipset = match options.board {
-                    Board::K11 => k11::chipset(
-                        current_flash,
-                        clock.clone(),
-                        Box::new(io::stderr()),
-                        phoenix_cores,
-                    )?,
-                    Board::Fw16 => fw16::chipset(
-                        current_flash,
-                        clock.clone(),
-                        Box::new(io::stderr()),
-                        phoenix_cores,
-                    )?,
-                    Board::S8040 => sp5::tyan_s8040(
-                        current_flash,
-                        clock.clone(),
-                        Box::new(io::stderr()),
-                        phoenix_cores,
-                        options.boot_slot,
-                        options.spi_lock,
-                    )?,
-                    Board::S4056Genoa => sp5::msi_s4056(
-                        AmdSoc::Genoa,
-                        current_flash,
-                        clock.clone(),
-                        Box::new(io::stderr()),
-                        phoenix_cores,
-                        options.boot_slot,
-                        options.spi_lock,
-                    )?,
-                    Board::S4056Turin => sp5::msi_s4056(
-                        AmdSoc::Turin,
-                        current_flash,
-                        clock.clone(),
-                        Box::new(io::stderr()),
-                        phoenix_cores,
-                        options.boot_slot,
-                        options.spi_lock,
-                    )?,
-                    _ => unreachable!(),
-                };
-                if let Some(cmos) = &current_cmos {
-                    chipset.cmos.load(cmos);
-                }
-                if let Some(data) = disk_data.take() {
-                    chipset.attach_nvme(data);
-                }
-                if let Some((family, dev_id)) = options.nic {
-                    let mut cfg = IntelGbEConfig::new(family)
-                        .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x01])
-                        .with_link(options.nic_link)
-                        .with_interrupt_line(11);
-                    if let Some(id) = dev_id {
-                        cfg = cfg.with_device_id(id);
-                    }
-                    let wire: Box<dyn WireBackend> = if let Some(path) = &options.pxe {
-                        let data =
-                            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                        let name = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "bootx64.efi".into());
-                        Box::new(PxeWire::new(PxeConfig::new(name, data)))
-                    } else {
-                        Box::new(LoopbackWire::new())
+                    let mut chipset = match options.board {
+                        Board::K11 => k11::chipset(
+                            current_flash,
+                            clock.clone(),
+                            options.console.writer(),
+                            phoenix_cores,
+                        )?,
+                        Board::Fw16 => fw16::chipset(
+                            current_flash,
+                            clock.clone(),
+                            options.console.writer(),
+                            phoenix_cores,
+                        )?,
+                        Board::S8040 => sp5::tyan_s8040(
+                            current_flash,
+                            clock.clone(),
+                            options.console.writer(),
+                            phoenix_cores,
+                            options.boot_slot,
+                            options.spi_lock,
+                        )?,
+                        Board::S4056Genoa => sp5::msi_s4056(
+                            AmdSoc::Genoa,
+                            current_flash,
+                            clock.clone(),
+                            options.console.writer(),
+                            phoenix_cores,
+                            options.boot_slot,
+                            options.spi_lock,
+                        )?,
+                        Board::S4056Turin => sp5::msi_s4056(
+                            AmdSoc::Turin,
+                            current_flash,
+                            clock.clone(),
+                            options.console.writer(),
+                            phoenix_cores,
+                            options.boot_slot,
+                            options.spi_lock,
+                        )?,
+                        _ => unreachable!(),
                     };
-                    chipset.attach_nic(Box::new(IntelGbE::new(cfg, wire)));
-                }
-                let reset_cs_base = chipset.boot.reset_cs_base;
-                let mut machine = Machine::new(
-                    chipset,
-                    femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
-                    clock,
-                    trace.take().unwrap_or_else(Trace::discard),
-                );
-                machine.set_reset_cs_base(reset_cs_base);
-
-                let mut next_flash = None;
-                let mut final_flash = None;
-                let mut ran = 0u64;
-                run_loop(
-                    machine,
-                    remaining,
-                    options.instructions,
-                    &options.dumps,
-                    |m| boot_num < MAX_RESETS && m.system.chipset.reset_pending(),
-                    |machine| {
-                        ran = machine.system.instructions;
-                        if let Some(nvme) = &machine.system.chipset.nvme {
-                            eprintln!(
-                                "nvme: {} reads, {} writes ({} dma violations)",
-                                nvme.reads,
-                                nvme.writes,
-                                nvme.dma_violations().len()
-                            );
+                    if let Some((family, dev_id)) = options.nic {
+                        let mut cfg = IntelGbEConfig::new(family)
+                            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x01])
+                            .with_link(options.nic_link)
+                            .with_interrupt_line(11);
+                        if let Some(id) = dev_id {
+                            cfg = cfg.with_device_id(id);
                         }
-                        let gpio_violations = machine.system.chipset.gpio.take_violations();
-                        for v in &gpio_violations {
-                            eprintln!("gpio violation: {v}");
-                        }
-                        let xhci_violations = machine.system.chipset.xhci.take_violations();
-                        for v in &xhci_violations {
-                            eprintln!("xhci violation: {v}");
-                        }
-                        trace = Some(std::mem::replace(
-                            &mut machine.system.trace,
-                            Trace::discard(),
-                        ));
-                        disk_data = machine.system.chipset.nvme_disk_bytes();
-                        current_cmos = Some(*machine.system.chipset.cmos.dump());
-                        if boot_num < MAX_RESETS && machine.system.chipset.take_reset() {
-                            next_flash = Some(machine.system.chipset.flash_bytes());
-                        } else if options.save_flash.is_some() {
-                            final_flash = Some(machine.system.chipset.flash_bytes());
-                        }
-                        Ok(())
-                    },
-                )?;
-                remaining = remaining.saturating_sub(ran);
-                if let Some(updated) = next_flash
-                    && remaining > 0
-                {
-                    eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
-                    current_flash = updated;
-                    continue;
-                }
-                if let (Some(path), Some(bytes)) = (&options.save_flash, &final_flash) {
-                    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                if let (Some(path), Some(cmos)) = (&options.save_cmos, &current_cmos) {
-                    std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                break;
-            }
-            Ok(())
+                        let wire: Box<dyn WireBackend> = if let Some(path) = &options.pxe {
+                            let data = std::fs::read(path)
+                                .map_err(|e| format!("{}: {e}", path.display()))?;
+                            let name = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "bootx64.efi".into());
+                            Box::new(PxeWire::new(PxeConfig::new(name, data)))
+                        } else {
+                            Box::new(LoopbackWire::new())
+                        };
+                        chipset.attach_nic(Box::new(IntelGbE::new(cfg, wire)));
+                    }
+                    Ok((
+                        chipset,
+                        femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
+                    ))
+                },
+                |machine| {
+                    if let Some(nvme) = &machine.system.chipset.nvme {
+                        eprintln!(
+                            "nvme: {} reads, {} writes ({} dma violations)",
+                            nvme.reads,
+                            nvme.writes,
+                            nvme.dma_violations().len()
+                        );
+                    }
+                    let gpio_violations = machine.system.chipset.gpio.take_violations();
+                    for v in &gpio_violations {
+                        eprintln!("gpio violation: {v}");
+                    }
+                    let xhci_violations = machine.system.chipset.xhci.take_violations();
+                    for v in &xhci_violations {
+                        eprintln!("xhci violation: {v}");
+                    }
+                },
+            )
         }
         Board::Mj11 => {
             if options.kernel.is_some()
@@ -833,28 +756,6 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         .into(),
                 );
             }
-            let mut disk_data = match &options.disk {
-                Some(path) => {
-                    Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
-                }
-                None => None,
-            };
-            let mut current_flash = flash;
-            let mut current_cmos: Option<[u8; 256]> = match &options.cmos {
-                Some(path) => {
-                    let bytes =
-                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    let arr: [u8; 256] = bytes.try_into().map_err(|v: Vec<u8>| {
-                        format!(
-                            "{}: CMOS image must be 256 bytes, got {}",
-                            path.display(),
-                            v.len()
-                        )
-                    })?;
-                    Some(arr)
-                }
-                None => None,
-            };
             let pxe_payload = match &options.pxe {
                 Some(path) => {
                     let bytes =
@@ -880,104 +781,61 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 nic_link: options.nic_link,
                 pxe_payload,
             };
-            const MAX_RESETS: u32 = 4;
-            let mut remaining = options.max_instructions;
-            let mut trace = Some(trace);
-            for boot_num in 0..=MAX_RESETS {
-                let clock = Clock::new();
-                let mut chipset = mj11::chipset(
-                    current_flash,
-                    clock.clone(),
-                    Box::new(io::stderr()),
-                    &mj11_opts,
-                )?;
-                if let Some(cmos) = &current_cmos {
-                    chipset.cmos.load(cmos);
-                }
-                if let Some(data) = disk_data.take() {
-                    chipset.attach_nvme(data);
-                }
-                let reset_cs_base = chipset.boot.reset_cs_base;
-                let mut machine = Machine::new(
-                    chipset,
-                    femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores),
-                    clock,
-                    trace.take().unwrap_or_else(Trace::discard),
-                );
-                machine.set_reset_cs_base(reset_cs_base);
-
-                let mut next_flash = None;
-                let mut ran = 0u64;
-                run_loop(
-                    machine,
-                    remaining,
-                    options.instructions,
-                    &options.dumps,
-                    |m| boot_num < MAX_RESETS && m.system.chipset.reset_pending(),
-                    |machine| {
-                        ran = machine.system.instructions;
-                        let spi_stats = machine.system.chipset.spi.stats();
+            runner::rebooting(
+                options,
+                flash,
+                trace,
+                |current_flash, clock| {
+                    let chipset = mj11::chipset(
+                        current_flash,
+                        clock.clone(),
+                        options.console.writer(),
+                        &mj11_opts,
+                    )?;
+                    Ok((
+                        chipset,
+                        femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores),
+                    ))
+                },
+                |machine| {
+                    let spi_stats = machine.system.chipset.spi.stats();
+                    eprintln!(
+                        "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, locked={})",
+                        spi_stats.commands,
+                        spi_stats.reads,
+                        spi_stats.programs,
+                        spi_stats.erases_4k,
+                        spi_stats.erases_64k,
+                        spi_stats.illegal_accesses,
+                        machine.system.chipset.spi.is_write_protected(),
+                    );
+                    for v in machine.system.chipset.spi.take_violations() {
+                        eprintln!("spi100 violation: {v}");
+                    }
+                    if let Some(nic) = &mut machine.system.chipset.nic1 {
                         eprintln!(
-                            "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, locked={})",
-                            spi_stats.commands,
-                            spi_stats.reads,
-                            spi_stats.programs,
-                            spi_stats.erases_4k,
-                            spi_stats.erases_64k,
-                            spi_stats.illegal_accesses,
-                            machine.system.chipset.spi.is_write_protected(),
+                            "nic1: {} tx, {} rx, {} resets",
+                            nic.tx_frames(),
+                            nic.rx_frames(),
+                            nic.resets(),
                         );
-                        for v in machine.system.chipset.spi.take_violations() {
-                            eprintln!("spi100 violation: {v}");
+                        for v in nic.take_violations() {
+                            eprintln!("nic1 violation: {v}");
                         }
-                        if let Some(nic) = &mut machine.system.chipset.nic1 {
-                            eprintln!(
-                                "nic1: {} tx, {} rx, {} resets",
-                                nic.tx_frames(),
-                                nic.rx_frames(),
-                                nic.resets(),
-                            );
-                            for v in nic.take_violations() {
-                                eprintln!("nic1 violation: {v}");
-                            }
-                        }
-                        if let Some(nvme) = &machine.system.chipset.nvme {
-                            eprintln!(
-                                "nvme: {} reads, {} writes ({} dma violations)",
-                                nvme.reads,
-                                nvme.writes,
-                                nvme.dma_violations().len()
-                            );
-                        }
-                        for v in machine.system.chipset.gpio.take_violations() {
-                            eprintln!("gpio violation: {v}");
-                        }
-                        trace = Some(std::mem::replace(
-                            &mut machine.system.trace,
-                            Trace::discard(),
-                        ));
-                        disk_data = machine.system.chipset.nvme_disk_bytes();
-                        current_cmos = Some(*machine.system.chipset.cmos.dump());
-                        if boot_num < MAX_RESETS && machine.system.chipset.take_reset() {
-                            next_flash = Some(machine.system.chipset.flash_bytes());
-                        }
-                        Ok(())
-                    },
-                )?;
-                remaining = remaining.saturating_sub(ran);
-                if let Some(updated) = next_flash
-                    && remaining > 0
-                {
-                    eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
-                    current_flash = updated;
-                    continue;
-                }
-                if let (Some(path), Some(cmos)) = (&options.save_cmos, &current_cmos) {
-                    std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                break;
-            }
-            Ok(())
+                    }
+                    if let Some(nvme) = &machine.system.chipset.nvme {
+                        eprintln!(
+                            "nvme: {} reads, {} writes ({} dma violations)",
+                            nvme.reads,
+                            nvme.writes,
+                            nvme.dma_violations().len()
+                        );
+                    }
+                    for v in machine.system.chipset.gpio.take_violations() {
+                        eprintln!("gpio violation: {v}");
+                    }
+                },
+            )
         }
         Board::S8030Rome | Board::S8030Milan => {
             let s8030_cores = CoreCount::new(options.cores).ok_or_else(|| {
@@ -990,26 +848,6 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 Board::S8030Rome => femu_amd::psp_boot::Sp3Gen::Rome,
                 Board::S8030Milan => femu_amd::psp_boot::Sp3Gen::Milan,
                 _ => unreachable!(),
-            };
-            let mut current_flash = flash;
-            let mut current_cmos: Option<[u8; 256]> = match &options.cmos {
-                Some(path) => {
-                    let bytes =
-                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    let arr: [u8; 256] = bytes.try_into().map_err(|v: Vec<u8>| {
-                        format!(
-                            "{}: CMOS image must be 256 bytes, got {}",
-                            path.display(),
-                            v.len()
-                        )
-                    })?;
-                    Some(arr)
-                }
-                None => None,
-            };
-            let mut disk_data = match &options.disk {
-                Some(path) => Some(std::fs::read(path)?),
-                None => None,
             };
             let pxe_payload = match &options.pxe {
                 Some(path) => {
@@ -1032,109 +870,69 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 nic_link: options.nic_link,
                 pxe_payload,
             };
-            const MAX_RESETS: u32 = 4;
-            let mut remaining = options.max_instructions;
-            let mut trace = Some(trace);
-            for boot_num in 0..=MAX_RESETS {
-                let clock = Clock::new();
-                let mut chipset = s8030::chipset(
-                    current_flash,
-                    clock.clone(),
-                    Box::new(io::stderr()),
-                    &s8030_opts,
-                )?;
-                if let Some(cmos) = &current_cmos {
-                    chipset.cmos.load(cmos);
-                }
-                if let Some(data) = disk_data.take() {
-                    chipset.attach_nvme(data);
-                }
-                let reset_cs_base = chipset.boot.reset_cs_base;
-                let cpu_model = match generation {
-                    femu_amd::psp_boot::Sp3Gen::Rome => femu_amd::sp3::epyc_7502p(s8030_cores),
-                    femu_amd::psp_boot::Sp3Gen::Milan => femu_amd::sp3::epyc_7543p(s8030_cores),
-                };
-                let mut machine = Machine::new(
-                    chipset,
-                    cpu_model,
-                    clock,
-                    trace.take().unwrap_or_else(Trace::discard),
-                );
-                machine.set_reset_cs_base(reset_cs_base);
-
-                let mut next_flash = None;
-                let mut ran = 0u64;
-                run_loop(
-                    machine,
-                    remaining,
-                    options.instructions,
-                    &options.dumps,
-                    |m| boot_num < MAX_RESETS && m.system.chipset.reset_pending(),
-                    |machine| {
-                        ran = machine.system.instructions;
-                        let spi_stats = machine.system.chipset.spi.stats();
-                        eprintln!(
-                            "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, rom_page={}, locked={})",
-                            spi_stats.commands,
-                            spi_stats.reads,
-                            spi_stats.programs,
-                            spi_stats.erases_4k,
-                            spi_stats.erases_64k,
-                            spi_stats.illegal_accesses,
-                            machine.system.chipset.spi.rom_page(),
-                            machine.system.chipset.spi.is_write_protected(),
-                        );
-                        for v in machine.system.chipset.spi.take_violations() {
-                            eprintln!("spi100 violation: {v}");
-                        }
-                        if let Some(nic) = &mut machine.system.chipset.nic {
-                            eprintln!(
-                                "nic: {} tx, {} rx, {} resets",
-                                nic.tx_frames(),
-                                nic.rx_frames(),
-                                nic.resets(),
-                            );
-                            for v in nic.take_violations() {
-                                eprintln!("nic violation: {v}");
+            runner::rebooting(
+                options,
+                flash,
+                trace,
+                |current_flash, clock| {
+                    let chipset = s8030::chipset(
+                        current_flash,
+                        clock.clone(),
+                        options.console.writer(),
+                        &s8030_opts,
+                    )?;
+                    Ok((
+                        chipset,
+                        match generation {
+                            femu_amd::psp_boot::Sp3Gen::Rome => {
+                                femu_amd::sp3::epyc_7502p(s8030_cores)
                             }
+                            femu_amd::psp_boot::Sp3Gen::Milan => {
+                                femu_amd::sp3::epyc_7543p(s8030_cores)
+                            }
+                        },
+                    ))
+                },
+                |machine| {
+                    let spi_stats = machine.system.chipset.spi.stats();
+                    eprintln!(
+                        "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, rom_page={}, locked={})",
+                        spi_stats.commands,
+                        spi_stats.reads,
+                        spi_stats.programs,
+                        spi_stats.erases_4k,
+                        spi_stats.erases_64k,
+                        spi_stats.illegal_accesses,
+                        machine.system.chipset.spi.rom_page(),
+                        machine.system.chipset.spi.is_write_protected(),
+                    );
+                    for v in machine.system.chipset.spi.take_violations() {
+                        eprintln!("spi100 violation: {v}");
+                    }
+                    if let Some(nic) = &mut machine.system.chipset.nic {
+                        eprintln!(
+                            "nic: {} tx, {} rx, {} resets",
+                            nic.tx_frames(),
+                            nic.rx_frames(),
+                            nic.resets(),
+                        );
+                        for v in nic.take_violations() {
+                            eprintln!("nic violation: {v}");
                         }
-                        if let Some(nvme) = &machine.system.chipset.nvme {
-                            eprintln!(
-                                "nvme: {} reads, {} writes ({} dma violations)",
-                                nvme.reads,
-                                nvme.writes,
-                                nvme.dma_violations().len()
-                            );
-                        }
-                        for v in machine.system.chipset.gpio.take_violations() {
-                            eprintln!("gpio violation: {v}");
-                        }
-                        trace = Some(std::mem::replace(
-                            &mut machine.system.trace,
-                            Trace::discard(),
-                        ));
-                        disk_data = machine.system.chipset.nvme_disk_bytes();
-                        current_cmos = Some(*machine.system.chipset.cmos.dump());
-                        if boot_num < MAX_RESETS && machine.system.chipset.take_reset() {
-                            next_flash = Some(machine.system.chipset.flash_bytes());
-                        }
-                        Ok(())
-                    },
-                )?;
-                remaining = remaining.saturating_sub(ran);
-                if let Some(updated) = next_flash
-                    && remaining > 0
-                {
-                    eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
-                    current_flash = updated;
-                    continue;
-                }
-                if let (Some(path), Some(cmos)) = (&options.save_cmos, &current_cmos) {
-                    std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-                break;
-            }
-            Ok(())
+                    }
+                    if let Some(nvme) = &machine.system.chipset.nvme {
+                        eprintln!(
+                            "nvme: {} reads, {} writes ({} dma violations)",
+                            nvme.reads,
+                            nvme.writes,
+                            nvme.dma_violations().len()
+                        );
+                    }
+                    for v in machine.system.chipset.gpio.take_violations() {
+                        eprintln!("gpio violation: {v}");
+                    }
+                },
+            )
         }
         Board::Md25Cg0 => {
             let pxe_bootfile = match &options.pxe {
@@ -1147,7 +945,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             let chipset = md25_cg0::chipset(
                 flash,
                 clock.clone(),
-                Box::new(io::stderr()),
+                options.console.writer(),
                 &md25_cg0::Md25Cg0Options {
                     cores: options.cores,
                     slot: options.boot_slot,
@@ -1164,65 +962,57 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             );
             machine.set_reset_cs_base(reset_cs_base);
             let mailbox_log_path = options.mailbox_log.clone();
-            run_loop(
-                machine,
-                options.max_instructions,
-                options.instructions,
-                &options.dumps,
-                |_| false,
-                |machine| {
-                    let cs = &machine.system.chipset;
-                    let spi = cs.spi.stats();
-                    let mbox = cs.mailbox_log();
-                    let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
-                    let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
-                    let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
-                    let (mm_en, mm_base, mm_len) = cs.mmconf();
-                    eprintln!(
-                        "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
-                        cs.boot.boot_slot,
-                        spi.commands,
-                        spi.reads,
-                        spi.programs,
-                        spi.erases_4k,
-                        spi.erases_64k,
-                        spi.illegal_accesses,
-                        cs.spi.is_write_protected(),
-                    );
-                    if let Some(ref nic) = cs.nic {
-                        eprintln!(
-                            "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
-                            nic.tx_frames(),
-                            nic.rx_frames(),
-                            nic.resets(),
-                        );
-                    }
-                    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
-                        && (offers | acks | tftp_s | tftp_c) != 0
-                    {
-                        eprintln!(
-                            "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
-                        );
-                    }
-                    let cxl = cs.cxl_state.borrow();
-                    eprintln!(
-                        "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-                        cxl.dvsec_ctrl,
-                        cxl.decoders[0].base,
-                        cxl.decoders[0].size,
-                        cxl.decoders[0].committed(),
-                        cxl.decoders[1].base,
-                        cxl.decoders[1].size,
-                        cxl.decoders[1].committed(),
-                    );
-                    drop(cxl);
-                    if let Some(ref path) = mailbox_log_path {
-                        write_venice_mailbox_log(path, cs)?;
-                    }
-                    Ok(())
-                },
-            )?;
-            Ok(())
+            let outcome =
+                runner::execute(&mut machine, options, options.max_instructions, |_| false)?;
+            let cs = &machine.system.chipset;
+            let spi = cs.spi.stats();
+            let mbox = cs.mailbox_log();
+            let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
+            let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
+            let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
+            let (mm_en, mm_base, mm_len) = cs.mmconf();
+            eprintln!(
+                "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
+                cs.boot.boot_slot,
+                spi.commands,
+                spi.reads,
+                spi.programs,
+                spi.erases_4k,
+                spi.erases_64k,
+                spi.illegal_accesses,
+                cs.spi.is_write_protected(),
+            );
+            if let Some(ref nic) = cs.nic {
+                eprintln!(
+                    "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
+                    nic.tx_frames(),
+                    nic.rx_frames(),
+                    nic.resets(),
+                );
+            }
+            if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
+                && (offers | acks | tftp_s | tftp_c) != 0
+            {
+                eprintln!(
+                    "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+                );
+            }
+            let cxl = cs.cxl_state.borrow();
+            eprintln!(
+                "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                cxl.dvsec_ctrl,
+                cxl.decoders[0].base,
+                cxl.decoders[0].size,
+                cxl.decoders[0].committed(),
+                cxl.decoders[1].base,
+                cxl.decoders[1].size,
+                cxl.decoders[1].committed(),
+            );
+            drop(cxl);
+            if let Some(ref path) = mailbox_log_path {
+                write_venice_mailbox_log(path, cs)?;
+            }
+            outcome.check(options, &machine.system.trace)
         }
     }
 }

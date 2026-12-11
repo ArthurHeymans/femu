@@ -6,6 +6,7 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
+use crate::bd82x6x::Hpet;
 pub use crate::ich::{ESMRAMC, HOST_BRIDGE, IGD, LPC, PEG, SATA, SMBUS, SMRAMC};
 use crate::ich::{IchGeneration, IchSouthbridge, within};
 
@@ -72,9 +73,18 @@ impl HostBridge {
     }
 }
 
+/// One populated channel. Edges are in quarter-coarse delay steps.
+#[derive(Clone, Copy)]
+pub struct Ddr2Channel {
+    pub bytes: u64,
+    pub preamble: u8,
+    pub burst: u8,
+}
+
 /// The 945GM memory controller registers at MCHBAR.
 #[derive(Device)]
 pub struct Mchbar {
+    pub channels: [Option<Ddr2Channel>; 2],
     #[block(0x000, len = 0x100)]
     pub low: Latch<0x100>,
     /// Channel 0 rank boundaries: the top of each rank, cumulative.
@@ -113,22 +123,19 @@ impl Mchbar {
         let ch1_coarse = (self.channel1.read(0x197 - 0x184, Width::B1) & 0x0f) as u8;
         let ch0_mc = (ch0_coarse << 2) | ((base >> 2) & 3) as u8;
         let ch1_mc = (ch1_coarse << 2) | (base & 3) as u8;
-        let sample = |mc: u8, low_bit: u32, high_bit: u32| -> u32 {
-            if mc >= 0x14 {
-                1 << high_bit
-            } else if mc >= 0x08 {
-                1 << low_bit
-            } else {
-                0
-            }
+        let sample = |channel: Option<Ddr2Channel>, mc: u8| match channel {
+            Some(c) if mc >= c.burst => 2,
+            Some(c) if mc >= c.preamble => 1,
+            _ => 0u32,
         };
-        base | sample(ch0_mc, 16, 17) | sample(ch1_mc, 18, 19)
+        base | sample(self.channels[0], ch0_mc) << 16 | sample(self.channels[1], ch1_mc) << 18
     }
 }
 
 pub struct I945Ich7 {
     pub host: HostBridge,
     pub mchbar: Mchbar,
+    hpet: Hpet,
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
     /// PCIe graphics port (00:01.0) extended config when enabled via DEVEN.D1EN.
@@ -173,6 +180,12 @@ impl I945Ich7 {
                 specific_9f: Latch::default(),
             },
             mchbar: Mchbar {
+                // Library callers without a board profile retain the old window.
+                channels: [Some(Ddr2Channel {
+                    bytes: u64::MAX,
+                    preamble: 8,
+                    burst: 20,
+                }); 2],
                 low: Latch::default(),
                 c0drb: Default::default(),
                 channel0: Latch::default(),
@@ -188,6 +201,7 @@ impl I945Ich7 {
             epbar: Latch::default(),
             dmibar: Latch::default(),
             peg_ext: Latch::default(),
+            hpet: Hpet::ich7(clock.clone()),
             ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Ich7, clock),
         };
         chipset.host.reset();
@@ -236,7 +250,13 @@ impl I945Ich7 {
             channel0.max(channel1)
         };
         let tolud = u64::from(self.host.tolud.get() & 0xf8) << 24;
-        (ranks * RANK_BOUNDARY_UNIT).min(tolud)
+        let installed = self
+            .mchbar
+            .channels
+            .iter()
+            .flatten()
+            .fold(0u64, |sum, c| sum.saturating_add(c.bytes));
+        (ranks * RANK_BOUNDARY_UNIT).min(tolud).min(installed)
     }
 
     fn tseg_range(&mut self) -> Option<(u64, u64)> {
@@ -291,6 +311,7 @@ impl Chipset for I945Ich7 {
 
     fn warm_reset(&mut self) {
         self.host.reset();
+        self.hpet.reset();
         self.ich.warm_reset();
     }
 
@@ -331,6 +352,12 @@ impl Chipset for I945Ich7 {
             return Some(self.config(bdf, offset & 0xfff));
         }
 
+        let hptc = self.ich.rcba.read(0x3404, Width::B1);
+        if hptc & 0x80 != 0
+            && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
+        {
+            return Some(Hit::new(&mut self.hpet, offset, "hpet"));
+        }
         self.ich.decode_mmio(addr)
     }
 
@@ -365,6 +392,40 @@ mod tests {
         chipset.mchbar.c0drb[0].set(4);
         chipset.host.tolud.set(0x08);
         chipset
+    }
+
+    #[test]
+    fn programmed_ranks_cannot_create_memory_or_strobes_on_empty_sockets() {
+        let mut pc = test_chipset();
+        pc.mchbar.channels = [None, None];
+        assert_eq!(pc.ram_top(), 0);
+        pc.mchbar.channels[0] = Some(Ddr2Channel {
+            bytes: 64 << 20,
+            preamble: 8,
+            burst: 20,
+        });
+        assert_eq!(pc.ram_top(), 64 << 20);
+        pc.mchbar.write(0x117, Width::B1, 3);
+        pc.mchbar.write(0x197, Width::B1, 3);
+        assert_eq!(pc.mchbar.read(0x2f8, Width::B4) >> 16, 1);
+    }
+
+    #[test]
+    fn ich7_hpet_follows_hptc() {
+        let mut pc = test_chipset();
+        let read = Access {
+            write: false,
+            fetch: false,
+            smm: false,
+        };
+        assert!(pc.memory(Hpet::BASE, read).is_none());
+        pc.ich.rcba.write(0x3404, Width::B1, 0x82);
+        assert!(pc.memory(Hpet::BASE, read).is_none());
+        let hit = pc.memory(Hpet::BASE + 0x2000, read).unwrap();
+        assert_eq!(hit.device.read(0, Width::B4), 0x8086_a201);
+        pc.ich.rcba.write(0x3404, Width::B1, 0x80);
+        assert!(pc.memory(Hpet::BASE + 0x2000, read).is_none());
+        assert_eq!(pc.memory(Hpet::BASE + 0x10, read).unwrap().offset, 0x10);
     }
 
     #[test]

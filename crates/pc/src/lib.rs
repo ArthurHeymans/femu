@@ -9,6 +9,7 @@
 
 pub mod acpi;
 pub mod ata;
+mod audit;
 mod car;
 pub mod chromeec;
 pub mod cmos;
@@ -19,7 +20,8 @@ pub mod ioapic;
 pub mod lapic;
 mod machine;
 pub mod msr;
-pub mod nvme;
+// Keep the original module path available to external boards.
+pub use femu_nvme as nvme;
 pub mod pic;
 pub mod pit;
 pub mod superio;
@@ -30,6 +32,7 @@ pub mod uart;
 
 use femu_bus::{Hit, Width};
 
+pub use audit::Audit;
 pub use femu_x86::SmmFormat;
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
@@ -115,6 +118,9 @@ pub trait Chipset {
 
     /// Notifies the chipset when software writes an MSR (e.g. AMD MMIO_CONF_BASE).
     fn msr_written(&mut self, _index: u32, _value: u64) {}
+
+    /// Add device-specific gaps once at the end of each boot, before reset.
+    fn report_gaps(&self, _audit: &mut Audit) {}
 
     /// Drains high-level chipset trace events (such as decoded mailbox
     /// doorbells and buffer summaries) to be written to the machine trace log.

@@ -1,0 +1,16 @@
+[package]
+name = "femu-nvme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+femu-bus.workspace = true
+femu-pci.workspace = true
+
+[dev-dependencies]
+femu-pc.workspace = true
+
+[lints]
+workspace = true

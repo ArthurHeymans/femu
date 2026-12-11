@@ -10,6 +10,8 @@
 //! multi-namespace geometries (including 4 KiB LBA and sparse NSIDs), and
 //! real-world Linux `NVME_QUIRK_*` personalities.
 
+#![forbid(unsafe_code)]
+
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1859,8 +1861,8 @@ impl PciEndpoint for Nvme {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_board::{BoardViolation, TestBoard};
-    use crate::{Access, Chipset};
+    use femu_pc::test_board::{BoardViolation, TestBoard};
+    use femu_pc::{Access, Chipset};
     use femu_pci::CMD_BUS_MASTER;
 
     fn write_sqe(ram: &mut Ram, base: u64, slot: u64, dwords: &[u32; 16]) {

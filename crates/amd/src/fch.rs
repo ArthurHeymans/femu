@@ -225,20 +225,31 @@ impl Device for PostPort {
     }
 }
 
-/// ACPI PM Timer (3.579545 MHz 32-bit counter).
+/// ACPI PM Timer (3.579545 MHz, 24 or 32 bits).
 pub(crate) struct AcpiPmTimer {
     clock: Clock,
+    mask: u64,
 }
 
 impl AcpiPmTimer {
     pub(crate) fn new(clock: Clock) -> Self {
-        Self { clock }
+        Self {
+            clock,
+            mask: 0xffff_ffff,
+        }
+    }
+    pub(crate) fn legacy(clock: Clock) -> Self {
+        Self {
+            clock,
+            mask: 0x00ff_ffff,
+        }
     }
 }
 
 impl Device for AcpiPmTimer {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        ((u128::from(self.clock.now()) * 3_579_545) / 1_000_000_000) as u64 & 0xffff_ffff
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let ticks = ((u128::from(self.clock.now()) * 3_579_545) / 1_000_000_000) as u64;
+        ((ticks & self.mask) >> (offset * 8)) & width.mask()
     }
 
     fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}

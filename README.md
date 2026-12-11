@@ -11,12 +11,11 @@ than speed.
 ## Running
 
 ```
-cargo run --release -- <flash image> [--machine <x60|x61|x220>] [--trace <file> | --no-trace] [--spd 0x50=<file>] [--disk <file>] [--cmos <file>] [--max-instructions <n>] [--instructions] [--routes]
+cargo run --release -- <flash image> --machine x60 --spd 50=dimm.bin --no-trace --expect-serial 'postcar: entered'
 ```
 
-The machine is a ThinkPad X60 (945GM, ICH7-M, Yonah) by default; `--machine`
-picks an X61 (GM965, ICH8-M, Merom) or an X220 (Sandy Bridge i5-2540M, QM67).
-The image is its flash part. Every access that reaches a device is logged with the register it hit;
+The default is a ThinkPad X60. The image is its flash part. Omit `--no-trace`
+to log device accesses other than quiet mappings such as RAM. By default
 an access nothing decodes is logged too and answered as an undriven bus would
 (all ones on a read). What firmware prints on the serial port goes to stderr.
 
@@ -33,6 +32,62 @@ them back to. The log notes each time that area changes (`CAR ...`).
 
 The run stops at an instruction limit, a HLT, a fault, code fetched from
 unmapped memory, or an instruction the interpreter has no semantics for.
+
+## Comparing firmware
+
+Use the same hardware options for each image. Here both runs stop after the
+first instruction that writes `0x48` to the SMBus control register. This
+aligns a controller operation, not necessarily the same slave or boot stage.
+
+```sh
+cargo build --release
+run() {
+    target/release/femu "$@" --machine x60 --x60-tpm --spd 50=dimm.bin \
+        --no-trace --coverage --expect-write 'smbus+00000002/1=48'
+}
+run vendor.rom --snapshot vendor.tsv
+run fstart.rom --snapshot fstart.tsv --compare vendor.tsv
+```
+
+A snapshot stores the last **attempted write** at each device label, relative
+hex offset and width in bytes. Values are hexadecimal. For unmapped addresses
+the label is `IO` or `MEM` and the offset is absolute. MSRs include the CPU.
+The report does not reconstruct final state, merge partial writes or distinguish
+instances sharing a label. FIFO traffic, timers and write-one-to-clear registers
+need the full trace. Differences go to stderr and do not fail a run.
+
+`--expect-write` and `--expect-serial` are mutually exclusive. Missing the
+milestone fails even on HLT or budget exhaustion. Without an expectation,
+those two stops end exploration normally. Interpreter errors still fail.
+Snapshots include partial runs, so check the exit code before comparing them.
+
+`--coverage` counts uncompressed accesses including unmapped probes, passive
+latches, unmodelled MSRs, ignored MSR writes and selected assumed mailbox
+replies. `--strict` rejects any reported gap. `--allow-gaps path` implies
+strict mode and accepts exact keys, one per line without the count, for example
+`Unmapped write IO+00000080/1`. It does not check every device's internal
+violations. A decoded access alone does not establish hardware fidelity.
+Reports stop accepting new data at 65,536 combined entries and fail if truncated.
+
+### Board assumptions
+
+| Machine | Initial state and limits |
+| --- | --- |
+| `x60` | Yonah reset vector. Single-density DDR2 at `50` and `51`. The synthetic receive window moves with `--x60-preamble`. RAM is capped by installed capacity, not proof of JEDEC initialization. HPET comparators do not interrupt. |
+| `x61`, `x220` | Merom or Sandy Bridge reset vector. Legacy TIS. The X220 uses calibrated DDR3 training. |
+| `k11`, `fw16`, `s8040`, `s4056-genoa`, `s4056-turin` | PSP handoff with preinitialized memory and synthetic platform data. |
+| `mj11`, `s8030-rome`, `s8030-milan` | PSP handoff. Selected SMU and PSP acknowledgements appear as `AssumedSuccess` in coverage. |
+| `md25-cg0` | Venice model with a separate mailbox log. |
+
+[ThinkWiki lists the X60 under Atmel 97SC3203](https://www.thinkwiki.org/wiki/Embedded_Security_Subsystem).
+A probe at `fed40000` does not identify a particular machine's configuration.
+Use `--x60-tpm` for a partial TPM 1.2 TIS with static PCRs or omit it to test
+an absent TPM. The direct kernel boot path bypasses firmware raminit.
+
+`bash tests/boot.sh` assembles a small public reset ROM with GNU binutils.
+`bash tests/x60.sh roms` runs local `x60-fstart.rom`, `x60-vendor-full.rom`
+and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
+postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
 
 ## Writing a device
 
@@ -106,7 +161,9 @@ the DIMMs' SPD images.
   6-series PCH (`bd82x6x.rs`: ME interface, HPET), its DRAM controller with a
   memory-training model (`snb_dram.rs`), graphics MMIO (`snb_igd.rs`) and the
   i5-2540M (`model_206ax.rs`).
-- `crates/femu`: the X60, X61 and X220 boards and the command line.
+- `crates/amd`: PSP image loading, SMN, FCH, BMC and Zen chipsets.
+- `crates/nvme`, `ahci`, `sdhci`, `net`, `spi`, `usb`: peripheral models.
+- `crates/femu`: board wiring, CLI, execution policy in `runner.rs` and comparison in `report.rs`.
 
 ## The x86 interpreter
 
@@ -119,10 +176,10 @@ word and MMX/XMM register moves/bitwise ops used by firmware, and
 Segment limits and privilege levels are not checked: firmware runs at ring 0
 and a limit violation would be a firmware bug this tool is not looking for.
 System management mode is modelled: an SMI saves state below SMBASE and RSM
-restores it (including I/O instruction restart). Paging, long mode,
-virtual-8086 mode, task switching, and full floating-point/SIMD arithmetic are
-not implemented, and reaching an unimplemented instruction stops the run with
-the instruction named; nothing is approximated silently.
+restores it (including I/O instruction restart). The interpreter supports
+long mode and IA-32e paging. It does not implement full floating-point/SIMD
+arithmetic. Unsupported instructions stop the run. Some device and CPU
+operations are approximations, including microcode updates and cache timing.
 
 A fault is reported to the caller with the processor state as it was before
 the instruction, and the caller chooses whether to deliver it.
