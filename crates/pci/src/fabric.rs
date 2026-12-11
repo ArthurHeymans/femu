@@ -267,6 +267,11 @@ pub trait PciEndpoint: Any {
         self.bar_device()
     }
 
+    /// Optional offset bias added to I/O BAR accesses forwarded to `bar_device_for(bar)`.
+    fn io_bar_offset(&self, _bar: u8) -> u64 {
+        0
+    }
+
     /// Reads from an enabled BAR at `offset`.
     fn bar_read(&mut self, _is_io: bool, offset: u64, width: Width) -> u64 {
         self.bar_device()
@@ -1118,8 +1123,9 @@ impl PciFabric {
         let (bdf, bar, off) = target?;
         let ep = self.endpoints.get_mut(&bdf)?;
         let label = ep.label();
+        let bias = ep.io_bar_offset(bar);
         let dev = ep.bar_device_for(bar)?;
-        Some(Hit::new(dev, off, label))
+        Some(Hit::new(dev, bias + off, label))
     }
 
     /// Routes a memory access to ECAM first, then active MMIO BARs.

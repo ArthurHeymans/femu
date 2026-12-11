@@ -64,8 +64,8 @@ options:
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
-  --disk <file>            attach a raw disk image (ATA HDD0 on Intel, NVMe on
-                           AMD boards); writes stay in memory
+  --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
+                           port 0 on X220, NVMe on AMD boards); writes stay in memory
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
   --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
@@ -73,7 +73,7 @@ options:
   --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
   --initrd <file>          attach an initramfs image for --kernel
   --cmdline <string>       kernel command line for --kernel
-  --pxe <file>             serve <file> over in-process DHCP+ARP+TFTP (mj11/s8030/md25-cg0)
+  --pxe <file>             serve <file> over in-process DHCP+ARP+TFTP (x220/AMD server boards)
   --boot-slot <a|b>        select preferred AMD PSP A/B firmware slot (mj11/md25-cg0)
   --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0, approx LockSpi)
   --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030)
@@ -381,6 +381,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if image.is_none() && kernel.is_none() {
         return Err("no image or --kernel given".into());
     }
+    if matches!(board, Board::X220) && pxe.is_some() && nic_arg.is_some() {
+        return Err("on --machine x220, --pxe cannot be combined with --nic".into());
+    }
+    if !matches!(
+        board,
+        Board::X220
+            | Board::Mj11
+            | Board::S8030Rome
+            | Board::S8030Milan
+            | Board::Md25Cg0
+            | Board::S8040
+            | Board::S4056Genoa
+            | Board::S4056Turin
+    ) && pxe.is_some()
+    {
+        return Err("option --pxe is only supported on x220 and AMD server boards".into());
+    }
     if !matches!(
         board,
         Board::Mj11
@@ -390,9 +407,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             | Board::S8040
             | Board::S4056Genoa
             | Board::S4056Turin
-    ) && (pxe.is_some() || spi_lock)
+    ) && spi_lock
     {
-        return Err("options --pxe/--spi-lock are only supported on AMD server boards".into());
+        return Err("option --spi-lock is only supported on AMD server boards".into());
     }
     if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
         && !spi_protect.is_empty()
@@ -474,7 +491,9 @@ where
         })?;
         chipset.cmos.load(&image);
     }
-    if let Some(path) = &options.disk {
+    if let Some(path) = &options.disk
+        && !chipset.pci_endpoints.contains_key(&Bdf::new(0, 0x1f, 2))
+    {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         chipset
             .ata_primary
@@ -610,7 +629,31 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             run_machine(chipset, spds, merom::t7300(), clock, trace, options)
         }
         Board::X220 => {
-            let mut chipset = x220::chipset(flash, clock.clone(), options.console.writer());
+            let disk = match &options.disk {
+                Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                None => None,
+            };
+            let pxe_payload = match &options.pxe {
+                Some(p) => {
+                    let data = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("boot.efi")
+                        .to_string();
+                    Some((name, data))
+                }
+                None => None,
+            };
+            let mut chipset = x220::chipset(
+                flash,
+                clock.clone(),
+                options.console.writer(),
+                x220::X220Options {
+                    disk,
+                    pxe: pxe_payload,
+                },
+            );
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
