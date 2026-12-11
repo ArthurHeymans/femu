@@ -644,7 +644,9 @@ impl<C: Chipset> Env for System<C> {
                 }
                 _ => lapic.read(u64::from(index - 0x800) << 4, Width::B4),
             };
-            self.log(format_args!("MSR read   {index:08x} => {value:016x}  (x2apic)"));
+            self.log(format_args!(
+                "MSR read   {index:08x} => {value:016x}  (x2apic)"
+            ));
             return Some(value);
         }
         // A register the model does not know reads as zero and is flagged,
@@ -674,7 +676,9 @@ impl<C: Chipset> Env for System<C> {
                     );
                 }
             }
-            self.log(format_args!("MSR write  {index:08x} <= {value:016x}  (x2apic)"));
+            self.log(format_args!(
+                "MSR write  {index:08x} <= {value:016x}  (x2apic)"
+            ));
             self.idle_time_reads = 0;
             return Some(());
         }

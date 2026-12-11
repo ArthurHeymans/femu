@@ -795,8 +795,7 @@ impl FchSpi {
     fn enable_rom_armor(&mut self, reason: &str) {
         if !self.rom_armor_active {
             self.rom_armor_active = true;
-            self.events
-                .push(format!("SPI LOCKDOWN enabled ({reason})"));
+            self.events.push(format!("SPI LOCKDOWN enabled ({reason})"));
         }
     }
 
@@ -1030,10 +1029,8 @@ impl Device for FchSpi {
                 } else if (0x04..0x0c).contains(&off) {
                     // SPI_RestrictedCmd registers: log newly configured restricted opcodes.
                     if b != 0 && self.regs[off] != b {
-                        self.events.push(format!(
-                            "SPI RESTRICTED_CMD[{:#x}] <= {b:#04x}",
-                            off - 0x04
-                        ));
+                        self.events
+                            .push(format!("SPI RESTRICTED_CMD[{:#x}] <= {b:#04x}", off - 0x04));
                     }
                     self.regs[off] = b;
                 } else {
@@ -1949,11 +1946,12 @@ impl Phoenix {
             config.soc,
         )));
         let flash_len = shared_flash.borrow().len();
-        let ext_addr = if config.soc != AmdSoc::Phoenix && flash_len >= 2 * crate::psp_boot::ROM_HALF_SIZE {
-            (boot.flash_window_base >> 24) as u8
-        } else {
-            (flash_len >> 24).saturating_sub(1) as u8
-        };
+        let ext_addr =
+            if config.soc != AmdSoc::Phoenix && flash_len >= 2 * crate::psp_boot::ROM_HALF_SIZE {
+                (boot.flash_window_base >> 24) as u8
+            } else {
+                (flash_len >> 24).saturating_sub(1) as u8
+            };
         let mut protected = config.spi_protected_ranges;
         if config.spi_lock
             && let Some(range) = boot.active_slot_range.clone()
@@ -1961,8 +1959,12 @@ impl Phoenix {
             let label = format!("active_slot_{:?}", boot.boot_slot);
             protected.push((label, range));
         }
-        let spi_mmio =
-            FchSpi::with_options(Rc::clone(&shared_flash), ext_addr, config.spi_lock, protected);
+        let spi_mmio = FchSpi::with_options(
+            Rc::clone(&shared_flash),
+            ext_addr,
+            config.spi_lock,
+            protected,
+        );
 
         let (mmconf_base, mmconf_len) = if config.soc == AmdSoc::Turin {
             (0x0000_3ffb_0000_0000u64, 1u64 << (20 + 9))
@@ -2072,11 +2074,14 @@ impl Phoenix {
     /// Attaches a PCIe NIC endpoint behind `nic_bridge` (`00:02.1`), ensuring the
     /// GPP Root Port exposes a live Gen2 x1 PCIe link.
     pub fn attach_nic(&mut self, nic: Box<dyn femu_pci::PciEndpoint>) {
-        let rp = self.pci_functions.entry(self.nic_bridge).or_insert_with(|| {
-            let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
-            func.header.configure_type1_bridge();
-            func
-        });
+        let rp = self
+            .pci_functions
+            .entry(self.nic_bridge)
+            .or_insert_with(|| {
+                let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+                func.header.configure_type1_bridge();
+                func
+            });
         rp.configure_pcie_root_port(0x58, 0x0010_0012, 0x2012, 0x0040);
         self.nic = Some(nic);
     }
@@ -2237,7 +2242,8 @@ impl Phoenix {
                     if valid_buf && buf + 12 <= ram_len {
                         self.ram.write(buf + 8, Width::B4, u64::from(flash_size));
                     }
-                    self.spi_mmio.enable_rom_armor("PSP 0x50 ARMOR_ENTER_SMM_MODE");
+                    self.spi_mmio
+                        .enable_rom_armor("PSP 0x50 ARMOR_ENTER_SMM_MODE");
                     format!("flash_size={flash_size:#x}")
                 }
                 // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: execute READ(1)/WRITE(2)/ERASE(3) against flash.

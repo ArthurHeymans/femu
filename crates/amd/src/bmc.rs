@@ -667,7 +667,7 @@ impl Ast2600Kcs {
                     0x00, 0x00, // entries
                     0x00, 0x10, // free space
                     0, 0, 0, 0, // add ts
-                    0, 0, 0, 0, // erase ts
+                    0, 0, 0, 0,    // erase ts
                     0x02, // op support
                 ]);
                 0x00

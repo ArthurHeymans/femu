@@ -267,7 +267,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     "auto" => None,
                     "a" | "A" => Some(PspBootSlot::SlotA),
                     "b" | "B" => Some(PspBootSlot::SlotB),
-                    other => return Err(format!("unknown --slot {other} (expected auto, a, or b)")),
+                    other => {
+                        return Err(format!("unknown --slot {other} (expected auto, a, or b)"));
+                    }
                 };
             }
             "--spi-lock" => spi_lock = true,
@@ -347,9 +349,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             | Board::S4056Turin
     ) && (pxe.is_some() || spi_lock)
     {
-        return Err(
-            "options --pxe/--spi-lock are only supported on AMD server boards".into(),
-        );
+        return Err("options --pxe/--spi-lock are only supported on AMD server boards".into());
     }
     if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
         && !spi_protect.is_empty()
@@ -741,8 +741,8 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         cfg = cfg.with_device_id(id);
                     }
                     let wire: Box<dyn WireBackend> = if let Some(path) = &options.pxe {
-                        let data = std::fs::read(path)
-                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        let data =
+                            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                         let name = path
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
