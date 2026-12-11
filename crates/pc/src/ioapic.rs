@@ -16,9 +16,27 @@ const MASKED: u64 = 1 << 16;
 /// Delivery status and remote IRR are read-only; the rest is reserved.
 const ENTRY_WRITABLE: u64 = 0xff00_0000_0001_afff;
 
+/// Width of the `IOAPIC_ID` register field (bits 27:24 on Intel 82093AA,
+/// bits 31:24 on AMD FCH/NBIO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdWidth {
+    Four,
+    Eight,
+}
+
+impl IdWidth {
+    const fn mask(self) -> u32 {
+        match self {
+            Self::Four => 0x0f00_0000,
+            Self::Eight => 0xff00_0000,
+        }
+    }
+}
+
 pub struct IoApic {
     index: u8,
     id: u32,
+    id_width: IdWidth,
     pub redirection: [u64; PINS],
     pending: u32,
 }
@@ -28,6 +46,7 @@ impl Default for IoApic {
         Self {
             index: 0,
             id: 0,
+            id_width: IdWidth::Four,
             redirection: [MASKED; PINS],
             pending: 0,
         }
@@ -38,6 +57,24 @@ impl IoApic {
     pub const LEN: u64 = 0x20;
     const INDEX: u64 = 0x00;
     const DATA: u64 = 0x10;
+
+    /// An I/O APIC with an 8-bit ID field (`bits 31:24`, as on AMD FCH/NBIO).
+    pub fn with_8bit_id() -> Self {
+        Self {
+            id_width: IdWidth::Eight,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the current raw `IOAPIC_ID` register value.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Programs the raw `IOAPIC_ID` register value (masked by `id_width`).
+    pub fn set_id(&mut self, value: u32) {
+        self.id = value & self.id_width.mask();
+    }
 
     /// An edge on interrupt input pin (`0..PINS`).
     pub fn raise(&mut self, pin: u8) {
@@ -91,7 +128,7 @@ impl Device for IoApic {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         match (offset, self.index, Self::entry(self.index)) {
             (Self::INDEX, ..) => self.index = value as u8,
-            (Self::DATA, 0, _) => self.id = value as u32 & 0x0f00_0000,
+            (Self::DATA, 0, _) => self.id = value as u32 & self.id_width.mask(),
             (Self::DATA, _, Some((pin, shift))) => {
                 let writable = ENTRY_WRITABLE & 0xffff_ffff << shift;
                 let entry = &mut self.redirection[pin];
@@ -102,7 +139,11 @@ impl Device for IoApic {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        let id_width = self.id_width;
+        *self = Self {
+            id_width,
+            ..Self::default()
+        };
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -157,5 +198,18 @@ mod tests {
         assert!(apic.pending());
         assert_eq!(apic.acknowledge(), Some(0x56));
         assert!(!apic.pending());
+    }
+
+    #[test]
+    fn id_width_matches_controller_variant() {
+        let mut intel = IoApic::default();
+        intel.write(0x00, Width::B1, 0);
+        intel.write(0x10, Width::B4, 0x2100_0000);
+        assert_eq!(intel.read(0x10, Width::B4), 0x0100_0000);
+
+        let mut amd = IoApic::with_8bit_id();
+        amd.write(0x00, Width::B1, 0);
+        amd.write(0x10, Width::B4, 0x2100_0000);
+        assert_eq!(amd.read(0x10, Width::B4), 0x2100_0000);
     }
 }

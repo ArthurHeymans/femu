@@ -58,6 +58,11 @@ pub struct Machine<C: Chipset> {
     /// Processors with a system management interrupt to take.
     smi: Vec<bool>,
     signature: u32,
+    /// SMM state-save format shared by all cores of this machine.
+    smm_format: femu_x86::SmmFormat,
+    /// Initial `CS.base` for cores released at the reset vector (default `0xffff_0000`,
+    /// overridden on AMD PSP platforms where the reset image is loaded in RAM).
+    reset_cs_base: u64,
     decode_cache: DecodeCache,
     pub system: System<C>,
 }
@@ -117,12 +122,18 @@ impl<C: Chipset> Machine<C> {
                 msrs.set_raw(core, IA32_APIC_BASE, apic_base & !(1 << 8));
             }
         }
+        let mut cpus = vec![Cpu::reset(model.signature); model.cores];
+        for cpu in &mut cpus {
+            cpu.smm_format = model.smm_format;
+        }
         Self {
-            cpus: vec![Cpu::reset(model.signature); model.cores],
+            cpus,
             // Only the boot processor runs from the reset vector.
             waiting: (0..model.cores).map(|index| index != 0).collect(),
             smi: vec![false; model.cores],
             signature: model.signature,
+            smm_format: model.smm_format,
+            reset_cs_base: 0xffff_0000,
             decode_cache: DecodeCache::new(),
             system: System {
                 chipset,
@@ -173,6 +184,7 @@ impl<C: Chipset> Machine<C> {
             .all(|(_, cpu)| cpu.halted);
         if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
             self.system.chipset.tick();
+            self.drain_chipset_events();
             for core in &mut self.system.cores {
                 core.lapic.tick();
             }
@@ -194,6 +206,7 @@ impl<C: Chipset> Machine<C> {
         }
 
         if let Some(kind) = self.system.chipset.take_reset() {
+            self.drain_chipset_events();
             self.reset(kind);
             return Ok(());
         }
@@ -222,12 +235,47 @@ impl<C: Chipset> Machine<C> {
         Ok(())
     }
 
+    /// Sets the reset vector `CS.base` used for the BSP and any AP released
+    /// from reset by the platform (e.g. AMD PSP RAM reset vector).
+    ///
+    /// Assumption: on Phoenix, APs released via `SMU::THREAD_ENABLE` start at
+    /// the same PSP-loaded RAM reset view (`reset_cs_base`) as the BSP.
+    pub fn set_reset_cs_base(&mut self, base: u64) {
+        self.reset_cs_base = base;
+        self.cpus[0].seg[seg::CS].base = base;
+    }
+
+    fn drain_chipset_events(&mut self) {
+        for event in self.system.chipset.take_trace_events() {
+            self.system.log(format_args!("{event}"));
+        }
+        let released = self.system.chipset.take_released_cores();
+        if released != 0 {
+            for target in 1..self.cpus.len() {
+                if target < 64 && (released & (1u64 << target)) != 0 && self.waiting[target] {
+                    self.cpus[target] = Cpu::reset(self.signature);
+                    self.cpus[target].smm_format = self.smm_format;
+                    self.cpus[target].seg[seg::CS].base = self.reset_cs_base;
+                    self.waiting[target] = false;
+                    self.system.log(format_args!(
+                        "AP {target} released at reset vector CS.base={:#010x}",
+                        self.reset_cs_base
+                    ));
+                }
+            }
+        }
+    }
+
     fn reset(&mut self, kind: crate::ResetKind) {
         if kind == crate::ResetKind::Platform {
             self.system.chipset.warm_reset();
         }
         for (index, cpu) in self.cpus.iter_mut().enumerate() {
             *cpu = Cpu::reset(self.signature);
+            cpu.smm_format = self.smm_format;
+            if index == 0 {
+                cpu.seg[seg::CS].base = self.reset_cs_base;
+            }
             self.waiting[index] = index != 0;
             self.smi[index] = false;
             self.system.cores[index] = CoreState::new(
@@ -340,10 +388,11 @@ impl<C: Chipset> Machine<C> {
                     self.system.cores[target].lapic.raise(vector as u8);
                 }
                 Some(Mode::Init) if !deassert => {
-                    // INIT keeps SMBASE.
+                    // INIT keeps SMBASE and SMM format.
                     let smbase = self.cpus[target].smbase;
                     self.cpus[target] = Cpu::reset(self.signature);
                     self.cpus[target].smbase = smbase;
+                    self.cpus[target].smm_format = self.smm_format;
                     self.system.cores[target].cr0 = 0x6000_0010;
                     self.waiting[target] = true;
                 }
@@ -552,19 +601,58 @@ impl<C: Chipset> Env for System<C> {
 
     fn cpuid(&mut self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let mut regs = (self.cpuid)(leaf, subleaf);
+        let is_amd = (self.cpuid)(0, 0)[1] == AUTHENTIC_AMD;
+        let num_cores = self.cores.len() as u32;
         if leaf == 1 {
             // CPUID loads the revision of the microcode update in effect
             // into the signature register, which software zeroes first.
             // Intel's: the revision in bits 63:32 of IA32_BIOS_SIGN_ID. AMD's
             // PATCH_LEVEL holds the patch ID the loader took (bits 31:0)
             // and CPUID leaves it alone.
-            if (self.cpuid)(0, 0)[1] != AUTHENTIC_AMD {
+            if !is_amd {
                 let rev = self.cores[self.current].microcode_revision;
                 self.msrs
                     .set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
             }
             // Each processor reports its own initial APIC ID.
             regs[1] = regs[1] & 0x00ff_ffff | (self.current as u32) << 24;
+            if is_amd {
+                regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+            }
+        } else if (leaf == 0xb || leaf == 0x1f) && regs != [0; 4] {
+            // Extended topology enumeration: EDX = x2APIC ID of current logical processor.
+            regs[3] = self.current as u32;
+            if is_amd && leaf == 0xb {
+                match subleaf {
+                    // Subleaf 0 (SMT level): 1 logical processor per core (no SMT).
+                    0 => {
+                        regs[0] = 0;
+                        regs[1] = 1;
+                    }
+                    // Subleaf 1 (Core level): `num_cores` logical processors in package.
+                    1 => {
+                        let shift = (num_cores.next_power_of_two()).trailing_zeros();
+                        regs[0] = shift;
+                        regs[1] = num_cores;
+                    }
+                    _ => {}
+                }
+            }
+        } else if is_amd && leaf == 0x8000_0008 {
+            // ECX[7:0] = NC (number of logical cores - 1), ECX[15:12] = ApicIdSize.
+            let nc = num_cores.saturating_sub(1) & 0xff;
+            let apic_id_size = if num_cores <= 1 {
+                0
+            } else {
+                (num_cores.next_power_of_two()).trailing_zeros().min(0xf)
+            };
+            regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
+        } else if is_amd && leaf == 0x8000_001e {
+            // AMD Processor Topology Information:
+            // EAX = ExtendedApicId, EBX[7:0] = CoreId, EBX[15:8] = ThreadsPerCore - 1 (0 = 1 thread).
+            regs[0] = self.current as u32;
+            regs[1] = self.current as u32;
+            regs[2] = 0; // NodeId = 0, NodesPerProcessor = 0 (1 node)
         }
         let [a, b, c, d] = regs;
         self.log(format_args!(
@@ -758,6 +846,7 @@ mod tests {
             msrs,
             cores,
             tsc_mhz: 1000,
+            smm_format: femu_x86::SmmFormat::Intel,
         };
         Machine::new(chipset, model, clock, Trace::new(Box::new(io::sink())))
     }

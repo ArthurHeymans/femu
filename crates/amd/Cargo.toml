@@ -13,5 +13,6 @@ femu-bus = { workspace = true }
 femu-derive = { workspace = true }
 femu-pc = { workspace = true }
 femu-pci = { workspace = true }
+femu-usb = { workspace = true }
 miniz_oxide = { workspace = true }
 tock-registers = { workspace = true }

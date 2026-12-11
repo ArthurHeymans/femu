@@ -35,8 +35,19 @@ pub struct MemoryHole {
     pub kind: HoleType,
 }
 
-/// Builds a minimal valid APOB image with a Group 9 / Type 9 system memory map.
+/// Builds a minimal valid APOB image with a Group 9 / Type 9 system memory map
+/// and 1 CPU core.
 pub fn build_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
+    build_apob_with_cores(top_of_system_memory, holes, 1)
+}
+
+/// Builds a minimal valid APOB image with a Group 9 / Type 9 system memory map
+/// and `cores` logical cores (1..=8, 1 thread per core) in CCD 0 / Complex 0.
+pub fn build_apob_with_cores(
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+) -> Vec<u8> {
     let mut out = Vec::new();
     // Header placeholder: signature, version, size, first_entry_offset.
     out.extend_from_slice(APOB_SIGNATURE);
@@ -72,9 +83,17 @@ pub fn build_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
     // map of the Phoenix die (openSIL
     // `APOB_CCD_LOGICAL_TO_PHYSICAL_MAP_TYPE_STRUCT_PHX`): eight CCD slots of
     // { id, one complex { id, eight cores { id, thread present[2] } } },
-    // 0xff where absent. One core with one thread: the machine's one CPU.
+    // 0xff where absent.
     let mut map = vec![0xffu8; 8 * (1 + 1 + 8 * 3)];
-    map[..5].copy_from_slice(&[0, 0, 0, 1, 0]);
+    let core_count = cores.clamp(1, 8);
+    map[0] = 0; // CCD 0
+    map[1] = 0; // Complex 0
+    for core in 0..core_count {
+        let off = 2 + core * 3;
+        map[off] = core as u8;
+        map[off + 1] = 1; // Thread 0 present
+        map[off + 2] = 0; // Thread 1 absent (no SMT)
+    }
     push_entry(&mut out, GROUP_CCX, 3, 0, &map);
     // Entry: Group 1 (MEMORY), Type 0x10 (APOB_MEM_GENERAL_CONFIGURATION_INFO_TYPE), Instance 0.
     // Queried by ApobPhxDxe / AmdMemRestoreDxeV2 (ApcbRecoveryFlag +0xf5, ApcbInstance +0x30, etc.).

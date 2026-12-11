@@ -15,13 +15,14 @@ use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use femu_amd::phoenix::CoreCount;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, yonah};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
 use femu_smbus::Eeprom;
-use femu_x86::{SmmFormat, Trap, seg};
+use femu_x86::{Trap, seg};
 
 const USAGE: &str = "\
 usage: femu [options] <flash image>
@@ -30,6 +31,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
   --machine <x60|x61|k11|fw16>  machine to emulate (default x60)
+  --cores <n>              CPU core count on AMD Phoenix boards (1..=8, default 1)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
@@ -59,6 +61,7 @@ enum Board {
 
 struct Options {
     board: Board,
+    cores: CoreCount,
     image: Option<PathBuf>,
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
@@ -117,6 +120,7 @@ fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut board = Board::X60;
+    let mut cores = CoreCount::ONE;
     let mut image = None;
     let mut kernel = None;
     let mut initrd = None;
@@ -148,6 +152,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     }
                 };
             }
+            "--cores" => {
+                let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+                cores =
+                    CoreCount::new(n).ok_or_else(|| format!("{arg}: must be between 1 and 8"))?;
+            }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
@@ -174,6 +183,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     Ok(Options {
         board,
+        cores,
         image,
         kernel,
         initrd,
@@ -391,13 +401,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             if options.kernel.is_some()
                 || options.initrd.is_some()
                 || !options.spd.is_empty()
-                || options.cmos.is_some()
-                || options.save_cmos.is_some()
                 || !options.keys.is_empty()
                 || options.routes
             {
                 return Err(
-                    "options --kernel/--initrd/--spd/--cmos/--save-cmos/--key/--routes are not supported on AMD Phoenix boards"
+                    "options --kernel/--initrd/--spd/--key/--routes are not supported on AMD Phoenix boards"
                         .into(),
                 );
             }
@@ -408,31 +416,55 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 None => None,
             };
             let mut current_flash = flash;
+            let mut current_cmos: Option<[u8; 256]> = match &options.cmos {
+                Some(path) => {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let arr: [u8; 256] = bytes.try_into().map_err(|v: Vec<u8>| {
+                        format!(
+                            "{}: CMOS image must be 256 bytes, got {}",
+                            path.display(),
+                            v.len()
+                        )
+                    })?;
+                    Some(arr)
+                }
+                None => None,
+            };
+            const MAX_RESETS: u32 = 4;
             let mut remaining = options.max_instructions;
             let mut trace = Some(trace);
-            for boot_num in 0..=2u32 {
+            for boot_num in 0..=MAX_RESETS {
                 let clock = Clock::new();
                 let mut chipset = match options.board {
-                    Board::K11 => {
-                        k11::chipset(current_flash, clock.clone(), Box::new(io::stderr()))?
-                    }
-                    Board::Fw16 => {
-                        fw16::chipset(current_flash, clock.clone(), Box::new(io::stderr()))?
-                    }
+                    Board::K11 => k11::chipset(
+                        current_flash,
+                        clock.clone(),
+                        Box::new(io::stderr()),
+                        options.cores,
+                    )?,
+                    Board::Fw16 => fw16::chipset(
+                        current_flash,
+                        clock.clone(),
+                        Box::new(io::stderr()),
+                        options.cores,
+                    )?,
                     _ => unreachable!(),
                 };
+                if let Some(cmos) = &current_cmos {
+                    chipset.cmos.load(cmos);
+                }
                 if let Some(data) = disk_data.take() {
                     chipset.attach_nvme(data);
                 }
                 let reset_cs_base = chipset.boot.reset_cs_base;
                 let mut machine = Machine::new(
                     chipset,
-                    femu_amd::phoenix::ryzen_8945hs(),
+                    femu_amd::phoenix::ryzen_8945hs_with_cores(options.cores),
                     clock,
                     trace.take().unwrap_or_else(Trace::discard),
                 );
-                machine.cpus[0].seg[seg::CS].base = reset_cs_base;
-                machine.cpus[0].smm_format = SmmFormat::Amd64;
+                machine.set_reset_cs_base(reset_cs_base);
 
                 let mut next_flash = None;
                 let mut ran = 0u64;
@@ -441,7 +473,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     remaining,
                     options.instructions,
                     &options.dumps,
-                    |m| boot_num < 2 && m.system.chipset.reset_pending(),
+                    |m| boot_num < MAX_RESETS && m.system.chipset.reset_pending(),
                     |machine| {
                         ran = machine.system.instructions;
                         if let Some(nvme) = &machine.system.chipset.nvme {
@@ -457,7 +489,8 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             Trace::discard(),
                         ));
                         disk_data = machine.system.chipset.nvme_disk_bytes();
-                        if boot_num < 2 && machine.system.chipset.take_reset() {
+                        current_cmos = Some(*machine.system.chipset.cmos.dump());
+                        if boot_num < MAX_RESETS && machine.system.chipset.take_reset() {
                             next_flash = Some(machine.system.chipset.flash_bytes());
                         }
                         Ok(())
@@ -470,6 +503,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
                     current_flash = updated;
                     continue;
+                }
+                if let (Some(path), Some(cmos)) = (&options.save_cmos, &current_cmos) {
+                    std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 break;
             }
