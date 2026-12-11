@@ -50,6 +50,11 @@ const SMU_THREAD_CONFIG: u32 = 0x0005_a81c;
 
 /// NBIO IOAPIC ID register (`IOHUB0NBIO0::IOAPIC_ID_REGISTER`).
 const NBIO_IOAPIC_ID_REG: u32 = 0x0280_1000;
+/// IOHC programmable bridge device remap table (`0x13b1_00b8 + 4 * bridge`, 20 entries).
+const IOHC_DEV_REMAP_BASE: u32 = 0x13b1_00b8;
+/// NBIO IOAPIC bridge interrupt routing table (`0x1430_0040 + 4 * bridge`, 20 entries).
+const NBIO_BR_INT_ROUTING_BASE: u32 = 0x1430_0040;
+const NBIO_MAX_BRIDGES: u32 = 20;
 /// NBIO PSP BAR low/high SMN addresses (`NBIFMM::PSP_BASE_ADDR_LO/HI`).
 pub const NBIO_PSP_BAR_LO: u32 = 0x13b1_02e0;
 pub const NBIO_PSP_BAR_HI: u32 = 0x13b1_02e4;
@@ -161,6 +166,11 @@ impl Smn {
         //   bits 3:0 = cores_per_complex - 1, bits 7:4 = complexes - 1 (0), bit 8 = NOT_SMT (1).
         let core_count = (cores.clamp(1, 8) - 1) as u32;
         regs.insert(SMU_THREAD_CONFIG, core_count | (1 << 8));
+        // Default NBIO bridge interrupt routing for Internal Bus A (`00:08.1`, devfn 0x41,
+        // bridge index 16): group 3, swizzle 2 (`0x0000_0023`), matching K11 hardware
+        // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
+        regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
+        regs.insert(NBIO_BR_INT_ROUTING_BASE + 16 * 4, 0x0000_0023);
         Self {
             regs,
             flash,
@@ -462,6 +472,30 @@ impl Smn {
             .copied()
             .unwrap_or(0);
         (lo & 1 != 0).then(|| u64::from(hi) << 32 | u64::from(lo & 0xffff_ff00))
+    }
+
+    /// Resolves the NBIO IOAPIC input pin (`0..24`) for a PCI INTx pin (`0=INTA..3=INTD`)
+    /// behind the bridge matching `devfn` (`device << 3 | function`), using the live
+    /// IOHC remap (`0x13b1_00b8`) and IOAPIC routing (`0x1430_0040`) SMN tables.
+    pub fn nbio_bridge_irq_pin(&self, devfn: u8, intx_pin: u8) -> Option<u8> {
+        for idx in 0..NBIO_MAX_BRIDGES {
+            let remap = self
+                .regs
+                .get(&(IOHC_DEV_REMAP_BASE + idx * 4))
+                .copied()
+                .unwrap_or(0);
+            if (remap & 0xff) as u8 == devfn {
+                let routing = self
+                    .regs
+                    .get(&(NBIO_BR_INT_ROUTING_BASE + idx * 4))
+                    .copied()
+                    .unwrap_or(0);
+                let group = (routing & 0x7) as u8;
+                let swizzle = ((routing >> 4) & 0x3) as u8;
+                return Some(group * 4 + (swizzle + (intx_pin & 3)) % 4);
+            }
+        }
+        None
     }
 
     /// Returns the enabled 32-bit PSP BAR base address from `NBIO_PSP_BAR_LO`, if enabled.

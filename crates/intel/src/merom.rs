@@ -63,7 +63,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
 const MAX_BASIC: u32 = 0xa;
 const MAX_EXTENDED: u32 = 0x8000_0008;
 
-fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+fn cpuid(leaf: u32, subleaf: u32, _topology: femu_pc::CpuTopology) -> [u32; 4] {
     let leaf = match leaf {
         0x8000_0000.. if leaf > MAX_EXTENDED => MAX_BASIC,
         ..0x8000_0000 if leaf > MAX_BASIC => MAX_BASIC,
@@ -104,6 +104,7 @@ fn msrs() -> Vec<MsrSpec> {
 /// A Core 2 Duo T7300: 10 times a 200 MHz (800 MT/s) bus.
 pub fn t7300() -> CpuModel {
     CpuModel {
+        vendor: femu_pc::CpuVendor::Intel,
         signature: SIGNATURE,
         cpuid,
         msrs: msrs(),

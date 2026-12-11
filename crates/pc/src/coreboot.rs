@@ -365,7 +365,7 @@ impl Default for CorebootConfig {
 
 /// Default x86-64 CPU model for direct-boot payload tests (1 GHz constant TSC).
 pub fn test_cpu_model() -> CpuModel {
-    fn cpuid(leaf: u32, _subleaf: u32) -> [u32; 4] {
+    fn cpuid(leaf: u32, _subleaf: u32, _topology: crate::CpuTopology) -> [u32; 4] {
         match leaf {
             0 => [1, 0x756e_6547, 0x6c65_746e, 0x4965_6e69], // GenuineIntel
             1 => [0x0002_06a7, 0, 0x0000_0001, 0x0780_fbff], // SSE2 + TSC + APIC + PAE
@@ -378,6 +378,7 @@ pub fn test_cpu_model() -> CpuModel {
     }
 
     CpuModel {
+        vendor: crate::CpuVendor::Intel,
         signature: 0x0002_06a7,
         cpuid,
         msrs: Vec::new(),

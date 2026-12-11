@@ -10,7 +10,10 @@ use crate::car::{self, CacheAsRam};
 use crate::lapic::{ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
 use crate::trace::Trace;
-use crate::{Access, Chipset, CpuModel, NANOSECONDS_PER_INSTRUCTION, NANOSECONDS_PER_IO};
+use crate::{
+    Access, Chipset, CpuModel, CpuTopology, CpuVendor, NANOSECONDS_PER_INSTRUCTION,
+    NANOSECONDS_PER_IO,
+};
 
 /// Devices catch up with the clock, and interrupts are looked for, once per
 /// this many instructions.
@@ -18,8 +21,6 @@ const QUANTUM: u64 = 64;
 const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
-/// CPUID 0 EBX of an AMD processor ("Auth").
-const AUTHENTIC_AMD: u32 = 0x6874_7541;
 /// AMD's microcode patch loader (MSR C001_0020).
 const AMD_PATCH_LOADER: u32 = 0xc001_0020;
 const AMD_SMM_BASE: u32 = 0xc001_0111;
@@ -97,7 +98,8 @@ pub struct System<C: Chipset> {
     current: usize,
     /// Whether the current processor is in system management mode.
     smm: bool,
-    cpuid: fn(u32, u32) -> [u32; 4],
+    cpuid: fn(u32, u32, CpuTopology) -> [u32; 4],
+    vendor: CpuVendor,
     msrs: MsrBank,
     tsc_mhz: u64,
     clock: Clock,
@@ -122,6 +124,7 @@ impl<C: Chipset> Machine<C> {
                 msrs.set_raw(core, IA32_APIC_BASE, apic_base & !(1 << 8));
             }
         }
+        let is_amd = model.vendor == CpuVendor::Amd;
         let mut cpus = vec![Cpu::reset(model.signature); model.cores];
         for cpu in &mut cpus {
             cpu.smm_format = model.smm_format;
@@ -138,17 +141,12 @@ impl<C: Chipset> Machine<C> {
             system: System {
                 chipset,
                 cores: (0..model.cores)
-                    .map(|id| {
-                        CoreState::new(
-                            id as u8,
-                            clock.clone(),
-                            (model.cpuid)(0, 0)[1] == AUTHENTIC_AMD,
-                        )
-                    })
+                    .map(|id| CoreState::new(id as u8, clock.clone(), is_amd))
                     .collect(),
                 current: 0,
                 smm: false,
                 cpuid: model.cpuid,
+                vendor: model.vendor,
                 msrs,
                 tsc_mhz: model.tsc_mhz,
                 clock,
@@ -281,7 +279,7 @@ impl<C: Chipset> Machine<C> {
             self.system.cores[index] = CoreState::new(
                 index as u8,
                 self.system.clock.clone(),
-                (self.system.cpuid)(0, 0)[1] == AUTHENTIC_AMD,
+                self.system.vendor == CpuVendor::Amd,
             );
         }
         self.system.smm = false;
@@ -302,8 +300,11 @@ impl<C: Chipset> Machine<C> {
         }
         if cpu.interruptible() {
             let vector = system.cores[index].lapic.next_vector().or_else(|| {
-                (index == 0 && system.chipset.interrupt_pending())
-                    .then(|| system.chipset.acknowledge_interrupt())
+                (index == 0 && system.chipset.interrupt_pending()).then(|| {
+                    let vec = system.chipset.acknowledge_interrupt();
+                    system.cores[index].lapic.mark_in_service(vec);
+                    vec
+                })
             });
             if let Some(vector) = vector {
                 system.idle_time_reads = 0;
@@ -349,6 +350,9 @@ impl<C: Chipset> Machine<C> {
         };
         if system.chipset.take_smi() {
             self.smi.fill(true);
+        }
+        if let Some(vector) = system.cores[index].lapic.take_eoi() {
+            system.chipset.eoi(vector);
         }
         if let Some((command, destination)) = system.cores[index].lapic.take_command() {
             self.interprocessor_interrupt(index, command, destination);
@@ -600,59 +604,22 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn cpuid(&mut self, leaf: u32, subleaf: u32) -> [u32; 4] {
-        let mut regs = (self.cpuid)(leaf, subleaf);
-        let is_amd = (self.cpuid)(0, 0)[1] == AUTHENTIC_AMD;
-        let num_cores = self.cores.len() as u32;
+        let topology = CpuTopology {
+            apic_id: self.current as u8,
+            cores: self.cores.len(),
+        };
+        let mut regs = (self.cpuid)(leaf, subleaf, topology);
         if leaf == 1 {
-            // CPUID loads the revision of the microcode update in effect
-            // into the signature register, which software zeroes first.
-            // Intel's: the revision in bits 63:32 of IA32_BIOS_SIGN_ID. AMD's
-            // PATCH_LEVEL holds the patch ID the loader took (bits 31:0)
-            // and CPUID leaves it alone.
-            if !is_amd {
+            if self.vendor == CpuVendor::Intel {
+                // Intel CPUID leaf 1 loads the microcode revision into bits 63:32
+                // of IA32_BIOS_SIGN_ID (which software zeroes first). AMD's
+                // PATCH_LEVEL holds the patch ID in bits 31:0 and CPUID leaves it alone.
                 let rev = self.cores[self.current].microcode_revision;
                 self.msrs
                     .set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
             }
-            // Each processor reports its own initial APIC ID.
-            regs[1] = regs[1] & 0x00ff_ffff | (self.current as u32) << 24;
-            if is_amd {
-                regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
-            }
-        } else if (leaf == 0xb || leaf == 0x1f) && regs != [0; 4] {
-            // Extended topology enumeration: EDX = x2APIC ID of current logical processor.
-            regs[3] = self.current as u32;
-            if is_amd && leaf == 0xb {
-                match subleaf {
-                    // Subleaf 0 (SMT level): 1 logical processor per core (no SMT).
-                    0 => {
-                        regs[0] = 0;
-                        regs[1] = 1;
-                    }
-                    // Subleaf 1 (Core level): `num_cores` logical processors in package.
-                    1 => {
-                        let shift = (num_cores.next_power_of_two()).trailing_zeros();
-                        regs[0] = shift;
-                        regs[1] = num_cores;
-                    }
-                    _ => {}
-                }
-            }
-        } else if is_amd && leaf == 0x8000_0008 {
-            // ECX[7:0] = NC (number of logical cores - 1), ECX[15:12] = ApicIdSize.
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
-                0
-            } else {
-                (num_cores.next_power_of_two()).trailing_zeros().min(0xf)
-            };
-            regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
-        } else if is_amd && leaf == 0x8000_001e {
-            // AMD Processor Topology Information:
-            // EAX = ExtendedApicId, EBX[7:0] = CoreId, EBX[15:8] = ThreadsPerCore - 1 (0 = 1 thread).
-            regs[0] = self.current as u32;
-            regs[1] = self.current as u32;
-            regs[2] = 0; // NodeId = 0, NodesPerProcessor = 0 (1 node)
+            // Initial APIC ID is owned by System (matching CoreState::new(id)).
+            regs[1] = (regs[1] & 0x00ff_ffff) | (u32::from(topology.apic_id) << 24);
         }
         if leaf == 0xb && regs[1] != 0 {
             // Extended topology reports the processor's own x2APIC ID.
@@ -851,8 +818,9 @@ mod tests {
             .collect();
         msrs.push(crate::MsrSpec::rw(IA32_APIC_BASE, 0xfee0_0800));
         let model = CpuModel {
+            vendor: CpuVendor::Intel,
             signature: 0x6e8,
-            cpuid: |_, _| [0; 4],
+            cpuid: |_, _, _| [0; 4],
             msrs,
             cores,
             tsc_mhz: 1000,
