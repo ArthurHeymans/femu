@@ -81,6 +81,7 @@ dependencies = [
  "femu-derive",
  "femu-pc",
  "femu-pci",
+ "femu-usb",
  "miniz_oxide",
  "tock-registers",
 ]

@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::io::Write;
 
-use femu_amd::phoenix::Phoenix;
+use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
 use femu_amd::psp_boot;
 use femu_bus::Clock;
 
@@ -11,15 +11,26 @@ pub fn chipset(
     flash: Vec<u8>,
     clock: Clock,
     console: Box<dyn Write>,
+    cores: CoreCount,
 ) -> Result<Phoenix, Box<dyn Error>> {
     let boot = psp_boot::load_psp_boot_image(&flash)?;
     eprintln!(
-        "k11: PSP loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x}, APOB at {:?}",
+        "k11: PSP loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x}, APOB at {:?}, cores={}",
         boot.reset_image.len(),
         boot.reset_dst,
         boot.reset_cs_base,
         boot.bl2_ram_addr,
         boot.apob_dst.map(|a| format!("{a:#010x}")),
+        cores.get(),
     );
-    Ok(Phoenix::new(flash, boot, clock, console))
+    Ok(Phoenix::with_config(
+        flash,
+        boot,
+        clock,
+        console,
+        PhoenixConfig {
+            cores,
+            ..PhoenixConfig::default()
+        },
+    ))
 }

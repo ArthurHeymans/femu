@@ -5,7 +5,7 @@ use std::error::Error;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_amd::phoenix::Phoenix;
+use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
 use femu_amd::psp_boot;
 use femu_bus::{Clock, Latch};
 use femu_pc::chromeec::{ChromeEcCmdPort, ChromeEcMemmap, ChromeEcPacket, ChromeEcState};
@@ -18,17 +18,28 @@ pub fn chipset(
     flash: Vec<u8>,
     clock: Clock,
     console: Box<dyn Write>,
+    cores: CoreCount,
 ) -> Result<Phoenix, Box<dyn Error>> {
     let boot = psp_boot::load_psp_boot_image(&flash)?;
     eprintln!(
-        "fw16: PSP loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x}, APOB at {:?}",
+        "fw16: PSP loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x}, APOB at {:?}, cores={}",
         boot.reset_image.len(),
         boot.reset_dst,
         boot.reset_cs_base,
         boot.bl2_ram_addr,
         boot.apob_dst.map(|a| format!("{a:#010x}")),
+        cores.get(),
     );
-    let mut phoenix = Phoenix::with_nvme_bridge(flash, boot, clock, console, FW16_NVME_BRIDGE);
+    let mut phoenix = Phoenix::with_config(
+        flash,
+        boot,
+        clock,
+        console,
+        PhoenixConfig {
+            nvme_bridge: FW16_NVME_BRIDGE,
+            cores,
+        },
+    );
     // Keep FCH ACPI PM1/PM_TMR at 0x400..0x40c so it does not shadow ChromeOS EC 0x800..0x900.
     phoenix.set_acpi_pm_base(0x400);
 

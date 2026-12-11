@@ -30,6 +30,7 @@ pub mod uart;
 
 use femu_bus::{Hit, Width};
 
+pub use femu_x86::SmmFormat;
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
 pub use trace::Trace;
@@ -111,6 +112,18 @@ pub trait Chipset {
 
     /// Notifies the chipset when software writes an MSR (e.g. AMD MMIO_CONF_BASE).
     fn msr_written(&mut self, _index: u32, _value: u64) {}
+
+    /// Drains high-level chipset trace events (such as decoded mailbox
+    /// doorbells and buffer summaries) to be written to the machine trace log.
+    fn take_trace_events(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Returns a bitmask of AP cores released from reset by the platform
+    /// (e.g. AMD SMU `THREAD_ENABLE` at SMN `0x0005_a818`) since the last call.
+    fn take_released_cores(&mut self) -> u64 {
+        0
+    }
 }
 
 /// The processor a board is fitted with.
@@ -125,4 +138,6 @@ pub struct CpuModel {
     pub cores: usize,
     /// Time-stamp counter ticks per microsecond.
     pub tsc_mhz: u64,
+    /// SMM state-save layout for every core of this processor.
+    pub smm_format: SmmFormat,
 }

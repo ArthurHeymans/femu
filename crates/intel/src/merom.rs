@@ -109,5 +109,6 @@ pub fn t7300() -> CpuModel {
         msrs: msrs(),
         cores: 2,
         tsc_mhz: 2000,
+        smm_format: femu_pc::SmmFormat::Intel,
     }
 }
