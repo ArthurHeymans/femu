@@ -26,6 +26,82 @@ fn mdic_cmd(phy_addr: u8, reg: u8, write: bool, data: u16) -> u32 {
 }
 
 #[test]
+fn ich9_basic_mii_uses_the_installed_phy() {
+    for (device, addr, id) in [(0x10f5, 1, 0x02a8), (0x10e5, 2, 0x0141)] {
+        let mut nic = IntelGbE::new(
+            IntelGbEConfig::new(MacFamily::Ich9).with_device_id(device),
+            Box::new(LoopbackWire::new()),
+        );
+        nic.write(0xf00, Width::B4, 1 << 5);
+        nic.write(0x20, Width::B4, mdic_cmd(addr, 2, false, 0).into());
+        assert_eq!(nic.read(0x20, Width::B4) & 0xffff, id);
+        nic.write(0x20, Width::B4, mdic_cmd(3 - addr, 0, true, 0x0800).into());
+        assert_ne!(
+            nic.read(0x20, Width::B4) & u64::from(MDIC::ERROR::SET.value),
+            0
+        );
+        assert!(matches!(
+            nic.take_violations().as_slice(),
+            [NetViolation::WrongPhyAddress { reg: 0, .. }]
+        ));
+        assert_ne!(nic.read(8, Width::B4) & 2, 0);
+    }
+}
+
+#[test]
+fn firmware_release_phy_wake_and_cable_reconnect() {
+    let wire = femu_net::QueueWire::new();
+    let mut nic = IntelGbE::new(IntelGbEConfig::new(MacFamily::Ich9), Box::new(wire.clone()))
+        .with_negotiation_delay(2)
+        .with_powered_down_phy()
+        .with_firmware_hold(2);
+    for busy in [true, true, false] {
+        assert_eq!(nic.read(0xf00, Width::B4) & 32 != 0, busy);
+    }
+    nic.write(0xf00, Width::B4, 32);
+    for _ in 0..3 {
+        assert_eq!(nic.read(8, Width::B4) & 2, 0);
+    }
+    nic.write(0x20, Width::B4, mdic_cmd(1, 0, true, 0x1200).into());
+    for up in [false, false, true] {
+        assert_eq!(nic.read(8, Width::B4) & 2 != 0, up);
+    }
+    nic.stall_negotiation();
+    for _ in 0..4 {
+        assert_eq!(nic.read(8, Width::B4) & 2, 0);
+    }
+    nic.write(0x20, Width::B4, mdic_cmd(1, 0, true, 0x1200).into());
+    for up in [false, false, true] {
+        assert_eq!(nic.read(8, Width::B4) & 2 != 0, up);
+    }
+    wire.set_link_up(false);
+    assert_eq!(nic.read(8, Width::B4) & 2, 0);
+    wire.set_link_up(true);
+    for up in [false, false, true] {
+        nic.write(0x20, Width::B4, mdic_cmd(1, 1, false, 0).into());
+        assert_eq!(nic.read(0x20, Width::B4) & 4 != 0, up);
+    }
+    assert!(nic.take_violations().is_empty());
+}
+
+#[test]
+fn spt_mulr_workaround_uses_fextnvm11() {
+    let mut nic = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::Spt {
+            ulp: UlpBoot::Active,
+            me: MeMode::Absent,
+        }),
+        Box::new(LoopbackWire::new()),
+    );
+    let disable_mulr_fix = 0x2000;
+    nic.write(0x5BBC, Width::B4, disable_mulr_fix);
+    assert_eq!(
+        nic.read(0x5BBC, Width::B4) & disable_mulr_fix,
+        disable_mulr_fix
+    );
+}
+
+#[test]
 fn spt_ulp_rejects_wrong_phy_addr_and_signals_mdic_err_on_smbus_switch() {
     let mut nic = IntelGbE::new(
         IntelGbEConfig::new(MacFamily::Spt {

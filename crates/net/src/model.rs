@@ -5,8 +5,10 @@
 pub enum PhyGen {
     /// M88E1111 / M88E1141 (82573L).
     M88,
-    /// 82567 / 82574 BM PHY (M88-style status reg 17, dual-address paged map).
+    /// Discrete 82574 BM PHY.
     Bm,
+    /// ICH9 BM with page-zero MII on MDIO address 2.
+    IntegratedBm,
     /// IGP03E1000 (ICH8 / 82566).
     Igp3,
     /// 82577 HV PHY (5-series PCH, PHY ID `0x0154_0050`).
@@ -21,7 +23,7 @@ impl PhyGen {
     pub const fn phy_id(self) -> (u16, u16) {
         match self {
             Self::M88 => (0x0141, 0x0CC0),
-            Self::Bm => (0x0141, 0x0CB1),
+            Self::Bm | Self::IntegratedBm => (0x0141, 0x0CB1),
             Self::Igp3 => (0x02A8, 0x0390),
             Self::Hv82577 => (0x0154, 0x0050),
             Self::Hv82579 => (0x0154, 0x0090),
@@ -176,7 +178,7 @@ impl MacFamily {
             Self::Ich9 => MacSpec {
                 device_id: 0x10F5,
                 revision: 0x03,
-                phy: PhyGen::Bm,
+                phy: PhyGen::Igp3,
                 nvm: NvmKind::FlashBar1,
                 has_eecd: true,
                 has_fextnvm: true,
@@ -282,6 +284,15 @@ impl IntelGbEConfig {
             bar0_base: 0xF000_0000,
             bar1_base: 0xF002_0000,
             interrupt_line: 11,
+        }
+    }
+
+    /// Resolve the PHY after PCI identity overrides. Only integrated BM uses
+    /// the split MDIO map; the discrete 82574 uses address 1 for basic MII.
+    pub const fn phy(&self) -> PhyGen {
+        match (self.family, self.device_id) {
+            (MacFamily::Ich9, 0x10e5) => PhyGen::IntegratedBm,
+            _ => self.family.spec().phy,
         }
     }
 

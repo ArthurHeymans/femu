@@ -116,6 +116,10 @@ impl UlpMachine {
 pub struct IntelPhy {
     kind: PhyGen,
     link: LinkMode,
+    target: LinkMode,
+    cable: bool,
+    negotiation_polls: u32,
+    remaining: Option<u32>,
     ulp: UlpMachine,
     /// Page selected on MDIO address 1 (IGP/BM/HV high pages via reg 31, or M88 via reg 22).
     page_addr1: u16,
@@ -134,6 +138,10 @@ impl IntelPhy {
         let mut phy = Self {
             kind,
             link,
+            target: link,
+            cable: true,
+            negotiation_polls: 0,
+            remaining: Some(0),
             ulp: UlpMachine::new(ulp_boot, me_mode),
             page_addr1: 0,
             page_addr2: 0,
@@ -178,13 +186,53 @@ impl IntelPhy {
     }
 
     pub fn set_link(&mut self, link: LinkMode) {
-        self.link = link;
+        self.target = link;
+        self.delay_negotiation(self.negotiation_polls);
+    }
+
+    fn refresh(&mut self) {
+        self.link = if self.cable && self.remaining == Some(0) && self.bmcr & (1 << 11) == 0 {
+            self.target
+        } else {
+            LinkMode::Down
+        };
+    }
+
+    pub(crate) fn set_cable(&mut self, connected: bool) {
+        if connected != self.cable {
+            self.cable = connected;
+            self.delay_negotiation(self.negotiation_polls);
+        }
+    }
+
+    pub(crate) fn delay_negotiation(&mut self, polls: u32) {
+        self.negotiation_polls = polls;
+        self.remaining = Some(if self.bmcr & (1 << 12) != 0 { polls } else { 0 });
+        self.refresh();
+    }
+
+    pub(crate) fn poll_link(&mut self) {
+        if self.cable && self.bmcr & (1 << 11) == 0 {
+            self.remaining = self.remaining.map(|n| n.saturating_sub(1));
+            self.refresh();
+        }
+    }
+
+    pub(crate) fn stall_negotiation(&mut self) {
+        self.remaining = None;
+        self.refresh();
+    }
+
+    pub(crate) fn power_down(&mut self) {
+        self.bmcr |= 1 << 11;
+        self.refresh();
     }
 
     pub fn reset(&mut self) {
         self.page_addr1 = 0;
         self.page_addr2 = 0;
         self.bmcr = 0x1140;
+        self.delay_negotiation(self.negotiation_polls);
         self.advertise = 0x0DE1;
         self.ctrl1000 = 0x0300;
     }
@@ -225,7 +273,7 @@ impl IntelPhy {
                         .unwrap_or(0))
                 }
             }
-            PhyGen::Bm => {
+            PhyGen::Bm | PhyGen::IntegratedBm => {
                 if phy_addr == 1 {
                     if reg == IGP_PHY_PAGE_SELECT {
                         return Ok(self.page_addr1 << 5);
@@ -319,7 +367,7 @@ impl IntelPhy {
                     self.regs.insert((1, self.page_addr1, reg), val);
                 }
             }
-            PhyGen::Bm => {
+            PhyGen::Bm | PhyGen::IntegratedBm => {
                 if phy_addr == 1 {
                     if reg == IGP_PHY_PAGE_SELECT {
                         self.page_addr1 = val >> 5;
@@ -388,10 +436,25 @@ impl IntelPhy {
         Ok(())
     }
 
-    fn validate_addr(&self, phy_addr: u8, _reg: u8) -> Result<(), PhyError> {
+    fn validate_addr(&self, phy_addr: u8, reg: u8) -> Result<(), PhyError> {
         match self.kind {
             PhyGen::M88 | PhyGen::Igp3 => {
                 if phy_addr == 1 {
+                    Ok(())
+                } else {
+                    Err(PhyError::WrongAddress)
+                }
+            }
+            PhyGen::IntegratedBm => {
+                let addr = if reg == IGP_PHY_PAGE_SELECT
+                    || (phy_addr == 1 && self.page_addr1 >= 768)
+                    || (reg == 25 && self.page_addr2 == 0)
+                {
+                    1
+                } else {
+                    2
+                };
+                if phy_addr == addr {
                     Ok(())
                 } else {
                     Err(PhyError::WrongAddress)
@@ -411,7 +474,7 @@ impl IntelPhy {
         }
     }
 
-    fn read_page0(&self, phy_addr: u8, reg: u8) -> u16 {
+    fn read_page0(&mut self, phy_addr: u8, reg: u8) -> u16 {
         let (id1, id2) = self.kind.phy_id();
         match reg {
             MII_BMCR => self.bmcr,
@@ -419,8 +482,12 @@ impl IntelPhy {
                 // 100BASE-TX FD/HD, 10BASE-T FD/HD, extended status, autoneg capable.
                 let mut v = 0x7949;
                 if self.link.is_up() {
-                    v |= (1 << 2) | (1 << 5); // LINK_STATUS | AUTONEG_COMPLETE
+                    v |= 1 << 2;
+                    if self.bmcr & (1 << 12) != 0 {
+                        v |= 1 << 5;
+                    }
                 }
+                self.poll_link();
                 v
             }
             MII_PHYSID1 => id1,
@@ -437,7 +504,9 @@ impl IntelPhy {
                 _ => 0x0000,
             },
             MII_ESTATUS => 0x3000, // 1000BASE-T FD/HD capable
-            M88_PHY_SPEC_STATUS if matches!(self.kind, PhyGen::M88 | PhyGen::Bm) => {
+            M88_PHY_SPEC_STATUS
+                if matches!(self.kind, PhyGen::M88 | PhyGen::Bm | PhyGen::IntegratedBm) =>
+            {
                 if !self.link.is_up() {
                     return 0x0000;
                 }
@@ -484,10 +553,13 @@ impl IntelPhy {
             MII_BMCR => {
                 if val & (1 << 15) != 0 {
                     // Self-clearing soft reset.
-                    self.bmcr = 0x1140;
+                    self.reset();
                 } else {
-                    // Self-clearing restart autoneg bit (bit 9).
+                    let restart = val & (1 << 9) != 0 || (val ^ self.bmcr) & 0x1800 != 0;
                     self.bmcr = val & !(1 << 9);
+                    if restart {
+                        self.delay_negotiation(self.negotiation_polls);
+                    }
                 }
             }
             MII_ADVERTISE => self.advertise = val,
