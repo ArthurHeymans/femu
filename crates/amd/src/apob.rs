@@ -164,6 +164,24 @@ pub fn build_apob_for_soc(
     // Entry: Group 1 (MEMORY), Type 0x10 (APOB_MEM_GENERAL_CONFIGURATION_INFO_TYPE), Instance 0.
     // Queried by ApobPhxDxe / ApobRsPei / ApobBrhPei / AmdMemRestoreDxeV2.
     push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
+    // Entry: Group 1 (MEMORY), Type 0x11 (APOB_MEM_DIMM_SPD_DATA_TYPE), Instance 0, and
+    // Group 8 (SMBIOS), Type 8 (APOB_SMBIOS_ALL_DATA_TYPE), Instance 0.
+    // Required by Turin/Genoa PEI AmdMemDmi to create the 0xA02C DMI heap HOB queried by
+    // AmdFabricBrhDxeInit / AmdSmbiosDxe.
+    if soc != AmdSoc::Phoenix {
+        // 4-byte header (MaxDimmsPerChannel=1, MaxChannelsPerSocket=1) + 1 empty 0x40c SpdRecord.
+        let mut spd = vec![0u8; 4 + 0x40c];
+        spd[0] = 1;
+        spd[1] = 1;
+        push_entry(&mut out, GROUP_MEMORY, 17, 0, &spd);
+
+        // APOB_MEM_DMI_HEADER: MemoryType=0x22 (DDR5), TotalPhysicalDimmCount=1, followed by
+        // 1 unpopulated 8-byte Position entry (zero-padded to 0x200 bytes).
+        let mut dmi = vec![0u8; 0x200];
+        dmi[0] = 0x22;
+        dmi[1] = 1;
+        push_entry(&mut out, GROUP_SMBIOS, 8, 0, &dmi);
+    }
     // Entry: Group 7 (GENERAL), Type 1 (APOB_GEN_CONFIGURATION_INFO_TYPE), Instance 0.
     push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
     // Entry: Group 7 (GENERAL), Type 0x1a (APOB_GEN_CONFIG_DATA_TYPE / ActDb), Instance 0.

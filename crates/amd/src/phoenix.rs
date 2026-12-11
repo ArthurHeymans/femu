@@ -1817,8 +1817,9 @@ impl Phoenix {
                     df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
                 }
             }
-            // Data Fabric F1 (00:18.1): Core/Thread enable bitmask (bits 0..cores enabled).
+            // Data Fabric F1 (00:18.1): CCD enable (0x104 bit 0) and Core/Thread enable (0x140).
             let core_mask = (1u32 << cores) - 1;
+            df_ref[1].write(0x104, Width::B4, 0x0000_0001);
             df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
             // Data Fabric F7 (00:18.7): DRAM Hole (0x8000_0000) & DRAM Rule 0 (0..2 GiB).
             df_ref[7].write(0x104, Width::B4, 0x8000_0001);
@@ -1844,7 +1845,7 @@ impl Phoenix {
             AmdSoc::Turin => &[0x00, 0x20, 0x40, 0x60, 0x80, 0xa0, 0xc0, 0xe0],
         };
         let mut iommus = BTreeMap::new();
-        for &bus in iommu_buses {
+        for (idx, &bus) in iommu_buses.iter().enumerate() {
             iommus.insert(bus, AmdIommu::default());
             let iommu = pci_functions
                 .entry(Bdf::new(bus, 0x00, 2))
@@ -1859,6 +1860,13 @@ impl Phoenix {
             iommu.header.capabilities_ptr.set(0x40);
             // ID 0x0F, next 0, CapType 3, CapRev 1, EFRSup.
             iommu.write(0x40, Width::B4, 0x080b_000f);
+            // Default non-overlapping IOMMU MMIO base (overwritten by firmware that
+            // explicitly assigns IOMMU BARs; prevents IVRS from seeing a zero BAR on
+            // secondary Turin IOHCs).
+            if config.soc == AmdSoc::Turin {
+                let default_bar = 0xfe80_0001u64 + (idx as u64) * 0x1_0000;
+                iommu.write(0x44, Width::B4, default_bar);
+            }
         }
         // M.2 NVMe GPP Bridge: expose PCIe capability at 0x58 with Link Active (Gen4 x4).
         if nvme_bridge != DEFAULT_NVME_BRIDGE {
@@ -1921,10 +1929,18 @@ impl Phoenix {
         fch_mmio.write(0x362, Width::B2, 0x0804);
         fch_mmio.write(0x364, Width::B2, 0x0808);
         fch_mmio.write(0x36a, Width::B2, 0x00b2);
-        // FCH::CMOSRAM (0xfed8_0700..0x7ff): RTC status A/B/D (VRT=1).
+        // FCH::CMOSRAM (0xfed8_0700..0x7ff): valid BCD RTC date/time (2026-08-01 12:00:00)
+        // and status A/B/D (VRT=1), matching Cmos::default().
+        fch_mmio.write(0x704, Width::B1, 0x12);
+        fch_mmio.write(0x706, Width::B1, 0x07);
+        fch_mmio.write(0x707, Width::B1, 0x01);
+        fch_mmio.write(0x708, Width::B1, 0x08);
+        fch_mmio.write(0x709, Width::B1, 0x26);
         fch_mmio.write(0x70a, Width::B1, 0x26);
         fch_mmio.write(0x70b, Width::B1, 0x02);
         fch_mmio.write(0x70d, Width::B1, 0x80);
+        fch_mmio.write(0x732, Width::B1, 0x20);
+        fch_mmio.write(0x748, Width::B1, 0x20);
 
         let shared_flash = Rc::new(RefCell::new(flash_bytes));
         let smn = Rc::new(RefCell::new(Smn::with_soc(
@@ -2583,11 +2599,15 @@ impl Chipset for Phoenix {
             let fun = ((rel >> 12) & 0x07) as u8;
             let reg = rel & 0xfff;
             if seg != 0 {
-                // Segment 1+ (Turin RBs 4..7): only root host bridges at <rb_bus>:00.0 exist;
+                // Segment 1+ (Turin RBs 4..7): expose root host bridges at <rb_bus>:00.0
+                // and their IOMMUs at <rb_bus>:00.2 (backed by the 0x20/0x60/0xa0/0xe0 slots);
                 // never alias Segment 1 onto Segment 0's FCH/DF/NVMe/xHCI devices.
                 if dev == 0 && fun == 0 && (bus & 0x3f) == 0 {
                     self.host_bridge.set_rb_index(4 + (bus >> 6));
                     return Some(Hit::new(&mut self.host_bridge, reg, "pci seg1 00:00.0"));
+                }
+                if seg == 1 && dev == 0 && fun == 2 && (bus & 0x3f) == 0 {
+                    return self.pci_device(Bdf::new(bus | 0x20, 0, 2), reg);
                 }
                 return None;
             }

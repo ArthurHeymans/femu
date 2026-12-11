@@ -144,7 +144,7 @@ pub fn msi_s4056(
         AmdSoc::Turin => "s4056-turin",
         _ => "s4056",
     };
-    build_sp5_chipset(
+    let mut soc = build_sp5_chipset(
         name,
         flash,
         clock,
@@ -157,5 +157,12 @@ pub fn msi_s4056(
         },
         BmcIdentity::msi_s4056(),
         &[(0x0ca2, 1)],
-    )
+    )?;
+    // Onboard ASPEED AST1150 -> AST2600 VGA on primary RB0 (00:02.3, VGA/ISA decode).
+    soc.attach_pcie_endpoint(
+        Bdf::new(0x00, 0x02, 3),
+        Some(AstVga::ast1150_bridge()),
+        Box::new(AstVga::ast2600()),
+    );
+    Ok(soc)
 }

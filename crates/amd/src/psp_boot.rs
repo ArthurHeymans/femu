@@ -501,32 +501,39 @@ pub fn load_psp_boot_image_with_options(
     flash: &[u8],
     opts: PspBootOptions,
 ) -> Result<PspBootImage, BootError> {
-    let (efs_off, window_base) = if let Some(target_gen) = opts.efs_gen_word
+    if let Some(target_gen) = opts.efs_gen_word
         && flash.len() >= 2 * ROM_HALF_SIZE
     {
-        // Paired 32 MiB ROM (e.g. Genoa + Turin): check each 16 MiB half for matching EFS+0x24.
-        let mut matched = None;
+        // Paired 32 MiB ROM (e.g. Genoa + Turin): slice the matching 16 MiB bank so
+        // all relative/absolute directory pointers resolve within that bank.
         for half in 0..(flash.len() / ROM_HALF_SIZE) {
             let base = half * ROM_HALF_SIZE;
-            if let Ok(rel) = find_efs(&flash[base..base + ROM_HALF_SIZE])
-                && read_u32(flash, base + rel + 0x24).ok() == Some(target_gen)
+            let bank = &flash[base..base + ROM_HALF_SIZE];
+            if let Ok(rel) = find_efs(bank)
+                && read_u32(bank, rel + 0x24).ok() == Some(target_gen)
             {
-                matched = Some((base + rel, base));
-                break;
+                let mut img = load_psp_boot_image_with_options(
+                    bank,
+                    PspBootOptions {
+                        efs_gen_word: None,
+                        ..opts
+                    },
+                )?;
+                img.efs_off += base;
+                img.bios_dir_off += base;
+                img.flash_window_base = base;
+                img.rom_page = (base >> 24) as u8;
+                if let Some(r) = &mut img.active_slot_range {
+                    r.start += base as u32;
+                    r.end += base as u32;
+                }
+                return Ok(img);
             }
         }
-        if let Some(pair) = matched {
-            pair
-        } else {
-            let efs = find_efs(flash)?;
-            (efs, efs & !0xff_ffff)
-        }
-    } else {
-        let efs = find_efs(flash)?;
-        (efs, if opts.ish_format == IshFormat::Sp7 { efs & !0xff_ffff } else { 0 })
-    };
-    let origin = if opts.ish_format == IshFormat::Sp7 || window_base != 0 {
-        window_base
+    }
+    let efs_off = find_efs(flash)?;
+    let origin = if opts.ish_format == IshFormat::Sp7 {
+        efs_off & !0xff_ffff
     } else {
         0
     };
@@ -579,7 +586,7 @@ pub fn load_psp_boot_image_with_options(
         }
     };
 
-    let rom_page = (window_base >> 24) as u8;
+    let rom_page = (origin >> 24) as u8;
     load_from_bios_dir(flash, bios_dir_off, boot_slot, rom_page, efs_off)
 }
 
