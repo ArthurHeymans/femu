@@ -851,7 +851,6 @@ fn amd64_smm_preserves_tr_and_ldtr() {
     assert_eq!(cpu.tr, saved_tr);
     assert_eq!(cpu.ldtr, saved_ldtr);
 }
-
 #[test]
 fn sse_conversions_rounding_and_palignr() {
     let mut env = Flat {
@@ -906,4 +905,130 @@ fn sse_conversions_rounding_and_palignr() {
     assert_eq!(cpu.gpr[gpr::AX], i64::MIN as u64);
     assert_eq!(cpu.gpr[gpr::BX], u64::from(i32::MIN as u32));
     assert_eq!(cpu.xmm[3], 0x1312_1110_0f0e_0d0c_0b0a_0908_0706_0504);
+}
+
+#[test]
+fn pae_32bit_paging_translates_2m_and_4k_pages() {
+    let mut env = Flat {
+        ram: vec![0; 0x10_0000],
+        port_writes: Vec::new(),
+    };
+    let mut w64 = |addr: usize, v: u64| env.ram[addr..addr + 8].copy_from_slice(&v.to_le_bytes());
+    // PDPT at 0x2000 -> PD at 0x3000 -> PT at 0x4000.
+    // PDE[0] = 2 MiB identity page (0x0..0x20_0000) for code/stack.
+    // PDE[1] -> PT at 0x4000; PTE[0] maps vaddr 0x0020_0000 -> paddr 0x0002_0000.
+    w64(0x2000, 0x3000 | 1);
+    w64(0x3000, 0x83); // P | RW | PS (2 MiB, base 0)
+    w64(0x3008, 0x4000 | 0x03); // P | RW
+    w64(0x4000, 0x0002_0000 | 0x03); // P | RW
+
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(eax, 0x2000u32).unwrap();
+    a.mov(cr3, eax).unwrap();
+    a.mov(eax, cr4).unwrap();
+    a.or(eax, 1 << 5).unwrap(); // CR4.PAE
+    a.mov(cr4, eax).unwrap();
+    a.mov(eax, cr0).unwrap();
+    a.or(eax, 0x8000_0001u32).unwrap(); // CR0.PG | CR0.PE
+    a.mov(cr0, eax).unwrap();
+    a.mov(dword_ptr(0x0020_0000u32), 0x1234_5678u32).unwrap();
+    a.mov(ebx, dword_ptr(0x0020_0000u32)).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(0x1_0000).unwrap();
+    env.ram[0x1_0000..0x1_0000 + code.len()].copy_from_slice(&code);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 1; // PE
+    cpu.seg[seg::CS] = femu_x86::Segment {
+        selector: 0x08,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: true,
+        long: false,
+    };
+    for s in [seg::DS, seg::ES, seg::SS] {
+        cpu.seg[s] = femu_x86::Segment {
+            selector: 0x10,
+            base: 0,
+            limit: 0xffff_ffff,
+            big: true,
+            long: false,
+        };
+    }
+    cpu.ip = 0x1_0000;
+
+    for _ in 0..32 {
+        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+            break;
+        }
+    }
+    assert_eq!(cpu.gpr[gpr::BX], 0x1234_5678);
+    assert_eq!(
+        u32::from_le_bytes(env.ram[0x0002_0000..0x0002_0004].try_into().unwrap()),
+        0x1234_5678
+    );
+    let pte = u64::from_le_bytes(env.ram[0x4000..0x4008].try_into().unwrap());
+    assert_eq!(pte & 0x60, 0x60, "PTE Accessed|Dirty set on write");
+}
+
+#[test]
+fn sse2_double_precision_and_movlpd_movhpd() {
+    let mut env = Flat {
+        ram: vec![0; 0x2_0000],
+        port_writes: Vec::new(),
+    };
+    // Seed memory at 0x1_8000: two f64s (3.5, -2.25) and two i32s (7, -4).
+    env.ram[0x1_8000..0x1_8008].copy_from_slice(&3.5f64.to_bits().to_le_bytes());
+    env.ram[0x1_8008..0x1_8010].copy_from_slice(&(-2.25f64).to_bits().to_le_bytes());
+    env.ram[0x1_8010..0x1_8014].copy_from_slice(&7i32.to_le_bytes());
+    env.ram[0x1_8014..0x1_8018].copy_from_slice(&(-4i32).to_le_bytes());
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.movlpd(xmm0, qword_ptr(0x1_8000u64)).unwrap();
+    a.movhpd(xmm0, qword_ptr(0x1_8008u64)).unwrap(); // xmm0 = [3.5, -2.25]
+    a.cvtdq2pd(xmm1, qword_ptr(0x1_8010u64)).unwrap(); // xmm1 = [7.0, -4.0]
+    a.addpd(xmm0, xmm1).unwrap(); // xmm0 = [10.5, -6.25]
+    a.subsd(xmm0, xmm1).unwrap(); // xmm0 = [3.5, -6.25]
+    a.mulsd(xmm0, xmm1).unwrap(); // xmm0 = [24.5, -6.25]
+    a.divpd(xmm0, xmm1).unwrap(); // xmm0 = [3.5, 1.5625]
+    a.cvtpd2dq(xmm2, xmm0).unwrap(); // xmm2 = [4, 2] (round-to-even)
+    a.cvttpd2dq(xmm3, xmm0).unwrap(); // xmm3 = [3, 1] (truncate)
+    a.movlpd(qword_ptr(0x1_8020u64), xmm0).unwrap();
+    a.movhpd(qword_ptr(0x1_8028u64), xmm0).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(0x1_0000).unwrap();
+    env.ram[0x1_0000..0x1_0000 + code.len()].copy_from_slice(&code);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8000_0001;
+    cpu.cr4 = 1 << 5;
+    cpu.efer = (1 << 8) | (1 << 10);
+    // Identity map 0..1G via PML4@0x2000 -> PDPT@0x3000.
+    env.ram[0x2000..0x2008].copy_from_slice(&(0x3000u64 | 3).to_le_bytes());
+    env.ram[0x3000..0x3008].copy_from_slice(&(0x83u64).to_le_bytes());
+    cpu.cr3 = 0x2000;
+    cpu.seg[seg::CS] = femu_x86::Segment {
+        selector: 0x08,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: false,
+        long: true,
+    };
+    cpu.ip = 0x1_0000;
+
+    for _ in 0..32 {
+        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+            break;
+        }
+    }
+    let lo = f64::from_bits(u64::from_le_bytes(
+        env.ram[0x1_8020..0x1_8028].try_into().unwrap(),
+    ));
+    let hi = f64::from_bits(u64::from_le_bytes(
+        env.ram[0x1_8028..0x1_8030].try_into().unwrap(),
+    ));
+    assert_eq!(lo, 3.5);
+    assert_eq!(hi, 1.5625);
+    assert_eq!(cpu.xmm[2] as u64, (4u64) | (2u64 << 32));
+    assert_eq!(cpu.xmm[3] as u64, (3u64) | (1u64 << 32));
 }

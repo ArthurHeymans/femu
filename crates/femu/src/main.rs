@@ -3,6 +3,7 @@
 mod fw16;
 mod k11;
 mod linux;
+mod md25_cg0;
 mod mj11;
 mod s8030;
 mod thinkpad;
@@ -36,8 +37,8 @@ usage: femu [options] <flash image>
 The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
-  --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan>  machine to emulate (default x60)
-  --cores <n>              CPU core count on AMD boards (1..=8, default 1)
+  --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan|md25-cg0>  machine to emulate (default x60)
+  --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
@@ -53,10 +54,11 @@ options:
   --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
   --initrd <file>          attach an initramfs image for --kernel
   --cmdline <string>       kernel command line for --kernel
-  --pxe <file>             serve <file> over in-process DHCP+ARP+TFTP (mj11/s8030)
-  --boot-slot <a|b>        select preferred AMD PSP A/B firmware slot (mj11)
-  --spi-lock               start SPI100 write-protected (mj11/s8030, approx LockSpi)
+  --pxe <file>             serve <file> over in-process DHCP+ARP+TFTP (mj11/s8030/md25-cg0)
+  --boot-slot <a|b>        select preferred AMD PSP A/B firmware slot (mj11/md25-cg0)
+  --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0, approx LockSpi)
   --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030)
+  --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -71,11 +73,12 @@ enum Board {
     Mj11,
     S8030Rome,
     S8030Milan,
+    Md25Cg0,
 }
 
 struct Options {
     board: Board,
-    cores: CoreCount,
+    cores: usize,
     image: Option<PathBuf>,
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
@@ -108,6 +111,8 @@ struct Options {
     spi_lock: bool,
     /// Optional SPI100 write-protected flash byte ranges (`--spi-protect <start>+<len>`).
     spi_protect: Vec<(String, std::ops::Range<u32>)>,
+    /// Optional structured SMU/MPIO/PSP/CXL/PXE mailbox log output (`--mailbox-log <file>`).
+    mailbox_log: Option<PathBuf>,
 }
 
 fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
@@ -192,7 +197,7 @@ fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut board = Board::X60;
-    let mut cores = CoreCount::ONE;
+    let mut cores: usize = 1;
     let mut image = None;
     let mut kernel = None;
     let mut initrd = None;
@@ -215,6 +220,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut boot_slot = None;
     let mut spi_lock = false;
     let mut spi_protect = Vec::new();
+    let mut mailbox_log = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -228,17 +234,20 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     "mj11" => Board::Mj11,
                     "s8030-rome" => Board::S8030Rome,
                     "s8030-milan" => Board::S8030Milan,
+                    "md25-cg0" => Board::Md25Cg0,
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, s8030-rome, or s8030-milan)"
+                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, s8030-rome, s8030-milan, or md25-cg0)"
                         ));
                     }
                 };
             }
             "--cores" => {
                 let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
-                cores =
-                    CoreCount::new(n).ok_or_else(|| format!("{arg}: must be between 1 and 8"))?;
+                if !(1..=16).contains(&n) {
+                    return Err(format!("{arg}: must be between 1 and 16"));
+                }
+                cores = n;
             }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -288,6 +297,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 let idx = spi_protect.len();
                 spi_protect.push((format!("range{idx}"), start..start.saturating_add(len)));
             }
+            "--mailbox-log" => mailbox_log = Some(PathBuf::from(value()?)),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -296,15 +306,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if image.is_none() && kernel.is_none() {
         return Err("no image or --kernel given".into());
     }
-    if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
-        && (pxe.is_some() || spi_lock || !spi_protect.is_empty())
+    if !matches!(
+        board,
+        Board::Mj11 | Board::S8030Rome | Board::S8030Milan | Board::Md25Cg0
+    ) && (pxe.is_some() || spi_lock)
     {
-        return Err(
-            "options --pxe/--spi-lock/--spi-protect are only supported on mj11/s8030".into(),
-        );
+        return Err("options --pxe/--spi-lock are only supported on mj11/s8030/md25-cg0".into());
     }
-    if !matches!(board, Board::Mj11) && boot_slot.is_some() {
-        return Err("option --boot-slot is only supported on --machine mj11".into());
+    if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
+        && !spi_protect.is_empty()
+    {
+        return Err("option --spi-protect is only supported on mj11/s8030".into());
+    }
+    if !matches!(board, Board::Mj11 | Board::Md25Cg0) && boot_slot.is_some() {
+        return Err("option --boot-slot is only supported on mj11/md25-cg0".into());
+    }
+    if !matches!(board, Board::Md25Cg0) && mailbox_log.is_some() {
+        return Err("option --mailbox-log is only supported on --machine md25-cg0".into());
     }
     let nic = match nic_arg {
         Some(ref s) => Some(parse_nic(s, nic_ulp)?),
@@ -334,6 +352,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         boot_slot,
         spi_lock,
         spi_protect,
+        mailbox_log,
     })
 }
 
@@ -602,18 +621,28 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             let mut trace = Some(trace);
             for boot_num in 0..=MAX_RESETS {
                 let clock = Clock::new();
+                let phoenix_cores = CoreCount::new(options.cores).ok_or_else(|| {
+                    format!(
+                        "--cores: {} supports 1..=8 cores (got {})",
+                        match options.board {
+                            Board::K11 => "k11",
+                            _ => "fw16",
+                        },
+                        options.cores
+                    )
+                })?;
                 let mut chipset = match options.board {
                     Board::K11 => k11::chipset(
                         current_flash,
                         clock.clone(),
                         Box::new(io::stderr()),
-                        options.cores,
+                        phoenix_cores,
                     )?,
                     Board::Fw16 => fw16::chipset(
                         current_flash,
                         clock.clone(),
                         Box::new(io::stderr()),
-                        options.cores,
+                        phoenix_cores,
                     )?,
                     _ => unreachable!(),
                 };
@@ -626,7 +655,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 let reset_cs_base = chipset.boot.reset_cs_base;
                 let mut machine = Machine::new(
                     chipset,
-                    femu_amd::phoenix::ryzen_8945hs_with_cores(options.cores),
+                    femu_amd::phoenix::ryzen_8945hs_with_cores(phoenix_cores),
                     clock,
                     trace.take().unwrap_or_else(Trace::discard),
                 );
@@ -732,8 +761,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 }
                 None => None,
             };
+            let mj11_cores = CoreCount::new(options.cores).ok_or_else(|| {
+                format!("--cores: mj11 supports 1..=8 cores (got {})", options.cores)
+            })?;
             let mj11_opts = mj11::Mj11Options {
-                cores: options.cores,
+                cores: mj11_cores,
                 slot: options.boot_slot,
                 spi_locked: options.spi_lock,
                 spi_protected_ranges: options.spi_protect.clone(),
@@ -761,7 +793,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 let reset_cs_base = chipset.boot.reset_cs_base;
                 let mut machine = Machine::new(
                     chipset,
-                    femu_amd::zeppelin::epyc_3151_with_cores(options.cores),
+                    femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores),
                     clock,
                     trace.take().unwrap_or_else(Trace::discard),
                 );
@@ -841,6 +873,12 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         Board::S8030Rome | Board::S8030Milan => {
+            let s8030_cores = CoreCount::new(options.cores).ok_or_else(|| {
+                format!(
+                    "--cores: s8030 supports 1..=8 cores (got {})",
+                    options.cores
+                )
+            })?;
             let generation = match options.board {
                 Board::S8030Rome => femu_amd::psp_boot::Sp3Gen::Rome,
                 Board::S8030Milan => femu_amd::psp_boot::Sp3Gen::Milan,
@@ -880,7 +918,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             };
             let s8030_opts = s8030::S8030Options {
                 generation,
-                cores: options.cores,
+                cores: s8030_cores,
                 spi_locked: options.spi_lock,
                 spi_protected_ranges: options.spi_protect.clone(),
                 nic: options.nic,
@@ -906,8 +944,8 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 }
                 let reset_cs_base = chipset.boot.reset_cs_base;
                 let cpu_model = match generation {
-                    femu_amd::psp_boot::Sp3Gen::Rome => femu_amd::sp3::epyc_7502p(options.cores),
-                    femu_amd::psp_boot::Sp3Gen::Milan => femu_amd::sp3::epyc_7543p(options.cores),
+                    femu_amd::psp_boot::Sp3Gen::Rome => femu_amd::sp3::epyc_7502p(s8030_cores),
+                    femu_amd::psp_boot::Sp3Gen::Milan => femu_amd::sp3::epyc_7543p(s8030_cores),
                 };
                 let mut machine = Machine::new(
                     chipset,
@@ -991,7 +1029,141 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
+        Board::Md25Cg0 => {
+            let pxe_bootfile = match &options.pxe {
+                Some(path) => {
+                    Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+                }
+                None => None,
+            };
+            let clock = Clock::new();
+            let chipset = md25_cg0::chipset(
+                flash,
+                clock.clone(),
+                Box::new(io::stderr()),
+                &md25_cg0::Md25Cg0Options {
+                    cores: options.cores,
+                    slot: options.boot_slot,
+                    spi_locked: options.spi_lock,
+                    pxe_bootfile,
+                },
+            )?;
+            let reset_cs_base = chipset.reset_cs_base();
+            let mut machine = Machine::new(
+                chipset,
+                femu_amd::venice::venice_cpu(options.cores),
+                clock,
+                trace,
+            );
+            machine.set_reset_cs_base(reset_cs_base);
+            let mailbox_log_path = options.mailbox_log.clone();
+            run_loop(
+                machine,
+                options.max_instructions,
+                options.instructions,
+                &options.dumps,
+                |_| false,
+                |machine| {
+                    let cs = &machine.system.chipset;
+                    let spi = cs.spi.stats();
+                    let mbox = cs.mailbox_log();
+                    let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
+                    let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
+                    let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
+                    let (mm_en, mm_base, mm_len) = cs.mmconf();
+                    eprintln!(
+                        "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
+                        cs.boot.boot_slot,
+                        spi.commands,
+                        spi.reads,
+                        spi.programs,
+                        spi.erases_4k,
+                        spi.erases_64k,
+                        spi.illegal_accesses,
+                        cs.spi.is_write_protected(),
+                    );
+                    if let Some(ref nic) = cs.nic {
+                        eprintln!(
+                            "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
+                            nic.tx_frames(),
+                            nic.rx_frames(),
+                            nic.resets(),
+                        );
+                    }
+                    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
+                        && (offers | acks | tftp_s | tftp_c) != 0
+                    {
+                        eprintln!(
+                            "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+                        );
+                    }
+                    let cxl = cs.cxl_state.borrow();
+                    eprintln!(
+                        "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                        cxl.dvsec_ctrl,
+                        cxl.decoders[0].base,
+                        cxl.decoders[0].size,
+                        cxl.decoders[0].committed(),
+                        cxl.decoders[1].base,
+                        cxl.decoders[1].size,
+                        cxl.decoders[1].committed(),
+                    );
+                    drop(cxl);
+                    if let Some(ref path) = mailbox_log_path {
+                        write_venice_mailbox_log(path, cs)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        }
     }
+}
+
+fn write_venice_mailbox_log(
+    path: &std::path::Path,
+    cs: &femu_amd::venice::Venice,
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for line in cs.boot_log() {
+        let _ = writeln!(out, "[boot] {line}");
+    }
+    let mbox = cs.mailbox_log();
+    for e in &mbox {
+        let _ = writeln!(
+            out,
+            "[mbox] iod{} {:<6} op={:#05x} ({}) in=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] => resp={:#x} out0={:#x}",
+            e.iod,
+            e.target,
+            e.opcode,
+            e.name,
+            e.args_in[0],
+            e.args_in[1],
+            e.args_in[2],
+            e.args_in[3],
+            e.args_in[4],
+            e.args_in[5],
+            e.response,
+            e.args_out[0],
+        );
+    }
+    for line in cs.cxl_state.borrow().log() {
+        let _ = writeln!(out, "[cxl] {line}");
+    }
+    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats() {
+        let _ = writeln!(
+            out,
+            "[pxe] dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+        );
+    }
+    std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!(
+        "venice mailbox log: wrote {} entries to {}",
+        mbox.len(),
+        path.display()
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {

@@ -72,6 +72,28 @@ pub enum PspBootSlot {
     SlotB,
 }
 
+/// Format of the A/B Image Slot Header (ISH) referenced by `$PSP` entries `0x48`/`0x4A`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IshFormat {
+    /// Legacy / Phoenix layout: `$PL2` pointer at `+0x10`, no ISH Fletcher-32 check.
+    #[default]
+    Legacy,
+    /// SP7 / Venice 32-byte ISH: Fletcher-32 checksum over bytes `4..32`, priority at `+0x04`,
+    /// `$PL2` pointer at `+0x10`, dual-origin (16 MiB bank) flash addressing.
+    Sp7,
+}
+
+/// Options controlling PSP pre-x86 flash parsing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PspBootOptions {
+    /// Preferred A/B slot (`None` = priority / Slot A first).
+    pub preferred_slot: Option<PspBootSlot>,
+    /// When `true`, fail instead of falling back to the alternate slot if `preferred_slot` is invalid.
+    pub strict_slot: bool,
+    /// ISH format and checksum rules for the target SoC.
+    pub ish_format: IshFormat,
+}
+
 /// Result of PSP's pre-x86 flash parsing and reset-image preparation.
 #[derive(Debug, Clone)]
 pub struct PspBootImage {
@@ -126,14 +148,52 @@ fn read_u64(data: &[u8], off: usize) -> Result<u64, BootError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+/// AMD Fletcher-32 checksum over 16-bit little-endian words (used on SP7 ISH and directories).
+///
+/// Uses one's-complement end-around carry folding so a non-zero sum congruent to
+/// `0 mod 65535` reduces to `0xffff` rather than `0x0000`.
+pub fn fletcher32(data: &[u8]) -> u32 {
+    let mut sum1: u32 = 0xffff;
+    let mut sum2: u32 = 0xffff;
+    let (chunks, rem) = data.as_chunks::<2>();
+    for block in chunks.chunks(360) {
+        for &pair in block {
+            sum1 += u32::from(u16::from_le_bytes(pair));
+            sum2 += sum1;
+        }
+        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
+        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
+    }
+    if let [last] = rem {
+        sum1 += u32::from(*last);
+        sum2 += sum1;
+    }
+    sum1 = (sum1 & 0xffff) + (sum1 >> 16);
+    sum2 = (sum2 & 0xffff) + (sum2 >> 16);
+    sum1 = (sum1 & 0xffff) + (sum1 >> 16);
+    sum2 = (sum2 & 0xffff) + (sum2 >> 16);
+    (sum2 << 16) | sum1
+}
+
 /// Resolves an AMD directory entry address (bits 63:62 encode the address mode).
-fn resolve_addr(raw: u64, dir_offset: usize, flash_len: usize) -> Result<usize, BootError> {
+///
+/// On SP7 dual-origin images (64 MiB flash with EFS in bank 1 at `0x102_0000`),
+/// `origin` is the 16 MiB bank base (`efs_off & !0xff_ffff`) used as a fallback
+/// when an entry stores a bank-relative offset.
+fn resolve_addr_with_origin(
+    raw: u64,
+    dir_offset: usize,
+    origin: usize,
+    flash_len: usize,
+) -> Result<usize, BootError> {
     let mode = (raw >> 62) & 3;
     let addr = (raw & 0x3fff_ffff_ffff_ffff) as usize;
     let resolved = match mode {
-        // Mode 0: x86 physical address below 4 GiB (or raw flash offset if < flash_len).
+        // Mode 0: x86 physical address below 4 GiB (or raw / bank-relative flash offset).
         0 => {
-            if addr < flash_len {
+            if origin != 0 && addr < 0x100_0000 && origin + addr < flash_len {
+                origin + addr
+            } else if addr < flash_len {
                 addr
             } else if let Some(from_top) = 0x1_0000_0000usize.checked_sub(addr) {
                 flash_len
@@ -143,8 +203,14 @@ fn resolve_addr(raw: u64, dir_offset: usize, flash_len: usize) -> Result<usize, 
                 return Err(BootError(format!("mode 0 address {raw:#x} outside 4 GiB")));
             }
         }
-        // Mode 1: offset from start of BIOS flash.
-        1 => addr,
+        // Mode 1: offset from start of BIOS flash (or EFS 16 MiB bank origin).
+        1 => {
+            if origin != 0 && addr < 0x100_0000 && origin + addr < flash_len {
+                origin + addr
+            } else {
+                addr
+            }
+        }
         // Mode 2: offset relative to the containing directory header.
         2 => dir_offset.checked_add(addr).ok_or_else(|| {
             BootError(format!(
@@ -163,6 +229,39 @@ fn resolve_addr(raw: u64, dir_offset: usize, flash_len: usize) -> Result<usize, 
         )));
     }
     Ok(resolved)
+}
+
+fn resolve_addr(raw: u64, dir_offset: usize, flash_len: usize) -> Result<usize, BootError> {
+    resolve_addr_with_origin(raw, dir_offset, 0, flash_len)
+}
+
+/// Resolves a directory pointer that may be either flash-0-based or EFS-bank-origin-based.
+fn resolve_dir_addr(
+    flash: &[u8],
+    raw: u64,
+    dir_offset: usize,
+    origin: usize,
+    cookies: &[&[u8; 4]],
+) -> Result<usize, BootError> {
+    let try_one = |orig: usize| -> Result<usize, BootError> {
+        let off = resolve_addr_with_origin(raw, dir_offset, orig, flash.len())?;
+        let head = flash
+            .get(off..off + 4)
+            .ok_or_else(|| BootError(format!("directory out of bounds at {off:#x}")))?;
+        if cookies.iter().any(|c| head == *c) {
+            Ok(off)
+        } else {
+            Err(BootError(format!(
+                "unexpected directory cookie {head:?} at {off:#x}"
+            )))
+        }
+    };
+    if origin != 0 {
+        // Prefer direct flash offset first, then bank-origin-relative offset.
+        try_one(0).or_else(|_| try_one(origin))
+    } else {
+        try_one(0)
+    }
 }
 
 fn find_efs(flash: &[u8]) -> Result<usize, BootError> {
@@ -185,11 +284,68 @@ fn find_efs(flash: &[u8]) -> Result<usize, BootError> {
 const MAX_DIR_DEPTH: usize = 4;
 const MAX_RESET_IMAGE_LEN: usize = 64 * 1024 * 1024;
 
+fn parse_ish(
+    flash: &[u8],
+    ish_off: usize,
+    origin: usize,
+    format: IshFormat,
+) -> Result<(u32, usize), BootError> {
+    match format {
+        IshFormat::Legacy => {
+            let raw_pl2 = read_u32(flash, ish_off + 0x10)?;
+            if raw_pl2 == 0 || raw_pl2 == u32::MAX {
+                return Err(BootError(format!("empty ISH $PL2 pointer at {ish_off:#x}")));
+            }
+            let pl2_off = resolve_dir_addr(
+                flash,
+                u64::from(raw_pl2),
+                ish_off,
+                origin,
+                &[PL2_COOKIE, PSP_COOKIE],
+            )?;
+            Ok((1, pl2_off))
+        }
+        IshFormat::Sp7 => {
+            let ish = flash
+                .get(ish_off..ish_off + 32)
+                .ok_or_else(|| BootError(format!("SP7 ISH truncated at {ish_off:#x}")))?;
+            let expected = u32::from_le_bytes(ish[0..4].try_into().unwrap());
+            let actual = fletcher32(&ish[4..32]);
+            if actual != expected {
+                return Err(BootError(format!(
+                    "SP7 ISH checksum mismatch at {ish_off:#x} (stored {expected:#x}, computed {actual:#x})"
+                )));
+            }
+            let priority = u32::from_le_bytes(ish[4..8].try_into().unwrap());
+            if priority == 0 {
+                return Err(BootError(format!(
+                    "SP7 ISH disabled priority 0 at {ish_off:#x}"
+                )));
+            }
+            let raw_pl2 = u32::from_le_bytes(ish[16..20].try_into().unwrap());
+            if raw_pl2 == 0 || raw_pl2 == u32::MAX {
+                return Err(BootError(format!(
+                    "SP7 ISH empty $PL2 pointer at {ish_off:#x}"
+                )));
+            }
+            let pl2_off = resolve_dir_addr(
+                flash,
+                u64::from(raw_pl2),
+                ish_off,
+                origin,
+                &[PL2_COOKIE, PSP_COOKIE],
+            )?;
+            Ok((priority, pl2_off))
+        }
+    }
+}
+
 fn find_bl2_from_psp(
     flash: &[u8],
     psp_off: usize,
+    origin: usize,
     depth: usize,
-    preferred_slot: Option<PspBootSlot>,
+    opts: PspBootOptions,
 ) -> Result<(usize, PspBootSlot), BootError> {
     if depth >= MAX_DIR_DEPTH {
         return Err(BootError(format!(
@@ -216,6 +372,15 @@ fn find_bl2_from_psp(
             "PSP directory truncated at {psp_off:#x} ({count} entries)"
         )));
     }
+    if opts.ish_format == IshFormat::Sp7 {
+        let expected = read_u32(flash, psp_off + 4)?;
+        let actual = fletcher32(&flash[psp_off + 8..table_end]);
+        if actual != expected {
+            return Err(BootError(format!(
+                "PSP directory checksum mismatch at {psp_off:#x} (stored {expected:#x}, computed {actual:#x})"
+            )));
+        }
+    }
 
     // First look for BIOS_TABLE (0x49) directly in this directory.
     for i in 0..count {
@@ -224,40 +389,56 @@ fn find_bl2_from_psp(
         let raw_addr = read_u64(flash, eoff + 8)?;
         if kind == PSP_ENTRY_BIOS_TABLE {
             return Ok((
-                resolve_addr(raw_addr, psp_off, flash.len())?,
+                resolve_dir_addr(flash, raw_addr, psp_off, origin, &[BL2_COOKIE, BHD_COOKIE])?,
                 PspBootSlot::Single,
             ));
         }
     }
 
-    // Build ordered list of A/B ISH entries (0x48 = Slot A, 0x4a = Slot B).
-    let slot_order = match preferred_slot {
-        Some(PspBootSlot::SlotB) => [
-            (PSP_ENTRY_RECOVERY_B, PspBootSlot::SlotB),
-            (PSP_ENTRY_RECOVERY_A, PspBootSlot::SlotA),
-        ],
-        _ => [
-            (PSP_ENTRY_RECOVERY_A, PspBootSlot::SlotA),
-            (PSP_ENTRY_RECOVERY_B, PspBootSlot::SlotB),
-        ],
-    };
-    for (entry_kind, slot) in slot_order {
-        for i in 0..count {
-            let eoff = psp_off + 16 + i * 16;
-            let kind = flash[eoff];
-            if kind != entry_kind {
-                continue;
-            }
-            let raw_addr = read_u64(flash, eoff + 8)?;
-            if let Ok(ish_off) = resolve_addr(raw_addr, psp_off, flash.len())
-                && let Ok(raw_pl2_u32) = read_u32(flash, ish_off + 0x10)
-                && raw_pl2_u32 != 0
-                && raw_pl2_u32 != u32::MAX
-                && let Ok(pl2_off) = resolve_addr(u64::from(raw_pl2_u32), ish_off, flash.len())
-                && let Ok((bl2, _)) = find_bl2_from_psp(flash, pl2_off, depth + 1, preferred_slot)
-            {
-                return Ok((bl2, slot));
-            }
+    // Collect candidate A/B ISH entries (0x48 = Slot A, 0x4a = Slot B).
+    let mut candidates: Vec<(PspBootSlot, u32, usize)> = Vec::new();
+    for i in 0..count {
+        let eoff = psp_off + 16 + i * 16;
+        let kind = flash[eoff];
+        let slot = match kind {
+            PSP_ENTRY_RECOVERY_A => PspBootSlot::SlotA,
+            PSP_ENTRY_RECOVERY_B => PspBootSlot::SlotB,
+            _ => continue,
+        };
+        if opts.strict_slot
+            && let Some(want) = opts.preferred_slot
+            && slot != want
+        {
+            continue;
+        }
+        let raw_addr = read_u64(flash, eoff + 8)?;
+        let try_ish = |orig: usize| {
+            let ish_off = resolve_addr_with_origin(raw_addr, psp_off, orig, flash.len())?;
+            parse_ish(flash, ish_off, origin, opts.ish_format)
+        };
+        let parsed = if origin != 0 {
+            try_ish(0).or_else(|_| try_ish(origin))
+        } else {
+            try_ish(0)
+        };
+        if let Ok((priority, pl2_off)) = parsed {
+            candidates.push((slot, priority, pl2_off));
+        }
+    }
+    candidates.sort_by(|a, b| match opts.preferred_slot {
+        Some(pref) => {
+            let a_pref = a.0 == pref;
+            let b_pref = b.0 == pref;
+            b_pref.cmp(&a_pref).then_with(|| b.1.cmp(&a.1))
+        }
+        None => b.1.cmp(&a.1).then_with(|| {
+            let rank = |s| if s == PspBootSlot::SlotA { 0u8 } else { 1u8 };
+            rank(a.0).cmp(&rank(b.0))
+        }),
+    });
+    for (slot, _, pl2_off) in candidates {
+        if let Ok((bl2, _)) = find_bl2_from_psp(flash, pl2_off, origin, depth + 1, opts) {
+            return Ok((bl2, slot));
         }
     }
 
@@ -267,8 +448,9 @@ fn find_bl2_from_psp(
         let kind = flash[eoff];
         let raw_addr = read_u64(flash, eoff + 8)?;
         if kind == PSP_ENTRY_LEVEL2 {
-            let pl2_off = resolve_addr(raw_addr, psp_off, flash.len())?;
-            if let Ok((bl2, slot)) = find_bl2_from_psp(flash, pl2_off, depth + 1, preferred_slot) {
+            let pl2_off =
+                resolve_dir_addr(flash, raw_addr, psp_off, origin, &[PL2_COOKIE, PSP_COOKIE])?;
+            if let Ok((bl2, slot)) = find_bl2_from_psp(flash, pl2_off, origin, depth + 1, opts) {
                 return Ok((bl2, slot));
             }
         }
@@ -282,7 +464,7 @@ fn find_bl2_from_psp(
 /// Parses an AMD flash image and extracts the x86 reset image (entry `0x62`),
 /// `$BL2` table, and APOB destination (entry `0x61`).
 pub fn load_psp_boot_image(flash: &[u8]) -> Result<PspBootImage, BootError> {
-    load_psp_boot_image_with_slot(flash, None)
+    load_psp_boot_image_with_options(flash, PspBootOptions::default())
 }
 
 /// Same as [`load_psp_boot_image`], with an optional preferred A/B slot
@@ -291,15 +473,52 @@ pub fn load_psp_boot_image_with_slot(
     flash: &[u8],
     preferred_slot: Option<PspBootSlot>,
 ) -> Result<PspBootImage, BootError> {
+    load_psp_boot_image_with_options(
+        flash,
+        PspBootOptions {
+            preferred_slot,
+            ..PspBootOptions::default()
+        },
+    )
+}
+
+/// Parses an AMD flash image with explicit [`PspBootOptions`] (slot selection,
+/// strict-slot policy, and legacy vs SP7 ISH validation).
+pub fn load_psp_boot_image_with_options(
+    flash: &[u8],
+    opts: PspBootOptions,
+) -> Result<PspBootImage, BootError> {
     let efs_off = find_efs(flash)?;
-    // EFS +0x14 is the primary PSP directory pointer (L1A).
-    let raw_psp_ptr = read_u32(flash, efs_off + 0x14)?;
-    let psp_result = if raw_psp_ptr != 0 && raw_psp_ptr != u32::MAX {
-        resolve_addr(u64::from(raw_psp_ptr), efs_off, flash.len())
-            .and_then(|psp_ptr| find_bl2_from_psp(flash, psp_ptr, 0, preferred_slot))
+    let origin = if opts.ish_format == IshFormat::Sp7 {
+        efs_off & !0xff_ffff
     } else {
-        Err(BootError("EFS PSP directory pointer absent".into()))
+        0
     };
+    // EFS +0x14 is the primary PSP directory pointer (L1A); SP7 also uses +0x10 and L1B backup +0x2c.
+    let psp_fields: &[usize] = if opts.ish_format == IshFormat::Sp7 {
+        &[0x14, 0x10, 0x2c]
+    } else {
+        &[0x14]
+    };
+    let mut psp_result = Err(BootError("EFS PSP directory pointer absent".into()));
+    for &field in psp_fields {
+        if let Ok(raw_psp_ptr) = read_u32(flash, efs_off + field)
+            && raw_psp_ptr != 0
+            && raw_psp_ptr != u32::MAX
+            && let Ok(psp_ptr) = resolve_dir_addr(
+                flash,
+                u64::from(raw_psp_ptr),
+                efs_off,
+                origin,
+                &[PSP_COOKIE, PL2_COOKIE],
+            )
+        {
+            psp_result = find_bl2_from_psp(flash, psp_ptr, origin, 0, opts);
+            if psp_result.is_ok() {
+                break;
+            }
+        }
+    }
 
     // On Gen1 Zen1 (Zeppelin) and non-multi-level SoCs, `$PSP` has no 0x49
     // BIOS_TABLE entry; instead EFS bios0..3 (0x18, 0x1c, 0x20, 0x28) point
@@ -380,7 +599,7 @@ pub fn load_sp3_boot_image(flash: &[u8], generation: Sp3Gen) -> Result<PspBootIm
         )
     } else {
         let psp_ptr = read_u32(window, efs_rel + 0x14)? as usize;
-        find_bl2_from_psp(window, psp_ptr, 0, None)?
+        find_bl2_from_psp(window, psp_ptr, 0, 0, PspBootOptions::default())?
     };
 
     // Resolve `2BHD` combo BIOS directory by PSP chip ID if present.
@@ -483,6 +702,7 @@ fn load_from_bios_dir(
 
     let (flags, expected_size, raw_src, reset_dst) =
         reset_entry.ok_or_else(|| BootError("BIOS directory has no 0x62 reset image".into()))?;
+    // Entry 0x62 in $BL2 uses flash-0-based (mode 0/1) or $BL2-relative (mode 2) offsets.
     let src_off = resolve_addr(raw_src, bios_dir_off, flash.len())?;
 
     let reset_image = if flags & BIOS_FLAG_COMPRESSED != 0 {

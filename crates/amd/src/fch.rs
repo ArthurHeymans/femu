@@ -2,11 +2,14 @@
 //! COM decode, and the PCI_INTR table that routes FCH interrupts to the PIC
 //! and the IOAPIC.
 
+use std::cell::RefCell;
 use std::io::Write;
+use std::rc::Rc;
 
-use femu_bus::{Device, Line, Width};
+use femu_bus::{Clock, Device, Line, Width};
 use femu_pc::ioapic::IoApic;
 use femu_pc::uart::{DesignWare, Uart};
+use femu_spi::NorFlash;
 
 /// The UARTs' MMIO blocks, UART0 to UART3.
 pub const UART_BASES: [u64; 4] = [0xfedc_9000, 0xfedc_a000, 0xfedc_e000, 0xfedc_f000];
@@ -187,6 +190,190 @@ impl Device for PciIntr {
             0 => Some("pci_intr_index".into()),
             _ => Some(format!("pci_intr[{:#04x}]", self.index)),
         }
+    }
+}
+
+/// Port `0x80` POST code logger.
+#[derive(Default)]
+pub(crate) struct PostPort {
+    last: u32,
+}
+
+impl Device for PostPort {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        u64::from(self.last)
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
+        let code = value as u32;
+        if code != self.last {
+            self.last = code;
+            eprintln!("[post] {code:#010x}");
+        }
+    }
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("post80".into())
+    }
+}
+
+/// ACPI PM Timer (3.579545 MHz 32-bit counter).
+pub(crate) struct AcpiPmTimer {
+    clock: Clock,
+}
+
+impl AcpiPmTimer {
+    pub(crate) fn new(clock: Clock) -> Self {
+        Self { clock }
+    }
+}
+
+impl Device for AcpiPmTimer {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        ((u128::from(self.clock.now()) * 3_579_545) / 1_000_000_000) as u64 & 0xffff_ffff
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("pm_tmr".into())
+    }
+}
+
+/// Shared SW SMI state between ports `0xb2`/`0xb3` and FCH SMI MMIO (`0xfed8_0280..0x298`).
+#[derive(Default)]
+pub(crate) struct SwSmiState {
+    pub(crate) apm_cnt: u8,
+    pub(crate) apm_sts: u8,
+    pub(crate) smi_status: [u32; 5],
+    pub(crate) pending: bool,
+}
+
+impl SwSmiState {
+    pub(crate) fn pointer(&self) -> u16 {
+        let mut ptr = 0u16;
+        for (i, &st) in self.smi_status.iter().enumerate() {
+            if st != 0 {
+                ptr |= 1 << (1 + i);
+            }
+        }
+        ptr
+    }
+}
+
+/// Ports `0xb2`/`0xb3` (APM_CNT / APM_STS) triggering FCH SMI source 75.
+pub(crate) struct ApmPort(pub(crate) Rc<RefCell<SwSmiState>>);
+
+impl Device for ApmPort {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        let st = self.0.borrow();
+        match offset {
+            0 => u64::from(st.apm_cnt),
+            1 => u64::from(st.apm_sts),
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let mut st = self.0.borrow_mut();
+        match offset {
+            0 => {
+                st.apm_cnt = value as u8;
+                if width == Width::B2 {
+                    st.apm_sts = (value >> 8) as u8;
+                }
+                st.smi_status[2] |= 1 << 11;
+                st.pending = true;
+            }
+            1 => st.apm_sts = value as u8,
+            _ => {}
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match offset {
+            0 => Some("apm_cnt".into()),
+            1 => Some("apm_sts".into()),
+            _ => None,
+        }
+    }
+}
+
+/// FCH SMI status/pointer MMIO (`0xfed8_0280..0x298`).
+pub(crate) struct FchSmiStatusMmio(pub(crate) Rc<RefCell<SwSmiState>>);
+
+impl Device for FchSmiStatusMmio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let st = self.0.borrow();
+        let aligned = offset & !3;
+        let shift = (offset & 3) * 8;
+        let val = match aligned {
+            0x00..=0x10 => st.smi_status[(aligned / 4) as usize],
+            0x14 => u32::from(st.pointer()),
+            _ => 0,
+        };
+        (u64::from(val) >> shift) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let mut st = self.0.borrow_mut();
+        let aligned = offset & !3;
+        let shift = (offset & 3) * 8;
+        let mask = (width.mask() as u32) << shift;
+        let shifted = ((value as u32) << shift) & mask;
+        if let 0x00..=0x10 = aligned {
+            st.smi_status[(aligned / 4) as usize] &= !shifted;
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("fch_smi_sts[{offset:#x}]"))
+    }
+}
+
+/// Port `0xcf9` Reset Control Register.
+#[derive(Default)]
+pub(crate) struct Cf9Reset {
+    pub(crate) val: u8,
+    pub(crate) triggered: bool,
+}
+
+impl Device for Cf9Reset {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        u64::from(self.val)
+    }
+
+    fn write(&mut self, _offset: u64, width: Width, value: u64) {
+        if width != Width::B1 {
+            return;
+        }
+        let v = value as u8;
+        self.val = v;
+        if (v & 0x06) == 0x06 {
+            self.triggered = true;
+        }
+    }
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("cf9_reset".into())
+    }
+}
+
+/// Read-only ROM2/ROM3 MMIO view backed directly by a shared [`NorFlash`].
+pub(crate) struct FlashMmapView(pub(crate) NorFlash);
+
+impl Device for FlashMmapView {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut bytes = [0xffu8; 8];
+        let n = width.bytes() as usize;
+        self.0.read_raw(offset as u32, &mut bytes[..n]);
+        u64::from_le_bytes(bytes) & width.mask()
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("flash_rom".into())
     }
 }
 
