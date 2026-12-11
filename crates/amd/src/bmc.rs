@@ -621,10 +621,13 @@ impl Ast2600Kcs {
                 resp_data.extend_from_slice(&[0x01 | ((self.power_restore_policy & 3) << 5), 0, 0]);
                 0x00
             }
-            // Get System Boot Options
+            // Get System Boot Options (IPMI 2.0 §28.13)
             (0x00, 0x09) => {
-                let param = req.first().copied().unwrap_or(0);
-                resp_data.extend_from_slice(&[0x01, param, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                let param = req.first().copied().unwrap_or(0) & 0x7f;
+                match param {
+                    0 => resp_data.extend_from_slice(&[0x01, 0x00, 0x00]),
+                    _ => resp_data.extend_from_slice(&[0x01, param, 0x00, 0x00, 0x00, 0x00, 0x00]),
+                }
                 0x00
             }
             // Get FRU Inventory Area Info (FRU ID 0 present)
