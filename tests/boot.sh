@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Assemble a reset-vector ROM so public CI can check the CLI without private images.
+set -euo pipefail
+femu=${1:-target/release/femu}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+as --32 -o "$tmp/boot.o" - <<'ASM'
+.code16
+start:
+    mov $0x80, %al
+    out %al, $0x80
+    out %al, $0x80
+    mov $0x3f8, %dx
+    mov $'O', %al
+    out %al, %dx
+    mov $'K', %al
+    out %al, %dx
+    hlt
+.org 0xfff0
+    jmp start
+.org 0x10000
+ASM
+objcopy -O binary -j .text "$tmp/boot.o" "$tmp/boot.rom"
+run() {
+    "$femu" "$tmp/boot.rom" --machine x60 --max-instructions 50 --no-trace "$@" 2>"$tmp/log" || {
+        cat "$tmp/log" >&2
+        return 1
+    }
+}
+run --expect-serial OK --coverage --snapshot "$tmp/writes"
+grep -Eq '^ +2 Unmapped write IO\+00000080/1$' "$tmp/log"
+grep -Fxq $'IO+00000080/1\t80' "$tmp/writes"
+if run --expect-serial LATE 2>/dev/null; then exit 1; fi
+grep -q 'missing serial milestone' "$tmp/log"
+if run --strict 2>/dev/null; then exit 1; fi
+grep -q 'unexpected model gaps' "$tmp/log"
+echo 'Unmapped write IO+00000080/1' >"$tmp/allow"
+run --allow-gaps "$tmp/allow" --expect-write IO+00000080/1=80 --compare "$tmp/writes"
+grep -q 'write milestone reached' "$tmp/log"
+grep -q '^missing uart+' "$tmp/log"
