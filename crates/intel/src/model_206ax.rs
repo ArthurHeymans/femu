@@ -4,7 +4,7 @@
 //! CPUID leaves and MSR reset values were read from a Core i5-2540M
 //! (stepping 7, microcode revision 0x2f) running coreboot.
 
-use femu_pc::{CpuModel, MsrSpec};
+use femu_pc::{CpuModel, CpuTopology, CpuVendor, MsrSpec};
 
 const SIGNATURE: u32 = 0x0002_06a7;
 
@@ -103,7 +103,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
 const MAX_BASIC: u32 = 0xd;
 const MAX_EXTENDED: u32 = 0x8000_0008;
 
-fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+fn cpuid(leaf: u32, subleaf: u32, _topology: CpuTopology) -> [u32; 4] {
     let leaf = match leaf {
         0x8000_0000.. if leaf > MAX_EXTENDED => MAX_BASIC,
         ..0x8000_0000 if leaf > MAX_BASIC => MAX_BASIC,
@@ -171,6 +171,7 @@ fn msrs() -> Vec<MsrSpec> {
 /// base clock.
 pub fn i5_2540m() -> CpuModel {
     CpuModel {
+        vendor: CpuVendor::Intel,
         signature: SIGNATURE,
         cpuid,
         msrs: msrs(),
@@ -186,11 +187,15 @@ mod tests {
 
     #[test]
     fn cpuid_clamps_leaves_and_keeps_subleaves() {
-        assert_eq!(cpuid(1, 7)[0], SIGNATURE);
-        assert_eq!(cpuid(4, 3)[0], 0x1c03_c163);
-        assert_eq!(cpuid(0xb, 1)[1], 4);
+        let topo = CpuTopology {
+            apic_id: 0,
+            cores: 4,
+        };
+        assert_eq!(cpuid(1, 7, topo)[0], SIGNATURE);
+        assert_eq!(cpuid(4, 3, topo)[0], 0x1c03_c163);
+        assert_eq!(cpuid(0xb, 1, topo)[1], 4);
         // Leaves past the maximum return the highest basic leaf.
-        assert_eq!(cpuid(0x20, 0), cpuid(0xd, 0));
-        assert_eq!(cpuid(0x8000_0008, 0)[0] & 0xff, 36);
+        assert_eq!(cpuid(0x20, 0, topo), cpuid(0xd, 0, topo));
+        assert_eq!(cpuid(0x8000_0008, 0, topo)[0] & 0xff, 36);
     }
 }
