@@ -367,6 +367,12 @@ impl Ich7Spi {
         }
     }
 
+    /// Resets ICH7 SPI registers (including `LOCK`) while preserving the flash image.
+    pub fn reset_registers(&mut self) {
+        self.locked_flag = false;
+        self.reset();
+    }
+
     fn locked(&self) -> bool {
         self.locked_flag
     }
@@ -546,17 +552,25 @@ impl Ich8Spi {
             flash,
             locked_flag: false,
         };
-        spi.reset();
-        if let Some(desc) = spi.flash.descriptor().cloned() {
-            spi.bfpr.set(desc.freg[1]);
-            for (slot, val) in spi.freg.iter_mut().zip(desc.freg) {
+        spi.reset_registers();
+        spi
+    }
+
+    /// Resets SPI controller registers (including `FLOCKDN`) while preserving
+    /// the backing flash image and descriptor-derived read-only fields.
+    pub fn reset_registers(&mut self) {
+        self.locked_flag = false;
+        self.reset();
+        if let Some(desc) = self.flash.descriptor().cloned() {
+            self.bfpr.set(desc.freg[1]);
+            for (slot, val) in self.freg.iter_mut().zip(desc.freg) {
                 slot.set(val);
             }
-            // FDV = 1 (valid descriptor), FDOPSS = 1 (no override strap).
-            spi.hsfs
-                .modify(ICH8_HSFS::FDV::SET + ICH8_HSFS::FDOPSS::SET);
+            // FDV = 1 (valid descriptor), FDOPSS = 1 (no override strap),
+            // BERASE = 1 (4 KiB sector erase).
+            self.hsfs
+                .modify(ICH8_HSFS::FDV::SET + ICH8_HSFS::FDOPSS::SET + ICH8_HSFS::BERASE.val(1));
         }
-        spi
     }
 
     fn locked(&self) -> bool {
@@ -732,5 +746,13 @@ mod tests {
         spi.write(0x06, Width::B2, (3 << 8) | 1); // FDBC=3, FCYCLE=Read(0), FGO=1
         assert_eq!(spi.read(0x04, Width::B2) & 1, 1); // FDONE
         assert_eq!(spi.read(0x10, Width::B4), 0x1234_5678);
+
+        // BERASE reports 4 KiB (0b01 << 3), and reset_registers clears FLOCKDN.
+        assert_eq!((spi.read(0x04, Width::B2) >> 3) & 3, 1);
+        spi.write(0x04, Width::B2, 0x8000);
+        assert_ne!(spi.read(0x04, Width::B2) & 0x8000, 0);
+        spi.reset_registers();
+        assert_eq!(spi.read(0x04, Width::B2) & 0x8000, 0);
+        assert_eq!(spi.read(0x04, Width::B2) & 0x6000, 0x6000);
     }
 }
