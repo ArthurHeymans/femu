@@ -118,6 +118,9 @@ pub trait Chipset {
     /// Notifies the chipset when software writes an MSR (e.g. AMD MMIO_CONF_BASE).
     fn msr_written(&mut self, _index: u32, _value: u64) {}
 
+    /// Add device-specific gaps once at the end of each boot, before reset.
+    fn report_gaps(&self, _audit: &mut Audit) {}
+
     /// Drains high-level chipset trace events (such as decoded mailbox
     /// doorbells and buffer summaries) to be written to the machine trace log.
     fn take_trace_events(&mut self) -> Vec<String> {

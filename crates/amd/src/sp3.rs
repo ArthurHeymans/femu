@@ -64,7 +64,11 @@ const NBIO_IOAPIC_ID_REG: u32 = 0x0280_1000;
 
 /// Human-readable name for an SP3 SMU v11 BIOS mailbox message ID.
 pub fn smu_v11_msg_name(msg: u32, generation: Sp3Gen) -> &'static str {
-    match msg {
+    known_message(msg, generation).unwrap_or("Unknown")
+}
+
+fn known_message(msg: u32, generation: Sp3Gen) -> Option<&'static str> {
+    Some(match msg {
         0x01 => "TestMessage",
         0x02 => "GetSmuVersion",
         0x03 => "EnableSmuFeatures",
@@ -99,8 +103,8 @@ pub fn smu_v11_msg_name(msg: u32, generation: Sp3Gen) -> &'static str {
         0x43 if generation == Sp3Gen::Milan => "FddBtc",
         0x46 if generation == Sp3Gen::Milan => "SetDfIrritator",
         0x47 if generation == Sp3Gen::Milan => "SetHotplugTableAddr",
-        _ => "Unknown",
-    }
+        _ => return None,
+    })
 }
 
 /// Human-readable name for an SP3 DXIO service request (`SMU msg 0x08`, `arg0`).
@@ -344,6 +348,7 @@ pub struct Sp3Smn {
     pub psp_buf_hi: u32,
     pub pending_psp_cmd: Option<(u8, u64)>,
     pub smu_resp: u32,
+    assumptions: crate::Assumptions,
     /// DXIO state machine tracking (`SET_VARIABLE` flags & current SM state).
     dxio_ret_after_map: bool,
     dxio_ret_after_conf: bool,
@@ -384,6 +389,7 @@ impl Sp3Smn {
             psp_buf_hi: 0,
             pending_psp_cmd: None,
             smu_resp: SMU_RESP_OK,
+            assumptions: Default::default(),
             dxio_ret_after_map: false,
             dxio_ret_after_conf: false,
             dxio_sm_state: 0x0d, // DONE
@@ -538,7 +544,13 @@ impl Sp3Smn {
                     self.set_smu_arg(0, 0);
                     (SMU_RESP_OK, 0, String::new())
                 }
-                _ => (SMU_RESP_OK, args[0], String::new()),
+                _ if known_message(msg, self.generation).is_none() => {
+                    (SMU_RESP_UNKNOWN_CMD, args[0], String::new())
+                }
+                _ => {
+                    self.assumptions.record("SMU_V11", msg);
+                    (SMU_RESP_OK, args[0], " (assumed success)".into())
+                }
             }
         };
         self.smu_resp = resp;
@@ -998,10 +1010,7 @@ impl IpmiKcs {
                 self.tx_buf
                     .extend_from_slice(&[0x00, 0xfd, 0x19, 0x00, 0x00]);
             }
-            // Generic OK response for SetAcpiPowerState, PlatformEvent, BmcSync, etc.
-            _ => {
-                self.tx_buf.push(0x00);
-            }
+            _ => self.tx_buf.push(0xc1), // Invalid command
         }
     }
 }
@@ -1740,7 +1749,7 @@ impl Sp3 {
                         String::new()
                     }
                 }
-                0x05 | 0x06 | 0x1b | 0x61 | 0x62 | 0x67 | 0x6c => String::new(),
+
                 0x14 => {
                     if valid_buf && buf + 12 <= ram_len {
                         self.ram.write(buf + 8, Width::B4, 0);
@@ -1820,7 +1829,14 @@ impl Sp3 {
                         format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
                     }
                 }
-                _ => String::new(),
+                _ => {
+                    self.host_bridge
+                        .smn
+                        .borrow_mut()
+                        .assumptions
+                        .record("SP3_PSP", cmd.into());
+                    "(assumed success)".into()
+                }
             }
         };
         if valid_buf {
@@ -2112,6 +2128,10 @@ impl Chipset for Sp3 {
         self.ioapic.set_level(11, nic_level);
     }
 
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.host_bridge.smn.borrow().assumptions.report(audit);
+    }
+
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = std::mem::take(&mut self.extra_trace);
         events.extend(self.host_bridge.smn.borrow_mut().take_trace_events());
@@ -2318,6 +2338,9 @@ mod tests {
         // Exercise SMU v11 GetSmuVersion + DXIO SM_START -> MAPPED -> DONE.
         {
             let mut smn = sp3.host_bridge.smn.borrow_mut();
+            smn.write(SMU_V11_RESP, 0);
+            smn.write(SMU_V11_MSG, 0x00);
+            assert_eq!(smn.read(SMU_V11_RESP), SMU_RESP_UNKNOWN_CMD);
             smn.write(SMU_V11_RESP, 0);
             smn.write(SMU_V11_MSG, 0x02);
             assert_eq!(smn.read(SMU_V11_ARG_BASE), SMU_MILAN_VERSION);

@@ -340,7 +340,11 @@ pub fn epyc_3151_with_cores(cores: CoreCount) -> CpuModel {
 
 /// Human-readable name for a Zeppelin SMU V9 BIOS mailbox message ID.
 pub fn smu_v9_msg_name(msg: u32) -> &'static str {
-    match msg {
+    known_message(msg).unwrap_or("Unknown")
+}
+
+fn known_message(msg: u32) -> Option<&'static str> {
+    Some(match msg {
         0x01 => "TestMessage",
         0x03 => "GetSmuVersion",
         0x09 => "EnableSmuFeatures",
@@ -376,8 +380,8 @@ pub fn smu_v9_msg_name(msg: u32) -> &'static str {
         0x41 => "CcxDone",
         0x45 => "Hotplug45",
         0x49 => "EnableITemp",
-        _ => "Unknown",
-    }
+        _ => return None,
+    })
 }
 
 /// Human-readable name for a Zeppelin DXIO RPC opcode (`SMU 0x0f`, `arg0`).
@@ -455,6 +459,7 @@ pub struct ZpSmn {
     pub psp_buf_hi: u32,
     pub pending_psp_cmd: Option<(u8, u64)>,
     pub smu_resp: u32,
+    assumptions: crate::Assumptions,
     dxio_state: DxioState,
     dxio_engine_heap: Vec<u8>,
     pending_dxio: Option<PendingDxioDma>,
@@ -486,6 +491,7 @@ impl ZpSmn {
             psp_buf_hi: 0,
             pending_psp_cmd: None,
             smu_resp: SMU_RESP_OK,
+            assumptions: Default::default(),
             dxio_state: DxioState::Idle,
             dxio_engine_heap: Vec::new(),
             pending_dxio: None,
@@ -638,7 +644,16 @@ impl ZpSmn {
                 self.set_smu_arg(0, w);
                 w
             }
-            _ => args[0],
+            _ if known_message(msg).is_none() => {
+                self.smu_resp = 0xfe; // UnknownCmd
+                self.trace_events
+                    .push(format!("SMU_V9 msg={msg:#04x} unknown => resp=0xfe"));
+                return;
+            }
+            _ => {
+                self.assumptions.record("SMU_V9", msg);
+                args[0]
+            }
         };
         // Hold smu_resp=0 while an async DXIO DMA transfer is pending so firmware
         // waits for RAM to be read/written before proceeding (completed in tick()).
@@ -1731,7 +1746,7 @@ impl Zeppelin {
             fch_mmio_view,
             i2c,
             ast2500_sio: Ast2500SuperIo::default(),
-            ipmi_kcs: IpmiKcs::default(),
+            ipmi_kcs: IpmiKcs::with_product_id(0x0001, crate::bmc::KcsUnknownPolicy::RejectInvalid),
             ast2500_vga,
             ast2500_pci_view,
             ast2500_mmio_view,
@@ -1965,7 +1980,14 @@ impl Zeppelin {
                     self.spi.set_write_protected(true);
                     format!("size={size:#x} => SPI100 LOCKED (approx)")
                 }
-                _ => format!("size={size:#x}"),
+                _ => {
+                    self.host_bridge
+                        .smn
+                        .borrow_mut()
+                        .assumptions
+                        .record("PSP_V2", cmd.into());
+                    format!("size={size:#x} (assumed success)")
+                }
             }
         } else {
             status = 1;
@@ -2290,6 +2312,10 @@ impl Chipset for Zeppelin {
             .min()
     }
 
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.host_bridge.smn.borrow().assumptions.report(audit);
+    }
+
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = self.host_bridge.smn.borrow_mut().take_trace_events();
         events.extend(self.spi.take_trace_events());
@@ -2399,6 +2425,8 @@ mod tests {
         let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
         let mut smn = ZpSmn::new(flash, Clock::new(), 4);
 
+        smn.write(SMU_V9_MSG, 0xff);
+        assert_eq!(smn.read(SMU_V9_RESP), 0xfe);
         // TestMessage (0x01)
         smn.write(SMU_V9_RESP, 0);
         smn.write(SMU_V9_ARG_BASE, 0xaa55_aa55);

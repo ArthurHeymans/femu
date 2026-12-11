@@ -126,6 +126,9 @@ pub(super) fn execute<C: Chipset>(
         }
     };
     machine.system.trace.flush()?;
+    if let Some(audit) = &mut machine.system.trace.audit {
+        machine.system.chipset.report_gaps(audit);
+    }
     for (addr, len, path) in &options.dumps {
         let mut bytes = vec![0u8; *len];
         let access = femu_pc::Access {
