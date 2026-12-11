@@ -80,6 +80,51 @@ pub struct BoardIdentity<'a> {
     pub ck505_regs: &'a [u8],
 }
 
+/// ThinkPad security + DMI EEPROM (Atmel AT24RF08C) on SMBus 0x54..0x57 and 0x5c..0x5f.
+/// Returns `(bank54, bank56)` for boards that also expose the H8-gated LPC window.
+pub fn attach_security_eeprom(
+    smbus: &mut femu_intel::i801::Smbus,
+    part_number: &[u8; 7],
+    serial_number: &[u8; 7],
+    version: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    let eeprom_bank = |magic: &[u8; 4], len_bytes: &[u8]| {
+        let mut buf = vec![0u8; 256];
+        buf[0..4].copy_from_slice(magic);
+        buf[4..4 + len_bytes.len()].copy_from_slice(len_bytes);
+        let sum = buf[..7].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        buf[7] = sum.wrapping_neg();
+        buf
+    };
+    let mut bank54 = eeprom_bank(b"SER#", &[1, 1]);
+    bank54[0x27..0x2e].copy_from_slice(part_number);
+    bank54[0x2e..0x35].copy_from_slice(serial_number);
+    let mut bank56 = eeprom_bank(b"CON#", &[0x10]);
+    bank56[0x12..0x22].copy_from_slice(&[
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
+    ]);
+    bank56[0x26] = (version.len() + 2) as u8;
+    bank56[0x27..0x27 + version.len()].copy_from_slice(version);
+
+    let mut bank57 = vec![0u8; 256];
+    // Bit 7 of bank 0x57 offset 0x55 is checked by the X61 vendor BIOS early
+    // boot security check before proceeding to memory initialization.
+    bank57[0x55] = 0x80;
+
+    for addr in (0x54..=0x57).chain(0x5c..=0x5f) {
+        let data = match addr {
+            0x54 => bank54.clone(),
+            0x56 => bank56.clone(),
+            0x57 => bank57.clone(),
+            _ => vec![0; 256],
+        };
+        smbus.bus.attach(addr, Eeprom::new(data));
+    }
+
+    (bank54, bank56)
+}
+
 /// Attaches the ThinkPad X6x EC, PMH7, dock UART/SIO, AT24RF08C EEPROM,
 /// CK505 clock generator, and Ricoh R5C822 SD controller to `ich`.
 pub fn attach_peripherals(
@@ -154,40 +199,8 @@ pub fn attach_peripherals(
     ich.ec.set_output(0x55);
     init_h8(&mut ich.ec);
 
-    // Atmel AT24RF08C / ThinkPad security + DMI EEPROM (0x54..0x57, 0x5c..0x5f).
-    let eeprom_bank = |magic: &[u8; 4], len_bytes: &[u8]| {
-        let mut buf = vec![0u8; 256];
-        buf[0..4].copy_from_slice(magic);
-        buf[4..4 + len_bytes.len()].copy_from_slice(len_bytes);
-        let sum = buf[..7].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-        buf[7] = sum.wrapping_neg();
-        buf
-    };
-    let mut bank54 = eeprom_bank(b"SER#", &[1, 1]);
-    bank54[0x27..0x2e].copy_from_slice(id.part_number);
-    bank54[0x2e..0x35].copy_from_slice(id.serial_number);
-    let mut bank56 = eeprom_bank(b"CON#", &[0x10]);
-    bank56[0x12..0x22].copy_from_slice(&[
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
-        0x01,
-    ]);
-    bank56[0x26] = (id.version.len() + 2) as u8;
-    bank56[0x27..0x27 + id.version.len()].copy_from_slice(id.version);
-
-    let mut bank57 = vec![0u8; 256];
-    // Bit 7 of bank 0x57 offset 0x55 is checked by the X61 vendor BIOS early
-    // boot security check before proceeding to memory initialization.
-    bank57[0x55] = 0x80;
-
-    for addr in (0x54..=0x57).chain(0x5c..=0x5f) {
-        let data = match addr {
-            0x54 => bank54.clone(),
-            0x56 => bank56.clone(),
-            0x57 => bank57.clone(),
-            _ => vec![0; 256],
-        };
-        ich.smbus.bus.attach(addr, Eeprom::new(data));
-    }
+    let (bank54, bank56) =
+        attach_security_eeprom(&mut ich.smbus, id.part_number, id.serial_number, id.version);
 
     // Clock generator on SMBus 0x69.
     ich.smbus

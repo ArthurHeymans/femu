@@ -12,7 +12,7 @@ use femu_pc::tpm::TpmTis;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
 
-use crate::thinkpad::Pmh7;
+use crate::thinkpad::{self, Pmh7};
 
 const INTEL: u16 = 0x8086;
 
@@ -114,6 +114,8 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         clock,
     );
     chipset.mchbar.dram.calibration = calibration();
+    // GPIO22 is the active-low ThinkPad BIOS recovery / clear-NVRAM strap; pull high for normal boot.
+    chipset.set_gpio_lvl_strap(1 << 22);
     attach_peripherals(&mut chipset, console);
     // QM67 PCH2 integrated 82579LM GbE at 00:19.0 (BARs left at 0 for firmware allocation).
     let nic_bdf = Bdf::new(0, 0x19, 0);
@@ -211,6 +213,7 @@ fn attach_peripherals(chipset: &mut SandyBridge, console: Box<dyn std::io::Write
     let init_h8 = |ec: &mut AcpiEc| {
         ec.set_self_clearing(0x0b);
         ec.set_self_clearing(0x3d);
+        ec.set_self_clearing(0x50);
         ec.ram[0xf0..0xf8].copy_from_slice(b"8DHT34WW");
     };
     let mut h8_ec2 = AcpiEc::default();
@@ -227,4 +230,7 @@ fn attach_peripherals(chipset: &mut SandyBridge, console: Box<dyn std::io::Write
         .mmio
         .map(TpmTis::BASE, TpmTis::LEN, "tpm", TpmTis::new(0x0000_104a))
         .expect("tpm");
+
+    // ThinkPad AT24RF08C security + DMI EEPROM on SMBus 0x54..0x57, 0x5c..0x5f.
+    thinkpad::attach_security_eeprom(&mut chipset.smbus, b"42912WU", b"R9A1234", b"ThinkPad X220");
 }
