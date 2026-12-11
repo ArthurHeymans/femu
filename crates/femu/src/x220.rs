@@ -6,6 +6,7 @@
 use femu_bus::Clock;
 use femu_intel::sandybridge::SandyBridge;
 use femu_intel::snb_dram::{Calibration, RankTiming};
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
 use femu_pc::ec::AcpiEc;
 use femu_pc::tpm::TpmTis;
 use femu_pc::uart::Uart;
@@ -32,10 +33,6 @@ const ROOT_PORT_REVISION: u8 = 0xb5;
 /// The functions on bus 0 besides the host bridge, LPC bridge and MEI.
 const FUNCTIONS: &[(Bdf, Identity)] = &[
     (Bdf::new(0, 0x02, 0), intel(0x0126, 0x09, 0x03_00_00, 0x00)), // HD Graphics 3000
-    (
-        Bdf::new(0, 0x19, 0),
-        intel(0x1502, PCH_REVISION, 0x02_00_00, 0x00),
-    ), // 82579LM GbE
     (
         Bdf::new(0, 0x1a, 0),
         intel(0x1c2d, PCH_REVISION, 0x0c_03_20, 0x00),
@@ -118,6 +115,17 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     );
     chipset.mchbar.dram.calibration = calibration();
     attach_peripherals(&mut chipset, console);
+    // QM67 PCH2 integrated 82579LM GbE at 00:19.0 (BARs left at 0 for firmware allocation).
+    let nic_bdf = Bdf::new(0, 0x19, 0);
+    let gbe = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::Pch2)
+            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x20])
+            .with_bar0_base(0)
+            .with_bar1_base(0),
+        Box::new(LoopbackWire::new()),
+    )
+    .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
+    chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
     chipset
 }
 

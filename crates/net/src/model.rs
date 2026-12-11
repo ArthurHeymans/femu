@@ -1,0 +1,325 @@
+//! Typed Intel GbE hardware models and configuration.
+
+/// Integrated or discrete PHY generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhyGen {
+    /// M88E1111 / M88E1141 (82573L).
+    M88,
+    /// 82567 / 82574 BM PHY (M88-style status reg 17, dual-address paged map).
+    Bm,
+    /// IGP03E1000 (ICH8 / 82566).
+    Igp3,
+    /// 82577 HV PHY (5-series PCH, PHY ID `0x0154_0050`).
+    Hv82577,
+    /// 82579 HV PHY (6-series PCH2, PHY ID `0x0154_0090`).
+    Hv82579,
+    /// I217 / I218 / I219 PHY (HV addressing + ULP pages 769/770/779).
+    I217,
+}
+
+impl PhyGen {
+    pub const fn phy_id(self) -> (u16, u16) {
+        match self {
+            Self::M88 => (0x0141, 0x0CC0),
+            Self::Bm => (0x0141, 0x0CB1),
+            Self::Igp3 => (0x02A8, 0x0390),
+            Self::Hv82577 => (0x0154, 0x0050),
+            Self::Hv82579 => (0x0154, 0x0090),
+            Self::I217 => (0x0154, 0x00A0),
+        }
+    }
+}
+
+/// Non-volatile memory transport exposed by the MAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvmKind {
+    /// Discrete SPI/Microwire EEPROM via EERD / EECD.
+    Eerd,
+    /// ICH8–LPT GbE flash controller in PCI BAR1 (4 KiB).
+    FlashBar1,
+    /// SPT+ GbE flash controller embedded at BAR0 offset 0xE000.
+    FlashBar0E000,
+}
+
+/// Active GbE flash bank on ICH/PCH/SPT controllers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NvmBank {
+    #[default]
+    Bank0,
+    Bank1,
+}
+
+/// Negotiated Ethernet link mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkMode {
+    Down,
+    Speed10Full,
+    Speed100Full,
+    #[default]
+    Speed1000Full,
+}
+
+impl LinkMode {
+    pub const fn is_up(self) -> bool {
+        !matches!(self, Self::Down)
+    }
+
+    /// MAC STATUS.SPEED encoding (`00`=10M, `01`=100M, `10`=1000M).
+    pub const fn mac_speed_code(self) -> u32 {
+        match self {
+            Self::Down | Self::Speed10Full => 0,
+            Self::Speed100Full => 1,
+            Self::Speed1000Full => 2,
+        }
+    }
+}
+
+/// Initial SPT Ultra-Low-Power state at power-on / handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UlpBoot {
+    #[default]
+    Disabled,
+    Active,
+}
+
+/// Management Engine presence on SPT+ platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeMode {
+    #[default]
+    Absent,
+    Present,
+}
+
+/// Supported Intel GbE controller families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacFamily {
+    /// 82573L discrete PCIe GbE.
+    Discrete82573L,
+    /// 82574L discrete PCIe GbE.
+    Discrete82574L,
+    /// ICH8 integrated GbE (82566MM/DM).
+    Ich8,
+    /// ICH9 integrated GbE (82567LM/LF).
+    Ich9,
+    /// 5-series PCH integrated GbE (82577LM/LC).
+    Pch,
+    /// 6-series PCH2 integrated GbE (82579LM/V).
+    Pch2,
+    /// 8-series LPT integrated GbE (I217-LM/V).
+    Lpt,
+    /// 100-series SPT+ integrated GbE (I219-LM/V).
+    Spt { ulp: UlpBoot, me: MeMode },
+}
+
+/// Static hardware specification derived from [`MacFamily`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacSpec {
+    pub device_id: u16,
+    pub revision: u8,
+    pub phy: PhyGen,
+    pub nvm: NvmKind,
+    /// Offset 0x0010 is EECD on discrete/ICH8/ICH9; FEXTNVM6 on PCH/PCH2/LPT/SPT.
+    pub has_eecd: bool,
+    /// Offset 0x0028 is FEXTNVM on ICH/PCH/SPT; FCAL on discrete.
+    pub has_fextnvm: bool,
+    /// PCH+ uses STATUS.LAN_INIT_DONE after reset instead of EECD.AUTO_RD.
+    pub uses_lan_init_done: bool,
+    /// ICH/PCH/SPT uses EXTCNF_CTRL.SWFLAG for PHY/MAC reset synchronization.
+    pub has_swflag: bool,
+}
+
+impl MacFamily {
+    pub const fn spec(self) -> MacSpec {
+        match self {
+            Self::Discrete82573L => MacSpec {
+                device_id: 0x109A,
+                revision: 0x00,
+                phy: PhyGen::M88,
+                nvm: NvmKind::Eerd,
+                has_eecd: true,
+                has_fextnvm: false,
+                uses_lan_init_done: false,
+                has_swflag: false,
+            },
+            Self::Discrete82574L => MacSpec {
+                device_id: 0x10D3,
+                revision: 0x00,
+                phy: PhyGen::Bm,
+                nvm: NvmKind::Eerd,
+                has_eecd: true,
+                has_fextnvm: false,
+                uses_lan_init_done: false,
+                has_swflag: false,
+            },
+            Self::Ich8 => MacSpec {
+                device_id: 0x1049,
+                revision: 0x03,
+                phy: PhyGen::Igp3,
+                nvm: NvmKind::FlashBar1,
+                has_eecd: true,
+                has_fextnvm: true,
+                uses_lan_init_done: false,
+                has_swflag: true,
+            },
+            Self::Ich9 => MacSpec {
+                device_id: 0x10F5,
+                revision: 0x03,
+                phy: PhyGen::Bm,
+                nvm: NvmKind::FlashBar1,
+                has_eecd: true,
+                has_fextnvm: true,
+                uses_lan_init_done: false,
+                has_swflag: true,
+            },
+            Self::Pch => MacSpec {
+                device_id: 0x10EA,
+                revision: 0x06,
+                phy: PhyGen::Hv82577,
+                nvm: NvmKind::FlashBar1,
+                has_eecd: false,
+                has_fextnvm: true,
+                uses_lan_init_done: true,
+                has_swflag: true,
+            },
+            Self::Pch2 => MacSpec {
+                device_id: 0x1502,
+                revision: 0x04,
+                phy: PhyGen::Hv82579,
+                nvm: NvmKind::FlashBar1,
+                has_eecd: false,
+                has_fextnvm: true,
+                uses_lan_init_done: true,
+                has_swflag: true,
+            },
+            Self::Lpt => MacSpec {
+                device_id: 0x153A,
+                revision: 0x04,
+                phy: PhyGen::I217,
+                nvm: NvmKind::FlashBar1,
+                has_eecd: false,
+                has_fextnvm: true,
+                uses_lan_init_done: true,
+                has_swflag: true,
+            },
+            Self::Spt { .. } => MacSpec {
+                device_id: 0x156F,
+                revision: 0x21,
+                phy: PhyGen::I217,
+                nvm: NvmKind::FlashBar0E000,
+                has_eecd: false,
+                has_fextnvm: true,
+                uses_lan_init_done: true,
+                has_swflag: true,
+            },
+        }
+    }
+
+    pub const fn ulp_boot(self) -> UlpBoot {
+        match self {
+            Self::Spt { ulp, .. } => ulp,
+            _ => UlpBoot::Disabled,
+        }
+    }
+
+    pub const fn me_mode(self) -> MeMode {
+        match self {
+            Self::Spt { me, .. } => me,
+            _ => MeMode::Absent,
+        }
+    }
+
+    pub const fn is_spt(self) -> bool {
+        matches!(self, Self::Spt { .. })
+    }
+}
+
+/// Construction configuration for [`crate::IntelGbE`].
+///
+/// The hardware personality is immutable once the device is created.
+#[derive(Debug, Clone)]
+pub struct IntelGbEConfig {
+    pub family: MacFamily,
+    pub device_id: u16,
+    pub mac: [u8; 6],
+    pub active_nvm_bank: NvmBank,
+    pub link: LinkMode,
+    /// Whether power-on auto-read preloads RAL0/RAH0 from NVM.
+    /// Set `false` to exercise firmware NVM/flash MAC fallback paths.
+    pub ral0_preloaded: bool,
+    /// `FWSM.RSPCIPHY`: when `false`, management firmware blocks PHY reset.
+    pub fwsm_rspciphy: bool,
+    /// When `true`, firmware/ME starts holding `EXTCNF_CTRL.SWFLAG`.
+    pub swflag_held_by_fw: bool,
+    pub bar0_base: u64,
+    pub bar1_base: u64,
+    pub interrupt_line: u8,
+}
+
+impl IntelGbEConfig {
+    pub const fn new(family: MacFamily) -> Self {
+        let spec = family.spec();
+        Self {
+            family,
+            device_id: spec.device_id,
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            active_nvm_bank: NvmBank::Bank0,
+            link: LinkMode::Speed1000Full,
+            ral0_preloaded: true,
+            fwsm_rspciphy: true,
+            swflag_held_by_fw: false,
+            bar0_base: 0xF000_0000,
+            bar1_base: 0xF002_0000,
+            interrupt_line: 11,
+        }
+    }
+
+    pub const fn with_device_id(mut self, device_id: u16) -> Self {
+        self.device_id = device_id;
+        self
+    }
+
+    pub const fn with_mac(mut self, mac: [u8; 6]) -> Self {
+        self.mac = mac;
+        self
+    }
+
+    pub const fn with_active_nvm_bank(mut self, bank: NvmBank) -> Self {
+        self.active_nvm_bank = bank;
+        self
+    }
+
+    pub const fn with_link(mut self, link: LinkMode) -> Self {
+        self.link = link;
+        self
+    }
+
+    pub const fn with_ral0_preloaded(mut self, preloaded: bool) -> Self {
+        self.ral0_preloaded = preloaded;
+        self
+    }
+
+    pub const fn with_fwsm_rspciphy(mut self, allowed: bool) -> Self {
+        self.fwsm_rspciphy = allowed;
+        self
+    }
+
+    pub const fn with_swflag_held_by_fw(mut self, held: bool) -> Self {
+        self.swflag_held_by_fw = held;
+        self
+    }
+
+    pub const fn with_bar0_base(mut self, base: u64) -> Self {
+        self.bar0_base = base;
+        self
+    }
+
+    pub const fn with_bar1_base(mut self, base: u64) -> Self {
+        self.bar1_base = base;
+        self
+    }
+
+    pub const fn with_interrupt_line(mut self, irq: u8) -> Self {
+        self.interrupt_line = irq;
+        self
+    }
+}

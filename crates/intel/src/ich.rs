@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
+use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Reg, Width};
 use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
 use femu_pc::cmos::Cmos;
@@ -14,7 +14,9 @@ use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
-use femu_pci::{Bdf, ConfigAddress, Function, Header, Identity, Route};
+use femu_pci::{
+    Bdf, CMD_BUS_MASTER, ConfigAddress, Function, Header, Identity, PciDma, PciEndpoint, Route,
+};
 use tock_registers::register_bitfields;
 
 use crate::ehci::Ehci;
@@ -402,6 +404,11 @@ pub struct IchSouthbridge {
     pub config_address: ConfigAddress,
     pub lpc: Lpc,
     pub functions: BTreeMap<Bdf, Function>,
+    /// Rich PCI endpoints (with BAR MMIO windows, DMA, and strict validation).
+    pub pci_endpoints: BTreeMap<Bdf, Box<dyn PciEndpoint>>,
+    /// Per-endpoint interrupt lines routed dynamically through RCBA `DxxIP`/`DxxIR`.
+    endpoint_irqs: BTreeMap<Bdf, (Line, Option<usize>)>,
+    dma_bus: DmaBus,
     /// Devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`), keyed by `(dev, func)`.
     pci_bridge_children: BTreeMap<(u8, u8), Function>,
     pub absent: Absent,
@@ -479,6 +486,9 @@ impl IchSouthbridge {
                 .into_iter()
                 .map(|(bdf, identity)| (bdf, Function::new(identity)))
                 .collect(),
+            pci_endpoints: BTreeMap::new(),
+            endpoint_irqs: BTreeMap::new(),
+            dma_bus: DmaBus::default(),
             pci_bridge_children: BTreeMap::new(),
             absent: Absent,
             ram: Ram::new(0),
@@ -588,6 +598,9 @@ impl IchSouthbridge {
                 Hit::new(&mut self.absent, register, format!("{label} (extended)"))
             };
         }
+        if let Some(ep) = self.pci_endpoints.get_mut(&bdf) {
+            return Hit::new(ep.config_mut(), register, label);
+        }
         let device: &mut dyn Device = match bdf {
             LPC => &mut self.lpc,
             _ => match self.functions.get_mut(&bdf) {
@@ -672,32 +685,43 @@ impl IchSouthbridge {
         (reg & 0x80 == 0).then_some(reg & 0x0f)
     }
 
-    fn device_ir_offset(device: u8) -> Option<u64> {
+    /// RCBA `(DxxIP, DxxIR)` register offsets for bus-0 ICH/PCH devices 25..=31.
+    fn device_ip_ir_offsets(device: u8) -> Option<(u64, u64)> {
         match device {
-            26 => Some(0x314c),
-            27 => Some(0x3148),
-            28 => Some(0x3146),
-            29 => Some(0x3144),
-            30 => Some(0x3142),
-            31 => Some(0x3140),
+            25 => Some((0x3118, 0x3150)),
+            26 => Some((0x3114, 0x314c)),
+            27 => Some((0x3110, 0x3148)),
+            28 => Some((0x310c, 0x3146)),
+            29 => Some((0x3108, 0x3144)),
+            30 => Some((0x3104, 0x3142)),
+            31 => Some((0x3100, 0x3140)),
             _ => None,
         }
     }
 
-    /// Where the interrupt pins of bus-0 functions go (APIC GSI and PIC IRQ),
-    /// as the root complex and LPC PIRQ registers are programmed now.
-    pub fn interrupt_routes(&mut self) -> Vec<Route> {
-        const DEVICES: [(u8, u64, u64); 6] = [
-            (26, 0x3114, 0x314c),
-            (27, 0x3110, 0x3148),
-            (28, 0x310c, 0x3146),
-            (29, 0x3108, 0x3144),
-            (30, 0x3104, 0x3142),
-            (31, 0x3100, 0x3140),
-        ];
-        let mut routes = Vec::new();
-        if self.functions.contains_key(&IGD) {
-            routes.push(Route {
+    fn device_ir_offset(device: u8) -> Option<u64> {
+        Self::device_ip_ir_offsets(device).map(|(_, ir)| ir)
+    }
+
+    fn has_pci_function(&self, bdf: Bdf) -> bool {
+        self.functions.contains_key(&bdf) || self.pci_endpoints.contains_key(&bdf)
+    }
+
+    fn pci_header(&self, bdf: Bdf) -> Option<&Header> {
+        self.functions
+            .get(&bdf)
+            .map(|f| &f.header)
+            .or_else(|| self.pci_endpoints.get(&bdf).map(|ep| ep.config()))
+    }
+
+    /// Resolves the RCBA interrupt route (`DxxIP` -> `DxxIR` -> `PIRQx_ROUT` / GSI)
+    /// for any bus-0 PCI function or attached [`PciEndpoint`].
+    pub fn route_pci_function(&mut self, bdf: Bdf) -> Option<Route> {
+        if bdf.bus != 0 || !self.has_pci_function(bdf) {
+            return None;
+        }
+        if bdf == IGD {
+            return Some(Route {
                 function: IGD,
                 pin: 0,
                 pirq: 0,
@@ -705,23 +729,47 @@ impl IchSouthbridge {
                 pic_irq: self.pirq_pic_irq(0),
             });
         }
-        for (device, pins, pirqs) in DEVICES {
-            let pins = self.rcba.read(pins, Width::B4);
-            let pirqs = self.rcba.read(pirqs, Width::B2);
-            for function in 0..8 {
+        let (ip_off, ir_off) = Self::device_ip_ir_offsets(bdf.device)?;
+        let raw_pin = (self.rcba.read(ip_off, Width::B4) >> (4 * u64::from(bdf.function))) & 0x0f;
+        let pin = raw_pin.checked_sub(1).filter(|&p| p < 4).or_else(|| {
+            self.pci_header(bdf)
+                .map(|h| u64::from(h.interrupt_pin.get()))
+                .and_then(|p| p.checked_sub(1))
+                .filter(|&p| p < 4)
+        })?;
+        let pirq = ((self.rcba.read(ir_off, Width::B2) >> (4 * pin)) & 7) as u8;
+        Some(Route {
+            function: bdf,
+            pin: pin as u8,
+            pirq,
+            gsi: 16 + pirq,
+            pic_irq: self.pirq_pic_irq(pirq),
+        })
+    }
+
+    /// Where the interrupt pins of bus-0 functions go (APIC GSI and PIC IRQ),
+    /// as the root complex and LPC PIRQ registers are programmed now.
+    pub fn interrupt_routes(&mut self) -> Vec<Route> {
+        let mut routes = Vec::new();
+        if let Some(route) = self.route_pci_function(IGD) {
+            routes.push(route);
+        }
+        for device in 25..=31u8 {
+            for function in 0..8u8 {
                 let bdf = Bdf::new(0, device, function);
-                let Some(pin) = (pins >> (4 * function) & 0xf).checked_sub(1) else {
+                if !self.has_pci_function(bdf) {
+                    continue;
+                }
+                let Some((ip_off, _)) = Self::device_ip_ir_offsets(device) else {
                     continue;
                 };
-                if pin < 4 && self.functions.contains_key(&bdf) {
-                    let pirq = (pirqs >> (4 * pin) & 7) as u8;
-                    routes.push(Route {
-                        function: bdf,
-                        pin: pin as u8,
-                        pirq,
-                        gsi: 16 + pirq,
-                        pic_irq: self.pirq_pic_irq(pirq),
-                    });
+                // Only list functions whose DxxIP nibble is non-zero (programmed).
+                let raw_pin =
+                    (self.rcba.read(ip_off, Width::B4) >> (4 * u64::from(function))) & 0xf;
+                if (1..=4).contains(&raw_pin)
+                    && let Some(route) = self.route_pci_function(bdf)
+                {
+                    routes.push(route);
                 }
             }
         }
@@ -819,33 +867,73 @@ impl IchSouthbridge {
         self.irqs[irq].clone()
     }
 
+    /// Returns a per-endpoint interrupt [`Line`] for `bdf` that is dynamically
+    /// routed through RCBA `DxxIP`/`DxxIR` -> `PIRQx_ROUT` (PIC) and IOAPIC GSI.
+    pub fn endpoint_irq_line(&mut self, bdf: Bdf) -> Line {
+        self.endpoint_irqs
+            .entry(bdf)
+            .or_insert_with(|| (Line::new(), None))
+            .0
+            .clone()
+    }
+
+    /// Attaches a rich [`PciEndpoint`] at `bdf`, replacing any stub [`Function`].
+    pub fn attach_pci_endpoint(&mut self, bdf: Bdf, endpoint: Box<dyn PciEndpoint>) {
+        self.functions.remove(&bdf);
+        self.pci_endpoints.insert(bdf, endpoint);
+    }
+
     pub fn tick(&mut self) {
         self.pit.tick();
         self.poll_ata_irqs();
+        for ep in self.pci_endpoints.values_mut() {
+            let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
+            let mut dma = PciDma::new(&mut self.ram, &mut self.dma_bus, bme);
+            ep.tick(&mut dma);
+        }
+        self.poll_endpoint_irqs();
+    }
+
+    fn pci_pic_irq(&mut self, bdf: Bdf) -> Option<usize> {
+        if let Some(route) = self.route_pci_function(bdf)
+            && let Some(irq) = route.pic_irq
+            && (1..16).contains(&irq)
+        {
+            return Some(usize::from(irq));
+        }
+        self.pci_header(bdf)
+            .map(|h| usize::from(h.interrupt_line.get()))
+            .filter(|&line| (1..16).contains(&line))
+    }
+
+    fn poll_endpoint_irqs(&mut self) {
+        let bdfs: Vec<Bdf> = self.endpoint_irqs.keys().copied().collect();
+        for bdf in bdfs {
+            let (level, rising, old_pic) = {
+                let (line, asserted) = self.endpoint_irqs.get(&bdf).expect("endpoint irq entry");
+                (line.level(), line.take_edge(), *asserted)
+            };
+            let route = self.route_pci_function(bdf);
+            let target_pic = if level { self.pci_pic_irq(bdf) } else { None };
+            if target_pic != old_pic {
+                if let Some(old) = old_pic {
+                    self.irqs[old].set(false);
+                }
+                if let Some(new_irq) = target_pic {
+                    self.irqs[new_irq].set(true);
+                }
+                if let Some((_, asserted)) = self.endpoint_irqs.get_mut(&bdf) {
+                    *asserted = target_pic;
+                }
+            }
+            if rising && let Some(route) = route {
+                self.ioapic.raise(route.gsi);
+            }
+        }
     }
 
     fn sata_native_pic_irq(&mut self) -> Option<usize> {
-        // Route via RCBA D31IP.SIP (0x3100[11:8]) -> D31IR (0x3140) -> PIRQx_ROUT.
-        let sip = (self.rcba.read(0x3100, Width::B4) >> 8) & 0x0f;
-        let pin = sip.checked_sub(1).filter(|&p| p < 4).or_else(|| {
-            self.functions
-                .get(&SATA)
-                .map(|s| u64::from(s.header.interrupt_pin.get()))
-                .and_then(|p| p.checked_sub(1))
-                .filter(|&p| p < 4)
-        });
-        if let Some(pin) = pin {
-            let pirq = ((self.rcba.read(0x3140, Width::B2) >> (4 * pin)) & 7) as u8;
-            if let Some(irq) = self.pirq_pic_irq(pirq)
-                && (1..16).contains(&irq)
-            {
-                return Some(usize::from(irq));
-            }
-        }
-        self.functions
-            .get(&SATA)
-            .map(|s| usize::from(s.header.interrupt_line.get()))
-            .filter(|&line| (1..16).contains(&line))
+        self.pci_pic_irq(SATA)
     }
 
     fn forward_ata_irq(&mut self, secondary: bool) {
@@ -914,6 +1002,18 @@ impl IchSouthbridge {
         }
         for child in self.pci_bridge_children.values_mut() {
             child.reset();
+        }
+        for ep in self.pci_endpoints.values_mut() {
+            ep.config_mut().reset();
+            if let Some(dev) = ep.bar_device() {
+                dev.reset();
+            }
+        }
+        for (line, asserted) in self.endpoint_irqs.values_mut() {
+            line.set(false);
+            if let Some(old) = asserted.take() {
+                self.irqs[old].set(false);
+            }
         }
         self.configure_standard_bars();
         self.pic.master.reset();
@@ -1008,6 +1108,24 @@ impl IchSouthbridge {
                     && let Some(offset) = within(addr, base, Ehci::LEN)
                 {
                     return Some(Hit::new(ehci, offset, label));
+                }
+            }
+        }
+
+        for ep in self.pci_endpoints.values_mut() {
+            if ep.config().command.get() & 2 == 0 {
+                continue;
+            }
+            let hit = ep
+                .mmio_windows()
+                .into_iter()
+                .find_map(|(bar_idx, base, len)| {
+                    within(addr, base, len).map(|offset| (bar_idx, offset))
+                });
+            if let Some((bar_idx, offset)) = hit {
+                let label = ep.label();
+                if let Some(dev) = ep.bar_device_for(bar_idx) {
+                    return Some(Hit::new(dev, offset, label));
                 }
             }
         }
@@ -1233,5 +1351,46 @@ mod tests {
         ich8.tick();
         assert!(ich8.irqs[11].take_edge());
         assert!(!ich8.irqs[14].take_edge());
+    }
+
+    #[test]
+    fn d25_rcba_routing_drives_pic_and_updates_dynamically() {
+        let gbe_bdf = Bdf::new(0, 0x19, 0);
+        let mut ich8 = IchSouthbridge::new(
+            vec![0; 0x1000],
+            id(0x2815, 0x06_01_00),
+            [(gbe_bdf, id(0x1049, 0x02_00_00))],
+            IchGeneration::Ich8,
+            Clock::new(),
+        );
+        // D25IP (0x3118) INTA# (1) -> D25IR (0x3150) PIRQE (4) -> PIC IRQ 10 (LPC 0x68).
+        ich8.rcba.write(0x3118, Width::B4, 1);
+        ich8.rcba.write(0x3150, Width::B2, 4);
+        ich8.lpc.write(0x68, Width::B1, 10);
+
+        let route = ich8
+            .interrupt_routes()
+            .into_iter()
+            .find(|r| r.function == gbe_bdf)
+            .expect("D25 route");
+        assert_eq!(
+            (route.pin, route.pirq, route.gsi, route.pic_irq),
+            (0, 4, 20, Some(10))
+        );
+
+        let irq = ich8.endpoint_irq_line(gbe_bdf);
+        irq.set(true);
+        ich8.tick();
+        assert!(ich8.irqs[10].level());
+
+        // Reprogramming PIRQE -> PIC IRQ 11 moves the asserted line cleanly.
+        ich8.lpc.write(0x68, Width::B1, 11);
+        ich8.tick();
+        assert!(!ich8.irqs[10].level());
+        assert!(ich8.irqs[11].level());
+
+        irq.set(false);
+        ich8.tick();
+        assert!(!ich8.irqs[11].level());
     }
 }

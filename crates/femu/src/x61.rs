@@ -2,6 +2,7 @@
 
 use femu_bus::Clock;
 use femu_intel::gm965::Gm965Ich8;
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
 use femu_pc::tpm::TpmTis;
 use femu_pci::{Bdf, Identity};
 
@@ -23,7 +24,6 @@ const fn intel(device: u16, revision: u8, class: u32, header_type: u8) -> Identi
 const FUNCTIONS: &[(Bdf, Identity)] = &[
     (Bdf::new(0, 0x02, 0), intel(0x2a02, 0x0c, 0x03_00_00, 0x80)), // GM965 IGD
     (Bdf::new(0, 0x02, 1), intel(0x2a03, 0x0c, 0x03_80_00, 0x80)),
-    (Bdf::new(0, 0x19, 0), intel(0x1049, 0x03, 0x02_00_00, 0x00)), // 82566MM GbE (no MMIO model; BARs left unallocated)
     (Bdf::new(0, 0x1a, 0), intel(0x2834, 0x03, 0x0c_03_00, 0x80)), // UHCI #4
     (Bdf::new(0, 0x1a, 1), intel(0x2835, 0x03, 0x0c_03_00, 0x00)), // UHCI #5
     (Bdf::new(0, 0x1a, 7), intel(0x283a, 0x03, 0x0c_03_20, 0x00)), // EHCI #2
@@ -66,5 +66,16 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         .mmio
         .map(TpmTis::BASE, TpmTis::LEN, "tpm", TpmTis::new(0x3203_1114))
         .expect("tpm");
+    // ICH8-M integrated 82566MM GbE at 00:19.0 (BARs left at 0 for firmware allocation).
+    let nic_bdf = Bdf::new(0, 0x19, 0);
+    let gbe = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::Ich8)
+            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x61])
+            .with_bar0_base(0)
+            .with_bar1_base(0),
+        Box::new(LoopbackWire::new()),
+    )
+    .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
+    chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
     chipset
 }
