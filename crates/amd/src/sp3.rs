@@ -20,7 +20,7 @@ use femu_pci::{Bdf, ConfigAddress, Header, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fch::{FchUarts, PciIntr};
+use crate::fch::{AcpiPmTimer, Cf9Reset, FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::phoenix::{CoreCount, DEFAULT_MMCONF_BASE, DEFAULT_TOM, Hpet};
 use crate::psp_boot::{PspBootImage, Sp3Gen};
@@ -1222,49 +1222,6 @@ impl Device for FchAcpiMmio {
     }
 }
 
-/// ACPI PM Timer (3.579545 MHz, 24-bit) on I/O port (typically `0x808`).
-struct AcpiPmTimer {
-    clock: Clock,
-}
-
-impl Device for AcpiPmTimer {
-    fn read(&mut self, _offset: u64, width: Width) -> u64 {
-        let ticks = (self.clock.now().saturating_mul(3_579_545)) / 1_000_000_000;
-        (ticks & 0x00ff_ffff) & width.mask()
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("acpi_pm_tmr".into())
-    }
-}
-
-/// CF9 reset control port (`0xcf9`).
-#[derive(Default)]
-struct Cf9Reset {
-    value: u8,
-    reset_pending: bool,
-}
-
-impl Device for Cf9Reset {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        u64::from(self.value)
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
-        let b = value as u8;
-        self.value = b;
-        if (b & 0x04) != 0 && (b & 0x02) != 0 {
-            self.reset_pending = true;
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("cf9_reset".into())
-    }
-}
-
 /// APM SW SMI port (`0xb2` cmd, `0xb3` data).
 #[derive(Default)]
 struct ApmPort {
@@ -1602,9 +1559,7 @@ impl Sp3 {
             pmio: FchPmio::default(),
             abcfg: Latch::default(),
             pm1: Latch::default(),
-            pm_tmr: AcpiPmTimer {
-                clock: clock.clone(),
-            },
+            pm_tmr: AcpiPmTimer::legacy(clock.clone()),
             hpet: Hpet::new(clock.clone()),
             apm_port: ApmPort::default(),
             port61: Latch::default(),
@@ -1637,11 +1592,11 @@ impl Sp3 {
     }
 
     pub fn reset_pending(&self) -> bool {
-        self.cf9.reset_pending
+        self.cf9.triggered
     }
 
     pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.reset_pending)
+        std::mem::take(&mut self.cf9.triggered)
     }
 
     pub fn flash_bytes(&self) -> Vec<u8> {
