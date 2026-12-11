@@ -769,16 +769,22 @@ impl FchSpi {
         // SPI_CNTRL0: SpiHostAccessRomEn (bit 23) = 1.
         regs[0x02] = 0x80;
         // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing
-        // (SPIx50 SPI_ROM_ADDR32_CTRL0 bit 0 = 1).
+        // (SPIx50 SPI_ROM_ADDR32_CTRL0 bit 0 = 1) and maps ROM3 at 0xfd_0000_0000
+        // (SPIx60/SPIx64). SPIx5C (SPI_ROM_PAGE) is inverted from the top 16 MiB
+        // bank (0 = top 16 MiB, 1 = next 16 MiB down, etc.).
+        let max_bank = (len >> 24).saturating_sub(1) as u8;
+        regs[0x5c] = (3 ^ ext_addr) & max_bank;
         if len > 16 * 1024 * 1024 {
             regs[0x50] = 0x01;
+            regs[0x60..0x64].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+            regs[0x64..0x68].copy_from_slice(&0x0000_00fdu32.to_le_bytes());
         }
         Self {
             regs,
             flash,
             wel: false,
             ext_addr,
-            four_byte_mode: false,
+            four_byte_mode: len > 16 * 1024 * 1024,
             rom_armor_active,
             protected_ranges,
             illegal_accesses: 0,
@@ -848,20 +854,27 @@ impl FchSpi {
         }
 
         let len = self.flash.borrow().len();
+        let rx_base = 0x80 + tx;
+        let write_rx = |regs: &mut [u8], i: usize, b: u8| {
+            let dst = rx_base + i;
+            if dst < 0xc8 {
+                regs[dst] = b;
+            }
+        };
         match cmd {
             // RDID: Winbond W25Q256JV (32 MiB) or W25Q128JV (16 MiB)
             0x9f => {
                 let cap = if len <= 16 * 1024 * 1024 { 0x18 } else { 0x19 };
                 let id = [0xefu8, 0x40, cap];
                 for (i, &b) in id.iter().enumerate().take(rx) {
-                    self.regs[0x80 + i] = b;
+                    write_rx(&mut self.regs, i, b);
                 }
             }
             // REMS
             0x90 => {
                 let id = [0xefu8, 0x18];
-                for (i, &b) in id.iter().enumerate().take(rx) {
-                    self.regs[0x80 + i] = b;
+                for i in 0..rx {
+                    write_rx(&mut self.regs, i, id[i & 1]);
                 }
             }
             0x06 => self.wel = true,
@@ -869,21 +882,27 @@ impl FchSpi {
             0xb7 => self.four_byte_mode = true,
             0xe9 => self.four_byte_mode = false,
             0xc5 if tx >= 1 => self.ext_addr = self.regs[0x80],
-            0xc8 if rx >= 1 => self.regs[0x80] = self.ext_addr,
+            0xc8 => {
+                for i in 0..rx {
+                    write_rx(&mut self.regs, i, self.ext_addr);
+                }
+            }
             // RDSR: bit 0 = BUSY(0), bit 1 = WEL
             0x05 => {
-                if rx > 0 {
-                    self.regs[0x80] = if self.wel { 0x02 } else { 0x00 };
+                let sr = if self.wel { 0x02 } else { 0x00 };
+                for i in 0..rx {
+                    write_rx(&mut self.regs, i, sr);
                 }
             }
             // RDSR2 / RDSR3
             0x35 | 0x15 => {
-                if rx > 0 {
-                    self.regs[0x80] = if cmd == 0x15 && self.four_byte_mode {
-                        0x01
-                    } else {
-                        0x00
-                    };
+                let sr = if cmd == 0x15 && self.four_byte_mode {
+                    0x01
+                } else {
+                    0x00
+                };
+                for i in 0..rx {
+                    write_rx(&mut self.regs, i, sr);
                 }
             }
             // READ / FAST_READ (3-byte or 4-byte)
@@ -894,10 +913,7 @@ impl FchSpi {
                     let flash = self.flash.borrow();
                     // AMD SPI100 FIFO spans 0x80..0xc8 (72 bytes); stop before control regs.
                     for i in 0..rx {
-                        let dst = 0x80 + tx + i;
-                        if dst < 0xc8 {
-                            self.regs[dst] = flash[(addr + i) % len];
-                        }
+                        write_rx(&mut self.regs, i, flash[(addr + i) % len]);
                     }
                 }
             }
@@ -2448,7 +2464,9 @@ impl Phoenix {
             let from_top = 0x1_0000_0000 - addr;
             let soc = self.host_bridge.smn.borrow().soc();
             if soc != AmdSoc::Phoenix && len >= 2 * crate::psp_boot::ROM_HALF_SIZE as u64 {
-                let half_off = self.boot.flash_window_base as u64 + (addr - 0xff00_0000);
+                let max_bank = (len >> 24).saturating_sub(1);
+                let bank = ((3 ^ u64::from(self.spi_mmio.regs[0x5c] & 0x03)) & max_bank) << 24;
+                let half_off = bank + (addr - 0xff00_0000);
                 if half_off < len {
                     return Some(half_off);
                 }
@@ -3000,11 +3018,32 @@ mod tests {
         assert_eq!(spi.read(0x81, Width::B1), 0x40);
         assert_eq!(spi.read(0x82, Width::B1), 0x19);
 
-        // WREN (0x06) sets WEL in RDSR (0x05).
+        // 32 MiB flash starts in 4-byte address mode (SPI_ROM_ADDR32_CTRL0 bit 0 = 1)
+        // with SPIx5C=0 (top 16 MiB) and ROM3 base at 0xfd_0000_0000.
+        assert_eq!(spi.read(0x50, Width::B1) & 1, 1);
+        assert_eq!(spi.read(0x5c, Width::B1), 0);
+        assert_eq!(spi.read(0x64, Width::B4), 0xfd);
+
+        // EX4B (0xe9) switches to 3-byte addressing; WREN (0x06) sets WEL in RDSR (0x05).
+        spi.write(0x45, Width::B1, 0xe9);
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x4b, Width::B1, 0);
+        spi.write(0x47, Width::B1, 1 << 7);
+
         spi.write(0x45, Width::B1, 0x06);
         spi.write(0x48, Width::B1, 0);
         spi.write(0x4b, Width::B1, 0);
         spi.write(0x47, Width::B1, 1 << 7);
+
+        // RDSR (0x05) with tx=1, rx=2 places RX bytes at FIFO[tx..tx+rx] = 0x81..0x82.
+        spi.write(0x80, Width::B1, 0x00);
+        spi.write(0x81, Width::B1, 0xff);
+        spi.write(0x45, Width::B1, 0x05);
+        spi.write(0x48, Width::B1, 1);
+        spi.write(0x4b, Width::B1, 2);
+        spi.write(0x47, Width::B1, 1 << 7);
+        assert_eq!(spi.read(0x81, Width::B1), 0x02);
+        assert_eq!(spi.read(0x82, Width::B1), 0x02);
 
         // 3-byte Page Program (0x02) at 0x002000 with default ext_addr=1 => 0x0100_2000.
         spi.write(0x45, Width::B1, 0x02);
