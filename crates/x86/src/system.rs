@@ -174,6 +174,10 @@ impl Cpu {
                 ..self.seg[seg::CS]
             });
         }
+        Ok(self.code_descriptor(env, selector)?.segment(selector))
+    }
+
+    fn code_descriptor(&self, env: &mut impl Env, selector: u16) -> Exec<Descriptor> {
         let code = selector & !3;
         if code == 0 {
             return Err(Fault::GeneralProtection(0).into());
@@ -191,7 +195,7 @@ impl Cpu {
         if !d.present() {
             return Err(Fault::NotPresent(code).into());
         }
-        Ok(d.segment(selector))
+        Ok(d)
     }
 
     fn enter(&mut self, cs: Segment, offset: u64, width: Width) {
@@ -443,9 +447,65 @@ impl Cpu {
         if hi & 1 << 15 == 0 {
             return Err(Fault::NotPresent(bad_gate).into());
         }
-        let cs = self.code_segment(env, (lo >> 16) as u16)?;
+        let old_cpl = u16::from(self.cpl());
+        if software && old_cpl > ((hi >> 13) & 3) as u16 {
+            return Err(Fault::GeneralProtection(bad_gate).into());
+        }
+        let selector = (lo >> 16) as u16;
+        let target = self.code_descriptor(env, selector)?;
+        if target.dpl() > old_cpl {
+            return Err(Fault::GeneralProtection(selector & !3).into());
+        }
+        let cpl = if target.conforming() {
+            old_cpl
+        } else {
+            target.dpl()
+        };
+        let cs = target.segment((selector & !3) | cpl);
+        let old_cs = self.seg[seg::CS].selector;
+        if cpl < old_cpl {
+            // Legacy gates use SS:ESP from the TSS, not the interrupted user
+            // stack. The TSS format is independent of the gate operand size.
+            let tss = self.descriptor(env, self.tr.selector)?;
+            let (slot, word) = match tss.system_type() {
+                1 | 3 => (2 + 4 * u64::from(cpl), Width::B2),
+                9 | 11 => (4 + 8 * u64::from(cpl), Width::B4),
+                _ => return Err(Fault::InvalidTss(self.tr.selector & !3).into()),
+            };
+            if slot + word.bytes() + 1 > u64::from(self.tr.limit) {
+                return Err(Fault::InvalidTss(self.tr.selector & !3).into());
+            }
+            let at = self.tr.base.wrapping_add(slot);
+            let sp = self.read_supervisor_linear(env, at, word)?;
+            let ss = self.read_supervisor_linear(env, at + word.bytes(), Width::B2)? as u16;
+            let stack = self.descriptor(env, ss).map_err(|trap| match trap {
+                crate::Trap::Fault(Fault::GeneralProtection(code)) => {
+                    crate::Trap::Fault(Fault::InvalidTss(code))
+                }
+                other => other,
+            })?;
+            if ss & !3 == 0
+                || ss & 3 != cpl
+                || stack.dpl() != cpl
+                || !stack.is_memory()
+                || stack.is_code()
+                || !stack.rw()
+            {
+                return Err(Fault::InvalidTss(ss & !3).into());
+            }
+            if !stack.present() {
+                return Err(Fault::StackSegment(ss & !3).into());
+            }
+            let old_ss = self.seg[seg::SS].selector;
+            let old_sp = self.gpr[crate::gpr::SP];
+            self.seg[seg::SS] = stack.segment(ss);
+            self.seg[seg::CS] = cs;
+            self.set_stack_pointer(sp);
+            self.push(env, width, u64::from(old_ss))?;
+            self.push(env, width, old_sp)?;
+        }
         self.push(env, width, u64::from(self.flags))?;
-        self.push(env, width, u64::from(self.seg[seg::CS].selector))?;
+        self.push(env, width, u64::from(old_cs))?;
         self.push(env, width, self.ip)?;
         if let Some(code) = error_code {
             self.push(env, width, u64::from(code))?;
@@ -483,7 +543,28 @@ impl Cpu {
             }
             return Ok(());
         }
-        let cs = self.code_segment(env, selector)?;
+        let cs = if self.protected() {
+            let target = self.code_descriptor(env, selector)?;
+            let level = selector & 3;
+            if level < u16::from(self.cpl())
+                || target.dpl() > level
+                || (!target.conforming() && target.dpl() != level)
+            {
+                return Err(Fault::GeneralProtection(selector & !3).into());
+            }
+            target.segment(selector)
+        } else {
+            self.code_segment(env, selector)?
+        };
+        if self.protected() && selector & 3 > u16::from(self.cpl()) {
+            let sp = self.pop(env, width)?;
+            let ss = self.pop(env, width)? as u16;
+            if ss & 3 != selector & 3 || self.descriptor(env, ss)?.dpl() != selector & 3 {
+                return Err(Fault::GeneralProtection(ss & !3).into());
+            }
+            self.load_segment(env, seg::SS, ss)?;
+            self.set_stack_pointer(sp);
+        }
         self.enter(cs, offset, width);
         self.set_flags(flags, width, WRITABLE | RF);
         Ok(())

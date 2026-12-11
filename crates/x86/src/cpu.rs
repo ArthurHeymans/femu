@@ -68,6 +68,7 @@ pub struct Table {
 pub enum Fault {
     DivideError,
     InvalidOpcode,
+    InvalidTss(u16),
     NotPresent(u16),
     StackSegment(u16),
     GeneralProtection(u16),
@@ -79,6 +80,7 @@ impl Fault {
         match self {
             Self::DivideError => 0,
             Self::InvalidOpcode => 6,
+            Self::InvalidTss(_) => 10,
             Self::NotPresent(_) => 11,
             Self::StackSegment(_) => 12,
             Self::GeneralProtection(_) => 13,
@@ -89,7 +91,8 @@ impl Fault {
     pub const fn error_code(self) -> Option<u16> {
         match self {
             Self::DivideError | Self::InvalidOpcode => None,
-            Self::NotPresent(code)
+            Self::InvalidTss(code)
+            | Self::NotPresent(code)
             | Self::StackSegment(code)
             | Self::GeneralProtection(code)
             | Self::PageFault { error: code, .. } => Some(code),
@@ -299,6 +302,10 @@ impl Cpu {
             ..real
         };
         cpu
+    }
+
+    pub fn paging(&self) -> bool {
+        self.cr0 & CR0_PG != 0
     }
 
     pub fn protected(&self) -> bool {

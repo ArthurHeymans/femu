@@ -173,8 +173,10 @@ instructions, the system instructions used to move between modes, x87 control
 word and MMX/XMM register moves/bitwise ops used by firmware, and
 `MONITOR`/`MWAIT`.
 
-Segment limits and privilege levels are not checked: firmware runs at ring 0
-and a limit violation would be a firmware bug this tool is not looking for.
+The [X60 Linux boot test](tests/linux/README.md) runs fstart, SeaBIOS,
+Syslinux and a 32-bit PAE Linux kernel through a userspace `int 0x80`.
+Protected-mode interrupt gates switch stacks through the TSS. Segment limit
+and privilege checks remain incomplete.
 System management mode is modelled: an SMI saves state below SMBASE and RSM
 restores it (including I/O instruction restart). The interpreter supports
 long mode and IA-32e paging. It does not implement full floating-point/SIMD

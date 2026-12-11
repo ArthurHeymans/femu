@@ -1,14 +1,13 @@
 //! An x86 interpreter for running firmware from the reset vector.
 //!
-//! The scope is what firmware executes before an operating system exists:
-//! real mode, flat and segmented protected mode at ring 0, and the system
-//! instructions used to get between them. Decoding is `iced-x86`; this crate
+//! Supports real mode, protected mode, PAE and IA-32e paging, including
+//! interrupt stack switches between userspace and the kernel.
+//! Decoding is `iced-x86`; this crate
 //! owns the semantics. Anything it has no semantics for stops execution with
 //! [`Trap::Unimplemented`] instead of guessing.
 //!
-//! Segment limits and privilege levels are not checked. Paging, long mode,
-//! virtual-8086 mode, task switching, x87 and SIMD arithmetic are not
-//! implemented.
+//! Segment limit and privilege checks are incomplete. Virtual-8086 mode,
+//! hardware task switching and legacy non-PAE paging are not implemented.
 
 mod alu;
 mod cpu;
