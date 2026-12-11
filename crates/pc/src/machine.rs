@@ -343,7 +343,9 @@ impl<C: Chipset> Machine<C> {
         }
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(Trap::Fault(fault)) if cpu.long_mode() => {
+            // Protected-mode kernels also need to handle demand paging and
+            // exception-table fixups. Keep the pre-paging firmware stop policy.
+            Err(Trap::Fault(fault)) if cpu.long_mode() || cpu.paging() => {
                 system.log(format_args!("FAULT {fault:?}"));
                 cpu.deliver(system, fault)
                     .map_err(|_| Stop::Trap(Trap::Fault(fault)))?;

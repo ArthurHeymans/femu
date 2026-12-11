@@ -623,6 +623,56 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
 }
 
 #[test]
+fn i386_int80_uses_the_tss_stack_and_iret_restores_user_esp() {
+    let (mut cpu, mut env) = machine(|a| a.nop());
+    cpu.cr0 |= 1;
+    cpu.gdtr.base = 0x4000;
+    cpu.gdtr.limit = 0x2f;
+    cpu.idtr.base = 0x6000;
+    cpu.idtr.limit = 0x7ff;
+    env.mem_write(0x4008, Width::B8, 0x00cf_9a00_0000_ffff); // kernel CS
+    env.mem_write(0x4010, Width::B8, 0x00cf_9200_0000_ffff); // kernel SS
+    env.mem_write(0x4018, Width::B8, 0x00cf_f200_0000_ffff); // user SS
+    env.mem_write(0x4020, Width::B8, 0x00cf_fa00_0000_ffff); // user CS
+    env.mem_write(0x4028, Width::B8, 0x0000_8900_5000_0067); // TSS
+    env.mem_write(0x5004, Width::B4, 0x9000);
+    env.mem_write(0x5008, Width::B2, 0x10);
+    env.mem_write(0x6400, Width::B8, 0x0000_ee00_0008_7000); // INT 80h
+    cpu.seg[seg::CS].selector = 8;
+    cpu.seg[seg::CS].base = 0;
+    cpu.seg[seg::CS].big = true;
+    cpu.ip = CODE_BASE as u64;
+    let entry = assemble(32, cpu.ip, |a| {
+        a.mov(ax, 0x28)?;
+        a.ltr(ax)?;
+        a.push(0x1b)?;
+        a.push(0x1_8000)?;
+        a.push(2)?;
+        a.push(0x23)?;
+        a.push(0x1_1000)?;
+        a.iretd()
+    });
+    env.ram[CODE_BASE..CODE_BASE + entry.len()].copy_from_slice(&entry);
+    let user = assemble(32, 0x1_1000, |a| a.int(0x80));
+    env.ram[0x1_1000..0x1_1000 + user.len()].copy_from_slice(&user);
+    let handler = assemble(32, 0x7000, |a| a.iretd());
+    env.ram[0x7000..0x7000 + handler.len()].copy_from_slice(&handler);
+    for _ in 0..9 {
+        cpu.step(&mut env).unwrap();
+    }
+    assert_eq!(
+        (cpu.ip, cpu.cpl(), cpu.gpr[gpr::SP]),
+        (0x7000, 0, 0x9000 - 20)
+    );
+    assert_eq!(env.mem_read(0x9000 - 8, Width::B4), 0x1_8000);
+    cpu.step(&mut env).unwrap();
+    assert_eq!(
+        (cpu.ip, cpu.cpl(), cpu.gpr[gpr::SP]),
+        (0x1_1002, 3, 0x1_8000)
+    );
+}
+
+#[test]
 fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
     use std::collections::BTreeMap;
 
