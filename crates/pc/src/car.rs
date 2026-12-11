@@ -6,9 +6,16 @@
 //! back, so they hold data.
 //!
 //! The model keeps exactly that: bytes for addresses inside a write-back
-//! range while the cache is on, and only where the bus has nothing to write
-//! back to (nothing decoded, or ROM). Where real RAM is decoded the cache is
-//! transparent and this is not involved.
+//! range, and only where the bus has nothing to write back to (nothing
+//! decoded, or ROM). Where real RAM is decoded the cache is transparent and
+//! this is not involved.
+//!
+//! As on the processor, lines are filled only while the cache is enabled
+//! (CR0.CD clear) and the address is write-back, but once filled they stay
+//! until INVD or WBINVD: setting CR0.CD or reprogramming a range register
+//! stops new fills without dropping what the cache holds, and lines already
+//! there keep serving accesses. Firmware relies on this when it sets CR0.CD
+//! around an MTRR update in the middle of running from cache-as-RAM.
 
 use std::collections::HashMap;
 
@@ -28,15 +35,16 @@ pub fn is_range_register(index: u32) -> bool {
 
 #[derive(Default)]
 pub struct CacheAsRam {
-    /// `(base, mask)` of each active write-back range.
+    /// `(base, mask)` of each write-back range lines are filled in; empty
+    /// while the cache is disabled.
     ranges: Vec<(u64, u64)>,
+    /// The lines filled so far, kept until the cache is invalidated.
     pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
 }
 
 impl CacheAsRam {
-    /// Recomputes the ranges from CR0 and the memory type range registers,
-    /// and says whether they changed. Data outside the new ranges is gone,
-    /// as it is when the cache is disabled or the range moved away.
+    /// Recomputes where lines are filled from CR0 and the memory type range
+    /// registers, and says whether that changed. What the cache holds stays.
     pub fn update(&mut self, cr0: u64, msr: impl Fn(u32) -> u64) -> bool {
         let on = cr0 & CR0_CD == 0 && msr(MTRR_DEF_TYPE) & MTRR_ENABLE != 0;
         let ranges: Vec<_> = (0x200..0x210)
@@ -47,17 +55,26 @@ impl CacheAsRam {
             .collect();
         let changed = ranges != self.ranges;
         self.ranges = ranges;
-        self.pages
-            .retain(|page, _| Self::covered(&self.ranges, *page));
         changed
+    }
+
+    /// INVD or WBINVD: the cache drops every line. There is nothing to
+    /// write back to, so WBINVD loses the data as INVD does. Says whether
+    /// there was any.
+    pub fn invalidate(&mut self) -> bool {
+        let held = !self.pages.is_empty();
+        self.pages.clear();
+        held
     }
 
     fn covered(ranges: &[(u64, u64)], addr: u64) -> bool {
         ranges.iter().any(|(base, mask)| addr & mask == *base)
     }
 
-    pub fn covers(&self, addr: u64) -> bool {
-        Self::covered(&self.ranges, addr)
+    /// Whether an access to `addr` is the cache's: a line already held, or
+    /// one it would fill now.
+    pub fn holds(&self, addr: u64) -> bool {
+        self.pages.contains_key(&(addr & !(PAGE - 1))) || Self::covered(&self.ranges, addr)
     }
 
     /// The first and last address of each range, below 4 GiB.
@@ -68,8 +85,9 @@ impl CacheAsRam {
             .map(move |(base, mask)| (low(*base), low(base | !mask)))
     }
 
-    /// The byte at `addr`. A line not yet in the cache is filled from
-    /// `backing`, which is what the bus returns there.
+    /// The byte at `addr`, which the cache [`holds`](Self::holds). A line
+    /// not yet in the cache is filled from `backing`, which is what the bus
+    /// returns there.
     pub fn read(&mut self, addr: u64, backing: impl FnOnce(u64, &mut [u8])) -> u8 {
         self.page(addr, backing)[(addr % PAGE) as usize]
     }
@@ -89,5 +107,54 @@ impl CacheAsRam {
             backing(base, &mut page[..]);
             page
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAR_BASE: u64 = 0xfefe_0000;
+
+    /// MTRR0 write-back over 128 KiB at `CAR_BASE`, MTRRs enabled.
+    fn msr(index: u32) -> u64 {
+        match index {
+            MTRR_DEF_TYPE => MTRR_ENABLE,
+            0x200 => CAR_BASE | WRITE_BACK,
+            0x201 => 0xf_fffe_0000 | MASK_VALID,
+            _ => 0,
+        }
+    }
+
+    fn unbacked(_base: u64, _page: &mut [u8]) {}
+
+    #[test]
+    fn lines_survive_cache_disable_until_invalidated() {
+        let mut car = CacheAsRam::default();
+        assert!(car.update(0, msr));
+        car.write(CAR_BASE + 0x58, 0, unbacked);
+
+        // CR0.CD set: no new fills, but the line is still there.
+        assert!(car.update(CR0_CD, msr));
+        assert!(car.holds(CAR_BASE + 0x58));
+        assert!(!car.holds(CAR_BASE + 0x1_0000));
+        assert_eq!(car.read(CAR_BASE + 0x58, unbacked), 0);
+
+        // Enabled again, then invalidated: the data is gone.
+        assert!(car.update(0, msr));
+        assert_eq!(car.read(CAR_BASE + 0x58, unbacked), 0);
+        assert!(car.invalidate());
+        assert_eq!(car.read(CAR_BASE + 0x58, unbacked), 0xff);
+    }
+
+    #[test]
+    fn lines_survive_a_range_moving_away() {
+        let mut car = CacheAsRam::default();
+        car.update(0, msr);
+        car.write(CAR_BASE, 0x12, unbacked);
+        assert!(car.update(0, |_| 0));
+        assert!(car.holds(CAR_BASE));
+        assert_eq!(car.read(CAR_BASE, unbacked), 0x12);
+        assert!(!car.holds(CAR_BASE + 0x1000));
     }
 }

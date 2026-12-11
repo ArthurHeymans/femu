@@ -1638,10 +1638,10 @@ impl Cpu {
                 env.cr0_written(self.cr0);
             }
             M::Clts => self.cr0 &= !(1 << 3),
-            // No cache or TLB is modelled, so there is nothing to flush.
-            M::Invd
-            | M::Wbinvd
-            | M::Invlpg
+            M::Invd | M::Wbinvd => env.cache_invalidated(),
+            // No TLB or cache line state is modelled, so there is nothing to
+            // flush.
+            M::Invlpg
             | M::Invpcid
             | M::Clflush
             | M::Prefetch

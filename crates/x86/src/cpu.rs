@@ -37,6 +37,9 @@ pub trait Env {
     /// CR0 changed. The cache-disable bit matters to a machine that models
     /// what the cache holds.
     fn cr0_written(&mut self, _cr0: u64) {}
+
+    /// INVD or WBINVD ran: the cache drops what it holds.
+    fn cache_invalidated(&mut self) {}
 }
 
 /// A segment register with its hidden descriptor cache.

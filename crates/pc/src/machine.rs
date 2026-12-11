@@ -496,7 +496,7 @@ impl<C: Chipset> System<C> {
             .flatten()
             .filter(|offset| *offset < LocalApic::LEN);
         let cache_covers =
-            matches!(space, Space::Memory) && self.cores[self.current].cache.covers(addr);
+            matches!(space, Space::Memory) && self.cores[self.current].cache.holds(addr);
         let hit = match (space, apic_page) {
             (Space::Memory, Some(offset)) => {
                 let apic = &mut self.cores[self.current].lapic;
@@ -745,6 +745,12 @@ impl<C: Chipset> Env for System<C> {
         self.cores[self.current].cr0 = cr0;
         self.update_cache();
     }
+
+    fn cache_invalidated(&mut self) {
+        if self.cores[self.current].cache.invalidate() {
+            self.log(format_args!("CAR invalidated"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -883,10 +889,17 @@ mod tests {
         system.mem_write(CAR + 0x8_0000, Width::B1, 0);
         assert_eq!(system.mem_read(CAR + 0x8_0000, Width::B1), 0xff);
 
-        // Disabling the cache loses the contents, also once it is back on.
+        // Disabling the cache stops new fills but keeps the lines it holds.
         system.cr0_written(0x4000_0011);
-        assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0xffff_ffff);
+        assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0x1234_5678);
+        assert_eq!(system.mem_read(CAR + 0x1_0000, Width::B4), 0xffff_ffff);
+        system.mem_write(CAR + 0x1_0000, Width::B4, 0);
+        assert_eq!(system.mem_read(CAR + 0x1_0000, Width::B4), 0xffff_ffff);
         system.cr0_written(0x0000_0011);
+        assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0x1234_5678);
+
+        // INVD drops them.
+        system.cache_invalidated();
         assert_eq!(system.mem_read(CAR + 0x7_fffc, Width::B4), 0xffff_ffff);
     }
 
