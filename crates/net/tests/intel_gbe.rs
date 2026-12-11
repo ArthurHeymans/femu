@@ -26,6 +26,23 @@ fn mdic_cmd(phy_addr: u8, reg: u8, write: bool, data: u16) -> u32 {
 }
 
 #[test]
+fn spt_mulr_workaround_uses_fextnvm11() {
+    let mut nic = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::Spt {
+            ulp: UlpBoot::Active,
+            me: MeMode::Absent,
+        }),
+        Box::new(LoopbackWire::new()),
+    );
+    let disable_mulr_fix = 0x2000;
+    nic.write(0x5BBC, Width::B4, disable_mulr_fix);
+    assert_eq!(
+        nic.read(0x5BBC, Width::B4) & disable_mulr_fix,
+        disable_mulr_fix
+    );
+}
+
+#[test]
 fn spt_ulp_rejects_wrong_phy_addr_and_signals_mdic_err_on_smbus_switch() {
     let mut nic = IntelGbE::new(
         IntelGbEConfig::new(MacFamily::Spt {
