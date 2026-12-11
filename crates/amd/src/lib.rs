@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apob;
+pub mod apob_v2;
 pub mod bmc;
 pub mod fch;
 pub mod gpio;
@@ -13,4 +14,6 @@ pub mod phoenix;
 pub mod psp_boot;
 pub mod smn;
 pub mod sp3;
+pub mod venice;
+pub mod venice_smn;
 pub mod zeppelin;

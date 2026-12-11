@@ -40,6 +40,15 @@ impl NorFlashConfig {
         }
     }
 
+    /// Winbond W25Q512JV (64 MiB, 4-byte addressing capable) defaults.
+    pub fn w25q512jv() -> Self {
+        Self {
+            jedec_id: [0xef, 0x40, 0x20],
+            strict_program_without_erase: false,
+            strict_mmap_writes: false,
+        }
+    }
+
     /// Macronix MX25L25635F (32 MiB) defaults.
     pub fn mx25l256() -> Self {
         Self {
