@@ -58,10 +58,46 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         intel(0x27a0, 0x03, 0x06_00_00, 0x00),
         intel(0x27b9, 0x02, 0x06_01_00, 0x80),
         FUNCTIONS.iter().copied(),
-        clock,
+        clock.clone(),
     );
+    attach_usb(&mut chipset, clock);
     thinkpad::attach_peripherals(&mut chipset, console, &IDENTITY);
     chipset
+}
+
+// Eight ICH7 ports shared by one EHCI controller and four UHCI companions.
+fn attach_usb(chipset: &mut I945Ich7, clock: Clock) {
+    use femu_usb::{EhciConfig, EhciController, PortOwner, UhciController};
+    let mut cfg = EhciConfig::intel_ich9(8, 4);
+    cfg.pci_identity = intel(0x27cc, 2, 0x0c_03_20, 0);
+    let mut ehci = EhciController::new(cfg, clock.clone());
+    for &(bdf, id) in FUNCTIONS
+        .iter()
+        .filter(|(bdf, _)| bdf.device == 0x1d && bdf.function < 4)
+    {
+        let idx = usize::from(bdf.function);
+        let mut uhci = UhciController::with_shared_bus(
+            id,
+            clock.clone(),
+            ehci.bus.clone(),
+            PortOwner::Companion(idx),
+            idx * 2,
+        );
+        uhci.pci.header.interrupt_pin.set(bdf.function + 1);
+        chipset.attach_pci_endpoint(bdf, Box::new(uhci));
+    }
+    ehci.pci.header.interrupt_pin.set(4);
+    chipset.attach_pci_endpoint(Bdf::new(0, 0x1d, 7), Box::new(ehci));
+}
+
+pub fn attach_ahci(ich: &mut femu_intel::ich::IchSouthbridge, clock: Clock, disk: Option<Vec<u8>>) {
+    use femu_ahci::{AhciController, AhciDevice, SataDisk};
+    use femu_intel::ich::SATA;
+    let mut hba = AhciController::ich7m(clock, ich.endpoint_irq_line(SATA));
+    if let Some(data) = disk {
+        hba.attach(0, AhciDevice::Sata(SataDisk::new("FEMU SATA", data)));
+    }
+    ich.attach_pci_endpoint(SATA, Box::new(hba));
 }
 
 /// The two SO-DIMM sockets are on separate channels. SPD byte 31 encodes
@@ -149,6 +185,30 @@ mod tests {
             .find(|r| r.function == Bdf::new(0, 2, 0))
             .expect("IGD route present");
         assert_eq!((igd.pin, igd.pirq, igd.gsi), (0, 0, 16));
+    }
+
+    #[test]
+    fn sata_intb_stays_asserted_until_the_device_clears_it() {
+        use femu_intel::ich::SATA;
+        use femu_pc::Chipset;
+        let clock = Clock::new();
+        let mut pc = chipset(vec![0; 0x1000], clock.clone(), Box::new(std::io::sink()));
+        pc.rcba.write(0x3100, Width::B4, 0x1230);
+        pc.rcba.write(0x3140, Width::B2, 0x1007);
+        let irq = pc.endpoint_irq_line(SATA);
+        pc.ioapic.redirection[16] = (1 << 15) | 0x31;
+        irq.set(true);
+        pc.tick();
+        assert!(pc.interrupt_pending());
+        assert_eq!(pc.acknowledge_interrupt(), 0x31);
+        assert!(!pc.interrupt_pending());
+        pc.eoi(0x31);
+        assert!(pc.interrupt_pending());
+        assert_eq!(pc.acknowledge_interrupt(), 0x31);
+        irq.set(false);
+        pc.tick();
+        pc.eoi(0x31);
+        assert!(!pc.interrupt_pending());
     }
 
     #[test]

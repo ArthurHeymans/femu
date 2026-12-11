@@ -54,7 +54,42 @@ does not pass a kernel, command line or initrd to FEMU. Only a serial message
 from PID 1 satisfies the expectation. QEMU continues running after the marker;
 FEMU stops on it. This does not test a Linux storage driver or a distribution.
 
-Known gaps in the X60 run: SeaBIOS times out probing USB controllers, and
-both IDE and SATA enumerate the same emulated ATA drive. Although fstart
-requests AHCI, this boot exercises the ATA compatibility path, not AHCI DMA.
-Do not treat reaching userspace as verification of those controllers.
+The compatibility path can enumerate the same ATA drive twice. Use the
+following test to exercise a SATA disk without an IDE alias.
+
+## Native AHCI and an ext2 root
+
+This variant uses the same firmware, but **no initramfs**. Linux must drive
+ICH7-M SATA itself to mount the second partition. Start in FEMU with `linux`
+set as above. The additional host tools are `sfdisk` and `mkfs.ext2`. Use
+Syslinux's BIOS modules and its 440-byte `mbr.bin` from the same package.
+
+```sh
+build=$(mktemp -d)
+cp tests/linux/defconfig "$build/.config"
+"$linux/scripts/config" --file "$build/.config" \
+  -d BLK_DEV_INITRD -e KALLSYMS -e X86_UP_APIC -e X86_UP_IOAPIC \
+  -e ACPI -d ACPI_AC -d ACPI_BATTERY -d ACPI_PROCESSOR -d CPU_IDLE \
+  -e BLOCK -e PCI -d PCI_MSI -e SCSI -e BLK_DEV_SD -e ATA -e SATA_AHCI \
+  -d ATA_SFF -d INPUT -d VT -e EXT2_FS
+make -C "$linux" ARCH=i386 O="$build" olddefconfig
+make -C "$linux" ARCH=i386 O="$build" -j8 bzImage
+bash tests/linux/ahci-disk.sh "$build" /usr/lib/syslinux/modules/bios \
+  /usr/lib/syslinux/mbr/mbr.bin "$build/ahci.img"
+cargo build --release
+bash tests/linux/ahci-boot.sh /path/to/lenovo-x60-2m.pflash \
+  /path/to/spd-50.bin "$build/ahci.img"
+```
+
+`--x60-ahci` connects the image to port 0. Firmware must switch PCI 00:1f.2
+from IDE mode to AHCI, assign BAR5, enable the port and allow bus mastering.
+The BIOS and Syslinux read the active FAT16 partition. Linux uses the ACPI
+routing tables, I/O APIC and INTx instead of MSI. It mounts `/dev/sda2`
+read-only. `/sbin/init` verifies its PID, opens `/etc/femu-id` and copies
+its contents to the console. That file is the only source of the marker on
+the disk. The test checks the kernel driver, partition and mount messages too.
+
+SeaBIOS can report an AHCI sequencing violation in FEMU: it clears FRE and
+ST together while stopping the command engine. The emulator records this
+rather than suppressing it. This test does not cover MSI, NCQ or writes to
+the root filesystem.

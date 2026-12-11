@@ -73,7 +73,7 @@ Reports stop accepting new data at 65,536 combined entries and fail if truncated
 
 | Machine | Initial state and limits |
 | --- | --- |
-| `x60` | Yonah reset vector. Single-density DDR2 at `50` and `51`. The synthetic receive window moves with `--x60-preamble`. RAM is capped by installed capacity, not proof of JEDEC initialization. HPET comparators do not interrupt. |
+| `x60` | Yonah reset vector. Single-density DDR2 at `50` and `51`. The synthetic receive window moves with `--x60-preamble`. RAM is capped by installed capacity, not proof of JEDEC initialization. HPET timer 0 supports legacy IRQ0 replacement. Use `--x60-ahci` with `--disk` for native SATA. |
 | `x61`, `x220` | Merom or Sandy Bridge reset vector. Legacy TIS. The X220 uses calibrated DDR3 training. |
 | `k11`, `fw16`, `s8040`, `s4056-genoa`, `s4056-turin` | PSP handoff with preinitialized memory and synthetic platform data. |
 | `mj11`, `s8030-rome`, `s8030-milan` | PSP handoff. Selected SMU and PSP acknowledgements appear as `AssumedSuccess` in coverage. |
@@ -175,6 +175,8 @@ word and MMX/XMM register moves/bitwise ops used by firmware, and
 
 The [X60 Linux boot test](tests/linux/README.md) runs fstart, SeaBIOS,
 Syslinux and a 32-bit PAE Linux kernel through a userspace `int 0x80`.
+The [AHCI variant](tests/linux/README.md#native-ahci-and-an-ext2-root) boots
+without an initramfs and reads a file from the mounted ext2 root.
 Protected-mode interrupt gates switch stacks through the TSS. Segment limit
 and privilege checks remain incomplete.
 System management mode is modelled: an SMI saves state below SMBASE and RSM

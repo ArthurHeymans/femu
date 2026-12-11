@@ -182,7 +182,8 @@ impl IoApic {
 
     /// True when at least one unmasked pin has a pending interrupt with a valid vector.
     pub fn pending(&self) -> bool {
-        self.highest_pending_vector().is_some()
+        (self.pending | (self.line_level & !self.remote_irr)) != 0
+            && self.highest_pending_vector().is_some()
     }
 
     /// Acknowledges the highest-priority pending unmasked pin and returns its vector.

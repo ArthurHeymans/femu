@@ -968,7 +968,15 @@ impl IchSouthbridge {
     }
 
     pub fn tick(&mut self) {
-        self.pit.tick();
+        self.tick_with_hpet(None);
+    }
+
+    pub(crate) fn tick_with_hpet(&mut self, legacy_irq0: Option<bool>) {
+        match legacy_irq0 {
+            None => self.pit.tick(),
+            Some(true) => self.irqs[0].pulse(),
+            Some(false) => {}
+        }
         self.poll_ata_irqs();
         for ep in self.pci_endpoints.values_mut() {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
@@ -991,6 +999,7 @@ impl IchSouthbridge {
     }
 
     fn poll_endpoint_irqs(&mut self) {
+        let mut asserted_gsis = 0u32;
         let bdfs: Vec<Bdf> = self.endpoint_irqs.keys().copied().collect();
         for bdf in bdfs {
             let (level, rising, old_pic) = {
@@ -1010,9 +1019,19 @@ impl IchSouthbridge {
                     *asserted = target_pic;
                 }
             }
-            if rising && let Some(route) = route {
-                self.ioapic.raise(route.gsi);
+            if let Some(route) = route {
+                if level {
+                    asserted_gsis |= 1 << route.gsi;
+                }
+                if rising {
+                    self.ioapic.raise(route.gsi);
+                }
             }
+        }
+        // PCI INTx is shared and level triggered. Hold the pin until every
+        // function on this PIRQ has deasserted, including across LAPIC EOI.
+        for pin in 16..24 {
+            self.ioapic.set_level(pin, asserted_gsis & (1 << pin) != 0);
         }
     }
 
@@ -1047,7 +1066,16 @@ impl IchSouthbridge {
 
     pub fn interrupt_pending(&mut self) -> bool {
         self.poll_ata_irqs();
-        self.pic.pending()
+        let (pic, mut edges) = self.pic.pending_with_edges();
+        while edges != 0 {
+            let irq = edges.trailing_zeros() as u8;
+            edges &= edges - 1;
+            // ISA IRQ0 is wired to GSI 2. Pin 0 carries the PIC's ExtINT.
+            if irq != 2 {
+                self.ioapic.raise(if irq == 0 { 2 } else { irq });
+            }
+        }
+        pic || self.ioapic.pending()
     }
 
     pub fn take_smi(&mut self) -> bool {
@@ -1125,7 +1153,9 @@ impl IchSouthbridge {
     }
 
     pub fn acknowledge_interrupt(&mut self) -> u8 {
-        self.pic.acknowledge()
+        self.ioapic
+            .acknowledge()
+            .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     /// Decodes southbridge MMIO windows (VRAM, flash, RCBA+SPI, IOAPIC, GMA, HDA, board MMIO).

@@ -19,6 +19,8 @@ use crate::violation::AhciViolation;
 
 /// AHCI ABAR (BAR5) MMIO window size (8 KiB: covers HBA regs + up to 32 ports).
 pub const AHCI_MMIO_LEN: u64 = 0x2000;
+const ICH7_ABAR_LEN: u64 = 1024;
+const ICH7_MOBILE_PORTS: u32 = 0x5;
 /// Decoy MMIO BAR size (4 KiB) for BAR0/BAR1.
 pub const DECOY_MMIO_LEN: u64 = 0x1000;
 /// Decoy I/O BAR sizes for BAR2/BAR3/BAR4.
@@ -196,6 +198,8 @@ struct PcsState {
 /// PCI configuration space wrapper that intercepts Intel PCS (`0x92`).
 pub struct AhciPci {
     pub func: PcieFunction,
+    // ICH7-M resets in IDE mode. MAP[7:6] selects the visible PCI function.
+    ich7_map: Option<u8>,
     pcs: Rc<RefCell<PcsState>>,
 }
 
@@ -210,11 +214,41 @@ impl AhciPci {
             func.header.set_io_bar(4, u32::from(DECOY_IO_LEN));
         }
         func.header.set_mmio_bar(5, AHCI_MMIO_LEN as u32);
-        Self { func, pcs }
+        Self {
+            func,
+            pcs,
+            ich7_map: None,
+        }
+    }
+
+    fn abar_len(&self) -> u64 {
+        if self.ich7_map.is_some() {
+            ICH7_ABAR_LEN
+        } else {
+            AHCI_MMIO_LEN
+        }
+    }
+
+    fn ahci_selected(&self) -> bool {
+        self.ich7_map.is_none_or(|map| map & 0xc0 == 0x40)
+    }
+
+    fn select_map(&mut self, map: u8) {
+        self.ich7_map = Some(map);
+        let (device, class) = if self.ahci_selected() {
+            (0x27c5, 0x010601)
+        } else {
+            (0x27c4, 0x01018a)
+        };
+        self.func.header.device.set(device);
+        self.func.header.revision_class.set(class << 8 | 2);
     }
 
     fn read_pcs_u16(&self) -> u16 {
         let st = self.pcs.borrow();
+        if self.ich7_map.is_some() {
+            return st.enable_mask & 0xf | (st.present_mask & st.enable_mask & 0xf) << 4;
+        }
         let present = (st.present_mask & st.enable_mask) << 8;
         (st.enable_mask & 0x3f) | present
     }
@@ -224,7 +258,10 @@ impl Device for AhciPci {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let pcs_enabled = self.pcs.borrow().enabled;
         if pcs_enabled && (0x90..0x94).contains(&offset) {
-            let low = self.func.read(0x90, Width::B2) as u32;
+            let mut low = self.func.read(0x90, Width::B2) as u32;
+            if let Some(map) = self.ich7_map {
+                low = (low & 0xff00) | u32::from(map);
+            }
             let pcs = u32::from(self.read_pcs_u16());
             let dword = low | (pcs << 16);
             let shift = (offset - 0x90) * 8;
@@ -241,8 +278,11 @@ impl Device for AhciPci {
             for i in 0..n {
                 let reg = offset + i;
                 let byte = ((value >> (i * 8)) & 0xff) as u8;
-                if reg == INTEL_PCS_OFFSET {
-                    cur_pcs = (cur_pcs & 0xff00) | u16::from(byte & 0x3f);
+                if reg == 0x90 && self.ich7_map.is_some() {
+                    self.select_map(byte);
+                } else if reg == INTEL_PCS_OFFSET {
+                    let mask = if self.ich7_map.is_some() { 0xf } else { 0x3f };
+                    cur_pcs = (cur_pcs & 0xff00) | u16::from(byte & mask);
                 } else if reg == INTEL_PCS_OFFSET + 1 {
                     // Upper byte (bits 8..13) is read-only port presence.
                 } else {
@@ -259,6 +299,9 @@ impl Device for AhciPci {
         let pin = self.func.header.interrupt_pin.get();
         self.func.reset();
         self.func.header.interrupt_pin.set(pin);
+        if self.ich7_map.is_some() {
+            self.select_map(0);
+        }
         self.pcs.borrow_mut().enable_mask = 0;
     }
 }
@@ -493,6 +536,22 @@ pub struct AhciController {
 }
 
 impl AhciController {
+    /// Mobile ICH7 has ports 0 and 2 wired on the X60. The disk is only
+    /// accessible through AHCI after firmware selects it at D31:F2 MAP.
+    pub fn ich7m(clock: Clock, irq: Line) -> Self {
+        let mut cfg = AhciConfig::intel_ich9(4);
+        cfg.pci_identity.device = 0x27c5;
+        cfg.pci_identity.revision = 2;
+        cfg.decoy_bars = false;
+        cfg.s64a = false;
+        cfg.ports_implemented = ICH7_MOBILE_PORTS;
+        let mut hba = Self::new(cfg, clock).with_irq_line(irq);
+        hba.pci.select_map(0);
+        hba.pci.func.header.set_mmio_bar(5, ICH7_ABAR_LEN as u32);
+        hba.pci.func.header.interrupt_pin.set(2);
+        hba
+    }
+
     pub fn new(config: AhciConfig, clock: Clock) -> Self {
         let num_ports = config.num_ports.clamp(1, MAX_PORTS as u8);
         let pcs = Rc::new(RefCell::new(PcsState {
@@ -548,7 +607,10 @@ impl AhciController {
 
     fn update_irq(&mut self) {
         if let Some(line) = &self.irq_line {
-            let active = (self.ghc & GHC_IE) != 0 && self.hba_is != 0;
+            let active = self.pci.ahci_selected()
+                && self.ghc & GHC_IE != 0
+                && self.hba_is != 0
+                && self.pci.func.header.command.get() & femu_pci::CMD_INTX_DISABLE == 0;
             line.set(active);
         }
     }
@@ -624,7 +686,8 @@ impl AhciController {
     fn cap_reg(&self) -> u32 {
         let np = u32::from(self.config.num_ports.saturating_sub(1)) & 0x1f;
         let ncs = u32::from(self.config.num_cmd_slots.saturating_sub(1)) & 0x1f;
-        let mut cap = np | (ncs << 8) | (3 << 20);
+        let speed = if self.pci.ich7_map.is_some() { 1 } else { 3 };
+        let mut cap = np | (ncs << 8) | (speed << 20);
         if self.config.supports_sxs {
             cap |= 1 << 5;
         }
@@ -1242,6 +1305,10 @@ impl AhciController {
                 }
                 self.update_irq();
             }
+            HBA_PI if self.pci.ich7_map.is_some() => {
+                // Firmware can expose a subset of the chipset's SATA ports.
+                self.config.ports_implemented = value & ICH7_MOBILE_PORTS;
+            }
             HBA_IS => {
                 self.hba_is &= !value;
                 self.update_irq();
@@ -1307,7 +1374,14 @@ impl AhciController {
             PX_CMD => p.cmd,
             PX_TFD => p.tfd,
             PX_SIG => p.sig,
-            PX_SSTS => p.ssts(now, pcs_ok),
+            PX_SSTS => {
+                let status = p.ssts(now, pcs_ok);
+                if self.pci.ich7_map.is_some() && status & 0xf == 3 {
+                    (status & !0xf0) | 0x10
+                } else {
+                    status
+                }
+            }
             PX_SCTL => p.sctl,
             PX_SERR => p.serr,
             PX_SACT => p.sact,
@@ -1328,7 +1402,7 @@ impl AhciController {
                     write: true,
                 });
         }
-        if self.config.ports_implemented & (1 << port_idx) == 0 || port_idx >= self.ports.len() {
+        if port_idx >= self.ports.len() || self.config.ports_implemented & (1 << port_idx) == 0 {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::UnimplementedPortAccess {
@@ -1389,6 +1463,9 @@ impl AhciController {
             }
             PX_IE => {
                 p.ie = value;
+                if p.is & p.ie != 0 {
+                    self.hba_is |= 1 << port_idx;
+                }
             }
             PX_CMD => {
                 let old = p.cmd;
@@ -1586,9 +1663,13 @@ impl Device for AhciController {
             let reg = rel % PORT_SIZE;
             self.write_port_reg(port_idx, reg, write_val);
         }
+        self.update_irq();
     }
 
     fn reset(&mut self) {
+        if self.pci.ich7_map.is_some() {
+            self.config.ports_implemented = ICH7_MOBILE_PORTS;
+        }
         self.ghc = if self.config.supports_ahci_only {
             GHC_AE
         } else {
@@ -1629,7 +1710,7 @@ impl PciEndpoint for AhciController {
             return None;
         }
         let base = u64::from(self.pci.func.header.bar[5].get() & !0xf);
-        (base != 0).then_some((base, AHCI_MMIO_LEN))
+        (base != 0 && self.pci.ahci_selected()).then_some((base, self.pci.abar_len()))
     }
 
     fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
@@ -1646,8 +1727,8 @@ impl PciEndpoint for AhciController {
             }
         }
         let abar = u64::from(self.pci.func.header.bar[5].get() & !0xf);
-        if abar != 0 {
-            out.push((5, abar, AHCI_MMIO_LEN));
+        if abar != 0 && self.pci.ahci_selected() {
+            out.push((5, abar, self.pci.abar_len()));
         }
         out
     }
@@ -1695,15 +1776,19 @@ impl PciEndpoint for AhciController {
             }
             cmd |= CMD_IO_ENABLE;
         }
-        let abar = (*next_mmio32 + (AHCI_MMIO_LEN - 1)) & !(AHCI_MMIO_LEN - 1);
-        *next_mmio32 = abar + AHCI_MMIO_LEN;
+        let len = self.pci.abar_len();
+        let abar = (*next_mmio32 + (len - 1)) & !(len - 1);
+        *next_mmio32 = abar + len;
         self.pci.write(0x24, Width::B4, abar & 0xffff_ffff);
         self.pci.write(0x04, Width::B2, u64::from(cmd));
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
         self.dma.set_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        if self.pci.ahci_selected() {
+            self.process(dma.ram_mut());
+        }
+        self.update_irq();
     }
 
     fn next_event_ns(&self) -> Option<u64> {

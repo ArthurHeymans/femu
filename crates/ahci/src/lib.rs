@@ -53,6 +53,58 @@ mod tests {
     }
 
     #[test]
+    fn ich7m_map_pcs_and_intx_gate_disk_access() {
+        use femu_pci::{CMD_INTX_DISABLE, PciEndpoint};
+        let irq = femu_bus::Line::new();
+        let mut hba = AhciController::ich7m(Clock::new(), irq.clone());
+        hba.attach(0, AhciDevice::Sata(SataDisk::new("DISK", vec![0; 4096])));
+        let bdf = Bdf::new(0, 31, 2);
+        let cmd = CMD_MEM_ENABLE | CMD_BUS_MASTER;
+        hba.pci.write(4, Width::B2, cmd.into());
+        hba.pci.write(0x24, Width::B4, 0xf0000800);
+        assert_eq!(hba.pci.read(2, Width::B2), 0x27c4);
+        assert!(hba.mmio_windows().is_empty());
+        hba.pci.write(0x90, Width::B1, 0x40);
+        assert_eq!(hba.pci.read(2, Width::B2), 0x27c5);
+        assert_eq!(hba.pci.read(8, Width::B4) >> 8, 0x010601);
+        assert_eq!(hba.mmio_windows(), [(5, 0xf0000800, 1024)]);
+        hba.write(0xc, Width::B4, 1);
+        assert_eq!(hba.read(0xc, Width::B4), 1);
+        hba.pci.write(0x92, Width::B1, 5);
+        assert_eq!(hba.pci.read(0x92, Width::B1), 0x15);
+        hba.write(4, Width::B4, 1 << 31);
+        setup_port(&mut hba, 0, 0x1000, 0x2000);
+        hba.write(0x114, Width::B4, 1);
+        let mut ram = Ram::new(65536);
+        write_cmd_header(&mut ram, 0x1000, 0, false, 1, 0x3000);
+        ram.write(
+            0x3000,
+            Width::B4,
+            0x008027 | (u64::from(ATA_CMD_READ_DMA_EXT) << 16),
+        );
+        ram.write(0x300c, Width::B4, 1);
+        write_prdt(&mut ram, 0x3000, 0, 0x4000, 512);
+        let mut fabric = PciFabric::with_clock(0, Clock::new());
+        fabric.add_endpoint(bdf, Box::new(hba));
+        let hba = fabric.endpoint_mut(bdf).unwrap();
+        hba.config_mut()
+            .write(4, Width::B2, (cmd | CMD_INTX_DISABLE).into());
+        hba.bar_device().unwrap().write(0x138, Width::B4, 1);
+        fabric.tick_all(&mut ram);
+        let hba = fabric.endpoint_mut(bdf).unwrap();
+        assert_eq!(hba.bar_device().unwrap().read(8, Width::B4), 1);
+        hba.bar_device().unwrap().write(4, Width::B4, 1 << 31 | 2);
+        assert!(!irq.level());
+        hba.config_mut().write(4, Width::B2, cmd.into());
+        fabric.tick_all(&mut ram);
+        assert!(irq.level());
+        let regs = fabric.endpoint_mut(bdf).unwrap().bar_device().unwrap();
+        regs.write(0x110, Width::B4, 1);
+        regs.write(8, Width::B4, 1);
+        assert!(!irq.level());
+    }
+
+    #[test]
     fn intel_pcs_quirk_and_sss_gate_link_until_enabled() {
         let clock = Clock::new();
         let mut ctrl = AhciController::new(AhciConfig::intel_cougar_point(2), clock.clone());

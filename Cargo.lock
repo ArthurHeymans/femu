@@ -65,6 +65,7 @@ dependencies = [
  "femu-pci",
  "femu-smbus",
  "femu-spi",
+ "femu-usb",
  "femu-x86",
 ]
 

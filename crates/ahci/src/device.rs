@@ -132,6 +132,7 @@ pub struct SataDisk {
     pub link: LinkProfile,
     reads: Rc<Cell<u64>>,
     writes: Rc<Cell<u64>>,
+    udma_mode: Option<u8>,
     /// External SATA (eSATA) port flag (`PxCMD.ESP`).
     pub esata: bool,
     /// Hot-plug capable port flag (`PxCMD.HPCP`).
@@ -149,6 +150,7 @@ impl SataDisk {
             link: LinkProfile::Immediate,
             reads: Rc::new(Cell::new(0)),
             writes: Rc::new(Cell::new(0)),
+            udma_mode: None,
             esata: false,
             hot_plug: false,
         }
@@ -173,6 +175,11 @@ impl SataDisk {
         encode_ata_string(&mut words, 23, 4, "1.0");
         encode_ata_string(&mut words, 27, 20, &self.model);
         words[49] = (1 << 8) | (1 << 9);
+        words[53] = 0x06; // valid PIO and UDMA mode fields
+        words[63] = 7;
+        words[64] = 3;
+        words[76] = 6; // SATA Gen1 and Gen2, no NCQ
+        words[88] = 0x7f | self.udma_mode.map_or(0, |mode| 1 << (mode + 8));
         let sectors = self.sector_count();
         let lba28 = sectors.min((1u64 << 28) - 1) as u32;
         words[60] = lba28 as u16;
@@ -283,6 +290,15 @@ impl SataDisk {
                 transfer: TransferKind::NonData,
                 sector_count: 0xff, // active/idle mode
             },
+            ATA_CMD_SET_FEATURES if fis[3] == 3 && (0x40..=0x46).contains(&fis[12]) => {
+                self.udma_mode = Some(fis[12] - 0x40);
+                CommandOutcome::Success {
+                    read_data: Vec::new(),
+                    status: ATA_STS_DRDY,
+                    transfer: TransferKind::NonData,
+                    sector_count: 0,
+                }
+            }
             ATA_CMD_SET_FEATURES
             | ATA_CMD_SECURITY_FREEZE_LOCK
             | ATA_CMD_FLUSH_CACHE
