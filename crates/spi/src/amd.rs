@@ -35,6 +35,8 @@ pub struct AmdSpi100Config {
     pub require_wren: bool,
     /// Optional list of write-protected flash byte ranges (e.g., active PSP A/B slot bounds).
     pub protected_ranges: Vec<(String, Range<u32>)>,
+    /// Initial `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2 (`0..=3`).
+    pub initial_rom_page: u8,
 }
 
 impl AmdSpi100Config {
@@ -48,6 +50,7 @@ impl AmdSpi100Config {
             write_protected: false,
             require_wren: true,
             protected_ranges: Vec::new(),
+            initial_rom_page: 0,
         }
     }
 
@@ -62,6 +65,15 @@ impl AmdSpi100Config {
         Self {
             smbus_rev: 0x59,
             cycle_delay_ns: 0,
+            ..Self::phoenix()
+        }
+    }
+
+    pub fn sp3(rom_page: u8) -> Self {
+        Self {
+            smbus_rev: 0x61,
+            cycle_delay_ns: 0,
+            initial_rom_page: rom_page & 0x03,
             ..Self::phoenix()
         }
     }
@@ -102,6 +114,13 @@ impl AmdSpi100State {
         regs[0x02] = 0x80;
         // SPEED_CFG: default 33.33 MHz
         regs[0x22] = 0x11;
+        // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing (SPIx50 bit 0).
+        if flash.len() > 16 * 1024 * 1024 {
+            regs[0x50] = 0x01;
+        }
+        // SPI_ROM_PAGE (SPIx5C): controller-side 16 MiB bank selector for ROM2.
+        // Kept independent of the flash chip's WREAR/EAR register.
+        regs[0x5c] = config.initial_rom_page & 0x03;
         Self {
             config,
             flash,
@@ -152,6 +171,11 @@ impl AmdSpi100State {
         }
     }
 
+    fn is_restricted_opcode(&self, opcode: u8) -> bool {
+        // SPIx04..0x0B hold 8 restricted opcode slots (non-zero = blocked).
+        opcode != 0 && self.regs[0x04..0x0c].contains(&opcode)
+    }
+
     fn check_write_bounds(&mut self, addr: u32, len: u32) -> bool {
         if self.config.write_protected {
             self.regs[0x02] |= 1 << 5; // ILLEGAL_ACCESS (bit 21 = byte 2 bit 5)
@@ -161,9 +185,24 @@ impl AmdSpi100State {
             ));
             return false;
         }
-        let end = addr.saturating_add(len);
+        if len == 0 {
+            return true;
+        }
+        let flash_len = self.flash.len() as u64;
+        if flash_len == 0 {
+            return false;
+        }
+        // NorFlash wraps addresses modulo flash_len; check the effective wrapped spans.
+        let eff_len = u64::from(len).min(flash_len);
+        let start = u64::from(addr) % flash_len;
+        let first_end = (start + eff_len).min(flash_len);
+        let wrap_end = (start + eff_len).saturating_sub(flash_len);
         for (slot_name, range) in &self.config.protected_ranges {
-            if addr < range.end && end > range.start {
+            let r_start = u64::from(range.start);
+            let r_end = u64::from(range.end);
+            let hit_first = start < r_end && first_end > r_start;
+            let hit_wrap = wrap_end > 0 && 0 < r_end && wrap_end > r_start;
+            if hit_first || hit_wrap {
                 self.regs[0x02] |= 1 << 5;
                 self.stats.illegal_accesses += 1;
                 self.trace_events.push(format!(
@@ -193,6 +232,15 @@ impl AmdSpi100State {
                 rx,
                 limit: AMD_SPI100_FIFO_SIZE,
             });
+            self.regs[0x47] &= !0x80;
+            return;
+        }
+
+        if self.is_restricted_opcode(cmd) {
+            self.regs[0x02] |= 1 << 5; // ILLEGAL_ACCESS
+            self.stats.illegal_accesses += 1;
+            self.trace_events
+                .push(format!("SPI100 BLOCKED (restricted) cmd={cmd:#04x}"));
             self.regs[0x47] &= !0x80;
             return;
         }
@@ -259,16 +307,18 @@ impl AmdSpi100State {
             0x02 | 0x12 => {
                 let (addr, hdr) = self.addr_from_fifo(cmd == 0x12);
                 let payload_len = tx.saturating_sub(hdr);
-                if self.config.require_wren && !self.flash.wel() {
-                    self.violations
-                        .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
-                } else if self.check_write_bounds(addr, payload_len as u32) && payload_len > 0 {
-                    self.stats.programs += 1;
-                    let data = self.regs[0x80 + hdr..0x80 + hdr + payload_len].to_vec();
-                    self.flash.program_raw(addr, &data);
-                    self.trace_events.push(format!(
-                        "SPI100 PP(0x{cmd:02x}) addr={addr:#x} len={payload_len}"
-                    ));
+                if tx >= hdr && payload_len > 0 {
+                    if self.config.require_wren && !self.flash.wel() {
+                        self.violations
+                            .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                    } else if self.check_write_bounds(addr, payload_len as u32) {
+                        self.stats.programs += 1;
+                        let data = self.regs[0x80 + hdr..0x80 + hdr + payload_len].to_vec();
+                        self.flash.program_raw(addr, &data);
+                        self.trace_events.push(format!(
+                            "SPI100 PP(0x{cmd:02x}) addr={addr:#x} len={payload_len}"
+                        ));
+                    }
                 }
                 self.flash.set_wel(false);
             }
@@ -408,6 +458,19 @@ impl AmdSpi100Controller {
         self.state.borrow_mut().config.protected_ranges = ranges;
     }
 
+    pub fn add_protected_range(&self, name: impl Into<String>, range: Range<u32>) {
+        self.state
+            .borrow_mut()
+            .config
+            .protected_ranges
+            .push((name.into(), range));
+    }
+
+    /// Current `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2.
+    pub fn rom_page(&self) -> u8 {
+        self.state.borrow().regs[0x5c] & 0x03
+    }
+
     pub fn flash(&self) -> NorFlash {
         self.state.borrow().flash.clone()
     }
@@ -480,9 +543,17 @@ impl Device for AmdSpi100Controller {
             let b = ((value >> (i * 8)) & 0xff) as u8;
             if off < s.regs.len() {
                 if off == 0x02 {
-                    // ILLEGAL_ACCESS (bit 5 of byte 2) is W1C.
+                    // ILLEGAL_ACCESS (bit 5) is W1C; SpiAccessMacRomEn (bit 6) and
+                    // SpiHostAccessRomEn (bit 7) are write-0-only lockdown bits.
                     s.regs[0x02] &= !(b & (1 << 5));
+                    s.regs[0x02] &= b | 0x3f;
+                } else if (0x04..0x0c).contains(&off) && s.config.write_protected {
+                    // Restricted opcode table is locked once SPI write protection is active.
                 } else {
+                    if off == 0x5c && (s.regs[0x5c] & 0x03) != (b & 0x03) {
+                        s.trace_events
+                            .push(format!("SPI100 rom_page <= {}", b & 0x03));
+                    }
                     s.regs[off] = b;
                     if off == 0x47 && (b & 0x80) != 0 {
                         trigger = true;

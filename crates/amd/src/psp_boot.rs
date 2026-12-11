@@ -15,6 +15,39 @@ const PSP_COOKIE: &[u8; 4] = b"$PSP";
 const PL2_COOKIE: &[u8; 4] = b"$PL2";
 const BHD_COOKIE: &[u8; 4] = b"$BHD";
 const BL2_COOKIE: &[u8; 4] = b"$BL2";
+const COMBO_BHD_COOKIE: &[u8; 4] = b"2BHD";
+
+/// AMD SP3 CPU generation (determines EFS generation bit and BIOS directory slot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sp3Gen {
+    /// EPYC 7002 "Rome" (SSP, Family 17h Model 31h, EFS gen bit 0 = 0, bios_dir @ EFS+0x28).
+    Rome,
+    /// EPYC 7003 "Milan" (GN, Family 19h Model 01h, EFS gen bit 1 = 0, bios_dir @ EFS+0x28).
+    Milan,
+}
+
+impl Sp3Gen {
+    /// EFS+0x24 generation bit mask (0 = enabled for this silicon).
+    pub const fn efs_gen_mask(self) -> u32 {
+        match self {
+            Self::Rome => 1 << 0,
+            Self::Milan => 1 << 1,
+        }
+    }
+
+    /// EFS offset of the BIOS directory pointer for SP3 (bios3 at +0x28).
+    pub const fn efs_bios_dir_off(self) -> usize {
+        0x28
+    }
+
+    /// Upper 24 bits of PSP chip ID used in `2BHD` combo BIOS directory entries.
+    pub const fn psp_id_prefix(self) -> u32 {
+        match self {
+            Self::Rome => 0xbc0b_0d00,
+            Self::Milan => 0xbc0c_0000,
+        }
+    }
+}
 
 const PSP_ENTRY_RECOVERY_A: u8 = 0x48;
 const PSP_ENTRY_BIOS_TABLE: u8 = 0x49;
@@ -58,6 +91,10 @@ pub struct PspBootImage {
     pub boot_slot: PspBootSlot,
     /// Flash offset of the selected `$BL2`/`$BHD` BIOS directory.
     pub bios_dir_off: usize,
+    /// Selected `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank (`0` or `1` on 32 MiB dual-half images).
+    pub rom_page: u8,
+    /// Absolute flash offset of the selected EFS header.
+    pub efs_off: usize,
 }
 
 #[derive(Debug)]
@@ -267,7 +304,7 @@ pub fn load_psp_boot_image_with_slot(
     // On Gen1 Zen1 (Zeppelin) and non-multi-level SoCs, `$PSP` has no 0x49
     // BIOS_TABLE entry; instead EFS bios0..3 (0x18, 0x1c, 0x20, 0x28) point
     // directly to `$BHD` / `$BL2`. Validate the directory cookie before accepting.
-    let (mut bios_dir_off, boot_slot) = match psp_result {
+    let (bios_dir_off, boot_slot) = match psp_result {
         Ok(found) => found,
         Err(psp_err) => {
             let mut fallback = None;
@@ -287,6 +324,99 @@ pub fn load_psp_boot_image_with_slot(
         }
     };
 
+    load_from_bios_dir(flash, bios_dir_off, boot_slot, 0, efs_off)
+}
+
+/// Parses an AMD SP3 (Rome or Milan) flash image, selecting the matching 16 MiB
+/// bank (`SPIx5C` `rom_page`), resolving `2BHD` combo directories if present,
+/// and extracting entry `0x62` (reset image), `$BL2`, and APOB destination (`0x61`).
+pub fn load_sp3_boot_image(flash: &[u8], generation: Sp3Gen) -> Result<PspBootImage, BootError> {
+    const BANK_16M: usize = 16 * 1024 * 1024;
+    const SP3_EFS_OFFSETS: &[usize] = &[
+        0xfa_0000, 0xf2_0000, 0xe2_0000, 0xc2_0000, 0x82_0000, 0x02_0000,
+    ];
+
+    let find_matching_efs = |slice: &[u8]| -> Option<usize> {
+        for &off in SP3_EFS_OFFSETS {
+            if off + 0x40 <= slice.len()
+                && read_u32(slice, off).ok() == Some(EFS_SIGNATURE)
+                && let Ok(efs_gen) = read_u32(slice, off + 0x24)
+                && (efs_gen & generation.efs_gen_mask()) == 0
+            {
+                return Some(off);
+            }
+        }
+        None
+    };
+
+    // Per AMD #55758 §4.1.7: search the lower 16 MiB first; if no EFS matches
+    // the CPU's generation bit and flash is 32 MiB, swap halves (SPIx5C = 1)
+    // and search the upper 16 MiB.
+    let (rom_page, base, window_len, efs_rel) = if let Some(efs_rel) =
+        find_matching_efs(&flash[..flash.len().min(BANK_16M)])
+    {
+        let is_dual = flash.len() >= 2 * BANK_16M
+            && read_u32(flash, BANK_16M + 0x2_0000).ok() == Some(EFS_SIGNATURE);
+        let window_len = if is_dual { BANK_16M } else { flash.len() };
+        (0u8, 0usize, window_len, efs_rel)
+    } else if flash.len() >= 2 * BANK_16M
+        && let Some(efs_rel) = find_matching_efs(&flash[BANK_16M..2 * BANK_16M])
+    {
+        (1u8, BANK_16M, BANK_16M, efs_rel)
+    } else {
+        return Err(BootError(format!(
+            "no matching SP3 {generation:?} EFS (gen bit {:#x} clear) found in {:#x}-byte flash",
+            generation.efs_gen_mask(),
+            flash.len()
+        )));
+    };
+
+    let window = &flash[base..base + window_len];
+    let raw_bios_ptr = read_u32(window, efs_rel + generation.efs_bios_dir_off())?;
+    let (mut bios_dir_off, boot_slot) = if raw_bios_ptr != 0 && raw_bios_ptr != u32::MAX {
+        (
+            resolve_addr(u64::from(raw_bios_ptr), efs_rel, window.len())?,
+            PspBootSlot::Single,
+        )
+    } else {
+        let psp_ptr = read_u32(window, efs_rel + 0x14)? as usize;
+        find_bl2_from_psp(window, psp_ptr, 0, None)?
+    };
+
+    // Resolve `2BHD` combo BIOS directory by PSP chip ID if present.
+    if window.get(bios_dir_off..bios_dir_off + 4) == Some(COMBO_BHD_COOKIE.as_slice()) {
+        let count = read_u32(window, bios_dir_off + 8)? as usize;
+        let mut matched = None;
+        for i in 0..count {
+            let eoff = bios_dir_off + 32 + i * 16;
+            if eoff + 16 > window.len() {
+                break;
+            }
+            let psp_id = read_u32(window, eoff + 4)?;
+            let dir_ptr = read_u64(window, eoff + 8)?;
+            if (psp_id & 0xffff_ff00) == generation.psp_id_prefix() {
+                matched = Some(resolve_addr(dir_ptr, bios_dir_off, window.len())?);
+                break;
+            }
+        }
+        bios_dir_off = matched.ok_or_else(|| {
+            BootError(format!(
+                "2BHD combo directory at {:#x} has no entry for {generation:?}",
+                base + bios_dir_off
+            ))
+        })?;
+    }
+
+    load_from_bios_dir(window, bios_dir_off, boot_slot, rom_page, base + efs_rel)
+}
+
+fn load_from_bios_dir(
+    flash: &[u8],
+    mut bios_dir_off: usize,
+    boot_slot: PspBootSlot,
+    rom_page: u8,
+    efs_off: usize,
+) -> Result<PspBootImage, BootError> {
     let cookie = bios_dir_off
         .checked_add(4)
         .and_then(|end| flash.get(bios_dir_off..end))
@@ -439,6 +569,8 @@ pub fn load_psp_boot_image_with_slot(
         apob_dst,
         boot_slot,
         bios_dir_off,
+        rom_page,
+        efs_off,
     })
 }
 

@@ -191,4 +191,52 @@ mod tests {
                 .any(|v| matches!(v, SpiViolation::SlotBoundsViolation { .. }))
         );
     }
+
+    #[test]
+    fn amd_spi100_wrapped_bounds_rom_page_and_restricted_lock() {
+        let clock = Clock::new();
+        let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
+        let mut cfg = AmdSpi100Config::sp3(1);
+        cfg.protected_ranges.push(("SLOT_A".into(), 0x0..0x1000));
+        let mut spi = AmdSpi100Controller::new(cfg, flash.clone(), clock);
+
+        // SPIx5C is independent of the flash chip's WREAR/EAR register.
+        assert_eq!(spi.rom_page(), 1);
+        assert_eq!(flash.ext_addr(), 0);
+
+        // 4B Page Program at 0x0100_0000 wraps modulo 16 MiB to byte 0 (inside SLOT_A).
+        spi.write(0x45, Width::B1, 0x06); // WREN
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x4b, Width::B1, 0);
+        spi.write(0x47, Width::B1, 0x80);
+
+        spi.write(0x45, Width::B1, 0x12); // 4B Page Program
+        spi.write(0x48, Width::B1, 8);
+        spi.write(0x4b, Width::B1, 0);
+        spi.write(
+            0x80,
+            Width::B4,
+            u64::from(u32::from_le_bytes([0x01, 0x00, 0x00, 0x00])),
+        );
+        spi.write(0x84, Width::B4, 0xdead_beef);
+        spi.write(0x47, Width::B1, 0x80);
+        assert_eq!(spi.stats().programs, 0);
+        assert_eq!(spi.stats().illegal_accesses, 1);
+        let mut b0 = [0u8; 4];
+        flash.read_raw(0, &mut b0);
+        assert_eq!(b0, [0xff; 4]);
+
+        // Restricted opcodes block execution and cannot be cleared once locked.
+        spi.write(0x04, Width::B1, 0x20);
+        spi.set_write_protected(true);
+        spi.write(0x04, Width::B1, 0x00);
+        assert_eq!(spi.read(0x04, Width::B1), 0x20);
+
+        // SPIx00 byte-2 bit 7 (SpiHostAccessRomEn) is write-0-only.
+        assert_ne!(spi.read(0x02, Width::B1) & 0x80, 0);
+        spi.write(0x02, Width::B1, 0x00);
+        assert_eq!(spi.read(0x02, Width::B1) & 0x80, 0);
+        spi.write(0x02, Width::B1, 0x80);
+        assert_eq!(spi.read(0x02, Width::B1) & 0x80, 0);
+    }
 }
