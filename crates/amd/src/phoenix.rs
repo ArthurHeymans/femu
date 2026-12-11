@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
 use femu_pc::nvme::{self, Nvme};
@@ -22,6 +22,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fch::{FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
+use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{MpioTransferAsk, Smn};
 
@@ -821,7 +822,7 @@ struct HpetTimer {
 }
 
 /// HPET at `0xfed0_0000` (14.31818 MHz main counter, 3 timers with IRQ delivery).
-struct Hpet {
+pub(crate) struct Hpet {
     clock: Clock,
     config: u64,
     int_status: u64,
@@ -831,7 +832,7 @@ struct Hpet {
 }
 
 impl Hpet {
-    fn new(clock: Clock) -> Self {
+    pub(crate) fn new(clock: Clock) -> Self {
         Self {
             clock,
             config: 0,
@@ -855,7 +856,7 @@ impl Hpet {
         self.raw_ticks().wrapping_sub(self.counter_offset)
     }
 
-    fn next_event_ns(&self) -> Option<u64> {
+    pub(crate) fn next_event_ns(&self) -> Option<u64> {
         if self.config & 1 == 0 {
             return None;
         }
@@ -873,7 +874,7 @@ impl Hpet {
             .min()
     }
 
-    fn tick(&mut self, ioapic: &mut IoApic) {
+    pub(crate) fn tick(&mut self, ioapic: &mut IoApic) {
         if self.config & 1 == 0 {
             return;
         }
@@ -1246,167 +1247,6 @@ impl Device for Cf9Reset {
 
     fn name(&self, _offset: u64) -> Option<String> {
         Some("cf9_reset".into())
-    }
-}
-
-/// AMD IOMMU MMIO controller (`00:00.2`, MMIO base configured at PCI config `0x44`/`0x48`).
-///
-/// Tracks Device Table Base (`0x00`), Command Buffer (`0x08`/`0x2000`/`0x2008`),
-/// Event Log (`0x10`/`0x2010`/`0x2018`), Control (`0x18`), and Status (`0x2020`),
-/// executes `COMPLETION_WAIT` commands, and translates PCIe DMA IOVAs through
-/// the guest AMD IOMMU Device Table + multi-level page tables.
-#[derive(Default)]
-struct AmdIommu {
-    dev_tab_base: u64,
-    cmd_buf_base: u64,
-    evt_log_base: u64,
-    control: u64,
-    cmd_head: u64,
-    cmd_tail: u64,
-    evt_head: u64,
-    evt_tail: u64,
-    status: u64,
-    cmd_pending: bool,
-}
-
-impl AmdIommu {
-    fn reg_mut(&mut self, aligned: u64) -> Option<&mut u64> {
-        match aligned {
-            0x0000 => Some(&mut self.dev_tab_base),
-            0x0008 => Some(&mut self.cmd_buf_base),
-            0x0010 => Some(&mut self.evt_log_base),
-            0x0018 => Some(&mut self.control),
-            0x2000 => Some(&mut self.cmd_head),
-            0x2008 => Some(&mut self.cmd_tail),
-            0x2010 => Some(&mut self.evt_head),
-            0x2018 => Some(&mut self.evt_tail),
-            0x2020 => Some(&mut self.status),
-            _ => None,
-        }
-    }
-
-    fn process_commands(&mut self, ram: &mut Ram) {
-        if !self.cmd_pending || (self.control & (1 << 12)) == 0 {
-            return;
-        }
-        self.cmd_pending = false;
-        let len_exp = ((self.cmd_buf_base >> 56) & 0xf).clamp(8, 15);
-        let buf_mask = ((1u64 << len_exp) * 16) - 1;
-        let base = self.cmd_buf_base & 0x000f_ffff_ffff_f000;
-        if base == 0 {
-            self.cmd_head = self.cmd_tail;
-            return;
-        }
-        for _ in 0..1024 {
-            let head = self.cmd_head & buf_mask;
-            let tail = self.cmd_tail & buf_mask;
-            if head == tail {
-                break;
-            }
-            let addr = base + head;
-            let dw0 = ram.read(addr, Width::B4) as u32;
-            let dw1 = ram.read(addr + 4, Width::B4) as u32;
-            let dw2 = ram.read(addr + 8, Width::B4) as u32;
-            let dw3 = ram.read(addr + 12, Width::B4) as u32;
-            let opcode = (dw1 >> 28) & 0xf;
-            if opcode == 1 {
-                // COMPLETION_WAIT
-                if dw0 & 1 != 0 {
-                    let store_addr = u64::from(dw0 & !7) | (u64::from(dw1 & 0x000f_ffff) << 32);
-                    ram.write(store_addr, Width::B4, u64::from(dw2));
-                    ram.write(store_addr + 4, Width::B4, u64::from(dw3));
-                }
-                if dw0 & 2 != 0 {
-                    self.status |= 1 << 2; // ComWaitInt
-                }
-            }
-            self.cmd_head = (head + 16) & buf_mask;
-        }
-    }
-
-    fn translate(&self, ram: &mut Ram, dev_id: u16, iova: u64) -> Option<u64> {
-        // Explicit identity bypass when IOMMU is disabled or Device Table not configured.
-        if self.control & 1 == 0 {
-            return Some(iova);
-        }
-        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
-        if dte_base == 0 {
-            return Some(iova);
-        }
-        let dw0 = ram.read(dte_base + u64::from(dev_id) * 32, Width::B8);
-        let valid = dw0 & 1 != 0;
-        let tv = dw0 & 2 != 0;
-        let mode = ((dw0 >> 9) & 7) as u32;
-        if !valid {
-            return None;
-        }
-        // Valid DTE with TV=0 or Mode=0 explicitly bypasses address translation.
-        if !tv || mode == 0 {
-            return Some(iova);
-        }
-        if mode > 6 {
-            return None;
-        }
-        let mut table = dw0 & 0x000f_ffff_ffff_f000;
-        let mut level = mode;
-        for _ in 0..6 {
-            let shift = 12 + (level - 1) * 9;
-            let idx = (iova >> shift) & 0x1ff;
-            let pte = ram.read(table + idx * 8, Width::B8);
-            if pte & 1 == 0 {
-                return None;
-            }
-            let next_level = ((pte >> 9) & 7) as u32;
-            if next_level == 0 || next_level == 7 || level == 1 {
-                let page_mask = (1u64 << shift) - 1;
-                return Some((pte & 0x000f_ffff_ffff_f000 & !page_mask) | (iova & page_mask));
-            }
-            table = pte & 0x000f_ffff_ffff_f000;
-            level = next_level;
-        }
-        None
-    }
-}
-
-/// Adapts [`AmdIommu`] for a single PCIe requester ID to [`DmaTranslator`].
-struct IommuTranslator<'a> {
-    iommu: &'a AmdIommu,
-    dev_id: u16,
-}
-
-impl DmaTranslator for IommuTranslator<'_> {
-    fn translate(&self, ram: &mut Ram, iova: u64, _write: bool) -> Option<u64> {
-        self.iommu.translate(ram, self.dev_id, iova)
-    }
-}
-
-impl Device for AmdIommu {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let aligned = offset & !7;
-        let shift = (offset & 7) * 8;
-        let val = self.reg_mut(aligned).map_or(0, |r| *r);
-        (val >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let aligned = offset & !7;
-        let shift = (offset & 7) * 8;
-        let mask = width.mask() << shift;
-        let shifted = (value << shift) & mask;
-        if aligned == 0x2020 {
-            self.status &= !shifted;
-            return;
-        }
-        if let Some(reg) = self.reg_mut(aligned) {
-            *reg = (*reg & !mask) | shifted;
-            if aligned == 0x2008 {
-                self.cmd_pending = true;
-            }
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("iommu[{offset:#x}]"))
     }
 }
 
@@ -2409,7 +2249,17 @@ impl Chipset for Phoenix {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.ioapic.pending() || self.nbio_ioapic.pending() || self.pic.pending()
+        let iommu = &self.iommu;
+        let ram = &mut self.ram;
+        let fch = self
+            .ioapic
+            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+            .is_some();
+        let nbio = self
+            .nbio_ioapic
+            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+            .is_some();
+        fch || nbio || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2418,20 +2268,38 @@ impl Chipset for Phoenix {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        match (
-            self.ioapic.highest_pending_vector(),
-            self.nbio_ioapic.highest_pending_vector(),
-        ) {
-            (Some(fch), Some(nbio)) if nbio > fch => self.nbio_ioapic.acknowledge().unwrap(),
-            (Some(_), _) => self.ioapic.acknowledge().unwrap(),
-            (None, Some(_)) => self.nbio_ioapic.acknowledge().unwrap(),
+        let iommu = &self.iommu;
+        let ram = &mut self.ram;
+        let fch_vec = self
+            .ioapic
+            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
+        let nbio_vec = self
+            .nbio_ioapic
+            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
+        match (fch_vec, nbio_vec) {
+            (Some(fch), Some(nbio)) if nbio > fch => self
+                .nbio_ioapic
+                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .unwrap(),
+            (Some(_), _) => self
+                .ioapic
+                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+                .unwrap(),
+            (None, Some(_)) => self
+                .nbio_ioapic
+                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .unwrap(),
             (None, None) => self.pic.acknowledge(),
         }
     }
 
     fn eoi(&mut self, vector: u8) {
-        self.ioapic.eoi(vector);
-        self.nbio_ioapic.eoi(vector);
+        let iommu = &self.iommu;
+        let ram = &mut self.ram;
+        self.ioapic
+            .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
+        self.nbio_ioapic
+            .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {
@@ -2561,48 +2429,6 @@ mod tests {
         clock.advance(10_000);
         hpet.tick(&mut ioapic);
         assert_eq!(ioapic.acknowledge(), Some(0x50));
-    }
-
-    #[test]
-    fn iommu_translates_page_tables_and_executes_completion_wait() {
-        let mut ram = Ram::new(0x20_000);
-        let mut iommu = AmdIommu::default();
-
-        // Device Table at 0x1000, L2 table at 0x2000, L1 table at 0x3000, CmdBuf at 0x4000.
-        let dev_id: u16 = 0x0100; // bus 1, dev 0, fn 0
-        // DTE for dev_id: V=1, TV=1, Mode=2 (2-level table), root=0x2000.
-        let dte0 = 0x2000u64 | (2 << 9) | 0b11;
-        ram.write(0x1000 + u64::from(dev_id) * 32, Width::B8, dte0);
-        // L2[0] -> L1 at 0x3000 (NextLevel=1, PR=1)
-        ram.write(0x2000, Width::B8, 0x3000 | (1 << 9) | 1);
-        // L1[5] (IOVA 0x5000..0x5fff) -> physical page 0x1_2000 (NextLevel=0, PR=1)
-        ram.write(0x3000 + 5 * 8, Width::B8, 0x1_2000 | 1);
-
-        // Disabled IOMMU passes IOVA through unchanged.
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x5123));
-
-        // Program Device Table, Command Buffer (ComLen=8 -> 256 entries), Control (IommuEn|CmdBufEn).
-        iommu.write(0x0000, Width::B8, 0x1000);
-        iommu.write(0x0008, Width::B8, 0x4000 | (8u64 << 56));
-        iommu.write(0x0018, Width::B8, 1 | (1 << 12));
-
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x1_2123));
-        // Unmapped IOVA page faults instead of falling back to identity DMA.
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x6000), None);
-        // Invalid DTE faults instead of falling back to identity DMA.
-        assert_eq!(iommu.translate(&mut ram, 0x0200, 0x5123), None);
-
-        // Queue a COMPLETION_WAIT command with Store=1 targeting 0x6000.
-        ram.write(0x4000, Width::B4, 0x6000 | 1); // store_addr lo | S=1
-        ram.write(0x4004, Width::B4, 1 << 28); // opcode=1 (COMPLETION_WAIT)
-        ram.write(0x4008, Width::B4, 0xdead_beef);
-        ram.write(0x400c, Width::B4, 0x1234_5678);
-        iommu.write(0x2008, Width::B8, 16); // CmdBufTail = 16
-        iommu.process_commands(&mut ram);
-
-        assert_eq!(iommu.read(0x2000, Width::B8), 16);
-        assert_eq!(ram.read(0x6000, Width::B4), 0xdead_beef);
-        assert_eq!(ram.read(0x6004, Width::B4), 0x1234_5678);
     }
 
     #[test]

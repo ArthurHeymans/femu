@@ -65,9 +65,10 @@ impl Default for IoApic {
 }
 
 impl IoApic {
-    pub const LEN: u64 = 0x20;
+    pub const LEN: u64 = 0x50;
     const INDEX: u64 = 0x00;
     const DATA: u64 = 0x10;
+    const EOI: u64 = 0x40;
 
     /// An I/O APIC with an 8-bit ID field (`bits 31:24`, as on AMD FCH/NBIO).
     pub fn with_8bit_id() -> Self {
@@ -120,20 +121,29 @@ impl IoApic {
     /// Broadcast EOI for `vector`: clears Remote IRR on any level-triggered pin
     /// programmed with `vector`, allowing a still-asserted line to re-fire.
     pub fn eoi(&mut self, vector: u8) {
+        self.eoi_with(vector, |entry| Some((entry & 0xff) as u8));
+    }
+
+    /// Broadcast EOI for `vector` with an RTE-to-vector resolver (e.g. IOMMU IRTE).
+    pub fn eoi_with(&mut self, vector: u8, mut resolve: impl FnMut(u64) -> Option<u8>) {
         for pin in 0..PINS {
             let bit = 1u32 << pin;
-            if (self.remote_irr & bit) != 0 && (self.redirection[pin] & 0xff) as u8 == vector {
+            if (self.remote_irr & bit) != 0 && resolve(self.redirection[pin]) == Some(vector) {
                 self.remote_irr &= !bit;
             }
         }
     }
 
-    fn pin_ready(&self, pin: usize) -> Option<u8> {
+    fn pin_ready_with(
+        &self,
+        pin: usize,
+        resolve: &mut impl FnMut(u64) -> Option<u8>,
+    ) -> Option<u8> {
         let entry = self.redirection[pin];
         if (entry & MASKED) != 0 {
             return None;
         }
-        let vec = (entry & 0xff) as u8;
+        let vec = resolve(entry)?;
         if vec < 0x20 {
             return None;
         }
@@ -148,7 +158,17 @@ impl IoApic {
 
     /// Highest-priority pending vector on this I/O APIC, if any.
     pub fn highest_pending_vector(&self) -> Option<u8> {
-        (0..PINS).filter_map(|pin| self.pin_ready(pin)).max()
+        self.highest_pending_vector_with(|entry| Some((entry & 0xff) as u8))
+    }
+
+    /// Highest-priority pending vector using an RTE-to-vector resolver (e.g. IOMMU IRTE).
+    pub fn highest_pending_vector_with(
+        &self,
+        mut resolve: impl FnMut(u64) -> Option<u8>,
+    ) -> Option<u8> {
+        (0..PINS)
+            .filter_map(|pin| self.pin_ready_with(pin, &mut resolve))
+            .max()
     }
 
     /// True when at least one unmasked pin has a pending interrupt with a valid vector.
@@ -158,8 +178,13 @@ impl IoApic {
 
     /// Acknowledges the highest-priority pending unmasked pin and returns its vector.
     pub fn acknowledge(&mut self) -> Option<u8> {
+        self.acknowledge_with(|entry| Some((entry & 0xff) as u8))
+    }
+
+    /// Acknowledges the highest-priority pending unmasked pin using an RTE-to-vector resolver.
+    pub fn acknowledge_with(&mut self, mut resolve: impl FnMut(u64) -> Option<u8>) -> Option<u8> {
         let (pin, vec) = (0..PINS)
-            .filter_map(|pin| self.pin_ready(pin).map(|vec| (pin, vec)))
+            .filter_map(|pin| self.pin_ready_with(pin, &mut resolve).map(|vec| (pin, vec)))
             .max_by_key(|&(_, vec)| vec)?;
         let bit = 1u32 << pin;
         if (self.redirection[pin] & LEVEL_TRIGGERED) != 0 {
@@ -203,6 +228,9 @@ impl Device for IoApic {
                 let entry = &mut self.redirection[pin];
                 *entry = *entry & !writable | value << shift & writable;
             }
+            // Explicit EOI register (IOAPIC version 0x20): clears Remote IRR on
+            // pins matching the raw RTE vector field (used under interrupt remapping).
+            (Self::EOI, ..) => self.eoi(value as u8),
             _ => {}
         }
     }
@@ -221,6 +249,7 @@ impl Device for IoApic {
             (Self::DATA, Some((pin, 0))) => Some(format!("redirection[{pin}].low")),
             (Self::DATA, Some((pin, _))) => Some(format!("redirection[{pin}].high")),
             (Self::DATA, None) => Some(format!("register[{:#x}]", self.index)),
+            (Self::EOI, _) => Some("eoi".into()),
             _ => None,
         }
     }
@@ -308,5 +337,26 @@ mod tests {
         apic.set_level(13, false);
         apic.eoi(0x65);
         assert!(!apic.pending());
+    }
+
+    #[test]
+    fn explicit_eoi_register_clears_remapped_pin_and_blocked_suppresses_delivery() {
+        let mut apic = IoApic::with_8bit_id();
+        // Pin 4: level-triggered, raw RTE vector/index = 0x05 (remapped to 0x42).
+        apic.write(0x00, Width::B1, 0x10 + 4 * 2);
+        apic.write(0x10, Width::B4, (1 << 15) | 0x05);
+        apic.set_level(4, true);
+
+        // Blocked resolver suppresses delivery.
+        assert_eq!(apic.highest_pending_vector_with(|_| None), None);
+        assert_eq!(apic.acknowledge_with(|_| None), None);
+
+        // Remapped resolver delivers 0x42 and sets Remote IRR.
+        assert_eq!(apic.acknowledge_with(|_| Some(0x42)), Some(0x42));
+        assert_ne!(apic.read(0x10, Width::B4) & (1 << 14), 0);
+
+        // Explicit EOI register at 0x40 matches the raw RTE vector (0x05).
+        apic.write(0x40, Width::B4, 0x05);
+        assert_eq!(apic.read(0x10, Width::B4) & (1 << 14), 0);
     }
 }

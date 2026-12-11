@@ -1,14 +1,14 @@
 //! Instruction semantics.
 
 use femu_bus::Width;
-use iced_x86::{Code, ConditionCode, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
     CR0_PG, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
     IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, Table, unimplemented,
 };
-use crate::{gpr, seg};
+use crate::{gpr, seg, simd};
 
 /// How many iterations of a repeated string instruction run per step. The
 /// instruction is restarted for the rest, as it is after an interrupt.
@@ -248,6 +248,98 @@ impl Cpu {
                 )
             }
             kind => unimplemented(format!("xmm write of operand kind {kind:?}")),
+        }
+    }
+
+    fn ensure_vex(instr: &Instruction) -> Exec {
+        if instr.encoding() != EncodingKind::VEX {
+            return unimplemented(format!(
+                "{:?} with {:?} encoding",
+                instr.mnemonic(),
+                instr.encoding()
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_ymm_op(instr: &Instruction, op: u32) -> bool {
+        match instr.op_kind(op) {
+            OpKind::Register => instr.op_register(op).is_ymm(),
+            OpKind::Memory => instr.memory_size().size() == 32,
+            _ => false,
+        }
+    }
+
+    fn read_ymm(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<(u128, u128)> {
+        match instr.op_kind(op) {
+            OpKind::Register => {
+                let r = instr.op_register(op);
+                let idx = r.number();
+                if (!r.is_xmm() && !r.is_ymm()) || idx >= 16 {
+                    return unimplemented(format!("vector register {r:?}"));
+                }
+                let hi = if r.is_ymm() { self.ymm_hi[idx] } else { 0 };
+                Ok((self.xmm[idx], hi))
+            }
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let read128 = |off: u64, env: &mut _| -> Exec<u128> {
+                    let lo = self.read_linear(env, self.linear(segment, off), Width::B8)?;
+                    let hi = self.read_linear(
+                        env,
+                        self.linear(segment, off.wrapping_add(8)),
+                        Width::B8,
+                    )?;
+                    Ok(u128::from(lo) | (u128::from(hi) << 64))
+                };
+                let lo = read128(offset, env)?;
+                let hi = if instr.memory_size().size() == 32 {
+                    read128(offset.wrapping_add(16), env)?
+                } else {
+                    0
+                };
+                Ok((lo, hi))
+            }
+            kind => unimplemented(format!("ymm read of operand kind {kind:?}")),
+        }
+    }
+
+    fn write_ymm(
+        &mut self,
+        env: &mut impl Env,
+        instr: &Instruction,
+        op: u32,
+        (lo, hi): (u128, u128),
+    ) -> Exec {
+        match instr.op_kind(op) {
+            OpKind::Register => {
+                let r = instr.op_register(op);
+                let idx = r.number();
+                if (!r.is_xmm() && !r.is_ymm()) || idx >= 16 {
+                    return unimplemented(format!("vector register {r:?}"));
+                }
+                self.xmm[idx] = lo;
+                self.ymm_hi[idx] = if r.is_ymm() { hi } else { 0 };
+                Ok(())
+            }
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let write128 = |off: u64, val: u128, env: &mut _| -> Exec {
+                    self.write_linear(env, self.linear(segment, off), Width::B8, val as u64)?;
+                    self.write_linear(
+                        env,
+                        self.linear(segment, off.wrapping_add(8)),
+                        Width::B8,
+                        (val >> 64) as u64,
+                    )
+                };
+                write128(offset, lo, env)?;
+                if instr.memory_size().size() == 32 {
+                    write128(offset.wrapping_add(16), hi, env)?;
+                }
+                Ok(())
+            }
+            kind => unimplemented(format!("ymm write of operand kind {kind:?}")),
         }
     }
 
@@ -817,6 +909,418 @@ impl Cpu {
                 };
                 self.write(env, instr, 0, word)?;
             }
+            M::Pinsrb | M::Pinsrd | M::Pinsrq => {
+                let reg = instr.op_register(0);
+                let (mask, shift) = match instr.mnemonic() {
+                    M::Pinsrb => (0xffu128, u32::from(instr.immediate8() & 15) * 8),
+                    M::Pinsrd => (0xffff_ffffu128, u32::from(instr.immediate8() & 3) * 32),
+                    M::Pinsrq => (u128::from(u64::MAX), u32::from(instr.immediate8() & 1) * 64),
+                    _ => unreachable!(),
+                };
+                let val = u128::from(self.read(env, instr, 1)?) & mask;
+                let dst = &mut self.xmm[reg.number()];
+                *dst = (*dst & !(mask << shift)) | (val << shift);
+            }
+            M::Pextrb | M::Pextrd | M::Pextrq => {
+                let src = instr.op_register(1);
+                let (mask, shift) = match instr.mnemonic() {
+                    M::Pextrb => (0xffu128, u32::from(instr.immediate8() & 15) * 8),
+                    M::Pextrd => (0xffff_ffffu128, u32::from(instr.immediate8() & 3) * 32),
+                    M::Pextrq => (u128::from(u64::MAX), u32::from(instr.immediate8() & 1) * 64),
+                    _ => unreachable!(),
+                };
+                let val = ((self.xmm[src.number()] >> shift) & mask) as u64;
+                self.write(env, instr, 0, val)?;
+            }
+            M::Ucomisd | M::Comisd => {
+                let a = f64::from_bits(self.xmm[instr.op_register(0).number()] as u64);
+                let b_bits = if instr.op_kind(1) == OpKind::Register {
+                    self.xmm[instr.op_register(1).number()] as u64
+                } else {
+                    self.read(env, instr, 1)?
+                };
+                let b = f64::from_bits(b_bits);
+                self.flags &= !(OF | SF | AF | ZF | PF | CF);
+                match a.partial_cmp(&b) {
+                    None => self.flags |= ZF | PF | CF,
+                    Some(core::cmp::Ordering::Equal) => self.flags |= ZF,
+                    Some(core::cmp::Ordering::Less) => self.flags |= CF,
+                    Some(core::cmp::Ordering::Greater) => {}
+                }
+            }
+            M::Ucomiss | M::Comiss => {
+                let a = f32::from_bits(self.xmm[instr.op_register(0).number()] as u32);
+                let b_bits = if instr.op_kind(1) == OpKind::Register {
+                    self.xmm[instr.op_register(1).number()] as u32
+                } else {
+                    self.read(env, instr, 1)? as u32
+                };
+                let b = f32::from_bits(b_bits);
+                self.flags &= !(OF | SF | AF | ZF | PF | CF);
+                match a.partial_cmp(&b) {
+                    None => self.flags |= ZF | PF | CF,
+                    Some(core::cmp::Ordering::Equal) => self.flags |= ZF,
+                    Some(core::cmp::Ordering::Less) => self.flags |= CF,
+                    Some(core::cmp::Ordering::Greater) => {}
+                }
+            }
+            // SHA-NI instructions
+            M::Sha1rnds4 => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha1rnds4(self.xmm[dst], src2, instr.immediate8());
+            }
+            M::Sha1nexte => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha1nexte(self.xmm[dst], src2);
+            }
+            M::Sha1msg1 => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha1msg1(self.xmm[dst], src2);
+            }
+            M::Sha1msg2 => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha1msg2(self.xmm[dst], src2);
+            }
+            M::Sha256rnds2 => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha256rnds2(self.xmm[dst], src2, self.xmm[0]);
+            }
+            M::Sha256msg1 => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha256msg1(self.xmm[dst], src2);
+            }
+            M::Sha256msg2 => {
+                let dst = instr.op_register(0).number();
+                let src2 = self.read_xmm(env, instr, 1)?;
+                self.xmm[dst] = simd::sha256msg2(self.xmm[dst], src2);
+            }
+            // AVX / AVX2 state management and moves (VEX only; reject EVEX cleanly)
+            M::Vzeroupper => {
+                Self::ensure_vex(instr)?;
+                self.ymm_hi = [0; 16];
+            }
+            M::Vzeroall => {
+                Self::ensure_vex(instr)?;
+                self.xmm = [0; 16];
+                self.ymm_hi = [0; 16];
+            }
+            M::Vmovdqu
+            | M::Vmovdqa
+            | M::Vmovups
+            | M::Vmovupd
+            | M::Vmovaps
+            | M::Vmovapd
+            | M::Vmovntdq
+            | M::Vmovntdqa => {
+                Self::ensure_vex(instr)?;
+                let val = self.read_ymm(env, instr, 1)?;
+                self.write_ymm(env, instr, 0, val)?;
+            }
+            M::Vmovd | M::Vmovq => {
+                Self::ensure_vex(instr)?;
+                if instr.op_kind(0) == OpKind::Register && instr.op_register(0).is_xmm() {
+                    let val =
+                        if instr.op_kind(1) == OpKind::Register && instr.op_register(1).is_xmm() {
+                            self.xmm[instr.op_register(1).number()] as u64
+                        } else {
+                            self.read(env, instr, 1)?
+                        };
+                    let masked = if instr.mnemonic() == M::Vmovd {
+                        val & 0xffff_ffff
+                    } else {
+                        val
+                    };
+                    let idx = instr.op_register(0).number();
+                    self.xmm[idx] = u128::from(masked);
+                    self.ymm_hi[idx] = 0;
+                } else {
+                    let src = self.xmm[instr.op_register(1).number()] as u64;
+                    let masked = if instr.mnemonic() == M::Vmovd {
+                        src & 0xffff_ffff
+                    } else {
+                        src
+                    };
+                    self.write(env, instr, 0, masked)?;
+                }
+            }
+            M::Vpbroadcastb
+            | M::Vpbroadcastw
+            | M::Vpbroadcastd
+            | M::Vpbroadcastq
+            | M::Vbroadcastss
+            | M::Vbroadcastsd => {
+                Self::ensure_vex(instr)?;
+                let raw = if instr.op_kind(1) == OpKind::Register && instr.op_register(1).is_xmm() {
+                    self.xmm[instr.op_register(1).number()] as u64
+                } else {
+                    self.read(env, instr, 1)?
+                };
+                let lane = match instr.mnemonic() {
+                    M::Vpbroadcastb => u128::from_le_bytes([raw as u8; 16]),
+                    M::Vpbroadcastw => {
+                        let w = (raw as u16).to_le_bytes();
+                        let mut b = [0u8; 16];
+                        for i in (0..16).step_by(2) {
+                            b[i..i + 2].copy_from_slice(&w);
+                        }
+                        u128::from_le_bytes(b)
+                    }
+                    M::Vpbroadcastd | M::Vbroadcastss => {
+                        let d = u128::from(raw as u32);
+                        d | (d << 32) | (d << 64) | (d << 96)
+                    }
+                    M::Vpbroadcastq | M::Vbroadcastsd => u128::from(raw) | (u128::from(raw) << 64),
+                    _ => unreachable!(),
+                };
+                self.write_ymm(env, instr, 0, (lane, lane))?;
+            }
+            M::Vbroadcasti128 | M::Vbroadcastf128 => {
+                Self::ensure_vex(instr)?;
+                let v = self.read_xmm(env, instr, 1)?;
+                self.write_ymm(env, instr, 0, (v, v))?;
+            }
+            M::Vinserti128 | M::Vinsertf128 => {
+                Self::ensure_vex(instr)?;
+                let (mut lo, mut hi) = self.read_ymm(env, instr, 1)?;
+                let src = self.read_xmm(env, instr, 2)?;
+                if instr.immediate8() & 1 == 0 {
+                    lo = src;
+                } else {
+                    hi = src;
+                }
+                self.write_ymm(env, instr, 0, (lo, hi))?;
+            }
+            M::Vextracti128 | M::Vextractf128 => {
+                Self::ensure_vex(instr)?;
+                let (lo, hi) = self.read_ymm(env, instr, 1)?;
+                let v = if instr.immediate8() & 1 == 0 { lo } else { hi };
+                self.write_ymm(env, instr, 0, (v, 0))?;
+            }
+            M::Vperm2i128 | M::Vperm2f128 => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 1)?;
+                let (b_lo, b_hi) = self.read_ymm(env, instr, 2)?;
+                let imm = instr.immediate8();
+                let pick = |sel: u8| -> u128 {
+                    if sel & 0x08 != 0 {
+                        0
+                    } else {
+                        match sel & 3 {
+                            0 => a_lo,
+                            1 => a_hi,
+                            2 => b_lo,
+                            _ => b_hi,
+                        }
+                    }
+                };
+                self.write_ymm(env, instr, 0, (pick(imm & 0xf), pick(imm >> 4)))?;
+            }
+            M::Vpermq | M::Vpermpd => {
+                Self::ensure_vex(instr)?;
+                let (lo, hi) = self.read_ymm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let q = [lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64];
+                let r_lo = u128::from(q[(imm & 3) as usize])
+                    | (u128::from(q[((imm >> 2) & 3) as usize]) << 64);
+                let r_hi = u128::from(q[((imm >> 4) & 3) as usize])
+                    | (u128::from(q[((imm >> 6) & 3) as usize]) << 64);
+                self.write_ymm(env, instr, 0, (r_lo, r_hi))?;
+            }
+            M::Vpermd | M::Vpermps => {
+                Self::ensure_vex(instr)?;
+                let (idx_lo, idx_hi) = self.read_ymm(env, instr, 1)?;
+                let (src_lo, src_hi) = self.read_ymm(env, instr, 2)?;
+                let src: [u32; 8] = [
+                    src_lo as u32,
+                    (src_lo >> 32) as u32,
+                    (src_lo >> 64) as u32,
+                    (src_lo >> 96) as u32,
+                    src_hi as u32,
+                    (src_hi >> 32) as u32,
+                    (src_hi >> 64) as u32,
+                    (src_hi >> 96) as u32,
+                ];
+                let map_lane = |idx_v: u128| -> u128 {
+                    let mut out = 0u128;
+                    for i in 0..4 {
+                        let sel = ((idx_v >> (i * 32)) & 7) as usize;
+                        out |= u128::from(src[sel]) << (i * 32);
+                    }
+                    out
+                };
+                self.write_ymm(env, instr, 0, (map_lane(idx_lo), map_lane(idx_hi)))?;
+            }
+            // AVX / AVX2 bitwise & integer ALU (128-bit and 256-bit)
+            M::Vpxor
+            | M::Vxorps
+            | M::Vxorpd
+            | M::Vpor
+            | M::Vorps
+            | M::Vorpd
+            | M::Vpand
+            | M::Vandps
+            | M::Vandpd
+            | M::Vpandn
+            | M::Vandnps
+            | M::Vandnpd
+            | M::Vpaddb
+            | M::Vpaddw
+            | M::Vpaddd
+            | M::Vpaddq
+            | M::Vpsubb
+            | M::Vpsubw
+            | M::Vpsubd
+            | M::Vpsubq
+            | M::Vpmuludq
+            | M::Vpmulld
+            | M::Vpshufb
+            | M::Vpunpcklbw
+            | M::Vpunpckhbw
+            | M::Vpunpcklwd
+            | M::Vpunpckhwd
+            | M::Vpunpckldq
+            | M::Vpunpckhdq
+            | M::Vpunpcklqdq
+            | M::Vpunpckhqdq
+            | M::Vpcmpeqb
+            | M::Vpcmpeqw
+            | M::Vpcmpeqd
+            | M::Vpcmpeqq
+            | M::Vpcmpgtb
+            | M::Vpcmpgtw
+            | M::Vpcmpgtd => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 1)?;
+                let (b_lo, b_hi) = self.read_ymm(env, instr, 2)?;
+                let apply = |a: u128, b: u128| match instr.mnemonic() {
+                    M::Vpxor | M::Vxorps | M::Vxorpd => a ^ b,
+                    M::Vpor | M::Vorps | M::Vorpd => a | b,
+                    M::Vpand | M::Vandps | M::Vandpd => a & b,
+                    M::Vpandn | M::Vandnps | M::Vandnpd => !a & b,
+                    M::Vpaddb => simd::padd_b(a, b),
+                    M::Vpaddw => simd::padd_w(a, b),
+                    M::Vpaddd => simd::padd_d(a, b),
+                    M::Vpaddq => simd::padd_q(a, b),
+                    M::Vpsubb => simd::psub_b(a, b),
+                    M::Vpsubw => simd::psub_w(a, b),
+                    M::Vpsubd => simd::psub_d(a, b),
+                    M::Vpsubq => simd::psub_q(a, b),
+                    M::Vpmuludq => simd::pmuludq(a, b),
+                    M::Vpmulld => simd::pmulld(a, b),
+                    M::Vpshufb => simd::pshufb(a, b),
+                    M::Vpunpcklbw => simd::punpck_b(a, b, false),
+                    M::Vpunpckhbw => simd::punpck_b(a, b, true),
+                    M::Vpunpcklwd => simd::punpck_w(a, b, false),
+                    M::Vpunpckhwd => simd::punpck_w(a, b, true),
+                    M::Vpunpckldq => simd::punpck_d(a, b, false),
+                    M::Vpunpckhdq => simd::punpck_d(a, b, true),
+                    M::Vpunpcklqdq => simd::punpck_q(a, b, false),
+                    M::Vpunpckhqdq => simd::punpck_q(a, b, true),
+                    M::Vpcmpeqb => simd::pcmpeq_b(a, b),
+                    M::Vpcmpeqw => simd::pcmpeq_w(a, b),
+                    M::Vpcmpeqd => simd::pcmpeq_d(a, b),
+                    M::Vpcmpeqq => simd::pcmpeq_q(a, b),
+                    M::Vpcmpgtb => simd::pcmpgt_b(a, b),
+                    M::Vpcmpgtw => simd::pcmpgt_w(a, b),
+                    M::Vpcmpgtd => simd::pcmpgt_d(a, b),
+                    _ => unreachable!(),
+                };
+                self.write_ymm(env, instr, 0, (apply(a_lo, b_lo), apply(a_hi, b_hi)))?;
+            }
+            M::Vpshufd => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                self.write_ymm(
+                    env,
+                    instr,
+                    0,
+                    (simd::pshufd(a_lo, imm), simd::pshufd(a_hi, imm)),
+                )?;
+            }
+            M::Vpalignr => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 1)?;
+                let (b_lo, b_hi) = self.read_ymm(env, instr, 2)?;
+                let imm = instr.immediate8();
+                self.write_ymm(
+                    env,
+                    instr,
+                    0,
+                    (
+                        simd::palignr(a_lo, b_lo, imm),
+                        simd::palignr(a_hi, b_hi, imm),
+                    ),
+                )?;
+            }
+            M::Vpsllw
+            | M::Vpsrlw
+            | M::Vpsraw
+            | M::Vpslld
+            | M::Vpsrld
+            | M::Vpsrad
+            | M::Vpsllq
+            | M::Vpsrlq => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 1)?;
+                let count = match instr.op_kind(2) {
+                    OpKind::Immediate8 => u64::from(instr.immediate8()),
+                    _ => self.read_xmm(env, instr, 2)? as u64,
+                };
+                let shift = |v: u128| match instr.mnemonic() {
+                    M::Vpsllw => simd::pshift_w(v, count, 0),
+                    M::Vpsrlw => simd::pshift_w(v, count, 1),
+                    M::Vpsraw => simd::pshift_w(v, count, 2),
+                    M::Vpslld => simd::pshift_d(v, count, 0),
+                    M::Vpsrld => simd::pshift_d(v, count, 1),
+                    M::Vpsrad => simd::pshift_d(v, count, 2),
+                    M::Vpsllq => simd::pshift_q(v, count, true),
+                    M::Vpsrlq => simd::pshift_q(v, count, false),
+                    _ => unreachable!(),
+                };
+                self.write_ymm(env, instr, 0, (shift(a_lo), shift(a_hi)))?;
+            }
+            M::Vpslldq | M::Vpsrldq => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let left = instr.mnemonic() == M::Vpslldq;
+                self.write_ymm(
+                    env,
+                    instr,
+                    0,
+                    (
+                        simd::pshift_dq(a_lo, imm, left),
+                        simd::pshift_dq(a_hi, imm, left),
+                    ),
+                )?;
+            }
+            M::Vpmovmskb => {
+                Self::ensure_vex(instr)?;
+                let (lo, hi) = self.read_ymm(env, instr, 1)?;
+                let mut mask = simd::pmovmskb(lo);
+                if Self::is_ymm_op(instr, 1) {
+                    mask |= simd::pmovmskb(hi) << 16;
+                }
+                self.write(env, instr, 0, u64::from(mask))?;
+            }
+            M::Vptest => {
+                Self::ensure_vex(instr)?;
+                let (a_lo, a_hi) = self.read_ymm(env, instr, 0)?;
+                let (b_lo, b_hi) = self.read_ymm(env, instr, 1)?;
+                let is_256 = Self::is_ymm_op(instr, 0);
+                let zf = (a_lo & b_lo) == 0 && (!is_256 || (a_hi & b_hi) == 0);
+                let cf = (!a_lo & b_lo) == 0 && (!is_256 || (!a_hi & b_hi) == 0);
+                self.flags &= !(OF | SF | AF | PF | ZF | CF);
+                self.set_flag(ZF, zf);
+                self.set_flag(CF, cf);
+            }
             M::Pxor
             | M::Xorps
             | M::Xorpd
@@ -923,14 +1427,27 @@ impl Cpu {
                         M::Xsavec | M::Xsavec64 | M::Xsaves | M::Xsaves64
                     );
                     let xcomp = if compact { (1u64 << 63) | bv } else { 0 };
-                    self.write_linear(env, base.wrapping_add(512), Width::B8, bv)?;
+                    let stored_bv = if compact {
+                        bv
+                    } else {
+                        let existing = self.read_linear(env, base.wrapping_add(512), Width::B8)?;
+                        existing | bv
+                    };
+                    self.write_linear(env, base.wrapping_add(512), Width::B8, stored_bv)?;
                     self.write_linear(env, base.wrapping_add(520), Width::B8, xcomp)?;
                     for off in (528..576u64).step_by(8) {
                         self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
                     }
                     if bv & (1 << 2) != 0 {
-                        for off in (576..832u64).step_by(8) {
-                            self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                        for (i, &hi) in self.ymm_hi.iter().enumerate() {
+                            let at = base.wrapping_add(576 + i as u64 * 16);
+                            self.write_linear(env, at, Width::B8, hi as u64)?;
+                            self.write_linear(
+                                env,
+                                at.wrapping_add(8),
+                                Width::B8,
+                                (hi >> 64) as u64,
+                            )?;
                         }
                     }
                 }
@@ -968,8 +1485,10 @@ impl Cpu {
                         self.mm = [0; 8];
                     }
                 }
-                if req_mask & 2 != 0 {
+                if req_mask & 0b110 != 0 {
                     self.mxcsr = self.read_linear(env, base.wrapping_add(0x18), Width::B4)? as u32;
+                }
+                if req_mask & 2 != 0 {
                     if xstate_bv & 2 != 0 {
                         for i in 0..16 {
                             let at = base.wrapping_add(0xa0 + i as u64 * 16);
@@ -979,6 +1498,18 @@ impl Cpu {
                         }
                     } else {
                         self.xmm = [0; 16];
+                    }
+                }
+                if req_mask & 4 != 0 {
+                    if xstate_bv & 4 != 0 {
+                        for i in 0..16 {
+                            let at = base.wrapping_add(576 + i as u64 * 16);
+                            let lo = self.read_linear(env, at, Width::B8)?;
+                            let hi = self.read_linear(env, at.wrapping_add(8), Width::B8)?;
+                            self.ymm_hi[i] = u128::from(lo) | (u128::from(hi) << 64);
+                        }
+                    } else {
+                        self.ymm_hi = [0; 16];
                     }
                 }
             }
@@ -1281,6 +1812,97 @@ impl Cpu {
                 self.flags &= !(CF | OF | SF | AF | PF);
                 self.set_flag(ZF, count == 0);
                 self.write(env, instr, 0, u64::from(count))?;
+            }
+            M::Shlx | M::Shrx | M::Sarx | M::Rorx => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let cnt = self.read(env, instr, 2)? as u32;
+                let shift = cnt & if w == Width::B8 { 63 } else { 31 };
+                let res = match (instr.mnemonic(), w) {
+                    (M::Shlx, Width::B8) => src.wrapping_shl(shift),
+                    (M::Shlx, _) => u64::from((src as u32).wrapping_shl(shift)),
+                    (M::Shrx, Width::B8) => src.wrapping_shr(shift),
+                    (M::Shrx, _) => u64::from((src as u32).wrapping_shr(shift)),
+                    (M::Sarx, Width::B8) => ((src as i64).wrapping_shr(shift)) as u64,
+                    (M::Sarx, _) => u64::from(((src as i32).wrapping_shr(shift)) as u32),
+                    (M::Rorx, Width::B8) => src.rotate_right(shift),
+                    (M::Rorx, _) => u64::from((src as u32).rotate_right(shift)),
+                    _ => unreachable!(),
+                };
+                self.write(env, instr, 0, res)?;
+            }
+            M::Andn => {
+                let w = self.width(instr, 0)?;
+                let a = self.read(env, instr, 1)?;
+                let b = self.read(env, instr, 2)?;
+                let res = (!a & b) & w.mask();
+                self.flags &= !(CF | OF);
+                self.set_flag(ZF, res == 0);
+                self.set_flag(SF, (res >> (w.bits() - 1)) & 1 != 0);
+                self.write(env, instr, 0, res)?;
+            }
+            M::Bextr => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let ctl = self.read(env, instr, 2)?;
+                let start = (ctl & 0xff) as u32;
+                let len = ((ctl >> 8) & 0xff) as u32;
+                let bits = w.bits();
+                let res = if start >= bits || len == 0 {
+                    0
+                } else {
+                    let shifted = src >> start;
+                    if len >= bits {
+                        shifted
+                    } else {
+                        shifted & ((1u64 << len) - 1)
+                    }
+                };
+                self.flags &= !(CF | OF);
+                self.set_flag(ZF, res == 0);
+                self.write(env, instr, 0, res)?;
+            }
+            M::Blsi | M::Blsmsk | M::Blsr => {
+                let w = self.width(instr, 0)?;
+                let s = self.read(env, instr, 1)? & w.mask();
+                let (res, cf) = match instr.mnemonic() {
+                    M::Blsi => (s.isolate_lowest_one() & w.mask(), s != 0),
+                    M::Blsmsk => ((s.wrapping_sub(1) ^ s) & w.mask(), s == 0),
+                    M::Blsr => ((s.wrapping_sub(1) & s) & w.mask(), s == 0),
+                    _ => unreachable!(),
+                };
+                self.flags &= !OF;
+                self.set_flag(CF, cf);
+                self.set_flag(ZF, res == 0);
+                self.set_flag(SF, (res >> (w.bits() - 1)) & 1 != 0);
+                self.write(env, instr, 0, res)?;
+            }
+            M::Bzhi => {
+                let w = self.width(instr, 0)?;
+                let s = self.read(env, instr, 1)? & w.mask();
+                let idx = (self.read(env, instr, 2)? & 0xff) as u32;
+                let bits = w.bits();
+                let res = if idx >= bits {
+                    s
+                } else {
+                    s & ((1u64 << idx) - 1)
+                };
+                self.flags &= !OF;
+                self.set_flag(CF, idx >= bits);
+                self.set_flag(ZF, res == 0);
+                self.set_flag(SF, (res >> (bits - 1)) & 1 != 0);
+                self.write(env, instr, 0, res)?;
+            }
+            M::Mulx => {
+                let w = self.width(instr, 0)?;
+                let a = self.reg(gpr::DX, w) & w.mask();
+                let b = self.read(env, instr, 2)? & w.mask();
+                let prod = u128::from(a) * u128::from(b);
+                let lo = (prod as u64) & w.mask();
+                let hi = ((prod >> w.bits()) as u64) & w.mask();
+                // SDM: if op0 == op1, high half wins; write low first.
+                self.write(env, instr, 1, lo)?;
+                self.write(env, instr, 0, hi)?;
             }
             M::Bswap => {
                 let w = self.width(instr, 0)?;

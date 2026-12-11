@@ -13,6 +13,7 @@
 mod alu;
 mod cpu;
 mod exec;
+mod simd;
 mod system;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};

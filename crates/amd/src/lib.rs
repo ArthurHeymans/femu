@@ -7,6 +7,7 @@
 pub mod apob;
 pub mod fch;
 pub mod gpio;
+pub mod iommu;
 pub mod phoenix;
 pub mod psp_boot;
 pub mod smn;

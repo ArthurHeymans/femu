@@ -176,6 +176,8 @@ pub struct Cpu {
     pub mm: [u64; 8],
     /// The XMM registers, also used by pre-RAM firmware as a register stack.
     pub xmm: [u128; 16],
+    /// Upper 128-bit halves of YMM0..YMM15 (bits 255:128) for AVX/AVX2.
+    pub ymm_hi: [u128; 16],
     /// x87 FPU control and status words (for POST FPU detection) and SSE MXCSR.
     pub fpu_cw: u16,
     pub fpu_sw: u16,
@@ -275,6 +277,7 @@ impl Cpu {
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
             mm: [0; 8],
             xmm: [0; 16],
+            ymm_hi: [0; 16],
             fpu_cw: 0x037f,
             fpu_sw: 0,
             mxcsr: 0x1f80,
