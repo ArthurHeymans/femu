@@ -70,7 +70,7 @@ pub struct HostBridge {
     #[reg(0xa0, reset = 0x0000_0007_fff0_0000)]
     pub tom: Reg<u64>,
     /// Top of Upper Usable DRAM (bits 34:20).
-    #[reg(0xa8, reset = 0x0000_0007_fff0_0000)]
+    #[reg(0xa8)]
     pub touud: Reg<u64>,
     /// Base of Data Stolen Memory (graphics), bits 31:20.
     #[reg(0xb0, reset = 0x0010_0000)]
@@ -166,6 +166,11 @@ impl HostBridge {
         let top = u64::from(self.bgsm.get()) & Self::MIB_MASK;
         (base != 0 && base < top).then_some((base, top))
     }
+
+    /// DEVEN.D2EN (bit 4): whether integrated graphics (`00:02.0`) is enabled.
+    fn igd_enabled(&self) -> bool {
+        self.deven.get() & (1 << 4) != 0
+    }
 }
 
 /// MCHBAR (32 KiB): DDR3 PHY, memory controller, power management and
@@ -239,19 +244,26 @@ impl Device for Mchbar {
     }
 }
 
-/// The PCH Reset Control register at port CF9h. Writing bit 2 resets the
-/// platform; bits 1 and 3 choose how hard, which makes no difference here.
+/// The PCH Reset Control register at port CF9h. A rising edge on RST_CPU
+/// (bit 2) triggers a reset: SYS_RST (bit 1) selects a platform reset,
+/// otherwise CPU INIT#.
 #[derive(Device, Default)]
 pub struct ResetControl {
     #[reg(0, mask = 0x0e, write = Self::written)]
     pub value: Reg<u8>,
-    requested: bool,
+    requested: Option<ResetKind>,
 }
 
 impl ResetControl {
-    fn written(&mut self, _old: u8) {
-        // RST_CPU (bit 2) is the trigger; the stored bits stay as written.
-        self.requested |= self.value.get() & 0x04 != 0;
+    fn written(&mut self, old: u8) {
+        let new = self.value.get();
+        if old & 0x04 == 0 && new & 0x04 != 0 {
+            self.requested = Some(if new & 0x02 != 0 {
+                ResetKind::Platform
+            } else {
+                ResetKind::CpuInit
+            });
+        }
     }
 }
 
@@ -336,6 +348,7 @@ impl SandyBridge {
             .dram
             .store(Mchbar::MAD_DIMM_CH0, Width::B4, u64::from(size / 256));
         self.host.tolud.set(size << 20);
+        self.host.touud.set(0);
         for reg in [
             &mut self.host.bdsm,
             &mut self.host.bgsm,
@@ -360,6 +373,11 @@ impl SandyBridge {
             MEI => Hit::new(&mut self.mei, register, label),
             // PEG ports are fused off on this processor.
             PEG => Hit::new(&mut self.ich.absent, register, format!("{label} (absent)")),
+            IGD if !self.host.igd_enabled() => Hit::new(
+                &mut self.ich.absent,
+                register,
+                format!("{label} (disabled)"),
+            ),
             // The IGD mirrors GGC at 50h.
             IGD if (0x50..0x52).contains(&register) => {
                 Hit::new(&mut self.host, register, label).rom()
@@ -370,7 +388,7 @@ impl SandyBridge {
 
     fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
         let dram = self.mchbar.dram_bytes();
-        let touud = self.host.touud_bytes();
+        let touud = self.host.touud_bytes().min(GIB4.saturating_add(dram));
         let tolud = self.host.tolud_bytes();
         // Size the backing store once for the whole map, so it is not
         // copied as the map grows.
@@ -393,6 +411,9 @@ impl SandyBridge {
     }
 
     fn igd_mmio_base(&self) -> Option<u64> {
+        if !self.host.igd_enabled() {
+            return None;
+        }
         let igd = self.ich.functions.get(&IGD)?;
         if igd.header.command.get() & 2 == 0 {
             return None;
@@ -441,8 +462,8 @@ impl Chipset for SandyBridge {
     }
 
     fn take_reset(&mut self) -> Option<ResetKind> {
-        if std::mem::take(&mut self.reset_control.requested) {
-            return Some(ResetKind::Platform);
+        if let Some(kind) = self.reset_control.requested.take() {
+            return Some(kind);
         }
         self.ich.take_reset()
     }
@@ -487,17 +508,18 @@ impl Chipset for SandyBridge {
         }
 
         let pciexbar = self.host.pciexbar.get();
-        let size = 0x1000_0000u64 >> (pciexbar >> 1 & 3);
-        let base = pciexbar & !(size - 1) & 0x7f_f000_0000;
-        if enabled(pciexbar)
-            && let Some(offset) = within(addr, base, size)
-        {
-            let bdf = Bdf::new(
-                (offset >> 20) as u8,
-                (offset >> 15 & 0x1f) as u8,
-                (offset >> 12 & 7) as u8,
-            );
-            return Some(self.config(bdf, offset & 0xfff));
+        let length = pciexbar >> 1 & 3;
+        if enabled(pciexbar) && length != 3 {
+            let size = 0x1000_0000u64 >> length;
+            let base = pciexbar & !(size - 1) & 0x7f_ffff_ffff;
+            if let Some(offset) = within(addr, base, size) {
+                let bdf = Bdf::new(
+                    (offset >> 20) as u8,
+                    (offset >> 15 & 0x1f) as u8,
+                    (offset >> 12 & 7) as u8,
+                );
+                return Some(self.config(bdf, offset & 0xfff));
+            }
         }
 
         if let Some(base) = self.igd_mmio_base()
@@ -510,9 +532,11 @@ impl Chipset for SandyBridge {
         {
             return Some(Hit::new(&mut self.mei_mmio, offset, "mei mmio"));
         }
-        // HPTC (RCBA 3404h) bit 7 enables the HPET at its default address.
-        if self.ich.rcba.read(0x3404, Width::B1) & 0x80 != 0
-            && let Some(offset) = within(addr, Hpet::BASE, Hpet::LEN)
+        // HPTC (RCBA 3404h): bit 7 enables the HPET; bits 1:0 select one of
+        // the four 4 KiB slots starting at 0xFED0_0000.
+        let hptc = self.ich.rcba.read(0x3404, Width::B1);
+        if hptc & 0x80 != 0
+            && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
         {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
         }
@@ -532,5 +556,102 @@ impl Chipset for SandyBridge {
             return Some(Hit::new(&mut self.reset_control, 0, "rst_cnt"));
         }
         self.ich.decode_port(port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(device: u16, class: u32) -> Identity {
+        Identity {
+            vendor: 0x8086,
+            device,
+            revision: 0,
+            class,
+            header_type: 0,
+        }
+    }
+
+    fn chipset() -> SandyBridge {
+        SandyBridge::new(
+            vec![0; 0x1000],
+            id(0x0104, 0x06_00_00),
+            id(0x1c4f, 0x06_01_00),
+            id(0x1c3a, 0x07_80_00),
+            [0; 128],
+            [(IGD, id(0x0126, 0x03_00_00))],
+            Clock::new(),
+        )
+    }
+
+    #[test]
+    fn direct_ram_does_not_decode_above_4g() {
+        let mut sb = chipset();
+        sb.enable_direct_ram(256);
+        let read = Access {
+            write: false,
+            fetch: false,
+            smm: false,
+        };
+        assert!(sb.memory(0x1000, read).is_some());
+        assert!(sb.memory(GIB4, read).is_none());
+        assert_eq!(sb.ich.ram.len(), 256 << 20);
+    }
+
+    #[test]
+    fn pciexbar_supports_64m_alignment_and_rejects_reserved() {
+        let mut sb = chipset();
+        let read = Access {
+            write: false,
+            fetch: false,
+            smm: false,
+        };
+        // 64 MiB window (bits 2:1 = 2) at 0xf400_0000 (not 256 MiB aligned).
+        sb.host.pciexbar.set(0xf400_0000 | 2 << 1 | 1);
+        let hit = sb.memory(0xf400_0000, read).expect("host bridge via ECAM");
+        assert_eq!(hit.device.read(hit.offset, Width::B2), 0x8086);
+
+        // Reserved length encoding 3 must not decode.
+        sb.host.pciexbar.set(0xf400_0000 | 3 << 1 | 1);
+        assert!(sb.memory(0xf400_0000, read).is_none());
+    }
+
+    #[test]
+    fn cf9_distinguishes_soft_and_platform_resets() {
+        let mut sb = chipset();
+        // Soft reset (SYS_RST=0, RST_CPU=1): CPU INIT#.
+        sb.reset_control.write(0, Width::B1, 0x04);
+        assert_eq!(sb.take_reset(), Some(ResetKind::CpuInit));
+        // Writing bit 2 again without a rising edge does not retrigger.
+        sb.reset_control.write(0, Width::B1, 0x06);
+        assert_eq!(sb.take_reset(), None);
+        // Clear bit 2, then rising edge with SYS_RST=1 -> Platform reset.
+        sb.reset_control.write(0, Width::B1, 0x02);
+        sb.reset_control.write(0, Width::B1, 0x06);
+        assert_eq!(sb.take_reset(), Some(ResetKind::Platform));
+    }
+
+    #[test]
+    fn hptc_selects_hpet_slot_and_deven_gates_igd() {
+        let mut sb = chipset();
+        let read = Access {
+            write: false,
+            fetch: false,
+            smm: false,
+        };
+        // HPTC enable + slot 2 -> 0xFED0_2000.
+        sb.ich.rcba.write(0x3404, Width::B1, 0x82);
+        assert!(sb.memory(Hpet::BASE, read).is_none());
+        let hit = sb.memory(Hpet::BASE + 0x2000, read).expect("hpet slot 2");
+        assert_eq!(hit.label, "hpet");
+
+        // Clearing DEVEN.D2EN hides IGD from config space.
+        let hit = sb.config(IGD, 0);
+        assert_eq!(hit.device.read(hit.offset, Width::B2), 0x8086);
+        let deven = sb.host.deven.get();
+        sb.host.deven.set(deven & !(1 << 4));
+        let hit = sb.config(IGD, 0);
+        assert_eq!(hit.device.read(hit.offset, Width::B2), 0xffff);
     }
 }

@@ -291,7 +291,9 @@ impl Dram {
                 self.store(alias, width, value);
                 channels.push(channel as usize);
             }
-        } else if let Some((channel, _)) = Self::channel_register(offset) {
+        } else if let Some((channel, _)) = Self::channel_register(offset)
+            && channel < CHANNELS
+        {
             channels.push(channel as usize);
         }
         if let Some((_, register)) = Self::channel_register(offset)
@@ -306,7 +308,7 @@ impl Dram {
     /// Runs the subsequences programmed on `channel` once, in order, and
     /// records what the PHY and the DRAM report.
     fn run_iosav(&mut self, channel: usize) {
-        let count = (self.channel_reg(channel, IOSAV_SEQ_CTL) >> 18 & 7) as usize + 1;
+        let count = (self.channel_reg(channel, IOSAV_SEQ_CTL) >> 18 & 3) as usize + 1;
         let mode = self.reg(GDCRTRAININGMOD);
         let training_rank = (mode >> 2 & 3) as usize;
         if mode & WRITE_LEVELING_MODE != 0 {
@@ -546,9 +548,9 @@ impl Dram {
             0x024 => "sc_roundt_lat",
             0x028 => "sc_io_latency",
             0x034..0x040 => "scrambling_seed",
-            0x040..0x060 => "iosav_bw_serror",
-            0x080..0x0a0 => "iosav_bw_mask",
-            0x140..0x160 => "iosav_bw_serror_c",
+            0x040..0x064 => "iosav_bw_serror",
+            0x080..0x0a4 => "iosav_bw_mask",
+            0x140..0x164 => "iosav_bw_serror_c",
             0x200..0x210 => "iosav_sp_cmd_addr",
             0x210..0x220 => "iosav_addr_update",
             0x220..0x230 => "iosav_sp_cmd_ctrl",
@@ -601,5 +603,59 @@ mod tests {
         let mut dram = Dram::new();
         assert_eq!(dram.read(0x428c, Width::B4) & 0x50, 0x50);
         assert_eq!(dram.read(0x468c, Width::B4) & 0x14, 0x10);
+    }
+
+    #[test]
+    fn reserved_channel_seq_ctl_does_not_panic() {
+        let mut dram = Dram::new();
+        dram.write(GDCRTRAININGMOD, Width::B4, WRITE_LEVELING_MODE);
+        // Channel 2 (0x4800..0x4bff) is reserved; writing IOSAV_SEQ_CTL must be a no-op.
+        dram.write(0x4a84, Width::B4, 1);
+    }
+
+    #[test]
+    fn write_leveling_samples_ck_edge() {
+        let mut dram = Dram::new();
+        let edge = dram.calibration.channels[0][0].lanes[0].tx_dqs;
+        dram.write(GDCRTRAININGMOD, Width::B4, WRITE_LEVELING_MODE);
+
+        // Just before the edge: CK is low (0); at the edge: CK is high (1).
+        let before = edge - 1;
+        let encode_tx = |dqs: i32| {
+            let fine = (dqs % QCLK_PI) as u64;
+            let coarse = (dqs / QCLK_PI) as u64;
+            fine << 8 | coarse << 15
+        };
+        dram.write(GDCRTX, Width::B4, encode_tx(before));
+        dram.write(0x4284, Width::B4, 1);
+        dram.write(GDCRTX, Width::B4, encode_tx(edge));
+        dram.write(0x4284, Width::B4, 1);
+
+        let res_lo = dram.read(GDCRTRAININGRESULT, Width::B4);
+        let res_hi = dram.read(GDCRTRAININGRESULT + 4, Width::B4);
+        let bits = res_lo | res_hi << 32;
+        assert_eq!(bits >> (before % QCLK_PI) & 1, 0);
+        assert_eq!(bits >> (edge % QCLK_PI) & 1, 1);
+    }
+
+    #[test]
+    fn mpr_read_reports_and_clears_sticky_errors() {
+        let mut dram = Dram::new();
+        // Enable MPR on channel 0 rank 0 via MRS MR3 (bank 3, bit 2 set).
+        dram.write(0x4200, Width::B4, 3 << 20 | 4);
+        dram.write(0x4220, Width::B4, IOSAV_MRS);
+        dram.write(0x4230, Width::B4, 0);
+        dram.write(0x4284, Width::B4, 1);
+
+        // Issue a read with uncalibrated timings -> all 9 lanes report errors.
+        dram.write(0x4200, Width::B4, 0);
+        dram.write(0x4220, Width::B4, IOSAV_RD);
+        dram.write(0x4230, Width::B4, SSQ_RD << 26);
+        dram.write(0x4284, Width::B4, 1);
+
+        assert_eq!(dram.read(0x4368, Width::B4), 0x1ff);
+        // Clear-on-read alias returns the sticky bits and clears them.
+        assert_eq!(dram.read(0x436c, Width::B4), 0x1ff);
+        assert_eq!(dram.read(0x4368, Width::B4), 0);
     }
 }

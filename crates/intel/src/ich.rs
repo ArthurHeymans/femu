@@ -1027,10 +1027,11 @@ impl IchSouthbridge {
         {
             return Some(Hit::new(&mut self.power_management, offset, "pm"));
         }
-        let gpiobase = u64::from(self.lpc.gpiobase.get() & 0xffc0);
+        let gpio_len = self.generation.gpio_len();
+        let gpiobase = u64::from(self.lpc.gpiobase.get()) & 0xffff & !(gpio_len - 1);
         if gpiobase != 0
             && self.lpc.gpio_cntl.get() & 0x10 != 0
-            && let Some(offset) = within(port64, gpiobase, self.generation.gpio_len())
+            && let Some(offset) = within(port64, gpiobase, gpio_len)
         {
             return Some(Hit::new(&mut self.gpio, offset, "gpio"));
         }

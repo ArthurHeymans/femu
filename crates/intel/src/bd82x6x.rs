@@ -117,6 +117,7 @@ impl Mei {
 /// The main counter runs at 14.31818 MHz from the machine clock while
 /// enabled. Comparators hold what firmware writes but do not interrupt.
 #[derive(Device)]
+#[device(reset = Self::reset_state)]
 pub struct Hpet {
     /// General capabilities: 69.841279 ns period, 8 timers, 64-bit, legacy
     /// replacement capable, Intel vendor ID.
@@ -170,6 +171,11 @@ impl Hpet {
 
     fn enabled(&self) -> bool {
         self.configuration.get() & 1 != 0
+    }
+
+    fn reset_state(&mut self) {
+        self.base = 0;
+        self.since = 0;
     }
 
     fn now(&self) -> u64 {
@@ -253,5 +259,7 @@ mod tests {
         hpet.write(0x10, Width::B4, 0);
         clock.advance(1_000_000);
         assert_eq!(hpet.read(0xf0, Width::B4), 14_318);
+        hpet.reset();
+        assert_eq!(hpet.read(0xf0, Width::B4), 0);
     }
 }

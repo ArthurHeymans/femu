@@ -30,7 +30,7 @@ const ADDRESS_BITS: u64 = 0xf_ffff_f000;
 
 /// Whether `index` is a register that decides where the cache holds data.
 pub fn is_range_register(index: u32) -> bool {
-    index == MTRR_DEF_TYPE || (0x200..0x210).contains(&index)
+    index == MTRR_DEF_TYPE || (0x200..0x214).contains(&index)
 }
 
 #[derive(Default)]
@@ -47,7 +47,7 @@ impl CacheAsRam {
     /// registers, and says whether that changed. What the cache holds stays.
     pub fn update(&mut self, cr0: u64, msr: impl Fn(u32) -> u64) -> bool {
         let on = cr0 & CR0_CD == 0 && msr(MTRR_DEF_TYPE) & MTRR_ENABLE != 0;
-        let ranges: Vec<_> = (0x200..0x210)
+        let ranges: Vec<_> = (0x200..0x214)
             .step_by(2)
             .map(|base| (msr(base), msr(base + 1)))
             .filter(|(base, mask)| on && mask & MASK_VALID != 0 && base & 0xff == WRITE_BACK)
