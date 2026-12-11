@@ -9,25 +9,118 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+/// AMD Zen SoC generation, selecting SMU/PSP/MPIO mailbox SMN addresses,
+/// CPUID identity, and EFS generation words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AmdSoc {
+    /// Family 19h Model 75h (Ryzen 7040/8040, FP8).
+    #[default]
+    Phoenix,
+    /// Family 19h Model A0h (EPYC 8004 Siena, SP6).
+    Siena,
+    /// Family 19h Model 11h (EPYC 9004 Genoa, SP5).
+    Genoa,
+    /// Family 1Ah Model 02h (EPYC 9005 Turin, SP5).
+    Turin,
+}
+
+impl AmdSoc {
+    /// THREAD_ENABLE on the single populated CCD in the synthetic APOB.
+    /// openSIL NbioBaseReg.h (RS) and SmuInitBrh.c (Brh).
+    const fn thread_enable(self) -> u32 {
+        match self {
+            Self::Phoenix => SMU_THREAD_ENABLE,
+            Self::Siena | Self::Genoa => 0x3008_1018,
+            Self::Turin => 0x203c_0020,
+        }
+    }
+
+    /// EFS generation word at `EFS + 0x24` for paired SP5 flash selection.
+    pub const fn efs_gen_word(self) -> Option<u32> {
+        match self {
+            Self::Phoenix => None,
+            Self::Siena | Self::Genoa => Some(0xffff_fffe),
+            Self::Turin => Some(0xffff_ffe3),
+        }
+    }
+
+    /// Human-readable SoC name for trace and event logs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Phoenix => "phoenix",
+            Self::Siena => "siena",
+            Self::Genoa => "genoa",
+            Self::Turin => "turin",
+        }
+    }
+
+    /// Primary SMU MP1 BIOS mailbox `(msg, resp, arg_base, msg_limit, version)`.
+    const fn smu_mailbox(self) -> (u32, u32, u32, u32, u32) {
+        match self {
+            Self::Phoenix => (
+                MP1_C2P_MSG,
+                MP1_C2P_RESP,
+                MP1_C2P_ARG_BASE,
+                SMU_PHX_MSG_COUNT,
+                SMU_PHX_VERSION,
+            ),
+            Self::Siena => (
+                MP1_C2P_MSG_RS,
+                MP1_C2P_RESP_RS,
+                MP1_C2P_ARG_BASE_SERVER,
+                0x51, // Siena SMU rejects IDs >= 0x51
+                0x0047_6400,
+            ),
+            Self::Genoa => (
+                MP1_C2P_MSG_RS,
+                MP1_C2P_RESP_RS,
+                MP1_C2P_ARG_BASE_SERVER,
+                0x60,
+                0x0047_6400,
+            ),
+            Self::Turin => (
+                MP1_C2P_MSG_BRH,
+                MP1_C2P_RESP_BRH,
+                MP1_C2P_ARG_BASE_SERVER,
+                0x60,
+                0x0058_3200,
+            ),
+        }
+    }
+}
+
 /// PSP fTPM / TEE mailbox command trigger (`MP0_C2PMSG_7`).
 const MP0_FTPM_CMD: u32 = 0x0381_051c;
 
-/// PSP / MP0 C2P mailbox command/status register (`MP0_C2PMSG_28`).
+/// PSP / MP0 C2P mailbox command/status register (`MP0_C2PMSG_28`, Phoenix/Genoa/Siena).
 const MP0_C2P_CMD: u32 = 0x0381_0570;
 /// PSP / MP0 C2P mailbox buffer address low (`MP0_C2PMSG_29`).
 const MP0_C2P_BUF_LO: u32 = 0x0381_0574;
 /// PSP / MP0 C2P mailbox buffer address high (`MP0_C2PMSG_30`).
 const MP0_C2P_BUF_HI: u32 = 0x0381_0578;
+/// PSP / MP0 RAS/EINJ mailbox (`MP0_C2PMSG_31`).
+const MP0_C2P_RAS: u32 = 0x0381_057c;
+
+/// Turin (BRH) PSP / MP0 C2P mailbox registers (`MP0_C2PMSG_28..31` in second C2P block).
+const MP0_C2P_CMD_BRH: u32 = 0x0381_0970;
+const MP0_C2P_BUF_LO_BRH: u32 = 0x0381_0974;
+const MP0_C2P_BUF_HI_BRH: u32 = 0x0381_0978;
+const MP0_C2P_RAS_BRH: u32 = 0x0381_097c;
 
 /// PSP / MP0 C2P ready bit.
 pub const C2P_READY: u32 = 1 << 31;
 
-/// Phoenix MP1 (SMU v13) BIOS mailbox registers (`openSIL SmuPhx`).
+/// Phoenix MP1 (SMU v13 client) BIOS mailbox registers (`openSIL SmuPhx`).
 const MP1_C2P_MSG: u32 = 0x03b1_0528;
 const MP1_C2P_RESP: u32 = 0x03b1_0578;
 const MP1_C2P_ARG_BASE: u32 = 0x03b1_0998;
-const MP1_C2P_MSG_ALT: u32 = 0x03b1_0530;
-const MP1_C2P_RESP_ALT: u32 = 0x03b1_057c;
+/// Genoa / Siena MP1 (SMU v13 server / RS) BIOS mailbox registers.
+const MP1_C2P_MSG_RS: u32 = 0x03b1_0530;
+const MP1_C2P_RESP_RS: u32 = 0x03b1_057c;
+const MP1_C2P_ARG_BASE_SERVER: u32 = 0x03b1_09c4;
+/// Turin MP1 (SMU BRH) BIOS mailbox registers.
+const MP1_C2P_MSG_BRH: u32 = 0x03b1_0930;
+const MP1_C2P_RESP_BRH: u32 = 0x03b1_097c;
 
 /// SMU v13 response codes.
 const SMU_RESP_OK: u32 = 1;
@@ -37,11 +130,13 @@ const SMU_PHX_MSG_COUNT: u32 = 0x69;
 /// Synthetic Phoenix SMU firmware version (`76.71.0`).
 const SMU_PHX_VERSION: u32 = 0x004c_4700;
 
-/// Phoenix MPIO C2P mailbox command/status, arguments, and doorbell registers.
+/// Phoenix / Genoa / Siena MPIO C2P mailbox command/status, arguments, and doorbell registers.
 const MPIO_C2P_CMD: u32 = 0x0c91_09c8;
 /// MPIO argument registers (`0x0c91_09cc + 4 * n`, n = 0..6).
 const MPIO_ARG: u32 = 0x0c91_09cc;
 const MPIO_C2P_DOORBELL: u32 = 0x0c91_0554;
+/// Turin (BRH) MPIO C2P doorbell register.
+const MPIO_C2P_DOORBELL_BRH: u32 = 0x0c91_0954;
 const MPIO_READY_OK: u32 = 0x8000_0001;
 
 /// SMU thread enable / topology configuration registers (Zen 4 CCX/SMU).
@@ -76,34 +171,132 @@ pub struct MpioTransferAsk {
     pub count: u32,
 }
 
-/// Human-readable name for a Phoenix SMU v13 BIOS mailbox message ID
-/// (openSIL `SmuPhx` / `SMC_Message_*`).
+/// Human-readable name for an AMD SMU BIOS mailbox message ID.
 pub fn smu_msg_name(msg: u32) -> &'static str {
-    match msg {
-        0x01 => "TestMessage",
-        0x02 => "GetSmuVersion",
-        0x04 => "GetName",
-        0x05 => "SetBiosDramAddrLow",
-        0x06 => "SetBiosDramAddrHigh",
-        0x2b => "UsbInit",
-        0x2c => "UsbConfigUpdate",
-        _ => "Unknown",
+    smu_msg_name_for(AmdSoc::Phoenix, msg)
+}
+
+/// Human-readable name for a SoC-specific SMU BIOS mailbox message ID.
+pub fn smu_msg_name_for(soc: AmdSoc, msg: u32) -> &'static str {
+    match soc {
+        AmdSoc::Phoenix => match msg {
+            0x01 => "TestMessage",
+            0x02 => "GetSmuVersion",
+            0x04 => "GetName",
+            0x05 => "SetBiosDramAddrLow",
+            0x06 => "SetBiosDramAddrHigh",
+            0x2b => "UsbInit",
+            0x2c => "UsbConfigUpdate",
+            _ => "Unknown",
+        },
+        AmdSoc::Siena | AmdSoc::Genoa | AmdSoc::Turin => match msg {
+            0x01 => "TestMessage",
+            0x02 => "GetSmuVersion",
+            0x03 => "EnableSmuFeatures",
+            0x04 => "DisableSmuFeatures",
+            // openSIL SmuDefs.h (RS) and SmuInitBrh.c (Turin). Leave
+            // reserved IDs unnamed rather than borrowing client opcodes.
+            0x05 => "SetBiosDramAddr",
+            0x06 => "SetToolsDramAddr",
+            0x0a => "UsbInit",
+            0x0d => "GetNameString",
+            0x10 => "TransferBiosIfTableToSmu",
+            0x13 => "UsbConfigUpdate",
+            0x41 if soc == AmdSoc::Turin => "EnableHsmpInterrupts",
+            0x42 => "SetSyncFloodToApml",
+            _ if soc != AmdSoc::Turin => match msg {
+                0x07 => "SetDebugDramAddr",
+                0x08 => "DxioTestMessage",
+                0x09 => "ReadCoreCacWeightRegister",
+                0x0b => "SleepEntry",
+                0x0c => "DcBtc",
+                0x0e => "GetClusterOnDieMode",
+                0x0f => "GetPerSrcBistPF",
+                0x12 => "TransferPcieHotPlugConfigTableToSmu",
+                0x14 => "UsbS3Entry",
+                0x15 => "UsbS3Exit",
+                0x16 => "SetCPPCTableAddr",
+                0x17 => "GetCPPCSupportedRegisters",
+                0x37 => "FllBootTimeCalibration",
+                0x39 => "GetCPPCNominalFrequency",
+                0x3a => "GetCPPCLowestFrequency",
+                0x3b => "SetResetCpuOnSyncFlood",
+                _ => "Unknown",
+            },
+            _ => "Unknown",
+        },
     }
 }
 
-/// Human-readable name for a Phoenix MPIO mailbox command ID.
+/// Human-readable name for an AMD BIOS-to-PSP C2P mailbox command ID.
+pub fn psp_cmd_name(cmd: u8) -> &'static str {
+    match cmd {
+        0x01 => "DRAM_INFO",
+        0x02 => "SMM_INFO",
+        0x03 => "SX_INFO",
+        0x04 => "RSM_INFO",
+        0x05 => "FTPM_QUERY",
+        0x06 => "BOOT_DONE",
+        0x07 => "CLEAR_S3_STS",
+        0x08 => "S3_DATA_INFO",
+        0x09 => "NOP",
+        0x14 => "HSTI_QUERY",
+        0x19 => "SET_RPMC_ADDRESS",
+        0x1b => "LOCK_DF_REG",
+        0x1c => "CLR_S3_STS_ALT",
+        0x22 => "SET_PSP_RPMM",
+        0x25 => "SEND_BOOT_CONFIG",
+        0x27 => "PSP_CAPS_QUERY",
+        0x28 => "BOOT_TIME_SVC",
+        0x29 => "GET_VERSION",
+        0x2f => "LATE_SPL_FUSE",
+        0x33 => "ROM_ARMOR1_ENFORCE",
+        0x36 => "GET_BOOTPARTITION",
+        0x37 => "SET_BOOTPARTITION",
+        0x38 => "GET_HSTI_STATE",
+        0x40 => "SET_SPL_FUSE",
+        0x41 => "RAS_EINJ",
+        0x44 => "GET_APOB_INFO",
+        0x4a => "PSB_DISABLE",
+        0x50 => "ARMOR_ENTER_SMM_MODE",
+        0x51 => "ARMOR_SPI_TRANSACTION",
+        0x52 => "ARMOR_SWITCH_CS_MODE",
+        0x53 => "ARMOR_ENFORCE_LOCK",
+        0x62 => "DISABLE_DRTM_CAPABILITY",
+        0x6c => "SMM_LOCK",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Human-readable name for an AMD MPIO mailbox command ID.
 pub fn mpio_cmd_name(cmd: u32) -> &'static str {
     match cmd {
-        0x01 => "GET_FIRMWARE_VERSION",
-        0x02 => "GET_STATUS",
+        // openSIL MpioInitLib.h, FW3 message list.
+        0x00 => "GET_FIRMWARE_VERSION",
+        0x01 => "GET_STATUS",
+        0x02 => "SET_GLOBAL_CONFIG",
         0x03 => "GET_ASK",
         0x04 => "SETUP_LINK",
-        0x05 => "EXEC_PIPELINE",
+        0x05 => "ENABLE_CG",
+        0x06 => "RECOVER_ASK",
         0x07 => "TRANSFER_ASK",
         0x08 => "TRANSFER_EXT_ATTR",
-        0x0a => "POLL_AND_WAIT",
-        0x0c => "SET_PORT_PARAM",
-        0x13 => "SET_GLOBAL_CONFIG",
+        0x09 => "PCIE_SPEED_CHANGE",
+        0x0a => "PCIE_INITIALIZE_ESM",
+        0x0b => "PCIE_RESET_CONTROLLER",
+        0x0c => "PCIE_WRITE_STRAP",
+        0x0d => "CXL_INITIALIZE",
+        0x0e => "GET_DELI_INFO",
+        0x10 => "I2C_ENUMERATE",
+        0x11 => "I2C_DEVICE",
+        0x13 => "HOTPLUG_CONFIG_TABLE_SET",
+        0x14 => "HOTPLUG_ENABLE",
+        0x15 => "HOTPLUG_DISABLE",
+        0x16 => "HOTPLUG_I2C_SWITCH_ADDR_SET",
+        0x22 => "UPDATE_LINK",
+        0x26 => "PCIE_PROXY_WRITE",
+        0x2a => "UBM_PERST_RELEASE",
+        0x2c => "CNLI_INITIALIZE",
         _ => "Unknown",
     }
 }
@@ -121,6 +314,7 @@ pub fn mpio_phase_name(phase: u32) -> &'static str {
 
 /// State of the SMN register fabric for one die.
 pub struct Smn {
+    soc: AmdSoc,
     regs: BTreeMap<u32, u32>,
     /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
     flash: Rc<RefCell<Vec<u8>>>,
@@ -130,15 +324,19 @@ pub struct Smn {
     pub psp_buf_hi: u32,
     /// Pending PSP C2P command that requires DRAM/flash access in `Phoenix::tick`.
     pub pending_psp_cmd: Option<(u8, u64)>,
-    /// SMU MP1 mailbox response registers.
+    /// SMU MP1 mailbox response registers (client `0x03b1_0578`, RS `0x03b1_057c`, BRH `0x03b1_097c`).
     pub smu_resp: u32,
     pub smu_resp_alt: u32,
+    pub smu_resp_brh: u32,
     /// MPIO C2P mailbox response register.
     pub mpio_resp: u32,
     /// What the MPIO firmware model keeps between requests: the ASK count
     /// of the last TRANSFER_ASK and the phase of the last SETUP_LINK.
     mpio_asks: u32,
     mpio_phase: u32,
+    /// Firmware-programmed strap values by (core instance, strap index).
+    /// PCI capability exposure is not yet derived from these values.
+    mpio_straps: BTreeMap<(u16, u16), u32>,
     /// A TRANSFER_ASK waiting for the chipset to inspect and trace the ASK buffer.
     mpio_transfer_ask: Option<MpioTransferAsk>,
     /// A GET_ASK waiting for [`Smn::take_mpio_get_ask`]: the ASK buffer.
@@ -155,13 +353,24 @@ pub struct Smn {
 
 impl Smn {
     pub fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
-        Self::with_cores(flash, 1)
+        Self::with_soc(flash, 1, AmdSoc::Phoenix)
     }
 
     pub fn with_cores(flash: Rc<RefCell<Vec<u8>>>, cores: usize) -> Self {
+        Self::with_soc(flash, cores, AmdSoc::Phoenix)
+    }
+
+    pub fn with_soc(flash: Rc<RefCell<Vec<u8>>>, cores: usize, soc: AmdSoc) -> Self {
         let mut regs = BTreeMap::new();
         // MP0_C2PMSG_37 / PSP feature flags: report normal boot (not recovery).
         regs.insert(0x0381_0594, 0);
+        regs.insert(0x0381_0994, 0);
+        // RS (Siena/Genoa) SMU fuse: CCD_PRESENT[9:0] = SMN[0x5d3b8] >> 22 (bit 22 = CCD 0),
+        // CCD_PRESENT[11:10] = SMN[0x5d3bc] & 3, CCD_DISABLE = SMN[0x5d3bc] >> 2.
+        if matches!(soc, AmdSoc::Siena | AmdSoc::Genoa) {
+            regs.insert(0x0005_d3b8, 1 << 22);
+            regs.insert(0x0005_d3bc, 0x0000_0000);
+        }
         // SMU::THREAD_CONFIG (0x0005_a81c):
         //   bits 3:0 = cores_per_complex - 1, bits 7:4 = complexes - 1 (0), bit 8 = NOT_SMT (1).
         let core_count = (cores.clamp(1, 8) - 1) as u32;
@@ -172,6 +381,7 @@ impl Smn {
         regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
         regs.insert(NBIO_BR_INT_ROUTING_BASE + 16 * 4, 0x0000_0023);
         Self {
+            soc,
             regs,
             flash,
             psp_cmd: C2P_READY,
@@ -180,9 +390,11 @@ impl Smn {
             pending_psp_cmd: None,
             smu_resp: SMU_RESP_OK,
             smu_resp_alt: SMU_RESP_OK,
+            smu_resp_brh: SMU_RESP_OK,
             mpio_resp: MPIO_READY_OK,
             mpio_asks: 0,
             mpio_phase: 0,
+            mpio_straps: BTreeMap::new(),
             mpio_transfer_ask: None,
             mpio_get_ask: None,
             pending_nbio_ioapic_id: None,
@@ -190,6 +402,10 @@ impl Smn {
             pending_released_cores: 0,
             trace_events: Vec::new(),
         }
+    }
+
+    pub fn soc(&self) -> AmdSoc {
+        self.soc
     }
 
     pub fn push_trace(&mut self, event: String) {
@@ -200,17 +416,17 @@ impl Smn {
         std::mem::take(&mut self.trace_events)
     }
 
-    fn smu_args(&self) -> [u32; 6] {
+    fn smu_args_at(&self, arg_base: u32) -> [u32; 6] {
         std::array::from_fn(|i| {
             self.regs
-                .get(&(MP1_C2P_ARG_BASE + (i as u32) * 4))
+                .get(&(arg_base + (i as u32) * 4))
                 .copied()
                 .unwrap_or(0)
         })
     }
 
-    fn set_smu_arg(&mut self, index: u32, value: u32) {
-        self.regs.insert(MP1_C2P_ARG_BASE + index * 4, value);
+    fn set_smu_arg_at(&mut self, arg_base: u32, index: u32, value: u32) {
+        self.regs.insert(arg_base + index * 4, value);
     }
 
     fn mpio_args(&self) -> [u32; 6] {
@@ -222,43 +438,80 @@ impl Smn {
         })
     }
 
-    fn handle_smu_msg(&mut self, msg: u32, alt: bool) {
-        let prev_resp = if alt {
-            self.smu_resp_alt
-        } else {
-            self.smu_resp
+    fn handle_smu_msg(&mut self, msg: u32, channel: u8) {
+        // channel: 0 = Phoenix primary (0x03b1_0528), 1 = RS/server (0x03b1_0530), 2 = BRH/Turin (0x03b1_0930)
+        let (_, _, primary_args, msg_limit, version) = self.soc.smu_mailbox();
+        let arg_base = match channel {
+            0 => MP1_C2P_ARG_BASE,
+            1 => {
+                if self.soc == AmdSoc::Phoenix {
+                    MP1_C2P_ARG_BASE
+                } else {
+                    MP1_C2P_ARG_BASE_SERVER
+                }
+            }
+            _ => MP1_C2P_ARG_BASE_SERVER,
         };
-        let args = self.smu_args();
-        let (resp, out0) = if !alt && msg >= SMU_PHX_MSG_COUNT {
+        let prev_resp = match channel {
+            0 => self.smu_resp,
+            1 => self.smu_resp_alt,
+            _ => self.smu_resp_brh,
+        };
+        let args = self.smu_args_at(arg_base);
+        let enforce_limit = matches!(
+            (self.soc, channel),
+            (AmdSoc::Phoenix, 0) | (AmdSoc::Siena | AmdSoc::Genoa, 1) | (AmdSoc::Turin, 2)
+        );
+        let (resp, out0) = if enforce_limit && msg >= msg_limit {
             (SMU_RESP_UNKNOWN_CMD, args[0])
         } else {
             match msg {
                 0x01 => {
                     // TestMessage: real SMU increments arg0 by 1.
                     let next = args[0].wrapping_add(1);
-                    self.set_smu_arg(0, next);
+                    self.set_smu_arg_at(arg_base, 0, next);
                     (SMU_RESP_OK, next)
                 }
                 0x02 => {
-                    // GetSmuVersion: return synthetic Phoenix SMU version in arg0.
-                    self.set_smu_arg(0, SMU_PHX_VERSION);
-                    (SMU_RESP_OK, SMU_PHX_VERSION)
+                    // GetSmuVersion: return synthetic SMU version in arg0.
+                    self.set_smu_arg_at(arg_base, 0, version);
+                    (SMU_RESP_OK, version)
                 }
-                _ => (SMU_RESP_OK, args[0]),
+                0x0d if enforce_limit && self.soc != AmdSoc::Phoenix => {
+                    let brand = crate::phoenix::epyc_brand(self.soc);
+                    match brand.as_flattened().get(args[0] as usize) {
+                        Some(&word) => {
+                            self.set_smu_arg_at(arg_base, 0, word);
+                            (SMU_RESP_OK, word)
+                        }
+                        None => (SMU_RESP_UNKNOWN_CMD, args[0]),
+                    }
+                }
+                _ => {
+                    // Mirror primary args if different.
+                    let _ = primary_args;
+                    (SMU_RESP_OK, args[0])
+                }
             }
         };
-        if alt {
-            self.smu_resp_alt = resp;
-        } else {
-            self.smu_resp = resp;
+        match channel {
+            0 => self.smu_resp = resp,
+            1 => self.smu_resp_alt = resp,
+            _ => self.smu_resp_brh = resp,
         }
         let warn = if prev_resp != 0 {
             " [warn: resp not cleared]"
         } else {
             ""
         };
-        let chan = if alt { "SMU(alt)" } else { "SMU" };
-        let name = smu_msg_name(msg);
+        let chan = match (self.soc, channel) {
+            (AmdSoc::Phoenix, 0) => "SMU",
+            (AmdSoc::Phoenix, 1) => "SMU(alt)",
+            (_, 1) => "SMU(RS)",
+            (_, 2) => "SMU(BRH)",
+            _ => "SMU",
+        };
+        let name = smu_msg_name_for(self.soc, msg);
         self.trace_events.push(format!(
             "{chan} msg={msg:#04x}({name}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}] => resp={resp:#x} arg0={out0:#x}{warn}",
             args[0], args[1], args[2], args[3], args[4], args[5]
@@ -287,13 +540,15 @@ impl Smn {
             }
         }
         match aligned {
-            MP0_C2P_CMD => self.psp_cmd,
-            MP0_C2P_BUF_LO => self.psp_buf_lo,
-            MP0_C2P_BUF_HI => self.psp_buf_hi,
+            MP0_C2P_CMD | MP0_C2P_CMD_BRH => self.psp_cmd,
+            MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo,
+            MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi,
+            MP0_C2P_RAS | MP0_C2P_RAS_BRH => C2P_READY,
             MP1_C2P_RESP => self.smu_resp,
-            MP1_C2P_RESP_ALT => self.smu_resp_alt,
+            MP1_C2P_RESP_RS => self.smu_resp_alt,
+            MP1_C2P_RESP_BRH => self.smu_resp_brh,
             MPIO_C2P_CMD => self.mpio_resp,
-            SMU_THREAD_ENABLE => self.thread_enable,
+            addr if addr == self.soc.thread_enable() => self.thread_enable,
             _ => self.regs.get(&aligned).copied().unwrap_or(0),
         }
     }
@@ -308,7 +563,7 @@ impl Smn {
                 }
                 self.regs.insert(aligned, 0);
             }
-            MP0_C2P_CMD => {
+            MP0_C2P_CMD | MP0_C2P_CMD_BRH => {
                 let cmd = ((value >> 16) & 0xff) as u8;
                 let buf = u64::from(self.psp_buf_lo) | (u64::from(self.psp_buf_hi) << 32);
                 if cmd != 0 {
@@ -320,18 +575,33 @@ impl Smn {
                     self.psp_cmd = C2P_READY;
                 }
             }
-            MP0_C2P_BUF_LO => self.psp_buf_lo = value,
-            MP0_C2P_BUF_HI => self.psp_buf_hi = value,
+            MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo = value,
+            MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi = value,
+            MP0_C2P_RAS | MP0_C2P_RAS_BRH => {
+                self.trace_events
+                    .push(format!("PSP RAS/EINJ mailbox write={value:#x}"));
+                self.regs.insert(aligned, C2P_READY);
+            }
+            // AMD FCH SATA AHCI Enclosure Management Control (`EM_CTL` at 0x03x0_1020):
+            // bit 8 (TM, Transmit Message) is self-clearing once the SGPIO frame is sent.
+            a if (a & 0xff0f_ffff) == 0x0300_1020 => {
+                self.regs.insert(aligned, value & !(1 << 8));
+            }
             MP1_C2P_MSG => {
                 self.regs.insert(aligned, value);
-                self.handle_smu_msg(value, false);
+                self.handle_smu_msg(value, 0);
             }
             MP1_C2P_RESP => self.smu_resp = value,
-            MP1_C2P_MSG_ALT => {
+            MP1_C2P_MSG_RS => {
                 self.regs.insert(aligned, value);
-                self.handle_smu_msg(value, true);
+                self.handle_smu_msg(value, 1);
             }
-            MP1_C2P_RESP_ALT => self.smu_resp_alt = value,
+            MP1_C2P_RESP_RS => self.smu_resp_alt = value,
+            MP1_C2P_MSG_BRH => {
+                self.regs.insert(aligned, value);
+                self.handle_smu_msg(value, 2);
+            }
+            MP1_C2P_RESP_BRH => self.smu_resp_brh = value,
             MPIO_C2P_CMD => {
                 let cmd = (value >> 8) & 0xff;
                 let args = self.mpio_args();
@@ -368,6 +638,41 @@ impl Smn {
                             mpio_phase_name(self.mpio_phase)
                         ));
                     }
+                    0x0c => {
+                        let core = (args[0] >> 16) as u16;
+                        let index = args[0] as u16;
+                        self.mpio_straps.insert((core, index), args[1]);
+                        self.trace_events.push(format!(
+                            "MPIO cmd={cmd:#04x}({name}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}] core={core} index={index:#x} phase={:#x}",
+                            args[0], args[1], args[2], args[3], args[4], args[5], self.mpio_phase
+                        ));
+                    }
+                    // I2C_DEVICE (UBM DFC query): report 0 DFCs for the requested HFC index.
+                    0x11 => {
+                        let hfc = args[0] & 0xff;
+                        self.regs.insert(MPIO_ARG + 4, hfc);
+                        self.trace_events.push(format!(
+                            "MPIO cmd={cmd:#04x}({name}) hfc={hfc} dfc={} => count=0",
+                            args[1]
+                        ));
+                    }
+                    // PCIE_PROXY (0x26): SMN read (mask==0) or RMW write (mask!=0) on behalf of host.
+                    0x26 => {
+                        let target = args[0];
+                        let mask = args[1];
+                        let val = args[2];
+                        let cur = self.read(target);
+                        if mask == 0 {
+                            self.regs.insert(MPIO_ARG, cur);
+                        } else {
+                            let next = (cur & !mask) | (val & mask);
+                            self.write(target, next);
+                            self.regs.insert(MPIO_ARG, next);
+                        }
+                        self.trace_events.push(format!(
+                            "MPIO cmd={cmd:#04x}({name}) addr={target:#x} mask={mask:#x} val={val:#x}"
+                        ));
+                    }
                     _ => {
                         self.trace_events.push(format!(
                             "MPIO cmd={cmd:#04x}({name}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
@@ -386,21 +691,24 @@ impl Smn {
                 }
                 self.regs.insert(aligned, value);
             }
-            MPIO_C2P_DOORBELL => {
+            MPIO_C2P_DOORBELL | MPIO_C2P_DOORBELL_BRH => {
                 if self.mpio_get_ask.is_none() {
                     self.mpio_resp = MPIO_READY_OK;
                 }
             }
-            SMU_THREAD_ENABLE => {
-                // Donor contract: low 16 bits are the thread enable field; upper 16 bits preserved.
-                let low16 = value & 0xffff;
-                let newly_enabled = low16 & !(self.thread_enable & 0xffff);
-                self.thread_enable =
-                    (self.thread_enable & !0xffff) | (self.thread_enable & 0xffff) | low16;
+            addr if addr == self.soc.thread_enable() => {
+                // Phoenix has a 16-bit field. The server CCD has a full word.
+                let enabled = if self.soc == AmdSoc::Phoenix {
+                    value & 0xffff
+                } else {
+                    value
+                };
+                let newly_enabled = enabled & !self.thread_enable;
+                self.thread_enable |= enabled;
                 if newly_enabled != 0 {
                     self.pending_released_cores |= newly_enabled;
                     self.trace_events.push(format!(
-                        "SMN THREAD_ENABLE <= {low16:#x} (released={newly_enabled:#x})"
+                        "SMN THREAD_ENABLE <= {enabled:#x} (released={newly_enabled:#x})"
                     ));
                 }
             }
@@ -457,7 +765,7 @@ impl Smn {
         }
     }
 
-    /// Consumes newly enabled AP thread bits from `SMU::THREAD_ENABLE` (`0x0005_a818`).
+    /// Consumes newly enabled AP thread bits from the populated CCD.
     pub fn take_released_cores(&mut self) -> u64 {
         u64::from(std::mem::take(&mut self.pending_released_cores))
     }
@@ -472,6 +780,25 @@ impl Smn {
             .copied()
             .unwrap_or(0);
         (lo & 1 != 0).then(|| u64::from(hi) << 32 | u64::from(lo & 0xffff_ff00))
+    }
+
+    /// Returns `(bar_base, id_reg_val)` for NBIO root bridge `rb` (`0..8`) on multi-RB SoCs.
+    pub fn nbio_ioapic_for_rb(&self, rb: u8) -> Option<(u64, u32)> {
+        if rb >= 8 {
+            return None;
+        }
+        let bar_lo_addr =
+            (if rb < 4 { 0x13b1_02f0 } else { 0x1d41_02f0 }) + u32::from(rb & 3) * 0x10_0000;
+        let id_addr =
+            (if rb < 4 { 0x0280_1000 } else { 0x1d00_1000 }) + u32::from(rb & 3) * 0x10_0000;
+        let lo = self.regs.get(&bar_lo_addr).copied().unwrap_or(0);
+        if lo & 1 == 0 {
+            return None;
+        }
+        let hi = self.regs.get(&(bar_lo_addr + 4)).copied().unwrap_or(0);
+        let base = u64::from(hi) << 32 | u64::from(lo & 0xffff_ff00);
+        let id = self.regs.get(&id_addr).copied().unwrap_or(0);
+        Some((base, id))
     }
 
     /// Resolves the NBIO IOAPIC input pin (`0..24`) for a PCI INTx pin (`0=INTA..3=INTD`)
@@ -561,5 +888,75 @@ mod tests {
         assert_eq!(smn.read(SMU_THREAD_ENABLE), 0x0007);
         assert_eq!(smn.take_released_cores(), 0x0006);
         assert_eq!(smn.take_released_cores(), 0);
+    }
+
+    #[test]
+    fn server_ap_release_uses_ccd_zero_not_the_phoenix_register() {
+        for (soc, addr) in [
+            (AmdSoc::Siena, 0x3008_1018),
+            (AmdSoc::Genoa, 0x3008_1018),
+            (AmdSoc::Turin, 0x203c_0020),
+        ] {
+            let mut smn = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 2, soc);
+            smn.write(SMU_THREAD_ENABLE, 3);
+            assert_eq!(smn.take_released_cores(), 0);
+            assert_eq!(smn.read(addr), 1);
+            smn.write(addr, 3);
+            assert_eq!(smn.take_released_cores(), 2);
+            smn.write(addr, 3);
+            assert_eq!(smn.take_released_cores(), 0);
+        }
+    }
+
+    #[test]
+    fn siena_and_turin_mailboxes_use_generation_specific_addresses() {
+        // Siena: SMU RS (0x03b1_0530/057c/09c4) with ID limit 0x51.
+        let mut siena = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 1, AmdSoc::Siena);
+        siena.write(MP1_C2P_RESP_RS, 0);
+        siena.write(MP1_C2P_ARG_BASE_SERVER, 0x10);
+        siena.write(MP1_C2P_MSG_RS, 0x01);
+        assert_eq!(siena.read(MP1_C2P_RESP_RS), SMU_RESP_OK);
+        assert_eq!(siena.read(MP1_C2P_ARG_BASE_SERVER), 0x11);
+        siena.write(MP1_C2P_RESP_RS, 0);
+        siena.write(MP1_C2P_MSG_RS, 0x51);
+        assert_eq!(siena.read(MP1_C2P_RESP_RS), SMU_RESP_UNKNOWN_CMD);
+
+        // Turin: SMU BRH (0x03b1_0930/097c/09c4), PSP BRH (0x0381_0970), MPIO doorbell (0x0c91_0954).
+        let mut turin = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 1, AmdSoc::Turin);
+        turin.write(MP1_C2P_RESP_BRH, 0);
+        turin.write(MP1_C2P_MSG_BRH, 0x02);
+        assert_eq!(turin.read(MP1_C2P_RESP_BRH), SMU_RESP_OK);
+        assert_eq!(turin.read(MP1_C2P_ARG_BASE_SERVER), 0x0058_3200);
+
+        for index in 0..12 {
+            turin.write(MP1_C2P_RESP_BRH, 0);
+            turin.write(MP1_C2P_ARG_BASE_SERVER, index);
+            turin.write(MP1_C2P_MSG_BRH, 0x0d);
+            assert_eq!(turin.read(MP1_C2P_RESP_BRH), SMU_RESP_OK);
+            assert_eq!(
+                turin.read(MP1_C2P_ARG_BASE_SERVER),
+                crate::phoenix::epyc_brand(AmdSoc::Turin).as_flattened()[index as usize]
+            );
+        }
+
+        turin.write(MP0_C2P_BUF_LO_BRH, 0x4000);
+        turin.write(MP0_C2P_BUF_HI_BRH, 0);
+        turin.write(MP0_C2P_CMD_BRH, 0x0006_0000);
+        assert_eq!(turin.pending_psp_cmd, Some((0x06, 0x4000)));
+        turin.complete_psp_cmd(0);
+        assert_ne!(turin.read(MP0_C2P_CMD_BRH) & C2P_READY, 0);
+
+        // V241 programs both AER capability straps on RB2 before CONFIGURE.
+        for selector in [0x20007, 0x200f1] {
+            turin.write(MPIO_ARG, selector);
+            turin.write(MPIO_ARG + 4, 1);
+            turin.write(MPIO_C2P_CMD, 0x0c << 8);
+            turin.write(MPIO_C2P_DOORBELL_BRH, 1);
+        }
+        assert_eq!(turin.mpio_straps.get(&(2, 7)), Some(&1));
+        assert_eq!(turin.mpio_straps.get(&(2, 0xf1)), Some(&1));
+        turin.write(MPIO_C2P_CMD, 0x01 << 8);
+        turin.write(MPIO_C2P_DOORBELL_BRH, 1);
+        assert_eq!(turin.read(MPIO_C2P_CMD), MPIO_READY_OK);
     }
 }

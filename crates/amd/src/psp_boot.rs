@@ -8,6 +8,10 @@
 //! releases x86 with `CS.base` pointing at the top 64 KiB of the reset image.
 
 use std::fmt;
+use std::ops::Range;
+
+/// 16 MiB flash half size on 32 MiB paired SP5/SP6 ROMs (e.g. Genoa + Turin).
+pub const ROM_HALF_SIZE: usize = 16 * 1024 * 1024;
 
 const EFS_SIGNATURE: u32 = 0x55aa_55aa;
 
@@ -92,6 +96,9 @@ pub struct PspBootOptions {
     pub strict_slot: bool,
     /// ISH format and checksum rules for the target SoC.
     pub ish_format: IshFormat,
+    /// Optional EFS+0x24 generation word to select a specific 16 MiB half in paired ROMs
+    /// (e.g. Genoa `0xffff_fffe` vs Turin `0xffff_fffa`).
+    pub efs_gen_word: Option<u32>,
 }
 
 /// Result of PSP's pre-x86 flash parsing and reset-image preparation.
@@ -117,6 +124,12 @@ pub struct PspBootImage {
     pub rom_page: u8,
     /// Absolute flash offset of the selected EFS header.
     pub efs_off: usize,
+    /// EFS+0x24 generation word of the selected EFS.
+    pub efs_gen_word: u32,
+    /// Base offset in flash of the active 16 MiB ROM2 window (`0` or `0x0100_0000`).
+    pub flash_window_base: usize,
+    /// Active A/B slot flash range (for SPI lockdown protection).
+    pub active_slot_range: Option<Range<u32>>,
 }
 
 #[derive(Debug)]
@@ -488,6 +501,36 @@ pub fn load_psp_boot_image_with_options(
     flash: &[u8],
     opts: PspBootOptions,
 ) -> Result<PspBootImage, BootError> {
+    if let Some(target_gen) = opts.efs_gen_word
+        && flash.len() >= 2 * ROM_HALF_SIZE
+    {
+        // Paired 32 MiB ROM (e.g. Genoa + Turin): slice the matching 16 MiB bank so
+        // all relative/absolute directory pointers resolve within that bank.
+        for half in 0..(flash.len() / ROM_HALF_SIZE) {
+            let base = half * ROM_HALF_SIZE;
+            let bank = &flash[base..base + ROM_HALF_SIZE];
+            if let Ok(rel) = find_efs(bank)
+                && read_u32(bank, rel + 0x24).ok() == Some(target_gen)
+            {
+                let mut img = load_psp_boot_image_with_options(
+                    bank,
+                    PspBootOptions {
+                        efs_gen_word: None,
+                        ..opts
+                    },
+                )?;
+                img.efs_off += base;
+                img.bios_dir_off += base;
+                img.flash_window_base = base;
+                img.rom_page = (base >> 24) as u8;
+                if let Some(r) = &mut img.active_slot_range {
+                    r.start += base as u32;
+                    r.end += base as u32;
+                }
+                return Ok(img);
+            }
+        }
+    }
     let efs_off = find_efs(flash)?;
     let origin = if opts.ish_format == IshFormat::Sp7 {
         efs_off & !0xff_ffff
@@ -543,7 +586,8 @@ pub fn load_psp_boot_image_with_options(
         }
     };
 
-    load_from_bios_dir(flash, bios_dir_off, boot_slot, 0, efs_off)
+    let rom_page = (origin >> 24) as u8;
+    load_from_bios_dir(flash, bios_dir_off, boot_slot, rom_page, efs_off)
 }
 
 /// Parses an AMD SP3 (Rome or Milan) flash image, selecting the matching 16 MiB
@@ -780,6 +824,17 @@ fn load_from_bios_dir(
     }
     let reset_cs_base = end - 0x1_0000;
 
+    let efs_gen_word = read_u32(flash, efs_off + 0x24).unwrap_or(0);
+    let flash_window_base = efs_off & !0xff_ffff;
+    let active_slot_range = match boot_slot {
+        PspBootSlot::Single => None,
+        PspBootSlot::SlotA | PspBootSlot::SlotB => {
+            let start = (bios_dir_off & !0xffff) as u32;
+            let end = start.saturating_add(0x40_0000).min(flash.len() as u32);
+            Some(start..end)
+        }
+    };
+
     Ok(PspBootImage {
         reset_image,
         reset_dst,
@@ -791,6 +846,9 @@ fn load_from_bios_dir(
         bios_dir_off,
         rom_page,
         efs_off,
+        efs_gen_word,
+        flash_window_base,
+        active_slot_range,
     })
 }
 

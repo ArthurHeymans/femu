@@ -197,6 +197,13 @@ impl Device for PciIntr {
 #[derive(Default)]
 pub(crate) struct PostPort {
     last: u32,
+    events: Vec<String>,
+}
+
+impl PostPort {
+    pub(crate) fn take_trace_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
+    }
 }
 
 impl Device for PostPort {
@@ -209,6 +216,7 @@ impl Device for PostPort {
         if code != self.last {
             self.last = code;
             eprintln!("[post] {code:#010x}");
+            self.events.push(format!("POST {code:#010x}"));
         }
     }
 

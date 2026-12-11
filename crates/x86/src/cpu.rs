@@ -182,6 +182,7 @@ pub struct Cpu {
     /// x87 FPU control and status words (for POST FPU detection) and SSE MXCSR.
     pub fpu_cw: u16,
     pub fpu_sw: u16,
+    pub fpu_st: [u64; 8],
     pub mxcsr: u32,
     /// Extended Control Register 0 (XCR0, bit 0 = x87 always set).
     pub xcr0: u64,
@@ -281,6 +282,7 @@ impl Cpu {
             ymm_hi: [0; 16],
             fpu_cw: 0x037f,
             fpu_sw: 0,
+            fpu_st: [0; 8],
             mxcsr: 0x1f80,
             xcr0: 1,
             smm: false,
@@ -370,6 +372,7 @@ impl Cpu {
         const ACCESSED: u64 = 1 << 5;
         const DIRTY: u64 = 1 << 6;
         const PAGE_SIZE: u64 = 1 << 7;
+        const CR4_PAE: u64 = 1 << 5;
 
         let check_write = write && (user || self.cr0 & CR0_WP != 0);
         let base_err = (u16::from(write) << 1) | (u16::from(user) << 2) | (u16::from(fetch) << 4);

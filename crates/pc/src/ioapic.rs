@@ -7,10 +7,10 @@
 
 use femu_bus::{Device, Width};
 
-/// Interrupt inputs, and so redirection table entries.
+/// Default interrupt inputs (standard 82093AA / FCH IO-APIC).
 pub const PINS: usize = 24;
-/// Version 20h, with the highest entry index in bits 23:16.
-const VERSION: u32 = 0x20 | (PINS as u32 - 1) << 16;
+/// Maximum supported interrupt inputs (32 for AMD NBIO IO-APICs).
+pub const MAX_PINS: usize = 32;
 /// An entry is masked after reset.
 const MASKED: u64 = 1 << 16;
 /// Trigger mode bit in a redirection entry (0 = edge, 1 = level).
@@ -41,7 +41,8 @@ pub struct IoApic {
     index: u8,
     id: u32,
     id_width: IdWidth,
-    pub redirection: [u64; PINS],
+    pins: usize,
+    pub redirection: [u64; MAX_PINS],
     /// Latched pending edge interrupts.
     pending: u32,
     /// Current asserted level of each input pin.
@@ -56,7 +57,8 @@ impl Default for IoApic {
             index: 0,
             id: 0,
             id_width: IdWidth::Four,
-            redirection: [MASKED; PINS],
+            pins: PINS,
+            redirection: [MASKED; MAX_PINS],
             pending: 0,
             line_level: 0,
             remote_irr: 0,
@@ -72,8 +74,15 @@ impl IoApic {
 
     /// An I/O APIC with an 8-bit ID field (`bits 31:24`, as on AMD FCH/NBIO).
     pub fn with_8bit_id() -> Self {
+        Self::with_8bit_id_and_pins(PINS)
+    }
+
+    /// An I/O APIC with an 8-bit ID field and `pins` inputs (`1..=32`).
+    pub fn with_8bit_id_and_pins(pins: usize) -> Self {
+        assert!((1..=MAX_PINS).contains(&pins));
         Self {
             id_width: IdWidth::Eight,
+            pins,
             ..Self::default()
         }
     }
@@ -196,18 +205,18 @@ impl IoApic {
     }
 
     /// The redirection entry and which half of it `index` selects.
-    fn entry(index: u8) -> Option<(usize, u32)> {
+    fn entry(&self, index: u8) -> Option<(usize, u32)> {
         let offset = usize::from(index.checked_sub(0x10)?);
-        (offset / 2 < PINS).then_some((offset / 2, (offset % 2 * 32) as u32))
+        (offset / 2 < self.pins).then_some((offset / 2, (offset % 2 * 32) as u32))
     }
 }
 
 impl Device for IoApic {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match (offset, self.index, Self::entry(self.index)) {
+        match (offset, self.index, self.entry(self.index)) {
             (Self::INDEX, ..) => self.index.into(),
             (Self::DATA, 0, _) => self.id.into(),
-            (Self::DATA, 1, _) => VERSION.into(),
+            (Self::DATA, 1, _) => u64::from(0x20 | ((self.pins as u32 - 1) << 16)),
             (Self::DATA, _, Some((pin, shift))) => {
                 let mut entry = self.redirection[pin];
                 if (self.remote_irr & (1u32 << pin)) != 0 {
@@ -220,7 +229,7 @@ impl Device for IoApic {
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match (offset, self.index, Self::entry(self.index)) {
+        match (offset, self.index, self.entry(self.index)) {
             (Self::INDEX, ..) => self.index = value as u8,
             (Self::DATA, 0, _) => self.id = value as u32 & self.id_width.mask(),
             (Self::DATA, _, Some((pin, shift))) => {
@@ -237,14 +246,16 @@ impl Device for IoApic {
 
     fn reset(&mut self) {
         let id_width = self.id_width;
+        let pins = self.pins;
         *self = Self {
             id_width,
+            pins,
             ..Self::default()
         };
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        match (offset, Self::entry(self.index)) {
+        match (offset, self.entry(self.index)) {
             (Self::INDEX, _) => Some("index".into()),
             (Self::DATA, Some((pin, 0))) => Some(format!("redirection[{pin}].low")),
             (Self::DATA, Some((pin, _))) => Some(format!("redirection[{pin}].high")),

@@ -592,6 +592,19 @@ impl Cpu {
                 }
                 self.write_xmm(env, instr, 0, u128::from_le_bytes(out))?;
             }
+            M::Palignr => {
+                let dst_reg = instr.op_register(0);
+                let imm = instr.immediate8();
+                if dst_reg.is_xmm() {
+                    let dst = self.xmm[dst_reg.number()];
+                    let src = self.read_xmm(env, instr, 1)?;
+                    self.xmm[dst_reg.number()] = simd::palignr(dst, src, imm);
+                } else {
+                    let dst = self.mm[dst_reg.number()];
+                    let src = self.read(env, instr, 1)?;
+                    self.mm[dst_reg.number()] = simd::palignr_64(dst, src, imm);
+                }
+            }
             M::Pshufw => {
                 let src = self.read(env, instr, 1)?;
                 let imm = instr.immediate8();
@@ -653,19 +666,6 @@ impl Cpu {
                     let a = self.mm[dst_reg.number()];
                     let b = self.read(env, instr, 1)?;
                     self.mm[dst_reg.number()] = simd::packed_cmp_64(a, b, lane_bytes, greater);
-                }
-            }
-            M::Palignr => {
-                let dst_reg = instr.op_register(0);
-                let imm = instr.immediate8();
-                if dst_reg.is_xmm() {
-                    let dst = self.xmm[dst_reg.number()];
-                    let src = self.read_xmm(env, instr, 1)?;
-                    self.xmm[dst_reg.number()] = simd::palignr(dst, src, imm);
-                } else {
-                    let dst = self.mm[dst_reg.number()];
-                    let src = self.read(env, instr, 1)?;
-                    self.mm[dst_reg.number()] = simd::palignr_64(dst, src, imm);
                 }
             }
             M::Shufps => {
@@ -1825,11 +1825,138 @@ impl Cpu {
             M::Fninit => {
                 self.fpu_cw = 0x037f;
                 self.fpu_sw = 0;
+                self.fpu_st = [0; 8];
             }
             M::Fnclex => self.fpu_sw &= !0x80ff,
             M::Fnstsw => self.write(env, instr, 0, u64::from(self.fpu_sw))?,
             M::Fnstcw => self.write(env, instr, 0, u64::from(self.fpu_cw))?,
             M::Fldcw => self.fpu_cw = self.read(env, instr, 0)? as u16,
+            M::Fldz => self.fpu_push(0.0),
+            M::Fld1 => self.fpu_push(1.0),
+            M::Fild => {
+                let raw = self.read(env, instr, 0)?;
+                let v = match instr.memory_size().size() {
+                    2 => f64::from(raw as i16),
+                    4 => f64::from(raw as i32),
+                    _ => (raw as i64) as f64,
+                };
+                self.fpu_push(v);
+            }
+            M::Fld => {
+                let v = self.read_fpu_operand(env, instr, 0)?;
+                self.fpu_push(v);
+            }
+            M::Fst | M::Fstp => {
+                let v = self.fpu_get(0);
+                self.write_fpu_operand(env, instr, 0, v)?;
+                if instr.mnemonic() == M::Fstp {
+                    self.fpu_pop();
+                }
+            }
+            M::Fist | M::Fistp | M::Fisttp => {
+                let v = self.fpu_get(0);
+                let rounded = if instr.mnemonic() == M::Fisttp {
+                    v.trunc()
+                } else {
+                    v.round_ties_even()
+                };
+                let bits = match instr.memory_size().size() {
+                    2 => (rounded as i16 as u16) as u64,
+                    4 => (rounded as i32 as u32) as u64,
+                    _ => rounded as i64 as u64,
+                };
+                self.write(env, instr, 0, bits)?;
+                if matches!(instr.mnemonic(), M::Fistp | M::Fisttp) {
+                    self.fpu_pop();
+                }
+            }
+            M::Fxch => {
+                let i = if instr.op_count() > 0 && instr.op_kind(0) == OpKind::Register {
+                    instr.op_register(0).number()
+                } else {
+                    1
+                };
+                let a = self.fpu_get(0);
+                let b = self.fpu_get(i);
+                self.fpu_set(0, b);
+                self.fpu_set(i, a);
+            }
+            M::Fchs => {
+                let v = -self.fpu_get(0);
+                self.fpu_set(0, v);
+            }
+            M::Fabs => {
+                let v = self.fpu_get(0).abs();
+                self.fpu_set(0, v);
+            }
+            M::Fsqrt => {
+                let v = self.fpu_get(0).sqrt();
+                self.fpu_set(0, v);
+            }
+            M::Frndint => {
+                let v = self.fpu_get(0).round_ties_even();
+                self.fpu_set(0, v);
+            }
+            M::Fadd
+            | M::Faddp
+            | M::Fsub
+            | M::Fsubp
+            | M::Fsubr
+            | M::Fsubrp
+            | M::Fmul
+            | M::Fmulp
+            | M::Fdiv
+            | M::Fdivp
+            | M::Fdivr
+            | M::Fdivrp => {
+                let (dst_idx, a, b) = if instr.op_count() == 1 {
+                    (0, self.fpu_get(0), self.read_fpu_operand(env, instr, 0)?)
+                } else if instr.op_count() == 2 {
+                    let di = instr.op_register(0).number();
+                    let si = instr.op_register(1).number();
+                    (di, self.fpu_get(di), self.fpu_get(si))
+                } else {
+                    (1, self.fpu_get(1), self.fpu_get(0))
+                };
+                let res = match instr.mnemonic() {
+                    M::Fadd | M::Faddp => a + b,
+                    M::Fsub | M::Fsubp => a - b,
+                    M::Fsubr | M::Fsubrp => b - a,
+                    M::Fmul | M::Fmulp => a * b,
+                    M::Fdiv | M::Fdivp => a / b,
+                    M::Fdivr | M::Fdivrp => b / a,
+                    _ => unreachable!(),
+                };
+                self.fpu_set(dst_idx, res);
+                if matches!(
+                    instr.mnemonic(),
+                    M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
+                ) {
+                    self.fpu_pop();
+                }
+            }
+            M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
+                let a = self.fpu_get(0);
+                let b = self.fpu_get(instr.op_register(1).number());
+                let (zf, pf, cf) = if a.is_nan() || b.is_nan() {
+                    (true, true, true)
+                } else if a < b {
+                    (false, false, true)
+                } else if a > b {
+                    (false, false, false)
+                } else {
+                    (true, false, false)
+                };
+                self.set_flag(ZF, zf);
+                self.set_flag(PF, pf);
+                self.set_flag(CF, cf);
+                self.set_flag(OF, false);
+                self.set_flag(SF, false);
+                self.set_flag(AF, false);
+                if matches!(instr.mnemonic(), M::Fcomip | M::Fucomip) {
+                    self.fpu_pop();
+                }
+            }
             M::Movzx => {
                 let value = self.read(env, instr, 1)?;
                 self.write(env, instr, 0, value)?;
@@ -2609,7 +2736,15 @@ impl Cpu {
             M::Cpuid => {
                 let leaf = self.gpr[gpr::AX] as u32;
                 let subleaf = self.gpr[gpr::CX] as u32;
-                let regs = env.cpuid(leaf, subleaf);
+                let mut regs = env.cpuid(leaf, subleaf);
+                if leaf == 1 {
+                    // CPUID.01H:ECX.OSXSAVE[bit 27] dynamically mirrors CR4.OSXSAVE[bit 18].
+                    if self.cr4 & (1 << 18) != 0 {
+                        regs[2] |= 1 << 27;
+                    } else {
+                        regs[2] &= !(1 << 27);
+                    }
+                }
                 for (index, value) in [gpr::AX, gpr::BX, gpr::CX, gpr::DX].into_iter().zip(regs) {
                     self.set_reg(index, Width::B4, value.into());
                 }
@@ -2673,6 +2808,38 @@ impl Cpu {
                 z ^= z >> 31;
                 self.write(env, instr, 0, z)?;
                 self.flags = (self.flags & !alu::STATUS) | alu::CF;
+            }
+            // SSE/SSE2 packed floating-point conversions and arithmetic.
+            M::Cvtpd2ps => {
+                let src = self.read_xmm(env, instr, 1)?;
+                let lo = (f64::from_bits(src as u64) as f32).to_bits();
+                let hi = (f64::from_bits((src >> 64) as u64) as f32).to_bits();
+                self.write_xmm(env, instr, 0, u128::from(lo) | (u128::from(hi) << 32))?;
+            }
+            M::Cvtps2pd => {
+                let src = self.read_xmm_lo64(env, instr, 1)?;
+                let lo = f64::from(f32::from_bits(src as u32)).to_bits();
+                let hi = f64::from(f32::from_bits((src >> 32) as u32)).to_bits();
+                self.write_xmm(env, instr, 0, u128::from(lo) | (u128::from(hi) << 64))?;
+            }
+            M::Addps | M::Subps | M::Mulps | M::Divps => {
+                let dst = instr.op0_register().number();
+                let a = self.xmm[dst];
+                let b = self.read_xmm(env, instr, 1)?;
+                let mut out = 0u128;
+                for i in 0..4 {
+                    let x = f32::from_bits((a >> (i * 32)) as u32);
+                    let y = f32::from_bits((b >> (i * 32)) as u32);
+                    let res = match instr.mnemonic() {
+                        M::Addps => x + y,
+                        M::Subps => x - y,
+                        M::Mulps => x * y,
+                        M::Divps => x / y,
+                        _ => unreachable!(),
+                    };
+                    out |= u128::from(res.to_bits()) << (i * 32);
+                }
+                self.xmm[dst] = out;
             }
             _ => return unimplemented("no semantics"),
         }
@@ -2901,4 +3068,121 @@ impl Cpu {
         self.ip = instr.ip();
         Ok(())
     }
+
+    fn fpu_top(&self) -> usize {
+        usize::from((self.fpu_sw >> 11) & 7)
+    }
+
+    fn fpu_set_top(&mut self, top: usize) {
+        self.fpu_sw = (self.fpu_sw & !(7 << 11)) | (((top & 7) as u16) << 11);
+    }
+
+    fn fpu_push(&mut self, val: f64) {
+        let top = (self.fpu_top() + 7) & 7;
+        self.fpu_set_top(top);
+        self.fpu_st[top] = val.to_bits();
+    }
+
+    fn fpu_pop(&mut self) {
+        let top = (self.fpu_top() + 1) & 7;
+        self.fpu_set_top(top);
+    }
+
+    fn fpu_get(&self, idx: usize) -> f64 {
+        f64::from_bits(self.fpu_st[(self.fpu_top() + idx) & 7])
+    }
+
+    fn fpu_set(&mut self, idx: usize, val: f64) {
+        let slot = (self.fpu_top() + idx) & 7;
+        self.fpu_st[slot] = val.to_bits();
+    }
+
+    fn read_fpu_operand<E: Env>(&mut self, env: &mut E, instr: &Instruction, op: u32) -> Exec<f64> {
+        if instr.op_kind(op) == OpKind::Register {
+            return Ok(self.fpu_get(instr.op_register(op).number()));
+        }
+        let (seg, off) = self.effective_address(instr)?;
+        let base = self.linear(seg, off);
+        match instr.memory_size().size() {
+            4 => Ok(f64::from(f32::from_bits(
+                self.read_linear(env, base, Width::B4)? as u32,
+            ))),
+            8 => Ok(f64::from_bits(self.read_linear(env, base, Width::B8)?)),
+            10 => {
+                let mant = self.read_linear(env, base, Width::B8)?;
+                let exp_sign = self.read_linear(env, base.wrapping_add(8), Width::B2)? as u16;
+                Ok(f80_to_f64(mant, exp_sign))
+            }
+            _ => unimplemented(format!("fpu mem read: {instr}")),
+        }
+    }
+
+    fn write_fpu_operand<E: Env>(
+        &mut self,
+        env: &mut E,
+        instr: &Instruction,
+        op: u32,
+        val: f64,
+    ) -> Exec {
+        if instr.op_kind(op) == OpKind::Register {
+            self.fpu_set(instr.op_register(op).number(), val);
+            return Ok(());
+        }
+        let (seg, off) = self.effective_address(instr)?;
+        let base = self.linear(seg, off);
+        match instr.memory_size().size() {
+            4 => self.write_linear(env, base, Width::B4, u64::from((val as f32).to_bits())),
+            8 => self.write_linear(env, base, Width::B8, val.to_bits()),
+            10 => {
+                let (mant, exp_sign) = f64_to_f80(val);
+                self.write_linear(env, base, Width::B8, mant)?;
+                self.write_linear(env, base.wrapping_add(8), Width::B2, u64::from(exp_sign))
+            }
+            _ => unimplemented(format!("fpu mem write: {instr}")),
+        }
+    }
+}
+
+fn f80_to_f64(mant: u64, exp_sign: u16) -> f64 {
+    let sign = if exp_sign & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from(exp_sign & 0x7fff);
+    if exp == 0 && mant == 0 {
+        return sign * 0.0;
+    }
+    if exp == 0x7fff {
+        return if mant & 0x7fff_ffff_ffff_ffff == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    let val = (mant as f64) * 2.0f64.powi(exp - 16383 - 63);
+    sign * val
+}
+
+fn f64_to_f80(val: f64) -> (u64, u16) {
+    let bits = val.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp64 = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp64 == 0 && frac == 0 {
+        return (0, sign);
+    }
+    if exp64 == 0x7ff {
+        let mant = if frac == 0 {
+            1u64 << 63
+        } else {
+            (1u64 << 63) | (frac << 11)
+        };
+        return (mant, sign | 0x7fff);
+    }
+    if exp64 == 0 {
+        let lz = frac.leading_zeros() as i32 - 11;
+        let exp80 = (16383 - 1022 - lz) as u16;
+        let mant = frac << (11 + lz);
+        return (mant, sign | exp80);
+    }
+    let exp80 = (exp64 - 1023 + 16383) as u16;
+    let mant = (1u64 << 63) | (frac << 11);
+    (mant, sign | exp80)
 }
