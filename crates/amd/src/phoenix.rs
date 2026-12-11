@@ -472,7 +472,43 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
     }
 }
 
-/// AMD Phoenix Host Bridge (`00:00.0`, `1022:14e8`) with SMN index/data pairs.
+/// Shared DF4 (`00:18.0..7`) PCI config space, aliased into SMN at `0x4900_0000..0x4900_7fff`.
+type SharedDf = Rc<RefCell<[PcieFunction; 8]>>;
+
+struct DfView(SharedDf, usize);
+
+impl Device for DfView {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.0.borrow_mut()[self.1].read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.0.borrow_mut()[self.1].write(offset, width, value);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("df_f{}[{offset:#x}]", self.1))
+    }
+}
+
+fn default_df_functions() -> SharedDf {
+    let funcs = std::array::from_fn(|f| {
+        let mut func = PcieFunction::new(amd(
+            0x14f0 + f as u16,
+            0x00,
+            0x06_00_00,
+            if f == 0 { 0x80 } else { 0x00 },
+        ));
+        for i in 0..6 {
+            func.header.set_unused_bar(i);
+        }
+        func
+    });
+    Rc::new(RefCell::new(funcs))
+}
+
+/// AMD Phoenix Host Bridge (`00:00.0`, `1022:14e8`) with SMN index/data pairs
+/// and DF4 SMN alias (`0x4900_0000..0x4900_7fff` -> `00:18.0..7`).
 pub struct HostBridge {
     header: Header,
     extra: Latch<0xc0>,
@@ -481,10 +517,15 @@ pub struct HostBridge {
     smn_idx_c4: u32,
     rb_index: u8,
     pub smn: Rc<RefCell<Smn>>,
+    df: SharedDf,
 }
 
 impl HostBridge {
     pub fn new(smn: Rc<RefCell<Smn>>) -> Self {
+        Self::with_df(smn, default_df_functions())
+    }
+
+    fn with_df(smn: Rc<RefCell<Smn>>, df: SharedDf) -> Self {
         Self {
             header: Header::new(Identity {
                 vendor: AMD_VENDOR,
@@ -499,11 +540,31 @@ impl HostBridge {
             smn_idx_c4: 0,
             rb_index: 0,
             smn,
+            df,
         }
     }
 
     pub fn set_rb_index(&mut self, rb: u8) {
         self.rb_index = rb;
+    }
+
+    fn smn_read(&self, addr: u32) -> u32 {
+        if (0x4900_0000..0x4900_8000).contains(&addr) {
+            let func = ((addr >> 12) & 7) as usize;
+            let reg = u64::from(addr & 0xffc);
+            return self.df.borrow_mut()[func].read(reg, Width::B4) as u32;
+        }
+        self.smn.borrow_mut().read(addr)
+    }
+
+    fn smn_write(&self, addr: u32, val: u32) {
+        if (0x4900_0000..0x4900_8000).contains(&addr) {
+            let func = ((addr >> 12) & 7) as usize;
+            let reg = u64::from(addr & 0xffc);
+            self.df.borrow_mut()[func].write(reg, Width::B4, u64::from(val));
+            return;
+        }
+        self.smn.borrow_mut().write(addr, val);
     }
 }
 
@@ -516,12 +577,12 @@ impl Device for HostBridge {
         let shift = (offset & 3) * 8;
         let val = match aligned {
             0x60 => self.smn_idx_60,
-            0x64 => self.smn.borrow_mut().read(self.smn_idx_60),
+            0x64 => self.smn_read(self.smn_idx_60),
             0x70 => u32::from(self.rb_index),
             0xb8 => self.smn_idx_b8,
-            0xbc => self.smn.borrow_mut().read(self.smn_idx_b8),
+            0xbc => self.smn_read(self.smn_idx_b8),
             0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn.borrow_mut().read(self.smn_idx_c4),
+            0xc8 => self.smn_read(self.smn_idx_c4),
             _ => return self.extra.read(offset - 0x40, width),
         };
         (u64::from(val) >> shift) & width.mask()
@@ -539,33 +600,30 @@ impl Device for HostBridge {
         match aligned {
             0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
             0x64 => {
-                let mut smn = self.smn.borrow_mut();
                 let cur = if width == Width::B4 {
                     0
                 } else {
-                    smn.read(self.smn_idx_60)
+                    self.smn_read(self.smn_idx_60)
                 };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
+                self.smn_write(self.smn_idx_60, (cur & !mask) | shifted);
             }
             0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
             0xbc => {
-                let mut smn = self.smn.borrow_mut();
                 let cur = if width == Width::B4 {
                     0
                 } else {
-                    smn.read(self.smn_idx_b8)
+                    self.smn_read(self.smn_idx_b8)
                 };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
+                self.smn_write(self.smn_idx_b8, (cur & !mask) | shifted);
             }
             0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
             0xc8 => {
-                let mut smn = self.smn.borrow_mut();
                 let cur = if width == Width::B4 {
                     0
                 } else {
-                    smn.read(self.smn_idx_c4)
+                    self.smn_read(self.smn_idx_c4)
                 };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
+                self.smn_write(self.smn_idx_c4, (cur & !mask) | shifted);
             }
             _ => self.extra.write(offset - 0x40, width, value),
         }
@@ -1400,6 +1458,7 @@ pub struct Phoenix {
     flash: SharedFlash,
     pub boot: PspBootImage,
     pub host_bridge: HostBridge,
+    df_views: [DfView; 8],
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     /// Dynamic ECAM (MMCONF) base and size (from `MSR_MMIO_CONF_BASE`).
@@ -1452,12 +1511,8 @@ pub struct Phoenix {
     dma_bus: femu_bus::DmaBus,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
     igpu: PcieFunction,
-    /// Optional soldered S8040 PCIe devices: LAN1 fallback (behind `00:05.1` if no `--nic`),
-    /// LAN2 (behind `00:05.2`), AST1150 bridge (behind `00:05.3`), and AST2600 VGA (behind AST1150).
-    s8040_lan1: PcieFunction,
-    s8040_lan2: PcieFunction,
-    s8040_ast1150: PcieFunction,
-    s8040_vga: PcieFunction,
+    /// Board-attached PCIe endpoints (each behind a root port and optional intermediate bridge).
+    pcie_slots: Vec<PcieSlot>,
     /// Internal Phoenix USB 3.x xHCI0 controller (`1022:15b9`) at `bus_a:00.3`.
     pub xhci: XhciController,
     /// Per-root-bridge AMD IOMMU MMIO controllers (keyed by RB bus, e.g. `00:00.2`, `20:00.2`).
@@ -1466,6 +1521,13 @@ pub struct Phoenix {
     psp_mmio_proxy: PspBarProxy,
     /// Shared event queue for board-attached devices (BMC KCS, PXE wire, etc.).
     pub extra_events: Rc<RefCell<Vec<String>>>,
+}
+
+/// A generic board-attached PCIe endpoint behind a root port (and optional intermediate bridge).
+struct PcieSlot {
+    root_port: Bdf,
+    upstream_bridge: Option<PcieFunction>,
+    endpoint: Box<dyn femu_pci::PciEndpoint>,
 }
 
 /// Thin `Device` wrapper that forwards PSP BAR MMIO to `Smn` (`0x0380_0000 + off`).
@@ -1625,18 +1687,20 @@ impl Phoenix {
             }
             pci_functions.insert(bdf, func);
         }
-        // FCH LPC Bridge (00:14.3): ROM3 64-bit base = 0x0000_00fd_0000_0000 (0xa8/0xac).
+        // FCH LPC Bridge (00:14.3): SPI100 fixed MMIO base (0xa0) & ROM3 64-bit base (0xa8/0xac).
         if let Some(lpc) = pci_functions.get_mut(&Bdf::new(0, 0x14, 3)) {
+            lpc.write(0xa0, Width::B4, 0xfec1_0002);
             lpc.write(0xa8, Width::B4, 0x0000_0000);
             lpc.write(0xac, Width::B4, 0x0000_00fd);
         }
-        // Data Fabric F0 (00:18.0):
-        //   0xc80 CfgBaseAddress[0]: RE=1, WE=1, BusNumBase=0x00
-        //   0xc84 CfgLimitAddress[0]: DstFabricID=0x13 (IOMS0), BusNumLimit=0xff
-        //   0xd00 X86IOBaseAddress[0]: RE=1, WE=1, IE=1, Base=0x0000
-        //   0xd04 X86IOLimitAddress[0]: DstFabricID=0x13 (IOMS0), Limit=0xffff (0x000f << 12)
-        //   0xd80..0xd88 MmioBase/Limit/Control[0]: 0x8000_0000..0xdfff_ffff -> IOMS0 (0x13), RE|WE
-        if let Some(df0) = pci_functions.get_mut(&Bdf::new(0, 0x18, 0)) {
+        // Data Fabric (00:18.0..7), shared with HostBridge SMN 0x4900_0000..0x4900_7fff.
+        let df = default_df_functions();
+        for f in 0..8u8 {
+            pci_functions.remove(&Bdf::new(0, 0x18, f));
+        }
+        {
+            let mut df_ref = df.borrow_mut();
+            let df0 = &mut df_ref[0];
             let primary_fabric_id: u64 = match config.soc {
                 AmdSoc::Phoenix => 0x13,
                 AmdSoc::Siena | AmdSoc::Genoa => 0x22,
@@ -1737,31 +1801,24 @@ impl Phoenix {
                     df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
                 }
             }
-        }
-        // Data Fabric F1 (00:18.1):
-        //   0x140..0x14c Core/Thread enable bitmask (bits 0..cores enabled).
-        if let Some(df1) = pci_functions.get_mut(&Bdf::new(0, 0x18, 1)) {
+            // Data Fabric F1 (00:18.1): Core/Thread enable bitmask (bits 0..cores enabled).
             let core_mask = (1u32 << cores) - 1;
-            df1.write(0x140, Width::B4, u64::from(core_mask));
-        }
-        // Data Fabric F7 (00:18.7): DRAM Hole (0x8000_0000) & DRAM Rule 0 (0..2 GiB).
-        if let Some(df7) = pci_functions.get_mut(&Bdf::new(0, 0x18, 7)) {
-            df7.write(0x104, Width::B4, 0x8000_0001);
-            df7.write(0xe00, Width::B4, 0x0000_0000);
-            df7.write(0xe04, Width::B4, 0x0000_0007);
-            df7.write(0xe08, Width::B4, 0x0000_0003);
-        }
-        // Data Fabric F4 (00:18.4):
-        //   0x180 SystemCfg: bit 8 = OtherSocketPresent (0 -> 1 socket)
-        //   0x184 SystemComponentCnt: bits 15:8 = IomsCount, bits 7:0 = CcmCount (1)
-        if let Some(df4) = pci_functions.get_mut(&Bdf::new(0, 0x18, 4)) {
+            df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
+            // Data Fabric F7 (00:18.7): DRAM Hole (0x8000_0000) & DRAM Rule 0 (0..2 GiB).
+            df_ref[7].write(0x104, Width::B4, 0x8000_0001);
+            df_ref[7].write(0xe00, Width::B4, 0x0000_0000);
+            df_ref[7].write(0xe04, Width::B4, 0x0000_0007);
+            df_ref[7].write(0xe08, Width::B4, 0x0000_0003);
+            // Data Fabric F4 (00:18.4):
+            //   0x180 SystemCfg: bit 8 = OtherSocketPresent (0 -> 1 socket)
+            //   0x184 SystemComponentCnt: bits 15:8 = IomsCount, bits 7:0 = CcmCount (1)
             let ioms_count: u64 = match config.soc {
                 AmdSoc::Phoenix => 1,
                 AmdSoc::Siena | AmdSoc::Genoa => 4,
                 AmdSoc::Turin => 8,
             };
-            df4.write(0x180, Width::B4, 0x0000_0000);
-            df4.write(0x184, Width::B4, (ioms_count << 8) | 0x01);
+            df_ref[4].write(0x180, Width::B4, 0x0000_0000);
+            df_ref[4].write(0x184, Width::B4, (ioms_count << 8) | 0x01);
         }
         // IOMMU (00:00.2, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU (secure device)
         // capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
@@ -1881,60 +1938,20 @@ impl Phoenix {
             (DEFAULT_MMCONF_BASE, 1u64 << (20 + MMCONF_BUS_BITS))
         };
 
-        // On Tyan S8040 (Siena), lanes 132/133/134 host soldered I210 LAN1/LAN2 and
-        // AST1150 -> AST2600 VGA on IOS 0 (bus 0x40): 40:05.1, 40:05.2, 40:05.3.
-        if config.soc == AmdSoc::Siena {
-            pci_functions.insert(
-                Bdf::new(0x40, 0x05, 0),
-                PcieFunction::new(amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
-            );
-            for fun in 1..=3u8 {
-                let mut rp = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
-                rp.header.configure_type1_bridge();
-                rp.configure_pcie_root_port(0x58, 0x0010_0012, 0x2012, 0x0040);
-                pci_functions.insert(Bdf::new(0x40, 0x05, fun), rp);
-            }
-        }
-        let s8040_lan1 = PcieFunction::new(Identity {
-            vendor: 0x8086,
-            device: 0x1533,
-            revision: 0x03,
-            class: 0x02_00_00,
-            header_type: 0x00,
-        });
-        let s8040_lan2 = PcieFunction::new(Identity {
-            vendor: 0x8086,
-            device: 0x1533,
-            revision: 0x03,
-            class: 0x02_00_00,
-            header_type: 0x00,
-        });
-        let mut s8040_ast1150 = PcieFunction::new(Identity {
-            vendor: 0x1a03,
-            device: 0x1150,
-            revision: 0x05,
-            class: 0x06_04_00,
-            header_type: 0x01,
-        });
-        s8040_ast1150.header.configure_type1_bridge();
-        let s8040_vga = PcieFunction::new(Identity {
-            vendor: 0x1a03,
-            device: 0x2000,
-            revision: 0x51,
-            class: 0x03_00_00,
-            header_type: 0x00,
-        });
         let nic_bridge = if config.soc == AmdSoc::Siena {
             Bdf::new(0x40, 0x05, 1)
         } else {
             Bdf::new(0, 0x02, 1)
         };
 
+        let df_views = std::array::from_fn(|f| DfView(Rc::clone(&df), f));
+
         Self {
             ram,
             flash: SharedFlash(shared_flash),
             boot,
-            host_bridge: HostBridge::new(Rc::clone(&smn)),
+            host_bridge: HostBridge::with_df(Rc::clone(&smn), df),
+            df_views,
             pci_functions,
             pci_address: ConfigAddress::default(),
             mmconf_base,
@@ -1981,10 +1998,7 @@ impl Phoenix {
             nic: None,
             dma_bus: femu_bus::DmaBus::default(),
             igpu,
-            s8040_lan1,
-            s8040_lan2,
-            s8040_ast1150,
-            s8040_vga,
+            pcie_slots: Vec::new(),
             xhci,
             iommus,
             psp_mmio_proxy: PspBarProxy { smn },
@@ -1995,6 +2009,32 @@ impl Phoenix {
     /// Attaches a PCIe NVMe SSD controller behind `nvme_bridge`, backed by `disk`.
     pub fn attach_nvme(&mut self, disk: Vec<u8>) {
         self.nvme = Some(Nvme::new(disk));
+    }
+
+    /// Attaches a board-specific PCIe endpoint behind `root_port` (creating the
+    /// dummy host bridge at `root_port.bus:root_port.device.0` and the GPP Root
+    /// Port at `root_port` if not already present), optionally behind an
+    /// intermediate PCI-to-PCI bridge such as an AST1150.
+    pub fn attach_pcie_endpoint(
+        &mut self,
+        root_port: Bdf,
+        upstream_bridge: Option<PcieFunction>,
+        endpoint: Box<dyn femu_pci::PciEndpoint>,
+    ) {
+        self.pci_functions
+            .entry(Bdf::new(root_port.bus, root_port.device, 0))
+            .or_insert_with(|| PcieFunction::new(amd(0x14ea, 0x00, 0x06_00_00, 0x80)));
+        self.pci_functions.entry(root_port).or_insert_with(|| {
+            let mut rp = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+            rp.header.configure_type1_bridge();
+            rp.configure_pcie_root_port(0x58, 0x0010_0012, 0x2012, 0x0040);
+            rp
+        });
+        self.pcie_slots.push(PcieSlot {
+            root_port,
+            upstream_bridge,
+            endpoint,
+        });
     }
 
     /// Attaches a PCIe NIC endpoint behind `nic_bridge` (`00:02.1`), ensuring the
@@ -2265,6 +2305,10 @@ impl Phoenix {
     }
 
     fn pci_device(&mut self, bdf: Bdf, offset: u64) -> Option<Hit<'_>> {
+        self.pci_device_inner(bdf, offset)
+    }
+
+    fn pci_device_inner(&mut self, bdf: Bdf, offset: u64) -> Option<Hit<'_>> {
         let soc = self.host_bridge.smn.borrow().soc();
         let is_root_host_bridge = bdf == Bdf::new(0, 0, 0)
             || (soc != AmdSoc::Phoenix
@@ -2295,16 +2339,13 @@ impl Phoenix {
             && ((offset - 0xa0) & 4) == 0
         {
             let pair = (offset - 0xa0) / 8;
-            let ficaa = self
-                .pci_functions
-                .get_mut(&bdf)?
-                .read(0x80 + pair * 4, Width::B4) as u32;
+            let ficaa = self.df_views[4].read(0x80 + pair * 4, Width::B4) as u32;
             let inst_en = (ficaa & 1) != 0;
             let inst_id = ((ficaa >> 16) & 0xff) as u8;
-            let func = ((ficaa >> 11) & 7) as u8;
+            let func = ((ficaa >> 11) & 7) as usize;
             let reg = u64::from(((ficaa >> 1) & 0x3ff) << 2) + (offset & 3);
             let soc = self.host_bridge.smn.borrow().soc();
-            let target = self.pci_functions.get_mut(&Bdf::new(0, 0x18, func))?;
+            let target = &mut self.df_views[func];
             if func == 0 && inst_en && (reg == 0x44 || reg == 0x50) {
                 match soc {
                     AmdSoc::Turin if (0x28u8..=0x2f).contains(&inst_id) => {
@@ -2328,30 +2369,60 @@ impl Phoenix {
             }
             return Some(Hit::new(target, reg, "df_ficad"));
         }
+        if bdf.bus == 0 && bdf.device == 0x18 && (bdf.function as usize) < 8 {
+            return Some(Hit::new(
+                &mut self.df_views[bdf.function as usize],
+                offset,
+                "pci df",
+            ));
+        }
         if bdf.bus != 0 && bdf.device == 0 {
             if bdf.function == 0 && self.nvme_bus() == Some(bdf.bus) {
                 let nvme = self.nvme.as_mut()?;
                 return Some(Hit::new(&mut nvme.pci, offset, "nvme_pci"));
             }
-            if bdf.function == 0 && self.nic_bus() == Some(bdf.bus) {
-                if let Some(nic) = self.nic.as_mut() {
-                    return Some(Hit::new(nic.config_mut(), offset, "nic_pci"));
-                }
-                if soc == AmdSoc::Siena {
-                    return Some(Hit::new(&mut self.s8040_lan1, offset, "s8040_lan1"));
-                }
-                return None;
+            if bdf.function == 0 && self.nic_bus() == Some(bdf.bus) && self.nic.is_some() {
+                return self
+                    .nic
+                    .as_mut()
+                    .map(|nic| Hit::new(nic.config_mut(), offset, "nic_pci"));
             }
-            if soc == AmdSoc::Siena && bdf.function == 0 {
-                if self.bridge_sec_bus(Bdf::new(0x40, 0x05, 2)) == Some(bdf.bus) {
-                    return Some(Hit::new(&mut self.s8040_lan2, offset, "s8040_lan2"));
+            if bdf.function == 0 {
+                // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
+                let mut found: Option<(usize, bool)> = None;
+                for (idx, slot) in self.pcie_slots.iter_mut().enumerate() {
+                    let Some(rp) = self.pci_functions.get_mut(&slot.root_port) else {
+                        continue;
+                    };
+                    let sec = rp.read(0x19, Width::B1) as u8;
+                    if sec == 0 {
+                        continue;
+                    }
+                    if let Some(br) = slot.upstream_bridge.as_mut() {
+                        if sec == bdf.bus {
+                            found = Some((idx, true));
+                            break;
+                        }
+                        let br_sec = br.read(0x19, Width::B1) as u8;
+                        if br_sec != 0 && br_sec == bdf.bus {
+                            found = Some((idx, false));
+                            break;
+                        }
+                    } else if sec == bdf.bus {
+                        found = Some((idx, false));
+                        break;
+                    }
                 }
-                if self.bridge_sec_bus(Bdf::new(0x40, 0x05, 3)) == Some(bdf.bus) {
-                    return Some(Hit::new(&mut self.s8040_ast1150, offset, "s8040_ast1150"));
-                }
-                let ast_sec = self.s8040_ast1150.read(0x19, Width::B1) as u8;
-                if ast_sec != 0 && ast_sec == bdf.bus {
-                    return Some(Hit::new(&mut self.s8040_vga, offset, "s8040_vga"));
+                if let Some((idx, is_bridge)) = found {
+                    let slot = &mut self.pcie_slots[idx];
+                    if is_bridge {
+                        return slot
+                            .upstream_bridge
+                            .as_mut()
+                            .map(|br| Hit::new(br, offset, "pcie_bridge"));
+                    }
+                    let label = slot.endpoint.label();
+                    return Some(Hit::new(slot.endpoint.config_mut(), offset, label));
                 }
             }
             if self.internal_bus_a() == Some(bdf.bus) {
@@ -2488,10 +2559,20 @@ impl Chipset for Phoenix {
             && addr < self.mmconf_base + self.mmconf_len
         {
             let rel = addr - self.mmconf_base;
+            let seg = rel >> 28;
             let bus = ((rel >> 20) & 0xff) as u8;
             let dev = ((rel >> 15) & 0x1f) as u8;
             let fun = ((rel >> 12) & 0x07) as u8;
             let reg = rel & 0xfff;
+            if seg != 0 {
+                // Segment 1+ (Turin RBs 4..7): only root host bridges at <rb_bus>:00.0 exist;
+                // never alias Segment 1 onto Segment 0's FCH/DF/NVMe/xHCI devices.
+                if dev == 0 && fun == 0 && (bus & 0x3f) == 0 {
+                    self.host_bridge.set_rb_index(4 + (bus >> 6));
+                    return Some(Hit::new(&mut self.host_bridge, reg, "pci seg1 00:00.0"));
+                }
+                return None;
+            }
             return self.pci_device(Bdf::new(bus, dev, fun), reg);
         }
         // IOAPIC
@@ -2595,6 +2676,20 @@ impl Chipset for Phoenix {
                 .nvme
                 .as_mut()
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
+        }
+        // Generic board-attached PCIe endpoint BAR MMIO windows
+        let slot_hit = self.pcie_slots.iter().enumerate().find_map(|(idx, slot)| {
+            slot.endpoint
+                .mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| addr >= base && addr < base + len)
+                .map(|(bar, base, _)| (idx, bar, addr - base, slot.endpoint.label()))
+        });
+        if let Some((idx, bar, off, label)) = slot_hit {
+            return self.pcie_slots[idx]
+                .endpoint
+                .bar_device_for(bar)
+                .map(|dev| Hit::new(dev, off, label));
         }
         // PCIe NIC endpoint BAR0 MMIO
         if let Some((base, len)) = self.nic.as_ref().and_then(|n| n.mmio_window())
@@ -2880,7 +2975,7 @@ impl Chipset for Phoenix {
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
             self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = ((value >> 2) & 0xf).min(8);
+            let bus_bits = ((value >> 2) & 0xf).min(9);
             self.mmconf_len = 1u64 << (20 + bus_bits);
             self.mmconf_base = value & 0x0000_ffff_fff0_0000;
         }

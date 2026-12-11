@@ -6,7 +6,7 @@ use std::error::Error;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_amd::bmc::{Ast2600Kcs, Ast2600SuperIo, BmcIdentity};
+use femu_amd::bmc::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
@@ -100,7 +100,7 @@ pub fn tyan_s8040(
     slot: Option<PspBootSlot>,
     spi_lock: bool,
 ) -> Result<Phoenix, Box<dyn Error>> {
-    build_sp5_chipset(
+    let mut soc = build_sp5_chipset(
         "s8040",
         flash,
         clock,
@@ -113,7 +113,14 @@ pub fn tyan_s8040(
         },
         BmcIdentity::tyan_s8040(),
         &[(0x0ca8, 4), (0x0ca2, 1)],
-    )
+    )?;
+    // Onboard ASPEED AST1150 -> AST2600 VGA on IOS0 (40:05.3).
+    soc.attach_pcie_endpoint(
+        Bdf::new(0x40, 0x05, 3),
+        Some(AstVga::ast1150_bridge()),
+        Box::new(AstVga::ast2600()),
+    );
+    Ok(soc)
 }
 
 /// MSI S4056 (MS-S378): SP5 EPYC 9004 (Genoa) or EPYC 9005 (Turin) + AST2600 BMC (KCS3 at `0xca2` spacing 1).

@@ -325,6 +325,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use femu_bus::Latch;
+use femu_pci::{CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
 
 /// KCS status register bits (IPMI 2.0 §9.2).
 const KCS_OBF: u8 = 1 << 0;
@@ -880,6 +882,205 @@ impl Device for Ast2600SuperIo {
         } else {
             "ast2600_sio.data".into()
         })
+    }
+}
+
+/// ASPEED AST2500/AST2600 PCIe VGA controller (`1a03:2000`) implementing [`PciEndpoint`].
+///
+/// Board code attaches this behind a root port (or AST1150 bridge) without leaking
+/// BMC-specific VGA state into SoC code.
+pub struct AstVga {
+    pci: AstVgaConfig,
+    mmio: AstVgaMmio,
+    fb: AstVgaFb,
+}
+
+struct AstVgaConfig {
+    func: PcieFunction,
+    ssid_unlocked: bool,
+}
+
+impl Device for AstVgaConfig {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.func.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if offset == 0x80 {
+            self.ssid_unlocked = value as u32 == 0xaa1a_03aa;
+        }
+        if offset == 0x2c && self.ssid_unlocked {
+            self.func.header.subsystem.set(value as u32);
+            return;
+        }
+        self.func.write(offset, width, value);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("ast_vga_cfg[{offset:#x}]"))
+    }
+}
+
+struct AstVgaMmio {
+    regs: Latch<0x2_0000>,
+    crtc_idx: u8,
+    crtc: [u8; 256],
+    seq_idx: u8,
+    seq: [u8; 256],
+}
+
+impl Device for AstVgaMmio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        match offset {
+            0x44 | 0x3c4 => u64::from(self.seq_idx),
+            0x45 | 0x3c5 => u64::from(self.seq[self.seq_idx as usize]),
+            0x54 | 0x3d4 => u64::from(self.crtc_idx),
+            0x55 | 0x3d5 => u64::from(self.crtc[self.crtc_idx as usize]),
+            0x5a | 0x3da => 0x08,
+            0xf004 => 0x0401_0303,
+            _ => self.regs.read(offset, width),
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match offset {
+            0x44 | 0x3c4 => self.seq_idx = value as u8,
+            0x45 | 0x3c5 => self.seq[self.seq_idx as usize] = value as u8,
+            0x54 | 0x3d4 => self.crtc_idx = value as u8,
+            0x55 | 0x3d5 => self.crtc[self.crtc_idx as usize] = value as u8,
+            _ => self.regs.write(offset, width, value),
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("ast_vga_mmio[{offset:#x}]"))
+    }
+}
+
+struct AstVgaFb(Vec<u8>);
+
+impl Device for AstVgaFb {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut out = 0u64;
+        for i in 0..width.bytes() {
+            let b = self.0.get((offset + i) as usize).copied().unwrap_or(0);
+            out |= u64::from(b) << (8 * i);
+        }
+        out
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        for i in 0..width.bytes() {
+            if let Some(slot) = self.0.get_mut((offset + i) as usize) {
+                *slot = (value >> (8 * i)) as u8;
+            }
+        }
+    }
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("ast_vga_fb".into())
+    }
+}
+
+impl AstVga {
+    const FB_BAR_LEN: u64 = 16 * 1024 * 1024;
+    const MMIO_BAR_LEN: u64 = 128 * 1024;
+
+    pub fn new(revision: u8) -> Self {
+        let mut func = PcieFunction::new(Identity {
+            vendor: 0x1a03,
+            device: 0x2000,
+            revision,
+            class: 0x03_00_00,
+            header_type: 0x00,
+        });
+        func.header.set_mmio_bar(0, Self::FB_BAR_LEN as u32);
+        func.header.set_mmio_bar(1, Self::MMIO_BAR_LEN as u32);
+        func.header.interrupt_pin.set(1);
+
+        let mut crtc = [0u8; 256];
+        crtc[0x80] = 0xa8; // unlocked
+        crtc[0xaa] = 0x01; // 16 MiB VRAM window
+        crtc[0xd0] = 0xc0; // BMC + READY
+        crtc[0xd1] = 0x01; // DRAM init done
+
+        Self {
+            pci: AstVgaConfig {
+                func,
+                ssid_unlocked: false,
+            },
+            mmio: AstVgaMmio {
+                regs: Latch::default(),
+                crtc_idx: 0,
+                crtc,
+                seq_idx: 0,
+                seq: [0; 256],
+            },
+            fb: AstVgaFb(vec![0; 4 * 1024 * 1024]),
+        }
+    }
+
+    pub fn ast2600() -> Self {
+        Self::new(0x51)
+    }
+
+    /// Creates an AST1150 PCIe-to-PCI bridge (`1a03:1150`) suitable as an upstream bridge for [`AstVga`].
+    pub fn ast1150_bridge() -> PcieFunction {
+        let mut br = PcieFunction::new(Identity {
+            vendor: 0x1a03,
+            device: 0x1150,
+            revision: 0x05,
+            class: 0x06_04_00,
+            header_type: 0x01,
+        });
+        br.header.configure_type1_bridge();
+        br
+    }
+}
+
+impl PciEndpoint for AstVga {
+    fn label(&self) -> &'static str {
+        "ast_vga"
+    }
+
+    fn config(&self) -> &Header {
+        &self.pci.func.header
+    }
+
+    fn config_mut(&mut self) -> &mut dyn Device {
+        &mut self.pci
+    }
+
+    fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
+        if self.pci.func.header.command.get() & CMD_MEM_ENABLE == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let b0 = u64::from(self.pci.func.header.bar[0].get() & !0xf);
+        if b0 != 0 {
+            out.push((0, b0, Self::FB_BAR_LEN));
+        }
+        let b1 = u64::from(self.pci.func.header.bar[1].get() & !0xf);
+        if b1 != 0 {
+            out.push((1, b1, Self::MMIO_BAR_LEN));
+        }
+        out
+    }
+
+    fn bar_device_for(&mut self, bar: u8) -> Option<&mut dyn Device> {
+        match bar {
+            0 => Some(&mut self.fb),
+            1 => Some(&mut self.mmio),
+            _ => None,
+        }
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut (dyn std::any::Any + 'static) {
+        self
     }
 }
 
