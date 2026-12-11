@@ -20,7 +20,9 @@ use femu_pci::{
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fch::{FchUarts, PciIntr};
+use crate::fch::{
+    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SwSmiState,
+};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
@@ -408,30 +410,6 @@ impl Device for HostBridge {
     }
 }
 
-/// Port 0x80 POST code logger.
-#[derive(Default)]
-struct PostPort {
-    last: u32,
-}
-
-impl Device for PostPort {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        u64::from(self.last)
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
-        let code = value as u32;
-        if code != self.last {
-            self.last = code;
-            eprintln!("[post] {code:#010x}");
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("post80".into())
-    }
-}
-
 /// Port 0xcd6/0xcd7 AMD FCH PMIO index/data pair.
 struct FchPmioPort {
     index: u8,
@@ -489,115 +467,6 @@ impl Device for FchPmioPort {
             1 => Some(format!("pmio[{:#04x}]", self.index)),
             _ => None,
         }
-    }
-}
-
-/// ACPI PM Timer (3.579545 MHz 32-bit counter).
-struct AcpiPmTimer {
-    clock: Clock,
-}
-
-impl Device for AcpiPmTimer {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        // 3.579545 MHz ~ ns * 3579545 / 1_000_000_000
-        ((u128::from(self.clock.now()) * 3_579_545) / 1_000_000_000) as u64 & 0xffff_ffff
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("pm_tmr".into())
-    }
-}
-
-/// Shared SW SMI state between ports `0xb2`/`0xb3` and FCH SMI MMIO (`0xfed8_0280..0x2a0`).
-#[derive(Default)]
-struct SwSmiState {
-    apm_cnt: u8,
-    apm_sts: u8,
-    smi_status: [u32; 5], // 0xfed8_0280..0xfed8_0294 (W1C)
-    pending: bool,
-}
-
-impl SwSmiState {
-    fn pointer(&self) -> u16 {
-        let mut ptr = 0u16;
-        for (i, &st) in self.smi_status.iter().enumerate() {
-            if st != 0 {
-                ptr |= 1 << (1 + i);
-            }
-        }
-        ptr
-    }
-}
-
-struct ApmPort(Rc<RefCell<SwSmiState>>);
-
-impl Device for ApmPort {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        let st = self.0.borrow();
-        match offset {
-            0 => u64::from(st.apm_cnt),
-            1 => u64::from(st.apm_sts),
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut st = self.0.borrow_mut();
-        match offset {
-            0 => {
-                st.apm_cnt = value as u8;
-                if width == Width::B2 {
-                    st.apm_sts = (value >> 8) as u8;
-                }
-                // FCH SMI source 75 (SMI_CMD_PORT): status[2] bit 11 (0x0800).
-                st.smi_status[2] |= 1 << 11;
-                st.pending = true;
-            }
-            1 => st.apm_sts = value as u8,
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset {
-            0 => Some("apm_cnt".into()),
-            1 => Some("apm_sts".into()),
-            _ => None,
-        }
-    }
-}
-
-struct FchSmiStatusMmio(Rc<RefCell<SwSmiState>>);
-
-impl Device for FchSmiStatusMmio {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let st = self.0.borrow();
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x00..=0x10 => st.smi_status[(aligned / 4) as usize],
-            0x14 => u32::from(st.pointer()),
-            _ => 0,
-        };
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut st = self.0.borrow_mut();
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        if let 0x00..=0x10 = aligned {
-            // Write-1-to-clear.
-            st.smi_status[(aligned / 4) as usize] &= !shifted;
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("fch_smi_sts[{:#x}]", offset))
     }
 }
 
@@ -1223,35 +1092,6 @@ impl Device for FchEspiMmio {
     }
 }
 
-/// Port `0xcf9` Reset Control Register (byte access).
-#[derive(Default)]
-struct Cf9Reset {
-    val: u8,
-    triggered: bool,
-}
-
-impl Device for Cf9Reset {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        u64::from(self.val)
-    }
-
-    fn write(&mut self, _offset: u64, width: Width, value: u64) {
-        if width != Width::B1 {
-            return;
-        }
-        let v = value as u8;
-        self.val = v;
-        // Bit 2 (RST_CPU) + Bit 1 (SYS_RST): warm (0x06) or cold (0x0e) reset.
-        if (v & 0x06) == 0x06 {
-            self.triggered = true;
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("cf9_reset".into())
-    }
-}
-
 fn psp_cmd_name(cmd: u8) -> &'static str {
     match cmd {
         0x02 => "SMM_INFO",
@@ -1603,9 +1443,7 @@ impl Phoenix {
             post: PostPort::default(),
             pmio_port: FchPmioPort::default(),
             pm1: Latch::default(),
-            pm_tmr: AcpiPmTimer {
-                clock: clock.clone(),
-            },
+            pm_tmr: AcpiPmTimer::new(clock.clone()),
             hpet: Hpet::new(clock),
             apm_port: ApmPort(Rc::clone(&sw_smi)),
             fch_smi_sts: FchSmiStatusMmio(Rc::clone(&sw_smi)),
