@@ -17,6 +17,7 @@ pub const STATUS_W1C_MASK: u16 = 0xf900;
 pub const CMD_IO_ENABLE: u16 = 1 << 0;
 pub const CMD_MEM_ENABLE: u16 = 1 << 1;
 pub const CMD_BUS_MASTER: u16 = 1 << 2;
+pub const CMD_INTX_DISABLE: u16 = 1 << 10;
 
 /// PCIe Configuration Request Retry Status (CRS) Software Visibility sentinel
 /// returned on Vendor/Device ID (`0x00`) reads while a function is still

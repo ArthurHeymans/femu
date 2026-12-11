@@ -110,6 +110,9 @@ pub trait Chipset {
         unreachable!("no interrupt controller requested an interrupt")
     }
 
+    /// Broadcasts a local APIC EOI for `vector` to chipset I/O APICs.
+    fn eoi(&mut self, _vector: u8) {}
+
     /// Notifies the chipset when software writes an MSR (e.g. AMD MMIO_CONF_BASE).
     fn msr_written(&mut self, _index: u32, _value: u64) {}
 
@@ -126,11 +129,30 @@ pub trait Chipset {
     }
 }
 
+/// CPU vendor architecture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+}
+
+/// Per-core topology passed to [`CpuModel::cpuid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTopology {
+    /// Initial APIC ID of the executing logical processor.
+    pub apic_id: u8,
+    /// Total number of logical processors in the machine.
+    pub cores: usize,
+}
+
 /// The processor a board is fitted with.
 pub struct CpuModel {
+    /// CPU vendor (drives LAPIC extended features and microcode MSR rules).
+    pub vendor: CpuVendor,
     /// Family, model and stepping, left in EDX at reset.
     pub signature: u32,
-    pub cpuid: fn(leaf: u32, subleaf: u32) -> [u32; 4],
+    /// Returns `[EAX, EBX, ECX, EDX]` for `(leaf, subleaf, topology)`.
+    pub cpuid: fn(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4],
     /// The model-specific registers that exist, with their scopes, write
     /// masks, lock bits and reset values.
     pub msrs: Vec<MsrSpec>,

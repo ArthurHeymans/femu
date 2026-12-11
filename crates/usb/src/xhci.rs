@@ -335,6 +335,12 @@ impl XhciController {
         self.dma.set_bme_enabled(enabled);
     }
 
+    /// True when Interrupter 0 has a pending, enabled interrupt (`IMAN.IP & IMAN.IE`)
+    /// and controller-wide interrupts are enabled (`USBCMD.INTE`).
+    pub fn interrupt_pending(&self) -> bool {
+        (self.usbcmd & (1 << 2)) != 0 && (self.iman & 0b11) == 0b11
+    }
+
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }

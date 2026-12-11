@@ -484,6 +484,14 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                                 nvme.dma_violations().len()
                             );
                         }
+                        let gpio_violations = machine.system.chipset.gpio.take_violations();
+                        for v in &gpio_violations {
+                            eprintln!("gpio violation: {v}");
+                        }
+                        let xhci_violations = machine.system.chipset.xhci.take_violations();
+                        for v in &xhci_violations {
+                            eprintln!("xhci violation: {v}");
+                        }
                         trace = Some(std::mem::replace(
                             &mut machine.system.trace,
                             Trace::discard(),

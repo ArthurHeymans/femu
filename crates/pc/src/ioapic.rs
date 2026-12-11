@@ -13,6 +13,10 @@ pub const PINS: usize = 24;
 const VERSION: u32 = 0x20 | (PINS as u32 - 1) << 16;
 /// An entry is masked after reset.
 const MASKED: u64 = 1 << 16;
+/// Trigger mode bit in a redirection entry (0 = edge, 1 = level).
+const LEVEL_TRIGGERED: u64 = 1 << 15;
+/// Remote IRR status bit in a redirection entry (read-only, set while level IRQ in service).
+const REMOTE_IRR: u64 = 1 << 14;
 /// Delivery status and remote IRR are read-only; the rest is reserved.
 const ENTRY_WRITABLE: u64 = 0xff00_0000_0001_afff;
 
@@ -38,7 +42,12 @@ pub struct IoApic {
     id: u32,
     id_width: IdWidth,
     pub redirection: [u64; PINS],
+    /// Latched pending edge interrupts.
     pending: u32,
+    /// Current asserted level of each input pin.
+    line_level: u32,
+    /// Level-triggered interrupts currently in service awaiting LAPIC EOI.
+    remote_irr: u32,
 }
 
 impl Default for IoApic {
@@ -49,6 +58,8 @@ impl Default for IoApic {
             id_width: IdWidth::Four,
             redirection: [MASKED; PINS],
             pending: 0,
+            line_level: 0,
+            remote_irr: 0,
         }
     }
 }
@@ -83,28 +94,80 @@ impl IoApic {
         }
     }
 
-    /// True when at least one unmasked pin has a pending interrupt with a valid vector.
-    pub fn pending(&self) -> bool {
-        (0..PINS).any(|pin| {
-            (self.pending & (1u32 << pin)) != 0
-                && (self.redirection[pin] & MASKED) == 0
-                && (self.redirection[pin] & 0xff) >= 0x20
-        })
+    /// Drives the level of interrupt input pin (`0..PINS`).
+    ///
+    /// For edge-triggered pins (trigger mode = 0), a rising edge latches the
+    /// interrupt if unmasked. For level-triggered pins (trigger mode = 1), the
+    /// asserted level remains pending until deasserted and re-triggers after
+    /// EOI if the line is still asserted.
+    pub fn set_level(&mut self, pin: u8, asserted: bool) {
+        let idx = usize::from(pin);
+        if idx >= PINS {
+            return;
+        }
+        let bit = 1u32 << pin;
+        let was_asserted = (self.line_level & bit) != 0;
+        if asserted {
+            self.line_level |= bit;
+            if !was_asserted && (self.redirection[idx] & LEVEL_TRIGGERED) == 0 {
+                self.raise(pin);
+            }
+        } else {
+            self.line_level &= !bit;
+        }
     }
 
-    /// Acknowledges the lowest-numbered pending unmasked pin and returns its vector.
-    pub fn acknowledge(&mut self) -> Option<u8> {
+    /// Broadcast EOI for `vector`: clears Remote IRR on any level-triggered pin
+    /// programmed with `vector`, allowing a still-asserted line to re-fire.
+    pub fn eoi(&mut self, vector: u8) {
         for pin in 0..PINS {
             let bit = 1u32 << pin;
-            if (self.pending & bit) != 0
-                && (self.redirection[pin] & MASKED) == 0
-                && (self.redirection[pin] & 0xff) >= 0x20
-            {
-                self.pending &= !bit;
-                return Some((self.redirection[pin] & 0xff) as u8);
+            if (self.remote_irr & bit) != 0 && (self.redirection[pin] & 0xff) as u8 == vector {
+                self.remote_irr &= !bit;
             }
         }
-        None
+    }
+
+    fn pin_ready(&self, pin: usize) -> Option<u8> {
+        let entry = self.redirection[pin];
+        if (entry & MASKED) != 0 {
+            return None;
+        }
+        let vec = (entry & 0xff) as u8;
+        if vec < 0x20 {
+            return None;
+        }
+        let bit = 1u32 << pin;
+        let active = if (entry & LEVEL_TRIGGERED) != 0 {
+            (self.line_level & bit) != 0 && (self.remote_irr & bit) == 0
+        } else {
+            (self.pending & bit) != 0
+        };
+        active.then_some(vec)
+    }
+
+    /// Highest-priority pending vector on this I/O APIC, if any.
+    pub fn highest_pending_vector(&self) -> Option<u8> {
+        (0..PINS).filter_map(|pin| self.pin_ready(pin)).max()
+    }
+
+    /// True when at least one unmasked pin has a pending interrupt with a valid vector.
+    pub fn pending(&self) -> bool {
+        self.highest_pending_vector().is_some()
+    }
+
+    /// Acknowledges the highest-priority pending unmasked pin and returns its vector.
+    pub fn acknowledge(&mut self) -> Option<u8> {
+        let (pin, vec) = (0..PINS)
+            .filter_map(|pin| self.pin_ready(pin).map(|vec| (pin, vec)))
+            .max_by_key(|&(_, vec)| vec)?;
+        let bit = 1u32 << pin;
+        if (self.redirection[pin] & LEVEL_TRIGGERED) != 0 {
+            self.remote_irr |= bit;
+        } else {
+            self.pending &= !bit;
+        }
+        Some(vec)
     }
 
     /// The redirection entry and which half of it `index` selects.
@@ -120,7 +183,13 @@ impl Device for IoApic {
             (Self::INDEX, ..) => self.index.into(),
             (Self::DATA, 0, _) => self.id.into(),
             (Self::DATA, 1, _) => VERSION.into(),
-            (Self::DATA, _, Some((pin, shift))) => self.redirection[pin] >> shift & 0xffff_ffff,
+            (Self::DATA, _, Some((pin, shift))) => {
+                let mut entry = self.redirection[pin];
+                if (self.remote_irr & (1u32 << pin)) != 0 {
+                    entry |= REMOTE_IRR;
+                }
+                entry >> shift & 0xffff_ffff
+            }
             _ => 0,
         }
     }
@@ -211,5 +280,33 @@ mod tests {
         amd.write(0x00, Width::B1, 0);
         amd.write(0x10, Width::B4, 0x2100_0000);
         assert_eq!(amd.read(0x10, Width::B4), 0x2100_0000);
+    }
+
+    #[test]
+    fn level_triggered_pin_tracks_remote_irr_and_retriggers_after_eoi() {
+        let mut apic = IoApic::with_8bit_id();
+        // Assert pin 13 while masked; unmasking a level-triggered pin must deliver it.
+        apic.set_level(13, true);
+        assert!(!apic.pending());
+
+        // Program pin 13: level-triggered (bit 15), unmasked, vector 0x65.
+        apic.write(0x00, Width::B1, 0x10 + 13 * 2);
+        apic.write(0x10, Width::B4, (1 << 15) | 0x65);
+        assert!(apic.pending());
+        assert_eq!(apic.acknowledge(), Some(0x65));
+        // Remote IRR (bit 14) is set while in service, suppressing redelivery.
+        assert_ne!(apic.read(0x10, Width::B4) & (1 << 14), 0);
+        assert!(!apic.pending());
+
+        // EOI while line is still asserted re-triggers immediately (no lost interrupt).
+        apic.eoi(0x65);
+        assert_eq!(apic.read(0x10, Width::B4) & (1 << 14), 0);
+        assert!(apic.pending());
+        assert_eq!(apic.acknowledge(), Some(0x65));
+
+        // Deassert line before EOI: stays quiet after EOI.
+        apic.set_level(13, false);
+        apic.eoi(0x65);
+        assert!(!apic.pending());
     }
 }

@@ -12,9 +12,10 @@ use femu_pc::ioapic::IoApic;
 use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
-use femu_pc::{Access, Chipset, CpuModel, MsrSpec};
+use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::{
-    Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PcieFunction,
+    Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
+    PcieFunction,
 };
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
@@ -45,7 +46,8 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
-    // Leaf 1: signature 00a70f52, 16 logical CPUs, SSE3..AVX/AES/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC
+    // Leaf 1: signature 00a70f52, SSE3..AVX/AES/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC
+    // (EBX[31:24] APIC ID and EBX[23:16] logical processor count patched dynamically).
     ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x7ed8_320b, 0x178b_fbff]),
     // Leaf 7.0: FSGSBASE, BMI1, AVX2, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA
     (
@@ -120,7 +122,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     // Advanced power management (invariant TSC)
     ((0x8000_0007, 0), [0, 0, 0, 0x0000_6599]),
-    // Address sizes: 48-bit physical, 48-bit virtual (NC/ApicIdSize patched per core count in System::cpuid)
+    // Address sizes: 48-bit physical, 48-bit virtual (NC/ApicIdSize patched per core count)
     ((0x8000_0008, 0), [0x0000_3030, 0x3193_f257, 0x0000_4000, 0]),
     // SVM (0x8000_000a): revision 1, 32768 ASIDs, the 8945HS's features.
     // VMRUN isn't implemented; enabling SVM is (EFER.SVME, VM_HSAVE_PA).
@@ -130,19 +132,65 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     // IBS (0x8000_001b): the 8945HS's features (PPR 57019 IbsIdEax, 0BFFh).
     ((0x8000_001b, 0), [0x0000_0bff, 0, 0, 0]),
-    // Extended topology (0x8000_001e): ExtendedApicId/CoreId patched per core in System::cpuid
+    // Extended topology (0x8000_001e): ExtendedApicId/CoreId patched per core
     ((0x8000_001e, 0), [0, 0, 0, 0]),
     // SME/SEV (0x8000_001f): none active
     ((0x8000_001f, 0), [0, 0, 0, 0]),
 ];
 
-fn cpuid(leaf: u32, subleaf: u32) -> [u32; 4] {
+fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let subleaf = match leaf {
         0x4 | 0x7 | 0xb | 0xd | 0x1f | 0x8000_001d | 0x8000_0026 => subleaf,
         _ => 0,
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
-    entry.map_or([0; 4], |(_, regs)| *regs)
+    let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
+    let num_cores = topology.cores.max(1) as u32;
+    let apic_id = u32::from(topology.apic_id);
+    match leaf {
+        0x1 => {
+            regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+        }
+        0xb => {
+            match subleaf {
+                // Subleaf 0 (SMT level): 1 logical processor per core (no SMT).
+                0 => {
+                    regs[0] = 0;
+                    regs[1] = 1;
+                    regs[3] = apic_id;
+                }
+                // Subleaf 1 (Core level): `num_cores` logical processors in package.
+                1 => {
+                    regs[0] = num_cores.next_power_of_two().trailing_zeros();
+                    regs[1] = num_cores;
+                    regs[3] = apic_id;
+                }
+                // Subleaves >= 2: level type 0, ECX[7:0] = subleaf, EDX = x2APIC ID.
+                _ => {
+                    regs = [0, 0, subleaf & 0xff, apic_id];
+                }
+            }
+        }
+        0x8000_0008 => {
+            // ECX[7:0] = NC (logical cores - 1), ECX[15:12] = ApicIdSize.
+            let nc = num_cores.saturating_sub(1) & 0xff;
+            let apic_id_size = if num_cores <= 1 {
+                0
+            } else {
+                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+            };
+            regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
+        }
+        0x8000_001e => {
+            // AMD Processor Topology Information:
+            // EAX = ExtendedApicId, EBX[7:0] = CoreId, EBX[15:8] = ThreadsPerCore - 1 (0 = 1 thread).
+            regs[0] = apic_id;
+            regs[1] = apic_id;
+            regs[2] = 0;
+        }
+        _ => {}
+    }
+    regs
 }
 
 fn msrs() -> Vec<MsrSpec> {
@@ -243,6 +291,7 @@ pub fn ryzen_8945hs() -> CpuModel {
 /// AMD Ryzen 9 8945HS CPU model with `cores` logical cores (`1..=8`).
 pub fn ryzen_8945hs_with_cores(cores: CoreCount) -> CpuModel {
     CpuModel {
+        vendor: CpuVendor::Amd,
         signature: SIGNATURE,
         cpuid,
         msrs: msrs(),
@@ -804,6 +853,24 @@ impl Hpet {
 
     fn counter(&self) -> u64 {
         self.raw_ticks().wrapping_sub(self.counter_offset)
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        if self.config & 1 == 0 {
+            return None;
+        }
+        let now_ticks = self.counter();
+        let now_ns = self.clock.now();
+        self.timers
+            .iter()
+            .filter(|t| t.armed && (t.config & (1 << 2)) != 0)
+            .map(|t| {
+                let rem_ticks = t.comparator.saturating_sub(now_ticks);
+                // Convert 14.31818 MHz ticks back to nanoseconds (rounding up).
+                let rem_ns = (u128::from(rem_ticks) * 1_000_000_000).div_ceil(14_318_180) as u64;
+                now_ns.saturating_add(rem_ns)
+            })
+            .min()
     }
 
     fn tick(&mut self, ioapic: &mut IoApic) {
@@ -1651,7 +1718,9 @@ impl Phoenix {
         igpu.header.set_mmio_bar(5, 0x0008_0000);
 
         // Internal Phoenix USB 3.x xHCI0 controller (1022:15b9) on Internal Bus A (bus_a:00.3).
-        let xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
+        // Hardware config byte 0x3d reads 4 (INTD#).
+        let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
+        xhci.pci.header.interrupt_pin.set(4); // INTD#
 
         // Pre-initialize FCH MMIO ACPI timer/power defaults.
         let mut fch_mmio = FchAcpiMmio::default();
@@ -2296,15 +2365,37 @@ impl Chipset for Phoenix {
             };
             nvme.process_dma(&mut self.ram, &xlat);
         }
+        let xhci_cmd = self.xhci.pci.header.command.get();
         if self.xhci_bar0().is_some() {
-            let xhci_bme = self.xhci.pci.header.command.get() & CMD_BUS_MASTER != 0;
-            self.xhci.set_dma_bme_enabled(xhci_bme);
+            self.xhci
+                .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
             self.xhci.process(&mut self.ram);
+        }
+        let xhci_int_pending = self.xhci.interrupt_pending();
+        // Mirror controller interrupt status into PCI Status.IS (bit 3).
+        let status = self.xhci.pci.header.status.get();
+        self.xhci.pci.header.status.set(if xhci_int_pending {
+            status | (1 << 3)
+        } else {
+            status & !(1 << 3)
+        });
+        let irq_active = xhci_int_pending && (xhci_cmd & CMD_INTX_DISABLE) == 0;
+        let intx_pin = self.xhci.pci.header.interrupt_pin.get().saturating_sub(1);
+        if let Some(nbio_pin) = self
+            .host_bridge
+            .smn
+            .borrow()
+            .nbio_bridge_irq_pin((8 << 3) | 1, intx_pin)
+        {
+            self.nbio_ioapic.set_level(nbio_pin, irq_active);
         }
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.xhci.next_event_ns()
+        [self.hpet.next_event_ns(), self.xhci.next_event_ns()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
@@ -2318,7 +2409,7 @@ impl Chipset for Phoenix {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.ioapic.pending() || self.pic.pending()
+        self.ioapic.pending() || self.nbio_ioapic.pending() || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2327,9 +2418,20 @@ impl Chipset for Phoenix {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        self.ioapic
-            .acknowledge()
-            .unwrap_or_else(|| self.pic.acknowledge())
+        match (
+            self.ioapic.highest_pending_vector(),
+            self.nbio_ioapic.highest_pending_vector(),
+        ) {
+            (Some(fch), Some(nbio)) if nbio > fch => self.nbio_ioapic.acknowledge().unwrap(),
+            (Some(_), _) => self.ioapic.acknowledge().unwrap(),
+            (None, Some(_)) => self.nbio_ioapic.acknowledge().unwrap(),
+            (None, None) => self.pic.acknowledge(),
+        }
+    }
+
+    fn eoi(&mut self, vector: u8) {
+        self.ioapic.eoi(vector);
+        self.nbio_ioapic.eoi(vector);
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {
@@ -2626,12 +2728,46 @@ mod tests {
     #[test]
     fn xsave_cpuid_subleaves_match_advertised_xcr0_size() {
         let model = ryzen_8945hs();
-        let [xcr0_lo, cur_size, max_size, _] = (model.cpuid)(0xd, 0);
+        let topo = CpuTopology {
+            apic_id: 0,
+            cores: model.cores,
+        };
+        let [xcr0_lo, cur_size, max_size, _] = (model.cpuid)(0xd, 0, topo);
         assert_eq!(xcr0_lo, 0x7); // x87 + SSE + AVX
-        let [avx_size, avx_offset, _, _] = (model.cpuid)(0xd, 2);
+        let [avx_size, avx_offset, _, _] = (model.cpuid)(0xd, 2, topo);
         assert_eq!(avx_offset, 576);
         assert_eq!(avx_size, 256);
         assert_eq!(avx_offset + avx_size, cur_size);
         assert_eq!(cur_size, max_size);
+    }
+
+    #[test]
+    fn phoenix_cpuid_reports_per_core_topology() {
+        let model = ryzen_8945hs_with_cores(CoreCount::new(4).unwrap());
+        for core in 0..model.cores {
+            let topo = CpuTopology {
+                apic_id: core as u8,
+                cores: model.cores,
+            };
+            let [_, ebx1, _, _] = (model.cpuid)(0x1, 0, topo);
+            assert_eq!((ebx1 >> 16) & 0xff, model.cores as u32);
+
+            let [eax_b1, ebx_b1, _, edx_b1] = (model.cpuid)(0xb, 1, topo);
+            assert_eq!(eax_b1, 2); // log2(4)
+            assert_eq!(ebx_b1, model.cores as u32);
+            assert_eq!(edx_b1, core as u32);
+
+            let [eax_b2, ebx_b2, ecx_b2, edx_b2] = (model.cpuid)(0xb, 2, topo);
+            assert_eq!([eax_b2, ebx_b2, ecx_b2, edx_b2], [0, 0, 2, core as u32]);
+
+            let [_, _, ecx_8, _] = (model.cpuid)(0x8000_0008, 0, topo);
+            assert_eq!(ecx_8 & 0xff, (model.cores - 1) as u32);
+            assert_eq!((ecx_8 >> 12) & 0xf, 2); // ApicIdSize
+
+            let [eax_1e, ebx_1e, ecx_1e, _] = (model.cpuid)(0x8000_001e, 0, topo);
+            assert_eq!(eax_1e, core as u32);
+            assert_eq!(ebx_1e, core as u32);
+            assert_eq!(ecx_1e, 0);
+        }
     }
 }

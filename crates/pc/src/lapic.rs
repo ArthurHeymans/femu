@@ -101,6 +101,8 @@ pub struct LocalApic {
     irr: [u32; 8],
     /// In-service interrupts (ISR), 256 vectors.
     isr: [u32; 8],
+    /// Last vector acknowledged via EOI, waiting to be broadcast to the chipset's I/O APICs.
+    pending_eoi: Option<u8>,
 }
 
 /// AMD's extended APIC registers (PPR 57019 APICx400-APICx530): the feature
@@ -278,7 +280,21 @@ impl LocalApic {
         self.eoi.set(0);
         if let Some(vector) = Self::highest(&self.isr) {
             self.isr[usize::from(vector / 32)] &= !(1 << (vector % 32));
+            self.pending_eoi = Some(vector);
         }
+    }
+
+    /// Marks an externally delivered interrupt `vector` as in-service so the
+    /// subsequent LAPIC EOI write can broadcast it back to the I/O APICs.
+    pub fn mark_in_service(&mut self, vector: u8) {
+        if vector >= 16 {
+            self.isr[usize::from(vector / 32)] |= 1 << (vector % 32);
+        }
+    }
+
+    /// Consumes the vector of the last EOI write, for broadcast to I/O APICs.
+    pub fn take_eoi(&mut self) -> Option<u8> {
+        self.pending_eoi.take()
     }
 
     /// Latches `vector` in the interrupt request register.
