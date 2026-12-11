@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bd82x6x;
 pub mod ehci;
 pub mod gm965;
 pub mod gma950;
@@ -10,5 +11,9 @@ pub mod i801;
 pub mod i945;
 pub mod ich;
 pub mod merom;
+pub mod model_206ax;
+pub mod sandybridge;
+pub mod snb_dram;
+pub mod snb_igd;
 pub mod spi;
 pub mod yonah;

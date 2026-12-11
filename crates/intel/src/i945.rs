@@ -7,7 +7,7 @@ use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
 pub use crate::ich::{ESMRAMC, HOST_BRIDGE, IGD, LPC, PEG, SATA, SMBUS, SMRAMC};
-use crate::ich::{IchSouthbridge, within};
+use crate::ich::{IchGeneration, IchSouthbridge, within};
 
 /// What one count of a rank boundary register stands for. The datasheet says
 /// 128 MiB; firmware that boots the real machine programs 32 MiB units.
@@ -188,7 +188,7 @@ impl I945Ich7 {
             epbar: Latch::default(),
             dmibar: Latch::default(),
             peg_ext: Latch::default(),
-            ich: IchSouthbridge::new(flash, lpc, functions, false, clock),
+            ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Ich7, clock),
         };
         chipset.host.reset();
         chipset.mchbar.reset();

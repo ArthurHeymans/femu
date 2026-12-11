@@ -367,6 +367,11 @@ impl Cpu {
             | M::Clflushopt => {}
             M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
+            // A non-temporal store is a store: there is no cache to bypass.
+            M::Movnti => {
+                let value = self.read(env, instr, 1)?;
+                return self.write(env, instr, 0, value);
+            }
             // Between MMX/XMM registers, general registers and memory. The
             // narrower source of MOVD/MOVQ is zero-extended into MMX/XMM.
             M::Movd | M::Movq => {
@@ -1401,6 +1406,9 @@ impl Cpu {
                     | Code::Loope_rel8_32_CX
                     | Code::Loopne_rel8_16_CX
                     | Code::Loopne_rel8_32_CX => Width::B2,
+                    Code::Loop_rel8_64_RCX | Code::Loope_rel8_64_RCX | Code::Loopne_rel8_64_RCX => {
+                        Width::B8
+                    }
                     _ => Width::B4,
                 };
                 let count = self.reg(gpr::CX, cw).wrapping_sub(1) & cw.mask();
@@ -1630,10 +1638,10 @@ impl Cpu {
                 env.cr0_written(self.cr0);
             }
             M::Clts => self.cr0 &= !(1 << 3),
-            // No cache or TLB is modelled, so there is nothing to flush.
-            M::Invd
-            | M::Wbinvd
-            | M::Invlpg
+            M::Invd | M::Wbinvd => env.cache_invalidated(),
+            // No TLB or cache line state is modelled, so there is nothing to
+            // flush.
+            M::Invlpg
             | M::Invpcid
             | M::Clflush
             | M::Prefetch
