@@ -149,6 +149,10 @@ impl<const N: usize> Default for Latch<N> {
 }
 
 impl<const N: usize> Device for Latch<N> {
+    fn storage_only(&self, _offset: u64) -> bool {
+        true
+    }
+
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let byte = |i| self.0.get((offset + i) as usize).copied().unwrap_or(0);
         (0..width.bytes()).fold(0, |value, i| value | u64::from(byte(i)) << (8 * i))

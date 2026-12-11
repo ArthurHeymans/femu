@@ -157,6 +157,11 @@ pub trait Device {
         None
     }
 
+    /// True for a passive latch. False does not imply full emulation.
+    fn storage_only(&self, _offset: u64) -> bool {
+        false
+    }
+
     /// The name of the register at `offset`, for the access log.
     fn name(&self, _offset: u64) -> Option<String> {
         None

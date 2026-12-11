@@ -9,6 +9,7 @@
 
 pub mod acpi;
 pub mod ata;
+mod audit;
 mod car;
 pub mod chromeec;
 pub mod cmos;
@@ -30,6 +31,7 @@ pub mod uart;
 
 use femu_bus::{Hit, Width};
 
+pub use audit::Audit;
 pub use femu_x86::SmmFormat;
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};

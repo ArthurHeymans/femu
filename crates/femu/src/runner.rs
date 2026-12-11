@@ -64,12 +64,15 @@ pub(super) enum Outcome {
     Limit,
     Reset,
     Serial,
+    Write,
     Stopped(Stop),
 }
 impl Outcome {
-    pub fn check(self, options: &Options) -> Result<(), Box<dyn Error>> {
+    pub fn check(self, options: &Options, trace: &Trace) -> Result<(), Box<dyn Error>> {
+        options.report.finish(trace)?;
         match self {
-            Self::Serial => Ok(()),
+            Self::Serial | Self::Write => Ok(()),
+            _ if options.report.checkpoint.is_some() => Err("missing write milestone".into()),
             Self::Reset => Err("platform reset limit reached".into()),
             _ if options.console.expected.is_some() => Err(format!(
                 "missing serial milestone: {:?}",
@@ -90,6 +93,15 @@ pub(super) fn execute<C: Chipset>(
 ) -> Result<Outcome, Box<dyn Error>> {
     let mut recent = VecDeque::with_capacity(64);
     let stop = loop {
+        if machine
+            .system
+            .trace
+            .audit
+            .as_ref()
+            .is_some_and(femu_pc::Audit::reached)
+        {
+            break Outcome::Write;
+        }
         if options.console.seen.get() {
             break Outcome::Serial;
         }
@@ -128,6 +140,7 @@ pub(super) fn execute<C: Chipset>(
     let reason = match &stop {
         Outcome::Limit => "instruction limit reached".into(),
         Outcome::Reset => "platform reset requested".into(),
+        Outcome::Write => "write milestone reached".into(),
         Outcome::Serial => "serial milestone reached".into(),
         Outcome::Stopped(Stop::Halted) => "processor halted with interrupts disabled".into(),
         Outcome::Stopped(Stop::Trap(Trap::Fault(fault))) => format!("fault {fault:?}"),
@@ -257,7 +270,7 @@ pub(super) fn rebooting<C: Reboot>(
         if matches!(outcome, Outcome::Reset) && remaining == 0 {
             return Err("instruction budget exhausted at reset".into());
         }
-        return outcome.check(options);
+        return outcome.check(options, &machine.system.trace);
     }
     unreachable!()
 }

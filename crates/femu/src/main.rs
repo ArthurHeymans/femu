@@ -12,6 +12,7 @@ mod x220;
 mod x60;
 mod x61;
 
+mod report;
 mod runner;
 use std::error::Error;
 use std::fs::File;
@@ -52,6 +53,12 @@ options:
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
+  --coverage               count observable gaps even without tracing
+  --strict                 fail on unaccepted gaps
+  --allow-gaps <file>      exact gap keys, one per line (implies --strict)
+  --snapshot <file>        save last attempted writes by device, offset and width
+  --compare <file>         show differences against an earlier snapshot
+  --expect-write <key=hex> stop at the first matching snapshot write
   --expect-serial <text>   stop successfully only when the console prints text
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
@@ -91,6 +98,7 @@ enum Board {
 }
 
 struct Options {
+    report: report::Report,
     console: runner::Console,
     board: Board,
     cores: usize,
@@ -226,6 +234,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut max_instructions = 100_000_000;
     let mut trace = None;
     let mut no_trace = false;
+    let mut report = report::Report::default();
     let mut expect = None;
     let mut x60_tpm = false;
     let mut instructions = false;
@@ -292,6 +301,21 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--trace" => trace = Some(PathBuf::from(value()?)),
             "--no-trace" => no_trace = true,
+            "--coverage" => report.coverage = true,
+            "--strict" => report.strict = true,
+            "--allow-gaps" => {
+                report.allow = Some(value()?.into());
+                report.strict = true;
+            }
+            "--snapshot" => report.snapshot = Some(value()?.into()),
+            "--compare" => report.compare = Some(value()?.into()),
+            "--expect-write" => {
+                let arg = value()?;
+                let (key, hex) = arg.rsplit_once('=').ok_or("expected snapshot key=hex")?;
+                let n = u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+                    .map_err(|_| "invalid write value")?;
+                report.checkpoint = Some((key.to_owned(), n));
+            }
             "--expect-serial" => expect = Some(value()?),
             "--x60-tpm" => x60_tpm = true,
             "--instructions" => instructions = true,
@@ -377,10 +401,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         Some(ref s) => Some(parse_nic(s, nic_ulp)?),
         None => None,
     };
+    if expect.is_some() && report.checkpoint.is_some() {
+        return Err("choose one of --expect-write or --expect-serial".into());
+    }
     if x60_tpm && !matches!(board, Board::X60) {
         return Err("--x60-tpm requires --machine x60".into());
     }
     Ok(Options {
+        report,
         console: runner::Console::new(expect)?,
         board,
         cores,
@@ -519,7 +547,7 @@ where
             }
         }
     }
-    outcome.check(options)
+    outcome.check(options, &machine.system.trace)
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {
@@ -540,6 +568,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         trace.set_event_log(Box::new(File::create(path)?));
     }
     let clock = Clock::new();
+    if options.report.enabled() {
+        trace.audit = Some(femu_pc::Audit::new(options.report.checkpoint.clone()));
+    }
     match options.board {
         Board::X60 => {
             let mut chipset = x60::chipset(flash, clock.clone(), options.console.writer());
@@ -954,7 +985,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             if let Some(ref path) = mailbox_log_path {
                 write_venice_mailbox_log(path, cs)?;
             }
-            outcome.check(options)
+            outcome.check(options, &machine.system.trace)
         }
     }
 }

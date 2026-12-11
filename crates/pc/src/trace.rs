@@ -4,6 +4,7 @@ use std::fmt::Arguments;
 use std::io::{self, BufWriter, Write};
 
 pub struct Trace {
+    pub audit: Option<crate::Audit>,
     out: Option<BufWriter<Box<dyn Write>>>,
     /// Optional dedicated high-level firmware event log (SMU/PSP/MPIO/SPI/IPMI/POST/PXE).
     /// Written independently of `out` so `--no-trace --event-log <file>` works at full speed.
@@ -20,6 +21,7 @@ pub struct Trace {
 impl Trace {
     pub fn new(out: Box<dyn Write>) -> Self {
         Self {
+            audit: None,
             out: Some(BufWriter::new(out)),
             event_log: None,
             at: (0, 0),
@@ -33,6 +35,7 @@ impl Trace {
     /// Counts events without formatting or writing them.
     pub fn discard() -> Self {
         Self {
+            audit: None,
             out: None,
             event_log: None,
             at: (0, 0),
@@ -41,6 +44,10 @@ impl Trace {
             repeats: 0,
             events: 0,
         }
+    }
+
+    pub(crate) fn text_enabled(&self) -> bool {
+        self.out.is_some()
     }
 
     /// Attaches a dedicated high-level firmware event log writer.
