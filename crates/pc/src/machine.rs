@@ -75,6 +75,7 @@ struct CoreState {
     cache: CacheAsRam,
     /// Revision of the microcode update loaded on this core; zero for none.
     microcode_revision: u64,
+    tsc_offset: u64,
 }
 
 impl CoreState {
@@ -85,6 +86,7 @@ impl CoreState {
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
             microcode_revision: 0,
+            tsc_offset: 0,
         }
     }
 }
@@ -429,6 +431,15 @@ impl<C: Chipset> Machine<C> {
 impl<C: Chipset> System<C> {
     /// The earliest scheduled event of the chipset and the local APIC
     /// timers, for clock fast-forwarding.
+    fn clock_ticks(&self) -> u64 {
+        (u128::from(self.clock.now()) * u128::from(self.tsc_mhz) / 1000) as u64
+    }
+
+    fn tsc(&self) -> u64 {
+        self.clock_ticks()
+            .wrapping_add(self.cores[self.current].tsc_offset)
+    }
+
     fn next_event_ns(&self) -> Option<u64> {
         let timers = self
             .cores
@@ -653,6 +664,7 @@ impl<C: Chipset> Env for System<C> {
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
         let (value, note) = match self.msrs.read(self.current, index) {
+            _ if index == 0x10 => (self.tsc(), ""),
             Some(value) => (value, ""),
             None => (0, "  (unmodelled)"),
         };
@@ -682,7 +694,14 @@ impl<C: Chipset> Env for System<C> {
             self.idle_time_reads = 0;
             return Some(());
         }
-        let note = match self.msrs.write(self.current, index, value) {
+        let result = if index == 0x10 {
+            // IA32_TIME_STAMP_COUNTER changes this core's epoch, not device time.
+            self.cores[self.current].tsc_offset = value.wrapping_sub(self.clock_ticks());
+            MsrWrite::Written
+        } else {
+            self.msrs.write(self.current, index, value)
+        };
+        let note = match result {
             MsrWrite::Written => "",
             MsrWrite::Locked => "  (locked)",
             MsrWrite::ReadOnly => "  (read-only)",
@@ -742,7 +761,7 @@ impl<C: Chipset> Env for System<C> {
                 }
             }
         }
-        self.clock.now() * self.tsc_mhz / 1000
+        self.tsc()
     }
 
     fn cr0_written(&mut self, cr0: u64) {
@@ -868,6 +887,17 @@ mod tests {
 
     fn machine(code: &[(u16, &[u8])]) -> Machine<Minimal> {
         machine_with_cores(code, 1)
+    }
+
+    #[test]
+    fn resetting_the_tsc_does_not_rewind_devices_or_other_cores() {
+        let mut system = machine_with_cores(&[], 2).system;
+        system.clock.advance(500);
+        system.wrmsr(0x10, 0).unwrap();
+        assert_eq!(system.rdmsr(0x10), Some(0));
+        assert_eq!(system.rdtsc(), NANOSECONDS_PER_IO);
+        system.current = 1;
+        assert_eq!(system.rdmsr(0x10), Some(500 + NANOSECONDS_PER_IO));
     }
 
     /// The sequence firmware uses: a write-back range, ranges on, cache on.

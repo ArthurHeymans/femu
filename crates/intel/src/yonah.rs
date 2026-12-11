@@ -97,6 +97,14 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0x1a0, 0x0000_0003_6497_3488),        // IA32_MISC_ENABLE
         MsrSpec::rw(0x2ff, 0),                            // IA32_MTRR_DEF_TYPE
     ];
+    // MTRRCAP.FIX. Preserve fixed-range programming for readback, not
+    // cache timing. CAR tracks only the variable write-back ranges.
+    msrs.extend(
+        [0x250, 0x258, 0x259]
+            .into_iter()
+            .chain(0x268..=0x26f)
+            .map(|index| MsrSpec::rw(index, 0)),
+    );
     // Eight variable ranges, per MTRRcap (FEh), private to each core.
     msrs.extend((0x200..0x210).map(|index| MsrSpec::rw(index, 0)));
     msrs
