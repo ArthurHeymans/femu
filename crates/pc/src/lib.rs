@@ -20,7 +20,8 @@ pub mod ioapic;
 pub mod lapic;
 mod machine;
 pub mod msr;
-pub mod nvme;
+// Keep the original module path available to external boards.
+pub use femu_nvme as nvme;
 pub mod pic;
 pub mod pit;
 pub mod superio;

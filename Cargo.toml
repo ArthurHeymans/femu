@@ -25,6 +25,7 @@ femu-derive = { path = "crates/derive" }
 femu-i2c = { path = "crates/i2c" }
 femu-intel = { path = "crates/intel" }
 femu-net = { path = "crates/net" }
+femu-nvme = { path = "crates/nvme" }
 femu-pc = { path = "crates/pc" }
 femu-pci = { path = "crates/pci" }
 femu-smbus = { path = "crates/smbus" }
