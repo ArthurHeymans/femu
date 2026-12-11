@@ -130,6 +130,7 @@ pub enum Outcome {
 pub(crate) const CR0_PE: u64 = 1 << 0;
 pub(crate) const CR0_WP: u64 = 1 << 16;
 pub(crate) const CR0_PG: u64 = 1 << 31;
+pub(crate) const CR4_PAE: u64 = 1 << 5;
 pub(crate) const EFER_LME: u64 = 1 << 8;
 pub(crate) const EFER_LMA: u64 = 1 << 10;
 pub(crate) const IA32_EFER: u32 = 0xc000_0080;
@@ -359,7 +360,7 @@ impl Cpu {
         fetch: bool,
         user: bool,
     ) -> Exec<u64> {
-        if self.cr0 & CR0_PG == 0 || self.efer & EFER_LMA == 0 {
+        if self.cr0 & CR0_PG == 0 {
             return Ok(vaddr);
         }
         const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -389,6 +390,40 @@ impl Cpu {
             }
             Ok(())
         };
+
+        // 32-bit PAE paging (CR0.PG=1, CR4.PAE=1, EFER.LMA=0)
+        if self.efer & EFER_LMA == 0 {
+            if self.cr4 & CR4_PAE == 0 {
+                return unimplemented("32-bit non-PAE paging");
+            }
+            let v32 = vaddr & 0xffff_ffff;
+            let pdpt_addr = (self.cr3 & 0xffff_ffe0) + ((v32 >> 30) & 3) * 8;
+            let pdpte = env.mem_read(pdpt_addr, Width::B8);
+            if pdpte & PRESENT == 0 {
+                pf(false)?;
+            }
+            let pd_addr = (pdpte & ADDR_MASK) + ((v32 >> 21) & 0x1ff) * 8;
+            let pde = env.mem_read(pd_addr, Width::B8);
+            check(pde)?;
+            if pde & PAGE_SIZE != 0 {
+                let bits = ACCESSED | if write { DIRTY } else { 0 };
+                if pde & bits != bits {
+                    env.mem_write(pd_addr, Width::B8, pde | bits);
+                }
+                return Ok((pde & 0x000f_ffff_ffe0_0000) | (v32 & 0x1f_ffff));
+            }
+            if pde & ACCESSED == 0 {
+                env.mem_write(pd_addr, Width::B8, pde | ACCESSED);
+            }
+            let pt_addr = (pde & ADDR_MASK) + ((v32 >> 12) & 0x1ff) * 8;
+            let pte = env.mem_read(pt_addr, Width::B8);
+            check(pte)?;
+            let bits = ACCESSED | if write { DIRTY } else { 0 };
+            if pte & bits != bits {
+                env.mem_write(pt_addr, Width::B8, pte | bits);
+            }
+            return Ok((pte & ADDR_MASK) | (v32 & 0xfff));
+        }
 
         let pml4_addr = (self.cr3 & ADDR_MASK) + ((vaddr >> 39) & 0x1ff) * 8;
         let pml4e = env.mem_read(pml4_addr, Width::B8);
@@ -497,7 +532,7 @@ impl Cpu {
     pub(crate) fn decode(&self, env: &mut impl Env) -> Exec<Instruction> {
         let pc = self.pc();
         let mut code = [0u8; 15];
-        if self.cr0 & CR0_PG == 0 || self.efer & EFER_LMA == 0 {
+        if self.cr0 & CR0_PG == 0 {
             env.fetch(pc, &mut code);
             return Ok(
                 Decoder::with_ip(self.bitness(), &code, self.ip, DecoderOptions::NONE).decode(),

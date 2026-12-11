@@ -5,7 +5,7 @@ use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind,
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
-    CR0_PG, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
+    CR0_PG, CR4_PAE, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
     IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, Table, unimplemented,
 };
 use crate::{gpr, seg, simd};
@@ -518,6 +518,24 @@ impl Cpu {
             | M::Movntpd => {
                 let value = self.read_xmm(env, instr, 1)?;
                 self.write_xmm(env, instr, 0, value)?;
+            }
+            M::Addpd | M::Subpd | M::Mulpd | M::Divpd => {
+                let dst_reg = instr.op_register(0).number();
+                let a = self.xmm[dst_reg];
+                let b = self.read_xmm(env, instr, 1)?;
+                let op = |x: f64, y: f64| match instr.mnemonic() {
+                    M::Addpd => x + y,
+                    M::Subpd => x - y,
+                    M::Mulpd => x * y,
+                    M::Divpd => x / y,
+                    _ => unreachable!(),
+                };
+                let lo = op(f64::from_bits(a as u64), f64::from_bits(b as u64));
+                let hi = op(
+                    f64::from_bits((a >> 64) as u64),
+                    f64::from_bits((b >> 64) as u64),
+                );
+                self.xmm[dst_reg] = u128::from(lo.to_bits()) | (u128::from(hi.to_bits()) << 64);
             }
             M::Movsd | M::Movss => {
                 let is_64 = instr.mnemonic() == M::Movsd;
@@ -2737,8 +2755,8 @@ impl Cpu {
                 if value & CR0_PG != 0 {
                     if self.efer & EFER_LME != 0 {
                         self.efer |= EFER_LMA;
-                    } else {
-                        return unimplemented("32-bit paging");
+                    } else if self.cr4 & CR4_PAE == 0 {
+                        return unimplemented("32-bit non-PAE paging");
                     }
                 } else {
                     self.efer &= !EFER_LMA;
