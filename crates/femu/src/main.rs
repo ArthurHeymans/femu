@@ -61,6 +61,7 @@ options:
   --expect-write <key=hex> stop at the first matching snapshot write
   --expect-serial <text>   stop successfully only when the console prints text
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
+  --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
@@ -114,6 +115,7 @@ struct Options {
     trace: Option<PathBuf>,
     no_trace: bool,
     x60_tpm: bool,
+    x60_ahci: bool,
     x60_preamble: Option<u8>,
     instructions: bool,
     routes: bool,
@@ -239,6 +241,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut report = report::Report::default();
     let mut expect = None;
     let mut x60_tpm = false;
+    let mut x60_ahci = false;
     let mut x60_preamble = None;
     let mut instructions = false;
     let mut spd = Vec::new();
@@ -321,6 +324,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--expect-serial" => expect = Some(value()?),
             "--x60-tpm" => x60_tpm = true,
+            "--x60-ahci" => x60_ahci = true,
             "--x60-preamble" => {
                 x60_preamble = Some(
                     value()?
@@ -433,7 +437,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if expect.is_some() && report.checkpoint.is_some() {
         return Err("choose one of --expect-write or --expect-serial".into());
     }
-    if (x60_tpm || x60_preamble.is_some()) && !matches!(board, Board::X60) {
+    if (x60_ahci || x60_tpm || x60_preamble.is_some()) && !matches!(board, Board::X60) {
         return Err("X60 options require --machine x60".into());
     }
     Ok(Options {
@@ -452,6 +456,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         trace,
         no_trace,
         x60_tpm,
+        x60_ahci,
         x60_preamble,
         instructions,
         routes,
@@ -611,6 +616,10 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     match options.board {
         Board::X60 => {
             let mut chipset = x60::chipset(flash, clock.clone(), options.console.writer());
+            if options.x60_ahci {
+                let disk = options.disk.as_ref().map(std::fs::read).transpose()?;
+                x60::attach_ahci(&mut chipset, clock.clone(), disk);
+            }
             if options.x60_tpm {
                 x60::attach_tpm(&mut chipset);
             }
