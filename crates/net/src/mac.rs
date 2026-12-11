@@ -24,7 +24,45 @@ const NUM_MTA: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwFlagOwner {
     Software,
-    Firmware,
+    Firmware(Option<u32>),
+}
+
+/// Which I219 descriptor cache retains work until explicitly drained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetainedRing {
+    #[default]
+    None,
+    Tx,
+    Rx,
+}
+
+#[derive(Device)]
+struct NicConfig {
+    #[block(0, len = 0x40)]
+    header: Header,
+    #[reg(0xe4, ro, read = Self::ring_status)]
+    desc_ring_status: Reg<u32>,
+    retained: RetainedRing,
+}
+
+impl NicConfig {
+    fn ring_status(&mut self) -> u32 {
+        u32::from(self.retained != RetainedRing::None) << 8
+    }
+}
+
+const DISABLE_MULR_FIX: u32 = 1 << 13;
+const IOSFPC_TX_FIX: u32 = 1 << 16;
+const TARC_REQUESTS: u32 = 3 << 28;
+const TARC_TWO_REQUESTS: u32 = 2 << 28;
+
+#[derive(Default)]
+struct Spt {
+    iosfpc: u32,
+    tarc: u32,
+    fextnvm11: u32,
+    hung: bool,
+    tx_reported: bool,
 }
 
 /// Complete Intel GbE controller model implementing [`Device`] and [`PciEndpoint`].
@@ -36,7 +74,7 @@ pub struct IntelGbE {
     ral0_preloaded: bool,
     fwsm_rspciphy: bool,
 
-    pci: Header,
+    pci: NicConfig,
     irq_line: Option<Line>,
     dma: DmaBus,
     wire: Box<dyn WireBackend>,
@@ -71,7 +109,8 @@ pub struct IntelGbE {
     fextnvm3: u32,
     fextnvm4: u32,
     fextnvm7: u32,
-    fextnvm11: u32,
+    spt: Spt,
+    retain: RetainedRing,
     lan_init_done: bool,
     swflag_owner: Option<SwFlagOwner>,
 
@@ -119,7 +158,7 @@ impl IntelGbE {
 
         let nvm = Nvm::build(config.family, config.mac, config.active_nvm_bank);
         let phy = IntelPhy::new(
-            spec.phy,
+            config.phy(),
             config.link,
             config.family.ulp_boot(),
             config.family.me_mode(),
@@ -132,7 +171,11 @@ impl IntelGbE {
             active_nvm_bank: config.active_nvm_bank,
             ral0_preloaded: config.ral0_preloaded,
             fwsm_rspciphy: config.fwsm_rspciphy,
-            pci,
+            pci: NicConfig {
+                header: pci,
+                desc_ring_status: Reg::new(0),
+                retained: RetainedRing::None,
+            },
             irq_line: None,
             dma: DmaBus::new(DmaConfig::default()),
             wire,
@@ -165,10 +208,11 @@ impl IntelGbE {
             fextnvm3: 0,
             fextnvm4: 0,
             fextnvm7: 0,
-            fextnvm11: 0,
+            spt: Spt::default(),
+            retain: RetainedRing::None,
             lan_init_done: true,
             swflag_owner: if config.swflag_held_by_fw && spec.has_swflag {
-                Some(SwFlagOwner::Firmware)
+                Some(SwFlagOwner::Firmware(None))
             } else {
                 None
             },
@@ -189,6 +233,41 @@ impl IntelGbE {
 
         dev.init_power_on_regs();
         dev
+    }
+
+    /// Retain the selected cache after real DMA on SPT. Normal profiles do
+    /// not inject this intermittent silicon condition.
+    pub fn with_retained_ring(mut self, ring: RetainedRing) -> Self {
+        if self.family.is_spt() {
+            self.retain = ring;
+        }
+        self
+    }
+
+    /// Return link down for this many STATUS/BMSR polls on each negotiation.
+    pub fn with_negotiation_delay(mut self, polls: u32) -> Self {
+        self.phy.delay_negotiation(polls);
+        self
+    }
+
+    /// Inject an incomplete negotiation. Polling alone will not bring the
+    /// link up. Restart, reset or a new connection starts a fresh attempt.
+    pub fn stall_negotiation(&mut self) {
+        self.phy.stall_negotiation();
+    }
+
+    /// Model a firmware handoff with BMCR.PDOWN set until PHY reset or wake.
+    pub fn with_powered_down_phy(mut self) -> Self {
+        self.phy.power_down();
+        self
+    }
+
+    /// Firmware holds SWFLAG for exactly `polls` reads of EXTCNF_CTRL.
+    pub fn with_firmware_hold(mut self, polls: u32) -> Self {
+        if self.spec.has_swflag {
+            self.swflag_owner = (polls > 0).then_some(SwFlagOwner::Firmware(Some(polls)));
+        }
+        self
     }
 
     pub fn with_irq_line(mut self, line: Line) -> Self {
@@ -234,7 +313,7 @@ impl IntelGbE {
         if self.ims != 0 {
             issues.push("IMS non-zero");
         }
-        if self.pci.command.get() & 0x0004 != 0 {
+        if self.pci.header.command.get() & 0x0004 != 0 {
             issues.push("PCI Bus Master Enable still set");
         }
         if issues.is_empty() {
@@ -310,6 +389,8 @@ impl IntelGbE {
     }
 
     fn hardware_reset(&mut self) {
+        self.spt = Spt::default();
+        self.pci.retained = RetainedRing::None;
         self.rctl.set(0);
         self.tctl.set(0);
         self.icr.set(0);
@@ -325,6 +406,15 @@ impl IntelGbE {
     }
 
     fn perform_mac_reset(&mut self, with_phy_rst: bool) {
+        if self.pci.retained != RetainedRing::None && self.tx_ring.dlen != 0 {
+            self.violations
+                .push(NetViolation::ResetWithRetainedDescriptors);
+            self.spt.hung = true;
+            self.ctrl.modify(CTRL::RST::SET);
+            return;
+        }
+        self.spt = Spt::default();
+        self.pci.retained = RetainedRing::None;
         if self.spec.has_swflag && self.swflag_owner != Some(SwFlagOwner::Software) {
             self.violations.push(NetViolation::MissingSwFlag {
                 operation: "CTRL.RST",
@@ -359,8 +449,10 @@ impl IntelGbE {
         self.update_irq();
     }
 
-    fn read_status(&self) -> u32 {
+    fn read_status(&mut self) -> u32 {
+        self.phy.set_cable(self.wire.link_up());
         let link = self.phy.link();
+        self.phy.poll_link();
         let mut st = Reg::<u32, STATUS::Register>::new(0);
         if link.is_up() {
             st.modify(STATUS::LU::SET + STATUS::FD::SET + STATUS::SPEED.val(link.mac_speed_code()));
@@ -374,12 +466,15 @@ impl IntelGbE {
         st.get()
     }
 
-    fn read_extcnf_ctrl(&self) -> u32 {
+    fn read_extcnf_ctrl(&mut self) -> u32 {
         let mut r = Reg::<u32, EXTCNF_CTRL::Register>::new(self.extcnf_ctrl.get());
         if self.swflag_owner.is_some() {
             r.modify(EXTCNF_CTRL::MDIO_SW_OWNERSHIP::SET);
         } else {
             r.modify(EXTCNF_CTRL::MDIO_SW_OWNERSHIP::CLEAR);
+        }
+        if let Some(SwFlagOwner::Firmware(Some(left))) = self.swflag_owner {
+            self.swflag_owner = (left > 1).then_some(SwFlagOwner::Firmware(Some(left - 1)));
         }
         r.get()
     }
@@ -394,18 +489,19 @@ impl IntelGbE {
             (Some(SwFlagOwner::Software), false) => {
                 self.swflag_owner = None;
             }
-            (Some(SwFlagOwner::Firmware), false) => {
+            (Some(SwFlagOwner::Firmware(_)), false) => {
                 // Firmware still owns the flag; software tried to clear it.
                 self.violations.push(NetViolation::SpuriousSwFlagRelease);
             }
             (None, false)
             | (Some(SwFlagOwner::Software), true)
-            | (Some(SwFlagOwner::Firmware), true) => {}
+            | (Some(SwFlagOwner::Firmware(_)), true) => {}
         }
         self.extcnf_ctrl.set(val);
     }
 
     fn handle_mdic_write(&mut self, val: u32) {
+        self.phy.set_cable(self.wire.link_up());
         let req = Reg::<u32, MDIC::Register>::new(val);
         let phy_addr = req.read(MDIC::PHYADD) as u8;
         let reg = req.read(MDIC::REGADD) as u8;
@@ -505,13 +601,38 @@ impl IntelGbE {
         }
     }
 
+    /// A flush descriptor advances TDH without completing a packet. Only a
+    /// completed packet is subject to the SPT transmit errata.
+    fn spt_tx_progress(&mut self, completed_packet: bool) {
+        if self.spt.fextnvm11 & DISABLE_MULR_FIX != 0 {
+            if self.pci.retained == RetainedRing::Tx && self.tx_ring.dh == self.tx_ring.dt {
+                self.pci.retained = RetainedRing::None;
+            }
+        } else if self.retain == RetainedRing::Tx {
+            self.pci.retained = RetainedRing::Tx;
+        }
+        if completed_packet
+            && !self.spt.tx_reported
+            && (self.spt.iosfpc & IOSFPC_TX_FIX == 0
+                || self.spt.tarc & TARC_REQUESTS != TARC_TWO_REQUESTS)
+        {
+            self.violations.push(NetViolation::SptTxErrata {
+                iosfpc: self.spt.iosfpc,
+                tarc: self.spt.tarc,
+            });
+            self.spt.tx_reported = true;
+        }
+    }
+
     /// Run one TX + RX DMA cycle against guest RAM.
     pub fn process(&mut self, ram: &mut Ram) {
-        if !self.dma_master_enabled() {
+        self.phy.set_cable(self.wire.link_up());
+        if self.spt.hung || !self.dma_master_enabled() {
             return;
         }
 
         if self.tctl.is_set(TCTL::EN) {
+            let head = self.tx_ring.dh;
             let pad = self.tctl.is_set(TCTL::PSP);
             let res = self.tx_asm.process(
                 &mut self.tx_ring,
@@ -520,7 +641,13 @@ impl IntelGbE {
                 ram,
                 &mut self.violations,
             );
+            if self.family.is_spt() && head != self.tx_ring.dh {
+                self.spt_tx_progress(!res.frames.is_empty());
+            }
             for frame in res.frames {
+                if !self.phy.link().is_up() {
+                    continue;
+                }
                 self.tx_frames += 1;
                 self.wire.on_tx(&frame);
             }
@@ -552,6 +679,12 @@ impl IntelGbE {
                 ram,
                 &mut self.violations,
             );
+            if self.retain == RetainedRing::Rx
+                && res.delivered > 0
+                && self.spt.fextnvm11 & DISABLE_MULR_FIX == 0
+            {
+                self.pci.retained = RetainedRing::Rx;
+            }
             self.rx_frames += res.delivered as u64;
             let mut irq = 0u32;
             if res.rxt0 {
@@ -613,7 +746,9 @@ impl IntelGbE {
             0x003C => self.fextnvm3,
             0x0024 => self.fextnvm4,
             0x00E4 => self.fextnvm7,
-            0x5BBC => self.fextnvm11,
+            0x5BBC if self.family.is_spt() => self.spt.fextnvm11,
+            0x0F28 if self.family.is_spt() => self.spt.iosfpc,
+            0x3840 if self.family.is_spt() => self.spt.tarc,
             0x5B54 => self.fwsm.get(),
             0x5B50 => self.h2me.get(),
             0x5008 => self.rfctl.get(),
@@ -637,6 +772,9 @@ impl IntelGbE {
     }
 
     fn write_csr32(&mut self, offset: u64, val: u32) {
+        if self.spt.hung {
+            return;
+        }
         match offset {
             0x0000 => {
                 let req = Reg::<u32, CTRL::Register>::new(val);
@@ -734,7 +872,19 @@ impl IntelGbE {
                 self.ims &= !val;
                 self.update_irq();
             }
-            0x0100 => self.rctl.set(val),
+            0x0100 => {
+                let was_enabled = self.rctl.is_set(RCTL::EN);
+                self.rctl.set(val);
+                // Latch descriptor-granularity thresholds on RX enable.
+                if self.pci.retained == RetainedRing::Rx
+                    && !was_enabled
+                    && self.rctl.is_set(RCTL::EN)
+                    && self.spt.fextnvm11 & DISABLE_MULR_FIX != 0
+                    && self.rx_ring.dctl & 0x0100_3fff == 0x0100_011f
+                {
+                    self.pci.retained = RetainedRing::None;
+                }
+            }
             0x0170 => self.fcttv = val,
             0x0400 => self.tctl.set(val),
             0x0410 => self.tipg = val,
@@ -744,7 +894,9 @@ impl IntelGbE {
             0x1008 => self.pbs = val,
             0x3004 => self.kabgtxd = val,
             0x5008 => self.rfctl.set(val),
-            0x5BBC => self.fextnvm11 = val,
+            0x5BBC if self.family.is_spt() => self.spt.fextnvm11 = val,
+            0x0F28 if self.family.is_spt() => self.spt.iosfpc = val,
+            0x3840 if self.family.is_spt() => self.spt.tarc = val,
             0x5B50 => {
                 let req = Reg::<u32, H2ME::Register>::new(val);
                 if req.is_set(H2ME::ENFORCE_SETTINGS)
@@ -814,32 +966,36 @@ impl PciEndpoint for IntelGbE {
     }
 
     fn config(&self) -> &Header {
-        &self.pci
+        &self.pci.header
     }
 
     fn config_mut(&mut self) -> &mut dyn Device {
-        &mut self.pci
+        if self.family.is_spt() {
+            &mut self.pci
+        } else {
+            &mut self.pci.header
+        }
     }
 
     fn mmio_window(&self) -> Option<(u64, u64)> {
-        if self.pci.command.get() & 2 == 0 {
+        if self.pci.header.command.get() & 2 == 0 {
             return None;
         }
-        let base = u64::from(self.pci.bar[0].get() & !0xF);
+        let base = u64::from(self.pci.header.bar[0].get() & !0xF);
         (base != 0).then_some((base, BAR0_LEN))
     }
 
     fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
-        if self.pci.command.get() & 2 == 0 {
+        if self.pci.header.command.get() & 2 == 0 {
             return Vec::new();
         }
         let mut wins = Vec::with_capacity(2);
-        let b0 = u64::from(self.pci.bar[0].get() & !0xF);
+        let b0 = u64::from(self.pci.header.bar[0].get() & !0xF);
         if b0 != 0 {
             wins.push((0, b0, BAR0_LEN));
         }
         if self.spec.nvm == NvmKind::FlashBar1 {
-            let b1 = u64::from(self.pci.bar[1].get() & !0xF);
+            let b1 = u64::from(self.pci.header.bar[1].get() & !0xF);
             if b1 != 0 {
                 wins.push((1, b1, BAR1_LEN));
             }
@@ -904,5 +1060,77 @@ impl PciEndpoint for IntelGbE {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LoopbackWire, UlpBoot};
+
+    fn spt() -> IntelGbE {
+        let mut nic = IntelGbE::new(
+            IntelGbEConfig::new(MacFamily::Spt {
+                ulp: UlpBoot::Disabled,
+                me: MeMode::Absent,
+            }),
+            Box::new(LoopbackWire::new()),
+        );
+        nic.write(0x3808, Width::B4, 128);
+        nic.write(0xf00, Width::B4, 1 << 5);
+        nic
+    }
+
+    #[test]
+    fn tx_needs_both_workarounds() {
+        for (iosfpc, tarc, safe) in [
+            (0, 0x20000000, false),
+            (0x10000, 0x30000000, false),
+            (0x10000, 0x20000000, true),
+        ] {
+            let mut nic = spt();
+            nic.write(0xf28, Width::B4, iosfpc);
+            nic.write(0x3840, Width::B4, tarc);
+            nic.spt_tx_progress(true);
+            assert_eq!(nic.take_violations().is_empty(), safe);
+        }
+    }
+
+    #[test]
+    fn retained_tx_blocks_mac_reset_until_device_reset() {
+        let mut nic = spt().with_retained_ring(RetainedRing::Tx);
+        nic.spt_tx_progress(true);
+        assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0x100);
+        nic.config_mut().write(0xe4, Width::B2, 0);
+        nic.write(0, Width::B4, 1 << 26);
+        assert!(
+            nic.take_violations()
+                .contains(&NetViolation::ResetWithRetainedDescriptors)
+        );
+        nic.write(0, Width::B4, 0);
+        assert_ne!(nic.read(0, Width::B4) & (1 << 26), 0);
+        nic.reset();
+        assert_eq!(nic.read(0, Width::B4) & (1 << 26), 0);
+        assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0);
+    }
+
+    #[test]
+    fn tx_drain_cannot_discard_retained_rx() {
+        for ring in [RetainedRing::Tx, RetainedRing::Rx] {
+            let mut nic = spt();
+            nic.pci.retained = ring;
+            nic.write(0x5bbc, Width::B4, 0x2000);
+            nic.spt_tx_progress(false);
+            if ring == RetainedRing::Rx {
+                assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0x100);
+                nic.write(0x2828, Width::B4, 0x0100_011f);
+                nic.write(0x100, Width::B4, 2);
+                nic.write(0x100, Width::B4, 0);
+            }
+            assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0);
+            nic.write(0, Width::B4, 1 << 26);
+            assert_eq!(nic.resets(), 1);
+            assert!(nic.take_violations().is_empty());
+        }
     }
 }

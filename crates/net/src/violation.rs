@@ -9,6 +9,10 @@ use femu_bus::{DeviceViolation, DmaViolation};
 pub enum NetViolation {
     /// Underlying DMA bus violation (BME off, unmapped/quiesced DMA, etc.).
     Dma(DmaViolation),
+    /// SPT transmitted without the data corruption and request limit workarounds.
+    SptTxErrata { iosfpc: u32, tarc: u32 },
+    /// I219 reset with a retained descriptor cache requires PCI reset to recover.
+    ResetWithRetainedDescriptors,
     /// PHY MDIC or MAC reset performed on ICH/PCH/SPT without holding `EXTCNF_CTRL.SWFLAG`.
     MissingSwFlag { operation: &'static str },
     /// Software cleared `EXTCNF_CTRL.SWFLAG` without holding it.
@@ -41,6 +45,13 @@ pub enum NetViolation {
 impl fmt::Display for NetViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SptTxErrata { iosfpc, tarc } => write!(
+                f,
+                "SPT TX at risk of corruption or hang: IOSFPC={iosfpc:#x}, TARC0={tarc:#x}"
+            ),
+            Self::ResetWithRetainedDescriptors => {
+                write!(f, "I219 reset with FLUSH_DESC_REQUIRED set")
+            }
             Self::Dma(v) => write!(f, "DMA violation: {v}"),
             Self::MissingSwFlag { operation } => {
                 write!(f, "{operation} performed without EXTCNF_CTRL.SWFLAG")
