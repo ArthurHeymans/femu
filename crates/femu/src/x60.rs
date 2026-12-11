@@ -64,6 +64,16 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     chipset
 }
 
+/// ThinkWiki lists the AT97SC3203 for the X60 family. A firmware probe
+/// alone does not establish that the module is fitted and enabled.
+pub fn attach_tpm(chipset: &mut I945Ich7) {
+    use femu_pc::tpm::TpmTis;
+    chipset
+        .mmio
+        .map(TpmTis::BASE, TpmTis::LEN, "tpm", TpmTis::new(0x3203_1114))
+        .expect("TPM window overlaps another device");
+}
+
 #[cfg(test)]
 mod tests {
     use femu_bus::{Device, Width};

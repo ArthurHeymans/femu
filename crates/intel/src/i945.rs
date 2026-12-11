@@ -6,6 +6,7 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
+use crate::bd82x6x::Hpet;
 pub use crate::ich::{ESMRAMC, HOST_BRIDGE, IGD, LPC, PEG, SATA, SMBUS, SMRAMC};
 use crate::ich::{IchGeneration, IchSouthbridge, within};
 
@@ -129,6 +130,7 @@ impl Mchbar {
 pub struct I945Ich7 {
     pub host: HostBridge,
     pub mchbar: Mchbar,
+    hpet: Hpet,
     epbar: Latch<0x1000>,
     dmibar: Latch<0x1000>,
     /// PCIe graphics port (00:01.0) extended config when enabled via DEVEN.D1EN.
@@ -188,6 +190,7 @@ impl I945Ich7 {
             epbar: Latch::default(),
             dmibar: Latch::default(),
             peg_ext: Latch::default(),
+            hpet: Hpet::ich7(clock.clone()),
             ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Ich7, clock),
         };
         chipset.host.reset();
@@ -291,6 +294,7 @@ impl Chipset for I945Ich7 {
 
     fn warm_reset(&mut self) {
         self.host.reset();
+        self.hpet.reset();
         self.ich.warm_reset();
     }
 
@@ -331,6 +335,12 @@ impl Chipset for I945Ich7 {
             return Some(self.config(bdf, offset & 0xfff));
         }
 
+        let hptc = self.ich.rcba.read(0x3404, Width::B1);
+        if hptc & 0x80 != 0
+            && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
+        {
+            return Some(Hit::new(&mut self.hpet, offset, "hpet"));
+        }
         self.ich.decode_mmio(addr)
     }
 
@@ -365,6 +375,24 @@ mod tests {
         chipset.mchbar.c0drb[0].set(4);
         chipset.host.tolud.set(0x08);
         chipset
+    }
+
+    #[test]
+    fn ich7_hpet_follows_hptc() {
+        let mut pc = test_chipset();
+        let read = Access {
+            write: false,
+            fetch: false,
+            smm: false,
+        };
+        assert!(pc.memory(Hpet::BASE, read).is_none());
+        pc.ich.rcba.write(0x3404, Width::B1, 0x82);
+        assert!(pc.memory(Hpet::BASE, read).is_none());
+        let hit = pc.memory(Hpet::BASE + 0x2000, read).unwrap();
+        assert_eq!(hit.device.read(0, Width::B4), 0x8086_a201);
+        pc.ich.rcba.write(0x3404, Width::B1, 0x80);
+        assert!(pc.memory(Hpet::BASE + 0x2000, read).is_none());
+        assert_eq!(pc.memory(Hpet::BASE + 0x10, read).unwrap().offset, 0x10);
     }
 
     #[test]

@@ -53,6 +53,7 @@ options:
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
+  --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
   --disk <file>            attach a raw disk image (ATA HDD0 on Intel, NVMe on
@@ -102,6 +103,7 @@ struct Options {
     max_instructions: u64,
     trace: Option<PathBuf>,
     no_trace: bool,
+    x60_tpm: bool,
     instructions: bool,
     routes: bool,
     /// SMBus address and contents of each SPD EEPROM.
@@ -223,6 +225,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut max_instructions = 100_000_000;
     let mut trace = None;
     let mut no_trace = false;
+    let mut x60_tpm = false;
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
@@ -287,6 +290,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--trace" => trace = Some(PathBuf::from(value()?)),
             "--no-trace" => no_trace = true,
+            "--x60-tpm" => x60_tpm = true,
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
@@ -370,6 +374,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         Some(ref s) => Some(parse_nic(s, nic_ulp)?),
         None => None,
     };
+    if x60_tpm && !matches!(board, Board::X60) {
+        return Err("--x60-tpm requires --machine x60".into());
+    }
     Ok(Options {
         board,
         cores,
@@ -383,6 +390,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         max_instructions,
         trace,
         no_trace,
+        x60_tpm,
         instructions,
         routes,
         spd,
@@ -610,6 +618,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     match options.board {
         Board::X60 => {
             let mut chipset = x60::chipset(flash, clock.clone(), Box::new(io::stderr()));
+            if options.x60_tpm {
+                x60::attach_tpm(&mut chipset);
+            }
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
