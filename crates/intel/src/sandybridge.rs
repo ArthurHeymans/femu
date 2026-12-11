@@ -450,7 +450,7 @@ impl Chipset for SandyBridge {
     }
 
     fn tick(&mut self) {
-        self.ich.tick();
+        self.ich.tick_with_hpet(self.hpet.legacy_irq0());
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -482,6 +482,10 @@ impl Chipset for SandyBridge {
         self.reset_control.reset();
         self.ich.warm_reset();
         self.configure();
+    }
+
+    fn eoi(&mut self, vector: u8) {
+        self.ich.ioapic.eoi(vector);
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {

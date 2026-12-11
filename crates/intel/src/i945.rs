@@ -294,7 +294,7 @@ impl Chipset for I945Ich7 {
     }
 
     fn tick(&mut self) {
-        self.ich.tick();
+        self.ich.tick_with_hpet(self.hpet.legacy_irq0());
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -313,6 +313,10 @@ impl Chipset for I945Ich7 {
         self.host.reset();
         self.hpet.reset();
         self.ich.warm_reset();
+    }
+
+    fn eoi(&mut self, vector: u8) {
+        self.ich.ioapic.eoi(vector);
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {

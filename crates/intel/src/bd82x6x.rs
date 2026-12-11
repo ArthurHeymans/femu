@@ -336,7 +336,8 @@ impl MeiMmio {
 /// High Precision Event Timer at 0xFED0_0000 (enabled by RCBA HPTC).
 ///
 /// The main counter runs at 14.31818 MHz from the machine clock while
-/// enabled. Comparators hold what firmware writes but do not interrupt.
+/// enabled. Timer 0 supports legacy IRQ0 replacement in 32-bit mode.
+/// Other comparators retain programmed values without generating interrupts.
 #[derive(Device)]
 #[device(reset = Self::reset_state)]
 pub struct Hpet {
@@ -357,8 +358,16 @@ pub struct Hpet {
     pub reserved_28: Latch<0xc8>,
     #[reg(0xf0, read = Self::read_counter, write = Self::counter_written)]
     pub counter: Reg<u64>,
-    #[block(0xf8, len = 0x308)]
-    pub timers: Latch<0x308>,
+    #[block(0xf8, len = 8)]
+    reserved_f8: Latch<8>,
+    #[reg(0x100, reset = 0x10, mask = 0x3f4e)]
+    timer0: Reg<u32>,
+    #[reg(0x108, reset = 0xffff_ffff, write = Self::timer0_written)]
+    comparator: Reg<u32>,
+    #[block(0x110, len = 0x2f0)]
+    pub timers: Latch<0x2f0>,
+    deadline: Option<u64>,
+    period: u32,
 
     timer_count: u8,
     clock: Clock,
@@ -391,6 +400,11 @@ impl Hpet {
             interrupt_status: Reg::default(),
             reserved_28: Latch::default(),
             counter: Reg::default(),
+            reserved_f8: Latch::default(),
+            timer0: Reg::default(),
+            comparator: Reg::default(),
+            deadline: None,
+            period: 0,
             timers: Latch::default(),
             clock,
             base: 0,
@@ -410,6 +424,48 @@ impl Hpet {
         self.capabilities.set(caps | count << 8);
         self.base = 0;
         self.since = 0;
+        self.deadline = None;
+        self.period = 0;
+    }
+
+    fn timer0_written(&mut self, _old: u32) {
+        let cfg = self.timer0.get();
+        let value = self.comparator.get();
+        // In periodic mode SETVAL loads the initial absolute expiry. A
+        // subsequent write changes the reload interval, not that expiry.
+        if cfg & 8 == 0 || cfg & 0x40 != 0 {
+            let now = self.now();
+            self.deadline = Some(now.wrapping_add(u64::from(value.wrapping_sub(now as u32))));
+            self.timer0.set(cfg & !0x40);
+        }
+        self.period = if cfg & 8 != 0 { value } else { 0 };
+        if let Some(deadline) = self.deadline {
+            self.comparator.set(deadline as u32);
+        }
+    }
+
+    /// None selects the PIT. In legacy mode the comparator replaces the
+    /// PIT even while its own interrupt output is masked.
+    pub(crate) fn legacy_irq0(&mut self) -> Option<bool> {
+        if self.configuration.get() & 2 == 0 {
+            return None;
+        }
+        let now = self.now();
+        if self.enabled()
+            && let Some(at) = self.deadline
+            && now >= at
+        {
+            let period = u64::from(self.period);
+            self.deadline = if period == 0 {
+                None
+            } else {
+                let next = now.wrapping_add(period - (now - at) % period);
+                self.comparator.set(next as u32);
+                Some(next)
+            };
+            return Some(self.timer0.get() & 4 != 0);
+        }
+        Some(false)
     }
 
     fn now(&self) -> u64 {
@@ -514,6 +570,27 @@ mod tests {
         assert_eq!((eop_hdr >> 16) & 0x1ff, 8);
         assert_eq!(mmio.read(0x08, Width::B4) as u32, 0x0000_8cff);
         assert_eq!(mmio.read(0x08, Width::B4) as u32, 0);
+    }
+
+    #[test]
+    fn timer_zero_uses_the_first_deadline_then_the_period() {
+        let clock = Clock::new();
+        let mut hpet = Hpet::ich7(clock.clone());
+        assert_eq!(hpet.legacy_irq0(), None);
+        hpet.write(0x100, Width::B4, 0x14c); // enable periodic, SETVAL, 32-bit
+        hpet.write(0x108, Width::B4, 2000);
+        hpet.write(0x108, Width::B4, 1000);
+        hpet.write(0x10, Width::B4, 3);
+        clock.advance(100_000); // 1431 ticks
+        assert_eq!(hpet.legacy_irq0(), Some(false));
+        clock.advance(50_000); // 2147 ticks
+        assert_eq!(hpet.legacy_irq0(), Some(true));
+        assert_eq!(hpet.legacy_irq0(), Some(false));
+        assert_eq!(hpet.read(0x108, Width::B4), 3000);
+        clock.advance(100_000);
+        assert_eq!(hpet.legacy_irq0(), Some(true));
+        hpet.write(0x10, Width::B4, 1);
+        assert_eq!(hpet.legacy_irq0(), None);
     }
 
     #[test]

@@ -106,7 +106,8 @@ impl Pic {
     }
 
     /// Latches what the inputs did since the last call.
-    fn sample(&mut self) {
+    fn sample(&mut self) -> u16 {
+        let mut edges = 0;
         for (irq, line) in self.inputs.iter().enumerate() {
             let chip = if irq < 8 {
                 &mut self.master
@@ -115,6 +116,9 @@ impl Pic {
             };
             let bit = 1u8 << (irq % 8);
             let rose = line.take_edge();
+            if rose {
+                edges |= 1 << irq;
+            }
             if chip.level_triggered & bit != 0 {
                 chip.requests = chip.requests & !bit | if line.level() { bit } else { 0 };
             } else if rose {
@@ -127,12 +131,19 @@ impl Pic {
             0
         };
         self.master.requests = self.master.requests & !(1 << CASCADE) | cascade;
+        edges
+    }
+
+    /// Sample the shared ISA wires once for both the PIC and an I/O APIC.
+    /// A masked PIC input still produces an edge at the parallel controller.
+    pub fn pending_with_edges(&mut self) -> (bool, u16) {
+        let edges = self.sample();
+        (self.master.highest().is_some(), edges)
     }
 
     /// Whether INTR is asserted.
     pub fn pending(&mut self) -> bool {
-        self.sample();
-        self.master.highest().is_some()
+        self.pending_with_edges().0
     }
 
     /// The interrupt acknowledge cycle. A request that went away again is

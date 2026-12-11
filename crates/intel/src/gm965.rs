@@ -394,6 +394,10 @@ impl Chipset for Gm965Ich8 {
         self.configure_gm965();
     }
 
+    fn eoi(&mut self, vector: u8) {
+        self.ich.ioapic.eoi(vector);
+    }
+
     fn acknowledge_interrupt(&mut self) -> u8 {
         self.ich.acknowledge_interrupt()
     }
