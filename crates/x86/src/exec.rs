@@ -217,6 +217,32 @@ impl Cpu {
         }
     }
 
+    fn read_xmm_lo32(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u32> {
+        match instr.op_kind(op) {
+            OpKind::Register => Ok(self.xmm[instr.op_register(op).number()] as u32),
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                Ok(self.read_linear(env, self.linear(segment, offset), Width::B4)? as u32)
+            }
+            kind => unimplemented(format!("xmm32 read of operand kind {kind:?}")),
+        }
+    }
+
+    fn read_xmm_lo64(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u64> {
+        match instr.op_kind(op) {
+            OpKind::Register => Ok(self.xmm[instr.op_register(op).number()] as u64),
+            OpKind::Memory => {
+                let (segment, offset) = self.effective_address(instr)?;
+                self.read_linear(env, self.linear(segment, offset), Width::B8)
+            }
+            kind => unimplemented(format!("xmm64 read of operand kind {kind:?}")),
+        }
+    }
+
+    fn mxcsr_rc(&self) -> u8 {
+        ((self.mxcsr >> 13) & 3) as u8
+    }
+
     fn read_xmm(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u128> {
         match instr.op_kind(op) {
             OpKind::Register => Ok(self.xmm[instr.op_register(op).number()]),
@@ -581,25 +607,290 @@ impl Cpu {
                 }
                 self.xmm[instr.op_register(0).number()] = (src & 0xffff_ffff_ffff_ffffu128) | hi;
             }
-            M::Pcmpeqb => {
+            M::Pcmpeqb
+            | M::Pcmpeqw
+            | M::Pcmpeqd
+            | M::Pcmpeqq
+            | M::Pcmpgtb
+            | M::Pcmpgtw
+            | M::Pcmpgtd
+            | M::Pcmpgtq => {
+                let (lane_bytes, greater) = match instr.mnemonic() {
+                    M::Pcmpeqb => (1, false),
+                    M::Pcmpeqw => (2, false),
+                    M::Pcmpeqd => (4, false),
+                    M::Pcmpeqq => (8, false),
+                    M::Pcmpgtb => (1, true),
+                    M::Pcmpgtw => (2, true),
+                    M::Pcmpgtd => (4, true),
+                    M::Pcmpgtq => (8, true),
+                    _ => unreachable!(),
+                };
                 let dst_reg = instr.op_register(0);
                 if dst_reg.is_xmm() {
-                    let a = self.xmm[dst_reg.number()].to_le_bytes();
-                    let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                    let mut out = [0u8; 16];
-                    for i in 0..16 {
-                        out[i] = if a[i] == b[i] { 0xff } else { 0x00 };
-                    }
-                    self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
+                    let a = self.xmm[dst_reg.number()];
+                    let b = self.read_xmm(env, instr, 1)?;
+                    self.xmm[dst_reg.number()] = simd::packed_cmp_128(a, b, lane_bytes, greater);
                 } else {
-                    let a = self.mm[dst_reg.number()].to_le_bytes();
-                    let b = self.read(env, instr, 1)?.to_le_bytes();
-                    let mut out = [0u8; 8];
-                    for i in 0..8 {
-                        out[i] = if a[i] == b[i] { 0xff } else { 0x00 };
-                    }
-                    self.mm[dst_reg.number()] = u64::from_le_bytes(out);
+                    let a = self.mm[dst_reg.number()];
+                    let b = self.read(env, instr, 1)?;
+                    self.mm[dst_reg.number()] = simd::packed_cmp_64(a, b, lane_bytes, greater);
                 }
+            }
+            M::Palignr => {
+                let dst_reg = instr.op_register(0);
+                let imm = instr.immediate8();
+                if dst_reg.is_xmm() {
+                    let dst = self.xmm[dst_reg.number()];
+                    let src = self.read_xmm(env, instr, 1)?;
+                    self.xmm[dst_reg.number()] = simd::palignr(dst, src, imm);
+                } else {
+                    let dst = self.mm[dst_reg.number()];
+                    let src = self.read(env, instr, 1)?;
+                    self.mm[dst_reg.number()] = simd::palignr_64(dst, src, imm);
+                }
+            }
+            M::Shufps => {
+                let dst_idx = instr.op_register(0).number();
+                let a = self.xmm[dst_idx];
+                let b = self.read_xmm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let l0 = ((a >> (u32::from(imm & 3) * 32)) as u32) as u128;
+                let l1 = ((a >> (u32::from((imm >> 2) & 3) * 32)) as u32) as u128;
+                let l2 = ((b >> (u32::from((imm >> 4) & 3) * 32)) as u32) as u128;
+                let l3 = ((b >> (u32::from((imm >> 6) & 3) * 32)) as u32) as u128;
+                self.xmm[dst_idx] = l0 | (l1 << 32) | (l2 << 64) | (l3 << 96);
+            }
+            M::Shufpd => {
+                let dst_idx = instr.op_register(0).number();
+                let a = self.xmm[dst_idx];
+                let b = self.read_xmm(env, instr, 1)?;
+                let imm = instr.immediate8();
+                let lo = ((a >> (u32::from(imm & 1) * 64)) as u64) as u128;
+                let hi = ((b >> (u32::from((imm >> 1) & 1) * 64)) as u64) as u128;
+                self.xmm[dst_idx] = lo | (hi << 64);
+            }
+            M::Movlps | M::Movlpd => {
+                if instr.op_kind(0) == OpKind::Register {
+                    let v = self.read_xmm_lo64(env, instr, 1)?;
+                    let dst = &mut self.xmm[instr.op_register(0).number()];
+                    *dst = (*dst & !0xffff_ffff_ffff_ffffu128) | u128::from(v);
+                } else {
+                    let v = self.xmm[instr.op_register(1).number()] as u64;
+                    let (seg, off) = self.effective_address(instr)?;
+                    self.write_linear(env, self.linear(seg, off), Width::B8, v)?;
+                }
+            }
+            M::Movhps | M::Movhpd => {
+                if instr.op_kind(0) == OpKind::Register {
+                    let v = self.read_xmm_lo64(env, instr, 1)?;
+                    let dst = &mut self.xmm[instr.op_register(0).number()];
+                    *dst = (*dst & 0xffff_ffff_ffff_ffffu128) | (u128::from(v) << 64);
+                } else {
+                    let v = (self.xmm[instr.op_register(1).number()] >> 64) as u64;
+                    let (seg, off) = self.effective_address(instr)?;
+                    self.write_linear(env, self.linear(seg, off), Width::B8, v)?;
+                }
+            }
+            M::Addss | M::Subss | M::Mulss | M::Divss | M::Minss | M::Maxss => {
+                let dst_idx = instr.op_register(0).number();
+                let a = f32::from_bits(self.xmm[dst_idx] as u32);
+                let b = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
+                let res = match instr.mnemonic() {
+                    M::Addss => a + b,
+                    M::Subss => a - b,
+                    M::Mulss => a * b,
+                    M::Divss => a / b,
+                    M::Minss => {
+                        if a < b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    M::Maxss => {
+                        if a > b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(res.to_bits());
+            }
+            M::Sqrtss => {
+                let dst_idx = instr.op_register(0).number();
+                let b = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(b.sqrt().to_bits());
+            }
+            M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd => {
+                let dst_idx = instr.op_register(0).number();
+                let a = f64::from_bits(self.xmm[dst_idx] as u64);
+                let b = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
+                let res = match instr.mnemonic() {
+                    M::Addsd => a + b,
+                    M::Subsd => a - b,
+                    M::Mulsd => a * b,
+                    M::Divsd => a / b,
+                    M::Minsd => {
+                        if a < b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    M::Maxsd => {
+                        if a > b {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(res.to_bits());
+            }
+            M::Sqrtsd => {
+                let dst_idx = instr.op_register(0).number();
+                let b = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
+                self.xmm[dst_idx] = (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128)
+                    | u128::from(b.sqrt().to_bits());
+            }
+            M::Cvtss2sd => {
+                let dst_idx = instr.op_register(0).number();
+                let v = f64::from(f32::from_bits(self.read_xmm_lo32(env, instr, 1)?));
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(v.to_bits());
+            }
+            M::Cvtsd2ss => {
+                let dst_idx = instr.op_register(0).number();
+                let v = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?) as f32;
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(v.to_bits());
+            }
+            M::Cvtsi2ss | M::Cvtsi2sd => {
+                let dst_idx = instr.op_register(0).number();
+                let width = self.width(instr, 1)?;
+                let raw = self.read(env, instr, 1)?;
+                let is_64 = width == Width::B8;
+                if instr.mnemonic() == M::Cvtsi2ss {
+                    let v = if is_64 {
+                        (raw as i64) as f32
+                    } else {
+                        (raw as i32) as f32
+                    };
+                    self.xmm[dst_idx] =
+                        (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(v.to_bits());
+                } else {
+                    let v = if is_64 {
+                        (raw as i64) as f64
+                    } else {
+                        f64::from(raw as i32)
+                    };
+                    self.xmm[dst_idx] =
+                        (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(v.to_bits());
+                }
+            }
+            M::Cvtss2si | M::Cvttss2si | M::Cvtsd2si | M::Cvttsd2si => {
+                let width = self.width(instr, 0)?;
+                let rc = match instr.mnemonic() {
+                    M::Cvttss2si | M::Cvttsd2si => 3,
+                    _ => self.mxcsr_rc(),
+                };
+                let val = match instr.mnemonic() {
+                    M::Cvtss2si | M::Cvttss2si => {
+                        let v = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
+                        if width == Width::B8 {
+                            simd::f32_to_i64_x86(v, rc) as u64
+                        } else {
+                            u64::from(simd::f32_to_i32_x86(v, rc) as u32)
+                        }
+                    }
+                    _ => {
+                        let v = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
+                        if width == Width::B8 {
+                            simd::f64_to_i64_x86(v, rc) as u64
+                        } else {
+                            u64::from(simd::f64_to_i32_x86(v, rc) as u32)
+                        }
+                    }
+                };
+                self.write(env, instr, 0, val)?;
+            }
+            M::Cvtpd2dq | M::Cvttpd2dq => {
+                let dst_idx = instr.op_register(0).number();
+                let src = self.read_xmm(env, instr, 1)?;
+                let rc = if instr.mnemonic() == M::Cvttpd2dq {
+                    3
+                } else {
+                    self.mxcsr_rc()
+                };
+                let lo = simd::f64_to_i32_x86(f64::from_bits(src as u64), rc) as u32;
+                let hi = simd::f64_to_i32_x86(f64::from_bits((src >> 64) as u64), rc) as u32;
+                self.xmm[dst_idx] = u128::from(lo) | (u128::from(hi) << 32);
+            }
+            M::Cvtdq2pd => {
+                let dst_idx = instr.op_register(0).number();
+                let src = self.read_xmm_lo64(env, instr, 1)?;
+                let lo = f64::from(src as i32).to_bits();
+                let hi = f64::from((src >> 32) as i32).to_bits();
+                self.xmm[dst_idx] = u128::from(lo) | (u128::from(hi) << 64);
+            }
+            M::Cvtdq2ps => {
+                let dst_idx = instr.op_register(0).number();
+                let src = self.read_xmm(env, instr, 1)?;
+                let mut res = 0u128;
+                for i in 0..4u32 {
+                    let lane = ((src >> (i * 32)) as i32) as f32;
+                    res |= u128::from(lane.to_bits()) << (i * 32);
+                }
+                self.xmm[dst_idx] = res;
+            }
+            M::Cvtps2dq | M::Cvttps2dq => {
+                let dst_idx = instr.op_register(0).number();
+                let src = self.read_xmm(env, instr, 1)?;
+                let rc = if instr.mnemonic() == M::Cvttps2dq {
+                    3
+                } else {
+                    self.mxcsr_rc()
+                };
+                let mut res = 0u128;
+                for i in 0..4u32 {
+                    let v = f32::from_bits((src >> (i * 32)) as u32);
+                    let iv = simd::f32_to_i32_x86(v, rc) as u32;
+                    res |= u128::from(iv) << (i * 32);
+                }
+                self.xmm[dst_idx] = res;
+            }
+            M::Roundss => {
+                let dst_idx = instr.op_register(0).number();
+                let v = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
+                let imm = instr.immediate8();
+                let rc = if (imm & 4) != 0 {
+                    self.mxcsr_rc()
+                } else {
+                    imm & 3
+                };
+                let r = simd::round_f32_mode(v, rc);
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(r.to_bits());
+            }
+            M::Roundsd => {
+                let dst_idx = instr.op_register(0).number();
+                let v = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
+                let imm = instr.immediate8();
+                let rc = if (imm & 4) != 0 {
+                    self.mxcsr_rc()
+                } else {
+                    imm & 3
+                };
+                let r = simd::round_f64_mode(v, rc);
+                self.xmm[dst_idx] =
+                    (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(r.to_bits());
             }
             M::Pmovmskb => {
                 let src_reg = instr.op_register(1);

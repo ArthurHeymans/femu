@@ -851,3 +851,59 @@ fn amd64_smm_preserves_tr_and_ldtr() {
     assert_eq!(cpu.tr, saved_tr);
     assert_eq!(cpu.ldtr, saved_ldtr);
 }
+
+#[test]
+fn sse_conversions_rounding_and_palignr() {
+    let mut env = Flat {
+        ram: vec![0; 0x10000],
+        port_writes: Vec::new(),
+    };
+    // 64-bit mode test sequence at 0x1000:
+    //   f2 0f 2a c0          cvtsi2sd xmm0, eax     (eax = -1 => -1.0, not 4294967295.0)
+    //   66 0f 3a 0b c9 04    roundsd  xmm1, xmm1, 4 (MXCSR.RC = ceil: 2.25 => 3.0)
+    //   f2 48 0f 2c c2       cvttsd2si rax, xmm2    (NaN => i64::MIN)
+    //   f2 0f 2c da          cvttsd2si ebx, xmm2    (NaN => i32::MIN as u32)
+    //   66 0f 3a 0f dc 04    palignr  xmm3, xmm4, 4
+    let code: &[u8] = &[
+        0xf2, 0x0f, 0x2a, 0xc0, // cvtsi2sd xmm0, eax
+        0x66, 0x0f, 0x3a, 0x0b, 0xc9, 0x04, // roundsd xmm1, xmm1, 4
+        0xf2, 0x48, 0x0f, 0x2c, 0xc2, // cvttsd2si rax, xmm2
+        0xf2, 0x0f, 0x2c, 0xda, // cvttsd2si ebx, xmm2
+        0x66, 0x0f, 0x3a, 0x0f, 0xdc, 0x04, // palignr xmm3, xmm4, 4
+    ];
+    env.ram[0x1000..0x1000 + code.len()].copy_from_slice(code);
+    // Identity-map the first 2 MiB (PML4 @ 0x2000, PDPT @ 0x3000, PD @ 0x4000).
+    env.ram[0x2000..0x2008].copy_from_slice(&0x3003u64.to_le_bytes());
+    env.ram[0x3000..0x3008].copy_from_slice(&0x4003u64.to_le_bytes());
+    env.ram[0x4000..0x4008].copy_from_slice(&0x0083u64.to_le_bytes());
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8000_0001;
+    cpu.cr3 = 0x2000;
+    cpu.cr4 = 0x0020; // PAE
+    cpu.efer = 0x500;
+    cpu.seg[seg::CS] = femu_x86::Segment {
+        selector: 0x08,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: false,
+        long: true,
+    };
+    cpu.ip = 0x1000;
+    cpu.gpr[gpr::AX] = 0xffff_ffff;
+    cpu.mxcsr = 0x1f80 | (2 << 13); // round toward +inf
+    cpu.xmm[1] = u128::from(2.25_f64.to_bits());
+    cpu.xmm[2] = u128::from(f64::NAN.to_bits());
+    cpu.xmm[3] = 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110;
+    cpu.xmm[4] = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
+
+    for _ in 0..5 {
+        cpu.step(&mut env).unwrap();
+    }
+
+    assert_eq!(f64::from_bits(cpu.xmm[0] as u64), -1.0);
+    assert_eq!(f64::from_bits(cpu.xmm[1] as u64), 3.0);
+    assert_eq!(cpu.gpr[gpr::AX], i64::MIN as u64);
+    assert_eq!(cpu.gpr[gpr::BX], u64::from(i32::MIN as u32));
+    assert_eq!(cpu.xmm[3], 0x1312_1110_0f0e_0d0c_0b0a_0908_0706_0504);
+}

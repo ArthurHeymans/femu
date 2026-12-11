@@ -412,6 +412,117 @@ pub(crate) fn pmovmskb(v: u128) -> u32 {
     mask
 }
 
+/// Round `v` according to x86 rounding control (`0`=nearest-even, `1`=floor, `2`=ceil, `3`=trunc).
+pub(crate) fn round_f32_mode(v: f32, rc: u8) -> f32 {
+    match rc & 3 {
+        0 => v.round_ties_even(),
+        1 => v.floor(),
+        2 => v.ceil(),
+        _ => v.trunc(),
+    }
+}
+
+/// Round `v` according to x86 rounding control (`0`=nearest-even, `1`=floor, `2`=ceil, `3`=trunc).
+pub(crate) fn round_f64_mode(v: f64, rc: u8) -> f64 {
+    match rc & 3 {
+        0 => v.round_ties_even(),
+        1 => v.floor(),
+        2 => v.ceil(),
+        _ => v.trunc(),
+    }
+}
+
+/// Convert `f64` to signed `i32` with x86 masked-invalid integer indefinite (`i32::MIN`).
+pub(crate) fn f64_to_i32_x86(v: f64, rc: u8) -> i32 {
+    let r = round_f64_mode(v, rc);
+    if !r.is_finite() || r < f64::from(i32::MIN) || r > f64::from(i32::MAX) {
+        i32::MIN
+    } else {
+        r as i32
+    }
+}
+
+/// Convert `f64` to signed `i64` with x86 masked-invalid integer indefinite (`i64::MIN`).
+pub(crate) fn f64_to_i64_x86(v: f64, rc: u8) -> i64 {
+    let r = round_f64_mode(v, rc);
+    // 2^63 is exact in IEEE-754 f64; i64::MAX is 2^63 - 1, so valid values are strictly < 2^63.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if !r.is_finite() || !(-TWO_63..TWO_63).contains(&r) {
+        i64::MIN
+    } else {
+        r as i64
+    }
+}
+
+/// Convert `f32` to signed `i32` with x86 masked-invalid integer indefinite (`i32::MIN`).
+pub(crate) fn f32_to_i32_x86(v: f32, rc: u8) -> i32 {
+    f64_to_i32_x86(f64::from(round_f32_mode(v, rc)), 3)
+}
+
+/// Convert `f32` to signed `i64` with x86 masked-invalid integer indefinite (`i64::MIN`).
+pub(crate) fn f32_to_i64_x86(v: f32, rc: u8) -> i64 {
+    f64_to_i64_x86(f64::from(round_f32_mode(v, rc)), 3)
+}
+
+/// `PALIGNR mm1, mm2/m64, imm8` (64-bit MMX form).
+pub(crate) fn palignr_64(dst: u64, src: u64, imm8: u8) -> u64 {
+    let shift = usize::from(imm8);
+    if shift >= 16 {
+        return 0;
+    }
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&src.to_le_bytes());
+    buf[8..].copy_from_slice(&dst.to_le_bytes());
+    let mut out = [0u8; 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(&b) = buf.get(shift + i) {
+            *slot = b;
+        }
+    }
+    u64::from_le_bytes(out)
+}
+
+/// Lane-wise equality or signed greater-than compare on 128-bit XMM values.
+pub(crate) fn packed_cmp_128(a: u128, b: u128, lane_bytes: usize, greater: bool) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    for off in (0..16).step_by(lane_bytes) {
+        let hit = match lane_bytes {
+            1 => {
+                let x = ab[off] as i8;
+                let y = bb[off] as i8;
+                if greater { x > y } else { x == y }
+            }
+            2 => {
+                let x = i16::from_le_bytes([ab[off], ab[off + 1]]);
+                let y = i16::from_le_bytes([bb[off], bb[off + 1]]);
+                if greater { x > y } else { x == y }
+            }
+            4 => {
+                let x = i32::from_le_bytes(ab[off..off + 4].try_into().unwrap());
+                let y = i32::from_le_bytes(bb[off..off + 4].try_into().unwrap());
+                if greater { x > y } else { x == y }
+            }
+            8 => {
+                let x = i64::from_le_bytes(ab[off..off + 8].try_into().unwrap());
+                let y = i64::from_le_bytes(bb[off..off + 8].try_into().unwrap());
+                if greater { x > y } else { x == y }
+            }
+            _ => unreachable!(),
+        };
+        if hit {
+            out[off..off + lane_bytes].fill(0xff);
+        }
+    }
+    u128::from_le_bytes(out)
+}
+
+/// Lane-wise equality or signed greater-than compare on 64-bit MMX values.
+pub(crate) fn packed_cmp_64(a: u64, b: u64, lane_bytes: usize, greater: bool) -> u64 {
+    packed_cmp_128(u128::from(a), u128::from(b), lane_bytes, greater) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
