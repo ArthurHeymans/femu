@@ -3,16 +3,19 @@
 //!
 //! The PCI functions and their IDs are those of a running X220.
 
+use femu_ahci::{AhciConfig, AhciController, AhciDevice, SataDisk};
 use femu_bus::Clock;
 use femu_intel::sandybridge::SandyBridge;
 use femu_intel::snb_dram::{Calibration, RankTiming};
-use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
+use femu_net::{
+    IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
+};
 use femu_pc::ec::AcpiEc;
 use femu_pc::tpm::TpmTis;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
 
-use crate::thinkpad::Pmh7;
+use crate::thinkpad::{self, Pmh7};
 
 const INTEL: u16 = 0x8086;
 
@@ -78,10 +81,6 @@ const FUNCTIONS: &[(Bdf, Identity)] = &[
         intel(0x1c26, PCH_REVISION, 0x0c_03_20, 0x00),
     ), // EHCI #1
     (
-        Bdf::new(0, 0x1f, 2),
-        intel(0x1c03, PCH_REVISION, 0x01_06_01, 0x00),
-    ), // SATA (AHCI)
-    (
         Bdf::new(0, 0x1f, 3),
         intel(0x1c22, PCH_REVISION, 0x0c_05_00, 0x00),
     ), // SMBus
@@ -103,7 +102,18 @@ const PANEL_EDID: [u8; 128] = [
     0x00, 0x4c, 0x54, 0x4e, 0x31, 0x32, 0x35, 0x41, 0x54, 0x30, 0x31, 0x34, 0x30, 0x31, 0x00, 0x5d,
 ];
 
-pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -> SandyBridge {
+#[derive(Default)]
+pub struct X220Options {
+    pub disk: Option<Vec<u8>>,
+    pub pxe: Option<(String, Vec<u8>)>,
+}
+
+pub fn chipset(
+    flash: Vec<u8>,
+    clock: Clock,
+    console: Box<dyn std::io::Write>,
+    opts: X220Options,
+) -> SandyBridge {
     let mut chipset = SandyBridge::new(
         flash,
         intel(0x0104, 0x09, 0x06_00_00, 0x00), // Sandy Bridge mobile host bridge
@@ -111,18 +121,42 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         intel(0x1c3a, 0x04, 0x07_80_00, 0x80), // MEI #1
         PANEL_EDID,
         FUNCTIONS.iter().copied(),
-        clock,
+        clock.clone(),
     );
     chipset.mchbar.dram.calibration = calibration();
+    // GPIO22 is the active-low ThinkPad BIOS recovery / clear-NVRAM strap; pull high for normal boot.
+    chipset.set_gpio_lvl_strap(1 << 22);
     attach_peripherals(&mut chipset, console);
+
+    // QM67 Cougar Point AHCI at 00:1f.2 (6 ports; --disk attaches to port 0).
+    let sata_bdf = Bdf::new(0, 0x1f, 2);
+    let mut ahci_cfg = AhciConfig::intel_cougar_point(6);
+    ahci_cfg.pci_identity.revision = PCH_REVISION;
+    // Idle ports stop immediately on real hardware; zero virtual delays avoid
+    // multi-million-instruction SMM PIT-polling waits during POST.
+    ahci_cfg.hba_reset_delay_ns = 0;
+    ahci_cfg.stop_delay_ns = 0;
+    ahci_cfg.clo_delay_ns = 0;
+    let mut ahci =
+        AhciController::new(ahci_cfg, clock).with_irq_line(chipset.endpoint_irq_line(sata_bdf));
+    ahci.pci.func.header.interrupt_pin.set(2); // INTB#
+    if let Some(image) = opts.disk {
+        ahci.attach(0, AhciDevice::Sata(SataDisk::new("FEMU SSD", image)));
+    }
+    chipset.attach_pci_endpoint(sata_bdf, Box::new(ahci));
+
     // QM67 PCH2 integrated 82579LM GbE at 00:19.0 (BARs left at 0 for firmware allocation).
     let nic_bdf = Bdf::new(0, 0x19, 0);
+    let wire: Box<dyn WireBackend> = match opts.pxe {
+        Some((name, data)) => Box::new(PxeWire::new(PxeConfig::new(name, data))),
+        None => Box::new(LoopbackWire::new()),
+    };
     let gbe = IntelGbE::new(
         IntelGbEConfig::new(MacFamily::Pch2)
             .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x20])
             .with_bar0_base(0)
             .with_bar1_base(0),
-        Box::new(LoopbackWire::new()),
+        wire,
     )
     .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
     chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
@@ -211,6 +245,7 @@ fn attach_peripherals(chipset: &mut SandyBridge, console: Box<dyn std::io::Write
     let init_h8 = |ec: &mut AcpiEc| {
         ec.set_self_clearing(0x0b);
         ec.set_self_clearing(0x3d);
+        ec.set_self_clearing(0x50);
         ec.ram[0xf0..0xf8].copy_from_slice(b"8DHT34WW");
     };
     let mut h8_ec2 = AcpiEc::default();
@@ -227,4 +262,7 @@ fn attach_peripherals(chipset: &mut SandyBridge, console: Box<dyn std::io::Write
         .mmio
         .map(TpmTis::BASE, TpmTis::LEN, "tpm", TpmTis::new(0x0000_104a))
         .expect("tpm");
+
+    // ThinkPad AT24RF08C security + DMI EEPROM on SMBus 0x54..0x57, 0x5c..0x5f.
+    thinkpad::attach_security_eeprom(&mut chipset.smbus, b"42912WU", b"R9A1234", b"ThinkPad X220");
 }

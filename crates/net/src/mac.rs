@@ -18,6 +18,8 @@ use crate::wire::WireBackend;
 const INTEL_VENDOR_ID: u16 = 0x8086;
 const BAR0_LEN: u64 = 128 * 1024;
 const BAR1_LEN: u64 = 4 * 1024;
+const BAR2_IO_LEN: u16 = 32;
+const BAR2_IO_OFFSET: u64 = BAR0_LEN;
 const NUM_RAR: usize = 15;
 const NUM_MTA: usize = 128;
 
@@ -75,6 +77,7 @@ pub struct IntelGbE {
     fwsm_rspciphy: bool,
 
     pci: NicConfig,
+    io_addr: u32,
     irq_line: Option<Line>,
     dma: DmaBus,
     wire: Box<dyn WireBackend>,
@@ -155,6 +158,9 @@ impl IntelGbE {
             pci.set_mmio_bar(1, BAR1_LEN as u32);
             pci.write(0x14, Width::B4, config.bar1_base);
         }
+        if config.family == MacFamily::Pch2 {
+            pci.set_io_bar(2, u32::from(BAR2_IO_LEN));
+        }
 
         let nvm = Nvm::build(config.family, config.mac, config.active_nvm_bank);
         let phy = IntelPhy::new(
@@ -176,6 +182,7 @@ impl IntelGbE {
                 desc_ring_status: Reg::new(0),
                 retained: RetainedRing::None,
             },
+            io_addr: 0,
             irq_line: None,
             dma: DmaBus::new(DmaConfig::default()),
             wire,
@@ -946,6 +953,21 @@ impl IntelGbE {
 
 impl Device for IntelGbE {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if offset >= BAR2_IO_OFFSET {
+            let rel = offset - BAR2_IO_OFFSET;
+            return match rel {
+                0..4 => (u64::from(self.io_addr) >> (rel * 8)) & width.mask(),
+                4..8 => {
+                    let target = u64::from(self.io_addr) + (rel - 4);
+                    if target + width.bytes() <= BAR0_LEN {
+                        self.read(target, width) & width.mask()
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+        }
         if self.spec.nvm == NvmKind::FlashBar0E000
             && (0xE000..0xF000).contains(&offset)
             && let Some(flash) = self.nvm.flash_mut()
@@ -956,6 +978,26 @@ impl Device for IntelGbE {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if offset >= BAR2_IO_OFFSET {
+            let rel = offset - BAR2_IO_OFFSET;
+            match rel {
+                0..4 => {
+                    let shift = rel * 8;
+                    let mask = width.mask() << shift;
+                    let merged =
+                        (u64::from(self.io_addr) & !mask) | ((value & width.mask()) << shift);
+                    self.io_addr = merged as u32;
+                }
+                4..8 => {
+                    let target = u64::from(self.io_addr) + (rel - 4);
+                    if target + width.bytes() <= BAR0_LEN {
+                        self.write(target, width, value);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.spec.nvm == NvmKind::FlashBar0E000
             && (0xE000..0xF000).contains(&offset)
             && let Some(flash) = self.nvm.flash_mut()
@@ -967,6 +1009,7 @@ impl Device for IntelGbE {
     }
 
     fn reset(&mut self) {
+        self.io_addr = 0;
         self.hardware_reset();
     }
 }
@@ -1014,18 +1057,38 @@ impl PciEndpoint for IntelGbE {
         wins
     }
 
+    fn io_windows(&self) -> Vec<(u8, u16, u16)> {
+        if self.family != MacFamily::Pch2 || self.pci.header.command.get() & 1 == 0 {
+            return Vec::new();
+        }
+        let raw = self.pci.header.bar[2].get();
+        if raw & 1 == 0 {
+            return Vec::new();
+        }
+        let base = (raw & !0x3) as u16;
+        if base == 0 {
+            Vec::new()
+        } else {
+            vec![(2, base, BAR2_IO_LEN)]
+        }
+    }
+
     fn bar_device(&mut self) -> Option<&mut dyn Device> {
         Some(self)
     }
 
     fn bar_device_for(&mut self, bar: u8) -> Option<&mut dyn Device> {
         match bar {
-            0 => Some(self),
+            0 | 2 => Some(self),
             1 if self.spec.nvm == NvmKind::FlashBar1 => {
                 self.nvm.flash_mut().map(|f| f as &mut dyn Device)
             }
             _ => None,
         }
+    }
+
+    fn io_bar_offset(&self, bar: u8) -> u64 {
+        if bar == 2 { BAR2_IO_OFFSET } else { 0 }
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
@@ -1143,5 +1206,25 @@ mod tests {
             assert_eq!(nic.resets(), 1);
             assert!(nic.take_violations().is_empty());
         }
+    }
+
+    #[test]
+    fn pch2_exposes_bar2_iobara_indirect_access() {
+        let mut nic = IntelGbE::new(
+            IntelGbEConfig::new(MacFamily::Pch2).with_bar0_base(0),
+            Box::new(LoopbackWire::new()),
+        );
+        // BAR2 is a 32-byte I/O BAR (bit 0 = 1).
+        nic.config_mut().write(0x18, Width::B4, 0xffff_ffff);
+        assert_eq!(nic.config_mut().read(0x18, Width::B4), 0xffff_ffe1);
+        nic.config_mut().write(0x18, Width::B4, 0x5080);
+        nic.config_mut().write(0x04, Width::B2, 0x0001); // IO enable
+        assert_eq!(nic.io_windows(), vec![(2, 0x5080, 32)]);
+
+        // Indirect read of STATUS (0x08) through IOADDR (+0) / IODATA (+4) matches MMIO.
+        let bias = nic.io_bar_offset(2);
+        let direct_status = nic.read(0x08, Width::B4);
+        nic.write(bias, Width::B4, 0x08);
+        assert_eq!(nic.read(bias + 4, Width::B4), direct_status);
     }
 }

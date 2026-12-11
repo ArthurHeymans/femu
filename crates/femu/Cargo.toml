@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+femu-ahci.workspace = true
 femu-amd.workspace = true
 femu-bus.workspace = true
 femu-intel.workspace = true

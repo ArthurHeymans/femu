@@ -5,6 +5,8 @@
 //! devices) is [`IchSouthbridge`](crate::ich::IchSouthbridge) with
 //! [`IchGeneration::Pch6`](crate::ich::IchGeneration::Pch6).
 
+use std::collections::VecDeque;
+
 use femu_bus::{Clock, Device, Latch, Reg};
 use femu_pci::{Bdf, Header, Identity};
 use tock_registers::register_bitfields;
@@ -48,6 +50,17 @@ register_bitfields![u32,
         UMA_BASE OFFSET(0) NUMBITS(16) [],
         STATUS OFFSET(24) NUMBITS(4) [],
         INIT_DONE OFFSET(28) NUMBITS(4) []
+    ],
+    /// HECI MMIO Control/Status register layout (shared by H_CSR and ME_CSR_HA).
+    pub MEI_CSR [
+        IE OFFSET(0) NUMBITS(1) [],
+        IS OFFSET(1) NUMBITS(1) [],
+        IG OFFSET(2) NUMBITS(1) [],
+        RDY OFFSET(3) NUMBITS(1) [],
+        RST OFFSET(4) NUMBITS(1) [],
+        CBRP OFFSET(8) NUMBITS(8) [],
+        CBWP OFFSET(16) NUMBITS(8) [],
+        CBD OFFSET(24) NUMBITS(8) []
     ]
 ];
 
@@ -108,6 +121,214 @@ impl Mei {
                 .modify(ME_HFS::BIOS_MSG_ACK::DramAck + ME_HFS::ACK_DATA::ContinueToBoot);
             self.gmes
                 .modify(ME_GMES::CURRENT_STATE.val(GMES_STATE_AFTER_DID));
+        }
+    }
+}
+
+/// HECI MMIO circular buffer interface (MEI BAR0, 16 bytes):
+/// `H_CB_WW` (+0x00), `H_CSR` (+0x04), `ME_CB_RW` (+0x08), `ME_CSR_HA` (+0x0c).
+#[derive(Device)]
+#[device(reset = Self::reset_state)]
+pub struct MeiMmio {
+    #[reg(0x00, write = Self::h_cb_ww_written)]
+    pub h_cb_ww: Reg<u32>,
+    #[reg(0x04, read = Self::read_h_csr, write = Self::h_csr_written)]
+    pub h_csr: Reg<u32, MEI_CSR::Register>,
+    #[reg(0x08, ro, read = Self::read_me_cb_rw)]
+    pub me_cb_rw: Reg<u32>,
+    #[reg(0x0c, ro, read = Self::read_me_csr_ha)]
+    pub me_csr_ha: Reg<u32, MEI_CSR::Register>,
+
+    host_ie: bool,
+    host_is: bool,
+    host_rdy: bool,
+    host_rst: bool,
+    h_cbrp: u8,
+    h_cbwp: u8,
+    me_cbrp: u8,
+    me_cbwp: u8,
+    rx_buf: Vec<u32>,
+    tx_buf: VecDeque<u32>,
+}
+
+impl Default for MeiMmio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MeiMmio {
+    const CB_DEPTH: u8 = 0x80;
+    const CLIENT_MKHI: u8 = 0x07;
+    const MKHI_GROUP_FWCAPS: u8 = 0x03;
+    const MKHI_GROUP_GEN: u8 = 0xff;
+    const MKHI_FWCAPS_GET_RULE: u8 = 0x02;
+    const MKHI_GEN_GET_FW_VERSION: u8 = 0x02;
+    const MKHI_GEN_END_OF_POST: u8 = 0x0c;
+
+    pub fn new() -> Self {
+        let mut mmio = Self {
+            h_cb_ww: Reg::default(),
+            h_csr: Reg::default(),
+            me_cb_rw: Reg::default(),
+            me_csr_ha: Reg::default(),
+            host_ie: false,
+            host_is: false,
+            host_rdy: false,
+            host_rst: false,
+            h_cbrp: 0,
+            h_cbwp: 0,
+            me_cbrp: 0,
+            me_cbwp: 0,
+            rx_buf: Vec::new(),
+            tx_buf: VecDeque::new(),
+        };
+        mmio.reset();
+        mmio
+    }
+
+    fn reset_state(&mut self) {
+        self.host_ie = false;
+        self.host_is = false;
+        self.host_rdy = false;
+        self.host_rst = false;
+        self.h_cbrp = 0;
+        self.h_cbwp = 0;
+        self.me_cbrp = 0;
+        self.me_cbwp = 0;
+        self.rx_buf.clear();
+        self.tx_buf.clear();
+    }
+
+    fn h_cb_ww_written(&mut self, _old: u32) {
+        if self.rx_buf.len() < usize::from(Self::CB_DEPTH) {
+            self.rx_buf.push(self.h_cb_ww.get());
+            self.h_cbwp = self.h_cbwp.wrapping_add(1) % Self::CB_DEPTH;
+        }
+    }
+
+    fn read_h_csr(&mut self) -> u32 {
+        (MEI_CSR::IE.val(u32::from(self.host_ie))
+            + MEI_CSR::IS.val(u32::from(self.host_is))
+            + MEI_CSR::RDY.val(u32::from(self.host_rdy))
+            + MEI_CSR::RST.val(u32::from(self.host_rst))
+            + MEI_CSR::CBRP.val(u32::from(self.h_cbrp))
+            + MEI_CSR::CBWP.val(u32::from(self.h_cbwp))
+            + MEI_CSR::CBD.val(u32::from(Self::CB_DEPTH)))
+        .value
+    }
+
+    fn read_me_csr_ha(&mut self) -> u32 {
+        (MEI_CSR::IS.val(u32::from(!self.tx_buf.is_empty()))
+            + MEI_CSR::RDY::SET
+            + MEI_CSR::CBRP.val(u32::from(self.me_cbrp))
+            + MEI_CSR::CBWP.val(u32::from(self.me_cbwp))
+            + MEI_CSR::CBD.val(u32::from(Self::CB_DEPTH)))
+        .value
+    }
+
+    fn read_me_cb_rw(&mut self) -> u32 {
+        if let Some(word) = self.tx_buf.pop_front() {
+            self.me_cbrp = self.me_cbrp.wrapping_add(1) % Self::CB_DEPTH;
+            word
+        } else {
+            0
+        }
+    }
+
+    fn h_csr_written(&mut self, _old: u32) {
+        self.host_ie = self.h_csr.is_set(MEI_CSR::IE);
+        if self.h_csr.is_set(MEI_CSR::IS) {
+            self.host_is = false;
+        }
+        self.host_rdy = self.h_csr.is_set(MEI_CSR::RDY);
+        self.host_rst = self.h_csr.is_set(MEI_CSR::RST);
+
+        if self.host_rst {
+            self.h_cbrp = 0;
+            self.h_cbwp = 0;
+            self.me_cbrp = 0;
+            self.me_cbwp = 0;
+            self.host_is = false;
+            self.rx_buf.clear();
+            self.tx_buf.clear();
+            return;
+        }
+
+        if self.h_csr.is_set(MEI_CSR::IG) && !self.rx_buf.is_empty() {
+            let mut offset = 0;
+            while offset < self.rx_buf.len() {
+                let hdr = self.rx_buf[offset];
+                let byte_len = ((hdr >> 16) & 0x1ff) as usize;
+                let total_dwords = 1 + byte_len.div_ceil(4);
+                if offset + total_dwords > self.rx_buf.len() {
+                    break;
+                }
+                let frame = self.rx_buf[offset..offset + total_dwords].to_vec();
+                offset += total_dwords;
+                if hdr & (1 << 31) != 0 {
+                    self.handle_message(&frame);
+                }
+            }
+            if offset > 0 {
+                self.rx_buf.drain(..offset);
+                self.h_cbrp = self.h_cbrp.wrapping_add(offset as u8) % Self::CB_DEPTH;
+            }
+        }
+    }
+
+    fn push_response(&mut self, client_addr: u8, host_addr: u8, payload: &[u8]) {
+        let len = payload.len() as u32;
+        let hdr = u32::from(client_addr)
+            | (u32::from(host_addr) << 8)
+            | ((len & 0x1ff) << 16)
+            | (1 << 31);
+        self.tx_buf.push_back(hdr);
+        self.me_cbwp = self.me_cbwp.wrapping_add(1) % Self::CB_DEPTH;
+        for chunk in payload.chunks(4) {
+            let mut bytes = [0u8; 4];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            self.tx_buf.push_back(u32::from_le_bytes(bytes));
+            self.me_cbwp = self.me_cbwp.wrapping_add(1) % Self::CB_DEPTH;
+        }
+        self.host_is = true;
+    }
+
+    fn handle_message(&mut self, msg: &[u32]) {
+        let mei_hdr = msg[0];
+        let client_addr = (mei_hdr & 0xff) as u8;
+        let host_addr = ((mei_hdr >> 8) & 0xff) as u8;
+        let body = &msg[1..];
+
+        if client_addr == Self::CLIENT_MKHI && !body.is_empty() {
+            let mkhi = body[0];
+            let group_id = (mkhi & 0xff) as u8;
+            let command = ((mkhi >> 8) & 0x7f) as u8;
+            let rsp_mkhi = u32::from(group_id) | (u32::from(command | 0x80) << 8);
+            let mut payload = rsp_mkhi.to_le_bytes().to_vec();
+
+            match (group_id, command) {
+                (Self::MKHI_GROUP_GEN, Self::MKHI_GEN_GET_FW_VERSION) => {
+                    // ME 7.1.21.1134 (code + recovery versions, 16 bytes).
+                    for val in [1u16, 7, 1134, 21, 1, 7, 1134, 21] {
+                        payload.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                (Self::MKHI_GROUP_FWCAPS, Self::MKHI_FWCAPS_GET_RULE) => {
+                    let rule_id = body.get(1).copied().unwrap_or(0);
+                    payload.extend_from_slice(&rule_id.to_le_bytes());
+                    payload.push(4); // rule_data_len
+                    payload.extend_from_slice(&0u32.to_le_bytes());
+                }
+                (Self::MKHI_GROUP_GEN, Self::MKHI_GEN_END_OF_POST) => {
+                    payload.extend_from_slice(&0u32.to_le_bytes()); // action = continue
+                }
+                _ => {
+                    // Generic success with 4 zero bytes of data.
+                    payload.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            self.push_response(client_addr, host_addr, &payload);
         }
     }
 }
@@ -258,6 +479,41 @@ mod tests {
         // BAR0 is a 16-byte 64-bit memory BAR.
         mei.write(0x10, Width::B4, 0xffff_ffff);
         assert_eq!(mei.read(0x10, Width::B4), 0xffff_fff4);
+    }
+
+    #[test]
+    fn mei_mmio_serves_mkhi_get_fw_version_and_end_of_post() {
+        let mut mmio = MeiMmio::new();
+        // ME_CSR_HA reports ME_RDY_HRA = 1 and depth = 0x80.
+        let me_csr = mmio.read(0x0c, Width::B4) as u32;
+        assert_ne!(me_csr & (1 << 3), 0);
+        assert_eq!(me_csr >> 24, 0x80);
+
+        // Send MKHI GET_FW_VERSION (client 0x07, host 0x01, len 4, msg_complete).
+        let hdr = 0x8004_0107u32;
+        let mkhi = 0x0000_02ffu32; // group 0xff (GEN), cmd 0x02 (GET_FW_VERSION)
+        mmio.write(0x00, Width::B4, u64::from(hdr));
+        mmio.write(0x00, Width::B4, u64::from(mkhi));
+        // Ring H_IG (bit 2) with H_RDY (bit 3).
+        mmio.write(0x04, Width::B4, (1 << 3) | (1 << 2));
+
+        let rsp_hdr = mmio.read(0x08, Width::B4) as u32;
+        assert_eq!(rsp_hdr & 0xffff, 0x0107);
+        assert_eq!((rsp_hdr >> 16) & 0x1ff, 20); // 4-byte MKHI + 16-byte version
+        let rsp_mkhi = mmio.read(0x08, Width::B4) as u32;
+        assert_eq!(rsp_mkhi, 0x0000_82ff); // response bit 7 set on command
+        for _ in 0..4 {
+            let _ = mmio.read(0x08, Width::B4);
+        }
+
+        // Send MKHI END_OF_POST (group 0xff, cmd 0x0c).
+        mmio.write(0x00, Width::B4, u64::from(hdr));
+        mmio.write(0x00, Width::B4, 0x0000_0cff);
+        mmio.write(0x04, Width::B4, (1 << 3) | (1 << 2));
+        let eop_hdr = mmio.read(0x08, Width::B4) as u32;
+        assert_eq!((eop_hdr >> 16) & 0x1ff, 8);
+        assert_eq!(mmio.read(0x08, Width::B4) as u32, 0x0000_8cff);
+        assert_eq!(mmio.read(0x08, Width::B4) as u32, 0);
     }
 
     #[test]

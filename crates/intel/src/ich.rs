@@ -127,6 +127,12 @@ impl IchSpi {
             Self::Pch(_) => (Self::PCH_RCBA_OFFSET, Ich8Spi::LEN),
         }
     }
+    pub fn reset_registers(&mut self) {
+        match self {
+            Self::Ich7(spi) => spi.reset_registers(),
+            Self::Ich8(spi) | Self::Pch(spi) => spi.reset_registers(),
+        }
+    }
 }
 
 impl Device for IchSpi {
@@ -396,6 +402,71 @@ impl Device for Bmide {
     }
 }
 
+/// ICH/PCH GPIO I/O space (`0x80` bytes at `GPIOBASE`).
+///
+/// For pins configured as inputs in `GP_IO_SEL` (`+0x04`, reset all-inputs),
+/// reads of `GP_LVL` (`+0x0c`) return the board-strapped external pin level
+/// rather than the software output latch.
+pub struct IchGpio {
+    regs: Latch<0x80>,
+    lvl_strap: u32,
+}
+
+impl Default for IchGpio {
+    fn default() -> Self {
+        let mut gpio = Self {
+            regs: Latch::default(),
+            lvl_strap: 0,
+        };
+        gpio.reset();
+        gpio
+    }
+}
+
+impl IchGpio {
+    pub fn set_lvl_strap(&mut self, value: u32) {
+        self.lvl_strap = value;
+    }
+
+    fn effective_lvl(&mut self) -> u32 {
+        let io_sel = self.regs.read(0x04, Width::B4) as u32;
+        let out_latch = self.regs.read(0x0c, Width::B4) as u32;
+        (out_latch & !io_sel) | (self.lvl_strap & io_sel)
+    }
+}
+
+impl Device for IchGpio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let len = width.bytes();
+        if offset < 0x10 && offset + len > 0x0c {
+            let lvl = self.effective_lvl().to_le_bytes();
+            let mut val = 0u64;
+            for i in 0..len {
+                let addr = offset + i;
+                let byte = if (0x0c..0x10).contains(&addr) {
+                    lvl[(addr - 0x0c) as usize]
+                } else {
+                    self.regs.read(addr, Width::B1) as u8
+                };
+                val |= u64::from(byte) << (i * 8);
+            }
+            return val;
+        }
+        self.regs.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.regs.write(offset, width, value);
+    }
+
+    fn reset(&mut self) {
+        self.regs.reset();
+        // Model simplification: default GP_IO_SEL to all-inputs so board straps
+        // read back before firmware programs direction registers.
+        self.regs.write(0x04, Width::B4, 0xffff_ffff);
+    }
+}
+
 /// Common Intel ICH southbridge, PCI bus, RAM/VRAM, and legacy PC peripherals.
 pub struct IchSouthbridge {
     pub generation: IchGeneration,
@@ -432,7 +503,7 @@ pub struct IchSouthbridge {
     pub apm: Apm,
     smi: bool,
     /// GPIO registers at GPIOBASE (64 bytes on ICH, 128 on the PCH).
-    pub gpio: Latch<0x80>,
+    pub gpio: IchGpio,
     pub smbus: Smbus,
     pub gma: Gma950,
     pub vga_io: VgaIo,
@@ -509,7 +580,7 @@ impl IchSouthbridge {
             power_management: PowerManagement::new(clock),
             apm: Apm::default(),
             smi: false,
-            gpio: Latch::default(),
+            gpio: IchGpio::default(),
             smbus: Smbus::default(),
             gma: Gma950::default(),
             vga_io: VgaIo::default(),
@@ -521,7 +592,20 @@ impl IchSouthbridge {
         };
         sb.lpc.reset();
         sb.configure_standard_bars();
+        sb.init_rcba_straps();
         sb
+    }
+
+    /// Configures board-strapped external pin levels for `GP_LVL` (`GPIOBASE + 0x0c`).
+    pub fn set_gpio_lvl_strap(&mut self, value: u32) {
+        self.gpio.set_lvl_strap(value);
+    }
+
+    fn init_rcba_straps(&mut self) {
+        if self.generation == IchGeneration::Pch6 {
+            // GCS (RCBA + 0x3410): Boot BIOS Straps (bits 11:10) = 0b11 (SPI).
+            self.rcba.write(0x3410, Width::B4, 0x0c00);
+        }
     }
 
     fn configure_standard_bars(&mut self) {
@@ -1031,6 +1115,8 @@ impl IchSouthbridge {
         self.vga_io.reset();
         self.cmos.reset();
         self.rcba.reset();
+        self.spi.reset_registers();
+        self.init_rcba_straps();
         self.power_management.reset();
         self.gpio.reset();
         self.smi = false;
@@ -1251,6 +1337,25 @@ impl IchSouthbridge {
             _ => {}
         }
 
+        for ep in self.pci_endpoints.values_mut() {
+            if ep.config().command.get() & 1 == 0 {
+                continue;
+            }
+            let hit = ep
+                .io_windows()
+                .into_iter()
+                .find_map(|(bar_idx, base, len)| {
+                    within(port64, u64::from(base), u64::from(len)).map(|offset| (bar_idx, offset))
+                });
+            if let Some((bar_idx, offset)) = hit {
+                let label = ep.label();
+                let bias = ep.io_bar_offset(bar_idx);
+                if let Some(dev) = ep.bar_device_for(bar_idx) {
+                    return Some(Hit::new(dev, bias + offset, label));
+                }
+            }
+        }
+
         let (device, offset, name) = self.ports.lookup(port64)?;
         Some(Hit::new(device, offset, name.to_owned()))
     }
@@ -1392,5 +1497,21 @@ mod tests {
         irq.set(false);
         ich8.tick();
         assert!(!ich8.irqs[11].level());
+    }
+
+    #[test]
+    fn ich_gpio_preserves_input_straps_across_lvl_writes_and_reset() {
+        let mut gpio = IchGpio::default();
+        gpio.set_lvl_strap(1 << 22);
+        // After reset all pins are inputs, so GP_LVL reflects the strap.
+        assert_eq!(gpio.read(0x0c, Width::B4), 1 << 22);
+        // Configure pin 0 as output (bit 0 = 0), keep pin 22 as input (bit 22 = 1).
+        gpio.write(0x04, Width::B4, !(1u64 << 0));
+        // Writing 0x01 to GP_LVL drives output pin 0 high without clearing input pin 22.
+        gpio.write(0x0c, Width::B4, 1);
+        assert_eq!(gpio.read(0x0c, Width::B4), (1 << 22) | 1);
+        // Warm reset restores GP_IO_SEL to all-inputs and preserves the board strap.
+        gpio.reset();
+        assert_eq!(gpio.read(0x0c, Width::B4), 1 << 22);
     }
 }

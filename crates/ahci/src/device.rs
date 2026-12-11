@@ -8,13 +8,24 @@ pub const SATA_SIG_ATA: u32 = 0x0000_0101;
 pub const SATA_SIG_ATAPI: u32 = 0xeb14_0101;
 
 // ATA command opcodes
+pub const ATA_CMD_READ_SECTORS: u8 = 0x20;
+pub const ATA_CMD_READ_SECTORS_EXT: u8 = 0x24;
 pub const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
+pub const ATA_CMD_WRITE_SECTORS: u8 = 0x30;
+pub const ATA_CMD_WRITE_SECTORS_EXT: u8 = 0x34;
 pub const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+pub const ATA_CMD_INIT_DEV_PARAMS: u8 = 0x91;
 pub const ATA_CMD_PACKET: u8 = 0xa0;
 pub const ATA_CMD_IDENTIFY_PACKET: u8 = 0xa1;
+pub const ATA_CMD_SET_MULTIPLE_MODE: u8 = 0xc6;
 pub const ATA_CMD_READ_DMA: u8 = 0xc8;
 pub const ATA_CMD_WRITE_DMA: u8 = 0xca;
+pub const ATA_CMD_CHECK_POWER_MODE: u8 = 0xe5;
+pub const ATA_CMD_FLUSH_CACHE: u8 = 0xe7;
+pub const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xea;
 pub const ATA_CMD_IDENTIFY: u8 = 0xec;
+pub const ATA_CMD_SET_FEATURES: u8 = 0xef;
+pub const ATA_CMD_SECURITY_FREEZE_LOCK: u8 = 0xf5;
 
 // SCSI command opcodes (ATAPI PACKET)
 pub const SCSI_CMD_TEST_UNIT_READY: u8 = 0x00;
@@ -72,6 +83,15 @@ pub struct DriveFaults {
     pub command_latency_ns: u64,
 }
 
+/// ATA/ATAPI transfer protocol for a completed command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    NonData,
+    PioIn,
+    PioOut,
+    Dma,
+}
+
 /// Outcome of executing an ATA or ATAPI command on a virtual drive.
 #[derive(Debug)]
 pub enum CommandOutcome {
@@ -81,6 +101,10 @@ pub enum CommandOutcome {
         read_data: Vec<u8>,
         /// D2H status byte (typically `0x40` = DRDY).
         status: u8,
+        /// Transfer protocol (controls PIO Setup vs D2H Register FIS emission).
+        transfer: TransferKind,
+        /// D2H Sector Count byte (e.g. `0xff` for `CHECK POWER MODE` active/idle).
+        sector_count: u8,
     },
     /// Command failed with task-file error (`PxTFD.STS_ERR = 1`, `PxIS.TFES = 1`).
     TaskFileError { status: u8, error: u8 },
@@ -184,8 +208,13 @@ impl SataDisk {
             ATA_CMD_IDENTIFY => CommandOutcome::Success {
                 read_data: self.build_identify(),
                 status: ATA_STS_DRDY,
+                transfer: TransferKind::PioIn,
+                sector_count: 0,
             },
-            ATA_CMD_READ_DMA_EXT | ATA_CMD_READ_DMA => {
+            ATA_CMD_READ_DMA_EXT
+            | ATA_CMD_READ_DMA
+            | ATA_CMD_READ_SECTORS_EXT
+            | ATA_CMD_READ_SECTORS => {
                 if self.faults.busy_hang_once {
                     self.faults.busy_hang_once = false;
                     return CommandOutcome::HangBusy;
@@ -205,12 +234,22 @@ impl SataDisk {
                     };
                 };
                 self.reads.set(self.reads.get() + 1);
+                let transfer = if matches!(cmd, ATA_CMD_READ_SECTORS | ATA_CMD_READ_SECTORS_EXT) {
+                    TransferKind::PioIn
+                } else {
+                    TransferKind::Dma
+                };
                 CommandOutcome::Success {
                     read_data: self.data[byte_off..byte_off + byte_len].to_vec(),
                     status: ATA_STS_DRDY,
+                    transfer,
+                    sector_count: 0,
                 }
             }
-            ATA_CMD_WRITE_DMA_EXT | ATA_CMD_WRITE_DMA => {
+            ATA_CMD_WRITE_DMA_EXT
+            | ATA_CMD_WRITE_DMA
+            | ATA_CMD_WRITE_SECTORS_EXT
+            | ATA_CMD_WRITE_SECTORS => {
                 let (lba, count) = decode_ata_lba_count(cmd, fis);
                 let Some((byte_off, byte_len)) = self.byte_range(lba, count) else {
                     return CommandOutcome::TaskFileError {
@@ -226,11 +265,35 @@ impl SataDisk {
                 };
                 self.data[byte_off..byte_off + byte_len].copy_from_slice(&src[..byte_len]);
                 self.writes.set(self.writes.get() + 1);
+                let transfer = if matches!(cmd, ATA_CMD_WRITE_SECTORS | ATA_CMD_WRITE_SECTORS_EXT) {
+                    TransferKind::PioOut
+                } else {
+                    TransferKind::Dma
+                };
                 CommandOutcome::Success {
                     read_data: Vec::new(),
                     status: ATA_STS_DRDY,
+                    transfer,
+                    sector_count: 0,
                 }
             }
+            ATA_CMD_CHECK_POWER_MODE => CommandOutcome::Success {
+                read_data: Vec::new(),
+                status: ATA_STS_DRDY,
+                transfer: TransferKind::NonData,
+                sector_count: 0xff, // active/idle mode
+            },
+            ATA_CMD_SET_FEATURES
+            | ATA_CMD_SECURITY_FREEZE_LOCK
+            | ATA_CMD_FLUSH_CACHE
+            | ATA_CMD_FLUSH_CACHE_EXT
+            | ATA_CMD_SET_MULTIPLE_MODE
+            | ATA_CMD_INIT_DEV_PARAMS => CommandOutcome::Success {
+                read_data: Vec::new(),
+                status: ATA_STS_DRDY,
+                transfer: TransferKind::NonData,
+                sector_count: 0,
+            },
             _ => CommandOutcome::TaskFileError {
                 status: ATA_STS_DRDY | ATA_STS_ERR,
                 error: ATA_ERR_ABRT,
@@ -254,7 +317,13 @@ impl SataDisk {
 }
 
 fn decode_ata_lba_count(cmd: u8, fis: &[u8; 20]) -> (u64, u32) {
-    if cmd == ATA_CMD_READ_DMA_EXT || cmd == ATA_CMD_WRITE_DMA_EXT {
+    if matches!(
+        cmd,
+        ATA_CMD_READ_DMA_EXT
+            | ATA_CMD_WRITE_DMA_EXT
+            | ATA_CMD_READ_SECTORS_EXT
+            | ATA_CMD_WRITE_SECTORS_EXT
+    ) {
         let lba = u64::from(fis[4])
             | (u64::from(fis[5]) << 8)
             | (u64::from(fis[6]) << 16)
@@ -352,6 +421,8 @@ impl AtapiDrive {
         CommandOutcome::Success {
             read_data: self.build_identify_packet(),
             status: ATA_STS_DRDY,
+            transfer: TransferKind::PioIn,
+            sector_count: 0,
         }
     }
 
@@ -368,6 +439,8 @@ impl AtapiDrive {
                 CommandOutcome::Success {
                     read_data: Vec::new(),
                     status: ATA_STS_DRDY,
+                    transfer: TransferKind::NonData,
+                    sector_count: 0,
                 }
             }
             SCSI_CMD_REQUEST_SENSE => {
@@ -395,6 +468,8 @@ impl AtapiDrive {
                 CommandOutcome::Success {
                     read_data: buf,
                     status: ATA_STS_DRDY,
+                    transfer: TransferKind::Dma,
+                    sector_count: 0,
                 }
             }
             SCSI_CMD_READ_CAPACITY_10 => {
@@ -415,6 +490,8 @@ impl AtapiDrive {
                 CommandOutcome::Success {
                     read_data: buf,
                     status: ATA_STS_DRDY,
+                    transfer: TransferKind::Dma,
+                    sector_count: 0,
                 }
             }
             SCSI_CMD_READ_10 | SCSI_CMD_READ_12 => {
@@ -440,6 +517,8 @@ impl AtapiDrive {
                     return CommandOutcome::Success {
                         read_data: Vec::new(),
                         status: ATA_STS_DRDY,
+                        transfer: TransferKind::NonData,
+                        sector_count: 0,
                     };
                 }
                 let Some(end_lba) = lba.checked_add(u64::from(count)) else {
@@ -455,6 +534,8 @@ impl AtapiDrive {
                 CommandOutcome::Success {
                     read_data: self.data[byte_off..byte_off + byte_len].to_vec(),
                     status: ATA_STS_DRDY,
+                    transfer: TransferKind::Dma,
+                    sector_count: 0,
                 }
             }
             _ => self.check_condition(0x05, 0x20, 0x00),

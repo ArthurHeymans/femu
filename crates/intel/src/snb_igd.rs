@@ -11,6 +11,10 @@ use crate::gma950::Gma950;
 /// GTTMMADR size: registers in the low 2 MiB, the GTT above.
 pub const MMIO_LEN: u64 = 4 << 20;
 
+/// Virtual offset past `MMIO_LEN` used by `SandyBridge::decode_port` to route
+/// IGD `IOBAR` (`BAR4`: `+0` = `MMIO_INDEX`, `+4` = `MMIO_DATA`) into `SnbIgd`.
+pub const IO_INDEX: u64 = MMIO_LEN;
+
 /// Single-threaded force wake: writing bit 0 wakes the GT, acknowledged in
 /// FORCEWAKE_ACK.
 const FORCEWAKE: u64 = 0xa18c;
@@ -34,6 +38,11 @@ const PCH_PP_CONTROL: u64 = 0xc_7204;
 const PP_STATUS_ON: u32 = 1 << 31;
 const PP_CONTROL_TARGET_ON: u32 = 1 << 0;
 
+/// Analog Display Port A (CRT DAC); bit 16 (`ADPA_CRT_HOTPLUG_FORCE_TRIGGER`)
+/// self-clears once load-detect finishes.
+const PCH_ADPA: u64 = 0xe_1100;
+const ADPA_CRT_HOTPLUG_FORCE_TRIGGER: u32 = 1 << 16;
+
 /// The LVDS port register; bit 1 is the "panel present" strap.
 const PCH_LVDS: u64 = 0xe_1180;
 const PCH_LVDS_PORT_DETECTED: u32 = 1 << 1;
@@ -54,6 +63,7 @@ pub struct SnbIgd {
     regs: Ram,
     gmbus: Gma950,
     edid: [u8; 128],
+    io_index: u32,
 }
 
 impl SnbIgd {
@@ -62,6 +72,7 @@ impl SnbIgd {
             regs: Ram::new(MMIO_LEN as usize),
             gmbus: Gma950::new(edid),
             edid,
+            io_index: 0,
         }
     }
 
@@ -100,6 +111,7 @@ impl SnbIgd {
             }
             GT_CLOCK_CONTROL => value & !(1 << 1),
             GT_MAILBOX => value & !GT_MAILBOX_READY,
+            PCH_ADPA => value & !ADPA_CRT_HOTPLUG_FORCE_TRIGGER,
             PCH_PP_CONTROL => {
                 let on = if value & PP_CONTROL_TARGET_ON != 0 {
                     PP_STATUS_ON
@@ -126,6 +138,20 @@ fn gmbus_offset(offset: u64) -> Option<u64> {
 
 impl Device for SnbIgd {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if offset >= IO_INDEX {
+            return match offset - IO_INDEX {
+                0..4 => (u64::from(self.io_index) >> ((offset & 3) * 8)) & width.mask(),
+                4..8 => {
+                    let target = (u64::from(self.io_index) & (MMIO_LEN - 1)) + (offset & 3);
+                    if target + width.bytes() <= MMIO_LEN {
+                        self.read(target, width)
+                    } else {
+                        0
+                    }
+                }
+                _ => width.mask(),
+            };
+        }
         if let Some(gmbus) = gmbus_offset(offset) {
             return self.gmbus.read(gmbus, width);
         }
@@ -138,6 +164,25 @@ impl Device for SnbIgd {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if offset >= IO_INDEX {
+            match offset - IO_INDEX {
+                0..4 => {
+                    let shift = (offset & 3) * 8;
+                    let mask = width.mask() << shift;
+                    let merged =
+                        (u64::from(self.io_index) & !mask) | ((value & width.mask()) << shift);
+                    self.io_index = merged as u32;
+                }
+                4..8 => {
+                    let target = (u64::from(self.io_index) & (MMIO_LEN - 1)) + (offset & 3);
+                    if target + width.bytes() <= MMIO_LEN {
+                        self.write(target, width, value);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(gmbus) = gmbus_offset(offset) {
             return self.gmbus.write(gmbus, width, value);
         }
@@ -161,6 +206,7 @@ impl Device for SnbIgd {
             GT_MAILBOX => "gt_mailbox",
             PCH_PP_STATUS => "pch_pp_status",
             PCH_PP_CONTROL => "pch_pp_control",
+            PCH_ADPA => "pch_adpa",
             PCH_LVDS => "pch_lvds",
             reg if gmbus_offset(reg).is_some() => {
                 return Some(format!("gmbus{}", (reg - PCH_GMBUS) / 4));
@@ -199,6 +245,15 @@ mod tests {
             igd.read(PCH_LVDS, Width::B4) & u64::from(PCH_LVDS_PORT_DETECTED),
             0
         );
+        igd.write(
+            PCH_ADPA,
+            Width::B4,
+            u64::from(ADPA_CRT_HOTPLUG_FORCE_TRIGGER),
+        );
+        assert_eq!(
+            igd.read(PCH_ADPA, Width::B4) & u64::from(ADPA_CRT_HOTPLUG_FORCE_TRIGGER),
+            0
+        );
         igd.write(PCH_PP_CONTROL, Width::B4, 1);
         assert_eq!(igd.read(PCH_PP_STATUS, Width::B4), u64::from(PP_STATUS_ON));
         igd.write(PIPE_CONF[1], Width::B4, u64::from(CONF_ENABLE));
@@ -212,6 +267,19 @@ mod tests {
         assert_eq!(
             igd.read(TRANS_CONF[0], Width::B4),
             u64::from(CONF_ENABLE | CONF_STATE)
+        );
+        // Indirect IOBAR (MMIO_INDEX / MMIO_DATA) routes to the same registers.
+        igd.write(IO_INDEX, Width::B4, PCH_ADPA);
+        igd.write(
+            IO_INDEX + 4,
+            Width::B4,
+            u64::from(ADPA_CRT_HOTPLUG_FORCE_TRIGGER),
+        );
+        assert_eq!(igd.read(IO_INDEX + 4, Width::B4), 0);
+        igd.write(IO_INDEX, Width::B4, PCH_LVDS);
+        assert_ne!(
+            igd.read(IO_INDEX + 4, Width::B4) & u64::from(PCH_LVDS_PORT_DETECTED),
+            0
         );
     }
 }

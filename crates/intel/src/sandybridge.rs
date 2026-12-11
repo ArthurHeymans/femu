@@ -11,7 +11,7 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
-use crate::bd82x6x::{Hpet, MEI, Mei};
+use crate::bd82x6x::{Hpet, MEI, Mei, MeiMmio};
 use crate::ich::{GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, PEG, SMRAMC, within};
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
@@ -278,7 +278,7 @@ pub struct SandyBridge {
     /// Graphics MMIO and GTT (GTTMMADR, 4 MiB).
     pub igd_mmio: SnbIgd,
     /// HECI MMIO registers (H_CB_WW, H_CSR, ME_CB_RW, ME_CSR_HA).
-    pub mei_mmio: Latch<16>,
+    pub mei_mmio: MeiMmio,
     pub reset_control: ResetControl,
     pub ich: IchSouthbridge,
 }
@@ -319,7 +319,7 @@ impl SandyBridge {
             mei: Mei::new(mei),
             hpet: Hpet::new(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
-            mei_mmio: Latch::default(),
+            mei_mmio: MeiMmio::new(),
             reset_control: ResetControl::default(),
             ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Pch6, clock),
         };
@@ -554,6 +554,24 @@ impl Chipset for SandyBridge {
         }
         if port == RESET_CONTROL && width == Width::B1 {
             return Some(Hit::new(&mut self.reset_control, 0, "rst_cnt"));
+        }
+        if self.host.igd_enabled()
+            && let Some(igd) = self.ich.functions.get(&IGD)
+            && igd.header.command.get() & 1 != 0
+        {
+            let raw = igd.header.bar[4].get();
+            if raw & 1 != 0 {
+                let base = u64::from(raw & 0xffc0);
+                if base != 0
+                    && let Some(offset) = within(u64::from(port), base, 8)
+                {
+                    return Some(Hit::new(
+                        &mut self.igd_mmio,
+                        snb_igd::IO_INDEX + offset,
+                        "igd io",
+                    ));
+                }
+            }
         }
         self.ich.decode_port(port)
     }

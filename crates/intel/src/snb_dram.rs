@@ -67,10 +67,10 @@ const IOSAV_SP_CMD_ADDR: u64 = 0x200;
 const IOSAV_SP_CMD_CTRL: u64 = 0x220;
 const IOSAV_SUBSEQ_CTRL: u64 = 0x230;
 const IOSAV_SEQ_CTL: u64 = 0x284;
-/// IOSAV sequencer state: bits 4 and 6 report the sequence done and the
-/// machine idle.
+/// IOSAV sequencer state: bit 0 = idle, bit 2 = done, bit 4 = panic refresh
+/// abort, bit 6 = done and refresh counter drained.
 const IOSAV_STATUS: u64 = 0x28c;
-const IOSAV_IDLE: u64 = 0x50;
+const IOSAV_IDLE: u64 = 0x45;
 const IOSAV_DC_MASK: u64 = 0x2b0;
 const IOSAV_ERROR_COUNT: u64 = 0x340;
 const IOSAV_G_ERROR_COUNT: u64 = 0x364;
@@ -601,8 +601,9 @@ mod tests {
     #[test]
     fn iosav_reports_idle() {
         let mut dram = Dram::new();
-        assert_eq!(dram.read(0x428c, Width::B4) & 0x50, 0x50);
-        assert_eq!(dram.read(0x468c, Width::B4) & 0x14, 0x10);
+        // Bit 6 (done & drained) and bit 2 (done) set; bit 4 (panic) clear.
+        assert_eq!(dram.read(0x428c, Width::B4) & 0x50, 0x40);
+        assert_eq!(dram.read(0x468c, Width::B4) & 0x14, 0x04);
     }
 
     #[test]
