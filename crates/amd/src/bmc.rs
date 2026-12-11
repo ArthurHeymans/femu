@@ -927,6 +927,7 @@ struct AstVgaMmio {
     crtc: [u8; 256],
     seq_idx: u8,
     seq: [u8; 256],
+    vsync_toggle: bool,
 }
 
 impl Device for AstVgaMmio {
@@ -936,7 +937,10 @@ impl Device for AstVgaMmio {
             0x45 | 0x3c5 => u64::from(self.seq[self.seq_idx as usize]),
             0x54 | 0x3d4 => u64::from(self.crtc_idx),
             0x55 | 0x3d5 => u64::from(self.crtc[self.crtc_idx as usize]),
-            0x5a | 0x3da => 0x08,
+            0x5a | 0x3da => {
+                self.vsync_toggle = !self.vsync_toggle;
+                if self.vsync_toggle { 0x09 } else { 0x00 }
+            }
             0xf004 => 0x0401_0303,
             _ => self.regs.read(offset, width),
         }
@@ -1015,6 +1019,7 @@ impl AstVga {
                 crtc,
                 seq_idx: 0,
                 seq: [0; 256],
+                vsync_toggle: false,
             },
             fb: AstVgaFb(vec![0; 4 * 1024 * 1024]),
         }

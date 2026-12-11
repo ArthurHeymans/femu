@@ -71,13 +71,19 @@ fn build_sp5_chipset(
     );
     soc.extra_events.borrow_mut().push(boot_summary);
 
-    // AST2600 Super I/O at 0x2e/0x2f (COM1 / KCS decode) + BMC SOL COM1 UART at 0x3f8.
+    // AST2600 Super I/O at 0x2e/0x2f (COM1/COM2/KCS decode) + BMC SOL UARTs at 0x3f8 & 0x2f8.
     soc.io
         .map(0x2e, 2, "ast2600_sio", Ast2600SuperIo::default())?;
     soc.io.map(
         0x3f8,
         8,
         "bmc_com1",
+        femu_pc::uart::Uart::new(Box::new(std::io::stderr())),
+    )?;
+    soc.io.map(
+        0x2f8,
+        8,
+        "bmc_com2",
         femu_pc::uart::Uart::new(Box::new(std::io::stderr())),
     )?;
 
