@@ -57,6 +57,14 @@ impl AmdSpi100Config {
             ..Self::phoenix()
         }
     }
+
+    pub fn zeppelin() -> Self {
+        Self {
+            smbus_rev: 0x59,
+            cycle_delay_ns: 0,
+            ..Self::phoenix()
+        }
+    }
 }
 
 /// Statistics for [`AmdSpi100Controller`].
@@ -84,6 +92,7 @@ struct AmdSpi100State {
     pending: Option<PendingAmdCmd>,
     stats: AmdSpi100Stats,
     violations: Vec<SpiViolation>,
+    trace_events: Vec<String>,
 }
 
 impl AmdSpi100State {
@@ -101,6 +110,7 @@ impl AmdSpi100State {
             pending: None,
             stats: AmdSpi100Stats::default(),
             violations: Vec::new(),
+            trace_events: Vec::new(),
         }
     }
 
@@ -146,6 +156,9 @@ impl AmdSpi100State {
         if self.config.write_protected {
             self.regs[0x02] |= 1 << 5; // ILLEGAL_ACCESS (bit 21 = byte 2 bit 5)
             self.stats.illegal_accesses += 1;
+            self.trace_events.push(format!(
+                "SPI100 BLOCKED (write_protected) addr={addr:#x} len={len:#x}"
+            ));
             return false;
         }
         let end = addr.saturating_add(len);
@@ -153,6 +166,10 @@ impl AmdSpi100State {
             if addr < range.end && end > range.start {
                 self.regs[0x02] |= 1 << 5;
                 self.stats.illegal_accesses += 1;
+                self.trace_events.push(format!(
+                    "SPI100 BLOCKED ({slot_name} {:#x}..{:#x}) addr={addr:#x} len={len:#x}",
+                    range.start, range.end
+                ));
                 self.violations.push(SpiViolation::SlotBoundsViolation {
                     slot: if slot_name.contains('B') { "B" } else { "A" },
                     addr,
@@ -249,6 +266,9 @@ impl AmdSpi100State {
                     self.stats.programs += 1;
                     let data = self.regs[0x80 + hdr..0x80 + hdr + payload_len].to_vec();
                     self.flash.program_raw(addr, &data);
+                    self.trace_events.push(format!(
+                        "SPI100 PP(0x{cmd:02x}) addr={addr:#x} len={payload_len}"
+                    ));
                 }
                 self.flash.set_wel(false);
             }
@@ -270,6 +290,8 @@ impl AmdSpi100State {
                         if self.check_write_bounds(addr & !0xfff, 4096) {
                             self.stats.erases_4k += 1;
                             self.flash.erase_raw(addr, 4096);
+                            self.trace_events
+                                .push(format!("SPI100 SE4K(0x{cmd:02x}) addr={addr:#x}"));
                         }
                     }
                 }
@@ -293,6 +315,8 @@ impl AmdSpi100State {
                         if self.check_write_bounds(addr & !0xffff, 65536) {
                             self.stats.erases_64k += 1;
                             self.flash.erase_raw(addr, 65536);
+                            self.trace_events
+                                .push(format!("SPI100 BE64K(0x{cmd:02x}) addr={addr:#x}"));
                         }
                     }
                 }
@@ -360,6 +384,32 @@ impl AmdSpi100Controller {
 
     pub fn take_violations(&self) -> Vec<SpiViolation> {
         std::mem::take(&mut self.state.borrow_mut().violations)
+    }
+
+    pub fn take_trace_events(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().trace_events)
+    }
+
+    pub fn set_write_protected(&self, locked: bool) {
+        let mut s = self.state.borrow_mut();
+        if s.config.write_protected != locked {
+            s.config.write_protected = locked;
+            s.trace_events.push(format!(
+                "SPI100 write_protected={locked} (ROM Armor / LockSpi)"
+            ));
+        }
+    }
+
+    pub fn is_write_protected(&self) -> bool {
+        self.state.borrow().config.write_protected
+    }
+
+    pub fn set_protected_ranges(&self, ranges: Vec<(String, Range<u32>)>) {
+        self.state.borrow_mut().config.protected_ranges = ranges;
+    }
+
+    pub fn flash(&self) -> NorFlash {
+        self.state.borrow().flash.clone()
     }
 
     /// Handles PCI config reads for AMD FCH SMBus (`00:14.0` `1022:790b`) and LPC (`00:14.3` `1022:790e`).

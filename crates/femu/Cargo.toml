@@ -12,6 +12,7 @@ femu-net.workspace = true
 femu-pc.workspace = true
 femu-pci.workspace = true
 femu-smbus.workspace = true
+femu-spi.workspace = true
 femu-x86.workspace = true
 
 [lints]

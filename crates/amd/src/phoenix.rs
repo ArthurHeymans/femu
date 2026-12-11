@@ -2495,6 +2495,8 @@ mod tests {
             bl2_ram_addr: 0x0100_1000,
             bl2_bytes: Vec::new(),
             apob_dst: None,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            bios_dir_off: 0,
         };
         let mut phx = Phoenix::new(
             vec![0xff; 0x1000],

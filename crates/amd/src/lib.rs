@@ -11,3 +11,4 @@ pub mod iommu;
 pub mod phoenix;
 pub mod psp_boot;
 pub mod smn;
+pub mod zeppelin;

@@ -11,8 +11,11 @@ workspace = true
 [dependencies]
 femu-bus = { workspace = true }
 femu-derive = { workspace = true }
+femu-i2c = { workspace = true }
+femu-net = { workspace = true }
 femu-pc = { workspace = true }
 femu-pci = { workspace = true }
+femu-spi = { workspace = true }
 femu-usb = { workspace = true }
 miniz_oxide = { workspace = true }
 tock-registers = { workspace = true }
