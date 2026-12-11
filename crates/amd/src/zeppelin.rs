@@ -2451,6 +2451,9 @@ mod tests {
             bios_dir_off: 0,
             rom_page: 0,
             efs_off: 0,
+            flash_window_base: 0,
+            efs_gen_word: 0,
+            active_slot_range: None,
         };
         let mut zp = Zeppelin::with_config(
             vec![0xff; 0x10_0000],
@@ -2547,6 +2550,9 @@ mod tests {
             bios_dir_off: 0,
             rom_page: 0,
             efs_off: 0,
+            flash_window_base: 0,
+            efs_gen_word: 0,
+            active_slot_range: None,
         };
         let mut zp = Zeppelin::with_config(
             vec![0xff; 0x10_0000],
@@ -2613,6 +2619,9 @@ mod tests {
             bios_dir_off: 0,
             rom_page: 0,
             efs_off: 0,
+            flash_window_base: 0,
+            efs_gen_word: 0,
+            active_slot_range: None,
         };
         let mut zp = Zeppelin::with_config(
             vec![0xff; 0x10_0000],

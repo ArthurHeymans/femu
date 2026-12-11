@@ -6,6 +6,7 @@ mod linux;
 mod md25_cg0;
 mod mj11;
 mod s8030;
+mod sp5;
 mod thinkpad;
 mod x220;
 mod x60;
@@ -21,10 +22,14 @@ use std::process::ExitCode;
 
 use femu_amd::phoenix::CoreCount;
 use femu_amd::psp_boot::PspBootSlot;
+use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
-use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, MeMode, UlpBoot};
+use femu_net::{
+    IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, MeMode, PxeConfig, PxeWire,
+    UlpBoot, WireBackend,
+};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
 use femu_pci::Bdf;
@@ -37,8 +42,13 @@ usage: femu [options] <flash image>
 The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 
 options:
-  --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan|md25-cg0>  machine to emulate (default x60)
+  --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin>
+                           machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
+  --slot <auto|a|b>        PSP A/B recovery slot selection on AMD SP5/SP6 boards
+  --save-flash <file>      save the (possibly modified) SPI flash image after the run
+  --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
+                           to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
@@ -74,11 +84,17 @@ enum Board {
     S8030Rome,
     S8030Milan,
     Md25Cg0,
+    S8040,
+    S4056Genoa,
+    S4056Turin,
 }
 
 struct Options {
     board: Board,
     cores: usize,
+    spi_lock: bool,
+    save_flash: Option<PathBuf>,
+    event_log: Option<PathBuf>,
     image: Option<PathBuf>,
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
@@ -99,16 +115,14 @@ struct Options {
     dumps: Vec<(u64, usize, PathBuf)>,
     /// Scheduled PS/2 set-1 scancode injections `(instruction_count, scancode)`.
     keys: Vec<(u64, u8)>,
-    /// Optional Intel GbE NIC attached at `00:19.0` (loopback wire).
+    /// Optional Intel GbE NIC attached (loopback or PXE wire).
     nic: Option<(MacFamily, Option<u16>)>,
     /// Link speed/state for `--nic`.
     nic_link: LinkMode,
-    /// Optional PXE bootfile served over in-process DHCP+ARP+TFTP (`--pxe <file>`).
+    /// Optional PXE bootfile served over in-process DHCP+ARP+TFTP (`--pxe <file>` / `--pxe-file <file>`).
     pxe: Option<PathBuf>,
     /// Optional preferred AMD PSP A/B slot (`--boot-slot <a|b>`).
     boot_slot: Option<PspBootSlot>,
-    /// Start SPI100 in write-protected / ROM-Armor locked state (`--spi-lock`).
-    spi_lock: bool,
     /// Optional SPI100 write-protected flash byte ranges (`--spi-protect <start>+<len>`).
     spi_protect: Vec<(String, std::ops::Range<u32>)>,
     /// Optional structured SMU/MPIO/PSP/CXL/PXE mailbox log output (`--mailbox-log <file>`).
@@ -124,6 +138,7 @@ fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
     match arg {
         "82573l" => Ok((MacFamily::Discrete82573L, None)),
         "82574l" => Ok((MacFamily::Discrete82574L, None)),
+        "i210" => Ok((MacFamily::DiscreteI210, None)),
         "82566mm" => Ok((MacFamily::Ich8, None)),
         "82567lm" => Ok((MacFamily::Ich9, None)),
         "82577lm" => Ok((MacFamily::Pch, None)),
@@ -198,6 +213,9 @@ fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut board = Board::X60;
     let mut cores: usize = 1;
+    let mut spi_lock = false;
+    let mut save_flash = None;
+    let mut event_log = None;
     let mut image = None;
     let mut kernel = None;
     let mut initrd = None;
@@ -218,7 +236,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut nic_link = LinkMode::Speed1000Full;
     let mut pxe = None;
     let mut boot_slot = None;
-    let mut spi_lock = false;
     let mut spi_protect = Vec::new();
     let mut mailbox_log = None;
     while let Some(arg) = args.next() {
@@ -235,13 +252,27 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     "s8030-rome" => Board::S8030Rome,
                     "s8030-milan" => Board::S8030Milan,
                     "md25-cg0" => Board::Md25Cg0,
+                    "s8040" => Board::S8040,
+                    "s4056-genoa" => Board::S4056Genoa,
+                    "s4056-turin" => Board::S4056Turin,
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, s8030-rome, s8030-milan, or md25-cg0)"
+                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, or s4056-turin)"
                         ));
                     }
                 };
             }
+            "--slot" => {
+                boot_slot = match value()?.as_str() {
+                    "auto" => None,
+                    "a" | "A" => Some(PspBootSlot::SlotA),
+                    "b" | "B" => Some(PspBootSlot::SlotB),
+                    other => return Err(format!("unknown --slot {other} (expected auto, a, or b)")),
+                };
+            }
+            "--spi-lock" => spi_lock = true,
+            "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
+            "--event-log" => event_log = Some(PathBuf::from(value()?)),
             "--cores" => {
                 let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
                 if !(1..=16).contains(&n) {
@@ -268,7 +299,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--nic" => nic_arg = Some(value()?),
             "--nic-ulp" => nic_ulp = true,
             "--nic-link" => nic_link = parse_nic_link(&value()?)?,
-            "--pxe" => pxe = Some(PathBuf::from(value()?)),
+            "--pxe" | "--pxe-file" => pxe = Some(PathBuf::from(value()?)),
             "--boot-slot" => {
                 boot_slot = Some(match value()?.as_str() {
                     "a" | "A" => PspBootSlot::SlotA,
@@ -276,7 +307,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     other => return Err(format!("unknown --boot-slot {other} (expected a or b)")),
                 });
             }
-            "--spi-lock" => spi_lock = true,
             "--spi-protect" => {
                 let raw = value()?;
                 let (s, l) = raw
@@ -308,18 +338,30 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     if !matches!(
         board,
-        Board::Mj11 | Board::S8030Rome | Board::S8030Milan | Board::Md25Cg0
+        Board::Mj11
+            | Board::S8030Rome
+            | Board::S8030Milan
+            | Board::Md25Cg0
+            | Board::S8040
+            | Board::S4056Genoa
+            | Board::S4056Turin
     ) && (pxe.is_some() || spi_lock)
     {
-        return Err("options --pxe/--spi-lock are only supported on mj11/s8030/md25-cg0".into());
+        return Err(
+            "options --pxe/--spi-lock are only supported on AMD server boards".into(),
+        );
     }
     if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
         && !spi_protect.is_empty()
     {
         return Err("option --spi-protect is only supported on mj11/s8030".into());
     }
-    if !matches!(board, Board::Mj11 | Board::Md25Cg0) && boot_slot.is_some() {
-        return Err("option --boot-slot is only supported on mj11/md25-cg0".into());
+    if !matches!(
+        board,
+        Board::Mj11 | Board::Md25Cg0 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin
+    ) && boot_slot.is_some()
+    {
+        return Err("option --boot-slot/--slot is only supported on mj11/md25-cg0/sp5".into());
     }
     if !matches!(board, Board::Md25Cg0) && mailbox_log.is_some() {
         return Err("option --mailbox-log is only supported on --machine md25-cg0".into());
@@ -331,6 +373,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     Ok(Options {
         board,
         cores,
+        spi_lock,
+        save_flash,
+        event_log,
         image,
         kernel,
         initrd,
@@ -350,7 +395,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         nic_link,
         pxe,
         boot_slot,
-        spi_lock,
         spi_protect,
         mailbox_log,
     })
@@ -550,7 +594,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Some(path) => std::fs::read(path)?,
         None => vec![0xff; 64 * 1024],
     };
-    let trace = if options.no_trace {
+    let mut trace = if options.no_trace {
         Trace::discard()
     } else {
         match &options.trace {
@@ -559,6 +603,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             None => Trace::new(Box::new(io::stdout())),
         }
     };
+    if let Some(path) = &options.event_log {
+        trace.set_event_log(Box::new(File::create(path)?));
+    }
     let clock = Clock::new();
     match options.board {
         Board::X60 => {
@@ -582,7 +629,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             }
             run_machine(chipset, model_206ax::i5_2540m(), clock, trace, options)
         }
-        Board::K11 | Board::Fw16 => {
+        Board::K11 | Board::Fw16 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin => {
             if options.kernel.is_some()
                 || options.initrd.is_some()
                 || !options.spd.is_empty()
@@ -590,10 +637,17 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 || options.routes
             {
                 return Err(
-                    "options --kernel/--initrd/--spd/--key/--routes are not supported on AMD Phoenix boards"
+                    "options --kernel/--initrd/--spd/--key/--routes are not supported on AMD boards"
                         .into(),
                 );
             }
+            let soc_kind = match options.board {
+                Board::K11 | Board::Fw16 => AmdSoc::Phoenix,
+                Board::S8040 => AmdSoc::Siena,
+                Board::S4056Genoa => AmdSoc::Genoa,
+                Board::S4056Turin => AmdSoc::Turin,
+                _ => unreachable!(),
+            };
             let mut disk_data = match &options.disk {
                 Some(path) => {
                     Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
@@ -644,6 +698,32 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         Box::new(io::stderr()),
                         phoenix_cores,
                     )?,
+                    Board::S8040 => sp5::tyan_s8040(
+                        current_flash,
+                        clock.clone(),
+                        Box::new(io::stderr()),
+                        phoenix_cores,
+                        options.boot_slot,
+                        options.spi_lock,
+                    )?,
+                    Board::S4056Genoa => sp5::msi_s4056(
+                        AmdSoc::Genoa,
+                        current_flash,
+                        clock.clone(),
+                        Box::new(io::stderr()),
+                        phoenix_cores,
+                        options.boot_slot,
+                        options.spi_lock,
+                    )?,
+                    Board::S4056Turin => sp5::msi_s4056(
+                        AmdSoc::Turin,
+                        current_flash,
+                        clock.clone(),
+                        Box::new(io::stderr()),
+                        phoenix_cores,
+                        options.boot_slot,
+                        options.spi_lock,
+                    )?,
                     _ => unreachable!(),
                 };
                 if let Some(cmos) = &current_cmos {
@@ -652,16 +732,38 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 if let Some(data) = disk_data.take() {
                     chipset.attach_nvme(data);
                 }
+                if let Some((family, dev_id)) = options.nic {
+                    let mut cfg = IntelGbEConfig::new(family)
+                        .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x01])
+                        .with_link(options.nic_link)
+                        .with_interrupt_line(11);
+                    if let Some(id) = dev_id {
+                        cfg = cfg.with_device_id(id);
+                    }
+                    let wire: Box<dyn WireBackend> = if let Some(path) = &options.pxe {
+                        let data = std::fs::read(path)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "bootx64.efi".into());
+                        Box::new(PxeWire::new(PxeConfig::new(name, data)))
+                    } else {
+                        Box::new(LoopbackWire::new())
+                    };
+                    chipset.attach_nic(Box::new(IntelGbE::new(cfg, wire)));
+                }
                 let reset_cs_base = chipset.boot.reset_cs_base;
                 let mut machine = Machine::new(
                     chipset,
-                    femu_amd::phoenix::ryzen_8945hs_with_cores(phoenix_cores),
+                    femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
                     clock,
                     trace.take().unwrap_or_else(Trace::discard),
                 );
                 machine.set_reset_cs_base(reset_cs_base);
 
                 let mut next_flash = None;
+                let mut final_flash = None;
                 let mut ran = 0u64;
                 run_loop(
                     machine,
@@ -695,6 +797,8 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         current_cmos = Some(*machine.system.chipset.cmos.dump());
                         if boot_num < MAX_RESETS && machine.system.chipset.take_reset() {
                             next_flash = Some(machine.system.chipset.flash_bytes());
+                        } else if options.save_flash.is_some() {
+                            final_flash = Some(machine.system.chipset.flash_bytes());
                         }
                         Ok(())
                     },
@@ -706,6 +810,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     eprintln!("[reset] 0xcf9 system reset (boot #{})", boot_num + 1);
                     current_flash = updated;
                     continue;
+                }
+                if let (Some(path), Some(bytes)) = (&options.save_flash, &final_flash) {
+                    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 if let (Some(path), Some(cmos)) = (&options.save_cmos, &current_cmos) {
                     std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;

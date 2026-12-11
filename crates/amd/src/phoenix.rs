@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::ops::Range;
 use std::rc::Rc;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
@@ -26,7 +27,7 @@ use crate::fch::{
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
-use crate::smn::{MpioTransferAsk, Smn};
+use crate::smn::{AmdSoc, MpioTransferAsk, Smn, psp_cmd_name};
 
 /// AMD Ryzen 9 8945HS (Phoenix / Hawk Point, Family 19h Model 75h Stepping 2).
 pub const SIGNATURE: u32 = 0x00a7_0f52;
@@ -49,13 +50,14 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
-    // Leaf 1: signature 00a70f52, SSE3..AVX/AES/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC
-    // (EBX[31:24] APIC ID and EBX[23:16] logical processor count patched dynamically).
-    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x7ed8_320b, 0x178b_fbff]),
-    // Leaf 7.0: FSGSBASE, BMI1, AVX2, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA
+    // Leaf 1: signature 00a70f52, SSE3..AVX/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC
+    // (AES-NI and PCLMULQDQ cleared so firmware/OS use software crypto instead of unimplemented opcodes;
+    // EBX[31:24] APIC ID and EBX[23:16] logical processor count patched dynamically).
+    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x7cd8_3209, 0x178b_fbff]),
+    // Leaf 7.0: FSGSBASE, BMI1, AVX2, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT (SHA cleared)
     (
         (0x7, 0),
-        [0x0000_0000, 0x219c_91a9, 0x0040_0004, 0x0000_0000],
+        [0x0000_0000, 0x019c_91a9, 0x0040_0004, 0x0000_0000],
     ),
     // Leaf 5: MONITOR/MWAIT, 64-byte lines, one C0 and one C1 sub-state
     // (the 8945HS's values).
@@ -304,6 +306,172 @@ pub fn ryzen_8945hs_with_cores(cores: CoreCount) -> CpuModel {
     }
 }
 
+/// AMD EPYC 8004 (Siena, SP6, Family 19h Model A0h) CPUID signature.
+pub const SIENA_SIGNATURE: u32 = 0x00aa_0f02;
+/// AMD EPYC 9004 (Genoa, SP5, Family 19h Model 11h) CPUID signature.
+pub const GENOA_SIGNATURE: u32 = 0x00a1_0f11;
+/// AMD EPYC 9005 (Turin, SP5, Family 1Ah Model 02h) CPUID signature.
+pub const TURIN_SIGNATURE: u32 = 0x00b0_0f21;
+
+fn cpuid_epyc(
+    leaf: u32,
+    subleaf: u32,
+    topology: CpuTopology,
+    signature: u32,
+    package_nibble: u32,
+    brand: [[u32; 4]; 3],
+    max_ext: u32,
+) -> [u32; 4] {
+    let mut regs = cpuid(leaf, subleaf, topology);
+    let num_cores = topology.cores.max(1) as u32;
+    let apic_id = u32::from(topology.apic_id);
+    match leaf {
+        0x1 => {
+            regs[0] = signature;
+            if max_ext >= 0x8000_0026 {
+                // Advertise x2APIC (ECX bit 21) on SP5/SP6 server CPUs.
+                regs[2] |= 1 << 21;
+            }
+        }
+        0x8000_0000 => {
+            regs[0] = max_ext;
+        }
+        0x8000_0001 => {
+            regs[0] = signature;
+            regs[1] = (regs[1] & 0x0fff_ffff) | (package_nibble << 28);
+        }
+        0x8000_0002 => regs = brand[0],
+        0x8000_0003 => regs = brand[1],
+        0x8000_0004 => regs = brand[2],
+        0x8000_0026 => {
+            // Extended CPU Topology (Zen 5 / Turin):
+            // subleaf 0: Core level, subleaf 1: Complex/CCX, subleaf 2: CCD, subleaf 3: Socket.
+            let ccx_shift = num_cores.next_power_of_two().trailing_zeros().max(4);
+            let socket_shift = ccx_shift + 4;
+            match subleaf {
+                0 => regs = [0, 1, 0x0100, apic_id],
+                1 => regs = [ccx_shift, num_cores, 0x0201, apic_id],
+                2 => regs = [ccx_shift, num_cores, 0x0302, apic_id],
+                3 => regs = [socket_shift, num_cores, 0x0403, apic_id],
+                _ => regs = [0, 0, subleaf & 0xff, apic_id],
+            }
+        }
+        _ => {}
+    }
+    regs
+}
+
+fn brand_words(s: &str) -> [[u32; 4]; 3] {
+    let mut buf = [0u8; 48];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(48);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    let mut out = [[0u32; 4]; 3];
+    for (leaf, leaf_regs) in out.iter_mut().enumerate() {
+        for (reg, slot) in leaf_regs.iter_mut().enumerate() {
+            let off = leaf * 16 + reg * 4;
+            *slot = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        }
+    }
+    out
+}
+
+fn cpuid_siena(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
+    cpuid_epyc(
+        leaf,
+        subleaf,
+        topology,
+        SIENA_SIGNATURE,
+        8, // SP6 package nibble
+        brand_words("AMD EPYC 8324P 32-Core Processor"),
+        0x8000_0026,
+    )
+}
+
+fn cpuid_genoa(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
+    cpuid_epyc(
+        leaf,
+        subleaf,
+        topology,
+        GENOA_SIGNATURE,
+        4, // SP5 package nibble
+        brand_words("AMD EPYC 9354 32-Core Processor"),
+        0x8000_0026,
+    )
+}
+
+fn cpuid_turin(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
+    cpuid_epyc(
+        leaf,
+        subleaf,
+        topology,
+        TURIN_SIGNATURE,
+        4, // SP5 package nibble
+        brand_words("AMD EPYC 9355 32-Core Processor"),
+        0x8000_0026,
+    )
+}
+
+/// Returns the [`CpuModel`] for an [`AmdSoc`] with `cores` logical cores.
+pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
+    let mut cpu_msrs = msrs();
+    if soc == AmdSoc::Turin {
+        // Turin PSP/ABL initializes MMIO_CONF_BASE to 0x3ffb_0000_0000 with BusRange=9 (512 buses).
+        if let Some(spec) = cpu_msrs.iter_mut().find(|m| m.index == MSR_MMIO_CONF_BASE) {
+            *spec = MsrSpec::rw(MSR_MMIO_CONF_BASE, 0x0000_3ffb_0000_0025);
+        }
+        // x2APIC MSRs (0x800..0x83f) used by Turin MP/SMM bring-up.
+        cpu_msrs.extend([
+            MsrSpec::ro(0x802, 0),           // IA32_X2APIC_APICID (BSP = 0)
+            MsrSpec::ro(0x803, 0x0005_0014), // IA32_X2APIC_VERSION
+            MsrSpec::rw(0x808, 0),           // IA32_X2APIC_TPR
+            MsrSpec::rw(0x80b, 0),           // IA32_X2APIC_EOI
+            MsrSpec::rw(0x80f, 0x1ff),       // IA32_X2APIC_SIVR
+            MsrSpec::rw(0x828, 0),           // IA32_X2APIC_ESR
+            MsrSpec::rw(0x830, 0),           // IA32_X2APIC_ICR
+            MsrSpec::rw(0x832, 0x1_0000),    // IA32_X2APIC_LVT_TIMER
+            MsrSpec::rw(0x833, 0x1_0000),    // IA32_X2APIC_LVT_THERMAL
+            MsrSpec::rw(0x834, 0x1_0000),    // IA32_X2APIC_LVT_PMI
+            MsrSpec::rw(0x835, 0x1_0000),    // IA32_X2APIC_LVT_LINT0
+            MsrSpec::rw(0x836, 0x1_0000),    // IA32_X2APIC_LVT_LINT1
+            MsrSpec::rw(0x837, 0x1_0000),    // IA32_X2APIC_LVT_ERROR
+            MsrSpec::rw(0x838, 0),           // IA32_X2APIC_INIT_COUNT
+            MsrSpec::ro(0x839, 0),           // IA32_X2APIC_CUR_COUNT
+            MsrSpec::rw(0x83e, 0),           // IA32_X2APIC_DIV_CONF
+        ]);
+    }
+    match soc {
+        AmdSoc::Phoenix => ryzen_8945hs_with_cores(cores),
+        AmdSoc::Siena => CpuModel {
+            vendor: CpuVendor::Amd,
+            signature: SIENA_SIGNATURE,
+            cpuid: cpuid_siena,
+            msrs: cpu_msrs,
+            cores: cores.get(),
+            tsc_mhz: 2650,
+            smm_format: femu_pc::SmmFormat::Amd64,
+        },
+        AmdSoc::Genoa => CpuModel {
+            vendor: CpuVendor::Amd,
+            signature: GENOA_SIGNATURE,
+            cpuid: cpuid_genoa,
+            msrs: cpu_msrs,
+            cores: cores.get(),
+            tsc_mhz: 3250,
+            smm_format: femu_pc::SmmFormat::Amd64,
+        },
+        AmdSoc::Turin => CpuModel {
+            vendor: CpuVendor::Amd,
+            signature: TURIN_SIGNATURE,
+            cpuid: cpuid_turin,
+            msrs: cpu_msrs,
+            cores: cores.get(),
+            tsc_mhz: 3550,
+            smm_format: femu_pc::SmmFormat::Amd64,
+        },
+    }
+}
+
 /// AMD Phoenix Host Bridge (`00:00.0`, `1022:14e8`) with SMN index/data pairs.
 pub struct HostBridge {
     header: Header,
@@ -311,6 +479,7 @@ pub struct HostBridge {
     smn_idx_60: u32,
     smn_idx_b8: u32,
     smn_idx_c4: u32,
+    rb_index: u8,
     pub smn: Rc<RefCell<Smn>>,
 }
 
@@ -328,8 +497,13 @@ impl HostBridge {
             smn_idx_60: 0,
             smn_idx_b8: 0,
             smn_idx_c4: 0,
+            rb_index: 0,
             smn,
         }
+    }
+
+    pub fn set_rb_index(&mut self, rb: u8) {
+        self.rb_index = rb;
     }
 }
 
@@ -343,6 +517,7 @@ impl Device for HostBridge {
         let val = match aligned {
             0x60 => self.smn_idx_60,
             0x64 => self.smn.borrow_mut().read(self.smn_idx_60),
+            0x70 => u32::from(self.rb_index),
             0xb8 => self.smn_idx_b8,
             0xbc => self.smn.borrow_mut().read(self.smn_idx_b8),
             0xc4 => self.smn_idx_c4,
@@ -499,21 +674,42 @@ impl Device for SharedFlash {
 }
 
 /// AMD FCH SPI100 controller at `0xfec1_0000` (backed by a Winbond W25Q256JV 32 MiB flash).
+///
+/// Enforces WREN (`0x06`), `SPI_RestrictedCmd` (`0x04..0x0c`), ROM Armor
+/// lockdown (`SPI_CNTRL0.ILLEGAL_ACCESS` bit 21 W1C), and protected flash
+/// ranges (e.g. active PSP A/B slot bounds).
 struct FchSpi {
     regs: [u8; 0x100],
     flash: Rc<RefCell<Vec<u8>>>,
     wel: bool,
     ext_addr: u8,
     four_byte_mode: bool,
+    rom_armor_active: bool,
+    protected_ranges: Vec<(String, Range<u32>)>,
+    illegal_accesses: u64,
+    events: Vec<String>,
 }
 
 impl FchSpi {
+    #[cfg(test)]
     fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
         let len = flash.borrow().len();
         // On 32 MiB AMD platforms, ROM2 (0xff00_0000..) maps the top 16 MiB bank
         // so 3-byte SPI commands default to the top 16 MiB Extended Address bank.
         let ext_addr = (len >> 24).saturating_sub(1) as u8;
+        Self::with_options(flash, ext_addr, false, Vec::new())
+    }
+
+    fn with_options(
+        flash: Rc<RefCell<Vec<u8>>>,
+        ext_addr: u8,
+        rom_armor_active: bool,
+        protected_ranges: Vec<(String, Range<u32>)>,
+    ) -> Self {
+        let len = flash.borrow().len();
         let mut regs = [0u8; 0x100];
+        // SPI_CNTRL0: SpiHostAccessRomEn (bit 23) = 1.
+        regs[0x02] = 0x80;
         // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing
         // (SPIx50 SPI_ROM_ADDR32_CTRL0 bit 0 = 1).
         if len > 16 * 1024 * 1024 {
@@ -525,7 +721,45 @@ impl FchSpi {
             wel: false,
             ext_addr,
             four_byte_mode: false,
+            rom_armor_active,
+            protected_ranges,
+            illegal_accesses: 0,
+            events: Vec::new(),
         }
+    }
+
+    fn enable_rom_armor(&mut self, reason: &str) {
+        if !self.rom_armor_active {
+            self.rom_armor_active = true;
+            self.events
+                .push(format!("SPI LOCKDOWN enabled ({reason})"));
+        }
+    }
+
+    fn take_trace_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn record_illegal(&mut self, detail: String) {
+        // SPI_CNTRL0 bit 21 (byte 2 bit 5) = ILLEGAL_ACCESS (W1C).
+        self.regs[0x02] |= 1 << 5;
+        self.illegal_accesses += 1;
+        self.events.push(format!("SPI ILLEGAL_ACCESS {detail}"));
+    }
+
+    fn is_restricted_cmd(&self, cmd: u8) -> bool {
+        cmd != 0 && self.regs[0x04..0x0c].contains(&cmd)
+    }
+
+    fn check_protected_range(&self, addr: usize, len: usize) -> Option<&str> {
+        let start = addr as u32;
+        let end = start.saturating_add(len as u32);
+        for (name, range) in &self.protected_ranges {
+            if start < range.end && end > range.start {
+                return Some(name.as_str());
+            }
+        }
+        None
     }
 
     fn addr_from_fifo(&self, force_4b: bool) -> (usize, usize) {
@@ -548,12 +782,19 @@ impl FchSpi {
         let cmd = self.regs[0x45];
         let tx = usize::from(self.regs[0x48]).min(70);
         let rx = usize::from(self.regs[0x4b]).min(70);
-        let mut flash = self.flash.borrow_mut();
-        let len = flash.len();
+
+        if self.is_restricted_cmd(cmd) {
+            self.record_illegal(format!("cmd={cmd:#04x} blocked by SPI_RestrictedCmd"));
+            self.regs[0x47] &= !0x80;
+            return;
+        }
+
+        let len = self.flash.borrow().len();
         match cmd {
-            // RDID: Winbond W25Q256JV (32 MiB)
+            // RDID: Winbond W25Q256JV (32 MiB) or W25Q128JV (16 MiB)
             0x9f => {
-                let id = [0xefu8, 0x40, 0x19];
+                let cap = if len <= 16 * 1024 * 1024 { 0x18 } else { 0x19 };
+                let id = [0xefu8, 0x40, cap];
                 for (i, &b) in id.iter().enumerate().take(rx) {
                     self.regs[0x80 + i] = b;
                 }
@@ -592,6 +833,7 @@ impl FchSpi {
                 let force_4b = matches!(cmd, 0x13 | 0x0c);
                 let (addr, hdr) = self.addr_from_fifo(force_4b);
                 if tx >= hdr {
+                    let flash = self.flash.borrow();
                     // AMD SPI100 FIFO spans 0x80..0xc8 (72 bytes); stop before control regs.
                     for i in 0..rx {
                         let dst = 0x80 + tx + i;
@@ -604,33 +846,77 @@ impl FchSpi {
             // Page Program (3-byte or 4-byte)
             0x02 | 0x12 if len > 0 => {
                 let (addr, hdr) = self.addr_from_fifo(cmd == 0x12);
-                if tx > hdr {
-                    for i in 0..(tx - hdr) {
+                let data_len = tx.saturating_sub(hdr);
+                if self.rom_armor_active {
+                    self.record_illegal(format!(
+                        "PROGRAM cmd={cmd:#04x} addr={addr:#x} len={data_len:#x} blocked by ROM Armor"
+                    ));
+                } else if !self.wel {
+                    self.record_illegal(format!(
+                        "PROGRAM cmd={cmd:#04x} addr={addr:#x} len={data_len:#x} without WREN"
+                    ));
+                } else if let Some(region) = self.check_protected_range(addr, data_len) {
+                    self.record_illegal(format!(
+                        "PROGRAM cmd={cmd:#04x} addr={addr:#x} len={data_len:#x} overlaps protected {region}"
+                    ));
+                } else if data_len > 0 {
+                    let mut flash = self.flash.borrow_mut();
+                    for i in 0..data_len {
                         let off = (addr + i) % len;
                         flash[off] &= self.regs[0x80 + hdr + i];
                     }
+                    self.events
+                        .push(format!("SPI PROGRAM addr={addr:#x} len={data_len:#x}"));
                 }
                 self.wel = false;
             }
             // 4K Sector Erase
             0x20 | 0x21 if len > 0 => {
                 let (addr, hdr) = self.addr_from_fifo(cmd == 0x21);
-                if tx >= hdr {
-                    let base = addr & !0xfff;
+                let base = addr & !0xfff;
+                if self.rom_armor_active {
+                    self.record_illegal(format!(
+                        "ERASE_4K cmd={cmd:#04x} addr={base:#x} blocked by ROM Armor"
+                    ));
+                } else if !self.wel {
+                    self.record_illegal(format!(
+                        "ERASE_4K cmd={cmd:#04x} addr={base:#x} without WREN"
+                    ));
+                } else if let Some(region) = self.check_protected_range(base, 0x1000) {
+                    self.record_illegal(format!(
+                        "ERASE_4K cmd={cmd:#04x} addr={base:#x} overlaps protected {region}"
+                    ));
+                } else if tx >= hdr {
+                    let mut flash = self.flash.borrow_mut();
                     for i in 0..0x1000 {
                         flash[(base + i) % len] = 0xff;
                     }
+                    self.events.push(format!("SPI ERASE_4K addr={base:#x}"));
                 }
                 self.wel = false;
             }
             // 64K Block Erase
             0xd8 | 0xdc if len > 0 => {
                 let (addr, hdr) = self.addr_from_fifo(cmd == 0xdc);
-                if tx >= hdr {
-                    let base = addr & !0xffff;
+                let base = addr & !0xffff;
+                if self.rom_armor_active {
+                    self.record_illegal(format!(
+                        "ERASE_64K cmd={cmd:#04x} addr={base:#x} blocked by ROM Armor"
+                    ));
+                } else if !self.wel {
+                    self.record_illegal(format!(
+                        "ERASE_64K cmd={cmd:#04x} addr={base:#x} without WREN"
+                    ));
+                } else if let Some(region) = self.check_protected_range(base, 0x1_0000) {
+                    self.record_illegal(format!(
+                        "ERASE_64K cmd={cmd:#04x} addr={base:#x} overlaps protected {region}"
+                    ));
+                } else if tx >= hdr {
+                    let mut flash = self.flash.borrow_mut();
                     for i in 0..0x1_0000 {
                         flash[(base + i) % len] = 0xff;
                     }
+                    self.events.push(format!("SPI ERASE_64K addr={base:#x}"));
                 }
                 self.wel = false;
             }
@@ -662,7 +948,23 @@ impl Device for FchSpi {
             let off = (offset + i) as usize;
             let b = (value >> (8 * i)) as u8;
             if off < self.regs.len() {
-                self.regs[off] = b;
+                // SPI_CNTRL0 byte 2 bit 5 (ILLEGAL_ACCESS) is W1C.
+                if off == 0x02 {
+                    let prev_illegal = self.regs[0x02] & (1 << 5);
+                    let next_illegal = if (b & (1 << 5)) != 0 { 0 } else { prev_illegal };
+                    self.regs[0x02] = (b & !(1 << 5)) | next_illegal;
+                } else if (0x04..0x0c).contains(&off) {
+                    // SPI_RestrictedCmd registers: log newly configured restricted opcodes.
+                    if b != 0 && self.regs[off] != b {
+                        self.events.push(format!(
+                            "SPI RESTRICTED_CMD[{:#x}] <= {b:#04x}",
+                            off - 0x04
+                        ));
+                    }
+                    self.regs[off] = b;
+                } else {
+                    self.regs[off] = b;
+                }
                 if off == 0x47 && (b & 0x80) != 0 {
                     trigger = true;
                 }
@@ -1092,25 +1394,7 @@ impl Device for FchEspiMmio {
     }
 }
 
-fn psp_cmd_name(cmd: u8) -> &'static str {
-    match cmd {
-        0x02 => "SMM_INFO",
-        0x05 => "FTPM_QUERY",
-        0x06 => "BOOT_DONE",
-        0x14 => "HSTI_QUERY",
-        0x1b => "LOCK_DF_REG",
-        0x27 => "PSP_CAPS_QUERY",
-        0x36 => "GET_BOOTPARTITION",
-        0x38 => "LOAD_UCODE",
-        0x39 => "SET_RPMC_ADDRESS",
-        0x50 => "ARMOR_ENTER_SMM_MODE",
-        0x51 => "ARMOR_SPI_TRANSACTION",
-        0x6c => "SMM_LOCK",
-        _ => "UNKNOWN",
-    }
-}
-
-/// AMD Phoenix SoC chipset.
+/// AMD Zen SoC chipset (Phoenix / Siena / Genoa / Turin).
 pub struct Phoenix {
     pub ram: Ram,
     flash: SharedFlash,
@@ -1129,6 +1413,7 @@ pub struct Phoenix {
     /// The NBIO IOAPIC, where IOHC's IOAPIC BAR puts it. Nothing interrupts
     /// through it yet (it serves PCIe INTx).
     pub nbio_ioapic: IoApic,
+    nbio_ioapics_extra: [IoApic; 7],
     /// The PIC's inputs, for FCH interrupts routed to it.
     isa_irqs: [Line; 16],
     pub uarts: FchUarts,
@@ -1159,14 +1444,28 @@ pub struct Phoenix {
     nvme_bridge: Bdf,
     /// Optional PCIe NVMe controller behind `nvme_bridge`.
     pub nvme: Option<Nvme>,
+    /// PCIe GPP Root Port BDF that hosts an optional discrete PCIe NIC (`00:02.1`).
+    nic_bridge: Bdf,
+    /// Optional PCIe NIC endpoint behind `nic_bridge` (e.g. Intel I210 / 82574L).
+    pub nic: Option<Box<dyn femu_pci::PciEndpoint>>,
+    /// DMA bus used by PCIe endpoints (e.g. NIC).
+    dma_bus: femu_bus::DmaBus,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
     igpu: PcieFunction,
+    /// Optional soldered S8040 PCIe devices: LAN1 fallback (behind `00:05.1` if no `--nic`),
+    /// LAN2 (behind `00:05.2`), AST1150 bridge (behind `00:05.3`), and AST2600 VGA (behind AST1150).
+    s8040_lan1: PcieFunction,
+    s8040_lan2: PcieFunction,
+    s8040_ast1150: PcieFunction,
+    s8040_vga: PcieFunction,
     /// Internal Phoenix USB 3.x xHCI0 controller (`1022:15b9`) at `bus_a:00.3`.
     pub xhci: XhciController,
-    /// AMD IOMMU MMIO controller (`00:00.2`).
-    iommu: AmdIommu,
+    /// Per-root-bridge AMD IOMMU MMIO controllers (keyed by RB bus, e.g. `00:00.2`, `20:00.2`).
+    iommus: BTreeMap<u8, AmdIommu>,
     /// Backing wrapper for PSP BAR MMIO (forwarded to `host_bridge.smn` on access).
     psp_mmio_proxy: PspBarProxy,
+    /// Shared event queue for board-attached devices (BMC KCS, PXE wire, etc.).
+    pub extra_events: Rc<RefCell<Vec<String>>>,
 }
 
 /// Thin `Device` wrapper that forwards PSP BAR MMIO to `Smn` (`0x0380_0000 + off`).
@@ -1239,12 +1538,18 @@ const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
 const DEFAULT_NVME_BRIDGE: Bdf = Bdf::new(0, 0x02, 5);
 
 /// Board-level configuration for [`Phoenix`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PhoenixConfig {
     /// PCIe GPP Root Port BDF hosting the NVMe SSD (`00:02.5` on K11, `00:02.4` on Framework 16).
     pub nvme_bridge: Bdf,
     /// Number of logical CPU cores (`1..=8`).
     pub cores: CoreCount,
+    /// Target AMD Zen SoC generation (Phoenix, Siena, Genoa, or Turin).
+    pub soc: AmdSoc,
+    /// Start with SPI ROM Armor write lockdown active.
+    pub spi_lock: bool,
+    /// Additional write-protected SPI flash byte ranges (e.g. active A/B slot).
+    pub spi_protected_ranges: Vec<(String, Range<u32>)>,
 }
 
 impl Default for PhoenixConfig {
@@ -1252,6 +1557,9 @@ impl Default for PhoenixConfig {
         Self {
             nvme_bridge: DEFAULT_NVME_BRIDGE,
             cores: CoreCount::ONE,
+            soc: AmdSoc::Phoenix,
+            spi_lock: false,
+            spi_protected_ranges: Vec::new(),
         }
     }
 }
@@ -1292,7 +1600,7 @@ impl Phoenix {
                 size: 0x1_0000_0000 - DEFAULT_TOM,
                 kind: HoleType::Mmio,
             }];
-            let apob_bytes = apob::build_apob_with_cores(DEFAULT_TOM, &holes, cores);
+            let apob_bytes = apob::build_apob_for_soc(config.soc, DEFAULT_TOM, &holes, cores);
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
@@ -1329,13 +1637,106 @@ impl Phoenix {
         //   0xd04 X86IOLimitAddress[0]: DstFabricID=0x13 (IOMS0), Limit=0xffff (0x000f << 12)
         //   0xd80..0xd88 MmioBase/Limit/Control[0]: 0x8000_0000..0xdfff_ffff -> IOMS0 (0x13), RE|WE
         if let Some(df0) = pci_functions.get_mut(&Bdf::new(0, 0x18, 0)) {
-            df0.write(0xc80, Width::B4, 0x0000_0003);
-            df0.write(0xc84, Width::B4, 0x00ff_0013);
-            df0.write(0xd00, Width::B4, 0x0000_0023);
-            df0.write(0xd04, Width::B4, 0x000f_0013);
-            df0.write(0xd80, Width::B4, 0x0000_8000);
-            df0.write(0xd84, Width::B4, 0x0000_dfff);
-            df0.write(0xd88, Width::B4, (0x13 << 16) | 0x3);
+            let primary_fabric_id: u64 = match config.soc {
+                AmdSoc::Phoenix => 0x13,
+                AmdSoc::Siena | AmdSoc::Genoa => 0x22,
+                AmdSoc::Turin => 0x24,
+            };
+            // F0x40 FabricBlockInstanceCount: DF4 MajorRevision=4, BlkInstCount=0x40.
+            df0.write(0x40, Width::B4, 0x0400_0040);
+            // F0x44 FabricBlockInstanceInformation0: instance enabled (non-zero).
+            df0.write(0x44, Width::B4, 0x0000_0001);
+            // F0x50 FabricBlockInstanceInformation3: BlockFabricID in bits 15:8.
+            df0.write(0x50, Width::B4, primary_fabric_id << 8);
+            match config.soc {
+                AmdSoc::Phoenix => {
+                    df0.write(0xc80, Width::B4, 0x0000_0003);
+                    df0.write(0xc84, Width::B4, 0x00ff_0013);
+                }
+                AmdSoc::Siena | AmdSoc::Genoa => {
+                    // 4 IOSes (primary IOS2 = 0x22 at bus 0x00..0x3f) across segment 0.
+                    let routes: [(u64, u64, u64); 4] = [
+                        (0x00, 0x3f, 0x22),
+                        (0x40, 0x7f, 0x20),
+                        (0x80, 0xbf, 0x21),
+                        (0xc0, 0xff, 0x23),
+                    ];
+                    for (i, (base, limit, fid)) in routes.into_iter().enumerate() {
+                        let off = 0xc80 + (i as u64) * 8;
+                        df0.write(off, Width::B4, (base << 16) | 0x3);
+                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
+                    }
+                }
+                AmdSoc::Turin => {
+                    // 8 IOSes (primary IOS4 = 0x24 at bus 0x00..0x1f) across segment 0 (32 buses each).
+                    let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
+                    for (i, fid) in fids.into_iter().enumerate() {
+                        let base = (i as u64) * 0x20;
+                        let limit = base + 0x1f;
+                        let off = 0xc80 + (i as u64) * 8;
+                        df0.write(off, Width::B4, (base << 16) | 0x3);
+                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
+                    }
+                }
+            }
+            match config.soc {
+                AmdSoc::Siena | AmdSoc::Genoa => {
+                    // Split legacy I/O (0..0xffff) and MMIO32 (0x8000_0000..0xdfff_ffff)
+                    // across the 4 IOS root bridges so vendor PciBusDxe has resources on
+                    // every RB (especially bus 0x40 / IOS0 hosting S8040 LAN1/LAN2/VGA).
+                    let io_rules: [(u64, u64, u64); 4] = [
+                        (0x0, 0x7, 0x22),
+                        (0x8, 0x9, 0x20),
+                        (0xa, 0xb, 0x21),
+                        (0xc, 0xf, 0x23),
+                    ];
+                    for (i, (base_4k, limit_4k, fid)) in io_rules.into_iter().enumerate() {
+                        let off = 0xd00 + (i as u64) * 8;
+                        let flags = if i == 0 { 0x23 } else { 0x03 };
+                        df0.write(off, Width::B4, (base_4k << 16) | flags);
+                        df0.write(off + 4, Width::B4, (limit_4k << 16) | fid);
+                    }
+                    let mmio_rules: [(u64, u64, u64); 4] = [
+                        (0x0000_8000, 0x0000_afff, 0x22),
+                        (0x0000_b000, 0x0000_bfff, 0x20),
+                        (0x0000_c000, 0x0000_cfff, 0x21),
+                        (0x0000_d000, 0x0000_dfff, 0x23),
+                    ];
+                    for (i, (base, limit, fid)) in mmio_rules.into_iter().enumerate() {
+                        let off = 0xd80 + (i as u64) * 0x10;
+                        df0.write(off, Width::B4, base);
+                        df0.write(off + 4, Width::B4, limit);
+                        df0.write(off + 8, Width::B4, (fid << 16) | 0x3);
+                    }
+                }
+                AmdSoc::Turin => {
+                    // Split legacy I/O (0..0xffff) and MMIO32 (0x8000_0000..0xdfff_ffff)
+                    // across the 8 IOS root bridges (primary IOS4 = 0x24 first).
+                    let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
+                    for (i, fid) in fids.into_iter().enumerate() {
+                        let io_off = 0xd00 + (i as u64) * 8;
+                        let base_4k = (i as u64) * 2;
+                        let limit_4k = base_4k + 1;
+                        let flags = if i == 0 { 0x23 } else { 0x03 };
+                        df0.write(io_off, Width::B4, (base_4k << 16) | flags);
+                        df0.write(io_off + 4, Width::B4, (limit_4k << 16) | fid);
+
+                        let mmio_off = 0xd80 + (i as u64) * 0x10;
+                        let m_base = 0x8000 + (i as u64) * 0x0c00;
+                        let m_limit = m_base + 0x0bff;
+                        df0.write(mmio_off, Width::B4, m_base);
+                        df0.write(mmio_off + 4, Width::B4, m_limit);
+                        df0.write(mmio_off + 8, Width::B4, (fid << 16) | 0x3);
+                    }
+                }
+                _ => {
+                    df0.write(0xd00, Width::B4, 0x0000_0023);
+                    df0.write(0xd04, Width::B4, 0x000f_0000 | primary_fabric_id);
+                    df0.write(0xd80, Width::B4, 0x0000_8000);
+                    df0.write(0xd84, Width::B4, 0x0000_dfff);
+                    df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
+                }
+            }
         }
         // Data Fabric F1 (00:18.1):
         //   0x140..0x14c Core/Thread enable bitmask (bits 0..cores enabled).
@@ -1352,14 +1753,35 @@ impl Phoenix {
         }
         // Data Fabric F4 (00:18.4):
         //   0x180 SystemCfg: bit 8 = OtherSocketPresent (0 -> 1 socket)
-        //   0x184 SystemComponentCnt: bits 15:8 = IomsCount (1 root bridge), bits 7:0 = CcmCount (1)
+        //   0x184 SystemComponentCnt: bits 15:8 = IomsCount, bits 7:0 = CcmCount (1)
         if let Some(df4) = pci_functions.get_mut(&Bdf::new(0, 0x18, 4)) {
+            let ioms_count: u64 = match config.soc {
+                AmdSoc::Phoenix => 1,
+                AmdSoc::Siena | AmdSoc::Genoa => 4,
+                AmdSoc::Turin => 8,
+            };
             df4.write(0x180, Width::B4, 0x0000_0000);
-            df4.write(0x184, Width::B4, 0x0000_0101);
+            df4.write(0x184, Width::B4, (ioms_count << 8) | 0x01);
         }
-        // IOMMU (00:00.2): the IOMMU (secure device) capability at 0x40 that
-        // firmware walks to for the IOMMU BAR (base low/high at +0x04/+0x08).
-        if let Some(iommu) = pci_functions.get_mut(&Bdf::new(0, 0x00, 2)) {
+        // IOMMU (00:00.2, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU (secure device)
+        // capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
+        let iommu_buses: &[u8] = match config.soc {
+            AmdSoc::Phoenix => &[0x00],
+            AmdSoc::Siena | AmdSoc::Genoa => &[0x00, 0x40, 0x80, 0xc0],
+            AmdSoc::Turin => &[0x00, 0x20, 0x40, 0x60, 0x80, 0xa0, 0xc0, 0xe0],
+        };
+        let mut iommus = BTreeMap::new();
+        for &bus in iommu_buses {
+            iommus.insert(bus, AmdIommu::default());
+            let iommu = pci_functions
+                .entry(Bdf::new(bus, 0x00, 2))
+                .or_insert_with(|| {
+                    let mut func = PcieFunction::new(amd(0x14e9, 0x00, 0x08_06_00, 0x00));
+                    for i in 0..6 {
+                        func.header.set_unused_bar(i);
+                    }
+                    func
+                });
             iommu.header.status.set(0x0010); // Capabilities List
             iommu.header.capabilities_ptr.set(0x40);
             // ID 0x0F, next 0, CapType 3, CapRev 1, EFRSup.
@@ -1387,17 +1809,30 @@ impl Phoenix {
         // BAR5 = 512 KiB 32-bit MMIO. Exposes TypePMem64 BARs (as the Phoenix iGPU
         // does on real hardware) required by AMD/Insyde PciHostBridgeDxe AllocateResources,
         // using an unassigned device ID that matches neither AmdGopDxe nor Linux bochs-drm.
-        let mut igpu = PcieFunction::new(Identity {
-            vendor: AMD_VENDOR,
-            device: 0x0000,
-            revision: 0x00,
-            class: 0x03_80_00,
-            header_type: 0x80,
-        });
-        igpu.header.set_mmio64_bar(0, 0x0100_0000, true);
-        igpu.header.set_mmio64_bar(2, 0x0020_0000, true);
-        igpu.header.set_unused_bar(4);
-        igpu.header.set_mmio_bar(5, 0x0008_0000);
+        let igpu = if config.soc == AmdSoc::Phoenix {
+            let mut f = PcieFunction::new(Identity {
+                vendor: AMD_VENDOR,
+                device: 0x0000,
+                revision: 0x00,
+                class: 0x03_80_00,
+                header_type: 0x80,
+            });
+            f.header.set_mmio64_bar(0, 0x0100_0000, true);
+            f.header.set_mmio64_bar(2, 0x0020_0000, true);
+            f.header.set_unused_bar(4);
+            f.header.set_mmio_bar(5, 0x0008_0000);
+            f
+        } else {
+            // SP5/SP6 server EPYC has no iGPU on Internal Bus A; keep a multifunction
+            // NBIF stub at bus_a:00.0 (zero BARs) so bus_a:00.3 (xHCI) is still enumerated.
+            PcieFunction::new(Identity {
+                vendor: AMD_VENDOR,
+                device: 0x14da,
+                revision: 0x00,
+                class: 0x06_00_00,
+                header_type: 0x80,
+            })
+        };
 
         // Internal Phoenix USB 3.x xHCI0 controller (1022:15b9) on Internal Bus A (bus_a:00.3).
         // Hardware config byte 0x3d reads 4 (INTD#).
@@ -1413,13 +1848,87 @@ impl Phoenix {
         fch_mmio.write(0x362, Width::B2, 0x0804);
         fch_mmio.write(0x364, Width::B2, 0x0808);
         fch_mmio.write(0x36a, Width::B2, 0x00b2);
+        // FCH::CMOSRAM (0xfed8_0700..0x7ff): RTC status A/B/D (VRT=1).
+        fch_mmio.write(0x70a, Width::B1, 0x26);
+        fch_mmio.write(0x70b, Width::B1, 0x02);
+        fch_mmio.write(0x70d, Width::B1, 0x80);
 
         let shared_flash = Rc::new(RefCell::new(flash_bytes));
-        let smn = Rc::new(RefCell::new(Smn::with_cores(
+        let smn = Rc::new(RefCell::new(Smn::with_soc(
             Rc::clone(&shared_flash),
             cores,
+            config.soc,
         )));
-        let spi_mmio = FchSpi::new(Rc::clone(&shared_flash));
+        let flash_len = shared_flash.borrow().len();
+        let ext_addr = if config.soc != AmdSoc::Phoenix && flash_len >= 2 * crate::psp_boot::ROM_HALF_SIZE {
+            (boot.flash_window_base >> 24) as u8
+        } else {
+            (flash_len >> 24).saturating_sub(1) as u8
+        };
+        let mut protected = config.spi_protected_ranges;
+        if config.spi_lock
+            && let Some(range) = boot.active_slot_range.clone()
+        {
+            let label = format!("active_slot_{:?}", boot.boot_slot);
+            protected.push((label, range));
+        }
+        let spi_mmio =
+            FchSpi::with_options(Rc::clone(&shared_flash), ext_addr, config.spi_lock, protected);
+
+        let (mmconf_base, mmconf_len) = if config.soc == AmdSoc::Turin {
+            (0x0000_3ffb_0000_0000u64, 1u64 << (20 + 9))
+        } else {
+            (DEFAULT_MMCONF_BASE, 1u64 << (20 + MMCONF_BUS_BITS))
+        };
+
+        // On Tyan S8040 (Siena), lanes 132/133/134 host soldered I210 LAN1/LAN2 and
+        // AST1150 -> AST2600 VGA on IOS 0 (bus 0x40): 40:05.1, 40:05.2, 40:05.3.
+        if config.soc == AmdSoc::Siena {
+            pci_functions.insert(
+                Bdf::new(0x40, 0x05, 0),
+                PcieFunction::new(amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
+            );
+            for fun in 1..=3u8 {
+                let mut rp = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+                rp.header.configure_type1_bridge();
+                rp.configure_pcie_root_port(0x58, 0x0010_0012, 0x2012, 0x0040);
+                pci_functions.insert(Bdf::new(0x40, 0x05, fun), rp);
+            }
+        }
+        let s8040_lan1 = PcieFunction::new(Identity {
+            vendor: 0x8086,
+            device: 0x1533,
+            revision: 0x03,
+            class: 0x02_00_00,
+            header_type: 0x00,
+        });
+        let s8040_lan2 = PcieFunction::new(Identity {
+            vendor: 0x8086,
+            device: 0x1533,
+            revision: 0x03,
+            class: 0x02_00_00,
+            header_type: 0x00,
+        });
+        let mut s8040_ast1150 = PcieFunction::new(Identity {
+            vendor: 0x1a03,
+            device: 0x1150,
+            revision: 0x05,
+            class: 0x06_04_00,
+            header_type: 0x01,
+        });
+        s8040_ast1150.header.configure_type1_bridge();
+        let s8040_vga = PcieFunction::new(Identity {
+            vendor: 0x1a03,
+            device: 0x2000,
+            revision: 0x51,
+            class: 0x03_00_00,
+            header_type: 0x00,
+        });
+        let nic_bridge = if config.soc == AmdSoc::Siena {
+            Bdf::new(0x40, 0x05, 1)
+        } else {
+            Bdf::new(0, 0x02, 1)
+        };
 
         Self {
             ram,
@@ -1428,14 +1937,25 @@ impl Phoenix {
             host_bridge: HostBridge::new(Rc::clone(&smn)),
             pci_functions,
             pci_address: ConfigAddress::default(),
-            mmconf_base: DEFAULT_MMCONF_BASE,
-            mmconf_len: 1u64 << (20 + MMCONF_BUS_BITS),
+            mmconf_base,
+            mmconf_len,
             mmconf_enabled: true,
             pic,
             pit,
             cmos,
             ioapic,
-            nbio_ioapic: IoApic::with_8bit_id(),
+            nbio_ioapic: if config.soc == AmdSoc::Turin {
+                IoApic::with_8bit_id_and_pins(32)
+            } else {
+                IoApic::with_8bit_id()
+            },
+            nbio_ioapics_extra: std::array::from_fn(|_| {
+                if config.soc == AmdSoc::Turin {
+                    IoApic::with_8bit_id_and_pins(32)
+                } else {
+                    IoApic::with_8bit_id()
+                }
+            }),
             isa_irqs,
             uarts,
             gpio: AmdGpio::new(256),
@@ -1457,16 +1977,46 @@ impl Phoenix {
             io: AddressMap::default(),
             nvme_bridge,
             nvme: None,
+            nic_bridge,
+            nic: None,
+            dma_bus: femu_bus::DmaBus::default(),
             igpu,
+            s8040_lan1,
+            s8040_lan2,
+            s8040_ast1150,
+            s8040_vga,
             xhci,
-            iommu: AmdIommu::default(),
+            iommus,
             psp_mmio_proxy: PspBarProxy { smn },
+            extra_events: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
     /// Attaches a PCIe NVMe SSD controller behind `nvme_bridge`, backed by `disk`.
     pub fn attach_nvme(&mut self, disk: Vec<u8>) {
         self.nvme = Some(Nvme::new(disk));
+    }
+
+    /// Attaches a PCIe NIC endpoint behind `nic_bridge` (`00:02.1`), ensuring the
+    /// GPP Root Port exposes a live Gen2 x1 PCIe link.
+    pub fn attach_nic(&mut self, nic: Box<dyn femu_pci::PciEndpoint>) {
+        let rp = self.pci_functions.entry(self.nic_bridge).or_insert_with(|| {
+            let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+            func.header.configure_type1_bridge();
+            func
+        });
+        rp.configure_pcie_root_port(0x58, 0x0010_0012, 0x2012, 0x0040);
+        self.nic = Some(nic);
+    }
+
+    fn bridge_sec_bus(&mut self, bridge: Bdf) -> Option<u8> {
+        let rp = self.pci_functions.get_mut(&bridge)?;
+        let sec = rp.read(0x19, Width::B1) as u8;
+        (sec != 0).then_some(sec)
+    }
+
+    fn nic_bus(&mut self) -> Option<u8> {
+        self.bridge_sec_bus(self.nic_bridge)
     }
 
     /// Sets the default FCH ACPI PM1/PM_TMR I/O base (`PMIO +0x360/+0x362/+0x364`).
@@ -1506,15 +2056,22 @@ impl Phoenix {
         (sec != 0).then_some(sec)
     }
 
-    fn iommu_mmio_base(&mut self) -> Option<u64> {
-        let iommu = self.pci_functions.get_mut(&Bdf::new(0, 0x00, 2))?;
-        let lo = iommu.read(0x44, Width::B4) as u32;
-        if lo & 1 == 0 {
-            return None;
+    fn iommu_mmio_base_for(&mut self, addr: u64) -> Option<(u8, u64)> {
+        for (bdf, func) in &mut self.pci_functions {
+            if bdf.device != 0 || bdf.function != 2 {
+                continue;
+            }
+            let lo = func.read(0x44, Width::B4) as u32;
+            if lo & 1 == 0 {
+                continue;
+            }
+            let hi = func.read(0x48, Width::B4) as u32;
+            let base = (u64::from(hi) << 32) | u64::from(lo & !0x3fff);
+            if base != 0 && (base..base + 0x4000).contains(&addr) {
+                return Some((bdf.bus, base));
+            }
         }
-        let hi = iommu.read(0x48, Width::B4) as u32;
-        let base = (u64::from(hi) << 32) | u64::from(lo & !0x3fff);
-        (base != 0).then_some(base)
+        None
     }
 
     fn xhci_bar0(&self) -> Option<u64> {
@@ -1586,12 +2143,29 @@ impl Phoenix {
                     }
                     "partition=0".into()
                 }
-                // MBOX_BIOS_CMD_ARMOR_ENTER_SMM_MODE: report SPI flash size at buf+0x08.
+                // MBOX_BIOS_CMD_ROM_ARMOR1_ENFORCE / ARMOR_ENFORCE_LOCK
+                0x33 | 0x53 => {
+                    self.spi_mmio.enable_rom_armor(psp_cmd_name(cmd));
+                    "rom_armor=enforced".into()
+                }
+                // MBOX_BIOS_CMD_PSB_DISABLE (S8040/S4056: magic 0x50534244 at buf+0x0c)
+                0x4a => {
+                    if valid_buf && buf + 16 <= ram_len {
+                        let magic = self.ram.read(buf + 12, Width::B4) as u32;
+                        self.ram.write(buf + 8, Width::B4, 0);
+                        format!("magic={magic:#010x}")
+                    } else {
+                        String::new()
+                    }
+                }
+                // MBOX_BIOS_CMD_ARMOR_ENTER_SMM_MODE: report SPI flash size at buf+0x08
+                // and engage SPI MMIO write lockdown.
                 0x50 => {
                     let flash_size = self.flash.len() as u32;
                     if valid_buf && buf + 12 <= ram_len {
                         self.ram.write(buf + 8, Width::B4, u64::from(flash_size));
                     }
+                    self.spi_mmio.enable_rom_armor("PSP 0x50 ARMOR_ENTER_SMM_MODE");
                     format!("flash_size={flash_size:#x}")
                 }
                 // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: execute READ(1)/WRITE(2)/ERASE(3) against flash.
@@ -1604,42 +2178,54 @@ impl Phoenix {
                         let ptr = self.ram.read(buf + 12, Width::B8);
                         let off = self.ram.read(buf + 20, Width::B4) as usize;
                         let len = self.ram.read(buf + 24, Width::B4) as usize;
-                        let mut flash = self.flash.0.borrow_mut();
-                        let flash_len = flash.len();
-                        let op = match tx {
-                            1 => {
-                                for i in 0..len {
-                                    let b = if off + i < flash_len {
-                                        flash[off + i]
-                                    } else {
-                                        0xff
-                                    };
-                                    self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
-                                }
-                                "READ"
-                            }
-                            2 => {
-                                for i in 0..len {
-                                    if off + i < flash_len {
-                                        flash[off + i] =
-                                            self.ram.read(ptr + i as u64, Width::B1) as u8;
-                                    }
-                                }
-                                "WRITE"
-                            }
-                            3 => {
-                                let end = (off + len).min(flash_len);
-                                if off < end {
-                                    flash[off..end].fill(0xff);
-                                }
-                                "ERASE"
-                            }
-                            _ => {
-                                status = MBOX_PSP_INVALID_PARAMETER;
-                                "INVALID"
-                            }
+                        let protected_hit = if matches!(tx, 2 | 3) {
+                            self.spi_mmio
+                                .check_protected_range(off, len)
+                                .map(str::to_string)
+                        } else {
+                            None
                         };
-                        format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
+                        if let Some(region) = protected_hit {
+                            status = MBOX_PSP_INVALID_PARAMETER;
+                            format!("BLOCKED tx={tx} off={off:#x} len={len:#x} protected={region}")
+                        } else {
+                            let mut flash = self.flash.0.borrow_mut();
+                            let flash_len = flash.len();
+                            let op = match tx {
+                                1 => {
+                                    for i in 0..len {
+                                        let b = if off + i < flash_len {
+                                            flash[off + i]
+                                        } else {
+                                            0xff
+                                        };
+                                        self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
+                                    }
+                                    "READ"
+                                }
+                                2 => {
+                                    for i in 0..len {
+                                        if off + i < flash_len {
+                                            flash[off + i] =
+                                                self.ram.read(ptr + i as u64, Width::B1) as u8;
+                                        }
+                                    }
+                                    "WRITE"
+                                }
+                                3 => {
+                                    let end = (off + len).min(flash_len);
+                                    if off < end {
+                                        flash[off..end].fill(0xff);
+                                    }
+                                    "ERASE"
+                                }
+                                _ => {
+                                    status = MBOX_PSP_INVALID_PARAMETER;
+                                    "INVALID"
+                                }
+                            };
+                            format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
+                        }
                     }
                 }
                 _ => {
@@ -1679,7 +2265,22 @@ impl Phoenix {
     }
 
     fn pci_device(&mut self, bdf: Bdf, offset: u64) -> Option<Hit<'_>> {
-        if bdf == Bdf::new(0, 0, 0) {
+        let soc = self.host_bridge.smn.borrow().soc();
+        let is_root_host_bridge = bdf == Bdf::new(0, 0, 0)
+            || (soc != AmdSoc::Phoenix
+                && bdf.device == 0
+                && bdf.function == 0
+                && (bdf.bus & 0x1f) == 0
+                && self.nvme_bus() != Some(bdf.bus)
+                && self.nic_bus() != Some(bdf.bus)
+                && self.internal_bus_a() != Some(bdf.bus));
+        if is_root_host_bridge {
+            let rb = match soc {
+                AmdSoc::Turin => bdf.bus >> 5,
+                AmdSoc::Siena | AmdSoc::Genoa => bdf.bus >> 6,
+                AmdSoc::Phoenix => 0,
+            };
+            self.host_bridge.set_rb_index(rb);
             self.host_bridge
                 .smn
                 .borrow_mut()
@@ -1687,7 +2288,8 @@ impl Phoenix {
             return Some(Hit::new(&mut self.host_bridge, offset, "pci 00:00.0"));
         }
         // AMD DF4 Fabric Indirect Config Access Data (FICAD0..3 at 00:18.4 0xa0..0xc0),
-        // addressed by FICAA0..3 at 00:18.4 0x80..0x90 (bits 13:11 = func, bits 10:1 = dword reg).
+        // addressed by FICAA0..3 at 00:18.4 0x80..0x90 (bits 23:16 = instance,
+        // bits 13:11 = func, bits 10:1 = dword reg, bit 0 = instance-targeted).
         if bdf == Bdf::new(0, 0x18, 4)
             && (0xa0..0xc0).contains(&offset)
             && ((offset - 0xa0) & 4) == 0
@@ -1697,15 +2299,60 @@ impl Phoenix {
                 .pci_functions
                 .get_mut(&bdf)?
                 .read(0x80 + pair * 4, Width::B4) as u32;
+            let inst_en = (ficaa & 1) != 0;
+            let inst_id = ((ficaa >> 16) & 0xff) as u8;
             let func = ((ficaa >> 11) & 7) as u8;
             let reg = u64::from(((ficaa >> 1) & 0x3ff) << 2) + (offset & 3);
+            let soc = self.host_bridge.smn.borrow().soc();
             let target = self.pci_functions.get_mut(&Bdf::new(0, 0x18, func))?;
+            if func == 0 && inst_en && (reg == 0x44 || reg == 0x50) {
+                match soc {
+                    AmdSoc::Turin if (0x28u8..=0x2f).contains(&inst_id) => {
+                        if reg == 0x44 {
+                            target.write(0x44, Width::B4, 1);
+                        } else {
+                            let fid = u64::from(0x20 + (inst_id - 0x28));
+                            target.write(0x50, Width::B4, (fid << 8) | u64::from(inst_id));
+                        }
+                    }
+                    AmdSoc::Siena | AmdSoc::Genoa if (0x24u8..=0x27).contains(&inst_id) => {
+                        if reg == 0x44 {
+                            target.write(0x44, Width::B4, 1);
+                        } else {
+                            let fid = u64::from(0x20 + (inst_id - 0x24));
+                            target.write(0x50, Width::B4, (fid << 8) | u64::from(inst_id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return Some(Hit::new(target, reg, "df_ficad"));
         }
         if bdf.bus != 0 && bdf.device == 0 {
             if bdf.function == 0 && self.nvme_bus() == Some(bdf.bus) {
                 let nvme = self.nvme.as_mut()?;
                 return Some(Hit::new(&mut nvme.pci, offset, "nvme_pci"));
+            }
+            if bdf.function == 0 && self.nic_bus() == Some(bdf.bus) {
+                if let Some(nic) = self.nic.as_mut() {
+                    return Some(Hit::new(nic.config_mut(), offset, "nic_pci"));
+                }
+                if soc == AmdSoc::Siena {
+                    return Some(Hit::new(&mut self.s8040_lan1, offset, "s8040_lan1"));
+                }
+                return None;
+            }
+            if soc == AmdSoc::Siena && bdf.function == 0 {
+                if self.bridge_sec_bus(Bdf::new(0x40, 0x05, 2)) == Some(bdf.bus) {
+                    return Some(Hit::new(&mut self.s8040_lan2, offset, "s8040_lan2"));
+                }
+                if self.bridge_sec_bus(Bdf::new(0x40, 0x05, 3)) == Some(bdf.bus) {
+                    return Some(Hit::new(&mut self.s8040_ast1150, offset, "s8040_ast1150"));
+                }
+                let ast_sec = self.s8040_ast1150.read(0x19, Width::B1) as u8;
+                if ast_sec != 0 && ast_sec == bdf.bus {
+                    return Some(Hit::new(&mut self.s8040_vga, offset, "s8040_vga"));
+                }
             }
             if self.internal_bus_a() == Some(bdf.bus) {
                 match bdf.function {
@@ -1719,7 +2366,7 @@ impl Phoenix {
         Some(Hit::new(func, offset, "pci"))
     }
 
-    /// Top 16 MiB of flash decoded at `0xff00_0000..0x1_0000_0000` (AMD ROM2 window),
+    /// Active 16 MiB of flash decoded at `0xff00_0000..0x1_0000_0000` (AMD ROM2 window),
     /// and full 64 MiB linear flash decoded at `0x0000_00fd_0000_0000..0x0000_00fd_0400_0000` (AMD ROM3 window).
     fn flash_offset(&self, addr: u64) -> Option<u64> {
         let len = self.flash.len() as u64;
@@ -1728,6 +2375,13 @@ impl Phoenix {
         }
         if (0xff00_0000..0x1_0000_0000).contains(&addr) {
             let from_top = 0x1_0000_0000 - addr;
+            let soc = self.host_bridge.smn.borrow().soc();
+            if soc != AmdSoc::Phoenix && len >= 2 * crate::psp_boot::ROM_HALF_SIZE as u64 {
+                let half_off = self.boot.flash_window_base as u64 + (addr - 0xff00_0000);
+                if half_off < len {
+                    return Some(half_off);
+                }
+            }
             if from_top <= len {
                 return Some(len - from_top);
             }
@@ -1769,23 +2423,41 @@ fn mpio_trace_transfer_ask(ram: &mut Ram, xfer: MpioTransferAsk) -> Vec<String> 
 
 /// The MPIO firmware's GET_ASK: every ASK (13 dwords) gets its state for
 /// the SETUP_LINK phase (map 1, configure 2, PERST 4, train 6 if the port
-/// trained, 8 if its slot is empty) and its wrapper-local port ID at +0x20
-/// (wrapper 0 is PHY lanes 0-19, wrapper 1 the rest), as fstart's own MPIO
-/// session model has it. The one port with a device is femu's NVMe bridge,
-/// 02.5.
-fn mpio_get_ask(ram: &mut Ram, get_ask: crate::smn::MpioGetAsk) {
+/// trained, 8 if its slot is empty) and its wrapper-local port ID at +0x20.
+///
+/// On Phoenix, wrapper 0 is PHY lanes 0-19 and wrapper 1 is 20+.
+/// On SP5/SP6 (Siena/Genoa/Turin), each 16-lane window in `0..128` is its own
+/// `(ios, wrapper)` pair, and `128..132` / `132..136` are wrapper 2 on even IOSes.
+fn mpio_get_ask(ram: &mut Ram, get_ask: crate::smn::MpioGetAsk, soc: AmdSoc, has_nic: bool) {
     const ASK: u64 = 0x34;
-    let mut local = [0u32; 2];
+    let mut local = [0u32; 16];
     for i in 0..u64::from(get_ask.count) {
         let ask = get_ask.buffer + i * ASK;
         let lane = ram.read(ask, Width::B4) as u32;
+        let start_lane = lane & 0xffff;
         let device = ram.read(ask + 8, Width::B4) as u32;
-        let wrapper = usize::from((lane & 0xffff) >= 20);
+        let wrapper = match soc {
+            AmdSoc::Phoenix => usize::from(start_lane >= 20),
+            AmdSoc::Siena | AmdSoc::Genoa | AmdSoc::Turin => {
+                if start_lane < 128 {
+                    (start_lane / 16) as usize
+                } else if start_lane < 132 {
+                    8
+                } else if start_lane < 136 {
+                    9
+                } else {
+                    10 + (((start_lane - 136) / 16) as usize).min(5)
+                }
+            }
+        };
+        let trained = device == (2 << 3 | 5)
+            || (has_nic && device == (2 << 3 | 1))
+            || (soc == AmdSoc::Siena && start_lane >= 128);
         let state = match get_ask.phase {
             1 => 1,
             6 => 2,
             8 => 4,
-            0x30 if device == (2 << 3 | 5) => 6,
+            0x30 if trained => 6,
             0x30 => 8,
             _ => 0,
         };
@@ -1826,7 +2498,7 @@ impl Chipset for Phoenix {
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
         }
-        // NBIO IOAPIC
+        // NBIO IOAPIC (RB 0 + extra RBs 1..7 on SP5/SP6)
         let nbio_base = self.host_bridge.smn.borrow().ioapic_bar_base();
         if let Some(base) = nbio_base
             && (base..base + 0x100).contains(&addr)
@@ -1835,6 +2507,20 @@ impl Chipset for Phoenix {
                 self.nbio_ioapic.set_id(id);
             }
             return Some(Hit::new(&mut self.nbio_ioapic, addr - base, "nbio_ioapic"));
+        }
+        if self.host_bridge.smn.borrow().soc() != AmdSoc::Phoenix {
+            for rb in 1..8u8 {
+                let hit = self.host_bridge.smn.borrow().nbio_ioapic_for_rb(rb);
+                if let Some((base, id)) = hit
+                    && (base..base + 0x100).contains(&addr)
+                {
+                    let apic = &mut self.nbio_ioapics_extra[usize::from(rb - 1)];
+                    if id != 0 {
+                        apic.set_id(id);
+                    }
+                    return Some(Hit::new(apic, addr - base, "nbio_ioapic"));
+                }
+            }
         }
         // FCH SPI MMIO
         if (0xfec1_0000..0xfec1_1000).contains(&addr) {
@@ -1893,12 +2579,12 @@ impl Chipset for Phoenix {
                 "psp_bar",
             ));
         }
-        // AMD IOMMU MMIO (16 KiB window configured via 00:00.2 0x44/0x48)
-        if let Some(iommu_base) = self.iommu_mmio_base()
-            && addr >= iommu_base
-            && addr < iommu_base + 0x4000
-        {
-            return Some(Hit::new(&mut self.iommu, addr - iommu_base, "iommu"));
+        // AMD IOMMU MMIO (16 KiB window configured via each RB's `bus:00.2` 0x44/0x48)
+        if let Some((bus, iommu_base)) = self.iommu_mmio_base_for(addr) {
+            return self
+                .iommus
+                .get_mut(&bus)
+                .map(|iommu| Hit::new(iommu, addr - iommu_base, "iommu"));
         }
         // PCIe NVMe controller BAR0 MMIO
         if let Some(bar0) = self.nvme.as_ref().and_then(Nvme::bar0)
@@ -1909,6 +2595,17 @@ impl Chipset for Phoenix {
                 .nvme
                 .as_mut()
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
+        }
+        // PCIe NIC endpoint BAR0 MMIO
+        if let Some((base, len)) = self.nic.as_ref().and_then(|n| n.mmio_window())
+            && addr >= base
+            && addr < base + len
+        {
+            return self
+                .nic
+                .as_mut()
+                .and_then(|n| n.bar_device())
+                .map(|dev| Hit::new(dev, addr - base, "nic"));
         }
         // Internal Phoenix xHCI0 controller BAR0 MMIO (64 KiB)
         if let Some(bar0) = self.xhci_bar0()
@@ -2003,14 +2700,14 @@ impl Chipset for Phoenix {
             buf[..len].copy_from_slice(&slice[..len]);
             return len;
         }
-        if let Some(off) = self.flash_offset(addr)
-            && let Some(bytes) = self.flash.bytes()
-            && (off as usize) < bytes.len()
-        {
-            let slice = &bytes[off as usize..];
-            let len = slice.len().min(buf.len());
-            buf[..len].copy_from_slice(&slice[..len]);
-            return len;
+        if let Some(off) = self.flash_offset(addr) {
+            let bytes = self.flash.0.borrow();
+            if (off as usize) < bytes.len() {
+                let slice = &bytes[off as usize..];
+                let len = slice.len().min(buf.len());
+                buf[..len].copy_from_slice(&slice[..len]);
+                return len;
+            }
         }
         0
     }
@@ -2030,20 +2727,31 @@ impl Chipset for Phoenix {
         }
         let get_ask = self.host_bridge.smn.borrow_mut().take_mpio_get_ask();
         if let Some(get_ask) = get_ask {
-            mpio_get_ask(&mut self.ram, get_ask);
+            let soc = self.host_bridge.smn.borrow().soc();
+            mpio_get_ask(&mut self.ram, get_ask, soc, self.nic.is_some());
             self.host_bridge.smn.borrow_mut().mpio_done();
         }
         self.process_psp_cmd();
-        self.iommu.process_commands(&mut self.ram);
+        for iommu in self.iommus.values_mut() {
+            iommu.process_commands(&mut self.ram);
+        }
         if let Some(nvme_bus) = self.nvme_bus()
             && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
+            && let Some(iommu) = self.iommus.get(&0)
         {
             let xlat = IommuTranslator {
-                iommu: &self.iommu,
+                iommu,
                 dev_id: u16::from(nvme_bus) << 8,
             };
             nvme.process_dma(&mut self.ram, &xlat);
+        }
+        if self.nic_bus().is_some()
+            && let Some(nic) = &mut self.nic
+        {
+            let bme = nic.config().command.get() & CMD_BUS_MASTER != 0;
+            let mut dma = femu_pci::PciDma::new(&mut self.ram, &mut self.dma_bus, bme);
+            nic.tick(&mut dma);
         }
         let xhci_cmd = self.xhci.pci.header.command.get();
         if self.xhci_bar0().is_some() {
@@ -2081,6 +2789,9 @@ impl Chipset for Phoenix {
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = self.host_bridge.smn.borrow_mut().take_trace_events();
         events.extend(self.espi_mmio.take_trace_events());
+        events.extend(self.spi_mmio.take_trace_events());
+        events.extend(self.post.take_trace_events());
+        events.extend(self.extra_events.borrow_mut().drain(..));
         events
     }
 
@@ -2089,15 +2800,25 @@ impl Chipset for Phoenix {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        let iommu = &self.iommu;
+        let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
         let fch = self
             .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+            .highest_pending_vector_with(|rte| {
+                iommu.map_or_else(
+                    || Some((rte & 0xff) as u8),
+                    |i| i.resolve_ioapic_vector(ram, 0x00a0, rte),
+                )
+            })
             .is_some();
         let nbio = self
             .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+            .highest_pending_vector_with(|rte| {
+                iommu.map_or_else(
+                    || Some((rte & 0xff) as u8),
+                    |i| i.resolve_ioapic_vector(ram, 0x0001, rte),
+                )
+            })
             .is_some();
         fch || nbio || self.pic.pending()
     }
@@ -2108,38 +2829,52 @@ impl Chipset for Phoenix {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let iommu = &self.iommu;
+        let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
+        let resolve = |dev_id: u16, rte: u64, ram: &mut Ram| {
+            iommu.map_or_else(
+                || Some((rte & 0xff) as u8),
+                |i| i.resolve_ioapic_vector(ram, dev_id, rte),
+            )
+        };
         let fch_vec = self
             .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
+            .highest_pending_vector_with(|rte| resolve(0x00a0, rte, ram));
         let nbio_vec = self
             .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
+            .highest_pending_vector_with(|rte| resolve(0x0001, rte, ram));
         match (fch_vec, nbio_vec) {
             (Some(fch), Some(nbio)) if nbio > fch => self
                 .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .acknowledge_with(|rte| resolve(0x0001, rte, ram))
                 .unwrap(),
             (Some(_), _) => self
                 .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+                .acknowledge_with(|rte| resolve(0x00a0, rte, ram))
                 .unwrap(),
             (None, Some(_)) => self
                 .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .acknowledge_with(|rte| resolve(0x0001, rte, ram))
                 .unwrap(),
             (None, None) => self.pic.acknowledge(),
         }
     }
 
     fn eoi(&mut self, vector: u8) {
-        let iommu = &self.iommu;
+        let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
-        self.ioapic
-            .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
-        self.nbio_ioapic
-            .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
+        self.ioapic.eoi_with(vector, |rte| {
+            iommu.map_or_else(
+                || Some((rte & 0xff) as u8),
+                |i| i.resolve_ioapic_vector(ram, 0x00a0, rte),
+            )
+        });
+        self.nbio_ioapic.eoi_with(vector, |rte| {
+            iommu.map_or_else(
+                || Some((rte & 0xff) as u8),
+                |i| i.resolve_ioapic_vector(ram, 0x0001, rte),
+            )
+        });
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {
@@ -2373,6 +3108,9 @@ mod tests {
             bios_dir_off: 0,
             rom_page: 0,
             efs_off: 0,
+            flash_window_base: 0,
+            efs_gen_word: 0,
+            active_slot_range: None,
         };
         let mut phx = Phoenix::new(
             vec![0xff; 0x1000],
@@ -2473,5 +3211,88 @@ mod tests {
             assert_eq!(ebx_1e, core as u32);
             assert_eq!(ecx_1e, 0);
         }
+    }
+
+    #[test]
+    fn fch_spi_enforces_wren_restricted_cmd_rom_armor_and_ab_slot_bounds() {
+        let backing = Rc::new(RefCell::new(vec![0xffu8; 16 * 1024 * 1024]));
+        let mut spi = FchSpi::with_options(
+            Rc::clone(&backing),
+            0,
+            false,
+            vec![("active_slot_A".into(), 0x10_0000..0x20_0000)],
+        );
+
+        // 1. Page Program without WREN must be rejected and set ILLEGAL_ACCESS (bit 21).
+        spi.write(0x45, Width::B1, 0x02);
+        spi.write(0x80, Width::B1, 0x00);
+        spi.write(0x81, Width::B1, 0x10);
+        spi.write(0x82, Width::B1, 0x00);
+        spi.write(0x83, Width::B1, 0x42);
+        spi.write(0x48, Width::B1, 4);
+        spi.write(0x47, Width::B1, 0x80);
+        assert_eq!(backing.borrow()[0x1000], 0xff);
+        assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
+        // W1C clears ILLEGAL_ACCESS.
+        spi.write(0x02, Width::B1, 1 << 5);
+        assert_eq!(spi.read(0x02, Width::B1) & (1 << 5), 0);
+
+        // 2. Writing inside protected active_slot_A fails even with WREN.
+        spi.write(0x45, Width::B1, 0x06);
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x47, Width::B1, 0x80);
+        spi.write(0x45, Width::B1, 0x02);
+        spi.write(0x80, Width::B1, 0x10);
+        spi.write(0x81, Width::B1, 0x00);
+        spi.write(0x82, Width::B1, 0x00);
+        spi.write(0x83, Width::B1, 0xaa);
+        spi.write(0x48, Width::B1, 4);
+        spi.write(0x47, Width::B1, 0x80);
+        assert_eq!(backing.borrow()[0x10_0000], 0xff);
+        assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
+        spi.write(0x02, Width::B1, 1 << 5);
+
+        // 3. Writing to inactive slot B (0x30_0000) succeeds with WREN.
+        spi.write(0x45, Width::B1, 0x06);
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x47, Width::B1, 0x80);
+        spi.write(0x45, Width::B1, 0x02);
+        spi.write(0x80, Width::B1, 0x30);
+        spi.write(0x81, Width::B1, 0x00);
+        spi.write(0x82, Width::B1, 0x00);
+        spi.write(0x83, Width::B1, 0x55);
+        spi.write(0x48, Width::B1, 4);
+        spi.write(0x47, Width::B1, 0x80);
+        assert_eq!(backing.borrow()[0x30_0000], 0x55);
+
+        // 4. SPI_RestrictedCmd (0x04) blocks matching opcode (0x20 = 4K erase).
+        spi.write(0x04, Width::B1, 0x20);
+        spi.write(0x45, Width::B1, 0x06);
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x47, Width::B1, 0x80);
+        spi.write(0x45, Width::B1, 0x20);
+        spi.write(0x80, Width::B1, 0x30);
+        spi.write(0x81, Width::B1, 0x00);
+        spi.write(0x82, Width::B1, 0x00);
+        spi.write(0x48, Width::B1, 3);
+        spi.write(0x47, Width::B1, 0x80);
+        assert_eq!(backing.borrow()[0x30_0000], 0x55);
+        assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
+        spi.write(0x02, Width::B1, 1 << 5);
+
+        // 5. ROM Armor lockdown blocks all direct MMIO writes even outside protected ranges.
+        spi.enable_rom_armor("test");
+        spi.write(0x45, Width::B1, 0x06);
+        spi.write(0x48, Width::B1, 0);
+        spi.write(0x47, Width::B1, 0x80);
+        spi.write(0x45, Width::B1, 0x02);
+        spi.write(0x80, Width::B1, 0x30);
+        spi.write(0x81, Width::B1, 0x00);
+        spi.write(0x82, Width::B1, 0x01);
+        spi.write(0x83, Width::B1, 0x77);
+        spi.write(0x48, Width::B1, 4);
+        spi.write(0x47, Width::B1, 0x80);
+        assert_eq!(backing.borrow()[0x30_0001], 0xff);
+        assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
     }
 }

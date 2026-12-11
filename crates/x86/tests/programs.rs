@@ -533,9 +533,9 @@ fn a_fault_leaves_the_instruction_unexecuted() {
         Err(Trap::Fault(Fault::GeneralProtection(0)))
     );
 
-    let (mut cpu, mut env) = machine(|a| a.fld1());
+    let (mut cpu, mut env) = machine(|a| a.fsin());
     let before = cpu.clone();
-    assert!(matches!(cpu.step(&mut env), Err(Trap::Unimplemented(what)) if what.contains("fld1")));
+    assert!(matches!(cpu.step(&mut env), Err(Trap::Unimplemented(what)) if what.contains("fsin")));
     assert_eq!(cpu, before);
 }
 

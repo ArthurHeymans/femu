@@ -3,7 +3,7 @@
 
 use std::io;
 
-use femu_bus::{Clock, Hit, Width};
+use femu_bus::{Clock, Device, Hit, Width};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
 use crate::car::{self, CacheAsRam};
@@ -245,7 +245,7 @@ impl<C: Chipset> Machine<C> {
 
     fn drain_chipset_events(&mut self) {
         for event in self.system.chipset.take_trace_events() {
-            self.system.log(format_args!("{event}"));
+            let _ = self.system.trace.firmware_event(format_args!("{event}"));
         }
         let released = self.system.chipset.take_released_cores();
         if released != 0 {
@@ -633,6 +633,20 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn rdmsr(&mut self, index: u32) -> Option<u64> {
+        if (0x800..=0x83f).contains(&index) {
+            let lapic = &mut self.cores[self.current].lapic;
+            let value = match index {
+                0x802 => lapic.read(0x20, Width::B4) >> 24,
+                0x830 => {
+                    let lo = lapic.read(0x300, Width::B4);
+                    let hi = lapic.read(0x310, Width::B4) >> 24;
+                    lo | (hi << 32)
+                }
+                _ => lapic.read(u64::from(index - 0x800) << 4, Width::B4),
+            };
+            self.log(format_args!("MSR read   {index:08x} => {value:016x}  (x2apic)"));
+            return Some(value);
+        }
         // A register the model does not know reads as zero and is flagged,
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
@@ -645,6 +659,25 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
+        if (0x800..=0x83f).contains(&index) {
+            let lapic = &mut self.cores[self.current].lapic;
+            match index {
+                0x830 => {
+                    lapic.write(0x310, Width::B4, ((value >> 32) & 0xff) << 24);
+                    lapic.write(0x300, Width::B4, value & 0xffff_ffff);
+                }
+                _ => {
+                    lapic.write(
+                        u64::from(index - 0x800) << 4,
+                        Width::B4,
+                        value & 0xffff_ffff,
+                    );
+                }
+            }
+            self.log(format_args!("MSR write  {index:08x} <= {value:016x}  (x2apic)"));
+            self.idle_time_reads = 0;
+            return Some(());
+        }
         let note = match self.msrs.write(self.current, index, value) {
             MsrWrite::Written => "",
             MsrWrite::Locked => "  (locked)",

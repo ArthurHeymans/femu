@@ -97,6 +97,8 @@ pub enum MacFamily {
     Discrete82573L,
     /// 82574L discrete PCIe GbE.
     Discrete82574L,
+    /// I210 discrete PCIe GbE (8086:1533, onboard on Tyan S8040).
+    DiscreteI210,
     /// ICH8 integrated GbE (82566MM/DM).
     Ich8,
     /// ICH9 integrated GbE (82567LM/LF).
@@ -145,6 +147,16 @@ impl MacFamily {
                 device_id: 0x10D3,
                 revision: 0x00,
                 phy: PhyGen::Bm,
+                nvm: NvmKind::Eerd,
+                has_eecd: true,
+                has_fextnvm: false,
+                uses_lan_init_done: false,
+                has_swflag: false,
+            },
+            Self::DiscreteI210 => MacSpec {
+                device_id: 0x1533,
+                revision: 0x03,
+                phy: PhyGen::M88,
                 nvm: NvmKind::Eerd,
                 has_eecd: true,
                 has_fextnvm: false,

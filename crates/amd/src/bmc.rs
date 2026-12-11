@@ -320,3 +320,619 @@ impl Device for Ast2700Sio {
         })
     }
 }
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+
+/// KCS status register bits (IPMI 2.0 §9.2).
+const KCS_OBF: u8 = 1 << 0;
+const KCS_IBF: u8 = 1 << 1;
+const KCS_CD: u8 = 1 << 3;
+const KCS_STATE_IDLE: u8 = 0 << 6;
+const KCS_STATE_READ: u8 = 1 << 6;
+const KCS_STATE_WRITE: u8 = 2 << 6;
+const KCS_STATE_ERROR: u8 = 3 << 6;
+
+/// KCS control codes written to the command port.
+const KCS_CMD_GET_STATUS_ABORT: u8 = 0x60;
+const KCS_CMD_WRITE_START: u8 = 0x61;
+const KCS_CMD_WRITE_END: u8 = 0x62;
+const KCS_CMD_READ: u8 = 0x68;
+
+/// Static identity exposed by an emulated AST2600 BMC.
+#[derive(Debug, Clone)]
+pub struct BmcIdentity {
+    pub manufacturer: String,
+    pub product: String,
+    pub part_number: String,
+    pub serial: String,
+    /// Optional MSI OEM SKU reply (NetFn `0x28`, Cmd `0x23`, selector `0x10`).
+    pub msi_sku: Option<String>,
+    /// 16-byte system GUID returned by Get System GUID (`NetFn 0x06, Cmd 0x37`).
+    pub guid: [u8; 16],
+}
+
+impl BmcIdentity {
+    pub fn msi_s4056() -> Self {
+        Self {
+            manufacturer: "MSI".into(),
+            product: "MS-S378".into(),
+            part_number: "S4056X171RAU12".into(),
+            serial: "FEMU-S4056-0001".into(),
+            msi_sku: Some("S4056X171RAU12".into()),
+            guid: [
+                0x53, 0x34, 0x30, 0x35, 0x36, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
+                0x40, 0x56,
+            ],
+        }
+    }
+
+    pub fn tyan_s8040() -> Self {
+        Self {
+            manufacturer: "TYAN".into(),
+            product: "S8040GM2NE".into(),
+            part_number: "S8040GM2NE".into(),
+            serial: "FEMU-S8040-0001".into(),
+            msi_sku: None,
+            guid: [
+                0x53, 0x38, 0x30, 0x34, 0x30, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
+                0x80, 0x40,
+            ],
+        }
+    }
+}
+
+/// Builds a minimal valid IPMI FRU 1.0 binary (common header + board + product info areas).
+fn build_fru_image(id: &BmcIdentity) -> Vec<u8> {
+    fn push_type_len_ascii(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(63);
+        buf.push(0xc0 | (n as u8)); // 8-bit ASCII + Latin 1
+        buf.extend_from_slice(&bytes[..n]);
+    }
+
+    fn finalize_area(mut area: Vec<u8>) -> Vec<u8> {
+        area.push(0xc1); // end-of-fields sentinel
+        // Pad so total length (including trailing checksum byte) is a multiple of 8.
+        while !(area.len() + 1).is_multiple_of(8) {
+            area.push(0);
+        }
+        let len_8 = ((area.len() + 1) / 8) as u8;
+        area[1] = len_8;
+        let sum: u8 = area.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        area.push(sum.wrapping_neg());
+        area
+    }
+
+    // Board Info Area
+    let mut board = vec![
+        0x01, // format version 1
+        0x00, // length in 8-byte multiples (patched)
+        0x19, // language code: English
+        0x00, 0x00, 0x00, // mfg date/time (unspecified)
+    ];
+    push_type_len_ascii(&mut board, &id.manufacturer);
+    push_type_len_ascii(&mut board, &id.product);
+    push_type_len_ascii(&mut board, &id.serial);
+    push_type_len_ascii(&mut board, &id.part_number);
+    push_type_len_ascii(&mut board, "FRU1");
+    let board = finalize_area(board);
+
+    // Product Info Area
+    let mut product = vec![
+        0x01, // format version 1
+        0x00, // length (patched)
+        0x19, // language code: English
+    ];
+    push_type_len_ascii(&mut product, &id.manufacturer);
+    push_type_len_ascii(&mut product, &id.product);
+    push_type_len_ascii(&mut product, &id.part_number);
+    push_type_len_ascii(&mut product, "1.0");
+    push_type_len_ascii(&mut product, &id.serial);
+    push_type_len_ascii(&mut product, "ASSET001");
+    push_type_len_ascii(&mut product, "FRU1");
+    let product = finalize_area(product);
+
+    let board_off_8 = 1u8; // offset 8
+    let prod_off_8 = board_off_8 + (board.len() / 8) as u8;
+    let mut header = [0x01u8, 0, 0, board_off_8, prod_off_8, 0, 0, 0];
+    let hsum: u8 = header[..7].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    header[7] = hsum.wrapping_neg();
+
+    let mut fru = Vec::with_capacity(8 + board.len() + product.len());
+    fru.extend_from_slice(&header);
+    fru.extend_from_slice(&board);
+    fru.extend_from_slice(&product);
+    fru
+}
+
+fn ipmi_cmd_name(netfn: u8, cmd: u8) -> &'static str {
+    match (netfn, cmd) {
+        (0x00, 0x01) => "GetChassisStatus",
+        (0x00, 0x06) => "SetPowerRestorePolicy",
+        (0x00, 0x08) => "SetSystemBootOptions",
+        (0x00, 0x09) => "GetSystemBootOptions",
+        (0x04, 0x02) => "PlatformEventMessage",
+        (0x06, 0x01) => "GetDeviceId",
+        (0x06, 0x04) => "GetSelfTestResults",
+        (0x06, 0x06) => "SetAcpiPowerState",
+        (0x06, 0x22) => "ResetWatchdogTimer",
+        (0x06, 0x24) => "SetWatchdogTimer",
+        (0x06, 0x25) => "GetWatchdogTimer",
+        (0x06, 0x2e) => "SetBmcGlobalEnables",
+        (0x06, 0x2f) => "GetBmcGlobalEnables",
+        (0x06, 0x30) => "ClearMessageFlags",
+        (0x06, 0x31) => "GetMessageFlags",
+        (0x06, 0x35) => "ReadEventMessageBuffer",
+        (0x06, 0x37) => "GetSystemGuid",
+        (0x0a, 0x10) => "GetFruInventoryAreaInfo",
+        (0x0a, 0x11) => "ReadFruData",
+        (0x0a, 0x40) => "GetSelInfo",
+        (0x0a, 0x44) => "AddSelEntry",
+        (0x28, 0x23) => "MsiOemGetSku",
+        _ => "Unknown",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ast2600KcsPhase {
+    Idle,
+    WriteData,
+    WriteEnd,
+    Read,
+    Error,
+}
+
+/// IPMI 2.0 KCS I/O channel (maps `[base .. base + spacing + 1]`).
+///
+/// Data register is at offset `0`; status/command register is at offset `spacing`.
+pub struct Ast2600Kcs {
+    base_port: u16,
+    spacing: u64,
+    identity: BmcIdentity,
+    fru: Vec<u8>,
+    phase: Ast2600KcsPhase,
+    obf: bool,
+    data_out: u8,
+    rx_buf: Vec<u8>,
+    tx_queue: VecDeque<u8>,
+    watchdog: [u8; 8],
+    power_restore_policy: u8,
+    sel_record_id: u16,
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl Ast2600Kcs {
+    pub fn new(
+        base_port: u16,
+        spacing: u16,
+        identity: BmcIdentity,
+        events: Rc<RefCell<Vec<String>>>,
+    ) -> Self {
+        let fru = build_fru_image(&identity);
+        Self {
+            base_port,
+            spacing: u64::from(spacing),
+            identity,
+            fru,
+            phase: Ast2600KcsPhase::Idle,
+            obf: false,
+            data_out: 0,
+            rx_buf: Vec::new(),
+            tx_queue: VecDeque::new(),
+            watchdog: [0; 8],
+            power_restore_policy: 0x02, // always on
+            sel_record_id: 1,
+            events,
+        }
+    }
+
+    fn status(&self) -> u8 {
+        let state = match self.phase {
+            Ast2600KcsPhase::Idle => KCS_STATE_IDLE,
+            Ast2600KcsPhase::WriteData | Ast2600KcsPhase::WriteEnd => KCS_STATE_WRITE,
+            Ast2600KcsPhase::Read => KCS_STATE_READ,
+            Ast2600KcsPhase::Error => KCS_STATE_ERROR,
+        };
+        let obf = if self.obf { KCS_OBF } else { 0 };
+        state | obf
+    }
+
+    fn dispatch_request(&mut self) {
+        if self.rx_buf.len() < 2 {
+            self.phase = KCS_STATE_ERROR_PHASE;
+            return;
+        }
+        let netfn_lun = self.rx_buf[0];
+        let netfn = netfn_lun >> 2;
+        let lun = netfn_lun & 3;
+        let cmd = self.rx_buf[1];
+        let req = &self.rx_buf[2..];
+
+        let mut resp_data = Vec::new();
+        let cc: u8 = match (netfn, cmd) {
+            // Get Device ID
+            (0x06, 0x01) => {
+                resp_data.extend_from_slice(&[
+                    0x20, // Device ID
+                    0x81, // Device Rev 1, provides SDR
+                    0x02, 0x01, // FW rev 2.01
+                    0x02, // IPMI v2.0
+                    0xbf, // Additional device support
+                    0x7e, 0x00, 0x00, // Manufacturer ID
+                    0x00, 0x26, // Product ID (AST2600)
+                ]);
+                0x00
+            }
+            // Get Self Test Results
+            (0x06, 0x04) => {
+                resp_data.extend_from_slice(&[0x55, 0x00]);
+                0x00
+            }
+            // Set ACPI Power State
+            (0x06, 0x06) => 0x00,
+            // Reset Watchdog Timer
+            (0x06, 0x22) => 0x00,
+            // Set Watchdog Timer
+            (0x06, 0x24) => {
+                for (dst, &src) in self.watchdog.iter_mut().zip(req.iter()) {
+                    *dst = src;
+                }
+                0x00
+            }
+            // Get Watchdog Timer
+            (0x06, 0x25) => {
+                resp_data.extend_from_slice(&self.watchdog);
+                0x00
+            }
+            // Set / Get BMC Global Enables (SEL enabled, no IRQ)
+            (0x06, 0x2e) => 0x00,
+            (0x06, 0x2f) => {
+                resp_data.push(0x08); // System Event Logging enabled
+                0x00
+            }
+            // Clear / Get Message Flags
+            (0x06, 0x30) => 0x00,
+            (0x06, 0x31) => {
+                resp_data.push(0x00);
+                0x00
+            }
+            // Get System GUID
+            (0x06, 0x37) => {
+                resp_data.extend_from_slice(&self.identity.guid);
+                0x00
+            }
+            // Set Power Restore Policy
+            (0x00, 0x06) => {
+                if let Some(&pol) = req.first()
+                    && pol <= 2
+                {
+                    self.power_restore_policy = pol;
+                }
+                resp_data.push(1 << self.power_restore_policy.min(2));
+                0x00
+            }
+            // Get Chassis Status
+            (0x00, 0x01) => {
+                resp_data.extend_from_slice(&[0x01 | ((self.power_restore_policy & 3) << 5), 0, 0]);
+                0x00
+            }
+            // Get System Boot Options
+            (0x00, 0x09) => {
+                let param = req.first().copied().unwrap_or(0);
+                resp_data.extend_from_slice(&[0x01, param, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                0x00
+            }
+            // Get FRU Inventory Area Info (FRU ID 0 present)
+            (0x0a, 0x10) => {
+                let fru_id = req.first().copied().unwrap_or(0);
+                if fru_id == 0 {
+                    let len = self.fru.len() as u16;
+                    resp_data.extend_from_slice(&[len as u8, (len >> 8) as u8, 0x00]);
+                    0x00
+                } else {
+                    0xcb // requested sensor/data/record not present
+                }
+            }
+            // Read FRU Data
+            (0x0a, 0x11) => {
+                let fru_id = req.first().copied().unwrap_or(0);
+                if fru_id != 0 || req.len() < 4 {
+                    0xcb
+                } else {
+                    let off = u16::from_le_bytes([req[1], req[2]]) as usize;
+                    let cnt = usize::from(req[3]);
+                    if off >= self.fru.len() {
+                        0xc9
+                    } else {
+                        let end = (off + cnt).min(self.fru.len());
+                        let slice = &self.fru[off..end];
+                        resp_data.push(slice.len() as u8);
+                        resp_data.extend_from_slice(slice);
+                        0x00
+                    }
+                }
+            }
+            // Get SEL Info
+            (0x0a, 0x40) => {
+                resp_data.extend_from_slice(&[
+                    0x51, // SEL v1.5
+                    0x00, 0x00, // entries
+                    0x00, 0x10, // free space
+                    0, 0, 0, 0, // add ts
+                    0, 0, 0, 0, // erase ts
+                    0x02, // op support
+                ]);
+                0x00
+            }
+            // Add SEL Entry
+            (0x0a, 0x44) => {
+                let id = self.sel_record_id;
+                self.sel_record_id = self.sel_record_id.wrapping_add(1).max(1);
+                resp_data.extend_from_slice(&id.to_le_bytes());
+                0x00
+            }
+            // Platform Event Message
+            (0x04, 0x02) => 0x00,
+            // MSI OEM SKU query (NetFn 0x28, Cmd 0x23, selector 0x10)
+            (0x28, 0x23) => {
+                if let Some(sku) = &self.identity.msi_sku {
+                    resp_data.extend_from_slice(sku.as_bytes());
+                    resp_data.push(0);
+                    0x00
+                } else {
+                    0xc1 // invalid command
+                }
+            }
+            _ => 0xc1, // invalid command
+        };
+
+        let name = ipmi_cmd_name(netfn, cmd);
+        self.events.borrow_mut().push(format!(
+            "IPMI kcs={:#x} netfn={netfn:#04x} cmd={cmd:#04x}({name}) req={req:02x?} => cc={cc:#04x} resp_len={}",
+            self.base_port,
+            resp_data.len()
+        ));
+
+        self.tx_queue.clear();
+        self.tx_queue.push_back(((netfn | 1) << 2) | lun);
+        self.tx_queue.push_back(cmd);
+        self.tx_queue.push_back(cc);
+        self.tx_queue.extend(resp_data);
+
+        self.phase = Ast2600KcsPhase::Read;
+        if let Some(first) = self.tx_queue.pop_front() {
+            self.data_out = first;
+            self.obf = true;
+        }
+    }
+}
+
+const KCS_STATE_ERROR_PHASE: Ast2600KcsPhase = Ast2600KcsPhase::Error;
+
+impl Device for Ast2600Kcs {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        if offset == self.spacing {
+            return u64::from(self.status());
+        }
+        if offset == 0 {
+            let b = self.data_out;
+            self.obf = false;
+            return u64::from(b);
+        }
+        0xff
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let b = value as u8;
+        if offset == self.spacing {
+            // Command write
+            match b {
+                KCS_CMD_GET_STATUS_ABORT => {
+                    self.rx_buf.clear();
+                    self.tx_queue.clear();
+                    self.phase = Ast2600KcsPhase::Idle;
+                    self.data_out = 0x00;
+                    self.obf = true;
+                }
+                KCS_CMD_WRITE_START => {
+                    self.rx_buf.clear();
+                    self.tx_queue.clear();
+                    self.phase = Ast2600KcsPhase::WriteData;
+                    self.obf = false;
+                }
+                KCS_CMD_WRITE_END => {
+                    self.phase = Ast2600KcsPhase::WriteEnd;
+                    self.obf = false;
+                }
+                _ => {
+                    self.phase = Ast2600KcsPhase::Error;
+                }
+            }
+        } else if offset == 0 {
+            // Data write
+            match self.phase {
+                Ast2600KcsPhase::WriteData => {
+                    self.rx_buf.push(b);
+                    self.obf = false;
+                }
+                Ast2600KcsPhase::WriteEnd => {
+                    self.rx_buf.push(b);
+                    self.dispatch_request();
+                }
+                Ast2600KcsPhase::Read => {
+                    if b == KCS_CMD_READ {
+                        if let Some(next) = self.tx_queue.pop_front() {
+                            self.data_out = next;
+                            self.obf = true;
+                        } else {
+                            self.phase = Ast2600KcsPhase::Idle;
+                            self.data_out = 0x00; // dummy end byte
+                            self.obf = true;
+                        }
+                    } else {
+                        self.phase = Ast2600KcsPhase::Error;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = (KCS_IBF, KCS_CD);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        if offset == self.spacing {
+            Some(format!("kcs[{:#x}].sts", self.base_port))
+        } else if offset == 0 {
+            Some(format!("kcs[{:#x}].data", self.base_port))
+        } else {
+            None
+        }
+    }
+}
+
+/// ASPEED AST2600 Super I/O (`0x2E`/`0x2F`) for COM1/KCS decode configuration.
+pub struct Ast2600SuperIo {
+    unlocked: bool,
+    unlock_stage: u8,
+    index: u8,
+    ldn: u8,
+    global: [u8; 256],
+    ldns: [[u8; 256]; 16],
+}
+
+impl Default for Ast2600SuperIo {
+    fn default() -> Self {
+        let mut sio = Self {
+            unlocked: false,
+            unlock_stage: 0,
+            index: 0,
+            ldn: 0,
+            global: [0; 256],
+            ldns: [[0; 256]; 16],
+        };
+        // AST2600 Super I/O chip ID at 0x20/0x21 (0x2600).
+        sio.global[0x20] = 0x26;
+        sio.global[0x21] = 0x00;
+        // LDN 2 (SUART1 / COM1): active, base 0x3f8, IRQ 4.
+        sio.ldns[2][0x30] = 0x01;
+        sio.ldns[2][0x60] = 0x03;
+        sio.ldns[2][0x61] = 0xf8;
+        sio.ldns[2][0x70] = 0x04;
+        sio
+    }
+}
+
+impl Device for Ast2600SuperIo {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        if offset == 0 {
+            return u64::from(self.index);
+        }
+        if !self.unlocked {
+            return 0xff;
+        }
+        let idx = usize::from(self.index);
+        let val = if idx == 0x07 {
+            self.ldn
+        } else if idx < 0x30 {
+            self.global[idx]
+        } else {
+            self.ldns[usize::from(self.ldn & 0x0f)][idx]
+        };
+        u64::from(val)
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let b = value as u8;
+        if offset == 0 {
+            if !self.unlocked {
+                if b == 0xa5 {
+                    self.unlock_stage += 1;
+                    if self.unlock_stage >= 2 {
+                        self.unlocked = true;
+                        self.unlock_stage = 0;
+                    }
+                } else {
+                    self.unlock_stage = 0;
+                }
+            } else if b == 0xaa {
+                self.unlocked = false;
+            } else {
+                self.index = b;
+            }
+        } else if self.unlocked {
+            let idx = usize::from(self.index);
+            if idx == 0x07 {
+                self.ldn = b;
+            } else if idx < 0x30 {
+                self.global[idx] = b;
+            } else {
+                self.ldns[usize::from(self.ldn & 0x0f)][idx] = b;
+            }
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(if offset == 0 {
+            "ast2600_sio.idx".into()
+        } else {
+            "ast2600_sio.data".into()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kcs_roundtrip(kcs: &mut Ast2600Kcs, spacing: u64, msg: &[u8]) -> Vec<u8> {
+        kcs.write(spacing, Width::B1, u64::from(KCS_CMD_WRITE_START));
+        for &b in &msg[..msg.len() - 1] {
+            kcs.write(0, Width::B1, u64::from(b));
+        }
+        kcs.write(spacing, Width::B1, u64::from(KCS_CMD_WRITE_END));
+        kcs.write(0, Width::B1, u64::from(*msg.last().unwrap()));
+
+        let mut out = Vec::new();
+        loop {
+            let sts = kcs.read(spacing, Width::B1) as u8;
+            if (sts & 0xc0) == KCS_STATE_READ {
+                assert_ne!(sts & KCS_OBF, 0);
+                out.push(kcs.read(0, Width::B1) as u8);
+                kcs.write(0, Width::B1, u64::from(KCS_CMD_READ));
+            } else {
+                assert_eq!(sts & 0xc0, KCS_STATE_IDLE);
+                let _ = kcs.read(0, Width::B1);
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn kcs_handles_device_id_fru_and_msi_sku() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut kcs = Ast2600Kcs::new(0xca2, 1, BmcIdentity::msi_s4056(), Rc::clone(&events));
+
+        // Get Device ID (NetFn 0x06, Cmd 0x01)
+        let resp = kcs_roundtrip(&mut kcs, 1, &[0x06 << 2, 0x01]);
+        assert_eq!(resp[0], 0x07 << 2);
+        assert_eq!(resp[1], 0x01);
+        assert_eq!(resp[2], 0x00); // CC = OK
+
+        // MSI OEM SKU (NetFn 0x28, Cmd 0x23, selector 0x10)
+        let sku = kcs_roundtrip(&mut kcs, 1, &[0x28 << 2, 0x23, 0x10]);
+        assert_eq!(sku[2], 0x00);
+        assert!(sku[3..].starts_with(b"S4056X171RAU12"));
+
+        // FRU Inventory Area Info + Read
+        let info = kcs_roundtrip(&mut kcs, 1, &[0x0a << 2, 0x10, 0x00]);
+        assert_eq!(info[2], 0x00);
+        let size = u16::from_le_bytes([info[3], info[4]]);
+        assert!(size >= 16);
+
+        assert_eq!(events.borrow().len(), 3);
+    }
+}

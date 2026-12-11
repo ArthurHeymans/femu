@@ -38,6 +38,7 @@ pub fn chipset(
         PhoenixConfig {
             nvme_bridge: FW16_NVME_BRIDGE,
             cores,
+            ..Default::default()
         },
     );
     // Keep FCH ACPI PM1/PM_TMR at 0x400..0x40c so it does not shadow ChromeOS EC 0x800..0x900.

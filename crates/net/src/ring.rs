@@ -37,6 +37,8 @@ pub struct Ring {
     pub dbal: u32,
     pub dbah: u32,
     pub dlen: u32,
+    /// IGB Split and Replication Receive Control (`SRRCTL`, offset `0x0C`).
+    pub srrctl: u32,
     pub dh: u32,
     pub dt: u32,
     /// Optional RX/TX interrupt delay registers (`0x2820`/`0x282C` or `0x3820`/`0x382C`).
@@ -53,6 +55,7 @@ impl Ring {
             dbal: 0,
             dbah: 0,
             dlen: 0,
+            srrctl: 0,
             dh: 0,
             dt: 0,
             delay_timer: 0,
@@ -120,6 +123,7 @@ impl Ring {
             0x00 => self.dbal,
             0x04 => self.dbah,
             0x08 => self.dlen,
+            0x0C => self.srrctl,
             0x10 => self.dh,
             0x18 => self.dt,
             0x20 => self.delay_timer,
@@ -152,6 +156,7 @@ impl Ring {
                 }
                 self.dlen = val & 0x000F_FFF0;
             }
+            0x0C => self.srrctl = val,
             0x10 => {
                 let idx = val & 0xFFFF;
                 let entries = self.num_entries();
@@ -204,6 +209,7 @@ impl Device for Ring {
         self.dbal = 0;
         self.dbah = 0;
         self.dlen = 0;
+        self.srrctl = 0;
         self.dh = 0;
         self.dt = 0;
         self.delay_timer = 0;

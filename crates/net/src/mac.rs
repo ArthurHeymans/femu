@@ -452,6 +452,12 @@ impl IntelGbE {
     }
 
     fn rx_buf_size(&self) -> usize {
+        if ((self.rx_ring.srrctl >> 25) & 0x7) != 0 {
+            let kb = (self.rx_ring.srrctl & 0x7f) as usize;
+            if kb != 0 {
+                return kb * 1024;
+            }
+        }
         let bsex = self.rctl.is_set(RCTL::BSEX);
         match (bsex, self.rctl.read(RCTL::BSIZE)) {
             (false, 0) => 2048,
@@ -543,7 +549,8 @@ impl IntelGbE {
                 }
             }
             let buf_size = self.rx_buf_size();
-            let extended_rx = self.rfctl.is_set(RFCTL::EXSTEN);
+            let extended_rx =
+                self.rfctl.is_set(RFCTL::EXSTEN) || ((self.rx_ring.srrctl >> 25) & 0x7) != 0;
             let res = self.rx_engine.process(
                 &mut self.rx_ring,
                 buf_size,
@@ -619,7 +626,9 @@ impl IntelGbE {
             0x5008 => self.rfctl.get(),
             0x3004 => self.kabgtxd,
             0x2800..=0x2830 => self.rx_ring.read_reg(offset - 0x2800),
+            0xC000..=0xC030 => self.rx_ring.read_reg(offset - 0xC000),
             0x3800..=0x3830 => self.tx_ring.read_reg(offset - 0x3800),
+            0xE000..=0xE030 => self.tx_ring.read_reg(offset - 0xE000),
             0x5200..=0x53FC => {
                 let idx = ((offset - 0x5200) / 4) as usize;
                 self.mta.get(idx).copied().unwrap_or(0)
@@ -759,7 +768,9 @@ impl IntelGbE {
                 self.h2me.set(val);
             }
             0x2800..=0x2830 => self.rx_ring.write_reg(offset - 0x2800, val),
+            0xC000..=0xC030 => self.rx_ring.write_reg(offset - 0xC000, val),
             0x3800..=0x3830 => self.tx_ring.write_reg(offset - 0x3800, val),
+            0xE000..=0xE030 => self.tx_ring.write_reg(offset - 0xE000, val),
             0x5200..=0x53FC => {
                 let idx = ((offset - 0x5200) / 4) as usize;
                 if let Some(slot) = self.mta.get_mut(idx) {

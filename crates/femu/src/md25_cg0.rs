@@ -29,6 +29,7 @@ pub fn chipset(
             preferred_slot: opts.slot,
             strict_slot: opts.slot.is_some(),
             ish_format: IshFormat::Sp7,
+            efs_gen_word: None,
         },
     )
     .map_err(|e| format!("md25-cg0 PSP boot parse failed: {e}"))?;

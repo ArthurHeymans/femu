@@ -1,8 +1,11 @@
 //! Synthetic AMD PSP Output Block (APOB) builder.
 //!
 //! ABL populates the APOB in DRAM at BIOS directory entry `0x61`'s destination
-//! before releasing x86. PEI modules (such as `ApobPhxPei` and fabric/memory
-//! PEIMs) read the system memory map and topology entries from it.
+//! before releasing x86. PEI modules (`ApobPhxPei`, `ApobRsPei`, `ApobBrhPei`,
+//! and fabric/memory PEIMs) read the system memory map, CCX topology, and root
+//! bridge order from it.
+
+use crate::smn::AmdSoc;
 
 const APOB_SIGNATURE: &[u8; 4] = b"APOB";
 const APOB_VERSION: u32 = 0x0018;
@@ -14,8 +17,12 @@ pub const GROUP_CCX: u32 = 3;
 pub const GROUP_GENERAL: u32 = 7;
 pub const GROUP_SMBIOS: u32 = 8;
 pub const GROUP_FABRIC: u32 = 9;
+pub const GROUP_APCB: u32 = 10;
 
 pub const TYPE_SYS_MEM_MAP: u32 = 9;
+pub const TYPE_SYS_NPS_INFO: u32 = 0x13;
+pub const TYPE_SYS_RB_ORDER_INFO: u32 = 0x2c;
+pub const TYPE_APCB_UPDATES: u32 = 120;
 
 /// Memory hole types in APOB Group 9 / Type 9 (`MEMORY_HOLE_TYPES`).
 #[repr(u32)]
@@ -37,14 +44,24 @@ pub struct MemoryHole {
 }
 
 /// Builds a minimal valid APOB image with a Group 9 / Type 9 system memory map
-/// and 1 CPU core.
+/// and 1 CPU core (Phoenix layout).
 pub fn build_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
-    build_apob_with_cores(top_of_system_memory, holes, 1)
+    build_apob_for_soc(AmdSoc::Phoenix, top_of_system_memory, holes, 1)
 }
 
 /// Builds a minimal valid APOB image with a Group 9 / Type 9 system memory map
-/// and `cores` logical cores (1..=8, 1 thread per core) in CCD 0 / Complex 0.
+/// and `cores` logical cores (Phoenix layout).
 pub fn build_apob_with_cores(
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+) -> Vec<u8> {
+    build_apob_for_soc(AmdSoc::Phoenix, top_of_system_memory, holes, cores)
+}
+
+/// Builds a SoC-specific APOB image (`Phoenix`, `Siena`/`Genoa` RS, or `Turin` BRH).
+pub fn build_apob_for_soc(
+    soc: AmdSoc,
     top_of_system_memory: u64,
     holes: &[MemoryHole],
     cores: usize,
@@ -57,7 +74,6 @@ pub fn build_apob_with_cores(
     out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
 
     // Entry: Group 9 (FABRIC), Type 9 (SYS_MEM_MAP), Instance 0.
-    // Layout (Phoenix / openSIL):
     //   +0x00..+0x30: APOB_TYPE_HEADER (group, type, instance, size, 32-byte HMAC)
     //   +0x30: TopOfSystemMemory (u64)
     //   +0x38: NumberOfHoles (u32)
@@ -80,27 +96,134 @@ pub fn build_apob_with_cores(
         out.extend_from_slice(&0u32.to_le_bytes());
     }
 
-    // Entry: Group 3 (CCX), Type 3, Instance 0: the CCD logical-to-physical
-    // map of the Phoenix die (openSIL
-    // `APOB_CCD_LOGICAL_TO_PHYSICAL_MAP_TYPE_STRUCT_PHX`): eight CCD slots of
-    // { id, one complex { id, eight cores { id, thread present[2] } } },
-    // 0xff where absent.
-    let mut map = vec![0xffu8; 8 * (1 + 1 + 8 * 3)];
+    // Entry: Group 3 (CCX), Type 3, Instance 0: CCD logical-to-physical map.
     let core_count = cores.clamp(1, 8);
-    map[0] = 0; // CCD 0
-    map[1] = 0; // Complex 0
-    for core in 0..core_count {
-        let off = 2 + core * 3;
-        map[off] = core as u8;
-        map[off + 1] = 1; // Thread 0 present
-        map[off + 2] = 0; // Thread 1 absent (no SMT)
-    }
+    let map = match soc {
+        // Phoenix: 8 CCD slots × (1 CCD id + 1 complex × (1 id + 8 cores × 3)) = 8 × 0x1a.
+        AmdSoc::Phoenix => {
+            let mut map = vec![0xffu8; 8 * (1 + 1 + 8 * 3)];
+            map[0] = 0; // CCD 0
+            map[1] = 0; // Complex 0
+            for core in 0..core_count {
+                let off = 2 + core * 3;
+                map[off] = core as u8;
+                map[off + 1] = 1; // Thread 0 present
+                map[off + 2] = 0; // Thread 1 absent (no SMT)
+            }
+            map
+        }
+        // RS (Siena/Genoa): 12 CCD slots × 0x33 bytes (1 CCD id + 2 complexes × (1 id + 8 cores × 3)).
+        AmdSoc::Siena | AmdSoc::Genoa => {
+            let mut map = vec![0xffu8; 12 * 0x33];
+            map[0] = 0; // CCD 0
+            map[1] = 0; // Complex 0
+            for core in 0..core_count {
+                let off = 2 + core * 3;
+                map[off] = core as u8;
+                map[off + 1] = 1; // Thread 0 present
+                map[off + 2] = 0; // Thread 1 absent
+            }
+            map
+        }
+        // BRH (Turin): 16 CCD slots × 0x32 bytes (1 CCD id + 1 complex × (1 id + 16 cores × 3)).
+        AmdSoc::Turin => {
+            let mut map = vec![0xffu8; 16 * 0x32];
+            map[0] = 0; // CCD 0
+            map[1] = 0; // Complex 0
+            for core in 0..core_count {
+                let off = 2 + core * 3;
+                map[off] = core as u8;
+                map[off + 1] = 1; // Thread 0 present
+                map[off + 2] = 0; // Thread 1 absent
+            }
+            map
+        }
+    };
     push_entry(&mut out, GROUP_CCX, 3, 0, &map);
+
+    // Entry: Group 9 (FABRIC), Type 0x13 (APOB_SYS_NPS_INFO_TYPE), Instance 0 (NPS1).
+    if soc != AmdSoc::Phoenix {
+        let mut nps = vec![0u8; 0x20];
+        nps[0] = 1; // RequestedNps = NPS1
+        nps[1] = 1; // ActualNps = NPS1
+        nps[2] = 1; // MaxAllowableNps = NPS1
+        push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_NPS_INFO, 0, &nps);
+    }
+
+    // Entry: Group 9 (FABRIC), Type 0x2c (APOB_SYS_RB_ORDER_INFO_TYPE), Instance 0 (Turin BRH).
+    // Layout: +0x00 u32 rb_count, +0x04 u32 reserved, +0x08 u8 order[16].
+    // Turin programs 512 buses (2 segments) in MMIO_CONF_BASE; reporting all 8 IOSes
+    // (starting with PRIMARY_IOS = 4) gives each root bridge 64 buses within one segment.
+    if soc == AmdSoc::Turin {
+        let mut rb_order = vec![0u8; 0x20];
+        rb_order[0..4].copy_from_slice(&8u32.to_le_bytes());
+        rb_order[8..16].copy_from_slice(&[4, 0, 1, 2, 3, 5, 6, 7]);
+        push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_RB_ORDER_INFO, 0, &rb_order);
+    }
+
     // Entry: Group 1 (MEMORY), Type 0x10 (APOB_MEM_GENERAL_CONFIGURATION_INFO_TYPE), Instance 0.
-    // Queried by ApobPhxDxe / AmdMemRestoreDxeV2 (ApcbRecoveryFlag +0xf5, ApcbInstance +0x30, etc.).
+    // Queried by ApobPhxDxe / ApobRsPei / ApobBrhPei / AmdMemRestoreDxeV2.
     push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
     // Entry: Group 7 (GENERAL), Type 1 (APOB_GEN_CONFIGURATION_INFO_TYPE), Instance 0.
     push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
+    // Entry: Group 7 (GENERAL), Type 0x1a (APOB_GEN_CONFIG_DATA_TYPE / ActDb), Instance 0.
+    // Required by AmdSocSp5RsPei (AgesaInitCfgDb) to initialize the "ACDB" heap buffer
+    // before FchSongshanPei/AmdNbioPei/AmdPspPeiV2Rs query ActDb entries.
+    if soc != AmdSoc::Phoenix {
+        // Payload layout (relative to +0x30):
+        //   +0x00: Version (u32 = 1)
+        //   +0x04: U8TableOffset (u32 = 0x10)
+        //   +0x08: U16TableOffset (u32 = 0x20)
+        //   +0x0c: U32TableOffset (u32 = 0x30)
+        // Each sub-table header (0x10 bytes): { ver: u16=1, type: u16=(1|2|3), size: u32=0x10, count: u32=0, rsvd: u32=0 }
+        let mut actdb = vec![0u8; 0x40];
+        actdb[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
+        actdb[0x04..0x08].copy_from_slice(&0x10u32.to_le_bytes());
+        actdb[0x08..0x0c].copy_from_slice(&0x20u32.to_le_bytes());
+        actdb[0x0c..0x10].copy_from_slice(&0x30u32.to_le_bytes());
+        for (i, kind) in [(0x10usize, 1u16), (0x20, 2), (0x30, 3)] {
+            actdb[i..i + 2].copy_from_slice(&1u16.to_le_bytes());
+            actdb[i + 2..i + 4].copy_from_slice(&kind.to_le_bytes());
+            actdb[i + 4..i + 8].copy_from_slice(&0x10u32.to_le_bytes());
+        }
+        push_entry(&mut out, GROUP_GENERAL, 0x1a, 0, &actdb);
+    }
+
+    // Entry: Group 10 (APCB), Type 120 (APOB_APCB_UPDATES_STRUCT_TYPE), Instance 0 (Turin BRH).
+    // Queried by openSIL/AGESA SmuGetOpnCorePresenceExBrh for CCD presence/down/SMT/core-disable fuses.
+    if soc == AmdSoc::Turin {
+        let ccd0_dis = 0xffu32 & !((1u32 << cores.min(8)) - 1);
+        let items: [(u32, u32); 19] = [
+            (0x2690_210c, 0x0000_0001), // CcdPresentFuse1 (CCD 0 present)
+            (0x6bf6_4bcd, 0x0000_0000), // CcdDownFuse (none down)
+            (0xe56d_9dfd, 0x0000_0000), // CoreFuse / SMT disable
+            (0x25bc_2451, ccd0_dis),    // Mp5CoreDisableList[0]
+            (0x43af_61e4, 0x0000_00ff),
+            (0x9205_ec2c, 0x0000_00ff),
+            (0xa810_a5ec, 0x0000_00ff),
+            (0x5d41_6f23, 0x0000_00ff),
+            (0x9f73_b7b7, 0x0000_00ff),
+            (0x9593_40b7, 0x0000_00ff),
+            (0xb1dd_628a, 0x0000_00ff),
+            (0xd21f_5de9, 0x0000_00ff),
+            (0x2188_b4ff, 0x0000_00ff),
+            (0x2564_fa4c, 0x0000_00ff),
+            (0x2ff3_7bcd, 0x0000_00ff),
+            (0xcf8f_3723, 0x0000_00ff),
+            (0x21d9_aece, 0x0000_00ff),
+            (0x7963_fac0, 0x0000_00ff),
+            (0xd926_5ef2, 0x0000_00ff),
+        ];
+        // Layout: u32 NumItems, [u8; 4] Reserved, [APCB_ITEM32; 32] Item
+        let mut apcb = vec![0u8; 8 + 32 * 8];
+        apcb[0..4].copy_from_slice(&(items.len() as u32).to_le_bytes());
+        for (i, (token, value)) in items.into_iter().enumerate() {
+            let off = 8 + i * 8;
+            apcb[off..off + 4].copy_from_slice(&token.to_le_bytes());
+            apcb[off + 4..off + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        push_entry(&mut out, GROUP_APCB, TYPE_APCB_UPDATES, 0, &apcb);
+    }
 
     let total_size = out.len() as u32;
     out[8..12].copy_from_slice(&total_size.to_le_bytes());

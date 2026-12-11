@@ -2168,6 +2168,9 @@ mod tests {
             bios_dir_off: 0,
             rom_page,
             efs_off: 0x2_0000,
+            flash_window_base: 0,
+            efs_gen_word: 0,
+            active_slot_range: None,
         }
     }
 
