@@ -365,7 +365,7 @@ impl Cpu {
             | M::Prefetchnta
             | M::Prefetchw
             | M::Clflushopt => {}
-            M::Ud2 => return Err(Fault::InvalidOpcode.into()),
+            M::Ud1 | M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // A non-temporal store is a store: there is no cache to bypass.
             M::Movnti => {
@@ -1315,17 +1315,44 @@ impl Cpu {
             }
             M::Cmpxchg8b => {
                 let (segment, offset) = self.effective_address(instr)?;
-                let addr = self.linear(segment, offset);
-                let dest = env.mem_read(addr, Width::B8);
+                let vaddr = self.linear(segment, offset);
+                let dest = self.read_linear(env, vaddr, Width::B8)?;
                 let expected = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
-                if dest == expected {
-                    let new = self.reg(gpr::CX, Width::B4) << 32 | self.reg(gpr::BX, Width::B4);
-                    env.mem_write(addr, Width::B8, new);
+                let eq = dest == expected;
+                let value = if eq {
+                    self.reg(gpr::CX, Width::B4) << 32 | self.reg(gpr::BX, Width::B4)
                 } else {
+                    dest
+                };
+                // Hardware checks write permission on the full operand (and writes back dest on mismatch).
+                self.write_linear(env, vaddr, Width::B8, value)?;
+                if !eq {
                     self.set_reg(gpr::AX, Width::B4, dest);
                     self.set_reg(gpr::DX, Width::B4, dest >> 32);
                 }
-                self.set_flag(ZF, dest == expected);
+                self.set_flag(ZF, eq);
+            }
+            M::Cmpxchg16b => {
+                let (segment, offset) = self.effective_address(instr)?;
+                let vaddr = self.linear(segment, offset);
+                if vaddr & 0xF != 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let paddr_lo = self.translate(env, vaddr, true, false)?;
+                let paddr_hi = self.translate(env, vaddr.wrapping_add(8), true, false)?;
+                let dest_lo = env.mem_read(paddr_lo, Width::B8);
+                let dest_hi = env.mem_read(paddr_hi, Width::B8);
+                let exp_lo = self.gpr[gpr::AX];
+                let exp_hi = self.gpr[gpr::DX];
+                let eq = dest_lo == exp_lo && dest_hi == exp_hi;
+                if eq {
+                    env.mem_write(paddr_lo, Width::B8, self.gpr[gpr::BX]);
+                    env.mem_write(paddr_hi, Width::B8, self.gpr[gpr::CX]);
+                } else {
+                    self.gpr[gpr::AX] = dest_lo;
+                    self.gpr[gpr::DX] = dest_hi;
+                }
+                self.set_flag(ZF, eq);
             }
             M::Daa | M::Das => {
                 let al = self.gpr[gpr::AX] as u8;
