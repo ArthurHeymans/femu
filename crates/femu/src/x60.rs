@@ -64,6 +64,39 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     chipset
 }
 
+/// The two SO-DIMM sockets are on separate channels. SPD byte 31 encodes
+/// rank density starting at 128 MiB at bit 5 and wrapping at bit 7.
+pub fn configure_memory(
+    chipset: &mut I945Ich7,
+    spds: &[(u8, Vec<u8>)],
+    preamble: u8,
+) -> Result<(), String> {
+    use femu_intel::i945::Ddr2Channel;
+    chipset.mchbar.channels = [None; 2];
+    for (addr, spd) in spds {
+        let slot = match addr {
+            0x50 => 0,
+            0x51 => 1,
+            _ => continue,
+        };
+        if spd.len() < 32 || spd[2] != 8 || !spd[31].is_power_of_two() {
+            return Err(format!(
+                "SPD {addr:#x}: expected a single-density DDR2 module"
+            ));
+        }
+        let rank_mib = 128u64 << spd[31].rotate_left(3).trailing_zeros();
+        let ranks = u64::from(spd[5] & 7) + 1;
+        // Synthetic window, not a measured calibration. Moving the window
+        // should change the delays selected by firmware.
+        chipset.mchbar.channels[slot] = Some(Ddr2Channel {
+            bytes: (rank_mib * ranks) << 20,
+            preamble,
+            burst: preamble + 12,
+        });
+    }
+    Ok(())
+}
+
 /// ThinkWiki lists the AT97SC3203 for the X60 family. A firmware probe
 /// alone does not establish that the module is fitted and enabled.
 pub fn attach_tpm(chipset: &mut I945Ich7) {

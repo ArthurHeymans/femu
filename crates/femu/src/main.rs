@@ -60,6 +60,7 @@ options:
   --compare <file>         show differences against an earlier snapshot
   --expect-write <key=hex> stop at the first matching snapshot write
   --expect-serial <text>   stop successfully only when the console prints text
+  --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
@@ -113,6 +114,7 @@ struct Options {
     trace: Option<PathBuf>,
     no_trace: bool,
     x60_tpm: bool,
+    x60_preamble: Option<u8>,
     instructions: bool,
     routes: bool,
     /// SMBus address and contents of each SPD EEPROM.
@@ -237,6 +239,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut report = report::Report::default();
     let mut expect = None;
     let mut x60_tpm = false;
+    let mut x60_preamble = None;
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
@@ -318,6 +321,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--expect-serial" => expect = Some(value()?),
             "--x60-tpm" => x60_tpm = true,
+            "--x60-preamble" => {
+                x60_preamble = Some(
+                    value()?
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=51).contains(n))
+                        .ok_or("expected preamble in 1..=51")?,
+                )
+            }
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
@@ -404,8 +416,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if expect.is_some() && report.checkpoint.is_some() {
         return Err("choose one of --expect-write or --expect-serial".into());
     }
-    if x60_tpm && !matches!(board, Board::X60) {
-        return Err("--x60-tpm requires --machine x60".into());
+    if (x60_tpm || x60_preamble.is_some()) && !matches!(board, Board::X60) {
+        return Err("X60 options require --machine x60".into());
     }
     Ok(Options {
         report,
@@ -423,6 +435,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         trace,
         no_trace,
         x60_tpm,
+        x60_preamble,
         instructions,
         routes,
         spd,
@@ -442,6 +455,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
 
 fn run_machine<C>(
     mut chipset: C,
+    spds: Vec<(u8, Vec<u8>)>,
     cpu: CpuModel,
     clock: Clock,
     trace: Trace,
@@ -450,12 +464,8 @@ fn run_machine<C>(
 where
     C: Chipset + DerefMut<Target = IchSouthbridge>,
 {
-    for (address, file) in &options.spd {
-        let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        if contents.is_empty() {
-            return Err(format!("{}: empty SPD image", file.display()).into());
-        }
-        chipset.smbus.bus.attach(*address, Eeprom::new(contents));
+    for (address, contents) in spds {
+        chipset.smbus.bus.attach(address, Eeprom::new(contents));
     }
     if let Some(path) = &options.cmos {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -571,6 +581,14 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     if options.report.enabled() {
         trace.audit = Some(femu_pc::Audit::new(options.report.checkpoint.clone()));
     }
+    let mut spds = Vec::new();
+    for (address, file) in &options.spd {
+        let contents = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if contents.is_empty() {
+            return Err(format!("{}: empty SPD image", file.display()).into());
+        }
+        spds.push((*address, contents));
+    }
     match options.board {
         Board::X60 => {
             let mut chipset = x60::chipset(flash, clock.clone(), options.console.writer());
@@ -579,22 +597,31 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             }
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
+            } else {
+                x60::configure_memory(&mut chipset, &spds, options.x60_preamble.unwrap_or(8))?;
             }
-            run_machine(chipset, yonah::t2400(), clock, trace, options)
+            run_machine(chipset, spds, yonah::t2400(), clock, trace, options)
         }
         Board::X61 => {
             let mut chipset = x61::chipset(flash, clock.clone(), options.console.writer());
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(chipset, merom::t7300(), clock, trace, options)
+            run_machine(chipset, spds, merom::t7300(), clock, trace, options)
         }
         Board::X220 => {
             let mut chipset = x220::chipset(flash, clock.clone(), options.console.writer());
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(chipset, model_206ax::i5_2540m(), clock, trace, options)
+            run_machine(
+                chipset,
+                spds,
+                model_206ax::i5_2540m(),
+                clock,
+                trace,
+                options,
+            )
         }
         Board::K11 | Board::Fw16 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin => {
             if options.kernel.is_some()
