@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cxl;
 pub mod fabric;
 
 pub use fabric::{
