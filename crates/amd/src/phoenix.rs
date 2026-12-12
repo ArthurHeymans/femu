@@ -1310,7 +1310,9 @@ impl Device for FchAcpiMmio {
 /// out of reset; VW, OOB, and Flash channels start disabled until firmware
 /// enables them via `SET_CONFIGURATION`.
 struct EspiSlaveCfg {
-    /// General Capabilities (`0x0008`): Peripheral/VW/OOB/Flash supported, 66 MHz, Quad I/O.
+    /// General Capabilities (`0x0008`): channel, frequency and I/O support.
+    capabilities: u32,
+    /// Negotiated mode, reset independently of the slave's capabilities.
     general: u32,
     /// Channel 0 Peripheral (`0x0010`).
     peripheral: u32,
@@ -1325,7 +1327,8 @@ struct EspiSlaveCfg {
 impl Default for EspiSlaveCfg {
     fn default() -> Self {
         Self {
-            general: 0x0304_000f,
+            capabilities: 0x0304_000f,
+            general: 0,
             peripheral: 0x0000_0003,
             vw: 0x0000_3f00,
             oob: 0x0000_0000,
@@ -1335,9 +1338,11 @@ impl Default for EspiSlaveCfg {
 }
 
 impl EspiSlaveCfg {
+    const OPEN_DRAIN_SUPPORTED: u32 = 1 << 19;
+
     fn read(&self, reg: u16) -> u32 {
         match reg {
-            0x0008 => self.general,
+            0x0008 => self.capabilities | self.general,
             0x0010 => self.peripheral,
             0x0020 => self.vw,
             0x0030 => self.oob,
@@ -1352,7 +1357,12 @@ impl EspiSlaveCfg {
             value |= 1 << 1;
         }
         match reg {
-            0x0008 => self.general = value,
+            0x0008 => {
+                // Keep the advertised channel, frequency, ALERT# and I/O
+                // capabilities independent of the host's selections.
+                self.general = value & !0x030f_000f;
+                value = self.read(reg);
+            }
             0x0010 => self.peripheral = value,
             0x0020 => self.vw = value,
             0x0030 => self.oob = value,
@@ -1403,7 +1413,10 @@ impl FchEspiMmio {
             }
             // IN_BAND_RESET
             0x02 => {
-                self.slave_cfg = EspiSlaveCfg::default();
+                self.slave_cfg = EspiSlaveCfg {
+                    capabilities: self.slave_cfg.capabilities,
+                    ..EspiSlaveCfg::default()
+                };
                 self.trace_events.push("eSPI IN_BAND_RESET".into());
             }
             0x04 => self.trace_events.push(format!(
@@ -1430,6 +1443,25 @@ impl FchEspiMmio {
         let sts = self.regs.read(0x70, Width::B4);
         self.regs.write(0x70, Width::B4, sts | (1 << 28));
     }
+}
+
+#[test]
+fn espi_open_drain_capability_survives_configuration_and_reset() {
+    let mut espi = FchEspiMmio::default();
+    let get = (8 << 16) | 9;
+    let set = (8 << 16) | 8;
+    espi.write(4, Width::B4, 1 << 19);
+    espi.write(0, Width::B4, set);
+    espi.write(0, Width::B4, get);
+    assert_eq!(espi.read(4, Width::B4) & (1 << 19), 0);
+    espi.slave_cfg.capabilities |= EspiSlaveCfg::OPEN_DRAIN_SUPPORTED;
+    espi.write(4, Width::B4, 1 << 23);
+    espi.write(0, Width::B4, set);
+    espi.write(0, Width::B4, get);
+    assert_eq!(espi.read(4, Width::B4) & 0x88_0000, 0x88_0000);
+    espi.write(0, Width::B4, 0x0a);
+    espi.write(0, Width::B4, get);
+    assert_eq!(espi.read(4, Width::B4) & 0x88_0000, 0x08_0000);
 }
 
 impl Device for FchEspiMmio {
@@ -2100,6 +2132,11 @@ impl Phoenix {
 
     fn nic_bus(&mut self) -> Option<u8> {
         self.bridge_sec_bus(self.nic_bridge)
+    }
+
+    /// The board's eSPI slave supports open-drain ALERT# signaling.
+    pub fn enable_espi_open_drain_support(&mut self) {
+        self.espi_mmio.slave_cfg.capabilities |= EspiSlaveCfg::OPEN_DRAIN_SUPPORTED;
     }
 
     /// Sets the default FCH ACPI PM1/PM_TMR I/O base (`PMIO +0x360/+0x362/+0x364`).
