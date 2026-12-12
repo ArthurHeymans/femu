@@ -132,6 +132,8 @@ pub struct IntelSpiConfig {
     pub ich9_upper: Option<(u16, u8)>,
     /// Initial `PR0..PR4` protected ranges.
     pub protected_ranges: [ProtectedRange; 5],
+    /// Host read and write grants for descriptor regions 0 through 4.
+    pub frap: u32,
     /// Deterministic virtual-clock delay before `SCIP` clears and `FDONE` sets (nanoseconds).
     pub cycle_delay_ns: u64,
     /// Record a violation when a write/erase is attempted against a protected range.
@@ -153,6 +155,7 @@ impl IntelSpiConfig {
             sseq_lockdn: true,
             ich9_berase: 1,
             ich9_upper: None,
+            frap: 0x0b0b,
             protected_ranges: [ProtectedRange::default(); 5],
             cycle_delay_ns: 2_000,
             strict_protected_violation: false,
@@ -183,6 +186,7 @@ impl IntelSpiConfig {
             ble_reverts_bwe: false,
             flockdn: false,
             sseq_lockdn: false,
+            frap: 0x0b0b,
             ich9_berase: 1, // 4 KiB
             ich9_upper: None,
             protected_ranges: [ProtectedRange::default(); 5],
@@ -197,6 +201,8 @@ impl IntelSpiConfig {
 /// Statistics and observability counters for [`IntelSpiController`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IntelSpiStats {
+    /// Hardware cycles started, including failed attempts.
+    pub hw_cycles: u64,
     pub hw_reads: u64,
     pub hw_writes: u64,
     pub hw_erases_4k: u64,
@@ -237,7 +243,7 @@ struct IntelSpiState {
     faddr: u32,
     dlock: u32,
     fdata: [u8; 64],
-    frap: u32,
+    fail_at: Option<u64>,
     freg: [u32; 5],
     pr: [u32; 6], // PR0..PR4 (+ GPR0 at index 5 on PCH100+)
     ssfs: u8,
@@ -331,7 +337,7 @@ impl IntelSpiState {
             faddr: 0,
             dlock,
             fdata: [0; 64],
-            frap: 0x0000_0b0b,
+            fail_at: None,
             freg,
             pr,
             ssfs: 0,
@@ -397,7 +403,23 @@ impl IntelSpiState {
         }
     }
 
+    fn denied_by_descriptor(&self, addr: u32, len: u32, shift: usize) -> bool {
+        self.hsfs & (1 << 14) != 0
+            && self.freg.iter().enumerate().any(|(i, &reg)| {
+                let base = (reg & 0x7fff) << 12;
+                let limit = ((reg >> 16 & 0x7fff) << 12) | 0xfff;
+                self.config.frap & (1 << (i + shift)) == 0
+                    && base <= limit
+                    && addr <= limit
+                    && addr.saturating_add(len) > base
+            })
+    }
+
     fn check_write_allowed(&mut self, addr: u32, len: u32) -> Result<(), (bool, bool)> {
+        if self.denied_by_descriptor(addr, len, 8) {
+            self.stats.blocked_writes += 1;
+            return Err((true, true));
+        }
         // 1. Check Protected Ranges (PR0..PR4 / FPR0..FPR4 + GPR0)
         for (idx, &raw) in self.pr.iter().enumerate() {
             let pr = ProtectedRange::decode(raw);
@@ -444,6 +466,10 @@ impl IntelSpiState {
     }
 
     fn check_read_allowed(&mut self, addr: u32, len: u32) -> Result<(), (bool, bool)> {
+        if self.denied_by_descriptor(addr, len, 0) {
+            self.stats.blocked_reads += 1;
+            return Err((true, true));
+        }
         for (idx, &raw) in self.pr.iter().enumerate() {
             let pr = ProtectedRange::decode(raw);
             if pr.read_protect && pr.overlaps(addr, len) {
@@ -530,6 +556,13 @@ impl IntelSpiState {
         let mut fcerr = false;
         let mut ael = false;
         let mut read_data = None;
+
+        self.stats.hw_cycles += 1;
+        if self.fail_at == Some(self.stats.hw_cycles) {
+            self.fail_at = None;
+            self.schedule_cycle(CycleKind::Hw, true, false, None);
+            return;
+        }
 
         match fcycle {
             // Read
@@ -819,7 +852,7 @@ impl IntelSpiState {
             0x08..=0x0b => (self.faddr >> ((offset - 0x08) * 8)) as u8,
             0x0c..=0x0f if pch100 => (self.dlock >> ((offset - 0x0c) * 8)) as u8,
             0x10..=0x4f => self.fdata[offset - 0x10],
-            0x50..=0x53 => (self.frap >> ((offset - 0x50) * 8)) as u8,
+            0x50..=0x53 => (self.config.frap >> ((offset - 0x50) * 8)) as u8,
             0x54..=0x67 => {
                 let idx = (offset - 0x54) / 4;
                 let shift = ((offset - 0x54) % 4) * 8;
@@ -994,6 +1027,20 @@ impl IntelSpiController {
 
     pub fn personality(&self) -> IntelSpiPersonality {
         self.state.borrow().config.personality
+    }
+
+    /// Complete one hardware cycle with FCERR before it touches the flash.
+    /// Zero skips no cycles, so the very next cycle fails.
+    pub fn fail_hw_cycle_after(&self, skip: u64) {
+        let mut state = self.state.borrow_mut();
+        state.fail_at = Some(
+            state
+                .stats
+                .hw_cycles
+                .checked_add(skip)
+                .and_then(|n| n.checked_add(1))
+                .expect("cycle index overflow"),
+        );
     }
 
     pub fn stats(&self) -> IntelSpiStats {
