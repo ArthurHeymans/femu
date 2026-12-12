@@ -30,6 +30,23 @@ mod tests {
     use femu_pci::Bdf;
 
     #[test]
+    fn descriptor_window_follows_the_chipset() {
+        let flash = NorFlash::new_erased(16 << 20, NorFlashConfig::w25q128jv());
+        write_intel_ifd(&flash, 0x1000, 0xff_ffff);
+        for (config, control) in [
+            (IntelSpiConfig::ich9(), 0xb0),
+            (IntelSpiConfig::pch100_visible(), 0xb4),
+            (IntelSpiConfig::pch100_hidden(), 0xb4),
+            (IntelSpiConfig::pch300_hidden(), 0xb4),
+        ] {
+            let mut spi = IntelSpiController::new(config, flash.clone(), Clock::new());
+            assert_eq!(spi.read(control + 4, Width::B4), u64::from(IFD_SIGNATURE));
+            spi.write(control, Width::B4, 1 << 12);
+            assert_eq!(spi.read(control + 4, Width::B4), 5); // FLCOMP: 16 MiB
+        }
+    }
+
+    #[test]
     fn intel_pch100_hidden_d31_f5_and_bios_cntl_enforcement() {
         let clock = Clock::new();
         let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());

@@ -47,6 +47,11 @@ impl IntelSpiPersonality {
         !matches!(self, Self::Ich9)
     }
 
+    // Sunrise Point inserts a register before the descriptor window.
+    fn fdoc(self) -> usize {
+        if self.is_pch100() { 0xb4 } else { 0xb0 }
+    }
+
     pub fn is_hidden_spi(self) -> bool {
         matches!(self, Self::Pch100Hidden | Self::Pch300Hidden)
     }
@@ -788,6 +793,7 @@ impl IntelSpiState {
     }
 
     fn read_mmio_byte(&mut self, offset: usize) -> u8 {
+        let fdoc = self.config.personality.fdoc();
         self.poll_pending();
         let pch100 = self.config.personality.is_pch100();
         let pr_base = if pch100 { 0x84 } else { 0x74 };
@@ -827,8 +833,10 @@ impl IntelSpiState {
                 (self.optype >> ((o - optype_base) * 8)) as u8
             }
             o if (opmenu_base..opmenu_base + 8).contains(&o) => self.opmenu[o - opmenu_base],
-            0xb0..=0xb3 => (self.fdoc >> ((offset - 0xb0) * 8)) as u8,
-            0xb4..=0xb7 => (self.read_fdod() >> ((offset - 0xb4) * 8)) as u8,
+            o if (fdoc..fdoc + 4).contains(&o) => (self.fdoc >> ((o - fdoc) * 8)) as u8,
+            o if (fdoc + 4..fdoc + 8).contains(&o) => {
+                (self.read_fdod() >> ((o - fdoc - 4) * 8)) as u8
+            }
             0xc4..=0xc7 => (self.lvscc >> ((offset - 0xc4) * 8)) as u8,
             0xc8..=0xcb => (self.uvscc >> ((offset - 0xc8) * 8)) as u8,
             _ => 0,
@@ -836,6 +844,7 @@ impl IntelSpiState {
     }
 
     fn write_mmio(&mut self, offset: usize, width: Width, value: u64) {
+        let fdoc = self.config.personality.fdoc();
         self.poll_pending();
         let pch100 = self.config.personality.is_pch100();
         let pr_base = if pch100 { 0x84 } else { 0x74 };
@@ -922,8 +931,8 @@ impl IntelSpiState {
                         self.opmenu[o - opmenu_base] = b;
                     }
                 }
-                0xb0..=0xb3 => {
-                    let shift = (off - 0xb0) * 8;
+                o if (fdoc..fdoc + 4).contains(&o) => {
+                    let shift = (off - fdoc) * 8;
                     self.fdoc = (self.fdoc & !(0xff << shift)) | (u32::from(b) << shift);
                 }
                 _ => {}
