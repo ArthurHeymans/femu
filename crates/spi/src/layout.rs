@@ -38,9 +38,11 @@ pub fn write_intel_ifd(flash: &NorFlash, bios_base: u32, bios_limit: u32) {
     let freg0: u32 = 0x0000_0000;
     // FREG1 (BIOS): base..limit (4 KiB pages)
     let freg1: u32 = (bios_base >> 12) | ((bios_limit >> 12) << 16);
-    // FREG2..4: unused (base > limit)
-    let unused: u32 = 0x0000_7fff;
-    let fregs = [freg0, freg1, unused, unused, unused];
+    // Modern readers ignore NR and inspect up to 16 entries. Erased bytes
+    // would describe a live region at the last page of the address space.
+    let mut fregs = [0x0000_7fffu32; 16];
+    fregs[0] = freg0;
+    fregs[1] = freg1;
     for (i, reg) in fregs.iter().enumerate() {
         let off = 0x40 + i * 4;
         ifd[off..off + 4].copy_from_slice(&reg.to_le_bytes());
