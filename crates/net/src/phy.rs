@@ -245,7 +245,7 @@ impl IntelPhy {
         self.validate_addr(phy_addr, reg)?;
 
         match self.kind {
-            PhyGen::M88 => {
+            PhyGen::M88 | PhyGen::I210 | PhyGen::I350 => {
                 if reg == BM_PHY_PAGE_SELECT {
                     return Ok(self.page_addr1);
                 }
@@ -302,7 +302,7 @@ impl IntelPhy {
                     }
                 }
             }
-            PhyGen::Hv82577 | PhyGen::Hv82579 | PhyGen::I217 => {
+            PhyGen::Hv82577 | PhyGen::Hv82578 | PhyGen::Hv82579 | PhyGen::I217 => {
                 if phy_addr == 1 {
                     if reg == IGP_PHY_PAGE_SELECT {
                         return Ok(self.page_addr1 << 5);
@@ -345,7 +345,7 @@ impl IntelPhy {
         self.validate_addr(phy_addr, reg)?;
 
         match self.kind {
-            PhyGen::M88 => {
+            PhyGen::M88 | PhyGen::I210 | PhyGen::I350 => {
                 if reg == BM_PHY_PAGE_SELECT {
                     self.page_addr1 = val;
                     return Ok(());
@@ -390,7 +390,7 @@ impl IntelPhy {
                     }
                 }
             }
-            PhyGen::Hv82577 | PhyGen::Hv82579 | PhyGen::I217 => {
+            PhyGen::Hv82577 | PhyGen::Hv82578 | PhyGen::Hv82579 | PhyGen::I217 => {
                 if phy_addr == 1 {
                     if reg == IGP_PHY_PAGE_SELECT {
                         self.page_addr1 = val >> 5;
@@ -438,7 +438,7 @@ impl IntelPhy {
 
     fn validate_addr(&self, phy_addr: u8, reg: u8) -> Result<(), PhyError> {
         match self.kind {
-            PhyGen::M88 | PhyGen::Igp3 => {
+            PhyGen::M88 | PhyGen::I210 | PhyGen::I350 | PhyGen::Igp3 => {
                 if phy_addr == 1 {
                     Ok(())
                 } else {
@@ -467,7 +467,7 @@ impl IntelPhy {
                     Err(PhyError::WrongAddress)
                 }
             }
-            PhyGen::Hv82577 | PhyGen::Hv82579 | PhyGen::I217 => match phy_addr {
+            PhyGen::Hv82577 | PhyGen::Hv82578 | PhyGen::Hv82579 | PhyGen::I217 => match phy_addr {
                 1 | 2 => Ok(()),
                 _ => Err(PhyError::WrongAddress),
             },
@@ -505,7 +505,14 @@ impl IntelPhy {
             },
             MII_ESTATUS => 0x3000, // 1000BASE-T FD/HD capable
             M88_PHY_SPEC_STATUS
-                if matches!(self.kind, PhyGen::M88 | PhyGen::Bm | PhyGen::IntegratedBm) =>
+                if matches!(
+                    self.kind,
+                    PhyGen::M88
+                        | PhyGen::I210
+                        | PhyGen::Bm
+                        | PhyGen::IntegratedBm
+                        | PhyGen::Hv82578
+                ) =>
             {
                 if !self.link.is_up() {
                     return 0x0000;
@@ -531,7 +538,10 @@ impl IntelPhy {
                 speed | 0x2000 | 0x0400 // FD | link up
             }
             HV_M_STATUS
-                if matches!(self.kind, PhyGen::Hv82577 | PhyGen::Hv82579 | PhyGen::I217) =>
+                if matches!(
+                    self.kind,
+                    PhyGen::Hv82577 | PhyGen::Hv82579 | PhyGen::I217 | PhyGen::I350
+                ) =>
             {
                 if !self.link.is_up() {
                     return 0x0000;

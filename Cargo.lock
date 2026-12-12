@@ -118,6 +118,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-i40e"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-net",
+ "femu-pci",
+]
+
+[[package]]
 name = "femu-intel"
 version = "0.1.0"
 dependencies = [

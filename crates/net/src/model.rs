@@ -5,6 +5,9 @@
 pub enum PhyGen {
     /// M88E1111 / M88E1141 (82573L).
     M88,
+    I350,
+    I210,
+    Hv82578,
     /// Discrete 82574 BM PHY.
     Bm,
     /// ICH9 BM with page-zero MII on MDIO address 2.
@@ -23,6 +26,9 @@ impl PhyGen {
     pub const fn phy_id(self) -> (u16, u16) {
         match self {
             Self::M88 => (0x0141, 0x0CC0),
+            Self::I350 => (0x0154, 0x03b0),
+            Self::I210 => (0x0141, 0x0c00),
+            Self::Hv82578 => (0x004d, 0xd040),
             Self::Bm | Self::IntegratedBm => (0x0141, 0x0CB1),
             Self::Igp3 => (0x02A8, 0x0390),
             Self::Hv82577 => (0x0154, 0x0050),
@@ -37,6 +43,8 @@ impl PhyGen {
 pub enum NvmKind {
     /// Discrete SPI/Microwire EEPROM via EERD / EECD.
     Eerd,
+    /// Address loaded from internal NVM, no external EEPROM access.
+    Flashless,
     /// ICH8–LPT GbE flash controller in PCI BAR1 (4 KiB).
     FlashBar1,
     /// SPT+ GbE flash controller embedded at BAR0 offset 0xE000.
@@ -95,12 +103,18 @@ pub enum MeMode {
 /// Supported Intel GbE controller families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacFamily {
+    /// PCI 82540EM with the original 8254x EERD encoding.
+    Discrete82540Em,
     /// 82573L discrete PCIe GbE.
     Discrete82573L,
     /// 82574L discrete PCIe GbE.
     Discrete82574L,
     /// I210 discrete PCIe GbE (8086:1533, onboard on Tyan S8040).
     DiscreteI210,
+    DiscreteI210Flashless,
+    DiscreteI211,
+    DiscreteI350,
+    Discrete82576,
     /// ICH8 integrated GbE (82566MM/DM).
     Ich8,
     /// ICH9 integrated GbE (82567LM/LF).
@@ -112,7 +126,10 @@ pub enum MacFamily {
     /// 8-series LPT integrated GbE (I217-LM/V).
     Lpt,
     /// 100-series SPT+ integrated GbE (I219-LM/V).
-    Spt { ulp: UlpBoot, me: MeMode },
+    Spt {
+        ulp: UlpBoot,
+        me: MeMode,
+    },
 }
 
 /// Static hardware specification derived from [`MacFamily`].
@@ -135,6 +152,11 @@ pub struct MacSpec {
 impl MacFamily {
     pub const fn spec(self) -> MacSpec {
         match self {
+            Self::Discrete82540Em => MacSpec {
+                device_id: 0x100e,
+                revision: 2,
+                ..Self::Discrete82573L.spec()
+            },
             Self::Discrete82573L => MacSpec {
                 device_id: 0x109A,
                 revision: 0x00,
@@ -155,10 +177,28 @@ impl MacFamily {
                 uses_lan_init_done: false,
                 has_swflag: false,
             },
+            Self::Discrete82576 => MacSpec {
+                device_id: 0x10c9,
+                ..Self::Discrete82573L.spec()
+            },
+            Self::DiscreteI350 => MacSpec {
+                device_id: 0x1521,
+                phy: PhyGen::I350,
+                ..Self::DiscreteI210.spec()
+            },
+            Self::DiscreteI210Flashless => MacSpec {
+                device_id: 0x157b,
+                nvm: NvmKind::Flashless,
+                ..Self::DiscreteI210.spec()
+            },
+            Self::DiscreteI211 => MacSpec {
+                device_id: 0x1539,
+                ..Self::DiscreteI210Flashless.spec()
+            },
             Self::DiscreteI210 => MacSpec {
                 device_id: 0x1533,
                 revision: 0x03,
-                phy: PhyGen::M88,
+                phy: PhyGen::I210,
                 nvm: NvmKind::Eerd,
                 has_eecd: true,
                 has_fextnvm: false,
@@ -242,6 +282,17 @@ impl MacFamily {
         }
     }
 
+    pub const fn is_igb(self) -> bool {
+        matches!(
+            self,
+            Self::Discrete82576
+                | Self::DiscreteI350
+                | Self::DiscreteI210
+                | Self::DiscreteI210Flashless
+                | Self::DiscreteI211
+        )
+    }
+
     pub const fn is_spt(self) -> bool {
         matches!(self, Self::Spt { .. })
     }
@@ -291,6 +342,7 @@ impl IntelGbEConfig {
     /// the split MDIO map; the discrete 82574 uses address 1 for basic MII.
     pub const fn phy(&self) -> PhyGen {
         match (self.family, self.device_id) {
+            (MacFamily::Pch, 0x10ef | 0x10f0) => PhyGen::Hv82578,
             (MacFamily::Ich9, 0x10e5) => PhyGen::IntegratedBm,
             _ => self.family.spec().phy,
         }

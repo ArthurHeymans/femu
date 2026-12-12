@@ -1,0 +1,13 @@
+[package]
+name = "femu-i40e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+femu-bus.workspace = true
+femu-net.workspace = true
+femu-pci.workspace = true
+
+[lints]
+workspace = true

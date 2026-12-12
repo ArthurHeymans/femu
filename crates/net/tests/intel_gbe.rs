@@ -10,6 +10,50 @@ use femu_net::{
     UlpBoot,
 };
 
+#[test]
+fn pci_and_pcie_eerd_read_the_same_mac_with_distinct_commands() {
+    for (family, shift, done) in [
+        (MacFamily::Discrete82540Em, 8, 4),
+        (MacFamily::Discrete82573L, 2, 1),
+        (MacFamily::Discrete82574L, 2, 1),
+    ] {
+        let config = IntelGbEConfig::new(family).with_ral0_preloaded(false);
+        let mac = config.mac;
+        let mut nic = IntelGbE::new(config, Box::new(LoopbackWire::new()));
+        for (index, word) in mac.as_chunks::<2>().0.iter().enumerate() {
+            nic.write(0x14, Width::B4, 1 | (index as u64) << shift);
+            let response = nic.read(0x14, Width::B4);
+            assert_ne!(response & (1 << done), 0);
+            assert_eq!((response >> 16) as u16, u16::from_le_bytes(*word));
+        }
+    }
+}
+
+#[test]
+fn igb_queue_enable_gates_dma_and_rejects_bad_formats() {
+    let mut nic = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::DiscreteI211),
+        Box::new(LoopbackWire::new()),
+    );
+    nic.write(0x14, Width::B4, 1);
+    assert_eq!(nic.read(0x14, Width::B4) & 2, 0);
+    assert_eq!(nic.take_violations(), [NetViolation::NoEeprom]);
+    nic.write(0xc008, Width::B4, 128);
+    nic.write(0xc00c, Width::B4, 7 << 25);
+    nic.write(0xc028, Width::B4, 1 << 25);
+    assert_eq!(nic.read(0x2828, Width::B4) & (1 << 25), 0);
+    assert!(matches!(
+        nic.take_violations().as_slice(),
+        [NetViolation::UnsupportedRxFormat(_)]
+    ));
+    nic.write(0xe008, Width::B4, 128);
+    nic.write(0xe018, Width::B4, 1);
+    nic.write(0x400, Width::B4, 2);
+    nic.process(&mut Ram::new(4096));
+    assert_eq!(nic.read(0xe010, Width::B4), 0);
+    assert!(nic.take_violations().is_empty());
+}
+
 fn mdic_cmd(phy_addr: u8, reg: u8, write: bool, data: u16) -> u32 {
     let mut r = Reg::<u32, MDIC::Register>::new(0);
     r.write(
