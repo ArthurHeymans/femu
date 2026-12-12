@@ -314,17 +314,23 @@ struct IntelSpiState {
     violations: Vec<SpiViolation>,
 }
 
+/// The signature may be at zero or 0x10. Section bases are absolute in both formats.
+fn descriptor_header(flash: &NorFlash) -> Option<(usize, u32, u32)> {
+    [0, 0x10].into_iter().find_map(|offset| {
+        let bytes = flash.snapshot(offset, 12);
+        let word = |i| Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+        if word(0)? != IFD_SIGNATURE {
+            return None;
+        }
+        Some((offset, word(4)?, word(8)?))
+    })
+}
+
 impl IntelSpiState {
     fn new(config: IntelSpiConfig, flash: NorFlash, clock: Clock) -> Self {
         let mut freg = [0x0000_7fffu32; 5];
-        let mut fdv = false;
-        // Parse IFD if present at 0x10
-        let sig_bytes = flash.snapshot(0x10, 4);
-        if sig_bytes.len() == 4
-            && u32::from_le_bytes(sig_bytes.try_into().unwrap()) == IFD_SIGNATURE
-        {
-            fdv = true;
-            let flmap0 = u32::from_le_bytes(flash.snapshot(0x14, 4).try_into().unwrap());
+        let header = descriptor_header(&flash);
+        if let Some((_, flmap0, _)) = header {
             let frba = (((flmap0 >> 16) & 0xff) as usize) << 4;
             for (i, slot) in freg.iter_mut().enumerate() {
                 let bytes = flash.snapshot(frba + i * 4, 4);
@@ -339,7 +345,7 @@ impl IntelSpiState {
         }
 
         let mut hsfs: u16 = 0;
-        if fdv {
+        if header.is_some() {
             hsfs |= (1 << 14) | (1 << 13); // FDV | FDOPSS
         }
         if config.flockdn {
@@ -546,18 +552,13 @@ impl IntelSpiState {
     }
 
     fn read_fdod(&self) -> u32 {
-        let sig_bytes = self.flash.snapshot(0x10, 4);
-        if sig_bytes.len() != 4
-            || u32::from_le_bytes(sig_bytes.try_into().unwrap()) != IFD_SIGNATURE
-        {
-            return 0xffff_ffff;
-        }
-        let flmap0 = u32::from_le_bytes(self.flash.snapshot(0x14, 4).try_into().unwrap());
-        let flmap1 = u32::from_le_bytes(self.flash.snapshot(0x18, 4).try_into().unwrap());
+        let Some((offset, flmap0, flmap1)) = descriptor_header(&self.flash) else {
+            return u32::MAX;
+        };
         let section = (self.fdoc >> 12) & 0x7;
         let index = ((self.fdoc >> 2) & 0x3ff) as usize;
         let base = match section {
-            0 => 0x10usize,
+            0 => offset,
             1 => ((flmap0 & 0xff) as usize) << 4,
             2 => (((flmap0 >> 16) & 0xff) as usize) << 4,
             3 => ((flmap1 & 0xff) as usize) << 4,
