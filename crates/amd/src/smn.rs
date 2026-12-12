@@ -202,6 +202,8 @@ pub fn smu_msg_name_for(soc: AmdSoc, msg: u32) -> &'static str {
             0x0d => "GetNameString",
             0x10 => "TransferBiosIfTableToSmu",
             0x13 => "UsbConfigUpdate",
+            // Songshan and Kunlun both pass the FCH reset policy in arg0.
+            0x3b => "SetResetCpuOnSyncFlood",
             0x41 if soc == AmdSoc::Turin => "EnableHsmpInterrupts",
             0x42 => "SetSyncFloodToApml",
             _ if soc != AmdSoc::Turin => match msg {
@@ -220,7 +222,6 @@ pub fn smu_msg_name_for(soc: AmdSoc, msg: u32) -> &'static str {
                 0x37 => "FllBootTimeCalibration",
                 0x39 => "GetCPPCNominalFrequency",
                 0x3a => "GetCPPCLowestFrequency",
-                0x3b => "SetResetCpuOnSyncFlood",
                 _ => "Unknown",
             },
             _ => "Unknown",
