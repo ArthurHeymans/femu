@@ -22,6 +22,7 @@ const BAR2_IO_LEN: u16 = 32;
 const BAR2_IO_OFFSET: u64 = BAR0_LEN;
 const NUM_RAR: usize = 15;
 const NUM_MTA: usize = 128;
+const QUEUE_ENABLE: u32 = 1 << 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwFlagOwner {
@@ -123,6 +124,7 @@ pub struct IntelGbE {
     mta: [u32; NUM_MTA],
 
     // Subsystems
+    blocked_queue: Option<Engine>,
     rx_ring: Ring,
     tx_ring: Ring,
     tx_asm: TxAssembler,
@@ -226,6 +228,7 @@ impl IntelGbE {
             ral: [0; NUM_RAR],
             rah: [0; NUM_RAR],
             mta: [0; NUM_MTA],
+            blocked_queue: None,
             rx_ring: Ring::new(Engine::Rx),
             tx_ring: Ring::new(Engine::Tx),
             tx_asm: TxAssembler::default(),
@@ -277,6 +280,33 @@ impl IntelGbE {
         self
     }
 
+    /// Simulate an igb queue that never acknowledges an enable request.
+    pub fn with_stalled_queue(mut self, engine: Engine) -> Self {
+        assert!(self.family.is_igb());
+        self.blocked_queue = Some(engine);
+        self
+    }
+
+    fn write_queue(&mut self, engine: Engine, offset: u64, mut val: u32) {
+        let ring = match engine {
+            Engine::Rx => &mut self.rx_ring,
+            Engine::Tx => &mut self.tx_ring,
+        };
+        if self.family.is_igb() && offset == 0x28 && val & QUEUE_ENABLE != 0 {
+            if self.blocked_queue == Some(engine) {
+                val &= !QUEUE_ENABLE;
+            } else if let Err(issue) = ring.validate() {
+                self.violations.push(issue);
+                val &= !QUEUE_ENABLE;
+            } else if engine == Engine::Rx && !matches!((ring.srrctl >> 25) & 7, 0 | 1) {
+                self.violations
+                    .push(NetViolation::UnsupportedRxFormat(ring.srrctl));
+                val &= !QUEUE_ENABLE;
+            }
+        }
+        ring.write_reg(offset, val);
+    }
+
     pub fn with_irq_line(mut self, line: Line) -> Self {
         self.irq_line = Some(line);
         self
@@ -316,6 +346,9 @@ impl IntelGbE {
         }
         if self.tctl.is_set(TCTL::EN) {
             issues.push("TCTL.EN still set");
+        }
+        if self.family.is_igb() && (self.rx_ring.dctl | self.tx_ring.dctl) & QUEUE_ENABLE != 0 {
+            issues.push("igb queue still enabled");
         }
         if self.ims != 0 {
             issues.push("IMS non-zero");
@@ -644,7 +677,9 @@ impl IntelGbE {
             return;
         }
 
-        if self.tctl.is_set(TCTL::EN) {
+        if self.tctl.is_set(TCTL::EN)
+            && (!self.family.is_igb() || self.tx_ring.dctl & QUEUE_ENABLE != 0)
+        {
             let head = self.tx_ring.dh;
             let pad = self.tctl.is_set(TCTL::PSP);
             let res = self.tx_asm.process(
@@ -676,7 +711,10 @@ impl IntelGbE {
             }
         }
 
-        if self.rctl.is_set(RCTL::EN) && self.phy.link().is_up() {
+        if self.rctl.is_set(RCTL::EN)
+            && self.phy.link().is_up()
+            && (!self.family.is_igb() || self.rx_ring.dctl & QUEUE_ENABLE != 0)
+        {
             while let Some(frame) = self.wire.poll_rx() {
                 if self.frame_accepted(&frame) && !self.rx_engine.enqueue(frame) {
                     self.raise_icr(ICR::RXO::SET.value);
@@ -768,9 +806,9 @@ impl IntelGbE {
             0x5008 => self.rfctl.get(),
             0x3004 => self.kabgtxd,
             0x2800..=0x2830 => self.rx_ring.read_reg(offset - 0x2800),
-            0xC000..=0xC030 => self.rx_ring.read_reg(offset - 0xC000),
+            0xC000..=0xC030 if self.family.is_igb() => self.rx_ring.read_reg(offset - 0xC000),
             0x3800..=0x3830 => self.tx_ring.read_reg(offset - 0x3800),
-            0xE000..=0xE030 => self.tx_ring.read_reg(offset - 0xE000),
+            0xE000..=0xE030 if self.family.is_igb() => self.tx_ring.read_reg(offset - 0xE000),
             0x5200..=0x53FC => {
                 let idx = ((offset - 0x5200) / 4) as usize;
                 self.mta.get(idx).copied().unwrap_or(0)
@@ -840,7 +878,10 @@ impl IntelGbE {
             }
             0x0014 => {
                 let req = Reg::<u32, EERD::Register>::new(val);
-                if req.is_set(EERD::START) && self.spec.nvm == NvmKind::Eerd {
+                if req.is_set(EERD::START) && self.spec.nvm == NvmKind::Flashless {
+                    self.violations.push(NetViolation::NoEeprom);
+                    self.eerd.set(0);
+                } else if req.is_set(EERD::START) && self.spec.nvm == NvmKind::Eerd {
                     if self.family == MacFamily::Discrete82540Em {
                         let address = (val >> 8) & 0xff;
                         let data = self.nvm.read_eeprom_word(address as u16);
@@ -933,10 +974,14 @@ impl IntelGbE {
                 }
                 self.h2me.set(val);
             }
-            0x2800..=0x2830 => self.rx_ring.write_reg(offset - 0x2800, val),
-            0xC000..=0xC030 => self.rx_ring.write_reg(offset - 0xC000, val),
-            0x3800..=0x3830 => self.tx_ring.write_reg(offset - 0x3800, val),
-            0xE000..=0xE030 => self.tx_ring.write_reg(offset - 0xE000, val),
+            0x2800..=0x2830 => self.write_queue(Engine::Rx, offset - 0x2800, val),
+            0xC000..=0xC030 if self.family.is_igb() => {
+                self.write_queue(Engine::Rx, offset - 0xC000, val)
+            }
+            0x3800..=0x3830 => self.write_queue(Engine::Tx, offset - 0x3800, val),
+            0xE000..=0xE030 if self.family.is_igb() => {
+                self.write_queue(Engine::Tx, offset - 0xE000, val)
+            }
             0x5200..=0x53FC => {
                 let idx = ((offset - 0x5200) / 4) as usize;
                 if let Some(slot) = self.mta.get_mut(idx) {

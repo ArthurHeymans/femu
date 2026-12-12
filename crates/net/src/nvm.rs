@@ -19,12 +19,14 @@ const SPT_LIMIT_SECTOR: u32 = 1;
 #[derive(Debug, Clone)]
 pub enum Nvm {
     Eeprom([u16; 64]),
+    Internal,
     Flash(GbeFlash),
 }
 
 impl Nvm {
     pub fn build(family: MacFamily, mac: [u8; 6], active_bank: NvmBank) -> Self {
         match family.spec().nvm {
+            NvmKind::Flashless => Self::Internal,
             NvmKind::Eerd => Self::Eeprom(build_discrete_eeprom(mac, family.spec().device_id)),
             NvmKind::FlashBar1 | NvmKind::FlashBar0E000 => {
                 Self::Flash(GbeFlash::new(family, mac, active_bank))
@@ -35,14 +37,14 @@ impl Nvm {
     pub fn read_eeprom_word(&self, addr: u16) -> u16 {
         match self {
             Self::Eeprom(words) => words.get(usize::from(addr)).copied().unwrap_or(0xFFFF),
-            Self::Flash(_) => 0xFFFF,
+            Self::Internal | Self::Flash(_) => 0xFFFF,
         }
     }
 
     pub fn flash_mut(&mut self) -> Option<&mut GbeFlash> {
         match self {
             Self::Flash(f) => Some(f),
-            Self::Eeprom(_) => None,
+            Self::Internal | Self::Eeprom(_) => None,
         }
     }
 }

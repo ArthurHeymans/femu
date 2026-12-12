@@ -9,22 +9,38 @@ use femu_bus::{DeviceViolation, DmaViolation};
 pub enum NetViolation {
     /// Underlying DMA bus violation (BME off, unmapped/quiesced DMA, etc.).
     Dma(DmaViolation),
+    NoEeprom,
+    UnsupportedRxFormat(u32),
     /// SPT transmitted without the data corruption and request limit workarounds.
-    SptTxErrata { iosfpc: u32, tarc: u32 },
+    SptTxErrata {
+        iosfpc: u32,
+        tarc: u32,
+    },
     /// I219 reset with a retained descriptor cache requires PCI reset to recover.
     ResetWithRetainedDescriptors,
     /// PHY MDIC or MAC reset performed on ICH/PCH/SPT without holding `EXTCNF_CTRL.SWFLAG`.
-    MissingSwFlag { operation: &'static str },
+    MissingSwFlag {
+        operation: &'static str,
+    },
     /// Software cleared `EXTCNF_CTRL.SWFLAG` without holding it.
     SpuriousSwFlagRelease,
     /// MDIO access targeted an invalid PHY address for this controller/register.
-    WrongPhyAddress { phy_addr: u8, reg: u8 },
+    WrongPhyAddress {
+        phy_addr: u8,
+        reg: u8,
+    },
     /// `CTRL.PHY_RST` asserted while `FWSM.RSPCIPHY` is 0 (blocked by ME/AMT).
     PhyResetBlockedByMe,
     /// Descriptor ring base address is not 16-byte aligned.
-    UnalignedRingBase { engine: &'static str, base: u64 },
+    UnalignedRingBase {
+        engine: &'static str,
+        base: u64,
+    },
     /// Descriptor ring length is zero or not a multiple of 128 bytes.
-    InvalidRingLength { engine: &'static str, len: u32 },
+    InvalidRingLength {
+        engine: &'static str,
+        len: u32,
+    },
     /// Ring head or tail index is outside the configured descriptor count.
     InvalidRingIndex {
         engine: &'static str,
@@ -33,13 +49,21 @@ pub enum NetViolation {
         entries: u32,
     },
     /// TX descriptor requested unsupported hardware offload / segmentation or unknown DTYP.
-    UnsupportedTxOffload { dtyp: u8, flags: u8 },
+    UnsupportedTxOffload {
+        dtyp: u8,
+        flags: u8,
+    },
     /// TX packet exceeded maximum frame length or failed buffer DMA.
-    MalformedTxFrame { reason: &'static str },
+    MalformedTxFrame {
+        reason: &'static str,
+    },
     /// Flash cycle started while a previous flash cycle was still in progress.
     FlashBusyCollision,
     /// Flash read/write/erase offset exceeded the GbE region limit.
-    FlashOutOfRange { offset: u32, limit: u32 },
+    FlashOutOfRange {
+        offset: u32,
+        limit: u32,
+    },
 }
 
 impl fmt::Display for NetViolation {
@@ -52,6 +76,8 @@ impl fmt::Display for NetViolation {
             Self::ResetWithRetainedDescriptors => {
                 write!(f, "I219 reset with FLUSH_DESC_REQUIRED set")
             }
+            Self::NoEeprom => write!(f, "EERD requested on flashless controller"),
+            Self::UnsupportedRxFormat(v) => write!(f, "unsupported igb SRRCTL {v:#x}"),
             Self::Dma(v) => write!(f, "DMA violation: {v}"),
             Self::MissingSwFlag { operation } => {
                 write!(f, "{operation} performed without EXTCNF_CTRL.SWFLAG")
