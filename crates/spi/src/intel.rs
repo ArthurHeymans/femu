@@ -112,6 +112,55 @@ impl ProtectedRange {
     }
 }
 
+/// ICH9 HSFS.BERASE and VSCC erase-size encoding.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum EraseSize {
+    Bytes256,
+    KiB4,
+    KiB8,
+    KiB64,
+}
+
+impl EraseSize {
+    fn vscc(self) -> u32 {
+        let opcode = match self {
+            Self::KiB4 => 0x20,
+            Self::KiB64 => 0xd8,
+            _ => 0,
+        };
+        (opcode << 8) | 4 | self as u32
+    }
+}
+
+/// First page of the upper ICH9 partition, in units of 4 KiB.
+#[derive(Clone, Copy, Debug)]
+pub struct UpperPartition {
+    page: u16,
+    erase: EraseSize,
+}
+impl UpperPartition {
+    pub fn new(page: u16, erase: EraseSize) -> Option<Self> {
+        (1..=0x1fff).contains(&page).then_some(Self { page, erase })
+    }
+}
+
+/// Host permissions indexed by descriptor region, as exposed in FRAP.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionGrants {
+    pub read: u8,
+    pub write: u8,
+}
+
+impl Default for RegionGrants {
+    fn default() -> Self {
+        Self {
+            read: 0x0b,
+            write: 0x0b,
+        }
+    }
+}
+
 /// Configuration for [`IntelSpiController`].
 #[derive(Debug, Clone)]
 pub struct IntelSpiConfig {
@@ -126,14 +175,13 @@ pub struct IntelSpiConfig {
     pub flockdn: bool,
     /// Whether PCH100+ `DLOCK.SSEQ_LOCKDN` (bit 16) is set.
     pub sseq_lockdn: bool,
-    /// ICH9 `HSFS.BERASE` encoding: `1` = 4 KiB, `3` = 64 KiB.
-    pub ich9_berase: u8,
-    /// Optional ICH9 upper partition: first 4 KiB page and its BERASE code.
-    pub ich9_upper: Option<(u16, u8)>,
+    /// Uniform size, or lower partition size on a partitioned ICH9.
+    pub ich9_berase: EraseSize,
+    pub ich9_upper: Option<UpperPartition>,
     /// Initial `PR0..PR4` protected ranges.
     pub protected_ranges: [ProtectedRange; 5],
     /// Host read and write grants for descriptor regions 0 through 4.
-    pub frap: u32,
+    pub grants: RegionGrants,
     /// Deterministic virtual-clock delay before `SCIP` clears and `FDONE` sets (nanoseconds).
     pub cycle_delay_ns: u64,
     /// Record a violation when a write/erase is attempted against a protected range.
@@ -153,14 +201,21 @@ impl IntelSpiConfig {
             ble_reverts_bwe: false,
             flockdn: true,
             sseq_lockdn: true,
-            ich9_berase: 1,
+            ich9_berase: EraseSize::KiB4,
             ich9_upper: None,
-            frap: 0x0b0b,
+            grants: RegionGrants::default(),
             protected_ranges: [ProtectedRange::default(); 5],
             cycle_delay_ns: 2_000,
             strict_protected_violation: false,
             strict_write_protect_violation: false,
             in_smm: false,
+        }
+    }
+
+    pub fn pch100_h() -> Self {
+        Self {
+            personality: IntelSpiPersonality::Pch100H,
+            ..Self::pch100_visible()
         }
     }
 
@@ -186,8 +241,8 @@ impl IntelSpiConfig {
             ble_reverts_bwe: false,
             flockdn: false,
             sseq_lockdn: false,
-            frap: 0x0b0b,
-            ich9_berase: 1, // 4 KiB
+            grants: RegionGrants::default(),
+            ich9_berase: EraseSize::KiB4,
             ich9_upper: None,
             protected_ranges: [ProtectedRange::default(); 5],
             cycle_delay_ns: 2_000,
@@ -291,10 +346,7 @@ impl IntelSpiState {
             hsfs |= 1 << 15; // FLOCKDN
         }
         if !config.personality.is_pch100() {
-            if let Some((page, code)) = config.ich9_upper {
-                assert!((1..=0x1fff).contains(&page) && code <= 3);
-            }
-            hsfs |= (u16::from(config.ich9_berase) & 0x3) << 3; // BERASE
+            hsfs |= (config.ich9_berase as u16) << 3;
         }
 
         let mut dlock: u32 = 0;
@@ -321,8 +373,12 @@ impl IntelSpiState {
             0
         };
 
-        // LVSCC/UVSCC: bit 0..1 = 0b01 (4KiB erase), bit 2 = 1 (64B write gran), bits 15:8 = 0x20 (4KiB opcode)
-        let vscc = 0x0000_2005;
+        let (lvscc, uvscc) = if config.personality.is_pch100() {
+            (EraseSize::KiB4.vscc(), EraseSize::KiB4.vscc())
+        } else {
+            let lower = config.ich9_berase.vscc();
+            (lower, config.ich9_upper.map_or(lower, |p| p.erase.vscc()))
+        };
 
         Self {
             bios_cntl: config.bios_cntl_init,
@@ -346,8 +402,8 @@ impl IntelSpiState {
             optype: 0,
             opmenu: [0; 8],
             fdoc: 0,
-            lvscc: vscc,
-            uvscc: vscc,
+            lvscc,
+            uvscc,
             pending: None,
             stats: IntelSpiStats::default(),
             violations: Vec::new(),
@@ -403,12 +459,14 @@ impl IntelSpiState {
         }
     }
 
-    fn denied_by_descriptor(&self, addr: u32, len: u32, shift: usize) -> bool {
-        self.hsfs & (1 << 14) != 0
+    fn denied_by_descriptor(&self, addr: u32, len: u32, grants: u8) -> bool {
+        const FDV_FDOPSS: u16 = (1 << 14) | (1 << 13);
+        len > 0
+            && self.hsfs & FDV_FDOPSS == FDV_FDOPSS
             && self.freg.iter().enumerate().any(|(i, &reg)| {
                 let base = (reg & 0x7fff) << 12;
                 let limit = ((reg >> 16 & 0x7fff) << 12) | 0xfff;
-                self.config.frap & (1 << (i + shift)) == 0
+                grants & (1 << i) == 0
                     && base <= limit
                     && addr <= limit
                     && addr.saturating_add(len) > base
@@ -416,7 +474,7 @@ impl IntelSpiState {
     }
 
     fn check_write_allowed(&mut self, addr: u32, len: u32) -> Result<(), (bool, bool)> {
-        if self.denied_by_descriptor(addr, len, 8) {
+        if self.denied_by_descriptor(addr, len, self.config.grants.write) {
             self.stats.blocked_writes += 1;
             return Err((true, true));
         }
@@ -466,7 +524,7 @@ impl IntelSpiState {
     }
 
     fn check_read_allowed(&mut self, addr: u32, len: u32) -> Result<(), (bool, bool)> {
-        if self.denied_by_descriptor(addr, len, 0) {
+        if self.denied_by_descriptor(addr, len, self.config.grants.read) {
             self.stats.blocked_reads += 1;
             return Err((true, true));
         }
@@ -852,7 +910,8 @@ impl IntelSpiState {
             0x08..=0x0b => (self.faddr >> ((offset - 0x08) * 8)) as u8,
             0x0c..=0x0f if pch100 => (self.dlock >> ((offset - 0x0c) * 8)) as u8,
             0x10..=0x4f => self.fdata[offset - 0x10],
-            0x50..=0x53 => (self.config.frap >> ((offset - 0x50) * 8)) as u8,
+            0x50 => self.config.grants.read,
+            0x51 => self.config.grants.write,
             0x54..=0x67 => {
                 let idx = (offset - 0x54) / 4;
                 let shift = ((offset - 0x54) % 4) * 8;
@@ -884,7 +943,7 @@ impl IntelSpiState {
             0xd0..=0xd1 if !pch100 => self
                 .config
                 .ich9_upper
-                .map_or(0, |(page, _)| page.to_le_bytes()[offset - 0xd0]),
+                .map_or(0, |p| p.page.to_le_bytes()[offset - 0xd0]),
             _ => 0,
         }
     }
@@ -930,13 +989,13 @@ impl IntelSpiState {
                 0x08..=0x0b => {
                     let shift = (off - 0x08) * 8;
                     self.faddr = (self.faddr & !(0xff << shift)) | (u32::from(b) << shift);
-                    if !pch100 && let Some((page, upper)) = self.config.ich9_upper {
-                        let code = if self.faddr >= u32::from(page) << 12 {
-                            upper
+                    if !pch100 && let Some(upper) = self.config.ich9_upper {
+                        let code = if self.faddr & 0x01ff_ffff >= u32::from(upper.page) << 12 {
+                            upper.erase
                         } else {
                             self.config.ich9_berase
                         };
-                        self.hsfs = (self.hsfs & !(3 << 3)) | (u16::from(code & 3) << 3);
+                        self.hsfs = (self.hsfs & !(3 << 3)) | ((code as u16) << 3);
                     }
                 }
                 // DLOCK (0x0c..=0x0f) write-1-to-lock

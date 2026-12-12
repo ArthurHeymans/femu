@@ -14,8 +14,8 @@ pub use amd::{
 };
 pub use flash::{MAX_SPI_MMAP_WINDOW, NorFlash, NorFlashConfig, SpiMmapWindow};
 pub use intel::{
-    BIOS_CNTL_BLE, BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP, INTEL_SPI_MMIO_LEN, IntelSpiConfig,
-    IntelSpiController, IntelSpiPersonality, IntelSpiStats, ProtectedRange,
+    BIOS_CNTL_BLE, BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP, EraseSize, INTEL_SPI_MMIO_LEN, IntelSpiConfig,
+    IntelSpiController, IntelSpiPersonality, IntelSpiStats, ProtectedRange, UpperPartition,
 };
 pub use layout::{
     AmdPspAbLayout, FmapAreaSpec, IFD_SIGNATURE, build_amd_ish, fletcher32, write_amd_psp_ab,
@@ -36,6 +36,7 @@ mod tests {
         for (config, control) in [
             (IntelSpiConfig::ich9(), 0xb0),
             (IntelSpiConfig::pch100_visible(), 0xb4),
+            (IntelSpiConfig::pch100_h(), 0xb4),
             (IntelSpiConfig::pch100_hidden(), 0xb4),
             (IntelSpiConfig::pch300_hidden(), 0xb4),
         ] {
@@ -44,6 +45,34 @@ mod tests {
             spi.write(control, Width::B4, 1 << 12);
             assert_eq!(spi.read(control + 4, Width::B4), 5); // FLCOMP: 16 MiB
         }
+    }
+
+    #[test]
+    fn descriptor_denials_and_injected_errors_precede_flash_access() {
+        let flash = NorFlash::new_erased(16 << 20, NorFlashConfig::w25q128jv());
+        write_intel_ifd(&flash, 4096, 0xff_ffff);
+        let mut cfg = IntelSpiConfig::pch100_visible();
+        cfg.bios_cntl_init = BIOS_CNTL_BWE;
+        cfg.cycle_delay_ns = 0;
+        cfg.grants = intel::RegionGrants { read: 1, write: 1 }; // Descriptor only.
+        let mut spi = IntelSpiController::new(cfg, flash.clone(), Clock::new());
+        spi.write(8, Width::B4, 4096);
+        for cycle in [0, 2] {
+            spi.write(6, Width::B2, cycle << 1 | 1);
+            assert_eq!(spi.read(4, Width::B2) & 7, 7);
+            spi.write(4, Width::B2, 7);
+        }
+        assert_eq!(spi.stats().blocked_reads, 1);
+        assert_eq!(spi.stats().blocked_writes, 1);
+        assert_eq!(flash.program_count(), 0);
+        spi.write(8, Width::B4, 0);
+        spi.fail_hw_cycle_after(1);
+        for status in [1, 3, 1] {
+            spi.write(6, Width::B2, 1);
+            assert_eq!(spi.read(4, Width::B2) & 7, status);
+            spi.write(4, Width::B2, 7);
+        }
+        assert_eq!(flash.read_count(), 2);
     }
 
     #[test]
