@@ -10,6 +10,25 @@ use femu_net::{
     UlpBoot,
 };
 
+#[test]
+fn pci_and_pcie_eerd_read_the_same_mac_with_distinct_commands() {
+    for (family, shift, done) in [
+        (MacFamily::Discrete82540Em, 8, 4),
+        (MacFamily::Discrete82573L, 2, 1),
+        (MacFamily::Discrete82574L, 2, 1),
+    ] {
+        let config = IntelGbEConfig::new(family).with_ral0_preloaded(false);
+        let mac = config.mac;
+        let mut nic = IntelGbE::new(config, Box::new(LoopbackWire::new()));
+        for (index, word) in mac.as_chunks::<2>().0.iter().enumerate() {
+            nic.write(0x14, Width::B4, 1 | (index as u64) << shift);
+            let response = nic.read(0x14, Width::B4);
+            assert_ne!(response & (1 << done), 0);
+            assert_eq!((response >> 16) as u16, u16::from_le_bytes(*word));
+        }
+    }
+}
+
 fn mdic_cmd(phy_addr: u8, reg: u8, write: bool, data: u16) -> u32 {
     let mut r = Reg::<u32, MDIC::Register>::new(0);
     r.write(

@@ -95,6 +95,8 @@ pub enum MeMode {
 /// Supported Intel GbE controller families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacFamily {
+    /// PCI 82540EM with the original 8254x EERD encoding.
+    Discrete82540Em,
     /// 82573L discrete PCIe GbE.
     Discrete82573L,
     /// 82574L discrete PCIe GbE.
@@ -135,6 +137,11 @@ pub struct MacSpec {
 impl MacFamily {
     pub const fn spec(self) -> MacSpec {
         match self {
+            Self::Discrete82540Em => MacSpec {
+                device_id: 0x100e,
+                revision: 2,
+                ..Self::Discrete82573L.spec()
+            },
             Self::Discrete82573L => MacSpec {
                 device_id: 0x109A,
                 revision: 0x00,

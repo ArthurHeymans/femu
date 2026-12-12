@@ -304,7 +304,7 @@ impl IntelGbE {
     }
 
     pub fn dma_master_enabled(&self) -> bool {
-        !self.ctrl.is_set(CTRL::GIO_MASTER_DISABLE)
+        self.family == MacFamily::Discrete82540Em || !self.ctrl.is_set(CTRL::GIO_MASTER_DISABLE)
     }
 
     /// Verify that the controller is fully quiesced (RX/TX disabled, interrupts masked,
@@ -467,7 +467,7 @@ impl IntelGbE {
         if self.lan_init_done {
             st.modify(STATUS::LAN_INIT_DONE::SET);
         }
-        if self.dma_master_enabled() {
+        if self.family != MacFamily::Discrete82540Em && self.dma_master_enabled() {
             st.modify(STATUS::GIO_MASTER_ENABLE::SET);
         }
         st.get()
@@ -841,6 +841,13 @@ impl IntelGbE {
             0x0014 => {
                 let req = Reg::<u32, EERD::Register>::new(val);
                 if req.is_set(EERD::START) && self.spec.nvm == NvmKind::Eerd {
+                    if self.family == MacFamily::Discrete82540Em {
+                        let address = (val >> 8) & 0xff;
+                        let data = self.nvm.read_eeprom_word(address as u16);
+                        self.eerd
+                            .set((u32::from(data) << 16) | (address << 8) | 0x10);
+                        return;
+                    }
                     let addr = req.read(EERD::ADDR) as u16;
                     let word = self.nvm.read_eeprom_word(addr);
                     self.eerd.write(
