@@ -375,6 +375,11 @@ impl DesignWareI2c {
             .min()
     }
 
+    /// Level of the controller's masked interrupt output (IC_INTR_STAT).
+    pub fn interrupt_pending(&self) -> bool {
+        self.compute_raw_intr() & self.intr_mask != 0
+    }
+
     fn compute_raw_intr(&self) -> u32 {
         let mut raw = self.raw_intr_stat;
         if self.rx_fifo.len() > self.rx_tl as usize {

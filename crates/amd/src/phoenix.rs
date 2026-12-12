@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
 use femu_pc::nvme::{self, Nvme};
@@ -1253,6 +1254,16 @@ impl Device for Hpet {
 #[derive(Default)]
 struct FchAcpiMmio(Latch<0x2000>);
 
+impl FchAcpiMmio {
+    const AOAC_BASE: u64 = 0x1e40;
+    const READY: u64 = 0x07;
+
+    fn powered(&mut self, device: u64) -> bool {
+        let status = self.read(Self::AOAC_BASE + 2 * device + 1, Width::B1);
+        status & Self::READY == Self::READY
+    }
+}
+
 impl Device for FchAcpiMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         self.0.read(offset, width)
@@ -1273,10 +1284,10 @@ impl Device for FchAcpiMmio {
         let bytes = width.bytes();
         for i in 0..bytes {
             let off = offset + i;
-            if (0x1e40..0x1e80).contains(&off) && (off & 1) == 0 {
+            if (Self::AOAC_BASE..0x1e80).contains(&off) && (off & 1) == 0 {
                 let ctrl = ((value >> (i * 8)) & 0xff) as u8;
-                let sts = if ctrl & 0x08 != 0 { 0x07u8 } else { 0x00 };
-                self.0.write(off + 1, Width::B1, u64::from(sts));
+                let sts = if ctrl & 0x08 != 0 { Self::READY } else { 0 };
+                self.0.write(off + 1, Width::B1, sts);
             }
         }
     }
@@ -1542,6 +1553,8 @@ pub struct Phoenix {
     cf9: Cf9Reset,
     /// FCH ACPI MMIO block at `0xfed8_0000` (8 KiB).
     fch_mmio: FchAcpiMmio,
+    /// Tacoma I2C0..3, gated by AOAC devices 5..8.
+    i2c: Option<[(DesignWareI2c, Line); 4]>,
     /// SPI controller MMIO at `0xfec1_0000` (4 KiB).
     spi_mmio: FchSpi,
     /// FCH eSPI/LPC MMIO at `0xfec2_0000` (4 KiB).
@@ -2053,6 +2066,18 @@ impl Phoenix {
             pmio_port: FchPmioPort::default(),
             pm1: Latch::default(),
             pm_tmr: AcpiPmTimer::new(clock.clone()),
+            i2c: (config.soc == AmdSoc::Phoenix).then(|| {
+                std::array::from_fn(|_| {
+                    let config = DesignWareConfig {
+                        preconfigured: false,
+                        ..DesignWareConfig::amd_fch(I2cSpeed::Fast400k)
+                    };
+                    (
+                        DesignWareI2c::new(config, clock.clone(), I2cBus::new_shared()),
+                        Line::new(),
+                    )
+                })
+            }),
             hpet: Hpet::new(clock),
             apm_port: ApmPort(Rc::clone(&sw_smi)),
             fch_smi_sts: FchSmiStatusMmio(Rc::clone(&sw_smi)),
@@ -2734,6 +2759,17 @@ impl Chipset for Phoenix {
         if (0xfed8_0000..0xfed8_2000).contains(&addr) {
             return Some(Hit::new(&mut self.fch_mmio, addr - 0xfed8_0000, "fch_mmio"));
         }
+        if (0xfedc_2000..0xfedc_6000).contains(&addr) && self.i2c.is_some() {
+            let offset = addr - 0xfedc_2000;
+            let bus = offset / DESIGNWARE_MMIO_LEN;
+            if self.fch_mmio.powered(17) && self.fch_mmio.powered(5 + bus) {
+                return Some(Hit::new(
+                    &mut self.i2c.as_mut()?.get_mut(bus as usize)?.0,
+                    offset % DESIGNWARE_MMIO_LEN,
+                    "fch_i2c",
+                ));
+            }
+        }
         // FCH UARTs and their legacy decode
         if FchUarts::decodes(addr) {
             let (uart, offset) = self.uarts.memory(addr)?;
@@ -2902,6 +2938,20 @@ impl Chipset for Phoenix {
         self.hpet.tick(&mut self.ioapic);
         self.pci_intr
             .deliver_uarts(&self.uarts, &mut self.ioapic, &self.isa_irqs);
+        if let Some(buses) = &mut self.i2c {
+            let amba = self.fch_mmio.powered(17);
+            for (bus, (controller, line)) in buses.iter_mut().enumerate() {
+                let powered = amba && self.fch_mmio.powered(5 + bus as u64);
+                controller.process();
+                line.set(powered && controller.interrupt_pending());
+                self.pci_intr.deliver_edge(
+                    0x70 + bus as u8,
+                    line,
+                    &mut self.ioapic,
+                    &self.isa_irqs,
+                );
+            }
+        }
         let transfer_ask = self.host_bridge.smn.borrow_mut().take_mpio_transfer_ask();
         if let Some(xfer) = transfer_ask {
             let lines = mpio_trace_transfer_ask(&mut self.ram, xfer);
@@ -2968,6 +3018,12 @@ impl Chipset for Phoenix {
         [self.hpet.next_event_ns(), self.xhci.next_event_ns()]
             .into_iter()
             .flatten()
+            .chain(
+                self.i2c
+                    .iter()
+                    .flatten()
+                    .filter_map(|(controller, _)| controller.next_event_ns()),
+            )
             .min()
     }
 
@@ -3301,8 +3357,7 @@ mod tests {
         assert_eq!(ccx_data[2 + 4 * 3], 0xff); // Core 4 absent
     }
 
-    #[test]
-    fn psp_rejects_bad_buffer_and_nbio_ioapic_id_syncs_both_ways() {
+    fn test_phoenix() -> Phoenix {
         let boot = PspBootImage {
             reset_image: Vec::new(),
             reset_dst: 0x0100_0000,
@@ -3318,12 +3373,59 @@ mod tests {
             efs_gen_word: 0,
             active_slot_range: None,
         };
-        let mut phx = Phoenix::new(
+        Phoenix::new(
             vec![0xff; 0x1000],
             boot,
             Clock::new(),
             Box::new(std::io::sink()),
-        );
+        )
+    }
+
+    #[test]
+    fn i2c_component_identity_follows_each_aoac_power_switch() {
+        let mut phx = test_phoenix();
+        phx.fch_mmio.write(0x1e4a, Width::B1, 8);
+        assert!(phx.memory(0xfedc_20fc, Access::default()).is_none());
+        phx.fch_mmio.write(0x1e62, Width::B1, 8); // AMBA
+        for bus in 0..4 {
+            let ctrl = 0xfed8_1e4a + 2 * bus;
+            let id = 0xfedc_20fc + 0x1000 * bus;
+            for on in [true, false] {
+                let power = phx.memory(ctrl, Access::default()).unwrap();
+                power
+                    .device
+                    .write(power.offset, Width::B1, if on { 8 } else { 0 });
+                let value = phx
+                    .memory(id, Access::default())
+                    .map(|hit| hit.device.read(hit.offset, Width::B4));
+                assert_eq!(value, on.then_some(0x4457_0140));
+            }
+        }
+    }
+
+    #[test]
+    fn i2c_tx_empty_reaches_the_programmed_apic_input_once() {
+        let mut phx = test_phoenix();
+        phx.fch_mmio.write(0x1e62, Width::B1, 8);
+        phx.fch_mmio.write(0x1e4a, Width::B1, 8);
+        phx.pci_intr.write(0, Width::B1, 0xf0);
+        phx.pci_intr.write(1, Width::B1, 10);
+        phx.ioapic.write(0, Width::B1, 0x10 + 2 * 10);
+        phx.ioapic.write(0x10, Width::B4, 0x51);
+        for (addr, value) in [(0xfedc_2030, 1 << 4), (0xfedc_206c, 1)] {
+            let hit = phx.memory(addr, Access::default()).unwrap();
+            hit.device.write(hit.offset, Width::B4, value);
+        }
+        phx.tick();
+        assert_eq!(phx.ioapic.highest_pending_vector(), Some(0x51));
+        phx.ioapic.acknowledge();
+        phx.tick();
+        assert!(!phx.ioapic.pending());
+    }
+
+    #[test]
+    fn psp_rejects_bad_buffer_and_nbio_ioapic_id_syncs_both_ways() {
+        let mut phx = test_phoenix();
 
         // PSP ARMOR_SPI_TRANSACTION (0x51) with buf=0 must return status=1 (invalid parameter).
         phx.host_bridge.smn.borrow_mut().write(0x0381_0574, 0);
