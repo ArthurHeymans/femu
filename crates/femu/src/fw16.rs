@@ -43,6 +43,8 @@ pub fn chipset(
     );
     // Keep FCH ACPI PM1/PM_TMR at 0x400..0x40c so it does not shadow ChromeOS EC 0x800..0x900.
     phoenix.set_acpi_pm_base(0x400);
+    // Lotus negotiates open-drain ALERT# with the NPCX EC.
+    phoenix.enable_espi_open_drain_support();
 
     // ChromeOS EC (NPCX/Zephyr) on eSPI:
     //   0x200..0x208: host command / status
