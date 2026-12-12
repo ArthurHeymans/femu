@@ -35,6 +35,8 @@ pub enum IntelSpiPersonality {
     Ich9,
     /// Sunrise Point-LP (`8086:9d24`) visible SPI controller at `00:1f.5`, `SPIBAR` at `0x10`.
     Pch100Visible,
+    /// Sunrise Point-H Q170 LPC and visible SPI function.
+    Pch100H,
     /// Sunrise Point-LP LPC (`8086:9d48` at `00:1f.0`) + hidden SPI function at `00:1f.5`
     /// (PCI offset `0x00` reads `0xFFFF_FFFF` while `0x10` SPIBAR and `0xDC` BIOS_CNTL remain live).
     Pch100Hidden,
@@ -126,6 +128,8 @@ pub struct IntelSpiConfig {
     pub sseq_lockdn: bool,
     /// ICH9 `HSFS.BERASE` encoding: `1` = 4 KiB, `3` = 64 KiB.
     pub ich9_berase: u8,
+    /// Optional ICH9 upper partition: first 4 KiB page and its BERASE code.
+    pub ich9_upper: Option<(u16, u8)>,
     /// Initial `PR0..PR4` protected ranges.
     pub protected_ranges: [ProtectedRange; 5],
     /// Deterministic virtual-clock delay before `SCIP` clears and `FDONE` sets (nanoseconds).
@@ -148,6 +152,7 @@ impl IntelSpiConfig {
             flockdn: true,
             sseq_lockdn: true,
             ich9_berase: 1,
+            ich9_upper: None,
             protected_ranges: [ProtectedRange::default(); 5],
             cycle_delay_ns: 2_000,
             strict_protected_violation: false,
@@ -179,6 +184,7 @@ impl IntelSpiConfig {
             flockdn: false,
             sseq_lockdn: false,
             ich9_berase: 1, // 4 KiB
+            ich9_upper: None,
             protected_ranges: [ProtectedRange::default(); 5],
             cycle_delay_ns: 2_000,
             strict_protected_violation: false,
@@ -279,6 +285,9 @@ impl IntelSpiState {
             hsfs |= 1 << 15; // FLOCKDN
         }
         if !config.personality.is_pch100() {
+            if let Some((page, code)) = config.ich9_upper {
+                assert!((1..=0x1fff).contains(&page) && code <= 3);
+            }
             hsfs |= (u16::from(config.ich9_berase) & 0x3) << 3; // BERASE
         }
 
@@ -839,6 +848,10 @@ impl IntelSpiState {
             }
             0xc4..=0xc7 => (self.lvscc >> ((offset - 0xc4) * 8)) as u8,
             0xc8..=0xcb => (self.uvscc >> ((offset - 0xc8) * 8)) as u8,
+            0xd0..=0xd1 if !pch100 => self
+                .config
+                .ich9_upper
+                .map_or(0, |(page, _)| page.to_le_bytes()[offset - 0xd0]),
             _ => 0,
         }
     }
@@ -884,6 +897,14 @@ impl IntelSpiState {
                 0x08..=0x0b => {
                     let shift = (off - 0x08) * 8;
                     self.faddr = (self.faddr & !(0xff << shift)) | (u32::from(b) << shift);
+                    if !pch100 && let Some((page, upper)) = self.config.ich9_upper {
+                        let code = if self.faddr >= u32::from(page) << 12 {
+                            upper
+                        } else {
+                            self.config.ich9_berase
+                        };
+                        self.hsfs = (self.hsfs & !(3 << 3)) | (u16::from(code & 3) << 3);
+                    }
                 }
                 // DLOCK (0x0c..=0x0f) write-1-to-lock
                 0x0c..=0x0f if pch100 => {
@@ -1030,13 +1051,15 @@ impl IntelSpiController {
                     };
                     Some(b)
                 }
-                IntelSpiPersonality::Pch100Visible if is_lpc => {
+                IntelSpiPersonality::Pch100Visible | IntelSpiPersonality::Pch100H if is_lpc => {
                     // Multi-function LPC bridge at 00:1f.0 so standard PCI enumeration scans 00:1f.5.
                     let b = match off {
                         0x00 => 0x86,
                         0x01 => 0x80,
-                        0x02 => 0x01,
-                        0x03 => 0x00,
+                        0x02 if personality == IntelSpiPersonality::Pch100H => 0x46,
+                        0x03 if personality == IntelSpiPersonality::Pch100H => 0xa1,
+                        0x02 => 0x48,
+                        0x03 => 0x9d,
                         0x04 => 0x07,
                         0x0a => 0x01,
                         0x0b => 0x06,
@@ -1045,11 +1068,12 @@ impl IntelSpiController {
                     };
                     Some(b)
                 }
-                IntelSpiPersonality::Pch100Visible if is_spi => {
+                IntelSpiPersonality::Pch100Visible | IntelSpiPersonality::Pch100H if is_spi => {
                     let b = match off {
                         0x00 => 0x86,
                         0x01 => 0x80,
-                        0x02 => 0x24, // 0x9d24 Sunrise Point-LP SPI
+                        0x02 => 0x24,
+                        0x03 if personality == IntelSpiPersonality::Pch100H => 0xa1,
                         0x03 => 0x9d,
                         0x04 => 0x02,
                         0x08 => 0x21,
@@ -1116,7 +1140,7 @@ impl IntelSpiController {
         let is_spi = bdf == Bdf::new(0, 0x1f, 5);
         let handled = match personality {
             IntelSpiPersonality::Ich9 => is_lpc,
-            IntelSpiPersonality::Pch100Visible => is_spi,
+            IntelSpiPersonality::Pch100Visible | IntelSpiPersonality::Pch100H => is_spi,
             IntelSpiPersonality::Pch100Hidden | IntelSpiPersonality::Pch300Hidden => {
                 is_lpc || is_spi
             }
