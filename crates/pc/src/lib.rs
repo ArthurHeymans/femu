@@ -126,11 +126,9 @@ pub trait Chipset {
         Vec::new()
     }
 
-    /// Returns a bitmask of AP cores released from reset by the platform
+    /// Appends logical CPU indices released from reset by the platform
     /// (e.g. AMD SMU `THREAD_ENABLE` at SMN `0x0005_a818`) since the last call.
-    fn take_released_cores(&mut self) -> u64 {
-        0
-    }
+    fn drain_released_cores(&mut self, _out: &mut Vec<usize>) {}
 }
 
 /// CPU vendor architecture.
@@ -140,13 +138,82 @@ pub enum CpuVendor {
     Amd,
 }
 
-/// Per-core topology passed to [`CpuModel::cpuid`].
+/// Per-core topology passed to [`CpuModel::cpuid`] and stored per logical CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuTopology {
-    /// Initial APIC ID of the executing logical processor.
-    pub apic_id: u8,
+    /// Initial / extended (x2APIC) APIC ID of the executing logical processor.
+    pub apic_id: u32,
     /// Total number of logical processors in the machine.
     pub cores: usize,
+    /// Socket (package) index of this logical processor (`0..sockets`).
+    pub socket: u8,
+    /// Die/node index within the socket (`0..dies_per_socket`).
+    pub die: u8,
+    /// Total sockets in the machine (`1..`).
+    pub sockets: u8,
+    /// Total dies per socket (`1..`).
+    pub dies_per_socket: u8,
+    /// Bit position of the socket field in `apic_id` (0 for flat 1P).
+    pub apic_socket_shift: u8,
+}
+
+impl CpuTopology {
+    /// Flat single-socket, single-die topology for `apic_id` out of `cores`.
+    pub const fn flat(apic_id: u32, cores: usize) -> Self {
+        Self {
+            apic_id,
+            cores,
+            socket: 0,
+            die: 0,
+            sockets: 1,
+            dies_per_socket: 1,
+            apic_socket_shift: 0,
+        }
+    }
+
+    /// Logical processors per package (socket).
+    pub const fn cores_per_socket(&self) -> u32 {
+        let s = if self.sockets == 0 {
+            1
+        } else {
+            self.sockets as usize
+        };
+        let c = self.cores / s;
+        if c == 0 { 1 } else { c as u32 }
+    }
+
+    /// Package-local APIC / core ID with the socket bits masked off.
+    pub const fn local_apic_id(&self) -> u32 {
+        if self.apic_socket_shift == 0 || self.apic_socket_shift >= 32 {
+            self.apic_id
+        } else {
+            self.apic_id & ((1u32 << self.apic_socket_shift) - 1)
+        }
+    }
+
+    /// System-unique NUMA/die node ID (`socket * dies_per_socket + die`).
+    pub const fn node_id(&self) -> u8 {
+        let dps = if self.dies_per_socket == 0 {
+            1
+        } else {
+            self.dies_per_socket
+        };
+        self.socket.saturating_mul(dps).saturating_add(self.die)
+    }
+
+    /// Bit width of the package-local APIC ID space (`0xb` subleaf 1 / `0x8000_0008`).
+    pub const fn package_shift(&self) -> u32 {
+        if self.apic_socket_shift > 0 {
+            self.apic_socket_shift as u32
+        } else {
+            let per = self.cores_per_socket();
+            if per <= 1 {
+                0
+            } else {
+                per.next_power_of_two().trailing_zeros()
+            }
+        }
+    }
 }
 
 /// The processor a board is fitted with.
@@ -162,6 +229,9 @@ pub struct CpuModel {
     pub msrs: Vec<MsrSpec>,
     /// Processors, each with its own local APIC and per-core MSRs.
     pub cores: usize,
+    /// Optional explicit per-CPU topology table (must have `cores` entries when
+    /// non-empty). When empty, [`Machine`] uses [`CpuTopology::flat`] for `0..cores`.
+    pub topology: Vec<CpuTopology>,
     /// Time-stamp counter ticks per microsecond.
     pub tsc_mhz: u64,
     /// SMM state-save layout for every core of this processor.

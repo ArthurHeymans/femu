@@ -26,6 +26,10 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::bmc::IpmiKcs;
+use crate::fabric::{
+    DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci, IommuSlot,
+    PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
+};
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
@@ -184,41 +188,49 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
-    let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
+    let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x1 => {
-            regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+            regs[1] = (regs[1] & !0x00ff_0000) | ((per_socket & 0xff) << 16);
+            if topology.sockets > 1 || topology.dies_per_socket > 1 {
+                // Advertise x2APIC (ECX bit 21) on SP3 Naples.
+                regs[2] |= 1 << 21;
+            }
         }
         0xb => match subleaf {
             0 => {
                 regs = [0, 1, 0x100, apic_id];
             }
             1 => {
-                regs = [
-                    num_cores.next_power_of_two().trailing_zeros(),
-                    num_cores,
-                    0x201,
-                    apic_id,
-                ];
+                regs = [pkg_shift, per_socket, 0x201, apic_id];
             }
             _ => {
                 regs = [0, 0, subleaf & 0xff, apic_id];
             }
         },
+        0x8000_0001 => {
+            if topology.sockets > 1 || topology.dies_per_socket > 1 {
+                // PkgType 4 = SP3 (multi-die / 2P Naples).
+                regs[1] = (regs[1] & 0x0fff_ffff) | (4 << 28);
+            }
+        }
         0x8000_0008 => {
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
                 0
             } else {
-                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+                pkg_shift.min(0xf)
             };
             regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
         }
         0x8000_001e => {
             regs[0] = apic_id;
-            regs[1] = apic_id;
-            regs[2] = 0;
+            regs[1] = local_core;
+            let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
+            regs[2] = (nodes_per_proc << 8) | u32::from(topology.node_id());
         }
         _ => {}
     }
@@ -333,6 +345,39 @@ pub fn epyc_3151_with_cores(cores: CoreCount) -> CpuModel {
         cpuid,
         msrs: msrs(),
         cores: cores.get(),
+        topology: Vec::new(),
+        tsc_mhz: 2900,
+        smm_format: femu_pc::SmmFormat::Amd64,
+    }
+}
+
+/// AMD EPYC 7001 (Naples, SP3) multi-socket CPU model (`sockets` × 4 dies).
+pub fn naples_with_sockets(sockets: SocketCount, cores_per_die: CoreCount) -> CpuModel {
+    let per_die = cores_per_die.get();
+    // Naples SP3 places die in bits [5:4] and socket in bit 6 (matches fstart ccx::topology).
+    let die_shift = (per_die.next_power_of_two().trailing_zeros() as u8).max(4);
+    let topo = SocketTopology {
+        sockets,
+        dies_per_socket: 4,
+        rbs_per_die: 1,
+        buses_per_rb: if sockets == SocketCount::Two {
+            0x20
+        } else {
+            0x40
+        },
+        cores_per_die: per_die,
+        apic_socket_shift: die_shift + 2,
+        apic_die_shift: die_shift,
+    };
+    let topology = topo.cpu_topologies();
+    let cores = topology.len();
+    CpuModel {
+        vendor: CpuVendor::Amd,
+        signature: SIGNATURE,
+        cpuid,
+        msrs: msrs(),
+        cores,
+        topology,
         tsc_mhz: 2900,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -464,6 +509,7 @@ pub struct ZpSmn {
     dxio_engine_heap: Vec<u8>,
     pending_dxio: Option<PendingDxioDma>,
     pending_nbio_ioapic_id: Option<u32>,
+    cores: usize,
     thread_enable: u32,
     pending_released_cores: u32,
     usb_warm_poll: u32,
@@ -496,11 +542,17 @@ impl ZpSmn {
             dxio_engine_heap: Vec::new(),
             pending_dxio: None,
             pending_nbio_ioapic_id: None,
+            cores,
             thread_enable: 1,
             pending_released_cores: 0,
             usb_warm_poll: 0,
             trace_events: Vec::new(),
         }
+    }
+
+    /// Marks this SMN instance as a peer die/socket (no BSP running yet).
+    pub fn set_peer_die(&mut self) {
+        self.thread_enable = 0;
     }
 
     pub fn push_trace(&mut self, event: String) {
@@ -730,7 +782,9 @@ impl ZpSmn {
             }
             SMU_V9_RESP => self.smu_resp = value,
             SMU_THREAD_ENABLE => {
-                let low16 = value & 0xffff;
+                let present_mask =
+                    1u64.wrapping_shl(self.cores.min(16) as u32).wrapping_sub(1) as u32;
+                let low16 = value & 0xffff & present_mask;
                 let newly_enabled = low16 & !(self.thread_enable & 0xffff);
                 self.thread_enable =
                     (self.thread_enable & !0xffff) | (self.thread_enable & 0xffff) | low16;
@@ -792,6 +846,40 @@ impl ZpSmn {
         let hi = self.regs.get(&0x13f0_0048).copied().unwrap_or(0);
         let base = (u64::from(hi) << 32) | u64::from(lo & !0x3fff);
         (base != 0).then_some(base)
+    }
+}
+
+impl SmnNode for ZpSmn {
+    fn read(&mut self, addr: u32) -> u32 {
+        ZpSmn::read(self, addr)
+    }
+
+    fn write(&mut self, addr: u32, value: u32) {
+        ZpSmn::write(self, addr, value);
+    }
+
+    fn psp_bar(&self) -> Option<(u64, u64)> {
+        self.psp_bar_base().map(|base| (base, 0x10_0000))
+    }
+
+    fn nbio_ioapic_bar(&self, _rb: u8) -> Option<u64> {
+        self.ioapic_bar_base()
+    }
+
+    fn nbio_ioapic_id(&self, _rb: u8) -> Option<u32> {
+        self.regs
+            .get(&NBIO_IOAPIC_ID_REG)
+            .copied()
+            .filter(|&v| v != 0)
+    }
+
+    fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
+        let mask = self.take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(base_cpu + bit);
+            }
+        }
     }
 }
 
@@ -1337,8 +1425,8 @@ impl Device for FchAcpiMmioView {
     }
 }
 
-/// Zeppelin Data Fabric (`00:18.0..7`) with FICAA (`F4x5C`) / FICAD (`F4x98`) indirect access.
-struct DataFabric {
+/// Zeppelin / Naples Data Fabric (`00:18..1F.0..7`) with FICAA (`F4x5C`) / FICAD (`F4x98`).
+pub struct DataFabric {
     funcs: [PcieFunction; 8],
     /// Indirect instance register storage keyed by `(inst, fn, reg)`.
     indirect: BTreeMap<(u8, u8, u16), u32>,
@@ -1346,7 +1434,7 @@ struct DataFabric {
 }
 
 impl DataFabric {
-    fn new() -> Self {
+    fn new_for(socket: u8, die: u8, sockets: SocketCount, dies_per_socket: u8) -> Self {
         let mut funcs = std::array::from_fn(|f| {
             PcieFunction::new(Identity {
                 vendor: AMD_VENDOR,
@@ -1356,17 +1444,36 @@ impl DataFabric {
                 header_type: if f == 0 { 0x80 } else { 0x00 },
             })
         });
-        // Pre-populate single-die SP4r2 topology (`DF_ZP.md` §3.2):
+        let total_sockets = sockets.get();
+        let dps = dies_per_socket.max(1);
+        let total_dies = total_sockets * dps;
+        let node = socket * dps + die;
+        let per_die: u32 = if total_dies == 1 {
+            0x80
+        } else {
+            256 / u32::from(total_dies)
+        };
         // F0x40 = 19 instances per die
         funcs[0].write(0x40, Width::B4, 19);
-        // F0x84 = die 0 bus base (0)
-        funcs[0].write(0x84, Width::B4, 0x0000_0000);
-        // F0xA0 = bus map 0: RE=1, WE=1, DstFabricID=4 (IOMS), bus base=0, bus limit=0x7f
-        funcs[0].write(0xa0, Width::B4, 0x7f00_0043);
-        // F1x200 = 1 socket (bit 5 = 0), 1 die present (bit 0 = 1)
-        funcs[1].write(0x200, Width::B4, 0x0000_0001);
-        // F1x204 = total dies = 1
-        funcs[1].write(0x204, Width::B4, 0x0000_0001);
+        // F0x84 = this die's bus base
+        funcs[0].write(0x84, Width::B4, u64::from(u32::from(node) * per_die));
+        // F0xA0..BC = bus maps for all dies: RE=1, WE=1, DstFabricID=(s<<7)|(d<<5)|4
+        for s in 0..total_sockets {
+            for d in 0..dps {
+                let k = u32::from(s * dps + d);
+                let base = k * per_die;
+                let limit = base + per_die - 1;
+                let fid = (u32::from(s) << 7) | (u32::from(d) << 5) | 4;
+                let val = (limit << 24) | (base << 16) | (fid << 4) | 3;
+                funcs[0].write(0xa0 + u64::from(k) * 4, Width::B4, u64::from(val));
+            }
+        }
+        // F1x200: bits [3:0] = die present mask per socket, bit 5 = OtherSocketPresent
+        let die_mask = (1u32 << dps) - 1;
+        let other = u32::from(total_sockets > 1) << 5;
+        funcs[1].write(0x200, Width::B4, u64::from(die_mask | other));
+        // F1x204 = total dies in system
+        funcs[1].write(0x204, Width::B4, u64::from(total_dies));
         Self {
             funcs,
             indirect: BTreeMap::new(),
@@ -1422,6 +1529,55 @@ impl DataFabric {
     }
 }
 
+impl DfNode for DataFabric {
+    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
+        self.read_fn(usize::from(func), offset, width)
+    }
+
+    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
+        self.write_fn(usize::from(func), offset, width, value);
+    }
+
+    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
+        Some(format!("df_f{func}[{offset:#x}]"))
+    }
+
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        if seg != 0 {
+            return Some(None);
+        }
+        for i in 0..8u64 {
+            let val = self.read_fn(0, 0x0a0 + i * 4, Width::B4) as u32;
+            if (val & 3) != 3 {
+                continue;
+            }
+            let base = ((val >> 16) & 0xff) as u8;
+            let limit = ((val >> 24) & 0xff) as u8;
+            if bus >= base && bus <= limit {
+                let dst = ((val >> 4) & 0xff) as u16;
+                return Some(Some((dst, base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        for i in 0..16u64 {
+            let ctrl = self.read_fn(0, 0x208 + i * 16, Width::B4) as u32;
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let base = self.read_fn(0, 0x200 + i * 16, Width::B4) << 16;
+            let limit = (self.read_fn(0, 0x204 + i * 16, Width::B4) << 16) | 0xffff;
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 4) & 0xff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
+    }
+}
+
 struct DataFabricView(Rc<RefCell<DataFabric>>, usize);
 
 impl Device for DataFabricView {
@@ -1442,6 +1598,10 @@ impl Device for DataFabricView {
 #[derive(Debug, Clone)]
 pub struct ZeppelinConfig {
     pub cores: CoreCount,
+    /// Socket count (`One` for SP4r2/1P, `Two` for 2P Naples SP3).
+    pub sockets: SocketCount,
+    /// Dies per socket (`1` for SP4r2, `4` for Naples SP3).
+    pub dies_per_socket: u8,
     pub spi: AmdSpi100Config,
     /// PCIe GPP Root Port BDF hosting the AST2500 VGA (`00:01.1` on MJ11).
     pub vga_bridge: Bdf,
@@ -1457,6 +1617,8 @@ impl Default for ZeppelinConfig {
     fn default() -> Self {
         Self {
             cores: CoreCount::ONE,
+            sockets: SocketCount::One,
+            dies_per_socket: 1,
             spi: AmdSpi100Config::zeppelin(),
             vga_bridge: Bdf::new(0, 0x01, 1),
             nvme_bridge: Bdf::new(0, 0x01, 3),
@@ -1567,6 +1729,8 @@ pub struct Zeppelin {
     pub host_bridge: ZpHostBridge,
     iommu_pci: ZpIommuPci,
     df_views: [DataFabricView; 8],
+    /// Secondary dies (`1..total_dies`) for multi-die / 2P Naples (DF `00:19..1F.x`, SMN, RBs, IOMMUs, IOAPICs).
+    pub peer_fabric: ServerFabric<ZpSmn, DataFabric>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     mmconf_base: u64,
@@ -1698,8 +1862,65 @@ impl Zeppelin {
             )
         });
 
-        let df = Rc::new(RefCell::new(DataFabric::new()));
+        let sockets = config.sockets;
+        let dies_per_socket = config.dies_per_socket.max(1);
+        let total_dies = sockets.get() * dies_per_socket;
+        let per_die_bus: u8 = if total_dies == 1 {
+            0x80
+        } else {
+            (256u16 / u16::from(total_dies)) as u8
+        };
+        let df = Rc::new(RefCell::new(DataFabric::new_for(
+            0,
+            0,
+            sockets,
+            dies_per_socket,
+        )));
         let df_views = std::array::from_fn(|f| DataFabricView(Rc::clone(&df), f));
+
+        let mut peer_fabric = ServerFabric::new();
+        peer_fabric.set_routing_df(Rc::clone(&df));
+        for s in 0..sockets.get() {
+            for d in 0..dies_per_socket {
+                if s == 0 && d == 0 {
+                    continue;
+                }
+                let die_global = s * dies_per_socket + d;
+                let bus = die_global.wrapping_mul(per_die_bus);
+                let mut peer_smn_inner = ZpSmn::new(flash.clone(), clock.clone(), cores);
+                peer_smn_inner.set_peer_die();
+                let peer_smn = Rc::new(RefCell::new(peer_smn_inner));
+                let peer_df = DataFabric::new_for(s, d, sockets, dies_per_socket);
+                let node_idx = peer_fabric.add_node(
+                    s,
+                    d,
+                    usize::from(die_global) * cores,
+                    Rc::clone(&peer_smn),
+                    peer_df,
+                );
+                let fabric_id = (u16::from(s) << 7) | (u16::from(d) << 5) | 0x04;
+                peer_fabric.add_root_bridge_routed(
+                    PciSegBus::new(0, bus),
+                    fabric_id,
+                    RootBridgeSlot {
+                        node: node_idx,
+                        rb_on_node: 0,
+                        host_bridge: FabricHostBridge::new(0x1450, Rc::clone(&peer_smn), 0),
+                        iommu: Some(IommuSlot {
+                            pci: FabricIommuPci::new(
+                                0x1451,
+                                Rc::clone(&peer_smn),
+                                0x13f0_0000,
+                                0x8_0000,
+                            ),
+                            iommu: AmdIommu::default(),
+                        }),
+                        ioapic: IoApic::with_8bit_id(),
+                        ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
+                    },
+                );
+            }
+        }
         let ast2500_vga = Rc::new(RefCell::new(Ast2500Vga::new()));
         let ast2500_pci_view = Ast2500PciView(Rc::clone(&ast2500_vga));
         let ast2500_mmio_view = Ast2500MmioView(Rc::clone(&ast2500_vga));
@@ -1718,6 +1939,7 @@ impl Zeppelin {
             host_bridge,
             iommu_pci,
             df_views,
+            peer_fabric,
             pci_functions,
             pci_address: ConfigAddress::default(),
             mmconf_base: DEFAULT_MMCONF_BASE,
@@ -1814,6 +2036,30 @@ impl Zeppelin {
     }
 
     fn pci_device(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
+        // Peer dies (00:19..1F.0..7 -> peer_fabric nodes 0..7; <die_bus>:00.0/.2 -> peer RBs).
+        // Never forward Die 0's own 00:18.x DF node to peer_fabric.
+        if !(bdf.bus == 0 && bdf.device == 0x18) {
+            let peer_ecam = if bdf.bus == 0 && bdf.device >= 0x19 && bdf.device <= 0x1f {
+                EcamAddr {
+                    segment: 0,
+                    bus: 0,
+                    dev: bdf.device - 1,
+                    func: bdf.function,
+                    reg: reg as u16,
+                }
+            } else {
+                EcamAddr {
+                    segment: 0,
+                    bus: bdf.bus,
+                    dev: bdf.device,
+                    func: bdf.function,
+                    reg: reg as u16,
+                }
+            };
+            if self.peer_fabric.has_pci(peer_ecam) {
+                return self.peer_fabric.pci_hit(peer_ecam);
+            }
+        }
         if bdf == Bdf::new(0, 0, 0) {
             return Some(Hit::new(&mut self.host_bridge, reg, "zp_host_bridge"));
         }
@@ -2057,6 +2303,10 @@ impl Chipset for Zeppelin {
             let reg = rel & 0xfff;
             return self.pci_device(Bdf::new(bus, dev, fun), reg);
         }
+        // Peer dies MMIO (PSP BARs, IOMMUs, NBIO IOAPICs, secondary FCHs)
+        if self.peer_fabric.has_mmio(addr) {
+            return self.peer_fabric.mmio_hit(addr);
+        }
         // IOAPIC
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
@@ -2287,6 +2537,7 @@ impl Chipset for Zeppelin {
         self.process_dxio_dma();
         self.process_psp_cmd();
         self.iommu.process_commands(&mut self.ram);
+        self.peer_fabric.tick_iommus(&mut self.ram);
         let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
         if let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
@@ -2314,18 +2565,30 @@ impl Chipset for Zeppelin {
 
     fn report_gaps(&self, audit: &mut femu_pc::Audit) {
         self.host_bridge.smn.borrow().assumptions.report(audit);
+        for node in &self.peer_fabric.nodes {
+            node.smn.borrow().assumptions.report(audit);
+        }
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = self.host_bridge.smn.borrow_mut().take_trace_events();
+        for node in &self.peer_fabric.nodes {
+            events.extend(node.smn.borrow_mut().take_trace_events());
+        }
         events.extend(self.spi.take_trace_events());
         events.extend(self.ast2500_sio.take_trace_events());
         events.extend(self.ipmi_kcs.take_trace_events());
         events
     }
 
-    fn take_released_cores(&mut self) -> u64 {
-        self.host_bridge.smn.borrow_mut().take_released_cores()
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
+        let mask = self.host_bridge.smn.borrow_mut().take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(bit);
+            }
+        }
+        self.peer_fabric.drain_released_cores(out);
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -2339,7 +2602,7 @@ impl Chipset for Zeppelin {
             .nbio_ioapic
             .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
             .is_some();
-        fch || nbio || self.pic.pending()
+        fch || nbio || self.peer_fabric.interrupt_pending(&mut self.ram) || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2369,7 +2632,10 @@ impl Chipset for Zeppelin {
                 .nbio_ioapic
                 .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
                 .unwrap(),
-            (None, None) => self.pic.acknowledge(),
+            (None, None) => self
+                .peer_fabric
+                .acknowledge_interrupt(&mut self.ram)
+                .unwrap_or_else(|| self.pic.acknowledge()),
         }
     }
 
@@ -2380,6 +2646,7 @@ impl Chipset for Zeppelin {
             .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
         self.nbio_ioapic
             .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
+        self.peer_fabric.eoi(vector, &mut self.ram);
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {
@@ -2399,10 +2666,7 @@ mod tests {
     #[test]
     fn zeppelin_cpuid_passes_sp4r2_soc_gate() {
         let model = epyc_3151_with_cores(CoreCount::new(4).unwrap());
-        let topo = CpuTopology {
-            apic_id: 0,
-            cores: 4,
-        };
+        let topo = CpuTopology::flat(0, 4);
         let ext1 = (model.cpuid)(0x8000_0001, 0, topo);
         assert_eq!(
             ext1[0] & 0x0fff_0f00,
@@ -2668,5 +2932,77 @@ mod tests {
         let cmd_reg = zp.host_bridge.smn.borrow_mut().read(MP0_C2P_CMD);
         assert_ne!(cmd_reg & MP0_C2P_READY, 0);
         assert_eq!(cmd_reg & 0xffff, 1);
+    }
+
+    #[test]
+    fn naples_2p_exposes_eight_dies_df2_nodes_and_peer_rbs() {
+        let boot = PspBootImage {
+            efs_off: 0,
+            efs_gen_word: 0,
+            flash_window_base: 0,
+            bios_dir_off: 0,
+            bl2_ram_addr: 0x10_0000,
+            bl2_bytes: vec![0; 0x100],
+            reset_dst: 0x7000_0000,
+            reset_image: vec![0x90; 0x1000],
+            reset_cs_base: 0x7000_0000,
+            apob_dst: Some(0x0020_0000),
+            rom_page: 0,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            active_slot_range: None,
+        };
+        let mut zp = Zeppelin::with_config(
+            vec![0xff; 0x10_0000],
+            boot,
+            Clock::new(),
+            Box::new(std::io::sink()),
+            ZeppelinConfig {
+                cores: CoreCount::new(2).unwrap(),
+                sockets: SocketCount::Two,
+                dies_per_socket: 4,
+                ..ZeppelinConfig::default()
+            },
+        );
+        // All 8 DF2 nodes (00:18..1F.0) respond with Zeppelin DF F0 ID (1022:1460).
+        for dev in 0x18u8..=0x1fu8 {
+            let id = {
+                let hit = zp.pci_device(Bdf::new(0, dev, 0), 0x00).unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(id, 0x1460_1022, "DF node dev {dev:#x}");
+        }
+        // F1x200 = 0x0F | (1<<5) (4 dies/socket + OtherSocketPresent), F1x204 = 8 total dies.
+        let f1_200 = {
+            let hit = zp.pci_device(Bdf::new(0, 0x18, 1), 0x200).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(f1_200, 0x2f);
+        let f1_204 = {
+            let hit = zp.pci_device(Bdf::new(0, 0x18, 1), 0x204).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(f1_204, 8);
+        // Verify 00:18.0 F0x84 reaches Die 0 (bus base 0), while 00:19.0 reaches Die 1 (bus base 0x20).
+        let d0_bus = {
+            let hit = zp.pci_device(Bdf::new(0, 0x18, 0), 0x84).unwrap();
+            hit.device.read(hit.offset, Width::B4) & 0xff
+        };
+        let d1_bus = {
+            let hit = zp.pci_device(Bdf::new(0, 0x19, 0), 0x84).unwrap();
+            hit.device.read(hit.offset, Width::B4) & 0xff
+        };
+        assert_eq!(d0_bus, 0x00);
+        assert_eq!(d1_bus, 0x20);
+        // Die 6 (Socket 1, Die 2) on bus 0xC0 exposes Host Bridge (1022:1450) + IOMMU (1022:1451).
+        let hb = {
+            let hit = zp.pci_device(Bdf::new(0xc0, 0, 0), 0x00).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(hb, 0x1450_1022);
+        let iommu = {
+            let hit = zp.pci_device(Bdf::new(0xc0, 0, 2), 0x00).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(iommu, 0x1451_1022);
     }
 }

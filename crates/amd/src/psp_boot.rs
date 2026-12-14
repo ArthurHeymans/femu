@@ -41,7 +41,10 @@ impl Sp3Gen {
 
     /// EFS offset of the BIOS directory pointer for SP3 (bios3 at +0x28).
     pub const fn efs_bios_dir_off(self) -> usize {
-        0x28
+        match self {
+            Self::Rome => 0x20,
+            Self::Milan => 0x28,
+        }
     }
 
     /// Upper 24 bits of PSP chip ID used in `2BHD` combo BIOS directory entries.

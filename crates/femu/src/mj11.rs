@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 
+use femu_amd::fabric::SocketCount;
 use femu_amd::phoenix::CoreCount;
 use femu_amd::psp_boot::{self, PspBootSlot};
 use femu_amd::zeppelin::{Zeppelin, ZeppelinConfig};
@@ -15,6 +16,7 @@ use femu_spi::amd::AmdSpi100Config;
 
 pub struct Mj11Options {
     pub cores: CoreCount,
+    pub sockets: SocketCount,
     pub slot: Option<PspBootSlot>,
     pub spi_locked: bool,
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
@@ -52,6 +54,12 @@ pub fn chipset(
         console,
         ZeppelinConfig {
             cores: opts.cores,
+            sockets: opts.sockets,
+            dies_per_socket: if opts.sockets == SocketCount::Two {
+                4
+            } else {
+                1
+            },
             spi,
             ..ZeppelinConfig::default()
         },

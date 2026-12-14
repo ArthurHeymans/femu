@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use femu_amd::fabric::SocketCount;
 use femu_amd::psp_boot::{
     IshFormat, PspBootOptions, PspBootSlot, load_psp_boot_image_with_options,
 };
@@ -11,6 +12,7 @@ use femu_net::LinkMode;
 
 /// Board-level options for GIGABYTE MD25-CG0.
 pub struct Md25Cg0Options {
+    pub sockets: SocketCount,
     pub cores: usize,
     pub slot: Option<PspBootSlot>,
     pub spi_locked: bool,
@@ -53,7 +55,7 @@ pub fn chipset(
         None => ("boot.efi".into(), b"FEMU-MD25-CG0-PXE".to_vec()),
     };
     let cfg = VeniceConfig {
-        sockets: 1,
+        sockets: opts.sockets.get(),
         dies_per_socket: 2,
         cores: opts.cores,
         spi_lockdown: opts.spi_locked,

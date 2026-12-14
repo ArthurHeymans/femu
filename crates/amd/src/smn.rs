@@ -357,6 +357,10 @@ pub struct Smn {
     mpio_get_ask: Option<u64>,
     /// Pending write to `IOAPIC_ID_REGISTER` (`0x0280_1000`) to sync into `nbio_ioapic`.
     pending_nbio_ioapic_id: Option<u32>,
+    /// Number of logical cores present on this socket (for clamping `THREAD_ENABLE`).
+    cores: usize,
+    /// True when this SMN belongs to a peer socket (no BSP, no primary EINJ/SPI).
+    is_peer: bool,
     /// Bitmask of enabled threads in `SMU::THREAD_ENABLE` (`0x0005_a818`), bit 0 = BSP.
     thread_enable: u32,
     /// Newly enabled AP thread bits waiting to be released by `Machine`.
@@ -416,10 +420,19 @@ impl Smn {
             mpio_transfer_ask: None,
             mpio_get_ask: None,
             pending_nbio_ioapic_id: None,
+            cores,
+            is_peer: false,
             thread_enable: 1,
             pending_released_cores: 0,
             trace_events: Vec::new(),
         }
+    }
+
+    /// Marks this SMN instance as a peer socket (no BSP running yet, so
+    /// `THREAD_ENABLE` starts cleared instead of having bit 0 pre-enabled).
+    pub fn set_peer_socket(&mut self) {
+        self.is_peer = true;
+        self.thread_enable = 0;
     }
 
     pub fn soc(&self) -> AmdSoc {
@@ -566,7 +579,7 @@ impl Smn {
             MP0_C2P_CMD | MP0_C2P_CMD_BRH => self.psp_cmd,
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi,
-            MP0_C2P_RAS | MP0_C2P_RAS_BRH => C2P_READY,
+            MP0_C2P_RAS | MP0_C2P_RAS_BRH => self.regs.get(&aligned).copied().unwrap_or(C2P_READY),
             MP1_C2P_RESP => self.smu_resp,
             MP1_C2P_RESP_RS => self.smu_resp_alt,
             MP1_C2P_RESP_BRH => self.smu_resp_brh,
@@ -601,9 +614,22 @@ impl Smn {
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo = value,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi = value,
             MP0_C2P_RAS | MP0_C2P_RAS_BRH => {
+                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
+                const MBOX_STATUS_UNSUPPORTED: u32 = 0x11 << 24;
+                let cmd = (value >> 16) & 0xf;
+                let reply = if !self.is_peer && self.soc == AmdSoc::Turin {
+                    let reply_data = if cmd < 4 {
+                        ((EINJ_BUF_BASE >> (cmd * 16)) & 0xffff) as u32
+                    } else {
+                        0
+                    };
+                    C2P_READY | reply_data
+                } else {
+                    C2P_READY | MBOX_STATUS_UNSUPPORTED
+                };
                 self.trace_events
                     .push(format!("PSP RAS/EINJ mailbox write={value:#x}"));
-                self.regs.insert(aligned, C2P_READY);
+                self.regs.insert(aligned, reply);
             }
             // AMD FCH SATA AHCI Enclosure Management Control (`EM_CTL` at 0x03x0_1020):
             // bit 8 (TM, Transmit Message) is self-clearing once the SGPIO frame is sent.
@@ -720,11 +746,14 @@ impl Smn {
                 }
             }
             addr if addr == self.soc.thread_enable() => {
-                // Phoenix has a 16-bit field. The server CCD has a full word.
+                // Clamp to the node's present core mask so out-of-range bits cannot
+                // alias into another socket's CPU range.
+                let present_mask =
+                    (1u64.wrapping_shl(self.cores.min(32) as u32)).wrapping_sub(1) as u32;
                 let enabled = if self.soc == AmdSoc::Phoenix {
-                    value & 0xffff
+                    value & 0xffff & present_mask
                 } else {
-                    value
+                    value & present_mask
                 };
                 let newly_enabled = enabled & !self.thread_enable;
                 self.thread_enable |= enabled;
@@ -871,13 +900,48 @@ impl Smn {
     }
 }
 
+impl crate::fabric::SmnNode for Smn {
+    fn read(&mut self, addr: u32) -> u32 {
+        Smn::read(self, addr)
+    }
+
+    fn write(&mut self, addr: u32, value: u32) {
+        Smn::write(self, addr, value);
+    }
+
+    fn psp_bar(&self) -> Option<(u64, u64)> {
+        self.psp_bar_base().map(|base| (base, 0x10_0000))
+    }
+
+    fn nbio_ioapic_bar(&self, rb: u8) -> Option<u64> {
+        self.nbio_ioapic_for_rb(rb).map(|(base, _)| base)
+    }
+
+    fn nbio_ioapic_id(&self, rb: u8) -> Option<u32> {
+        self.nbio_ioapic_for_rb(rb).map(|(_, id)| id)
+    }
+
+    fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
+        let mask = self.take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(base_cpu + bit);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn smu_psp_and_mpio_mailboxes_complete_with_semantics_and_trace() {
-        let mut smn = Smn::default();
+        let mut smn = Smn::with_soc(
+            NorFlash::from_bytes(Vec::new(), femu_spi::NorFlashConfig::w25q128jv()),
+            4,
+            AmdSoc::Phoenix,
+        );
 
         // SMU TestMessage (0x01): clears resp, writes arg0=0x41, expects arg0=0x42 and resp=OK.
         smn.write(MP1_C2P_RESP, 0);

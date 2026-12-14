@@ -197,11 +197,7 @@ pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec
             payload[0x10..0x14].copy_from_slice(&(core_count as u32).to_le_bytes());
             payload[0x20..].fill(0xff);
 
-            let active_ccds = if socket == 0 && die == 0 {
-                ccds_per_die
-            } else {
-                0
-            };
+            let active_ccds = if die == 0 { ccds_per_die } else { 0 };
             for ccd in 0..active_ccds {
                 let ccd_base = 0x20 + ccd * ccd_stride;
                 payload[ccd_base] = ccd as u8;

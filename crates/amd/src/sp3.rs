@@ -16,12 +16,17 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
-use femu_pci::{Bdf, ConfigAddress, Header, Identity, PciEndpoint, PcieFunction};
+use femu_pci::{Bdf, ConfigAddress, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::fabric::{
+    DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
+    SmnNode, SocketCount, SocketTopology, decode_ecam,
+};
 use crate::fch::{AcpiPmTimer, Cf9Reset, FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
+use crate::iommu::AmdIommu;
 use crate::phoenix::{CoreCount, DEFAULT_MMCONF_BASE, DEFAULT_TOM, Hpet};
 use crate::psp_boot::{PspBootImage, Sp3Gen};
 
@@ -162,16 +167,17 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         Sp3Gen::Rome => ROME_SIGNATURE,
         Sp3Gen::Milan => MILAN_SIGNATURE,
     };
-    let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
+    let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x0 => [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
         0x1 => [
             sig,
-            (apic_id << 24) | ((num_cores & 0xff) << 16) | 0x0000_0800,
-            // Clear unemulated/reset-off bits: bit 28 (AVX), bit 27 (OSXSAVE),
-            // bit 25 (AES-NI), bit 20 (SSE4.2).
-            0x64c8_320b,
+            (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
+            // Advertise x2APIC (bit 21); clear unemulated AVX/OSXSAVE/AES-NI/SSE4.2.
+            0x64c8_320b | (1 << 21),
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
@@ -179,12 +185,7 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x7 if subleaf == 0 => [0, 0x2194_91a9, 0x0040_0004, 0], // ADX (bit 19) clear
         0xb => match subleaf {
             0 => [0, 1, 0x0100, apic_id],
-            1 => [
-                num_cores.next_power_of_two().trailing_zeros(),
-                num_cores,
-                0x0201,
-                apic_id,
-            ],
+            1 => [pkg_shift, per_socket, 0x0201, apic_id],
             _ => [0, 0, subleaf & 0xff, apic_id],
         },
         0xd => match subleaf {
@@ -207,11 +208,11 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x8000_0006 => [0x6000_6400, 0x6400_6400, 0x0200_6140, 0x0100_9140],
         0x8000_0007 => [0, 0, 0, 0x0000_6599],
         0x8000_0008 => {
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
                 0
             } else {
-                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+                pkg_shift.min(0xf)
             };
             [
                 0x0000_3030,
@@ -222,7 +223,15 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         }
         0x8000_000a => [0x0000_0001, 0x0000_8000, 0, 0x1ebf_9cff],
         0x8000_001b => [0x0000_0bff, 0, 0, 0],
-        0x8000_001e => [apic_id, apic_id, 0, 0],
+        0x8000_001e => {
+            let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
+            [
+                apic_id,
+                local_core,
+                (nodes_per_proc << 8) | u32::from(topology.node_id()),
+                0,
+            ]
+        }
         0x8000_001f => [0, 0, 0, 0],
         _ => [0; 4],
     }
@@ -312,27 +321,63 @@ fn sp3_msrs() -> Vec<MsrSpec> {
     msrs
 }
 
-/// AMD EPYC 7502P (Rome / SSP) CPU model.
+fn sp3_cpu_topology(sockets: SocketCount, cores_per_socket: CoreCount) -> Vec<CpuTopology> {
+    let per_socket = cores_per_socket.get();
+    // Rome/Milan SP3 hardware places the socket bit at bit 6 (non-SMT, 64 cores/socket).
+    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(6);
+    SocketTopology {
+        sockets,
+        dies_per_socket: 1,
+        rbs_per_die: 4,
+        buses_per_rb: if sockets == SocketCount::Two {
+            0x20
+        } else {
+            0x40
+        },
+        cores_per_die: per_socket,
+        apic_socket_shift: shift,
+        apic_die_shift: 0,
+    }
+    .cpu_topologies()
+}
+
+/// AMD EPYC 7502P (Rome / SSP) CPU model (1P).
 pub fn epyc_7502p(cores: CoreCount) -> CpuModel {
+    epyc_7502p_with_sockets(SocketCount::One, cores)
+}
+
+/// AMD EPYC 7502 (Rome / SSP) CPU model with `sockets` (1P or 2P).
+pub fn epyc_7502p_with_sockets(sockets: SocketCount, cores_per_socket: CoreCount) -> CpuModel {
+    let topology = sp3_cpu_topology(sockets, cores_per_socket);
+    let cores = topology.len();
     CpuModel {
         vendor: CpuVendor::Amd,
         signature: ROME_SIGNATURE,
         cpuid: cpuid_rome,
         msrs: sp3_msrs(),
-        cores: cores.get(),
+        cores,
+        topology,
         tsc_mhz: 2500,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
 }
 
-/// AMD EPYC 7543P (Milan / GN) CPU model.
+/// AMD EPYC 7543P (Milan / GN) CPU model (1P).
 pub fn epyc_7543p(cores: CoreCount) -> CpuModel {
+    epyc_7543p_with_sockets(SocketCount::One, cores)
+}
+
+/// AMD EPYC 7543 (Milan / GN) CPU model with `sockets` (1P or 2P).
+pub fn epyc_7543p_with_sockets(sockets: SocketCount, cores_per_socket: CoreCount) -> CpuModel {
+    let topology = sp3_cpu_topology(sockets, cores_per_socket);
+    let cores = topology.len();
     CpuModel {
         vendor: CpuVendor::Amd,
         signature: MILAN_SIGNATURE,
         cpuid: cpuid_milan,
         msrs: sp3_msrs(),
-        cores: cores.get(),
+        cores,
+        topology,
         tsc_mhz: 2800,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -354,6 +399,9 @@ pub struct Sp3Smn {
     dxio_ret_after_conf: bool,
     dxio_sm_state: u32,
     pending_nbio_ioapic_id: Option<u32>,
+    cores: usize,
+    thread_enable: u32,
+    pending_released_cores: u32,
     trace_events: Vec<String>,
 }
 
@@ -394,8 +442,19 @@ impl Sp3Smn {
             dxio_ret_after_conf: false,
             dxio_sm_state: 0x0d, // DONE
             pending_nbio_ioapic_id: None,
+            cores,
+            thread_enable: 1,
+            pending_released_cores: 0,
             trace_events: Vec::new(),
         }
+    }
+
+    pub fn set_peer_socket(&mut self) {
+        self.thread_enable = 0;
+    }
+
+    pub fn take_released_cores(&mut self) -> u64 {
+        u64::from(std::mem::take(&mut self.pending_released_cores))
     }
 
     pub fn push_trace(&mut self, event: String) {
@@ -417,7 +476,12 @@ impl Sp3Smn {
     }
 
     pub fn ioapic_bar(&self) -> Option<u64> {
-        let lo = self.regs.get(&NBIO_IOAPIC_BAR_LO).copied().unwrap_or(0);
+        self.ioapic_bar_for_rb(0)
+    }
+
+    pub fn ioapic_bar_for_rb(&self, rb: u8) -> Option<u64> {
+        let reg = NBIO_IOAPIC_BAR_LO + u32::from(rb) * 0x10_0000;
+        let lo = self.regs.get(&reg).copied().unwrap_or(0);
         if lo & 1 == 0 {
             return None;
         }
@@ -593,6 +657,7 @@ impl Sp3Smn {
             MP0_C2P_BUF_LO => self.psp_buf_lo,
             MP0_C2P_BUF_HI => self.psp_buf_hi,
             SMU_V11_RESP => self.smu_resp,
+            0x3008_1018 => self.thread_enable,
             _ => self.regs.get(&aligned).copied().unwrap_or(0),
         }
     }
@@ -624,6 +689,19 @@ impl Sp3Smn {
                 self.handle_smu_v11(value);
             }
             SMU_V11_RESP => self.smu_resp = value,
+            0x3008_1018 => {
+                let present_mask =
+                    1u64.wrapping_shl(self.cores.min(32) as u32).wrapping_sub(1) as u32;
+                let enabled = value & present_mask;
+                let newly_enabled = enabled & !self.thread_enable;
+                self.thread_enable |= enabled;
+                if newly_enabled != 0 {
+                    self.pending_released_cores |= newly_enabled;
+                    self.trace_events.push(format!(
+                        "SMN THREAD_ENABLE <= {enabled:#x} (released={newly_enabled:#x})"
+                    ));
+                }
+            }
             NBIO_IOAPIC_ID_REG => {
                 self.pending_nbio_ioapic_id = Some(value);
                 self.regs.insert(aligned, value);
@@ -651,145 +729,191 @@ impl Sp3Smn {
     }
 }
 
-/// SP3 NBIO Host Bridge (`bus:00.0`, `1022:1480`) forwarding SMN index/data to [`Sp3Smn`].
-pub struct Sp3HostBridge {
-    header: Header,
-    extra: Latch<0xc0>,
-    smn_idx_60: u32,
-    smn_idx_b8: u32,
-    smn_idx_c4: u32,
-    pub smn: Rc<RefCell<Sp3Smn>>,
-}
+impl SmnNode for Sp3Smn {
+    fn read(&mut self, addr: u32) -> u32 {
+        Sp3Smn::read(self, addr)
+    }
 
-impl Sp3HostBridge {
-    pub fn new(smn: Rc<RefCell<Sp3Smn>>) -> Self {
-        Self {
-            header: Header::new(Identity {
-                vendor: AMD_VENDOR,
-                device: 0x1480,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: 0x80,
-            }),
-            extra: Latch::default(),
-            smn_idx_60: 0,
-            smn_idx_b8: 0,
-            smn_idx_c4: 0,
-            smn,
+    fn write(&mut self, addr: u32, value: u32) {
+        Sp3Smn::write(self, addr, value);
+    }
+
+    fn psp_bar(&self) -> Option<(u64, u64)> {
+        Sp3Smn::psp_bar(self).map(|base| (base, 0x10_0000))
+    }
+
+    fn nbio_ioapic_bar(&self, rb: u8) -> Option<u64> {
+        self.ioapic_bar_for_rb(rb)
+    }
+
+    fn nbio_ioapic_id(&self, rb: u8) -> Option<u32> {
+        let id_reg = 0x0280_1000u32 + u32::from(rb) * 0x10_0000;
+        self.regs.get(&id_reg).copied().filter(|&v| v != 0)
+    }
+
+    fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
+        let mask = self.take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(base_cpu + bit);
+            }
         }
     }
 }
 
-impl Device for Sp3HostBridge {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if offset < 0x40 {
-            return self.header.read(offset, width);
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x60 => self.smn_idx_60,
-            0x64 => self.smn.borrow_mut().read(self.smn_idx_60),
-            0xb8 => self.smn_idx_b8,
-            0xbc => self.smn.borrow_mut().read(self.smn_idx_b8),
-            0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn.borrow_mut().read(self.smn_idx_c4),
-            _ => return self.extra.read(offset - 0x40, width),
+/// Per-socket DF3 PCI node (`00:18.0..7` for Socket 0, `00:19.0..7` for Socket 1)
+/// with broadcast F0..F7 config space and F4 FICAA (`0x5c`) / FICAD (`0x98`).
+pub struct Df3Node {
+    funcs: [PcieFunction; 8],
+    indirect: Df3Indirect,
+}
+
+impl Df3Node {
+    pub fn new(generation: Sp3Gen, socket: u8, sockets: SocketCount) -> Self {
+        let df_base_id: u16 = match generation {
+            Sp3Gen::Rome => 0x1490,
+            Sp3Gen::Milan => 0x1650,
         };
-        (u64::from(val) >> shift) & width.mask()
+        let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
+            let hdr = if f == 0 { 0x80 } else { 0x00 };
+            let mut func = PcieFunction::new(amd(df_base_id + f as u16, 0x00, 0x06_00_00, hdr));
+            for i in 0..6 {
+                func.header.set_unused_bar(i);
+            }
+            func
+        });
+
+        let total_sockets = sockets.get();
+        let total_rbs = 4 * total_sockets;
+        let per_rb: u32 = 256 / u32::from(total_rbs);
+        let cfg_map = |dst: u32, base: u32, limit: u32| {
+            3 | ((dst & 0x3ff) << 4) | ((base & 0xff) << 16) | ((limit & 0xff) << 24)
+        };
+        // IOMS order matches 1P/2P SP3: primary FCH is IOMS 3 (0x1B) on bus 0x00.
+        let ioms_order: [u8; 4] = [0x1b, 0x18, 0x19, 0x1a];
+
+        funcs[0].write(0x040, Width::B4, 0x0000_0025); // FabricBlockInstanceCount
+        let mut k = 0u32;
+        for s in 0..total_sockets {
+            for &inst in &ioms_order {
+                let base = k * per_rb;
+                let limit = base + per_rb - 1;
+                let fid = (u32::from(s) << 5) | u32::from(inst);
+                funcs[0].write(
+                    0x0a0 + u64::from(k) * 4,
+                    Width::B4,
+                    u64::from(cfg_map(fid, base, limit)),
+                );
+                k += 1;
+            }
+        }
+        funcs[0].write(0x104, Width::B4, 0x8000_0001); // DRAM hole at 2 GiB
+        funcs[0].write(0x110, Width::B4, 0x0000_0003); // DRAM base 0
+        funcs[0].write(0x114, Width::B4, 0x0007_f000); // DRAM limit 2 GiB
+        funcs[0].write(0x200, Width::B4, 0x0000_8000); // MMIO base 0x8000_0000
+        funcs[0].write(0x204, Width::B4, 0x0000_dfff); // MMIO limit 0xdfff_ffff
+        funcs[0].write(0x208, Width::B4, (0x1b << 4) | 0x3); // -> IOMS 0x1b
+
+        // DF3 F1: F1x200[27]=OtherSocketPresent, F1x200[11:8]=NodeId, F1x200[7:0]=DiePresent bitmask;
+        // F1x204[23:16]=total root bridges, F1x204[7:0]=total dies.
+        let die_present_mask = (1u32 << total_sockets) - 1;
+        let f1_200 =
+            (u32::from(total_sockets > 1) << 27) | (u32::from(socket) << 8) | die_present_mask;
+        let f1_204 = (u32::from(total_rbs) << 16) | u32::from(total_sockets);
+        funcs[1].write(0x200, Width::B4, u64::from(f1_200));
+        funcs[1].write(0x204, Width::B4, u64::from(f1_204));
+
+        Self {
+            funcs,
+            indirect: Df3Indirect::new(socket, sockets),
+        }
+    }
+}
+
+impl DfNode for Df3Node {
+    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
+        if func == 4 && ((0x5c..0x60).contains(&offset) || (0x98..0x9c).contains(&offset)) {
+            return match offset & !3 {
+                0x5c => (u64::from(self.indirect.ficaa) >> ((offset & 3) * 8)) & width.mask(),
+                0x98 => self.indirect.read_ficad(offset, width),
+                _ => 0,
+            };
+        }
+        self.funcs[usize::from(func)].read(offset, width)
     }
 
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset < 0x40 {
-            self.header.write(offset, width, value);
+    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
+        if func == 4 && ((0x5c..0x60).contains(&offset) || (0x98..0x9c).contains(&offset)) {
+            match offset & !3 {
+                0x5c => {
+                    let shift = (offset & 3) * 8;
+                    let mask = (width.mask() as u32) << shift;
+                    self.indirect.ficaa =
+                        (self.indirect.ficaa & !mask) | (((value as u32) << shift) & mask);
+                }
+                0x98 => self.indirect.write_ficad(offset, width, value),
+                _ => {}
+            }
             return;
         }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        match aligned {
-            0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_60)
-                };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
+        self.funcs[usize::from(func)].write(offset, width, value);
+    }
+
+    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
+        if func == 4 {
+            match offset & !3 {
+                0x5c => return Some("df3_ficaa".into()),
+                0x98 => {
+                    let (inst, f, reg) = self.indirect.target();
+                    return Some(format!("df3_ficad[inst={inst:#x},f{f},r={reg:#x}]"));
+                }
+                _ => {}
             }
-            0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_b8)
-                };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
-            0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_c4)
-                };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
-            _ => self.extra.write(offset - 0x40, width, value),
         }
+        self.funcs[usize::from(func)].name(offset)
     }
 
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x60 => Some("smn_index_60".into()),
-            0x64 => Some(format!("smn[{:#010x}]", self.smn_idx_60)),
-            0xb8 => Some("smn_index".into()),
-            0xbc => Some(format!("smn[{:#010x}]", self.smn_idx_b8)),
-            0xc4 => Some("smn_index_c4".into()),
-            0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
-            _ => None,
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        if seg != 0 {
+            return Some(None);
         }
+        for i in 0..8u64 {
+            let val = self.funcs[0].read(0x0a0 + i * 4, Width::B4) as u32;
+            if (val & 3) != 3 {
+                continue;
+            }
+            let base = ((val >> 16) & 0xff) as u8;
+            let limit = ((val >> 24) & 0xff) as u8;
+            if bus >= base && bus <= limit {
+                let dst = ((val >> 4) & 0x3ff) as u16;
+                return Some(Some((dst, base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        for i in 0..16u64 {
+            let ctrl = self.funcs[0].read(0x208 + i * 16, Width::B4) as u32;
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let ext = self.funcs[0].read(0x20c + i * 16, Width::B4) as u32;
+            let base = (self.funcs[0].read(0x200 + i * 16, Width::B4) << 16)
+                | (u64::from(ext & 0xff) << 48);
+            let limit = (self.funcs[0].read(0x204 + i * 16, Width::B4) << 16)
+                | 0xffff
+                | (u64::from((ext >> 16) & 0xff) << 48);
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 4) & 0x3ff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
     }
 }
 
-/// Thin `Device` wrapper forwarding PSP BAR MMIO (`PSP_BAR + off`) to `Sp3Smn` (`0x0380_0000 + off`).
-struct Sp3PspBarProxy {
-    smn: Rc<RefCell<Sp3Smn>>,
-}
-
-impl Device for Sp3PspBarProxy {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let mut smn = self.smn.borrow_mut();
-        let aligned = (offset as u32) & !3;
-        let shift = (offset & 3) * 8;
-        let val = smn.read(0x0380_0000 + aligned);
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut smn = self.smn.borrow_mut();
-        let aligned = (offset as u32) & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        let cur = if width == Width::B4 {
-            0
-        } else {
-            smn.read(0x0380_0000 + aligned)
-        };
-        smn.write(0x0380_0000 + aligned, (cur & !mask) | shifted);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("psp_bar[{:#06x}]", offset & !3))
-    }
-}
-
-/// Per-instance DF3 indirect register store (`00:18.4` FICAA `0x5c` / FICAD `0x98`).
+/// Per-instance DF3 indirect register store (`00:18/19.4` FICAA `0x5c` / FICAD `0x98`).
 struct Df3Indirect {
     /// `(instance_id, func, aligned_reg) -> value`
     regs: BTreeMap<(u8, u8, u16), u32>,
@@ -798,23 +922,32 @@ struct Df3Indirect {
 }
 
 impl Df3Indirect {
-    fn new() -> Self {
+    fn new(socket: u8, sockets: SocketCount) -> Self {
         let mut regs = BTreeMap::new();
-        // 1P SP3: 4 IOMS (0x18..=0x1B). Primary RB (FCH) = IOMS 3 (0x1B) on bus 0x00.
-        // Bus bases at F0x84[7:0]:
-        regs.insert((0x1b, 0, 0x084), 0x0000_0000);
-        regs.insert((0x18, 0, 0x084), 0x0000_0040);
-        regs.insert((0x19, 0, 0x084), 0x0000_0080);
-        regs.insert((0x1a, 0, 0x084), 0x0000_00c0);
-        // CCM0 (inst 0x10) F0xA0..BC CfgAddressMap[0..3]:
-        //   [1:0] = RE|WE (3), [13:4] = DstFabricID, [23:16] = BusNumBase, [31:24] = BusNumLimit
+        let total_sockets = sockets.get();
+        let total_rbs = 4 * total_sockets;
+        let per_rb: u32 = 256 / u32::from(total_rbs);
+        let ioms_order: [u8; 4] = [0x1b, 0x18, 0x19, 0x1a];
+
+        // This socket's 4 IOMS bus bases at F0x84[7:0]:
+        for (rb_idx, &inst) in ioms_order.iter().enumerate() {
+            let global_rb = u32::from(socket) * 4 + rb_idx as u32;
+            regs.insert((inst, 0, 0x084), global_rb * per_rb);
+        }
+        // CCM0 (inst 0x10) F0xA0..BC CfgAddressMap[0..total_rbs]:
         let cfg_map = |dst: u32, base: u32, limit: u32| {
             3 | ((dst & 0x3ff) << 4) | ((base & 0xff) << 16) | ((limit & 0xff) << 24)
         };
-        regs.insert((0x10, 0, 0x0a0), cfg_map(0x1b, 0x00, 0x3f));
-        regs.insert((0x10, 0, 0x0a4), cfg_map(0x18, 0x40, 0x7f));
-        regs.insert((0x10, 0, 0x0a8), cfg_map(0x19, 0x80, 0xbf));
-        regs.insert((0x10, 0, 0x0ac), cfg_map(0x1a, 0xc0, 0xff));
+        let mut k = 0u32;
+        for s in 0..total_sockets {
+            for &inst in &ioms_order {
+                let base = k * per_rb;
+                let limit = base + per_rb - 1;
+                let fid = (u32::from(s) << 5) | u32::from(inst);
+                regs.insert((0x10, 0, 0x0a0 + (k as u16) * 4), cfg_map(fid, base, limit));
+                k += 1;
+            }
+        }
         // DRAM hole control (inst 0x1e, F0x104): DramHoleValid=1, DramHoleBase=0x80 (2 GiB)
         regs.insert((0x1e, 0, 0x104), 0x8000_0001);
         // DRAM base/limit 0 (inst 0x1e, F0x110/0x114): 0..2 GiB
@@ -1318,6 +1451,7 @@ impl Device for FlashWindow {
 #[derive(Debug, Clone)]
 pub struct Sp3Config {
     pub generation: Sp3Gen,
+    pub sockets: SocketCount,
     pub cores: CoreCount,
     pub nvme_bridge: Bdf,
     pub nic_bridge: Bdf,
@@ -1329,6 +1463,7 @@ impl Sp3Config {
     pub fn s8030(generation: Sp3Gen, cores: CoreCount) -> Self {
         Self {
             generation,
+            sockets: SocketCount::One,
             cores,
             nvme_bridge: Bdf::new(0, 0x03, 2),
             nic_bridge: Bdf::new(0, 0x03, 5), // S8030 LAN1 (Intel i210)
@@ -1356,18 +1491,17 @@ pub struct Sp3 {
     pub spi: AmdSpi100Controller,
     flash_win: FlashWindow,
     pub boot: PspBootImage,
-    pub host_bridge: Sp3HostBridge,
+    pub fabric: ServerFabric<Sp3Smn, Df3Node>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
-    df3: Df3Indirect,
     pci_address: ConfigAddress,
     mmconf_base: u64,
+    mmconf_bus_bits: u8,
     mmconf_len: u64,
     mmconf_enabled: bool,
     pub pic: Pic,
     pub pit: Pit,
     pub cmos: Cmos,
     pub ioapic: IoApic,
-    pub nbio_ioapic: IoApic,
     isa_irqs: [Line; 16],
     pub com1: Uart,
     pub uarts: FchUarts,
@@ -1386,7 +1520,6 @@ pub struct Sp3 {
     port61: Latch<1>,
     cf9: Cf9Reset,
     fch_mmio: FchAcpiMmio,
-    psp_mmio_proxy: Sp3PspBarProxy,
     pub mmio: AddressMap,
     pub io: AddressMap,
     nvme_bridge: Bdf,
@@ -1421,7 +1554,13 @@ impl Sp3 {
                 size: 0x1_0000_0000 - DEFAULT_TOM,
                 kind: HoleType::Mmio,
             }];
-            let apob_bytes = apob::build_sp3_apob(config.generation, DEFAULT_TOM, &holes, cores);
+            let apob_bytes = apob::build_sp3_apob_with_sockets(
+                config.generation,
+                DEFAULT_TOM,
+                &holes,
+                cores,
+                config.sockets.get(),
+            );
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
@@ -1446,25 +1585,60 @@ impl Sp3 {
             flash: flash.clone(),
         };
 
-        let smn = Rc::new(RefCell::new(Sp3Smn::new(config.generation, flash, cores)));
-        let host_bridge = Sp3HostBridge::new(Rc::clone(&smn));
-        let psp_mmio_proxy = Sp3PspBarProxy { smn };
+        let sockets = config.sockets;
+        let total_rbs = 4 * sockets.get();
+        let per_rb: u8 = (256u16 / u16::from(total_rbs)) as u8;
+        let mut fabric = ServerFabric::new();
+        for s in 0..sockets.get() {
+            let mut smn_inner = Sp3Smn::new(config.generation, flash.clone(), cores);
+            if s > 0 {
+                smn_inner.set_peer_socket();
+            }
+            let smn = Rc::new(RefCell::new(smn_inner));
+            let df = Df3Node::new(config.generation, s, sockets);
+            let node_idx = fabric.add_node(s, 0, usize::from(s) * cores, Rc::clone(&smn), df);
+            const IOMS_ORDER: [u16; 4] = [0x1b, 0x18, 0x19, 0x1a];
+            for rb in 0..4u8 {
+                let bus = (s * 4 + rb).wrapping_mul(per_rb);
+                let ioms = IOMS_ORDER[usize::from(rb)];
+                // NBIO/IOHC SMN bank ordinal is `ioms - 0x18` (IOMS 0x1B -> bank 3, 0x18 -> 0, ...).
+                let bank = (ioms - 0x18) as u8;
+                let smn_base = 0x13f0_0000 + u32::from(bank) * 0x10_0000;
+                let fabric_id = (u16::from(s) << 5) | ioms;
+                fabric.add_root_bridge_routed(
+                    PciSegBus::new(0, bus),
+                    fabric_id,
+                    RootBridgeSlot {
+                        node: node_idx,
+                        rb_on_node: bank,
+                        host_bridge: HostBridge::new(0x1480, Rc::clone(&smn), bank),
+                        iommu: Some(IommuSlot {
+                            pci: IommuPci::new(0x1481, Rc::clone(&smn), smn_base, 0x8_0000),
+                            iommu: AmdIommu::default(),
+                        }),
+                        ioapic: IoApic::with_8bit_id(),
+                        ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
+                    },
+                );
+            }
+        }
 
         let irq_lines: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit = Pit::new(clock.clone(), irq_lines[0].clone());
         let isa_irqs = irq_lines.clone();
         let pic = Pic::new(irq_lines);
         let ioapic = IoApic::with_8bit_id();
-        let nbio_ioapic = IoApic::with_8bit_id();
         let cmos = Cmos::default();
         // AST2500 SUART1 (COM1 at 0x3f8) is the primary S8030 serial console!
         let com1 = Uart::new(console).with_interrupt(isa_irqs[4].clone());
-        let uarts = FchUarts::new(Box::new(std::io::sink()));
+        let uarts = FchUarts::new_with(|n| {
+            if n <= 1 {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::sink())
+            }
+        });
 
-        let df_base_id: u16 = match config.generation {
-            Sp3Gen::Rome => 0x1490,
-            Sp3Gen::Milan => 0x1650,
-        };
         let mut pci_functions = BTreeMap::new();
         let mut add_fn = |bdf: Bdf, id: Identity| {
             let mut func = PcieFunction::new(id);
@@ -1479,9 +1653,9 @@ impl Sp3 {
             pci_functions.insert(bdf, func);
         };
 
-        // IOMMU on each of the 4 NBIO quadrants (bus 0x00, 0x40, 0x80, 0xc0).
-        for &bus in &[0x00u8, 0x40, 0x80, 0xc0] {
-            add_fn(Bdf::new(bus, 0x00, 2), amd(0x1481, 0x00, 0x08_06_00, 0x00));
+        // Dummy host bridges and internal GPP bridges on each NBIO quadrant across all sockets.
+        for global_rb in 0..total_rbs {
+            let bus = global_rb.wrapping_mul(per_rb);
             add_fn(Bdf::new(bus, 0x01, 0), amd(0x1482, 0x00, 0x06_00_00, 0x80));
             add_fn(Bdf::new(bus, 0x03, 0), amd(0x1482, 0x00, 0x06_00_00, 0x80));
             add_fn(Bdf::new(bus, 0x08, 0), amd(0x1482, 0x00, 0x06_00_00, 0x80));
@@ -1496,15 +1670,6 @@ impl Sp3 {
         // FCH Huashan SMBus (00:14.0) & LPC Bridge (00:14.3).
         add_fn(Bdf::new(0, 0x14, 0), amd(0x790b, 0x51, 0x0c_05_00, 0x80));
         add_fn(Bdf::new(0, 0x14, 3), amd(0x790e, 0x51, 0x06_01_00, 0x80));
-
-        // Data Fabric F0..F7 (00:18.0..7).
-        for f in 0..8u8 {
-            let hdr = if f == 0 { 0x80 } else { 0x00 };
-            add_fn(
-                Bdf::new(0, 0x18, f),
-                amd(df_base_id + u16::from(f), 0x00, 0x06_00_00, hdr),
-            );
-        }
         drop(add_fn);
 
         if let Some(lpc) = pci_functions.get_mut(&Bdf::new(0, 0x14, 3)) {
@@ -1516,26 +1681,6 @@ impl Sp3 {
             // ROM Range 2 at 0x6c = 0xffff_ff00 (0xff00_0000..0xffff_ffff)
             lpc.write(0x6c, Width::B4, 0xffff_ff00);
         }
-        // DF3 F0 broadcast defaults:
-        if let Some(df0) = pci_functions.get_mut(&Bdf::new(0, 0x18, 0)) {
-            df0.write(0x040, Width::B4, 0x0000_0025); // FabricBlockInstanceCount (37 instances on Rome/Milan)
-            df0.write(0x0a0, Width::B4, 0x3f00_01b3); // bus 0x00..0x3f -> IOMS 0x1b
-            df0.write(0x0a4, Width::B4, 0x7f40_0183); // bus 0x40..0x7f -> IOMS 0x18
-            df0.write(0x0a8, Width::B4, 0xbf80_0193); // bus 0x80..0xbf -> IOMS 0x19
-            df0.write(0x0ac, Width::B4, 0xffc0_01a3); // bus 0xc0..0xff -> IOMS 0x1a
-            df0.write(0x104, Width::B4, 0x8000_0001); // DRAM hole at 2 GiB
-            df0.write(0x110, Width::B4, 0x0000_0003); // DRAM base 0
-            df0.write(0x114, Width::B4, 0x0007_f000); // DRAM limit 2 GiB
-            df0.write(0x200, Width::B4, 0x0000_8000); // MMIO base 0x8000_0000
-            df0.write(0x204, Width::B4, 0x0000_dfff); // MMIO limit 0xdfff_ffff
-            df0.write(0x208, Width::B4, (0x1b << 4) | 0x3); // -> IOMS 0x1b
-        }
-        // DF3 F1: F1x200[7:0]=0x01 (Die 0 present), F1x200[27]=0 (1 socket),
-        // F1x204[23:16]=4 (4 root bridges), F1x204[7:0]=1 (1 IOD die)
-        if let Some(df1) = pci_functions.get_mut(&Bdf::new(0, 0x18, 1)) {
-            df1.write(0x200, Width::B4, 0x0000_0001);
-            df1.write(0x204, Width::B4, 0x0004_0001);
-        }
 
         Self {
             generation: config.generation,
@@ -1544,18 +1689,17 @@ impl Sp3 {
             spi,
             flash_win,
             boot,
-            host_bridge,
+            fabric,
             pci_functions,
-            df3: Df3Indirect::new(),
             pci_address: ConfigAddress::default(),
             mmconf_base: DEFAULT_MMCONF_BASE,
+            mmconf_bus_bits: MMCONF_BUS_BITS as u8,
             mmconf_len: 1 << (MMCONF_BUS_BITS + 20),
             mmconf_enabled: true,
             pic,
             pit,
             cmos,
             ioapic,
-            nbio_ioapic,
             isa_irqs,
             com1,
             uarts,
@@ -1574,7 +1718,6 @@ impl Sp3 {
             port61: Latch::default(),
             cf9: Cf9Reset::default(),
             fch_mmio: FchAcpiMmio::new(clock),
-            psp_mmio_proxy,
             mmio: AddressMap::new(),
             io: AddressMap::new(),
             nvme_bridge: config.nvme_bridge,
@@ -1654,15 +1797,22 @@ impl Sp3 {
     }
 
     fn pci_device(&mut self, bdf: Bdf, offset: u64) -> Option<Hit<'_>> {
-        // All 4 NBIO quadrant host bridges (00/40/80/c0:00.0) share the socket-0 SMN.
-        if matches!(bdf.bus, 0x00 | 0x40 | 0x80 | 0xc0) && bdf.device == 0 && bdf.function == 0 {
-            return Some(Hit::new(&mut self.host_bridge, offset, "sp3_nbio_smn"));
+        self.pci_device_seg(0, bdf, offset)
+    }
+
+    fn pci_device_seg(&mut self, seg: u16, bdf: Bdf, offset: u64) -> Option<Hit<'_>> {
+        let ecam = EcamAddr {
+            segment: seg,
+            bus: bdf.bus,
+            dev: bdf.device,
+            func: bdf.function,
+            reg: offset as u16,
+        };
+        if self.fabric.has_pci(ecam) {
+            return self.fabric.pci_hit(ecam);
         }
-        // DF3 FICAA (00:18.4 0x5c) / FICAD (00:18.4 0x98).
-        if bdf == Bdf::new(0, 0x18, 4)
-            && ((0x5c..0x60).contains(&offset) || (0x98..0x9c).contains(&offset))
-        {
-            return Some(Hit::new(&mut self.df3, offset, "df3_indirect"));
+        if seg != 0 {
+            return None;
         }
         if bdf.bus != 0 && bdf.device == 0 && bdf.function == 0 {
             if self.nvme_bus() == Some(bdf.bus) {
@@ -1679,8 +1829,14 @@ impl Sp3 {
     }
 
     fn process_psp_cmd(&mut self) {
+        for idx in 0..self.fabric.nodes.len() {
+            self.process_psp_cmd_for_node(idx);
+        }
+    }
+
+    fn process_psp_cmd_for_node(&mut self, node_idx: usize) {
         const MBOX_PSP_INVALID_PARAMETER: u32 = 1;
-        let pending = self.host_bridge.smn.borrow().pending_psp_cmd;
+        let pending = self.fabric.nodes[node_idx].smn.borrow().pending_psp_cmd;
         let Some((cmd, buf)) = pending else {
             return;
         };
@@ -1692,6 +1848,9 @@ impl Sp3 {
             0
         };
         let mut status = if buf != 0 && !valid_buf {
+            MBOX_PSP_INVALID_PARAMETER
+        } else if node_idx != 0 && (0x50..=0x58).contains(&cmd) {
+            // Only the master socket's PSP owns SPI flash / ROM Armor.
             MBOX_PSP_INVALID_PARAMETER
         } else {
             0
@@ -1794,7 +1953,7 @@ impl Sp3 {
                     }
                 }
                 _ => {
-                    self.host_bridge
+                    self.fabric.nodes[node_idx]
                         .smn
                         .borrow_mut()
                         .assumptions
@@ -1811,42 +1970,9 @@ impl Sp3 {
         let event = format!(
             "PSP cmd={cmd:#04x}({name}) buf={buf:#x} size={total_size:#x} => status={status:#x}{sep}{detail}"
         );
-        let mut smn = self.host_bridge.smn.borrow_mut();
+        let mut smn = self.fabric.nodes[node_idx].smn.borrow_mut();
         smn.push_trace(event);
         smn.complete_psp_cmd(status as u16);
-    }
-}
-
-impl Device for Df3Indirect {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        match offset & !3 {
-            0x5c => (u64::from(self.ficaa) >> ((offset & 3) * 8)) & width.mask(),
-            0x98 => self.read_ficad(offset, width),
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset & !3 {
-            0x5c => {
-                let shift = (offset & 3) * 8;
-                let mask = (width.mask() as u32) << shift;
-                self.ficaa = (self.ficaa & !mask) | (((value as u32) << shift) & mask);
-            }
-            0x98 => self.write_ficad(offset, width, value),
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x5c => Some("df3_ficaa".into()),
-            0x98 => {
-                let (inst, func, reg) = self.target();
-                Some(format!("df3_ficad[inst={inst:#x},f{func},r={reg:#x}]"))
-            }
-            _ => None,
-        }
     }
 }
 
@@ -1856,17 +1982,15 @@ impl Chipset for Sp3 {
         if address < DEFAULT_TOM {
             return Some(Hit::new(&mut self.ram, address, "ram").quiet());
         }
-        // ECAM / MMCONF
+        // ECAM / MMCONF (segment-aware)
         if self.mmconf_enabled
-            && address >= self.mmconf_base
-            && address < self.mmconf_base + self.mmconf_len
+            && let Some(ecam) = decode_ecam(address, self.mmconf_base, self.mmconf_bus_bits)
         {
-            let rel = address - self.mmconf_base;
-            let bus = ((rel >> 20) & 0xff) as u8;
-            let dev = ((rel >> 15) & 0x1f) as u8;
-            let func = ((rel >> 12) & 0x07) as u8;
-            let reg = rel & 0xfff;
-            return self.pci_device(Bdf::new(bus, dev, func), reg);
+            return self.pci_device_seg(
+                ecam.segment,
+                Bdf::new(ecam.bus, ecam.dev, ecam.func),
+                u64::from(ecam.reg),
+            );
         }
         // ROM2 (banked via SPIx5C) / ROM3 (linear 64 MiB)
         if let Some(off) = self.flash_offset(address) {
@@ -1880,25 +2004,9 @@ impl Chipset for Sp3 {
         if (0xfec0_0000..0xfec0_1000).contains(&address) {
             return Some(Hit::new(&mut self.ioapic, address - 0xfec0_0000, "ioapic"));
         }
-        // NBIO IOAPIC (if mapped via NBIO_IOAPIC_BAR_LO)
-        if let Some(base) = self.host_bridge.smn.borrow().ioapic_bar()
-            && (base..base + 0x1000).contains(&address)
-        {
-            return Some(Hit::new(
-                &mut self.nbio_ioapic,
-                address - base,
-                "nbio_ioapic",
-            ));
-        }
-        // PSP BAR MMIO (if mapped via NBIO_PSP_BAR_LO)
-        if let Some(base) = self.host_bridge.smn.borrow().psp_bar()
-            && (base..base + 0x10_0000).contains(&address)
-        {
-            return Some(Hit::new(
-                &mut self.psp_mmio_proxy,
-                address - base,
-                "psp_bar",
-            ));
+        // Fabric MMIO across all sockets (PSP BARs, IOMMUs, NBIO IOAPICs, secondary FCHs)
+        if self.fabric.has_mmio(address) {
+            return self.fabric.mmio_hit(address);
         }
         // HPET (0xfed0_0000)
         if (0xfed0_0000..0xfed0_0400).contains(&address) {
@@ -2043,8 +2151,9 @@ impl Chipset for Sp3 {
     fn msr_written(&mut self, msr: u32, value: u64) {
         if msr == MSR_MMIO_CONF_BASE {
             self.mmconf_enabled = (value & 1) != 0;
-            let bits = ((value >> 2) & 0xf).min(8);
-            self.mmconf_len = 1u64 << (bits + 20);
+            let bits = ((value >> 2) & 0xf).min(12) as u8;
+            self.mmconf_bus_bits = if bits == 0 { 8 } else { bits };
+            self.mmconf_len = 1u64 << (u32::from(self.mmconf_bus_bits) + 20);
             self.mmconf_base = value & 0x0000_ffff_fff0_0000;
             self.extra_trace.push(format!(
                 "MSR MMIO_CONF_BASE <= {value:#x} (en={} base={:#x} len={:#x})",
@@ -2062,14 +2171,20 @@ impl Chipset for Sp3 {
         self.hpet.tick(&mut self.ioapic);
         self.spi.tick();
         self.process_psp_cmd();
+        self.fabric.tick_iommus(&mut self.ram);
 
-        if let Some(id) = self
-            .host_bridge
-            .smn
-            .borrow_mut()
-            .take_pending_nbio_ioapic_id()
-        {
-            self.nbio_ioapic.set_id(id);
+        for node_idx in 0..self.fabric.nodes.len() {
+            if let Some(id) = self.fabric.nodes[node_idx]
+                .smn
+                .borrow_mut()
+                .take_pending_nbio_ioapic_id()
+            {
+                for slot in self.fabric.rbs.values_mut() {
+                    if slot.node == node_idx && slot.rb_on_node == 0 {
+                        slot.ioapic.set_id(id);
+                    }
+                }
+            }
         }
 
         // Tick NVMe and NIC with DMA access to RAM.
@@ -2093,12 +2208,20 @@ impl Chipset for Sp3 {
     }
 
     fn report_gaps(&self, audit: &mut femu_pc::Audit) {
-        self.host_bridge.smn.borrow().assumptions.report(audit);
+        for node in &self.fabric.nodes {
+            node.smn.borrow().assumptions.report(audit);
+        }
+    }
+
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
+        self.fabric.drain_released_cores(out);
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = std::mem::take(&mut self.extra_trace);
-        events.extend(self.host_bridge.smn.borrow_mut().take_trace_events());
+        for node in &self.fabric.nodes {
+            events.extend(node.smn.borrow_mut().take_trace_events());
+        }
         events.extend(self.spi.take_trace_events());
         events.append(&mut self.post.trace_events);
         events.extend(self.kcs3.take_trace_events());
@@ -2107,19 +2230,19 @@ impl Chipset for Sp3 {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.pic.pending() || self.ioapic.pending() || self.nbio_ioapic.pending()
+        self.pic.pending() || self.ioapic.pending() || self.fabric.interrupt_pending(&mut self.ram)
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
         self.ioapic
             .acknowledge()
-            .or_else(|| self.nbio_ioapic.acknowledge())
+            .or_else(|| self.fabric.acknowledge_interrupt(&mut self.ram))
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
         self.ioapic.eoi(vector);
-        self.nbio_ioapic.eoi(vector);
+        self.fabric.eoi(vector, &mut self.ram);
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2250,12 +2373,15 @@ mod tests {
 
         // 4. PSP ArmorEnterSmmMode (0x50) locks SPI100 for direct host writes.
         sp3.ram.write(0x1000, Width::B4, 16);
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_BUF_LO, 0x1000);
-        sp3.host_bridge.smn.borrow_mut().write(MP0_C2P_BUF_HI, 0);
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
+            .smn
+            .borrow_mut()
+            .write(MP0_C2P_BUF_HI, 0);
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_CMD, 0x50 << 16);
@@ -2301,7 +2427,7 @@ mod tests {
 
         // Exercise SMU v11 GetSmuVersion + DXIO SM_START -> MAPPED -> DONE.
         {
-            let mut smn = sp3.host_bridge.smn.borrow_mut();
+            let mut smn = sp3.fabric.nodes[0].smn.borrow_mut();
             smn.write(SMU_V11_RESP, 0);
             smn.write(SMU_V11_MSG, 0x00);
             assert_eq!(smn.read(SMU_V11_RESP), SMU_RESP_UNKNOWN_CMD);
@@ -2380,12 +2506,15 @@ mod tests {
         sp3.ram.write(0x200c, Width::B8, 0x3000); // ptr
         sp3.ram.write(0x2014, Width::B4, 0); // off
         sp3.ram.write(0x2018, Width::B4, 4096); // len
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_BUF_LO, 0x2000);
-        sp3.host_bridge.smn.borrow_mut().write(MP0_C2P_BUF_HI, 0);
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
+            .smn
+            .borrow_mut()
+            .write(MP0_C2P_BUF_HI, 0);
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_CMD, 0x51 << 16);
@@ -2394,11 +2523,11 @@ mod tests {
 
         // Enable ROM Armor (0x50), then send an invalid erase size (123 bytes).
         sp3.ram.write(0x1000, Width::B4, 16);
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_BUF_LO, 0x1000);
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_CMD, 0x50 << 16);
@@ -2406,15 +2535,81 @@ mod tests {
         assert_eq!(sp3.ram.read(0x1004, Width::B4) as u32, 0);
 
         sp3.ram.write(0x2018, Width::B4, 123); // non-4K/64K erase len
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_BUF_LO, 0x2000);
-        sp3.host_bridge
+        sp3.fabric.nodes[0]
             .smn
             .borrow_mut()
             .write(MP0_C2P_CMD, 0x51 << 16);
         sp3.tick();
         assert_eq!(sp3.ram.read(0x2004, Width::B4) as u32, 1);
+    }
+
+    #[test]
+    fn sp3_2p_exposes_two_df3_nodes_eight_rbs_and_per_socket_smn() {
+        let mut cfg = Sp3Config::s8030(Sp3Gen::Milan, CoreCount::new(4).unwrap());
+        cfg.sockets = SocketCount::Two;
+        let mut sp3 = Sp3::new(
+            vec![0xffu8; 16 * 1024 * 1024],
+            dummy_boot(0),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            cfg,
+        );
+        // Both DF3 nodes (00:18.x and 00:19.x) respond with Milan DF IDs (1022:1650).
+        for dev in [0x18u8, 0x19] {
+            let id = {
+                let hit = sp3.pci_device(Bdf::new(0, dev, 0), 0x00).unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(id, 0x1650_1022);
+        }
+        // F1x200 bit 27 (OtherSocketPresent) is set, F1x204[23:16] = 8 root bridges.
+        let f1_200 = {
+            let hit = sp3.pci_device(Bdf::new(0, 0x18, 1), 0x200).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_ne!(f1_200 & (1 << 27), 0);
+        let f1_204 = {
+            let hit = sp3.pci_device(Bdf::new(0, 0x18, 1), 0x204).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!((f1_204 >> 16) & 0xff, 8);
+
+        // All 8 root bridges (stride 0x20) expose Host Bridge (1022:1480) + IOMMU (1022:1481).
+        for rb in 0..8u8 {
+            let bus = rb * 0x20;
+            let hb_id = {
+                let hit = sp3.pci_device(Bdf::new(bus, 0, 0), 0x00).unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(hb_id, 0x1480_1022);
+            let iommu_id = {
+                let hit = sp3.pci_device(Bdf::new(bus, 0, 2), 0x00).unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(iommu_id, 0x1481_1022);
+        }
+
+        // Socket 0 (bus 0x00) and Socket 1 (bus 0x80) have independent SMN fabrics.
+        {
+            let hit = sp3.pci_device(Bdf::new(0x00, 0, 0), 0x60).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0x13b1_02f0);
+        }
+        {
+            let hit = sp3.pci_device(Bdf::new(0x00, 0, 0), 0x64).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0xfec2_0001);
+        }
+        {
+            let hit = sp3.pci_device(Bdf::new(0x80, 0, 0), 0x60).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0x13b1_02f0);
+        }
+        let s1_ioapic = {
+            let hit = sp3.pci_device(Bdf::new(0x80, 0, 0), 0x64).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(s1_ioapic, 0, "Socket 1 SMN must be isolated from Socket 0");
     }
 }

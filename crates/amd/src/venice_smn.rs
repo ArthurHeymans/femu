@@ -141,6 +141,7 @@ pub struct MailboxLogEntry {
 /// Per-IOD SMN register fabric for Venice (SP7).
 pub struct VeniceSmn {
     pub iod_index: usize,
+    pub cores_per_ccd: u32,
     regs: BTreeMap<u32, u32>,
     flash: NorFlash,
     smu_resp: u32,
@@ -199,6 +200,7 @@ impl VeniceSmn {
 
         Self {
             iod_index,
+            cores_per_ccd: 1,
             regs,
             flash,
             smu_resp: SMU_RESP_OK,
@@ -490,5 +492,40 @@ impl VeniceSmn {
             response,
             args_out: [0; 6],
         });
+    }
+}
+
+impl crate::fabric::SmnNode for VeniceSmn {
+    fn read(&mut self, addr: u32) -> u32 {
+        VeniceSmn::read(self, addr)
+    }
+
+    fn write(&mut self, addr: u32, value: u32) {
+        VeniceSmn::write(self, addr, value);
+    }
+
+    fn psp_bar(&self) -> Option<(u64, u64)> {
+        self.psp_bar_base().map(|base| (base, 0x10_0000))
+    }
+
+    fn nbio_ioapic_bar(&self, rb: u8) -> Option<u64> {
+        self.ioapic_bar_base(u32::from(rb))
+    }
+
+    fn secondary_fch_mmio(&self) -> Option<u64> {
+        self.fch_acpi_mmio_base
+    }
+
+    fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
+        if self.cores_per_ccd == 0 {
+            self.pending_ap_launches.clear();
+            return;
+        }
+        let per_ccd = self.cores_per_ccd;
+        for (ccd, thread_bit) in self.pending_ap_launches.drain(..) {
+            if ccd == 0 && thread_bit < per_ccd {
+                out.push(base_cpu.saturating_add(thread_bit as usize));
+            }
+        }
     }
 }

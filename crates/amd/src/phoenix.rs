@@ -24,6 +24,10 @@ use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::fabric::{
+    DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci, IommuSlot,
+    PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, decode_ecam,
+};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchSmiStatusMmio,
     FchUarts, PciIntr, PostPort, SwSmiState,
@@ -163,11 +167,13 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
-    let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
+    let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x1 => {
-            regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+            regs[1] = (regs[1] & !0x00ff_0000) | ((per_socket & 0xff) << 16);
         }
         0xb => {
             match subleaf {
@@ -177,10 +183,10 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
                     regs[1] = 1;
                     regs[3] = apic_id;
                 }
-                // Subleaf 1 (Core level): `num_cores` logical processors in package.
+                // Subleaf 1 (Core level): `per_socket` logical processors in package.
                 1 => {
-                    regs[0] = num_cores.next_power_of_two().trailing_zeros();
-                    regs[1] = num_cores;
+                    regs[0] = pkg_shift;
+                    regs[1] = per_socket;
                     regs[3] = apic_id;
                 }
                 // Subleaves >= 2: level type 0, ECX[7:0] = subleaf, EDX = x2APIC ID.
@@ -190,12 +196,12 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
             }
         }
         0x8000_0008 => {
-            // ECX[7:0] = NC (logical cores - 1), ECX[15:12] = ApicIdSize.
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
+            // ECX[7:0] = NC (logical cores per package - 1), ECX[15:12] = ApicIdSize.
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
                 0
             } else {
-                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+                pkg_shift.min(0xf)
             };
             regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
         }
@@ -203,8 +209,9 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
             // AMD Processor Topology Information:
             // EAX = ExtendedApicId, EBX[7:0] = CoreId, EBX[15:8] = ThreadsPerCore - 1 (0 = 1 thread).
             regs[0] = apic_id;
-            regs[1] = apic_id;
-            regs[2] = 0;
+            regs[1] = local_core;
+            let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
+            regs[2] = (nodes_per_proc << 8) | u32::from(topology.node_id());
         }
         _ => {}
     }
@@ -314,6 +321,7 @@ pub fn ryzen_8945hs_with_cores(cores: CoreCount) -> CpuModel {
         cpuid,
         msrs: msrs(),
         cores: cores.get(),
+        topology: Vec::new(),
         tsc_mhz: 4000,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -336,8 +344,10 @@ fn cpuid_epyc(
     max_ext: u32,
 ) -> [u32; 4] {
     let mut regs = cpuid(leaf, subleaf, topology);
-    let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
+    let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x1 => {
             regs[0] = signature;
@@ -356,16 +366,25 @@ fn cpuid_epyc(
         0x8000_0002 => regs = brand[0],
         0x8000_0003 => regs = brand[1],
         0x8000_0004 => regs = brand[2],
+        0x8000_001e => {
+            let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
+            regs = [
+                apic_id,
+                local_core,
+                (nodes_per_proc << 8) | u32::from(topology.node_id()),
+                0,
+            ];
+        }
         0x8000_0026 => {
             // Extended CPU Topology (Zen 5 / Turin):
             // subleaf 0: Core level, subleaf 1: Complex/CCX, subleaf 2: CCD, subleaf 3: Socket.
-            let ccx_shift = num_cores.next_power_of_two().trailing_zeros().max(4);
-            let socket_shift = ccx_shift + 4;
+            let ccx_shift = per_socket.next_power_of_two().trailing_zeros().max(4);
+            let socket_shift = pkg_shift.max(ccx_shift);
             match subleaf {
                 0 => regs = [0, 1, 0x0100, apic_id],
-                1 => regs = [ccx_shift, num_cores, 0x0201, apic_id],
-                2 => regs = [ccx_shift, num_cores, 0x0302, apic_id],
-                3 => regs = [socket_shift, num_cores, 0x0403, apic_id],
+                1 => regs = [ccx_shift, per_socket, 0x0201, apic_id],
+                2 => regs = [ccx_shift, per_socket, 0x0302, apic_id],
+                3 => regs = [socket_shift, per_socket, 0x0403, apic_id],
                 _ => regs = [0, 0, subleaf & 0xff, apic_id],
             }
         }
@@ -431,15 +450,53 @@ fn cpuid_turin(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     )
 }
 
-/// Returns the [`CpuModel`] for an [`AmdSoc`] with `cores` logical cores.
+/// Returns the [`CpuModel`] for an [`AmdSoc`] with `cores` logical cores (1P).
 pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
+    cpu_model_for_sockets(soc, SocketCount::One, cores)
+}
+
+/// Returns the [`CpuModel`] for an [`AmdSoc`] with `sockets` (1P or 2P) and
+/// `cores_per_socket` logical cores per socket.
+pub fn cpu_model_for_sockets(
+    soc: AmdSoc,
+    sockets: SocketCount,
+    cores_per_socket: CoreCount,
+) -> CpuModel {
+    let per_socket = cores_per_socket.get();
+    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(4) + 4;
+    let rbs_per_die = match soc {
+        AmdSoc::Turin => 8,
+        AmdSoc::Genoa | AmdSoc::Siena => 4,
+        AmdSoc::Phoenix => 1,
+    };
+    let topology = if sockets == SocketCount::Two {
+        SocketTopology {
+            sockets,
+            dies_per_socket: 1,
+            rbs_per_die,
+            buses_per_rb: 0x20,
+            cores_per_die: per_socket,
+            apic_socket_shift: shift,
+            apic_die_shift: 0,
+        }
+        .cpu_topologies()
+    } else {
+        Vec::new()
+    };
+    let total_cores = if topology.is_empty() {
+        per_socket
+    } else {
+        topology.len()
+    };
     let mut cpu_msrs = msrs();
     if soc == AmdSoc::Turin {
         // Turin PSP/ABL initializes MMIO_CONF_BASE to 0x3ffb_0000_0000 with BusRange=9 (512 buses).
         if let Some(spec) = cpu_msrs.iter_mut().find(|m| m.index == MSR_MMIO_CONF_BASE) {
             *spec = MsrSpec::rw(MSR_MMIO_CONF_BASE, 0x0000_3ffb_0000_0025);
         }
-        // x2APIC MSRs (0x800..0x83f) used by Turin MP/SMM bring-up.
+    }
+    if soc == AmdSoc::Turin || sockets == SocketCount::Two {
+        // x2APIC MSRs (0x800..0x83f) used by Turin and 2P server MP/SMM bring-up.
         cpu_msrs.extend([
             MsrSpec::ro(0x802, 0),           // IA32_X2APIC_APICID (BSP = 0)
             MsrSpec::ro(0x803, 0x0005_0014), // IA32_X2APIC_VERSION
@@ -460,13 +517,14 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
         ]);
     }
     match soc {
-        AmdSoc::Phoenix => ryzen_8945hs_with_cores(cores),
+        AmdSoc::Phoenix => ryzen_8945hs_with_cores(cores_per_socket),
         AmdSoc::Siena => CpuModel {
             vendor: CpuVendor::Amd,
             signature: SIENA_SIGNATURE,
             cpuid: cpuid_siena,
             msrs: cpu_msrs,
-            cores: cores.get(),
+            cores: total_cores,
+            topology,
             tsc_mhz: 2650,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
@@ -475,7 +533,8 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
             signature: GENOA_SIGNATURE,
             cpuid: cpuid_genoa,
             msrs: cpu_msrs,
-            cores: cores.get(),
+            cores: total_cores,
+            topology,
             tsc_mhz: 3250,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
@@ -484,10 +543,283 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
             signature: TURIN_SIGNATURE,
             cpuid: cpuid_turin,
             msrs: cpu_msrs,
-            cores: cores.get(),
+            cores: total_cores,
+            topology,
             tsc_mhz: 3550,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
+    }
+}
+
+/// Per-socket DF4 / DF4.5 PCI node (`00:18.0..7` Socket 0, `00:19.0..7` Socket 1)
+/// with FICAA (`F4x80..90`) / FICAD (`F4xA0..C0`) synthesis for Genoa and Turin.
+pub struct Df4Node {
+    socket: u8,
+    soc: AmdSoc,
+    funcs: SharedDf,
+}
+
+impl Df4Node {
+    pub fn new(soc: AmdSoc, socket: u8, sockets: SocketCount, cores: usize) -> Self {
+        let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
+            let mut func = PcieFunction::new(amd(
+                0x14f0 + f as u16,
+                0x00,
+                0x06_00_00,
+                if f == 0 { 0x80 } else { 0x00 },
+            ));
+            for i in 0..6 {
+                func.header.set_unused_bar(i);
+            }
+            func
+        });
+        Self::populate(&mut funcs, soc, socket, sockets, cores);
+        Self {
+            socket,
+            soc,
+            funcs: Rc::new(RefCell::new(funcs)),
+        }
+    }
+
+    pub fn from_shared(soc: AmdSoc, socket: u8, funcs: SharedDf) -> Self {
+        Self { socket, soc, funcs }
+    }
+
+    pub fn populate(
+        df_ref: &mut [PcieFunction; 8],
+        soc: AmdSoc,
+        socket: u8,
+        sockets: SocketCount,
+        cores: usize,
+    ) {
+        let primary_fabric_id: u64 = (u64::from(socket) << 8)
+            | match soc {
+                AmdSoc::Phoenix => 0x13,
+                AmdSoc::Siena | AmdSoc::Genoa => 0x22,
+                AmdSoc::Turin => 0x24,
+            };
+        let df0 = &mut df_ref[0];
+        df0.write(0x40, Width::B4, 0x0400_0040);
+        df0.write(0x44, Width::B4, 0x0000_0001);
+        df0.write(0x50, Width::B4, primary_fabric_id << 8);
+        match (soc, sockets) {
+            (AmdSoc::Phoenix, _) => {
+                df0.write(0xc80, Width::B4, 0x0000_0003);
+                df0.write(0xc84, Width::B4, 0x00ff_0013);
+            }
+            (AmdSoc::Siena | AmdSoc::Genoa, SocketCount::One) => {
+                let routes: [(u64, u64, u64); 4] = [
+                    (0x00, 0x3f, 0x22),
+                    (0x40, 0x7f, 0x20),
+                    (0x80, 0xbf, 0x21),
+                    (0xc0, 0xff, 0x23),
+                ];
+                for (i, (base, limit, fid)) in routes.into_iter().enumerate() {
+                    let off = 0xc80 + (i as u64) * 8;
+                    df0.write(off, Width::B4, (base << 16) | 0x3);
+                    df0.write(off + 4, Width::B4, (limit << 16) | fid);
+                }
+            }
+            (AmdSoc::Siena | AmdSoc::Genoa, SocketCount::Two) => {
+                let order: [u64; 4] = [0x22, 0x20, 0x21, 0x23];
+                let mut pair = 0u64;
+                for s in 0..2u64 {
+                    for &ios in &order {
+                        let base = pair * 0x20;
+                        let limit = base + 0x1f;
+                        let fid = (s << 8) | ios;
+                        let off = 0xc80 + pair * 8;
+                        df0.write(off, Width::B4, (base << 16) | 0x3);
+                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
+                        pair += 1;
+                    }
+                }
+            }
+            (AmdSoc::Turin, _) => {
+                let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
+                let mut pair = 0u64;
+                for s in 0..u64::from(sockets.get()) {
+                    for (i, &ios) in fids.iter().enumerate() {
+                        let base = (i as u64) * 0x20;
+                        let limit = base + 0x1f;
+                        let fid = (s << 8) | ios;
+                        let off = 0xc80 + pair * 8;
+                        df0.write(off, Width::B4, (base << 16) | (s << 8) | 0x3);
+                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
+                        pair += 1;
+                    }
+                }
+            }
+        }
+        match soc {
+            AmdSoc::Siena | AmdSoc::Genoa => {
+                let io_rules: [(u64, u64, u64); 4] = [
+                    (0x0, 0x7, 0x22),
+                    (0x8, 0x9, 0x20),
+                    (0xa, 0xb, 0x21),
+                    (0xc, 0xf, 0x23),
+                ];
+                for (i, (base_4k, limit_4k, fid)) in io_rules.into_iter().enumerate() {
+                    let off = 0xd00 + (i as u64) * 8;
+                    let flags = if i == 0 { 0x23 } else { 0x03 };
+                    df0.write(off, Width::B4, (base_4k << 16) | flags);
+                    df0.write(off + 4, Width::B4, (limit_4k << 16) | fid);
+                }
+                let mmio_rules: [(u64, u64, u64); 4] = [
+                    (0x0000_8000, 0x0000_afff, 0x22),
+                    (0x0000_b000, 0x0000_bfff, 0x20),
+                    (0x0000_c000, 0x0000_cfff, 0x21),
+                    (0x0000_d000, 0x0000_dfff, 0x23),
+                ];
+                for (i, (base, limit, fid)) in mmio_rules.into_iter().enumerate() {
+                    let off = 0xd80 + (i as u64) * 0x10;
+                    df0.write(off, Width::B4, base);
+                    df0.write(off + 4, Width::B4, limit);
+                    df0.write(off + 8, Width::B4, (fid << 16) | 0x3);
+                }
+            }
+            AmdSoc::Turin => {
+                let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
+                for (i, fid) in fids.into_iter().enumerate() {
+                    let io_off = 0xd00 + (i as u64) * 8;
+                    let base_4k = (i as u64) * 2;
+                    let limit_4k = base_4k + 1;
+                    let flags = if i == 0 { 0x23 } else { 0x03 };
+                    df0.write(io_off, Width::B4, (base_4k << 16) | flags);
+                    df0.write(io_off + 4, Width::B4, (limit_4k << 16) | fid);
+
+                    let mmio_off = 0xd80 + (i as u64) * 0x10;
+                    let m_base = 0x8000 + (i as u64) * 0x0c00;
+                    let m_limit = m_base + 0x0bff;
+                    df0.write(mmio_off, Width::B4, m_base);
+                    df0.write(mmio_off + 4, Width::B4, m_limit);
+                    df0.write(mmio_off + 8, Width::B4, (fid << 16) | 0x3);
+                }
+            }
+            AmdSoc::Phoenix => {
+                df0.write(0xd00, Width::B4, 0x0000_0023);
+                df0.write(0xd04, Width::B4, 0x000f_0000 | primary_fabric_id);
+                df0.write(0xd80, Width::B4, 0x0000_8000);
+                df0.write(0xd84, Width::B4, 0x0000_dfff);
+                df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
+            }
+        }
+        let core_mask = 1u64.wrapping_shl(cores.min(32) as u32).wrapping_sub(1) as u32;
+        df_ref[1].write(0x104, Width::B4, 0x0000_0001);
+        df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
+        df_ref[7].write(0x104, Width::B4, 0x8000_0001);
+        df_ref[7].write(0xe00, Width::B4, 0x0000_0000);
+        df_ref[7].write(0xe04, Width::B4, 0x0000_0007);
+        df_ref[7].write(0xe08, Width::B4, 0x0000_0003);
+        let ioms_count: u64 = match soc {
+            AmdSoc::Phoenix => 1,
+            AmdSoc::Siena | AmdSoc::Genoa => 4,
+            AmdSoc::Turin => 8,
+        };
+        let other_socket = u64::from(sockets.get() - 1) << 8;
+        df_ref[4].write(0x180, Width::B4, other_socket);
+        df_ref[4].write(
+            0x184,
+            Width::B4,
+            (ioms_count << 8) | u64::from(sockets.get()),
+        );
+        df_ref[4].write(0x1a8, Width::B4, u64::from(sockets.get() - 1) << 30);
+    }
+}
+
+impl DfNode for Df4Node {
+    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
+        let mut funcs = self.funcs.borrow_mut();
+        if func == 4 && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0 {
+            let pair = (offset - 0xa0) / 8;
+            let ficaa = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
+            let inst_en = (ficaa & 1) != 0;
+            let inst_id = ((ficaa >> 16) & 0xff) as u8;
+            let target_fn = ((ficaa >> 11) & 7) as usize;
+            let reg = u64::from(((ficaa >> 1) & 0x3ff) << 2) + (offset & 3);
+            if target_fn == 0 && inst_en && (reg == 0x44 || reg == 0x50) {
+                match self.soc {
+                    AmdSoc::Turin if (0x28u8..=0x2f).contains(&inst_id) => {
+                        if reg == 0x44 {
+                            return 1;
+                        }
+                        let fid =
+                            (u64::from(self.socket) << 8) | u64::from(0x20 + (inst_id - 0x28));
+                        return (fid << 8) | u64::from(inst_id);
+                    }
+                    AmdSoc::Siena | AmdSoc::Genoa if (0x24u8..=0x27).contains(&inst_id) => {
+                        if reg == 0x44 {
+                            return 1;
+                        }
+                        let fid =
+                            (u64::from(self.socket) << 8) | u64::from(0x20 + (inst_id - 0x24));
+                        return (fid << 8) | u64::from(inst_id);
+                    }
+                    _ => {}
+                }
+            }
+            return funcs[target_fn].read(reg, width);
+        }
+        funcs[usize::from(func)].read(offset, width)
+    }
+
+    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
+        let mut funcs = self.funcs.borrow_mut();
+        if func == 4 && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0 {
+            let pair = (offset - 0xa0) / 8;
+            let ficaa = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
+            let target_fn = ((ficaa >> 11) & 7) as usize;
+            let reg = u64::from(((ficaa >> 1) & 0x3ff) << 2) + (offset & 3);
+            funcs[target_fn].write(reg, width, value);
+            return;
+        }
+        funcs[usize::from(func)].write(offset, width, value);
+    }
+
+    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
+        self.funcs.borrow()[usize::from(func)].name(offset)
+    }
+
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        let mut funcs = self.funcs.borrow_mut();
+        let pairs: u64 = if self.soc == AmdSoc::Turin { 16 } else { 8 };
+        for i in 0..pairs {
+            let base_reg = funcs[0].read(0xc80 + i * 8, Width::B4) as u32;
+            if (base_reg & 3) != 3 {
+                continue;
+            }
+            let r_seg = ((base_reg >> 8) & 0x7f) as u16;
+            let r_base = ((base_reg >> 16) & 0xff) as u8;
+            let limit_reg = funcs[0].read(0xc84 + i * 8, Width::B4) as u32;
+            let r_limit = ((limit_reg >> 16) & 0xff) as u8;
+            if r_seg == seg && bus >= r_base && bus <= r_limit {
+                let dst = (limit_reg & 0xfff) as u16;
+                return Some(Some((dst, r_base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        let mut funcs = self.funcs.borrow_mut();
+        let pairs: u64 = if self.soc == AmdSoc::Turin { 32 } else { 16 };
+        for i in 0..pairs {
+            let ctrl = funcs[0].read(0xd88 + i * 16, Width::B4) as u32;
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let ext = funcs[0].read(0xd8c + i * 16, Width::B4) as u32;
+            let base =
+                (funcs[0].read(0xd80 + i * 16, Width::B4) << 16) | (u64::from(ext & 0xff) << 48);
+            let limit = (funcs[0].read(0xd84 + i * 16, Width::B4) << 16)
+                | 0xffff
+                | (u64::from((ext >> 16) & 0xff) << 48);
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 16) & 0xfff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
     }
 }
 
@@ -1029,10 +1361,13 @@ pub struct Phoenix {
     pub boot: PspBootImage,
     pub host_bridge: HostBridge,
     df_views: [DfView; 8],
+    /// Secondary socket fabric (Socket 1 DF4 node `00:19.x`, SMN, RBs, IOMMUs, NBIO IOAPICs, PSP BAR).
+    pub peer_fabric: ServerFabric<Smn, Df4Node>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     /// Dynamic ECAM (MMCONF) base and size (from `MSR_MMIO_CONF_BASE`).
     mmconf_base: u64,
+    mmconf_bus_bits: u8,
     mmconf_len: u64,
     mmconf_enabled: bool,
     pub pic: Pic,
@@ -1237,14 +1572,18 @@ const DEFAULT_NVME_BRIDGE: Bdf = Bdf::new(0, 0x02, 5);
 pub struct PhoenixConfig {
     /// PCIe GPP Root Port BDF hosting the NVMe SSD (`00:02.5` on K11, `00:02.4` on Framework 16).
     pub nvme_bridge: Bdf,
-    /// Number of logical CPU cores (`1..=8`).
+    /// Number of logical CPU cores per socket (`1..=8`).
     pub cores: CoreCount,
+    /// Number of sockets (1P or 2P, supported on Genoa and Turin).
+    pub sockets: SocketCount,
     /// Target AMD Zen SoC generation (Phoenix, Siena, Genoa, or Turin).
     pub soc: AmdSoc,
     /// Start with SPI ROM Armor write lockdown active.
     pub spi_lock: bool,
     /// Additional write-protected SPI flash byte ranges (e.g. active A/B slot).
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
+    /// Optional override for initial ECAM (MMCONF) base address.
+    pub mmconf_base: Option<u64>,
 }
 
 impl Default for PhoenixConfig {
@@ -1252,9 +1591,11 @@ impl Default for PhoenixConfig {
         Self {
             nvme_bridge: DEFAULT_NVME_BRIDGE,
             cores: CoreCount::ONE,
+            sockets: SocketCount::One,
             soc: AmdSoc::Phoenix,
             spi_lock: false,
             spi_protected_ranges: Vec::new(),
+            mmconf_base: None,
         }
     }
 }
@@ -1290,12 +1631,28 @@ impl Phoenix {
         //    holes causes MemDetect's [1M..TOM-TSEG) SystemMemory HOB to overlap
         //    and get dropped by DxeCore GCD init).
         if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
+            let mut holes = vec![MemoryHole {
                 base: DEFAULT_TOM,
                 size: 0x1_0000_0000 - DEFAULT_TOM,
                 kind: HoleType::Mmio,
             }];
-            let apob_bytes = apob::build_apob_for_soc(config.soc, DEFAULT_TOM, &holes, cores);
+            if config.soc == AmdSoc::Turin {
+                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
+                holes.push(MemoryHole {
+                    base: EINJ_BUF_BASE,
+                    size: 0x1_0000,
+                    kind: HoleType::ReservedRasEinj,
+                });
+                // Supported error types (Memory Correctable) at Buffer+0x00.
+                write_ram(&mut ram, EINJ_BUF_BASE, &0x0000_0008u32.to_le_bytes());
+            }
+            let apob_bytes = apob::build_apob_for_soc_with_sockets(
+                config.soc,
+                DEFAULT_TOM,
+                &holes,
+                cores,
+                config.sockets.get(),
+            );
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
@@ -1305,7 +1662,12 @@ impl Phoenix {
         let pic = Pic::new(irq_lines);
         let ioapic = IoApic::with_8bit_id();
         let cmos = Cmos::default();
-        let uarts = FchUarts::new(console);
+        let mut console = Some(console);
+        let uarts = FchUarts::new_with(|n| match n {
+            0 => console.take().expect("one console"),
+            1 => Box::new(std::io::stderr()),
+            _ => Box::new(std::io::sink()),
+        });
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
 
         let mut pci_functions = BTreeMap::new();
@@ -1333,131 +1695,13 @@ impl Phoenix {
         }
         {
             let mut df_ref = df.borrow_mut();
-            let df0 = &mut df_ref[0];
-            let primary_fabric_id: u64 = match config.soc {
-                AmdSoc::Phoenix => 0x13,
-                AmdSoc::Siena | AmdSoc::Genoa => 0x22,
-                AmdSoc::Turin => 0x24,
-            };
-            // F0x40 FabricBlockInstanceCount: DF4 MajorRevision=4, BlkInstCount=0x40.
-            df0.write(0x40, Width::B4, 0x0400_0040);
-            // F0x44 FabricBlockInstanceInformation0: instance enabled (non-zero).
-            df0.write(0x44, Width::B4, 0x0000_0001);
-            // F0x50 FabricBlockInstanceInformation3: BlockFabricID in bits 15:8.
-            df0.write(0x50, Width::B4, primary_fabric_id << 8);
-            match config.soc {
-                AmdSoc::Phoenix => {
-                    df0.write(0xc80, Width::B4, 0x0000_0003);
-                    df0.write(0xc84, Width::B4, 0x00ff_0013);
-                }
-                AmdSoc::Siena | AmdSoc::Genoa => {
-                    // 4 IOSes (primary IOS2 = 0x22 at bus 0x00..0x3f) across segment 0.
-                    let routes: [(u64, u64, u64); 4] = [
-                        (0x00, 0x3f, 0x22),
-                        (0x40, 0x7f, 0x20),
-                        (0x80, 0xbf, 0x21),
-                        (0xc0, 0xff, 0x23),
-                    ];
-                    for (i, (base, limit, fid)) in routes.into_iter().enumerate() {
-                        let off = 0xc80 + (i as u64) * 8;
-                        df0.write(off, Width::B4, (base << 16) | 0x3);
-                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
-                    }
-                }
-                AmdSoc::Turin => {
-                    // 8 IOSes (primary IOS4 = 0x24 at bus 0x00..0x1f) across segment 0 (32 buses each).
-                    let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
-                    for (i, fid) in fids.into_iter().enumerate() {
-                        let base = (i as u64) * 0x20;
-                        let limit = base + 0x1f;
-                        let off = 0xc80 + (i as u64) * 8;
-                        df0.write(off, Width::B4, (base << 16) | 0x3);
-                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
-                    }
-                }
-            }
-            match config.soc {
-                AmdSoc::Siena | AmdSoc::Genoa => {
-                    // Split legacy I/O (0..0xffff) and MMIO32 (0x8000_0000..0xdfff_ffff)
-                    // across the 4 IOS root bridges so vendor PciBusDxe has resources on
-                    // every RB (especially bus 0x40 / IOS0 hosting S8040 LAN1/LAN2/VGA).
-                    let io_rules: [(u64, u64, u64); 4] = [
-                        (0x0, 0x7, 0x22),
-                        (0x8, 0x9, 0x20),
-                        (0xa, 0xb, 0x21),
-                        (0xc, 0xf, 0x23),
-                    ];
-                    for (i, (base_4k, limit_4k, fid)) in io_rules.into_iter().enumerate() {
-                        let off = 0xd00 + (i as u64) * 8;
-                        let flags = if i == 0 { 0x23 } else { 0x03 };
-                        df0.write(off, Width::B4, (base_4k << 16) | flags);
-                        df0.write(off + 4, Width::B4, (limit_4k << 16) | fid);
-                    }
-                    let mmio_rules: [(u64, u64, u64); 4] = [
-                        (0x0000_8000, 0x0000_afff, 0x22),
-                        (0x0000_b000, 0x0000_bfff, 0x20),
-                        (0x0000_c000, 0x0000_cfff, 0x21),
-                        (0x0000_d000, 0x0000_dfff, 0x23),
-                    ];
-                    for (i, (base, limit, fid)) in mmio_rules.into_iter().enumerate() {
-                        let off = 0xd80 + (i as u64) * 0x10;
-                        df0.write(off, Width::B4, base);
-                        df0.write(off + 4, Width::B4, limit);
-                        df0.write(off + 8, Width::B4, (fid << 16) | 0x3);
-                    }
-                }
-                AmdSoc::Turin => {
-                    // Split legacy I/O (0..0xffff) and MMIO32 (0x8000_0000..0xdfff_ffff)
-                    // across the 8 IOS root bridges (primary IOS4 = 0x24 first).
-                    let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
-                    for (i, fid) in fids.into_iter().enumerate() {
-                        let io_off = 0xd00 + (i as u64) * 8;
-                        let base_4k = (i as u64) * 2;
-                        let limit_4k = base_4k + 1;
-                        let flags = if i == 0 { 0x23 } else { 0x03 };
-                        df0.write(io_off, Width::B4, (base_4k << 16) | flags);
-                        df0.write(io_off + 4, Width::B4, (limit_4k << 16) | fid);
-
-                        let mmio_off = 0xd80 + (i as u64) * 0x10;
-                        let m_base = 0x8000 + (i as u64) * 0x0c00;
-                        let m_limit = m_base + 0x0bff;
-                        df0.write(mmio_off, Width::B4, m_base);
-                        df0.write(mmio_off + 4, Width::B4, m_limit);
-                        df0.write(mmio_off + 8, Width::B4, (fid << 16) | 0x3);
-                    }
-                }
-                _ => {
-                    df0.write(0xd00, Width::B4, 0x0000_0023);
-                    df0.write(0xd04, Width::B4, 0x000f_0000 | primary_fabric_id);
-                    df0.write(0xd80, Width::B4, 0x0000_8000);
-                    df0.write(0xd84, Width::B4, 0x0000_dfff);
-                    df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
-                }
-            }
-            // Data Fabric F1 (00:18.1): CCD enable (0x104 bit 0) and Core/Thread enable (0x140).
-            let core_mask = (1u32 << cores) - 1;
-            df_ref[1].write(0x104, Width::B4, 0x0000_0001);
-            df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
-            // Data Fabric F7 (00:18.7): DRAM Hole (0x8000_0000) & DRAM Rule 0 (0..2 GiB).
-            df_ref[7].write(0x104, Width::B4, 0x8000_0001);
-            df_ref[7].write(0xe00, Width::B4, 0x0000_0000);
-            df_ref[7].write(0xe04, Width::B4, 0x0000_0007);
-            df_ref[7].write(0xe08, Width::B4, 0x0000_0003);
-            // Data Fabric F4 (00:18.4):
-            //   0x180 SystemCfg: bit 8 = OtherSocketPresent (0 -> 1 socket)
-            //   0x184 SystemComponentCnt: bits 15:8 = IomsCount, bits 7:0 = CcmCount (1)
-            let ioms_count: u64 = match config.soc {
-                AmdSoc::Phoenix => 1,
-                AmdSoc::Siena | AmdSoc::Genoa => 4,
-                AmdSoc::Turin => 8,
-            };
-            df_ref[4].write(0x180, Width::B4, 0x0000_0000);
-            df_ref[4].write(0x184, Width::B4, (ioms_count << 8) | 0x01);
+            Df4Node::populate(&mut df_ref, config.soc, 0, config.sockets, cores);
         }
         // IOMMU (00:00.2 via `iommu0_pci`, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU
         // (secure device) capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
         let iommu_buses: &[u8] = match config.soc {
             AmdSoc::Phoenix => &[0x00],
+            AmdSoc::Genoa if config.sockets == SocketCount::Two => &[0x00, 0x20, 0x40, 0x60],
             AmdSoc::Siena | AmdSoc::Genoa => &[0x00, 0x40, 0x80, 0xc0],
             AmdSoc::Turin => &[0x00, 0x20, 0x40, 0x60, 0x80, 0xa0, 0xc0, 0xe0],
         };
@@ -1602,11 +1846,100 @@ impl Phoenix {
         let spi = AmdSpi100Controller::new(spi_cfg, nor_flash.clone(), clock.clone());
         let shared_flash = nor_flash;
 
-        let (mmconf_base, mmconf_len) = if config.soc == AmdSoc::Turin {
-            (0x0000_3ffb_0000_0000u64, 1u64 << (20 + 9))
+        let (mmconf_base, mmconf_bus_bits, mmconf_len) = if config.soc == AmdSoc::Turin {
+            (
+                config.mmconf_base.unwrap_or(0x0000_3ffb_0000_0000u64),
+                9u8,
+                1u64 << (20 + 9),
+            )
         } else {
-            (DEFAULT_MMCONF_BASE, 1u64 << (20 + MMCONF_BUS_BITS))
+            (
+                config.mmconf_base.unwrap_or(DEFAULT_MMCONF_BASE),
+                MMCONF_BUS_BITS as u8,
+                1u64 << (20 + MMCONF_BUS_BITS),
+            )
         };
+
+        let mut peer_fabric = ServerFabric::new();
+        peer_fabric.set_routing_df(Rc::new(RefCell::new(Df4Node::from_shared(
+            config.soc,
+            0,
+            Rc::clone(&df),
+        ))));
+        if config.sockets == SocketCount::Two && matches!(config.soc, AmdSoc::Genoa | AmdSoc::Turin)
+        {
+            let mut s1_smn_inner = Smn::with_soc(shared_flash.clone(), cores, config.soc);
+            s1_smn_inner.set_peer_socket();
+            let s1_smn = Rc::new(RefCell::new(s1_smn_inner));
+            let s1_df = Df4Node::new(config.soc, 1, config.sockets, cores);
+            let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
+            match config.soc {
+                AmdSoc::Genoa => {
+                    const GENOA_IOS_ORDER: [u8; 4] = [0x22, 0x20, 0x21, 0x23];
+                    for (rb_idx, &ios) in GENOA_IOS_ORDER.iter().enumerate() {
+                        let rb = rb_idx as u8;
+                        let bus = 0x80 + rb * 0x20;
+                        let smn_base = IOMMU_CAP_SMN_BASE + u32::from(rb) * 0x10_0000;
+                        let fabric_id = (1u16 << 8) | u16::from(ios);
+                        peer_fabric.add_root_bridge_routed(
+                            PciSegBus::new(0, bus),
+                            fabric_id,
+                            RootBridgeSlot {
+                                node: node_idx,
+                                rb_on_node: rb,
+                                host_bridge: FabricHostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                                iommu: Some(IommuSlot {
+                                    pci: FabricIommuPci::new(
+                                        0x14e9,
+                                        Rc::clone(&s1_smn),
+                                        smn_base,
+                                        IOMMU_MMIO_LEN,
+                                    ),
+                                    iommu: AmdIommu::default(),
+                                }),
+                                ioapic: IoApic::with_8bit_id(),
+                                ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
+                            },
+                        );
+                    }
+                }
+                AmdSoc::Turin => {
+                    const TURIN_IOS_ORDER: [u8; 8] =
+                        [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
+                    for (rb_idx, &ios) in TURIN_IOS_ORDER.iter().enumerate() {
+                        let rb = rb_idx as u8;
+                        let bus = rb * 0x20;
+                        let smn_base = (if rb < 4 {
+                            IOMMU_CAP_SMN_BASE
+                        } else {
+                            0x1d30_0000
+                        }) + u32::from(rb & 3) * 0x10_0000;
+                        let fabric_id = (1u16 << 8) | u16::from(ios);
+                        peer_fabric.add_root_bridge_routed(
+                            PciSegBus::new(1, bus),
+                            fabric_id,
+                            RootBridgeSlot {
+                                node: node_idx,
+                                rb_on_node: rb,
+                                host_bridge: FabricHostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                                iommu: Some(IommuSlot {
+                                    pci: FabricIommuPci::new(
+                                        0x14e9,
+                                        Rc::clone(&s1_smn),
+                                        smn_base,
+                                        IOMMU_MMIO_LEN,
+                                    ),
+                                    iommu: AmdIommu::default(),
+                                }),
+                                ioapic: IoApic::with_8bit_id_and_pins(32),
+                                ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let nic_bridge = if config.soc == AmdSoc::Siena {
             Bdf::new(0x40, 0x05, 1)
@@ -1626,9 +1959,11 @@ impl Phoenix {
             boot,
             host_bridge: HostBridge::with_df(Rc::clone(&smn), df),
             df_views,
+            peer_fabric,
             pci_functions,
             pci_address: ConfigAddress::default(),
             mmconf_base,
+            mmconf_bus_bits,
             mmconf_len,
             mmconf_enabled: true,
             pic,
@@ -2071,7 +2406,13 @@ impl Phoenix {
         if is_root_host_bridge {
             let rb = match soc {
                 AmdSoc::Turin => bdf.bus >> 5,
-                AmdSoc::Siena | AmdSoc::Genoa => bdf.bus >> 6,
+                AmdSoc::Siena | AmdSoc::Genoa => {
+                    if self.peer_fabric.nodes.is_empty() {
+                        bdf.bus >> 6
+                    } else {
+                        bdf.bus >> 5
+                    }
+                }
                 AmdSoc::Phoenix => 0,
             };
             self.host_bridge.set_rb_index(rb);
@@ -2317,31 +2658,43 @@ impl Chipset for Phoenix {
         if addr < self.ram.len() as u64 {
             return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
         }
-        // ECAM / MMCONF
+        // ECAM / MMCONF (segment-aware)
         if self.mmconf_enabled
-            && addr >= self.mmconf_base
-            && addr < self.mmconf_base + self.mmconf_len
+            && let Some(ecam) = decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
         {
-            let rel = addr - self.mmconf_base;
-            let seg = rel >> 28;
-            let bus = ((rel >> 20) & 0xff) as u8;
-            let dev = ((rel >> 15) & 0x1f) as u8;
-            let fun = ((rel >> 12) & 0x07) as u8;
-            let reg = rel & 0xfff;
-            if seg != 0 {
-                // Segment 1+ (Turin RBs 4..7): expose root host bridges at <rb_bus>:00.0
-                // and their IOMMUs at <rb_bus>:00.2 (backed by the 0x20/0x60/0xa0/0xe0 slots);
-                // never alias Segment 1 onto Segment 0's FCH/DF/NVMe/xHCI devices.
-                if dev == 0 && fun == 0 && (bus & 0x3f) == 0 {
-                    self.host_bridge.set_rb_index(4 + (bus >> 6));
-                    return Some(Hit::new(&mut self.host_bridge, reg, "pci seg1 00:00.0"));
+            // Socket 1 DF4 node at 00:19.0..7 maps to peer_fabric node 0 (dev 0x18).
+            // Never forward Socket 0's own 00:18.x DF node to peer_fabric.
+            if !(ecam.segment == 0 && ecam.bus == 0 && ecam.dev == 0x18) {
+                let peer_ecam = if ecam.segment == 0 && ecam.bus == 0 && ecam.dev == 0x19 {
+                    EcamAddr { dev: 0x18, ..ecam }
+                } else {
+                    ecam
+                };
+                if self.peer_fabric.has_pci(peer_ecam) {
+                    return self.peer_fabric.pci_hit(peer_ecam);
                 }
-                if seg == 1 && dev == 0 && fun == 2 && (bus & 0x3f) == 0 {
-                    return self.pci_device(Bdf::new(bus | 0x20, 0, 2), reg);
+            }
+            if ecam.segment != 0 {
+                // 1P Turin Segment 1 (RBs 4..7): expose root host bridges at <rb_bus>:00.0
+                // and their IOMMUs at <rb_bus>:00.2 (backed by the 0x20/0x60/0xa0/0xe0 slots).
+                if ecam.dev == 0 && ecam.func == 0 && (ecam.bus & 0x3f) == 0 {
+                    self.host_bridge.set_rb_index(4 + (ecam.bus >> 6));
+                    return Some(Hit::new(
+                        &mut self.host_bridge,
+                        u64::from(ecam.reg),
+                        "pci seg1 00:00.0",
+                    ));
+                }
+                if ecam.segment == 1 && ecam.dev == 0 && ecam.func == 2 && (ecam.bus & 0x3f) == 0 {
+                    return self.pci_device(Bdf::new(ecam.bus | 0x20, 0, 2), u64::from(ecam.reg));
                 }
                 return None;
             }
-            return self.pci_device(Bdf::new(bus, dev, fun), reg);
+            return self.pci_device(Bdf::new(ecam.bus, ecam.dev, ecam.func), u64::from(ecam.reg));
+        }
+        // Peer socket (Socket 1) MMIO: PSP BAR, IOMMUs, NBIO IOAPICs, secondary FCH.
+        if self.peer_fabric.has_mmio(addr) {
+            return self.peer_fabric.mmio_hit(addr);
         }
         // IOAPIC
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
@@ -2673,10 +3026,38 @@ impl Chipset for Phoenix {
             mpio_get_ask(&mut self.ram, get_ask, soc, self.nic.is_some());
             self.host_bridge.smn.borrow_mut().mpio_done();
         }
+        for node in &self.peer_fabric.nodes {
+            let transfer_ask = node.smn.borrow_mut().take_mpio_transfer_ask();
+            if let Some(xfer) = transfer_ask {
+                let lines = mpio_trace_transfer_ask(&mut self.ram, xfer);
+                let mut smn = node.smn.borrow_mut();
+                for line in lines {
+                    smn.push_trace(line);
+                }
+            }
+            let get_ask = node.smn.borrow_mut().take_mpio_get_ask();
+            if let Some(get_ask) = get_ask {
+                let soc = node.smn.borrow().soc();
+                mpio_get_ask(&mut self.ram, get_ask, soc, false);
+                node.smn.borrow_mut().mpio_done();
+            }
+        }
         self.process_psp_cmd();
+        for node in &self.peer_fabric.nodes {
+            if let Some((cmd, _buf)) = node.smn.borrow().pending_psp_cmd {
+                // Only Socket 0 master PSP owns SPI/ROM-Armor; peer PSP rejects SPI writes.
+                let status: u16 = if matches!(cmd, 0x16 | 0x50..=0x53) {
+                    1
+                } else {
+                    0
+                };
+                node.smn.borrow_mut().complete_psp_cmd(status);
+            }
+        }
         for iommu in self.iommus.values_mut() {
             iommu.process_commands(&mut self.ram);
         }
+        self.peer_fabric.tick_iommus(&mut self.ram);
         if let Some(nvme_bus) = self.nvme_bus()
             && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
@@ -2743,6 +3124,9 @@ impl Chipset for Phoenix {
 
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = self.host_bridge.smn.borrow_mut().take_trace_events();
+        for node in &self.peer_fabric.nodes {
+            events.extend(node.smn.borrow_mut().take_trace_events());
+        }
         events.extend(self.espi_mmio.take_trace_events());
         events.extend(self.spi.take_trace_events());
         events.extend(self.post.take_trace_events());
@@ -2750,8 +3134,14 @@ impl Chipset for Phoenix {
         events
     }
 
-    fn take_released_cores(&mut self) -> u64 {
-        self.host_bridge.smn.borrow_mut().take_released_cores()
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
+        let mask = self.host_bridge.smn.borrow_mut().take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(bit);
+            }
+        }
+        self.peer_fabric.drain_released_cores(out);
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -2775,7 +3165,7 @@ impl Chipset for Phoenix {
                 )
             })
             .is_some();
-        fch || nbio || self.pic.pending()
+        fch || nbio || self.peer_fabric.interrupt_pending(&mut self.ram) || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2811,7 +3201,10 @@ impl Chipset for Phoenix {
                 .nbio_ioapic
                 .acknowledge_with(|rte| resolve(0x0001, rte, ram))
                 .unwrap(),
-            (None, None) => self.pic.acknowledge(),
+            (None, None) => self
+                .peer_fabric
+                .acknowledge_interrupt(&mut self.ram)
+                .unwrap_or_else(|| self.pic.acknowledge()),
         }
     }
 
@@ -2830,14 +3223,16 @@ impl Chipset for Phoenix {
                 |i| i.resolve_ioapic_vector(ram, 0x0001, rte),
             )
         });
+        self.peer_fabric.eoi(vector, &mut self.ram);
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
             self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = ((value >> 2) & 0xf).min(9);
-            self.mmconf_len = 1u64 << (20 + bus_bits);
-            self.mmconf_base = value & 0x0000_ffff_fff0_0000;
+            let raw_bits = ((value >> 2) & 0xf).min(12) as u8;
+            self.mmconf_bus_bits = if raw_bits == 0 { 8 } else { raw_bits };
+            self.mmconf_len = 1u64 << (20 + u32::from(self.mmconf_bus_bits));
+            self.mmconf_base = value & 0x000f_ffff_fff0_0000;
         }
     }
 }
@@ -3205,10 +3600,7 @@ mod tests {
     #[test]
     fn xsave_cpuid_subleaves_match_advertised_xcr0_size() {
         let model = ryzen_8945hs();
-        let topo = CpuTopology {
-            apic_id: 0,
-            cores: model.cores,
-        };
+        let topo = CpuTopology::flat(0, model.cores);
         let [xcr0_lo, cur_size, max_size, _] = (model.cpuid)(0xd, 0, topo);
         assert_eq!(xcr0_lo, 0x7); // x87 + SSE + AVX
         let [avx_size, avx_offset, _, _] = (model.cpuid)(0xd, 2, topo);
@@ -3222,10 +3614,7 @@ mod tests {
     fn phoenix_cpuid_reports_per_core_topology() {
         let model = ryzen_8945hs_with_cores(CoreCount::new(4).unwrap());
         for core in 0..model.cores {
-            let topo = CpuTopology {
-                apic_id: core as u8,
-                cores: model.cores,
-            };
+            let topo = CpuTopology::flat(core as u32, model.cores);
             let [_, ebx1, _, _] = (model.cpuid)(0x1, 0, topo);
             assert_eq!((ebx1 >> 16) & 0xff, model.cores as u32);
 
@@ -3411,5 +3800,149 @@ mod tests {
             .write(0x13f0_0044, 0xfd30_0000);
         assert_eq!(read_pci(&mut phx, 0x44), 0xfd30_0000);
         assert!(phx.memory(0xfd30_0030, Access::default()).is_none());
+    }
+
+    #[test]
+    fn genoa_and_turin_2p_expose_peer_df4_rbs_segments_and_aps() {
+        let dummy_boot = || PspBootImage {
+            efs_off: 0,
+            efs_gen_word: 0,
+            flash_window_base: 0,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            active_slot_range: None,
+            bios_dir_off: 0,
+            bl2_ram_addr: 0x10_0000,
+            bl2_bytes: vec![0; 0x100],
+            reset_dst: 0x7000_0000,
+            reset_image: vec![0x90; 0x1000],
+            reset_cs_base: 0x7000_0000,
+            apob_dst: Some(0x0020_0000),
+            rom_page: 0,
+        };
+        // 2P Genoa: 2 DF4 nodes (00:18.x, 00:19.x), OtherSocketPresent=1, 4 Socket-1 RBs (0x80..0xe0).
+        let mut genoa = Phoenix::with_config(
+            vec![0xffu8; 16 * 1024 * 1024],
+            dummy_boot(),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            PhoenixConfig {
+                soc: AmdSoc::Genoa,
+                sockets: SocketCount::Two,
+                cores: CoreCount::new(4).unwrap(),
+                ..PhoenixConfig::default()
+            },
+        );
+        let ecam = DEFAULT_MMCONF_BASE;
+        let s0_f4_180 = {
+            let hit = genoa
+                .memory(ecam + (0x18 << 15) + (4 << 12) + 0x180, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!((s0_f4_180 >> 8) & 1, 1);
+        let s1_df0 = {
+            let hit = genoa
+                .memory(ecam + (0x19 << 15), Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(s1_df0, 0x14f0_1022);
+        for bus in [0x80u64, 0xa0, 0xc0, 0xe0] {
+            let hb = {
+                let hit = genoa.memory(ecam + (bus << 20), Access::default()).unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(hb, 0x14e8_1022);
+            let iommu = {
+                let hit = genoa
+                    .memory(ecam + (bus << 20) + (2 << 12), Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(iommu, 0x14e9_1022);
+            // Verify Genoa S1 D0F0x70 RB index matches bus order (0..4, not scrambled by fabric ID).
+            let d0f0x70 = {
+                let hit = genoa
+                    .memory(ecam + (bus << 20) + 0x70, Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(d0f0x70, (bus - 0x80) / 0x20);
+        }
+        // Verify ECAM 00:18.0 F0x50 reaches Socket 0's DF (0x2200), not Socket 1's (0x12200).
+        let g_s0_f50 = {
+            let hit = genoa
+                .memory(ecam + (0x18 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        let g_s1_f50 = {
+            let hit = genoa
+                .memory(ecam + (0x19 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(g_s0_f50, 0x0000_2200);
+        assert_eq!(g_s1_f50, 0x0001_2200);
+
+        // 2P Turin: 16 RBs across Segment 0 (Socket 0) and Segment 1 (Socket 1).
+        let mut turin = Phoenix::with_config(
+            vec![0xffu8; 16 * 1024 * 1024],
+            dummy_boot(),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            PhoenixConfig {
+                soc: AmdSoc::Turin,
+                sockets: SocketCount::Two,
+                cores: CoreCount::new(4).unwrap(),
+                ..PhoenixConfig::default()
+            },
+        );
+        let t_ecam = 0x0000_3ffb_0000_0000u64;
+        let t_s0_f50 = {
+            let hit = turin
+                .memory(t_ecam + (0x18 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        let t_s1_f50 = {
+            let hit = turin
+                .memory(t_ecam + (0x19 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(t_s0_f50, 0x0000_2400);
+        assert_eq!(t_s1_f50, 0x0001_2400);
+        let t_s1_df = {
+            let hit = turin
+                .memory(t_ecam + (0x19 << 15), Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(t_s1_df, 0x14f0_1022);
+        for rb in 0..8u64 {
+            let linear_bus = 0x100 + rb * 0x20;
+            let hb = {
+                let hit = turin
+                    .memory(t_ecam + (linear_bus << 20), Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(hb, 0x14e8_1022);
+            let d0f0x70 = {
+                let hit = turin
+                    .memory(t_ecam + (linear_bus << 20) + 0x70, Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(d0f0x70, rb);
+            let iommu = {
+                let hit = turin
+                    .memory(t_ecam + (linear_bus << 20) + (2 << 12), Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(iommu, 0x14e9_1022);
+        }
     }
 }

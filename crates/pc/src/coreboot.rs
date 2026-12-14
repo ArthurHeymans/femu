@@ -383,6 +383,7 @@ pub fn test_cpu_model() -> CpuModel {
         cpuid,
         msrs: Vec::new(),
         cores: 1,
+        topology: Vec::new(),
         tsc_mhz: 1000,
         smm_format: femu_x86::SmmFormat::Intel,
     }

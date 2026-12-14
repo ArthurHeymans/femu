@@ -19,6 +19,8 @@ options:
   --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
+  --sockets <1|2>          socket count on AMD server boards (default 1)
+  --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
   --save-flash <file>      save the (possibly modified) SPI flash image after the run
@@ -391,6 +393,8 @@ pub struct Options {
     pub console: runner::Console,
     pub board: Board,
     pub cores: usize,
+    pub sockets: femu_amd::fabric::SocketCount,
+    pub mmconf_base: Option<u64>,
     pub spi_lock: bool,
     pub save_flash: Option<PathBuf>,
     pub event_log: Option<PathBuf>,
@@ -548,6 +552,8 @@ pub(crate) fn parse_spi_protect(raw: &str, idx: usize) -> Result<(String, Range<
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String> {
     let mut board = Board::X60;
     let mut cores: usize = 1;
+    let mut sockets = femu_amd::fabric::SocketCount::One;
+    let mut mmconf_base = None;
     let mut spi_lock = false;
     let mut save_flash = None;
     let mut event_log = None;
@@ -636,6 +642,20 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     return Err(format!("{arg}: must be at least 1"));
                 }
                 cores = n;
+            }
+            "--sockets" => {
+                let n: u8 = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+                sockets = femu_amd::fabric::SocketCount::new(n)
+                    .ok_or_else(|| format!("{arg}: must be 1 or 2"))?;
+            }
+            "--mmconf-base" => {
+                let raw = value()?;
+                let trimmed = raw
+                    .strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .unwrap_or(&raw);
+                mmconf_base =
+                    Some(u64::from_str_radix(trimmed, 16).map_err(|e| format!("{arg}: {e}"))?);
             }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -726,6 +746,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         console: runner::Console::new(expect)?,
         board,
         cores,
+        sockets,
+        mmconf_base,
         spi_lock,
         save_flash,
         event_log,
@@ -772,6 +794,30 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
             "--cores: {name} supports 1..={} cores (got {})",
             caps.max_cores, options.cores
         ));
+    }
+    if options.sockets == femu_amd::fabric::SocketCount::Two
+        && !matches!(
+            options.board,
+            Board::Mj11
+                | Board::S8030Rome
+                | Board::S8030Milan
+                | Board::S4056Genoa
+                | Board::S4056Turin
+                | Board::Md25Cg0
+        )
+    {
+        return Err(format!("--sockets 2 is not supported on {name}"));
+    }
+    if let Some(base) = options.mmconf_base {
+        if !matches!(
+            options.board,
+            Board::S8040 | Board::S4056Genoa | Board::S4056Turin
+        ) {
+            return Err(format!("--mmconf-base is not supported on {name}"));
+        }
+        if base & ((256 << 20) - 1) != 0 {
+            return Err(format!("--mmconf-base {base:#x}: must be 256 MiB aligned"));
+        }
     }
     if (options.kernel.is_some() || options.initrd.is_some()) && !caps.direct_kernel {
         return Err(format!(

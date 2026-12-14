@@ -65,6 +65,7 @@ pub enum HoleType {
     Reserved1 = 4,
     ReservedSmuFeatures = 8,
     ReservedBios = 11,
+    ReservedRasEinj = 15,
 }
 
 pub struct MemoryHole {
@@ -96,6 +97,19 @@ pub fn build_apob_for_soc(
     holes: &[MemoryHole],
     cores: usize,
 ) -> Vec<u8> {
+    build_apob_for_soc_with_sockets(soc, top_of_system_memory, holes, cores, 1)
+}
+
+/// Multi-socket variant of [`build_apob_for_soc`] emitting per-socket CCX
+/// core maps (`instance = socket << 8`) and Turin RB order entries.
+pub fn build_apob_for_soc_with_sockets(
+    soc: AmdSoc,
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+    sockets: u8,
+) -> Vec<u8> {
+    let sockets = sockets.max(1);
     let mut out = Vec::new();
     // Header placeholder: signature, version, size, first_entry_offset.
     out.extend_from_slice(APOB_SIGNATURE);
@@ -169,7 +183,9 @@ pub fn build_apob_for_soc(
             map
         }
     };
-    push_entry(&mut out, GROUP_CCX, 3, 0, &map);
+    for socket in 0..sockets {
+        push_entry(&mut out, GROUP_CCX, 3, u32::from(socket) << 8, &map);
+    }
 
     // Entry: Group 9 (FABRIC), Type 0x13 (APOB_SYS_NPS_INFO_TYPE), Instance 0 (NPS1).
     if soc != AmdSoc::Phoenix {
@@ -188,7 +204,15 @@ pub fn build_apob_for_soc(
         let mut rb_order = vec![0u8; 0x20];
         rb_order[0..4].copy_from_slice(&8u32.to_le_bytes());
         rb_order[8..16].copy_from_slice(&[4, 0, 1, 2, 3, 5, 6, 7]);
-        push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_RB_ORDER_INFO, 0, &rb_order);
+        for socket in 0..sockets {
+            push_entry(
+                &mut out,
+                GROUP_FABRIC,
+                TYPE_SYS_RB_ORDER_INFO,
+                u32::from(socket) << 8,
+                &rb_order,
+            );
+        }
     }
 
     // Entry: Group 1 (MEMORY), Type 0x10 (APOB_MEM_GENERAL_CONFIGURATION_INFO_TYPE), Instance 0.
@@ -291,6 +315,19 @@ pub fn build_sp3_apob(
     holes: &[MemoryHole],
     cores: usize,
 ) -> Vec<u8> {
+    build_sp3_apob_with_sockets(generation, top_of_system_memory, holes, cores, 1)
+}
+
+/// Multi-socket variant of [`build_sp3_apob`] emitting one CCX core-map entry
+/// per socket (`instance = socket << 8`).
+pub fn build_sp3_apob_with_sockets(
+    generation: crate::psp_boot::Sp3Gen,
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores_per_socket: usize,
+    sockets: u8,
+) -> Vec<u8> {
+    let sockets = sockets.max(1);
     let mut out = Vec::new();
     out.extend_from_slice(APOB_SIGNATURE);
     out.extend_from_slice(&APOB_VERSION.to_le_bytes());
@@ -315,12 +352,12 @@ pub fn build_sp3_apob(
         out.extend_from_slice(&0u32.to_le_bytes());
     }
 
-    // Group 3 / Type 3: 8 CCDs × { id; 2 CCXs × { id; N cores × { id, thr[2] } } }
+    // Group 3 / Type 3: 8 CCDs × { id; 2 CCXs × { id; N cores × { id, thr[2] } } } per socket
     let per_ccx = match generation {
         crate::psp_boot::Sp3Gen::Rome => 4usize,
         crate::psp_boot::Sp3Gen::Milan => 8usize,
     };
-    let core_count = cores.clamp(1, per_ccx);
+    let core_count = cores_per_socket.clamp(1, per_ccx);
     let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + per_ccx * 3)));
     for ccd in 0..8u8 {
         let on = ccd == 0;
@@ -340,7 +377,9 @@ pub fn build_sp3_apob(
             map.extend_from_slice(&[0xff, 0, 0]);
         }
     }
-    push_entry(&mut out, GROUP_CCX, 3, 0, &map);
+    for socket in 0..sockets {
+        push_entry(&mut out, GROUP_CCX, 3, u32::from(socket) << 8, &map);
+    }
     // Group 9 / Type 0x13: NPS info (+0x30 RequestedNps=1, +0x31 ActualNps=1 -> 1 domain/socket).
     push_entry(&mut out, GROUP_FABRIC, 0x13, 0, &[1, 1, 0, 0, 0, 0, 0, 0]);
     // Group 9 / Type 0x14: SLink/CXL region info (none present).

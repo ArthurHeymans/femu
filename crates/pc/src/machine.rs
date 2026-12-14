@@ -71,6 +71,7 @@ pub struct Machine<C: Chipset> {
 
 /// Per-core state outside the instruction interpreter.
 struct CoreState {
+    topology: CpuTopology,
     lapic: LocalApic,
     cr0: u64,
     cache: CacheAsRam,
@@ -80,9 +81,10 @@ struct CoreState {
 }
 
 impl CoreState {
-    fn new(id: u8, clock: Clock, amd: bool) -> Self {
+    fn new(topology: CpuTopology, clock: Clock, amd: bool) -> Self {
         Self {
-            lapic: LocalApic::new(id, clock, amd),
+            lapic: LocalApic::new(topology.apic_id, clock, amd),
+            topology,
             // Caches are off after reset.
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
@@ -119,7 +121,20 @@ pub struct System<C: Chipset> {
 impl<C: Chipset> Machine<C> {
     /// `clock` is the one the chipset's devices were built with.
     pub fn new(chipset: C, model: CpuModel, clock: Clock, trace: Trace) -> Self {
-        let mut msrs = MsrBank::new(&model.msrs, model.cores);
+        let topologies: Vec<CpuTopology> = if model.topology.is_empty() {
+            (0..model.cores)
+                .map(|id| CpuTopology::flat(id as u32, model.cores))
+                .collect()
+        } else {
+            assert_eq!(
+                model.topology.len(),
+                model.cores,
+                "CpuModel::topology length must match CpuModel::cores"
+            );
+            model.topology
+        };
+        let core_sockets: Vec<u8> = topologies.iter().map(|t| t.socket).collect();
+        let mut msrs = MsrBank::new_with_sockets(&model.msrs, &core_sockets);
         // Only the boot processor has the BSP flag (bit 8) in IA32_APIC_BASE.
         if let Some(apic_base) = msrs.read(0, IA32_APIC_BASE) {
             msrs.set_raw(0, IA32_APIC_BASE, apic_base | (1 << 8));
@@ -143,8 +158,9 @@ impl<C: Chipset> Machine<C> {
             decode_cache: DecodeCache::new(),
             system: System {
                 chipset,
-                cores: (0..model.cores)
-                    .map(|id| CoreState::new(id as u8, clock.clone(), is_amd))
+                cores: topologies
+                    .into_iter()
+                    .map(|topo| CoreState::new(topo, clock.clone(), is_amd))
                     .collect(),
                 current: 0,
                 smm: false,
@@ -250,19 +266,19 @@ impl<C: Chipset> Machine<C> {
         for event in self.system.chipset.take_trace_events() {
             let _ = self.system.trace.firmware_event(format_args!("{event}"));
         }
-        let released = self.system.chipset.take_released_cores();
-        if released != 0 {
-            for target in 1..self.cpus.len() {
-                if target < 64 && (released & (1u64 << target)) != 0 && self.waiting[target] {
-                    self.cpus[target] = Cpu::reset(self.signature);
-                    self.cpus[target].smm_format = self.smm_format;
-                    self.cpus[target].seg[seg::CS].base = self.reset_cs_base;
-                    self.waiting[target] = false;
-                    self.system.log(format_args!(
-                        "AP {target} released at reset vector CS.base={:#010x}",
-                        self.reset_cs_base
-                    ));
-                }
+        let mut released = Vec::new();
+        self.system.chipset.drain_released_cores(&mut released);
+        for target in released {
+            if target > 0 && target < self.cpus.len() && self.waiting[target] {
+                self.cpus[target] = Cpu::reset(self.signature);
+                self.cpus[target].smm_format = self.smm_format;
+                self.cpus[target].seg[seg::CS].base = self.reset_cs_base;
+                self.waiting[target] = false;
+                let apic_id = self.system.cores[target].topology.apic_id;
+                self.system.log(format_args!(
+                    "AP {target} (apic={apic_id:#x}) released at reset vector CS.base={:#010x}",
+                    self.reset_cs_base
+                ));
             }
         }
     }
@@ -279,8 +295,9 @@ impl<C: Chipset> Machine<C> {
             }
             self.waiting[index] = index != 0;
             self.smi[index] = false;
+            let topology = self.system.cores[index].topology;
             self.system.cores[index] = CoreState::new(
-                index as u8,
+                topology,
                 self.system.clock.clone(),
                 self.system.vendor == CpuVendor::Amd,
             );
@@ -372,7 +389,7 @@ impl<C: Chipset> Machine<C> {
         &mut self,
         from: usize,
         command: femu_bus::Reg<u32, ICR::Register>,
-        destination: u8,
+        destination: u32,
     ) {
         use ICR::DELIVERY_MODE::Value as Mode;
         use ICR::SHORTHAND::Value as Shorthand;
@@ -387,7 +404,7 @@ impl<C: Chipset> Machine<C> {
                 Some(Shorthand::ToSelf) => target == from,
                 Some(Shorthand::All) => true,
                 Some(Shorthand::AllButSelf) => target != from,
-                _ => target == usize::from(destination),
+                _ => self.system.cores[target].topology.apic_id == destination,
             };
             if !addressed {
                 continue;
@@ -646,10 +663,7 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn cpuid(&mut self, leaf: u32, subleaf: u32) -> [u32; 4] {
-        let topology = CpuTopology {
-            apic_id: self.current as u8,
-            cores: self.cores.len(),
-        };
+        let topology = self.cores[self.current].topology;
         let mut regs = (self.cpuid)(leaf, subleaf, topology);
         if leaf == 1 {
             if self.vendor == CpuVendor::Intel {
@@ -660,12 +674,12 @@ impl<C: Chipset> Env for System<C> {
                 self.msrs
                     .set_raw(self.current, IA32_BIOS_SIGN_ID, rev << 32);
             }
-            // Initial APIC ID is owned by System (matching CoreState::new(id)).
-            regs[1] = (regs[1] & 0x00ff_ffff) | (u32::from(topology.apic_id) << 24);
+            // Initial APIC ID is owned by System (matching CoreState::new(topology)).
+            regs[1] = (regs[1] & 0x00ff_ffff) | ((topology.apic_id & 0xff) << 24);
         }
-        if leaf == 0xb && regs[1] != 0 {
+        if (leaf == 0xb || leaf == 0x8000_0026) && regs[1] != 0 {
             // Extended topology reports the processor's own x2APIC ID.
-            regs[3] = self.current as u32;
+            regs[3] = topology.apic_id;
         }
         let [a, b, c, d] = regs;
         self.log(format_args!(
@@ -676,14 +690,15 @@ impl<C: Chipset> Env for System<C> {
 
     fn rdmsr(&mut self, index: u32) -> Option<u64> {
         if (0x800..=0x83f).contains(&index) {
+            let apic_base = self.msrs.read(self.current, 0x1b).unwrap_or(0);
+            // x2APIC MSRs require IA32_APIC_BASE.EN (bit 11) and EXTD (bit 10).
+            if (apic_base & 0xc00) != 0xc00 {
+                return None;
+            }
             let lapic = &mut self.cores[self.current].lapic;
             let value = match index {
-                0x802 => lapic.read(0x20, Width::B4) >> 24,
-                0x830 => {
-                    let lo = lapic.read(0x300, Width::B4);
-                    let hi = lapic.read(0x310, Width::B4) >> 24;
-                    lo | (hi << 32)
-                }
+                0x802 => u64::from(lapic.x2apic_id()),
+                0x830 => lapic.read_x2apic_icr(),
                 _ => lapic.read(u64::from(index - 0x800) << 4, Width::B4),
             };
             self.log(format_args!(
@@ -710,12 +725,13 @@ impl<C: Chipset> Env for System<C> {
 
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
         if (0x800..=0x83f).contains(&index) {
+            let apic_base = self.msrs.read(self.current, 0x1b).unwrap_or(0);
+            if (apic_base & 0xc00) != 0xc00 {
+                return None;
+            }
             let lapic = &mut self.cores[self.current].lapic;
             match index {
-                0x830 => {
-                    lapic.write(0x310, Width::B4, ((value >> 32) & 0xff) << 24);
-                    lapic.write(0x300, Width::B4, value & 0xffff_ffff);
-                }
+                0x830 => lapic.write_x2apic_icr(value),
                 _ => {
                     lapic.write(
                         u64::from(index - 0x800) << 4,
@@ -928,6 +944,7 @@ mod tests {
             cpuid: |_, _, _| [0; 4],
             msrs,
             cores,
+            topology: Vec::new(),
             tsc_mhz: 1000,
             smm_format: femu_x86::SmmFormat::Intel,
         };
