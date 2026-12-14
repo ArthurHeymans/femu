@@ -65,6 +65,7 @@ pub enum HoleType {
     Reserved1 = 4,
     ReservedSmuFeatures = 8,
     ReservedBios = 11,
+    ReservedRasEinj = 15,
 }
 
 pub struct MemoryHole {

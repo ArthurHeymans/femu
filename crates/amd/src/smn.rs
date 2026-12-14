@@ -422,6 +422,12 @@ impl Smn {
         }
     }
 
+    /// Marks this SMN instance as a peer socket (no BSP running yet, so
+    /// `THREAD_ENABLE` starts cleared instead of having bit 0 pre-enabled).
+    pub fn set_peer_socket(&mut self) {
+        self.thread_enable = 0;
+    }
+
     pub fn soc(&self) -> AmdSoc {
         self.soc
     }
@@ -566,7 +572,7 @@ impl Smn {
             MP0_C2P_CMD | MP0_C2P_CMD_BRH => self.psp_cmd,
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi,
-            MP0_C2P_RAS | MP0_C2P_RAS_BRH => C2P_READY,
+            MP0_C2P_RAS | MP0_C2P_RAS_BRH => self.regs.get(&aligned).copied().unwrap_or(C2P_READY),
             MP1_C2P_RESP => self.smu_resp,
             MP1_C2P_RESP_RS => self.smu_resp_alt,
             MP1_C2P_RESP_BRH => self.smu_resp_brh,
@@ -601,9 +607,16 @@ impl Smn {
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo = value,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi = value,
             MP0_C2P_RAS | MP0_C2P_RAS_BRH => {
+                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
+                let cmd = (value >> 16) & 0xf;
+                let reply_data = if cmd < 4 {
+                    ((EINJ_BUF_BASE >> (cmd * 16)) & 0xffff) as u32
+                } else {
+                    0
+                };
                 self.trace_events
                     .push(format!("PSP RAS/EINJ mailbox write={value:#x}"));
-                self.regs.insert(aligned, C2P_READY);
+                self.regs.insert(aligned, C2P_READY | reply_data);
             }
             // AMD FCH SATA AHCI Enclosure Management Control (`EM_CTL` at 0x03x0_1020):
             // bit 8 (TM, Transmit Message) is self-clearing once the SGPIO frame is sent.
@@ -886,6 +899,10 @@ impl crate::fabric::SmnNode for Smn {
 
     fn nbio_ioapic_bar(&self, rb: u8) -> Option<u64> {
         self.nbio_ioapic_for_rb(rb).map(|(base, _)| base)
+    }
+
+    fn nbio_ioapic_id(&self, rb: u8) -> Option<u32> {
+        self.nbio_ioapic_for_rb(rb).map(|(_, id)| id)
     }
 
     fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {

@@ -711,6 +711,7 @@ impl Df4Node {
             Width::B4,
             (ioms_count << 8) | u64::from(sockets.get()),
         );
+        df_ref[4].write(0x1a8, Width::B4, u64::from(sockets.get() - 1) << 30);
     }
 }
 
@@ -1574,11 +1575,21 @@ impl Phoenix {
         //    holes causes MemDetect's [1M..TOM-TSEG) SystemMemory HOB to overlap
         //    and get dropped by DxeCore GCD init).
         if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
+            let mut holes = vec![MemoryHole {
                 base: DEFAULT_TOM,
                 size: 0x1_0000_0000 - DEFAULT_TOM,
                 kind: HoleType::Mmio,
             }];
+            if config.soc == AmdSoc::Turin {
+                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
+                holes.push(MemoryHole {
+                    base: EINJ_BUF_BASE,
+                    size: 0x1_0000,
+                    kind: HoleType::ReservedRasEinj,
+                });
+                // Supported error types (Memory Correctable) at Buffer+0x00.
+                write_ram(&mut ram, EINJ_BUF_BASE, &0x0000_0008u32.to_le_bytes());
+            }
             let apob_bytes = apob::build_apob_for_soc_with_sockets(
                 config.soc,
                 DEFAULT_TOM,
@@ -1796,11 +1807,9 @@ impl Phoenix {
         let mut peer_fabric = ServerFabric::new();
         if config.sockets == SocketCount::Two && matches!(config.soc, AmdSoc::Genoa | AmdSoc::Turin)
         {
-            let s1_smn = Rc::new(RefCell::new(Smn::with_soc(
-                Rc::clone(&shared_flash),
-                cores,
-                config.soc,
-            )));
+            let mut s1_smn_inner = Smn::with_soc(shared_flash.clone(), cores, config.soc);
+            s1_smn_inner.set_peer_socket();
+            let s1_smn = Rc::new(RefCell::new(s1_smn_inner));
             let s1_df = Df4Node::new(config.soc, 1, config.sockets, cores);
             let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
             match config.soc {

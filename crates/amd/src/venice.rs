@@ -563,6 +563,9 @@ impl Device for FchPciFunc {
                 || (0x6c..=0x6f).contains(&offset)
                 || (0xa0..=0xa3).contains(&offset))
         {
+            if (0xa0..=0xa3).contains(&offset) {
+                return v | self.extra.read(offset, width);
+            }
             return v;
         }
         if offset < 0x100 {

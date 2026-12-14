@@ -402,6 +402,8 @@ pub struct Sp3Smn {
     dxio_ret_after_conf: bool,
     dxio_sm_state: u32,
     pending_nbio_ioapic_id: Option<u32>,
+    thread_enable: u32,
+    pending_released_cores: u32,
     trace_events: Vec<String>,
 }
 
@@ -442,8 +444,18 @@ impl Sp3Smn {
             dxio_ret_after_conf: false,
             dxio_sm_state: 0x0d, // DONE
             pending_nbio_ioapic_id: None,
+            thread_enable: 1,
+            pending_released_cores: 0,
             trace_events: Vec::new(),
         }
+    }
+
+    pub fn set_peer_socket(&mut self) {
+        self.thread_enable = 0;
+    }
+
+    pub fn take_released_cores(&mut self) -> u64 {
+        u64::from(std::mem::take(&mut self.pending_released_cores))
     }
 
     pub fn push_trace(&mut self, event: String) {
@@ -646,6 +658,7 @@ impl Sp3Smn {
             MP0_C2P_BUF_LO => self.psp_buf_lo,
             MP0_C2P_BUF_HI => self.psp_buf_hi,
             SMU_V11_RESP => self.smu_resp,
+            0x3008_1018 => self.thread_enable,
             _ => self.regs.get(&aligned).copied().unwrap_or(0),
         }
     }
@@ -677,6 +690,16 @@ impl Sp3Smn {
                 self.handle_smu_v11(value);
             }
             SMU_V11_RESP => self.smu_resp = value,
+            0x3008_1018 => {
+                let newly_enabled = value & !self.thread_enable;
+                self.thread_enable |= value;
+                if newly_enabled != 0 {
+                    self.pending_released_cores |= newly_enabled;
+                    self.trace_events.push(format!(
+                        "SMN THREAD_ENABLE <= {value:#x} (released={newly_enabled:#x})"
+                    ));
+                }
+            }
             NBIO_IOAPIC_ID_REG => {
                 self.pending_nbio_ioapic_id = Some(value);
                 self.regs.insert(aligned, value);
@@ -719,6 +742,15 @@ impl SmnNode for Sp3Smn {
 
     fn nbio_ioapic_bar(&self, rb: u8) -> Option<u64> {
         self.ioapic_bar_for_rb(rb)
+    }
+
+    fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
+        let mask = self.take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(base_cpu + bit);
+            }
+        }
     }
 }
 
@@ -1510,11 +1542,11 @@ impl Sp3 {
         let per_rb: u8 = (256u16 / u16::from(total_rbs)) as u8;
         let mut fabric = ServerFabric::new();
         for s in 0..sockets.get() {
-            let smn = Rc::new(RefCell::new(Sp3Smn::new(
-                config.generation,
-                flash.clone(),
-                cores,
-            )));
+            let mut smn_inner = Sp3Smn::new(config.generation, flash.clone(), cores);
+            if s > 0 {
+                smn_inner.set_peer_socket();
+            }
+            let smn = Rc::new(RefCell::new(smn_inner));
             let df = Df3Node::new(config.generation, s, sockets);
             let node_idx = fabric.add_node(s, 0, usize::from(s) * cores, Rc::clone(&smn), df);
             for rb in 0..4u8 {
@@ -2121,6 +2153,10 @@ impl Chipset for Sp3 {
         for node in &self.fabric.nodes {
             node.smn.borrow().assumptions.report(audit);
         }
+    }
+
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
+        self.fabric.drain_released_cores(out);
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {

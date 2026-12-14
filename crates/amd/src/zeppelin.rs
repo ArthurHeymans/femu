@@ -546,6 +546,11 @@ impl ZpSmn {
         }
     }
 
+    /// Marks this SMN instance as a peer die/socket (no BSP running yet).
+    pub fn set_peer_die(&mut self) {
+        self.thread_enable = 0;
+    }
+
     pub fn push_trace(&mut self, event: String) {
         self.trace_events.push(event);
     }
@@ -1833,11 +1838,9 @@ impl Zeppelin {
                 }
                 let die_global = s * dies_per_socket + d;
                 let bus = die_global.wrapping_mul(per_die_bus);
-                let peer_smn = Rc::new(RefCell::new(ZpSmn::new(
-                    flash.clone(),
-                    clock.clone(),
-                    cores,
-                )));
+                let mut peer_smn_inner = ZpSmn::new(flash.clone(), clock.clone(), cores);
+                peer_smn_inner.set_peer_die();
+                let peer_smn = Rc::new(RefCell::new(peer_smn_inner));
                 let peer_df = DataFabric::new_for(s, d, sockets, dies_per_socket);
                 let node_idx = peer_fabric.add_node(
                     s,

@@ -195,6 +195,11 @@ pub trait SmnNode {
         None
     }
 
+    /// Pending/configured NBIO IOAPIC ID register value for root bridge `rb`, if non-zero.
+    fn nbio_ioapic_id(&self, _rb: u8) -> Option<u32> {
+        None
+    }
+
     /// Enabled secondary FCH ACPI MMIO base (`0x2000` bytes) for this node, if decoded.
     fn secondary_fch_mmio(&self) -> Option<u64> {
         None
@@ -260,6 +265,7 @@ impl<S: SmnNode> Device for HostBridge<S> {
                 smn.set_active_rb(self.rb_on_node);
                 smn.read(self.smn_idx_60)
             }
+            0x70 => u32::from(self.rb_on_node),
             0xb8 => self.smn_idx_b8,
             0xbc => {
                 let mut smn = self.smn.borrow_mut();
@@ -764,7 +770,16 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
                 Some(("iommu", off, &mut iommu.iommu))
             }
             MmioHit::IoApic(key, off) => {
-                Some(("nbio_ioapic", off, &mut self.rbs.get_mut(&key)?.ioapic))
+                let slot = self.rbs.get_mut(&key)?;
+                if let Some(id) = self.nodes[slot.node]
+                    .smn
+                    .borrow()
+                    .nbio_ioapic_id(slot.rb_on_node)
+                    && id != 0
+                {
+                    slot.ioapic.set_id(id);
+                }
+                Some(("nbio_ioapic", off, &mut slot.ioapic))
             }
         }
     }
