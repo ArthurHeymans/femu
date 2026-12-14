@@ -23,7 +23,7 @@ use std::ops::DerefMut;
 use std::path::Path;
 use std::process::ExitCode;
 
-use cli::{Board, CliAction, Options, TpmKind, USAGE};
+use cli::{Board, CliAction, NicSpec, Options, TpmKind, USAGE};
 use femu_amd::phoenix::CoreCount;
 use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
@@ -114,20 +114,49 @@ where
             .ata_primary
             .attach(0, AtaDrive::new(data, "FEMU HDD"));
     }
-    if let Some((family, dev_id)) = options.nic {
-        let mut cfg = IntelGbEConfig::new(family)
-            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x01])
-            .with_link(options.nic_link)
-            .with_bar0_base(0xE000_0000)
-            .with_bar1_base(0xE002_0000)
-            .with_interrupt_line(11);
-        if let Some(id) = dev_id {
-            cfg = cfg.with_device_id(id);
-        }
+    if let Some(nic_spec) = options.nic {
         let nic_bdf = Bdf::new(0, 0x19, 0);
-        let gbe = IntelGbE::new(cfg, Box::new(LoopbackWire::new()))
-            .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
-        chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
+        let mac = [0x00, 0x16, 0x3E, 0x52, 0x54, 0x01];
+        let endpoint: Box<dyn femu_pci::PciEndpoint> = match nic_spec {
+            NicSpec::IntelGbE { family, device_id } => {
+                let mut cfg = IntelGbEConfig::new(family)
+                    .with_mac(mac)
+                    .with_link(options.nic_link)
+                    .with_bar0_base(0xE000_0000)
+                    .with_bar1_base(0xE002_0000)
+                    .with_interrupt_line(11);
+                if let Some(id) = device_id {
+                    cfg = cfg.with_device_id(id);
+                }
+                Box::new(
+                    IntelGbE::new(cfg, Box::new(LoopbackWire::new()))
+                        .with_irq_line(chipset.endpoint_irq_line(nic_bdf)),
+                )
+            }
+            NicSpec::I40e => Box::new(femu_i40e::I40e::new(
+                0x1572,
+                mac,
+                Box::new(LoopbackWire::new()),
+            )),
+        };
+        chipset.attach_pci_endpoint(nic_bdf, endpoint);
+    }
+    if let Some(path) = &options.sd {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut cfg = femu_sdhci::SdhciConfig::pci_v2();
+        if matches!(options.board, Board::X60 | Board::X61) {
+            cfg.personality = femu_sdhci::SdhciPersonality::Pci {
+                vendor: 0x1180,
+                device: 0x0822,
+            };
+        }
+        let card = femu_sdhci::Card::Sd(femu_sdhci::SdCard::sdhc(data));
+        let ctrl = femu_sdhci::SdhciController::new(cfg, clock.clone(), Some(card));
+        if matches!(options.board, Board::X60 | Board::X61) {
+            chipset.attach_endpoint_behind_pci_bridge(0, 2, Box::new(ctrl));
+        } else {
+            chipset.attach_pci_endpoint(Bdf::new(0, 0x1e, 0), Box::new(ctrl));
+        }
     }
     let usb_bus = chipset
         .pci_endpoints
@@ -214,6 +243,19 @@ where
         let violations = ep.take_violations(bdf);
         if !violations.is_empty() {
             eprintln!("pci endpoint {bdf} violations ({}):", violations.len());
+            for v in &violations {
+                eprintln!("  {v}");
+            }
+        }
+    }
+    for (&(dev, func), ep) in &mut machine.system.chipset.pci_bridge_endpoints {
+        let bdf = Bdf::new(1, dev, func);
+        let violations = ep.take_violations(bdf);
+        if !violations.is_empty() {
+            eprintln!(
+                "pci bridge endpoint {bdf} violations ({}):",
+                violations.len()
+            );
             for v in &violations {
                 eprintln!("  {v}");
             }
@@ -388,22 +430,31 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         _ => unreachable!(),
                     };
                     if options.nic.is_some() || pxe_payload.is_some() {
-                        let (family, dev_id) =
-                            options.nic.unwrap_or((MacFamily::Discrete82574L, None));
-                        let mut cfg = IntelGbEConfig::new(family)
-                            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x01])
-                            .with_link(options.nic_link)
-                            .with_interrupt_line(11);
-                        if let Some(id) = dev_id {
-                            cfg = cfg.with_device_id(id);
-                        }
                         let wire: Box<dyn WireBackend> = match &pxe_payload {
                             Some((name, data)) => {
                                 Box::new(PxeWire::new(PxeConfig::new(name.clone(), data.clone())))
                             }
                             None => Box::new(LoopbackWire::new()),
                         };
-                        chipset.attach_nic(Box::new(IntelGbE::new(cfg, wire)));
+                        let mac = [0x00, 0x16, 0x3E, 0x52, 0x54, 0x01];
+                        let nic_spec = options.nic.unwrap_or(NicSpec::IntelGbE {
+                            family: MacFamily::Discrete82574L,
+                            device_id: None,
+                        });
+                        let endpoint: Box<dyn femu_pci::PciEndpoint> = match nic_spec {
+                            NicSpec::IntelGbE { family, device_id } => {
+                                let mut cfg = IntelGbEConfig::new(family)
+                                    .with_mac(mac)
+                                    .with_link(options.nic_link)
+                                    .with_interrupt_line(11);
+                                if let Some(id) = device_id {
+                                    cfg = cfg.with_device_id(id);
+                                }
+                                Box::new(IntelGbE::new(cfg, wire))
+                            }
+                            NicSpec::I40e => Box::new(femu_i40e::I40e::new(0x1572, mac, wire)),
+                        };
+                        chipset.attach_nic(endpoint);
                     }
                     if options.cxl {
                         chipset.attach_cxl(4 * 1024 * 1024 * 1024);
@@ -495,7 +546,10 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 slot: options.boot_slot,
                 spi_locked: options.spi_lock,
                 spi_protected_ranges: options.spi_protect.clone(),
-                nic: options.nic,
+                nic: match options.nic {
+                    Some(NicSpec::IntelGbE { family, device_id }) => Some((family, device_id)),
+                    _ => None,
+                },
                 nic_link: options.nic_link,
                 pxe_payload,
             };
@@ -572,7 +626,10 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 cores: s8030_cores,
                 spi_locked: options.spi_lock,
                 spi_protected_ranges: options.spi_protect.clone(),
-                nic: options.nic,
+                nic: match options.nic {
+                    Some(NicSpec::IntelGbE { family, device_id }) => Some((family, device_id)),
+                    _ => None,
+                },
                 nic_link: options.nic_link,
                 pxe_payload,
             };

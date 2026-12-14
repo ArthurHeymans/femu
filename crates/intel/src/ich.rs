@@ -489,6 +489,8 @@ pub struct IchSouthbridge {
     dma_bus: DmaBus,
     /// Devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`), keyed by `(dev, func)`.
     pci_bridge_children: BTreeMap<(u8, u8), Function>,
+    /// Rich [`PciEndpoint`] devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`).
+    pub pci_bridge_endpoints: BTreeMap<(u8, u8), Box<dyn PciEndpoint>>,
     pub absent: Absent,
     pub ram: Ram,
     /// Legacy VGA video memory (A0000h..C0000h) when not claimed by SMRAM.
@@ -576,6 +578,7 @@ impl IchSouthbridge {
             endpoint_irqs: BTreeMap::new(),
             dma_bus: DmaBus::default(),
             pci_bridge_children: BTreeMap::new(),
+            pci_bridge_endpoints: BTreeMap::new(),
             absent: Absent,
             ram: Ram::new(0),
             vram: Ram::new(0x2_0000),
@@ -676,6 +679,19 @@ impl IchSouthbridge {
             .insert((device, function), Function::new(identity));
     }
 
+    /// Attaches a rich [`PciEndpoint`] behind the ICH PCI-to-PCI bridge (`00:1e.0`),
+    /// replacing any stub [`Function`] at `(device, function)`.
+    pub fn attach_endpoint_behind_pci_bridge(
+        &mut self,
+        device: u8,
+        function: u8,
+        endpoint: Box<dyn PciEndpoint>,
+    ) {
+        self.pci_bridge_children.remove(&(device, function));
+        self.pci_bridge_endpoints
+            .insert((device, function), endpoint);
+    }
+
     /// Decodes a PCI config access for LPC, southbridge functions, or children
     /// behind `00:1e.0`. Host bridge and PEG are handled by the northbridge first.
     pub fn config_southbridge(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
@@ -687,15 +703,23 @@ impl IchSouthbridge {
                 .map(|b| b.header.read(0x19, Width::B1) as u8)
             && sec_bus != 0
             && sec_bus == bdf.bus
-            && let Some(child) = self
+        {
+            if let Some(ep) = self
+                .pci_bridge_endpoints
+                .get_mut(&(bdf.device, bdf.function))
+            {
+                return Hit::new(ep.config_mut(), register, label);
+            }
+            if let Some(child) = self
                 .pci_bridge_children
                 .get_mut(&(bdf.device, bdf.function))
-        {
-            return if register < 0x100 {
-                Hit::new(child, register, label)
-            } else {
-                Hit::new(&mut self.absent, register, format!("{label} (extended)"))
-            };
+            {
+                return if register < 0x100 {
+                    Hit::new(child, register, label)
+                } else {
+                    Hit::new(&mut self.absent, register, format!("{label} (extended)"))
+                };
+            }
         }
         if let Some(ep) = self.pci_endpoints.get_mut(&bdf) {
             return Hit::new(ep.config_mut(), register, label);
@@ -993,7 +1017,11 @@ impl IchSouthbridge {
             Some(false) => {}
         }
         self.poll_ata_irqs();
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
             let mut dma = PciDma::new(&mut self.ram, &mut self.dma_bus, bme);
             ep.tick(&mut dma);
@@ -1130,7 +1158,11 @@ impl IchSouthbridge {
         for child in self.pci_bridge_children.values_mut() {
             child.reset();
         }
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             ep.config_mut().reset();
             if let Some(dev) = ep.bar_device() {
                 dev.reset();
@@ -1243,7 +1275,11 @@ impl IchSouthbridge {
             }
         }
 
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             if ep.config().command.get() & 2 == 0 {
                 continue;
             }
@@ -1382,7 +1418,11 @@ impl IchSouthbridge {
             _ => {}
         }
 
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             if ep.config().command.get() & 1 == 0 {
                 continue;
             }

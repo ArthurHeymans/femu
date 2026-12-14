@@ -44,6 +44,7 @@ options:
                            port 0 on X220, NVMe on AMD boards); writes stay in memory
   --save-disk <file>       save the (possibly modified) disk image after the run
   --usb-disk <file>        attach a raw USB mass-storage image on port 1 (X60/Phoenix/SP5/Venice)
+  --sd <file>              attach a raw SDHC image to the ThinkPad SDHCI reader (x60/x61/x220)
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
   --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
@@ -51,8 +52,8 @@ options:
   --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
   --initrd <file>          attach an initramfs image for --kernel
   --cmdline <string>       kernel command line for --kernel
-  --nic <model>            attach an Intel GbE NIC (82573l, 82574l, i210, 82566mm,
-                           82567lm, 82577lm, 82579lm, i217lm, i219lm, i219v)
+  --nic <model>            attach a PCIe/PCI NIC (82573l, 82574l, i210, 82566mm,
+                           82567lm, 82577lm, 82579lm, i217lm, i219lm, i219v, i40e)
   --nic-link <down|10|100|1000>
                            link speed/state for the NIC (default 1000)
   --nic-ulp                enable SPT ULP boot mode for --nic i219lm/i219v
@@ -70,6 +71,15 @@ options:
 pub enum TpmKind {
     Crb,
     Tis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NicSpec {
+    IntelGbE {
+        family: MacFamily,
+        device_id: Option<u16>,
+    },
+    I40e,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +107,7 @@ pub struct BoardCaps {
     pub routes: bool,
     pub spd: bool,
     pub custom_nic: bool,
+    pub i40e_nic: bool,
     pub integrated_nic: bool,
     pub pxe: bool,
     pub boot_slot: bool,
@@ -107,6 +118,7 @@ pub struct BoardCaps {
     pub mailbox_log: bool,
     pub x60_options: bool,
     pub usb_host: bool,
+    pub sd_slot: bool,
 }
 
 impl Board {
@@ -120,6 +132,7 @@ impl Board {
                 routes: true,
                 spd: true,
                 custom_nic: true,
+                i40e_nic: true,
                 integrated_nic: false,
                 pxe: false,
                 boot_slot: false,
@@ -130,6 +143,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: true,
                 usb_host: true,
+                sd_slot: true,
             },
             Self::X61 => BoardCaps {
                 name: "x61",
@@ -139,6 +153,7 @@ impl Board {
                 routes: true,
                 spd: true,
                 custom_nic: false,
+                i40e_nic: false,
                 integrated_nic: true,
                 pxe: false,
                 boot_slot: false,
@@ -149,6 +164,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: false,
+                sd_slot: true,
             },
             Self::X220 => BoardCaps {
                 name: "x220",
@@ -158,6 +174,7 @@ impl Board {
                 routes: true,
                 spd: true,
                 custom_nic: false,
+                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: false,
@@ -168,6 +185,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: false,
+                sd_slot: true,
             },
             Self::K11 => BoardCaps {
                 name: "k11",
@@ -177,6 +195,7 @@ impl Board {
                 routes: false,
                 spd: true,
                 custom_nic: true,
+                i40e_nic: true,
                 integrated_nic: false,
                 pxe: false,
                 boot_slot: false,
@@ -187,6 +206,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: true,
+                sd_slot: false,
             },
             Self::Fw16 => BoardCaps {
                 name: "fw16",
@@ -196,6 +216,7 @@ impl Board {
                 routes: false,
                 spd: true,
                 custom_nic: true,
+                i40e_nic: true,
                 integrated_nic: false,
                 pxe: false,
                 boot_slot: false,
@@ -206,6 +227,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: true,
+                sd_slot: false,
             },
             Self::Mj11 => BoardCaps {
                 name: "mj11",
@@ -215,6 +237,7 @@ impl Board {
                 routes: false,
                 spd: false,
                 custom_nic: true,
+                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: true,
@@ -225,6 +248,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: false,
+                sd_slot: false,
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
@@ -234,6 +258,7 @@ impl Board {
                 routes: false,
                 spd: false,
                 custom_nic: true,
+                i40e_nic: false,
                 integrated_nic: false,
                 pxe: true,
                 boot_slot: false,
@@ -244,6 +269,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: false,
+                sd_slot: false,
             },
             Self::S8030Milan => BoardCaps {
                 name: "s8030-milan",
@@ -253,6 +279,7 @@ impl Board {
                 routes: false,
                 spd: false,
                 custom_nic: true,
+                i40e_nic: false,
                 integrated_nic: false,
                 pxe: true,
                 boot_slot: false,
@@ -263,6 +290,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: false,
+                sd_slot: false,
             },
             Self::Md25Cg0 => BoardCaps {
                 name: "md25-cg0",
@@ -272,6 +300,7 @@ impl Board {
                 routes: false,
                 spd: true,
                 custom_nic: false,
+                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: true,
@@ -282,6 +311,7 @@ impl Board {
                 mailbox_log: true,
                 x60_options: false,
                 usb_host: true,
+                sd_slot: false,
             },
             Self::S8040 => BoardCaps {
                 name: "s8040",
@@ -291,6 +321,7 @@ impl Board {
                 routes: false,
                 spd: true,
                 custom_nic: true,
+                i40e_nic: true,
                 integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
@@ -301,6 +332,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: true,
+                sd_slot: false,
             },
             Self::S4056Genoa => BoardCaps {
                 name: "s4056-genoa",
@@ -310,6 +342,7 @@ impl Board {
                 routes: false,
                 spd: true,
                 custom_nic: true,
+                i40e_nic: true,
                 integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
@@ -320,6 +353,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: true,
+                sd_slot: false,
             },
             Self::S4056Turin => BoardCaps {
                 name: "s4056-turin",
@@ -329,6 +363,7 @@ impl Board {
                 routes: false,
                 spd: true,
                 custom_nic: true,
+                i40e_nic: true,
                 integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
@@ -339,6 +374,7 @@ impl Board {
                 mailbox_log: false,
                 x60_options: false,
                 usb_host: true,
+                sd_slot: false,
             },
         }
     }
@@ -378,6 +414,8 @@ pub struct Options {
     pub save_disk: Option<PathBuf>,
     /// Optional raw USB mass-storage image attached to root port 1.
     pub usb_disk: Option<PathBuf>,
+    /// Optional raw SDHC card image attached to the ThinkPad SDHCI controller.
+    pub sd: Option<PathBuf>,
     /// Optional 256-byte CMOS NVRAM image.
     pub cmos: Option<PathBuf>,
     /// Optional path to save the 256-byte CMOS NVRAM image after the run.
@@ -385,8 +423,8 @@ pub struct Options {
     pub dumps: Vec<(u64, usize, PathBuf)>,
     /// Scheduled PS/2 set-1 scancode injections `(instruction_count, scancode)`.
     pub keys: Vec<(u64, u8)>,
-    /// Optional Intel GbE NIC attached (loopback or PXE wire).
-    pub nic: Option<(MacFamily, Option<u16>)>,
+    /// Optional PCI/PCIe NIC attached (loopback or PXE wire).
+    pub nic: Option<NicSpec>,
     /// Link speed/state for the NIC.
     pub nic_link: LinkMode,
     /// Optional PXE bootfile served over in-process DHCP+ARP+TFTP (`--pxe` / `--pxe-file`).
@@ -409,37 +447,44 @@ pub(crate) fn strip_hex(v: &str) -> &str {
         .unwrap_or(v)
 }
 
-pub(crate) fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
+pub(crate) fn parse_nic(arg: &str, ulp: bool) -> Result<NicSpec, String> {
     let ulp_boot = if ulp {
         UlpBoot::Active
     } else {
         UlpBoot::Disabled
     };
+    let gbe = |family, device_id| Ok(NicSpec::IntelGbE { family, device_id });
     match arg {
-        "82573l" => Ok((MacFamily::Discrete82573L, None)),
-        "82574l" => Ok((MacFamily::Discrete82574L, None)),
-        "i210" => Ok((MacFamily::DiscreteI210, None)),
-        "82566mm" => Ok((MacFamily::Ich8, None)),
-        "82567lm" => Ok((MacFamily::Ich9, None)),
-        "82577lm" => Ok((MacFamily::Pch, None)),
-        "82579lm" => Ok((MacFamily::Pch2, None)),
-        "i217lm" => Ok((MacFamily::Lpt, None)),
-        "i219lm" => Ok((
+        "82573l" => gbe(MacFamily::Discrete82573L, None),
+        "82574l" => gbe(MacFamily::Discrete82574L, None),
+        "i210" => gbe(MacFamily::DiscreteI210, None),
+        "82566mm" => gbe(MacFamily::Ich8, None),
+        "82567lm" => gbe(MacFamily::Ich9, None),
+        "82577lm" => gbe(MacFamily::Pch, None),
+        "82579lm" => gbe(MacFamily::Pch2, None),
+        "i217lm" => gbe(MacFamily::Lpt, None),
+        "i219lm" => gbe(
             MacFamily::Spt {
                 ulp: ulp_boot,
                 me: MeMode::Absent,
             },
             Some(0x156F),
-        )),
-        "i219v" => Ok((
+        ),
+        "i219v" => gbe(
             MacFamily::Spt {
                 ulp: ulp_boot,
                 me: MeMode::Absent,
             },
             Some(0x1570),
-        )),
+        ),
+        "i40e" => {
+            if ulp {
+                return Err("option --nic-ulp is not valid with --nic i40e".into());
+            }
+            Ok(NicSpec::I40e)
+        }
         other => Err(format!(
-            "unknown --nic {other} (expected 82573l, 82574l, i210, 82566mm, 82567lm, 82577lm, 82579lm, i217lm, i219lm, or i219v)"
+            "unknown --nic {other} (expected 82573l, 82574l, i210, 82566mm, 82567lm, 82577lm, 82579lm, i217lm, i219lm, i219v, or i40e)"
         )),
     }
 }
@@ -523,6 +568,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut disk = None;
     let mut save_disk = None;
     let mut usb_disk = None;
+    let mut sd = None;
     let mut cmos = None;
     let mut save_cmos = None;
     let mut dumps = Vec::new();
@@ -629,6 +675,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--disk" => disk = Some(PathBuf::from(value()?)),
             "--save-disk" => save_disk = Some(PathBuf::from(value()?)),
             "--usb-disk" => usb_disk = Some(PathBuf::from(value()?)),
+            "--sd" => sd = Some(PathBuf::from(value()?)),
             "--cmos" => cmos = Some(PathBuf::from(value()?)),
             "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
             "--dump" => dumps.push(parse_dump(&value()?)?),
@@ -698,6 +745,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         disk,
         save_disk,
         usb_disk,
+        sd,
         cmos,
         save_cmos,
         dumps,
@@ -735,6 +783,12 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if options.usb_disk.is_some() && !caps.usb_host {
         return Err(format!("option --usb-disk is not supported on {name}"));
+    }
+    if options.sd.is_some() && !caps.sd_slot {
+        return Err(format!("option --sd is not supported on {name}"));
+    }
+    if matches!(options.nic, Some(NicSpec::I40e)) && !caps.i40e_nic {
+        return Err(format!("option --nic i40e is not supported on {name}"));
     }
     if options.routes && !caps.routes {
         return Err(format!("option --routes is not supported on {name}"));
@@ -839,22 +893,27 @@ mod tests {
     }
 
     #[test]
-    fn nic_parser_includes_i210_and_ulp() {
+    fn nic_parser_includes_i210_i40e_and_ulp() {
         assert_eq!(
             parse_nic("i210", false).unwrap(),
-            (MacFamily::DiscreteI210, None)
+            NicSpec::IntelGbE {
+                family: MacFamily::DiscreteI210,
+                device_id: None,
+            }
         );
+        assert_eq!(parse_nic("i40e", false).unwrap(), NicSpec::I40e);
+        assert!(parse_nic("i40e", true).is_err());
         assert_eq!(
             parse_nic("i219lm", true).unwrap(),
-            (
-                MacFamily::Spt {
+            NicSpec::IntelGbE {
+                family: MacFamily::Spt {
                     ulp: UlpBoot::Active,
                     me: MeMode::Absent,
                 },
-                Some(0x156F),
-            )
+                device_id: Some(0x156F),
+            }
         );
-        assert!(parse_nic("bogus", false).unwrap_err().contains("i210"));
+        assert!(parse_nic("bogus", false).unwrap_err().contains("i40e"));
     }
 
     #[test]
@@ -964,5 +1023,17 @@ mod tests {
             parse_ok(&["--disk", "in.img", "--save-disk", "out.img", "rom.bin"]).save_disk,
             Some(PathBuf::from("out.img"))
         );
+
+        // --nic i40e and --sd board validation
+        assert_eq!(
+            parse_ok(&["--machine", "s8040", "--nic", "i40e", "rom.bin"]).nic,
+            Some(NicSpec::I40e)
+        );
+        assert!(parse_err(&["--machine", "mj11", "--nic", "i40e", "rom.bin"]).contains("i40e"));
+        assert_eq!(
+            parse_ok(&["--machine", "x60", "--sd", "card.img", "rom.bin"]).sd,
+            Some(PathBuf::from("card.img"))
+        );
+        assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
     }
 }
