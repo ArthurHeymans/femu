@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 femu-bus.workspace = true
-femu-pc.workspace = true
 femu-pci.workspace = true
 femu-storage.workspace = true
 tock-registers.workspace = true
 zerocopy.workspace = true
+
+[dev-dependencies]
+femu-pc.workspace = true
 
 [lints]
 workspace = true

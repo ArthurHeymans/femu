@@ -17,76 +17,67 @@ use femu_pci::{Bdf, Identity};
 
 use crate::thinkpad::{self, Pmh7};
 
-const INTEL: u16 = 0x8086;
-
-const fn intel(device: u16, revision: u8, class: u32, header_type: u8) -> Identity {
-    Identity {
-        vendor: INTEL,
-        device,
-        revision,
-        class,
-        header_type,
-    }
-}
-
 /// PCH stepping B3 reports revision 05h; its PCIe root ports B5h.
 const PCH_REVISION: u8 = 0x05;
 const ROOT_PORT_REVISION: u8 = 0xb5;
 
 /// The functions on bus 0 besides the host bridge, LPC bridge and MEI.
 const FUNCTIONS: &[(Bdf, Identity)] = &[
-    (Bdf::new(0, 0x02, 0), intel(0x0126, 0x09, 0x03_00_00, 0x00)), // HD Graphics 3000
+    (
+        Bdf::new(0, 0x02, 0),
+        Identity::intel(0x0126, 0x09, 0x03_00_00, 0x00),
+    ), // HD Graphics 3000
     (
         Bdf::new(0, 0x1a, 0),
-        intel(0x1c2d, PCH_REVISION, 0x0c_03_20, 0x00),
+        Identity::intel(0x1c2d, PCH_REVISION, 0x0c_03_20, 0x00),
     ), // EHCI #2
     (
         Bdf::new(0, 0x1b, 0),
-        intel(0x1c20, PCH_REVISION, 0x04_03_00, 0x00),
+        Identity::intel(0x1c20, PCH_REVISION, 0x04_03_00, 0x00),
     ), // HD audio
     (
         Bdf::new(0, 0x1c, 0),
-        intel(0x1c10, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c10, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ), // PCIe ports
     (
         Bdf::new(0, 0x1c, 1),
-        intel(0x1c12, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c12, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1c, 2),
-        intel(0x1c14, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c14, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1c, 3),
-        intel(0x1c16, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c16, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1c, 4),
-        intel(0x1c18, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c18, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1c, 5),
-        intel(0x1c1a, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c1a, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1c, 6),
-        intel(0x1c1c, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c1c, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1c, 7),
-        intel(0x1c1e, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
+        Identity::intel(0x1c1e, ROOT_PORT_REVISION, 0x06_04_00, 0x81),
     ),
     (
         Bdf::new(0, 0x1d, 0),
-        intel(0x1c26, PCH_REVISION, 0x0c_03_20, 0x00),
+        Identity::intel(0x1c26, PCH_REVISION, 0x0c_03_20, 0x00),
     ), // EHCI #1
     (
         Bdf::new(0, 0x1f, 3),
-        intel(0x1c22, PCH_REVISION, 0x0c_05_00, 0x00),
+        Identity::intel(0x1c22, PCH_REVISION, 0x0c_05_00, 0x00),
     ), // SMBus
     (
         Bdf::new(0, 0x1f, 6),
-        intel(0x1c24, PCH_REVISION, 0x11_80_00, 0x00),
+        Identity::intel(0x1c24, PCH_REVISION, 0x11_80_00, 0x00),
     ), // Thermal
 ];
 
@@ -116,9 +107,9 @@ pub fn chipset(
 ) -> SandyBridge {
     let mut chipset = SandyBridge::new(
         flash,
-        intel(0x0104, 0x09, 0x06_00_00, 0x00), // Sandy Bridge mobile host bridge
-        intel(0x1c4f, PCH_REVISION, 0x06_01_00, 0x80), // QM67 LPC
-        intel(0x1c3a, 0x04, 0x07_80_00, 0x80), // MEI #1
+        Identity::intel(0x0104, 0x09, 0x06_00_00, 0x00), // Sandy Bridge mobile host bridge
+        Identity::intel(0x1c4f, PCH_REVISION, 0x06_01_00, 0x80), // QM67 LPC
+        Identity::intel(0x1c3a, 0x04, 0x07_80_00, 0x80), // MEI #1
         PANEL_EDID,
         FUNCTIONS.iter().copied(),
         clock.clone(),

@@ -30,8 +30,6 @@ use crate::iommu::AmdIommu;
 use crate::phoenix::{CoreCount, DEFAULT_MMCONF_BASE, DEFAULT_TOM, Hpet};
 use crate::psp_boot::{PspBootImage, Sp3Gen};
 
-const AMD_VENDOR: u16 = 0x1022;
-
 /// EPYC 7502P (Rome / SSP, Family 17h Model 31h Stepping 0).
 pub const ROME_SIGNATURE: u32 = 0x0083_0f10;
 /// EPYC 7543P (Milan / GN, Family 19h Model 01h Stepping 1).
@@ -776,7 +774,8 @@ impl Df3Node {
         };
         let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
             let hdr = if f == 0 { 0x80 } else { 0x00 };
-            let mut func = PcieFunction::new(amd(df_base_id + f as u16, 0x00, 0x06_00_00, hdr));
+            let mut func =
+                PcieFunction::new(Identity::amd(df_base_id + f as u16, 0x00, 0x06_00_00, hdr));
             for i in 0..6 {
                 func.header.set_unused_bar(i);
             }
@@ -1473,16 +1472,6 @@ impl Sp3Config {
     }
 }
 
-const fn amd(device: u16, revision: u8, class: u32, header_type: u8) -> Identity {
-    Identity {
-        vendor: AMD_VENDOR,
-        device,
-        revision,
-        class,
-        header_type,
-    }
-}
-
 /// AMD SP3 (Rome / Milan) SoC + Tyan S8030 chipset.
 pub struct Sp3 {
     pub generation: Sp3Gen,
@@ -1656,20 +1645,50 @@ impl Sp3 {
         // Dummy host bridges and internal GPP bridges on each NBIO quadrant across all sockets.
         for global_rb in 0..total_rbs {
             let bus = global_rb.wrapping_mul(per_rb);
-            add_fn(Bdf::new(bus, 0x01, 0), amd(0x1482, 0x00, 0x06_00_00, 0x80));
-            add_fn(Bdf::new(bus, 0x03, 0), amd(0x1482, 0x00, 0x06_00_00, 0x80));
-            add_fn(Bdf::new(bus, 0x08, 0), amd(0x1482, 0x00, 0x06_00_00, 0x80));
-            add_fn(Bdf::new(bus, 0x08, 1), amd(0x1484, 0x00, 0x06_04_00, 0x01));
+            add_fn(
+                Bdf::new(bus, 0x01, 0),
+                Identity::amd(0x1482, 0x00, 0x06_00_00, 0x80),
+            );
+            add_fn(
+                Bdf::new(bus, 0x03, 0),
+                Identity::amd(0x1482, 0x00, 0x06_00_00, 0x80),
+            );
+            add_fn(
+                Bdf::new(bus, 0x08, 0),
+                Identity::amd(0x1482, 0x00, 0x06_00_00, 0x80),
+            );
+            add_fn(
+                Bdf::new(bus, 0x08, 1),
+                Identity::amd(0x1484, 0x00, 0x06_04_00, 0x01),
+            );
         }
         // S8030 PCIe GPP Root Ports on bus 0 (NVMe, AST2500 VGA, i210 LAN1/LAN2).
-        add_fn(config.nvme_bridge, amd(0x1483, 0x00, 0x06_04_00, 0x01));
-        add_fn(config.nic_bridge, amd(0x1483, 0x00, 0x06_04_00, 0x01));
-        add_fn(Bdf::new(0, 0x03, 1), amd(0x1483, 0x00, 0x06_04_00, 0x01));
-        add_fn(Bdf::new(0, 0x03, 6), amd(0x1483, 0x00, 0x06_04_00, 0x01));
+        add_fn(
+            config.nvme_bridge,
+            Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
+        );
+        add_fn(
+            config.nic_bridge,
+            Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
+        );
+        add_fn(
+            Bdf::new(0, 0x03, 1),
+            Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
+        );
+        add_fn(
+            Bdf::new(0, 0x03, 6),
+            Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
+        );
 
         // FCH Huashan SMBus (00:14.0) & LPC Bridge (00:14.3).
-        add_fn(Bdf::new(0, 0x14, 0), amd(0x790b, 0x51, 0x0c_05_00, 0x80));
-        add_fn(Bdf::new(0, 0x14, 3), amd(0x790e, 0x51, 0x06_01_00, 0x80));
+        add_fn(
+            Bdf::new(0, 0x14, 0),
+            Identity::amd(0x790b, 0x51, 0x0c_05_00, 0x80),
+        );
+        add_fn(
+            Bdf::new(0, 0x14, 3),
+            Identity::amd(0x790e, 0x51, 0x06_01_00, 0x80),
+        );
         drop(add_fn);
 
         if let Some(lpc) = pci_functions.get_mut(&Bdf::new(0, 0x14, 3)) {
