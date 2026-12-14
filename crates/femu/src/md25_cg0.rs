@@ -7,13 +7,16 @@ use femu_amd::psp_boot::{
 };
 use femu_amd::venice::{Venice, VeniceConfig};
 use femu_bus::Clock;
+use femu_net::LinkMode;
 
 /// Board-level options for GIGABYTE MD25-CG0.
 pub struct Md25Cg0Options {
     pub cores: usize,
     pub slot: Option<PspBootSlot>,
     pub spi_locked: bool,
-    pub pxe_bootfile: Option<Vec<u8>>,
+    pub nic_link: LinkMode,
+    pub pxe_payload: Option<(String, Vec<u8>)>,
+    pub cxl: bool,
 }
 
 /// Builds the [`Venice`] chipset configured for GIGABYTE MD25-CG0.
@@ -45,6 +48,10 @@ pub fn chipset(
         opts.cores,
     );
 
+    let (pxe_filename, pxe_bootfile) = match &opts.pxe_payload {
+        Some((name, data)) => (name.clone(), data.clone()),
+        None => ("boot.efi".into(), b"FEMU-MD25-CG0-PXE".to_vec()),
+    };
     let cfg = VeniceConfig {
         sockets: 1,
         dies_per_socket: 2,
@@ -55,11 +62,10 @@ pub fn chipset(
         // Qilian eSPI0 ranges decoded by MD25-CG0 ABL: IPMI KCS (0xCA2), COM2 (0x2F8), COM1 (0x3F8).
         espi_io_ranges: vec![(0x0ca2, 4), (0x02f8, 8), (0x03f8, 8)],
         enable_nic: true,
-        pxe_bootfile: opts
-            .pxe_bootfile
-            .clone()
-            .unwrap_or_else(|| b"FEMU-MD25-CG0-PXE".to_vec()),
-        enable_cxl: true,
+        nic_link: opts.nic_link,
+        pxe_filename,
+        pxe_bootfile,
+        enable_cxl: opts.cxl,
         cxl_capacity: 4 * 1024 * 1024 * 1024,
     };
 

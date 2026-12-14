@@ -131,6 +131,11 @@ impl SpiFlash {
         &self.nor
     }
 
+    /// Returns a copy of the entire flash image.
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.nor.snapshot(0, self.nor.len())
+    }
+
     /// Default JEDEC ID for a given flash size (Macronix MX25L series).
     pub fn default_jedec_id(len: usize) -> [u8; 3] {
         let exp = len.next_power_of_two().trailing_zeros() as u8;

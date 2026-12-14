@@ -9,9 +9,9 @@ use std::rc::Rc;
 
 use femu_bus::{AddressMap, Clock, Device, DmaBus, DmaContext, Hit, Latch, Line, Ram, Width};
 use femu_net::IntelGbE;
+use femu_nvme::Nvme;
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
-use femu_pc::nvme::Nvme;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
@@ -1945,8 +1945,8 @@ impl Chipset for Sp3 {
                 return Some(Hit::new(dev, address - base, "nic_mmio"));
             }
         }
-        let (dev, off, _name) = self.mmio.lookup(address)?;
-        Some(Hit::new(dev, off, "mmio"))
+        let (dev, off, name) = self.mmio.lookup(address)?;
+        Some(Hit::new(dev, off, name.to_owned()))
     }
 
     fn port(&mut self, port: u16, _width: Width) -> Option<Hit<'_>> {
@@ -2013,8 +2013,8 @@ impl Chipset for Sp3 {
                 {
                     return Some(Hit::new(dev, off, "fch_uart"));
                 }
-                let (dev, off, _name) = self.io.lookup(u64::from(port))?;
-                Some(Hit::new(dev, off, "io"))
+                let (dev, off, name) = self.io.lookup(u64::from(port))?;
+                Some(Hit::new(dev, off, name.to_owned()))
             }
         }
     }

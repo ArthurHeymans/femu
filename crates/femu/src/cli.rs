@@ -1,0 +1,911 @@
+//! Command-line parsing and board-capability validation.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use femu_amd::psp_boot::PspBootSlot;
+use femu_net::{LinkMode, MacFamily, MeMode, UlpBoot};
+
+use crate::{report, runner};
+
+pub const USAGE: &str = "\
+usage: femu [options] <flash image>
+
+The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
+
+options:
+  -h, --help               show this help message and exit
+  -V, --version            show version and exit
+  --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin>
+                           machine to emulate (default x60)
+  --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
+  --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
+  --boot-slot <a|b>        alias for --slot <a|b>
+  --save-flash <file>      save the (possibly modified) SPI flash image after the run
+  --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
+                           to a file (works even with --no-trace)
+  --max-instructions <n>   stop after n instructions (default 100000000)
+  --trace <file>           write the access log to a file instead of stdout;
+                           the serial console always goes to stderr
+  --no-trace               discard the access log
+  --coverage               count observable gaps even without tracing
+  --strict                 fail on unaccepted gaps
+  --allow-gaps <file>      exact gap keys, one per line (implies --strict)
+  --snapshot <file>        save last attempted writes by device, offset and width
+  --compare <file>         show differences against an earlier snapshot
+  --expect-write <key=hex> stop at the first matching snapshot write
+  --expect-serial <text>   stop successfully only when the console prints text
+  --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
+  --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
+  --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
+  --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
+                           example 0x50=dimm.bin; without one the slots are empty
+  --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
+                           port 0 on X220, NVMe on AMD boards); writes stay in memory
+  --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
+  --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
+  --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
+  --key <hex>@<n>          inject PS/2 set-1 scancode <hex> after <n> instructions
+  --kernel <bzImage>       boot a Linux bzImage directly (skips firmware)
+  --initrd <file>          attach an initramfs image for --kernel
+  --cmdline <string>       kernel command line for --kernel
+  --nic <model>            attach an Intel GbE NIC (82573l, 82574l, i210, 82566mm,
+                           82567lm, 82577lm, 82579lm, i217lm, i219lm, i219v)
+  --nic-link <down|10|100|1000>
+                           link speed/state for the NIC (default 1000)
+  --nic-ulp                enable SPT ULP boot mode for --nic i219lm/i219v
+  --pxe, --pxe-file <file> serve <file> over in-process DHCP+ARP+TFTP (x220/AMD server boards)
+  --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0/s8040/s4056)
+  --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030/s8040/s4056)
+  --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
+  --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6/SP7 boards
+  --tpm <crb|tis>          attach a TPM 2.0 (CRB or TIS at 0xFED4_0000) on AMD boards
+  --instructions           also log every instruction executed
+  --routes                 after the run, print where the chipset routes the
+                           interrupt pins of its functions";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TpmKind {
+    Crb,
+    Tis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Board {
+    X60,
+    X61,
+    X220,
+    K11,
+    Fw16,
+    Mj11,
+    S8030Rome,
+    S8030Milan,
+    Md25Cg0,
+    S8040,
+    S4056Genoa,
+    S4056Turin,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BoardCaps {
+    pub name: &'static str,
+    pub max_cores: usize,
+    pub direct_kernel: bool,
+    pub ps2_keys: bool,
+    pub routes: bool,
+    pub spd: bool,
+    pub custom_nic: bool,
+    pub integrated_nic: bool,
+    pub pxe: bool,
+    pub boot_slot: bool,
+    pub spi_lock: bool,
+    pub spi_protect: bool,
+    pub cxl: bool,
+    pub tpm: bool,
+    pub mailbox_log: bool,
+    pub x60_options: bool,
+}
+
+impl Board {
+    pub const fn caps(self) -> BoardCaps {
+        match self {
+            Self::X60 => BoardCaps {
+                name: "x60",
+                max_cores: 1,
+                direct_kernel: true,
+                ps2_keys: true,
+                routes: true,
+                spd: true,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: false,
+                boot_slot: false,
+                spi_lock: false,
+                spi_protect: false,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: true,
+            },
+            Self::X61 => BoardCaps {
+                name: "x61",
+                max_cores: 1,
+                direct_kernel: true,
+                ps2_keys: true,
+                routes: true,
+                spd: true,
+                custom_nic: false,
+                integrated_nic: true,
+                pxe: false,
+                boot_slot: false,
+                spi_lock: false,
+                spi_protect: false,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::X220 => BoardCaps {
+                name: "x220",
+                max_cores: 1,
+                direct_kernel: true,
+                ps2_keys: true,
+                routes: true,
+                spd: true,
+                custom_nic: false,
+                integrated_nic: true,
+                pxe: true,
+                boot_slot: false,
+                spi_lock: false,
+                spi_protect: false,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::K11 => BoardCaps {
+                name: "k11",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: true,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: false,
+                boot_slot: false,
+                spi_lock: false,
+                spi_protect: false,
+                cxl: false,
+                tpm: true,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::Fw16 => BoardCaps {
+                name: "fw16",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: true,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: false,
+                boot_slot: false,
+                spi_lock: false,
+                spi_protect: false,
+                cxl: false,
+                tpm: true,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::Mj11 => BoardCaps {
+                name: "mj11",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: false,
+                custom_nic: true,
+                integrated_nic: true,
+                pxe: true,
+                boot_slot: true,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::S8030Rome => BoardCaps {
+                name: "s8030-rome",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: false,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: true,
+                boot_slot: false,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::S8030Milan => BoardCaps {
+                name: "s8030-milan",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: false,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: true,
+                boot_slot: false,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::Md25Cg0 => BoardCaps {
+                name: "md25-cg0",
+                max_cores: 16,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: true,
+                custom_nic: false,
+                integrated_nic: true,
+                pxe: true,
+                boot_slot: true,
+                spi_lock: true,
+                spi_protect: false,
+                cxl: true,
+                tpm: true,
+                mailbox_log: true,
+                x60_options: false,
+            },
+            Self::S8040 => BoardCaps {
+                name: "s8040",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: true,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: true,
+                boot_slot: true,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: true,
+                tpm: true,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::S4056Genoa => BoardCaps {
+                name: "s4056-genoa",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: true,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: true,
+                boot_slot: true,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: true,
+                tpm: true,
+                mailbox_log: false,
+                x60_options: false,
+            },
+            Self::S4056Turin => BoardCaps {
+                name: "s4056-turin",
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: true,
+                custom_nic: true,
+                integrated_nic: false,
+                pxe: true,
+                boot_slot: true,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: true,
+                tpm: true,
+                mailbox_log: false,
+                x60_options: false,
+            },
+        }
+    }
+}
+
+pub enum CliAction {
+    Help,
+    Version,
+    Run(Box<Options>),
+}
+
+pub struct Options {
+    pub report: report::Report,
+    pub console: runner::Console,
+    pub board: Board,
+    pub cores: usize,
+    pub spi_lock: bool,
+    pub save_flash: Option<PathBuf>,
+    pub event_log: Option<PathBuf>,
+    pub image: Option<PathBuf>,
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub cmdline: String,
+    pub max_instructions: u64,
+    pub trace: Option<PathBuf>,
+    pub no_trace: bool,
+    pub x60_tpm: bool,
+    pub x60_ahci: bool,
+    pub x60_preamble: Option<u8>,
+    pub instructions: bool,
+    pub routes: bool,
+    /// SMBus address and contents of each SPD EEPROM.
+    pub spd: Vec<(u8, PathBuf)>,
+    /// Optional raw disk image attached as primary ATA master / AHCI / NVMe.
+    pub disk: Option<PathBuf>,
+    /// Optional 256-byte CMOS NVRAM image.
+    pub cmos: Option<PathBuf>,
+    /// Optional path to save the 256-byte CMOS NVRAM image after the run.
+    pub save_cmos: Option<PathBuf>,
+    pub dumps: Vec<(u64, usize, PathBuf)>,
+    /// Scheduled PS/2 set-1 scancode injections `(instruction_count, scancode)`.
+    pub keys: Vec<(u64, u8)>,
+    /// Optional Intel GbE NIC attached (loopback or PXE wire).
+    pub nic: Option<(MacFamily, Option<u16>)>,
+    /// Link speed/state for the NIC.
+    pub nic_link: LinkMode,
+    /// Optional PXE bootfile served over in-process DHCP+ARP+TFTP (`--pxe` / `--pxe-file`).
+    pub pxe: Option<PathBuf>,
+    /// Optional preferred AMD PSP A/B slot (`--slot` / `--boot-slot`).
+    pub boot_slot: Option<PspBootSlot>,
+    /// Optional SPI100 write-protected flash byte ranges (`--spi-protect <start>+<len>`).
+    pub spi_protect: Vec<(String, Range<u32>)>,
+    /// Optional structured SMU/MPIO/PSP/CXL/PXE mailbox log output (`--mailbox-log <file>`).
+    pub mailbox_log: Option<PathBuf>,
+    /// Attach a 4 GiB CXL 2.0/3.0 Type-3 Memory Expander on AMD SP5/SP6/SP7 boards.
+    pub cxl: bool,
+    /// Optional TPM 2.0 interface (CRB or TIS) on AMD boards.
+    pub tpm: Option<TpmKind>,
+}
+
+pub(crate) fn strip_hex(v: &str) -> &str {
+    v.strip_prefix("0x")
+        .or_else(|| v.strip_prefix("0X"))
+        .unwrap_or(v)
+}
+
+pub(crate) fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
+    let ulp_boot = if ulp {
+        UlpBoot::Active
+    } else {
+        UlpBoot::Disabled
+    };
+    match arg {
+        "82573l" => Ok((MacFamily::Discrete82573L, None)),
+        "82574l" => Ok((MacFamily::Discrete82574L, None)),
+        "i210" => Ok((MacFamily::DiscreteI210, None)),
+        "82566mm" => Ok((MacFamily::Ich8, None)),
+        "82567lm" => Ok((MacFamily::Ich9, None)),
+        "82577lm" => Ok((MacFamily::Pch, None)),
+        "82579lm" => Ok((MacFamily::Pch2, None)),
+        "i217lm" => Ok((MacFamily::Lpt, None)),
+        "i219lm" => Ok((
+            MacFamily::Spt {
+                ulp: ulp_boot,
+                me: MeMode::Absent,
+            },
+            Some(0x156F),
+        )),
+        "i219v" => Ok((
+            MacFamily::Spt {
+                ulp: ulp_boot,
+                me: MeMode::Absent,
+            },
+            Some(0x1570),
+        )),
+        other => Err(format!(
+            "unknown --nic {other} (expected 82573l, 82574l, i210, 82566mm, 82567lm, 82577lm, 82579lm, i217lm, i219lm, or i219v)"
+        )),
+    }
+}
+
+pub(crate) fn parse_nic_link(arg: &str) -> Result<LinkMode, String> {
+    match arg {
+        "down" => Ok(LinkMode::Down),
+        "10" => Ok(LinkMode::Speed10Full),
+        "100" => Ok(LinkMode::Speed100Full),
+        "1000" => Ok(LinkMode::Speed1000Full),
+        other => Err(format!(
+            "unknown --nic-link {other} (expected down, 10, 100, or 1000)"
+        )),
+    }
+}
+
+pub(crate) fn parse_key(arg: &str) -> Result<(u64, u8), String> {
+    let (code, at) = arg
+        .split_once('@')
+        .ok_or("--key takes <scancode>@<instruction>")?;
+    let scancode =
+        u8::from_str_radix(strip_hex(code), 16).map_err(|e| format!("--key {code}: {e}"))?;
+    let when = at.parse().map_err(|e| format!("--key {at}: {e}"))?;
+    Ok((when, scancode))
+}
+
+pub(crate) fn parse_dump(arg: &str) -> Result<(u64, usize, PathBuf), String> {
+    let usage = || "--dump takes <addr>+<len>=<file>".to_string();
+    let (range, file) = arg.split_once('=').ok_or_else(usage)?;
+    let (addr, len) = range.split_once('+').ok_or_else(usage)?;
+    let number = |text: &str| {
+        u64::from_str_radix(strip_hex(text), 16).map_err(|e| format!("--dump {arg}: {e}"))
+    };
+    Ok((number(addr)?, number(len)? as usize, PathBuf::from(file)))
+}
+
+pub(crate) fn parse_spd(arg: &str) -> Result<(u8, PathBuf), String> {
+    let (address, file) = arg.split_once('=').ok_or("--spd takes <address>=<file>")?;
+    let address =
+        u8::from_str_radix(strip_hex(address), 16).map_err(|e| format!("--spd {address}: {e}"))?;
+    if address >= 0x80 {
+        return Err(format!("--spd {address:#x}: SMBus addresses have 7 bits"));
+    }
+    Ok((address, file.into()))
+}
+
+pub(crate) fn parse_spi_protect(raw: &str, idx: usize) -> Result<(String, Range<u32>), String> {
+    let (s, l) = raw
+        .split_once('+')
+        .ok_or("--spi-protect takes <hex_start>+<hex_len>")?;
+    let start =
+        u32::from_str_radix(strip_hex(s), 16).map_err(|e| format!("--spi-protect {raw}: {e}"))?;
+    let len =
+        u32::from_str_radix(strip_hex(l), 16).map_err(|e| format!("--spi-protect {raw}: {e}"))?;
+    if len == 0 {
+        return Err(format!("--spi-protect {raw}: length must be non-zero"));
+    }
+    Ok((format!("range{idx}"), start..start.saturating_add(len)))
+}
+
+pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String> {
+    let mut board = Board::X60;
+    let mut cores: usize = 1;
+    let mut spi_lock = false;
+    let mut save_flash = None;
+    let mut event_log = None;
+    let mut image = None;
+    let mut kernel = None;
+    let mut initrd = None;
+    let mut cmdline = String::from("console=ttyS0 earlyprintk=serial,0x3f8,115200");
+    let mut max_instructions = 100_000_000;
+    let mut trace = None;
+    let mut no_trace = false;
+    let mut report = report::Report::default();
+    let mut expect = None;
+    let mut x60_tpm = false;
+    let mut x60_ahci = false;
+    let mut x60_preamble = None;
+    let mut instructions = false;
+    let mut spd = Vec::new();
+    let mut disk = None;
+    let mut cmos = None;
+    let mut save_cmos = None;
+    let mut dumps = Vec::new();
+    let mut keys = Vec::new();
+    let mut routes = false;
+    let mut nic_arg: Option<String> = None;
+    let mut nic_ulp = false;
+    let mut nic_link: Option<LinkMode> = None;
+    let mut pxe = None;
+    let mut boot_slot = None;
+    let mut spi_protect = Vec::new();
+    let mut mailbox_log = None;
+    let mut cxl = false;
+    let mut tpm = None;
+
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--machine" => {
+                board = match value()?.as_str() {
+                    "x60" => Board::X60,
+                    "x61" => Board::X61,
+                    "x220" => Board::X220,
+                    "k11" => Board::K11,
+                    "fw16" => Board::Fw16,
+                    "mj11" => Board::Mj11,
+                    "s8030-rome" => Board::S8030Rome,
+                    "s8030-milan" => Board::S8030Milan,
+                    "md25-cg0" => Board::Md25Cg0,
+                    "s8040" => Board::S8040,
+                    "s4056-genoa" => Board::S4056Genoa,
+                    "s4056-turin" => Board::S4056Turin,
+                    other => {
+                        return Err(format!(
+                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, or s4056-turin)"
+                        ));
+                    }
+                };
+            }
+            "--slot" => {
+                boot_slot = match value()?.as_str() {
+                    "auto" => None,
+                    "a" | "A" => Some(PspBootSlot::SlotA),
+                    "b" | "B" => Some(PspBootSlot::SlotB),
+                    other => {
+                        return Err(format!("unknown --slot {other} (expected auto, a, or b)"));
+                    }
+                };
+            }
+            "--boot-slot" => {
+                boot_slot = Some(match value()?.as_str() {
+                    "a" | "A" => PspBootSlot::SlotA,
+                    "b" | "B" => PspBootSlot::SlotB,
+                    other => return Err(format!("unknown --boot-slot {other} (expected a or b)")),
+                });
+            }
+            "--spi-lock" => spi_lock = true,
+            "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
+            "--event-log" => event_log = Some(PathBuf::from(value()?)),
+            "--cores" => {
+                let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+                if n == 0 {
+                    return Err(format!("{arg}: must be at least 1"));
+                }
+                cores = n;
+            }
+            "--max-instructions" => {
+                max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+            }
+            "--trace" => trace = Some(PathBuf::from(value()?)),
+            "--no-trace" => no_trace = true,
+            "--coverage" => report.coverage = true,
+            "--strict" => report.strict = true,
+            "--allow-gaps" => {
+                report.allow = Some(value()?.into());
+                report.strict = true;
+            }
+            "--snapshot" => report.snapshot = Some(value()?.into()),
+            "--compare" => report.compare = Some(value()?.into()),
+            "--expect-write" => {
+                let arg = value()?;
+                let (key, hex) = arg.rsplit_once('=').ok_or("expected snapshot key=hex")?;
+                let n =
+                    u64::from_str_radix(strip_hex(hex), 16).map_err(|_| "invalid write value")?;
+                report.checkpoint = Some((key.to_owned(), n));
+            }
+            "--expect-serial" => expect = Some(value()?),
+            "--x60-tpm" => x60_tpm = true,
+            "--x60-ahci" => x60_ahci = true,
+            "--x60-preamble" => {
+                x60_preamble = Some(
+                    value()?
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=51).contains(n))
+                        .ok_or("expected preamble in 1..=51")?,
+                )
+            }
+            "--instructions" => instructions = true,
+            "--routes" => routes = true,
+            "--spd" => spd.push(parse_spd(&value()?)?),
+            "--disk" => disk = Some(PathBuf::from(value()?)),
+            "--cmos" => cmos = Some(PathBuf::from(value()?)),
+            "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
+            "--dump" => dumps.push(parse_dump(&value()?)?),
+            "--key" => keys.push(parse_key(&value()?)?),
+            "--kernel" => kernel = Some(PathBuf::from(value()?)),
+            "--initrd" => initrd = Some(PathBuf::from(value()?)),
+            "--cmdline" => cmdline = value()?,
+            "--nic" => nic_arg = Some(value()?),
+            "--nic-ulp" => nic_ulp = true,
+            "--nic-link" => nic_link = Some(parse_nic_link(&value()?)?),
+            "--pxe" | "--pxe-file" => pxe = Some(PathBuf::from(value()?)),
+            "--spi-protect" => {
+                let raw = value()?;
+                spi_protect.push(parse_spi_protect(&raw, spi_protect.len())?);
+            }
+            "--mailbox-log" => mailbox_log = Some(PathBuf::from(value()?)),
+            "--cxl" => cxl = true,
+            "--tpm" => {
+                tpm = Some(match value()?.as_str() {
+                    "crb" => TpmKind::Crb,
+                    "tis" => TpmKind::Tis,
+                    other => return Err(format!("unknown --tpm {other} (expected crb or tis)")),
+                });
+            }
+            _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
+            _ if image.is_some() => return Err("more than one image".into()),
+            _ => image = Some(PathBuf::from(arg)),
+        }
+    }
+
+    if image.is_none() && kernel.is_none() {
+        return Err("no image or --kernel given".into());
+    }
+    if expect.is_some() && report.checkpoint.is_some() {
+        return Err("choose one of --expect-write or --expect-serial".into());
+    }
+    if nic_ulp && nic_arg.is_none() {
+        return Err("option --nic-ulp requires --nic".into());
+    }
+
+    let nic = match nic_arg {
+        Some(ref s) => Some(parse_nic(s, nic_ulp)?),
+        None => None,
+    };
+
+    let options = Options {
+        report,
+        console: runner::Console::new(expect)?,
+        board,
+        cores,
+        spi_lock,
+        save_flash,
+        event_log,
+        image,
+        kernel,
+        initrd,
+        cmdline,
+        max_instructions,
+        trace,
+        no_trace,
+        x60_tpm,
+        x60_ahci,
+        x60_preamble,
+        instructions,
+        routes,
+        spd,
+        disk,
+        cmos,
+        save_cmos,
+        dumps,
+        keys,
+        nic,
+        nic_link: nic_link.unwrap_or(LinkMode::Speed1000Full),
+        pxe,
+        boot_slot,
+        spi_protect,
+        mailbox_log,
+        cxl,
+        tpm,
+    };
+    validate(&options, nic_link.is_some())?;
+    Ok(CliAction::Run(Box::new(options)))
+}
+
+fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
+    let caps = options.board.caps();
+    let name = caps.name;
+
+    if options.cores > caps.max_cores {
+        return Err(format!(
+            "--cores: {name} supports 1..={} cores (got {})",
+            caps.max_cores, options.cores
+        ));
+    }
+    if (options.kernel.is_some() || options.initrd.is_some()) && !caps.direct_kernel {
+        return Err(format!(
+            "options --kernel/--initrd are not supported on {name}"
+        ));
+    }
+    if !options.keys.is_empty() && !caps.ps2_keys {
+        return Err(format!("option --key is not supported on {name}"));
+    }
+    if options.routes && !caps.routes {
+        return Err(format!("option --routes is not supported on {name}"));
+    }
+    if !options.spd.is_empty() && !caps.spd {
+        return Err(format!("option --spd is not supported on {name}"));
+    }
+    if options.nic.is_some() && !caps.custom_nic {
+        return Err(format!(
+            "option --nic is not supported on {name} (board has a fixed integrated NIC)"
+        ));
+    }
+    if nic_link_explicit && !caps.integrated_nic && options.nic.is_none() && options.pxe.is_none() {
+        return Err(format!(
+            "option --nic-link requires an attached NIC on {name}"
+        ));
+    }
+    if options.pxe.is_some() && !caps.pxe {
+        return Err(format!("option --pxe is not supported on {name}"));
+    }
+    if options.boot_slot.is_some() && !caps.boot_slot {
+        return Err(format!(
+            "option --slot/--boot-slot is not supported on {name}"
+        ));
+    }
+    if options.spi_lock && !caps.spi_lock {
+        return Err(format!("option --spi-lock is not supported on {name}"));
+    }
+    if !options.spi_protect.is_empty() && !caps.spi_protect {
+        return Err(format!("option --spi-protect is not supported on {name}"));
+    }
+    if options.cxl && !caps.cxl {
+        return Err(format!("option --cxl is not supported on {name}"));
+    }
+    if options.tpm.is_some() && !caps.tpm {
+        return Err(format!("option --tpm is not supported on {name}"));
+    }
+    if options.mailbox_log.is_some() && !caps.mailbox_log {
+        return Err(format!("option --mailbox-log is not supported on {name}"));
+    }
+    if (options.x60_ahci || options.x60_tpm || options.x60_preamble.is_some()) && !caps.x60_options
+    {
+        return Err("X60 options require --machine x60".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter().map(|s| (*s).to_string())
+    }
+
+    fn parse_ok(list: &[&str]) -> Options {
+        match parse(args(list)).expect("expected parse success") {
+            CliAction::Run(opts) => *opts,
+            _ => panic!("expected CliAction::Run"),
+        }
+    }
+
+    fn parse_err(list: &[&str]) -> String {
+        match parse(args(list)) {
+            Ok(_) => panic!("expected parse error for {list:?}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn help_and_version_actions() {
+        assert!(matches!(parse(args(&["--help"])), Ok(CliAction::Help)));
+        assert!(matches!(parse(args(&["-h"])), Ok(CliAction::Help)));
+        assert!(matches!(
+            parse(args(&["--version"])),
+            Ok(CliAction::Version)
+        ));
+        assert!(matches!(parse(args(&["-V"])), Ok(CliAction::Version)));
+    }
+
+    #[test]
+    fn hex_parsers_accept_0x_and_0x_upper_and_reject_double_prefix() {
+        assert_eq!(parse_key("0x1c@10").unwrap(), (10, 0x1c));
+        assert_eq!(parse_key("0X1C@10").unwrap(), (10, 0x1c));
+        assert!(parse_key("0x0x1c@10").is_err());
+
+        let (addr, len, path) = parse_dump("0X1000+0x20=out.bin").unwrap();
+        assert_eq!((addr, len, path), (0x1000, 0x20, PathBuf::from("out.bin")));
+        assert!(parse_dump("0x0x1000+0x20=out.bin").is_err());
+
+        let (spd_addr, spd_path) = parse_spd("0X50=dimm.bin").unwrap();
+        assert_eq!((spd_addr, spd_path), (0x50, PathBuf::from("dimm.bin")));
+        assert!(parse_spd("0x80=dimm.bin").is_err());
+
+        let (label, range) = parse_spi_protect("0X1000+0x400", 0).unwrap();
+        assert_eq!(label, "range0");
+        assert_eq!(range, 0x1000..0x1400);
+        assert!(parse_spi_protect("0x1000+0", 0).is_err());
+    }
+
+    #[test]
+    fn nic_parser_includes_i210_and_ulp() {
+        assert_eq!(
+            parse_nic("i210", false).unwrap(),
+            (MacFamily::DiscreteI210, None)
+        );
+        assert_eq!(
+            parse_nic("i219lm", true).unwrap(),
+            (
+                MacFamily::Spt {
+                    ulp: UlpBoot::Active,
+                    me: MeMode::Absent,
+                },
+                Some(0x156F),
+            )
+        );
+        assert!(parse_nic("bogus", false).unwrap_err().contains("i210"));
+    }
+
+    #[test]
+    fn board_capability_validation_rejects_unsupported_flags() {
+        // --cores limits per board, with accurate board name in error
+        assert!(parse_err(&["--machine", "x60", "--cores", "2", "rom.bin"]).contains("x60"));
+        assert!(parse_err(&["--machine", "s8040", "--cores", "9", "rom.bin"]).contains("s8040"));
+        assert_eq!(
+            parse_ok(&["--machine", "md25-cg0", "--cores", "16", "rom.bin"]).cores,
+            16
+        );
+        assert!(
+            parse_err(&["--machine", "md25-cg0", "--cores", "17", "rom.bin"]).contains("md25-cg0")
+        );
+
+        // Fixed-NIC boards reject --nic but accept --nic-link
+        assert!(parse_err(&["--machine", "x61", "--nic", "82574l", "rom.bin"]).contains("--nic"));
+        assert!(parse_err(&["--machine", "x220", "--nic", "82574l", "rom.bin"]).contains("--nic"));
+        assert!(
+            parse_err(&["--machine", "md25-cg0", "--nic", "82574l", "rom.bin"]).contains("--nic")
+        );
+        assert_eq!(
+            parse_ok(&["--machine", "x220", "--nic-link", "100", "rom.bin"]).nic_link,
+            LinkMode::Speed100Full
+        );
+        assert_eq!(
+            parse_ok(&["--machine", "md25-cg0", "--nic-link", "down", "rom.bin"]).nic_link,
+            LinkMode::Down
+        );
+
+        // --nic-link on a board without an attached NIC is rejected
+        assert!(
+            parse_err(&["--machine", "x60", "--nic-link", "100", "rom.bin"]).contains("--nic-link")
+        );
+        assert_eq!(
+            parse_ok(&[
+                "--machine",
+                "x60",
+                "--nic",
+                "82574l",
+                "--nic-link",
+                "100",
+                "rom.bin"
+            ])
+            .nic_link,
+            LinkMode::Speed100Full
+        );
+
+        // --kernel / --key / --routes / --spd rejected where unsupported
+        assert!(
+            parse_err(&["--machine", "s8030-rome", "--kernel", "bzImage"]).contains("--kernel")
+        );
+        assert!(
+            parse_err(&["--machine", "md25-cg0", "--key", "0x1c@10", "rom.bin"]).contains("--key")
+        );
+        assert!(
+            parse_err(&["--machine", "s8030-milan", "--routes", "rom.bin"]).contains("--routes")
+        );
+        assert!(
+            parse_err(&["--machine", "s8030-rome", "--spd", "0x50=a.bin", "rom.bin"])
+                .contains("--spd")
+        );
+
+        // --spi-protect is allowed on SP5/SP6 boards
+        let opts = parse_ok(&[
+            "--machine",
+            "s8040",
+            "--spi-protect",
+            "0x1000+0x2000",
+            "rom.bin",
+        ]);
+        assert_eq!(opts.spi_protect.len(), 1);
+
+        // --cxl is allowed on SP5/SP6/SP7 and rejected elsewhere
+        assert!(parse_ok(&["--machine", "md25-cg0", "--cxl", "rom.bin"]).cxl);
+        assert!(parse_err(&["--machine", "k11", "--cxl", "rom.bin"]).contains("--cxl"));
+
+        // --pxe without --nic is valid on SP5/SP6
+        assert!(
+            parse_ok(&["--machine", "s8040", "--pxe", "boot.efi", "rom.bin"])
+                .pxe
+                .is_some()
+        );
+    }
+}

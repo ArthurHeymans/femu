@@ -1,5 +1,5 @@
 //! Execution policy is independent of board construction and diagnostics.
-use super::Options;
+use crate::cli::Options;
 use femu_bus::Clock;
 use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
 use femu_x86::{Trap, seg};
@@ -8,8 +8,21 @@ use std::{
     collections::VecDeque,
     error::Error,
     io::{self, Write},
+    path::Path,
     rc::Rc,
 };
+
+pub(super) fn read_cmos_file(path: &Path) -> Result<[u8; 256], Box<dyn Error>> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    bytes.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "{}: CMOS image must be 256 bytes, got {}",
+            path.display(),
+            v.len()
+        )
+        .into()
+    })
+}
 
 pub(super) struct Console {
     expected: Option<String>,
@@ -228,20 +241,8 @@ pub(super) fn rebooting<C: Reboot>(
         Some(path) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
         None => None,
     };
-    let mut current_cmos: Option<[u8; 256]> = match &options.cmos {
-        Some(path) => {
-            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let arr: [u8; 256] = bytes.try_into().map_err(|v: Vec<u8>| {
-                format!(
-                    "{}: CMOS image must be 256 bytes, got {}",
-                    path.display(),
-                    v.len()
-                )
-            })?;
-            Some(arr)
-        }
-        None => None,
-    };
+    let mut current_cmos: Option<[u8; 256]> =
+        options.cmos.as_deref().map(read_cmos_file).transpose()?;
     const MAX_RESETS: u32 = 4;
     let mut remaining = options.max_instructions;
     for boot in 0..=MAX_RESETS {

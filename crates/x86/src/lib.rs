@@ -9,6 +9,8 @@
 //! Segment limit and privilege checks are incomplete. Virtual-8086 mode,
 //! hardware task switching and legacy non-PAE paging are not implemented.
 
+#![forbid(unsafe_code)]
+
 mod alu;
 mod cpu;
 mod exec;

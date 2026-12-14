@@ -8,7 +8,7 @@ use femu_bus::Clock;
 use femu_intel::sandybridge::SandyBridge;
 use femu_intel::snb_dram::{Calibration, RankTiming};
 use femu_net::{
-    IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
+    IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
 };
 use femu_pc::ec::AcpiEc;
 use femu_pc::tpm::TpmTis;
@@ -102,10 +102,10 @@ const PANEL_EDID: [u8; 128] = [
     0x00, 0x4c, 0x54, 0x4e, 0x31, 0x32, 0x35, 0x41, 0x54, 0x30, 0x31, 0x34, 0x30, 0x31, 0x00, 0x5d,
 ];
 
-#[derive(Default)]
 pub struct X220Options {
     pub disk: Option<Vec<u8>>,
     pub pxe: Option<(String, Vec<u8>)>,
+    pub nic_link: LinkMode,
 }
 
 pub fn chipset(
@@ -154,6 +154,7 @@ pub fn chipset(
     let gbe = IntelGbE::new(
         IntelGbEConfig::new(MacFamily::Pch2)
             .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x20])
+            .with_link(opts.nic_link)
             .with_bar0_base(0)
             .with_bar1_base(0),
         wire,

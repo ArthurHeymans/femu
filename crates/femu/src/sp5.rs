@@ -14,19 +14,20 @@ use femu_bus::Clock;
 use femu_pci::Bdf;
 
 /// Options for building an SP5/SP6 server board.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Sp5BoardOptions {
     pub soc: AmdSoc,
     pub cores: CoreCount,
     pub slot: Option<PspBootSlot>,
     pub spi_lock: bool,
+    pub spi_protected_ranges: Vec<(String, std::ops::Range<u32>)>,
 }
 
 fn build_sp5_chipset(
     board_name: &str,
     flash: Vec<u8>,
     clock: Clock,
-    console: Box<dyn Write>,
+    console_writer: &dyn Fn() -> Box<dyn Write>,
     opts: Sp5BoardOptions,
     bmc_id: BmcIdentity,
     kcs_channels: &[(u16, u16)],
@@ -60,13 +61,13 @@ fn build_sp5_chipset(
         flash,
         boot,
         clock,
-        console,
+        console_writer(),
         PhoenixConfig {
             nvme_bridge: Bdf::new(0, 0x02, 5),
             cores: opts.cores,
             soc: opts.soc,
             spi_lock: opts.spi_lock,
-            spi_protected_ranges: Vec::new(),
+            spi_protected_ranges: opts.spi_protected_ranges,
         },
     );
     soc.extra_events.borrow_mut().push(boot_summary);
@@ -78,13 +79,13 @@ fn build_sp5_chipset(
         0x3f8,
         8,
         "bmc_com1",
-        femu_pc::uart::Uart::new(Box::new(std::io::stderr())),
+        femu_pc::uart::Uart::new(console_writer()),
     )?;
     soc.io.map(
         0x2f8,
         8,
         "bmc_com2",
-        femu_pc::uart::Uart::new(Box::new(std::io::stderr())),
+        femu_pc::uart::Uart::new(console_writer()),
     )?;
 
     // AST2600 IPMI KCS channels.
@@ -101,22 +102,15 @@ fn build_sp5_chipset(
 pub fn tyan_s8040(
     flash: Vec<u8>,
     clock: Clock,
-    console: Box<dyn Write>,
-    cores: CoreCount,
-    slot: Option<PspBootSlot>,
-    spi_lock: bool,
+    console_writer: &dyn Fn() -> Box<dyn Write>,
+    opts: Sp5BoardOptions,
 ) -> Result<Phoenix, Box<dyn Error>> {
     let mut soc = build_sp5_chipset(
         "s8040",
         flash,
         clock,
-        console,
-        Sp5BoardOptions {
-            soc: AmdSoc::Siena,
-            cores,
-            slot,
-            spi_lock,
-        },
+        console_writer,
+        opts,
         BmcIdentity::tyan_s8040(),
         &[(0x0ca8, 4), (0x0ca2, 1)],
     )?;
@@ -131,15 +125,12 @@ pub fn tyan_s8040(
 
 /// MSI S4056 (MS-S378): SP5 EPYC 9004 (Genoa) or EPYC 9005 (Turin) + AST2600 BMC (KCS3 at `0xca2` spacing 1).
 pub fn msi_s4056(
-    soc: AmdSoc,
     flash: Vec<u8>,
     clock: Clock,
-    console: Box<dyn Write>,
-    cores: CoreCount,
-    slot: Option<PspBootSlot>,
-    spi_lock: bool,
+    console_writer: &dyn Fn() -> Box<dyn Write>,
+    opts: Sp5BoardOptions,
 ) -> Result<Phoenix, Box<dyn Error>> {
-    let name = match soc {
+    let name = match opts.soc {
         AmdSoc::Genoa => "s4056-genoa",
         AmdSoc::Turin => "s4056-turin",
         _ => "s4056",
@@ -148,13 +139,8 @@ pub fn msi_s4056(
         name,
         flash,
         clock,
-        console,
-        Sp5BoardOptions {
-            soc,
-            cores,
-            slot,
-            spi_lock,
-        },
+        console_writer,
+        opts,
         BmcIdentity::msi_s4056(),
         &[(0x0ca2, 1)],
     )?;

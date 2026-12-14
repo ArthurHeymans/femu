@@ -891,7 +891,7 @@ impl Nvme {
         self.process_dma(ram, &IdentityDma);
     }
 
-    /// Processes up to [`Self::MAX_COMMANDS_PER_TICK`] pending submission queue
+    /// Processes up to `Self::MAX_COMMANDS_PER_TICK` pending submission queue
     /// entries using [`DmaBus`] against `ram`, translating device IOVAs through
     /// `xlat`. Returns early if PCI Bus Master Enable is off.
     pub fn process_dma(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) {

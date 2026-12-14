@@ -110,7 +110,7 @@ pub enum Violation {
     XhciUnknownCommandTrb {
         trb_type: u32,
     },
-    /// xHCI started (USBCMD.RS=1) with MaxScratchpadBufs > 0 but missing/unaligned DCBAA[0] scratchpad array.
+    /// xHCI started (`USBCMD.RS=1`) with `MaxScratchpadBufs > 0` but missing/unaligned `DCBAA[0]` scratchpad array.
     XhciMissingScratchpad {
         expected: u16,
         array_ptr: u64,

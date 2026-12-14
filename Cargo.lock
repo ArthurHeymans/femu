@@ -85,6 +85,7 @@ dependencies = [
  "femu-derive",
  "femu-i2c",
  "femu-net",
+ "femu-nvme",
  "femu-pc",
  "femu-pci",
  "femu-smbus",
@@ -163,7 +164,6 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-i2c",
- "femu-nvme",
  "femu-pci",
  "femu-x86",
  "sha1",
