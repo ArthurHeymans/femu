@@ -599,6 +599,23 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         self.rbs.insert(seg_bus, slot);
     }
 
+    /// Returns true if `addr` targets a DF node, Host Bridge, or IOMMU owned by this fabric.
+    pub fn has_pci(&self, addr: EcamAddr) -> bool {
+        if addr.segment == 0
+            && addr.bus == 0
+            && addr.dev >= 0x18
+            && usize::from(addr.dev - 0x18) < self.nodes.len()
+            && usize::from(addr.func) < 8
+        {
+            return true;
+        }
+        let Some(slot) = self.rbs.get(&PciSegBus::new(addr.segment, addr.bus)) else {
+            return false;
+        };
+        matches!((addr.dev, addr.func), (0, 0))
+            || (matches!((addr.dev, addr.func), (0, 2)) && slot.iommu.is_some())
+    }
+
     /// Returns a [`Hit`] for a PCI config access targeting a DF node
     /// (`00:18..1F.0..7`), a root-bridge Host Bridge (`<seg,bus>:00.0`), or
     /// an IOMMU PCI function (`<seg,bus>:00.2`).
