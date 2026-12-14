@@ -34,7 +34,16 @@ pub trait Env {
         false
     }
     fn on_wfi(&mut self) {}
-    fn cp15_unmodelled(&mut self, _crn: u8, _opc1: u8, _crm: u8, _opc2: u8, _write: bool, _val: u32) {}
+    fn cp15_unmodelled(
+        &mut self,
+        _crn: u8,
+        _opc1: u8,
+        _crm: u8,
+        _opc2: u8,
+        _write: bool,
+        _val: u32,
+    ) {
+    }
 }
 
 /// Attributes of an ARM SoC memory transaction.
@@ -48,19 +57,26 @@ pub struct MemAccess {
 pub trait Soc {
     fn memory(&mut self, addr: u32, access: MemAccess) -> Option<Hit<'_>>;
     fn peek(&mut self, addr: u32, buf: &mut [u8]) -> usize;
+    /// Optional direct backing slice for primary SDRAM `(base_phys, slice)` to fast-path
+    /// instruction fetches and quiet RAM reads/writes.
+    fn ram_window(&mut self) -> Option<(u32, &mut [u8])> {
+        None
+    }
     fn tick(&mut self) {}
     fn next_event_ns(&self) -> Option<u64> {
         None
     }
-    fn irq_pending(&self) -> bool {
+    fn irq_pending(&mut self) -> bool {
         false
     }
-    fn fiq_pending(&self) -> bool {
+    fn fiq_pending(&mut self) -> bool {
         false
     }
     fn take_reset(&mut self) -> bool {
         false
     }
+    /// Reset all SoC peripherals (called on watchdog or cold reset).
+    fn reset(&mut self) {}
     fn report_gaps(&self, _audit: &mut Audit) {}
     fn take_trace_events(&mut self) -> Vec<String> {
         Vec::new()

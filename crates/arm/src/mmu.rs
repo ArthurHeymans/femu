@@ -34,11 +34,14 @@ struct TlbEntry {
     vpn: u32,
     /// Physical base (`pa & !0xfff`).
     pfn: u32,
-    /// Permissions: bit 0 = priv R, bit 1 = priv W, bit 2 = user R, bit 3 = user W, bit 4 = XN.
+    /// Page-table permissions (independent of DACR Manager override):
+    /// bit 0 = priv R, bit 1 = priv W, bit 2 = user R, bit 3 = user W, bit 4 = XN.
     perms: u8,
+    /// ARMv6 domain number (0..15), checked against live `CP15.DACR` on TLB hit.
+    domain: u8,
 }
 
-const TLB_SIZE: usize = 256;
+const TLB_SIZE: usize = 1024;
 
 pub struct Tlb {
     entries: [TlbEntry; TLB_SIZE],
@@ -51,6 +54,7 @@ impl Default for Tlb {
                 vpn: u32::MAX,
                 pfn: 0,
                 perms: 0,
+                domain: 0,
             }; TLB_SIZE],
         }
     }
@@ -87,25 +91,32 @@ impl Tlb {
         let idx = (vpn as usize) & (TLB_SIZE - 1);
         let entry = self.entries[idx];
         if entry.vpn == vpn {
-            if check_perms(entry.perms, kind, privileged) {
+            let dom_ctrl = (cp15.dacr >> (u32::from(entry.domain) * 2)) & 0x3;
+            if dom_ctrl == 3 || (dom_ctrl == 1 && check_perms(entry.perms, kind, privileged)) {
                 return Ok(entry.pfn | (mva & 0xfff));
             }
-            // Fall through to full walk to produce the exact section/page/domain FSR.
         }
 
-        let (pfn, perms, domain, is_page) = walk(cp15, env, mva)?;
-        if !check_perms(perms, kind, privileged) {
+        let is_write = kind == AccessKind::Write;
+        let (pfn, perms, domain, is_page) = walk(cp15, env, mva, is_write)?;
+        let dom_ctrl = (cp15.dacr >> (domain * 2)) & 0x3;
+        if dom_ctrl != 3 && !check_perms(perms, kind, privileged) {
             let status = if is_page {
                 FAULT_PERMISSION_PAGE
             } else {
                 FAULT_PERMISSION_SECTION
             };
             return Err(MmuFault {
-                fsr: make_fsr(status, domain, kind == AccessKind::Write),
+                fsr: make_fsr(status, domain, is_write),
                 far: mva,
             });
         }
-        self.entries[idx] = TlbEntry { vpn, pfn, perms };
+        self.entries[idx] = TlbEntry {
+            vpn,
+            pfn,
+            perms,
+            domain: domain as u8,
+        };
         Ok(pfn | (mva & 0xfff))
     }
 }
@@ -145,11 +156,11 @@ fn check_perms(perms: u8, kind: AccessKind, privileged: bool) -> bool {
 
 fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
     let mut p = match (apx & 1, ap & 3) {
-        (0, 0) => 0x00, // No access
-        (0, 1) => 0x03, // Priv RW, User none
-        (0, 2) => 0x07, // Priv RW, User R
-        (0, 3) => 0x0f, // Priv RW, User RW
-        (1, 1) => 0x01, // Priv R, User none
+        (0, 0) => 0x00,          // No access
+        (0, 1) => 0x03,          // Priv RW, User none
+        (0, 2) => 0x07,          // Priv RW, User R
+        (0, 3) => 0x0f,          // Priv RW, User RW
+        (1, 1) => 0x01,          // Priv R, User none
         (1, 2) | (1, 3) => 0x05, // Priv R, User R
         _ => 0x00,
     };
@@ -164,6 +175,7 @@ fn walk(
     cp15: &Cp15,
     env: &mut impl Env,
     mva: u32,
+    write: bool,
 ) -> Result<(u32, u8, u32, bool), MmuFault> {
     let n = cp15.ttbcr & 0x7;
     let use_ttbr0 = n == 0 || (mva >> (32 - n)) == 0;
@@ -183,7 +195,7 @@ fn walk(
         0x2 => {
             if dom_ctrl == 0 || dom_ctrl == 2 {
                 return Err(MmuFault {
-                    fsr: make_fsr(FAULT_DOMAIN_SECTION, domain, false),
+                    fsr: make_fsr(FAULT_DOMAIN_SECTION, domain, write),
                     far: mva,
                 });
             }
@@ -193,21 +205,17 @@ fn walk(
             } else {
                 (l1 & 0xfff0_0000) | (mva & 0x000f_ffff)
             };
-            let perms = if dom_ctrl == 3 {
-                0x0f // Manager: full access, no XN
-            } else {
-                let ap = (l1 >> 10) & 0x3;
-                let apx = if cp15.xp_enabled() { (l1 >> 15) & 1 } else { 0 };
-                let xn = cp15.xp_enabled() && (l1 & (1 << 4) != 0);
-                ap_to_perms(ap, apx, xn)
-            };
+            let ap = (l1 >> 10) & 0x3;
+            let apx = if cp15.xp_enabled() { (l1 >> 15) & 1 } else { 0 };
+            let xn = cp15.xp_enabled() && (l1 & (1 << 4) != 0);
+            let perms = ap_to_perms(ap, apx, xn);
             Ok((pa & !0xfff, perms, domain, false))
         }
         // Coarse page table
         0x1 => {
             if dom_ctrl == 0 || dom_ctrl == 2 {
                 return Err(MmuFault {
-                    fsr: make_fsr(FAULT_DOMAIN_PAGE, domain, false),
+                    fsr: make_fsr(FAULT_DOMAIN_PAGE, domain, write),
                     far: mva,
                 });
             }
@@ -218,15 +226,13 @@ fn walk(
             match l2 & 0x3 {
                 // Fault
                 0x0 => Err(MmuFault {
-                    fsr: make_fsr(FAULT_TRANSLATION_PAGE, domain, false),
+                    fsr: make_fsr(FAULT_TRANSLATION_PAGE, domain, write),
                     far: mva,
                 }),
                 // Large page (64 KiB)
                 0x1 => {
                     let pa = (l2 & 0xffff_0000) | (mva & 0xffff);
-                    let perms = if dom_ctrl == 3 {
-                        0x0f
-                    } else if cp15.xp_enabled() {
+                    let perms = if cp15.xp_enabled() {
                         let ap = (l2 >> 4) & 0x3;
                         let apx = (l2 >> 9) & 1;
                         let xn = l2 & (1 << 15) != 0;
@@ -241,9 +247,7 @@ fn walk(
                 // Small page (4 KiB): 0x2 or 0x3 (XN bit in bit 0 when XP=1)
                 0x2 | 0x3 => {
                     let pa = (l2 & 0xffff_f000) | (mva & 0xfff);
-                    let perms = if dom_ctrl == 3 {
-                        0x0f
-                    } else if cp15.xp_enabled() {
+                    let perms = if cp15.xp_enabled() {
                         let ap = (l2 >> 4) & 0x3;
                         let apx = (l2 >> 9) & 1;
                         let xn = l2 & 1 != 0;
@@ -260,7 +264,7 @@ fn walk(
         }
         // Fault or Fine page table (unused on ARMv6 Linux)
         _ => Err(MmuFault {
-            fsr: make_fsr(FAULT_TRANSLATION_SECTION, domain, false),
+            fsr: make_fsr(FAULT_TRANSLATION_SECTION, domain, write),
             far: mva,
         }),
     }

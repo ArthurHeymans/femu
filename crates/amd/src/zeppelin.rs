@@ -8,6 +8,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Width};
+use femu_core::KcsHostSide;
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::IntelGbE;
 use femu_nvme::{self as nvme, Nvme};
@@ -1558,6 +1559,51 @@ const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
 ];
 
 /// AMD Zeppelin (Family 17h SP4r2) SoC chipset.
+/// IPMI KCS port backend: either the built-in stub or a live link to an emulated BMC.
+enum KcsPort {
+    Stub(IpmiKcs),
+    Live(KcsHostSide),
+}
+
+impl KcsPort {
+    fn take_trace_events(&mut self) -> Vec<String> {
+        match self {
+            Self::Stub(s) => s.take_trace_events(),
+            Self::Live(l) => l.take_trace_events(),
+        }
+    }
+}
+
+impl Device for KcsPort {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        match self {
+            Self::Stub(s) => s.read(offset, width),
+            Self::Live(l) => l.read(offset, width),
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match self {
+            Self::Stub(s) => s.write(offset, width, value),
+            Self::Live(l) => l.write(offset, width, value),
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match self {
+            Self::Stub(s) => s.name(offset),
+            Self::Live(l) => l.name(offset),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Stub(s) => s.reset(),
+            Self::Live(l) => l.reset(),
+        }
+    }
+}
+
 pub struct Zeppelin {
     pub ram: Ram,
     pub flash: NorFlash,
@@ -1595,7 +1641,7 @@ pub struct Zeppelin {
     fch_mmio_view: FchAcpiMmioView,
     i2c: [DesignWareI2c; 6],
     ast2500_sio: Ast2500SuperIo,
-    ipmi_kcs: IpmiKcs,
+    ipmi_kcs: KcsPort,
     ast2500_vga: Rc<RefCell<Ast2500Vga>>,
     ast2500_pci_view: Ast2500PciView,
     ast2500_mmio_view: Ast2500MmioView,
@@ -1746,7 +1792,10 @@ impl Zeppelin {
             fch_mmio_view,
             i2c,
             ast2500_sio: Ast2500SuperIo::default(),
-            ipmi_kcs: IpmiKcs::with_product_id(0x0001, crate::bmc::KcsUnknownPolicy::RejectInvalid),
+            ipmi_kcs: KcsPort::Stub(IpmiKcs::with_product_id(
+                0x0001,
+                crate::bmc::KcsUnknownPolicy::RejectInvalid,
+            )),
             ast2500_vga,
             ast2500_pci_view,
             ast2500_mmio_view,
@@ -1782,6 +1831,11 @@ impl Zeppelin {
 
     pub fn take_reset(&mut self) -> bool {
         std::mem::take(&mut self.cf9.triggered)
+    }
+
+    /// Replaces the stub IPMI KCS port with a live hardware link to an emulated BMC.
+    pub fn attach_live_kcs(&mut self, kcs: KcsHostSide) {
+        self.ipmi_kcs = KcsPort::Live(kcs);
     }
 
     pub fn flash_bytes(&self) -> Vec<u8> {

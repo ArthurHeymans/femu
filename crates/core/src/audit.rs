@@ -74,14 +74,7 @@ impl Audit {
         }
     }
 
-    pub fn msr(
-        &mut self,
-        cpu: usize,
-        index: u32,
-        write: bool,
-        value: u64,
-        coverage: Coverage,
-    ) {
+    pub fn msr(&mut self, cpu: usize, index: u32, write: bool, value: u64, coverage: Coverage) {
         self.record(AccessEvent {
             target: &format!("cpu{cpu}.msr"),
             offset: index.into(),

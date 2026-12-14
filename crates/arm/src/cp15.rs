@@ -115,16 +115,16 @@ impl Cp15 {
             // ID registers (c0)
             (0, 0, 0, 0) => self.midr,
             (0, 0, 0, 1) => self.ctr,
-            (0, 0, 0, 2) => 0x0000_0000, // TCM status
-            (0, 0, 0, 3) => 0x0000_0000, // TLB type
-            (0, 0, 1, 0) => 0x0000_0111, // ID_PFR0 (ARM + Thumb)
-            (0, 0, 1, 1) => 0x0000_0011, // ID_PFR1 (Prog model + Security)
-            (0, 0, 1, 2) => 0x0000_0002, // ID_DFR0
-            (0, 0, 1, 3) => 0x0000_0000, // ID_AFR0
-            (0, 0, 1, 4) => 0x0113_0003, // ID_MMFR0 (VMSAv6)
-            (0, 0, 1, 5) => 0x1003_0302, // ID_MMFR1
-            (0, 0, 1, 6) => 0x0122_2110, // ID_MMFR2
-            (0, 0, 1, 7) => 0x0000_0000, // ID_MMFR3
+            (0, 0, 0, 2) => 0x0000_0000,     // TCM status
+            (0, 0, 0, 3) => 0x0000_0000,     // TLB type
+            (0, 0, 1, 0) => 0x0000_0111,     // ID_PFR0 (ARM + Thumb)
+            (0, 0, 1, 1) => 0x0000_0011,     // ID_PFR1 (Prog model + Security)
+            (0, 0, 1, 2) => 0x0000_0002,     // ID_DFR0
+            (0, 0, 1, 3) => 0x0000_0000,     // ID_AFR0
+            (0, 0, 1, 4) => 0x0113_0003,     // ID_MMFR0 (VMSAv6)
+            (0, 0, 1, 5) => 0x1003_0302,     // ID_MMFR1
+            (0, 0, 1, 6) => 0x0122_2110,     // ID_MMFR2
+            (0, 0, 1, 7) => 0x0000_0000,     // ID_MMFR3
             (0, 0, 2, 0..=5) => 0x0000_0000, // ID_ISAR0..5
             // System control (c1)
             (1, 0, 0, 0) => self.sctlr,
@@ -203,7 +203,8 @@ impl Cp15 {
             }
             (3, 0, 0, 0) => {
                 self.dacr = val;
-                Cp15Effect::FlushTlb
+                // TLB entries store their domain and check live DACR on hit.
+                Cp15Effect::None
             }
             (5, 0, 0, 0) => {
                 self.dfsr = val;

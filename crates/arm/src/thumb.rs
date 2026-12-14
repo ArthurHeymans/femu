@@ -29,7 +29,11 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let sub = (instr >> 9) & 1 != 0;
                 let rn_or_imm = ((instr >> 6) & 7) as u32;
                 let a = cpu.reg(rm);
-                let b = if imm_flag { rn_or_imm } else { cpu.reg(rn_or_imm as usize) };
+                let b = if imm_flag {
+                    rn_or_imm
+                } else {
+                    cpu.reg(rn_or_imm as usize)
+                };
                 let (res, c, v) = if sub {
                     add_with_carry(a, !b, true)
                 } else {
@@ -170,7 +174,11 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
             let imm5 = u32::from((instr >> 6) & 0x1f);
             let rn = ((instr >> 3) & 7) as usize;
             let rd = (instr & 7) as usize;
-            let (width, off) = if b { (Width::B1, imm5) } else { (Width::B4, imm5 << 2) };
+            let (width, off) = if b {
+                (Width::B1, imm5)
+            } else {
+                (Width::B4, imm5 << 2)
+            };
             let addr = cpu.reg(rn).wrapping_add(off);
             if l {
                 match cpu.read_mem(env, addr, width, false) {
@@ -558,11 +566,9 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
                     addr = addr.wrapping_add(4);
                 }
             }
-            if pc_lr {
-                if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(14), false) {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
+            if pc_lr && let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(14), false) {
+                cpu.data_abort(f);
+                return Ok(());
             }
             cpu.set_reg(13, new_sp);
         }

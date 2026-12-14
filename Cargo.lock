@@ -58,6 +58,8 @@ version = "0.1.0"
 dependencies = [
  "femu-ahci",
  "femu-amd",
+ "femu-arm",
+ "femu-aspeed",
  "femu-bus",
  "femu-core",
  "femu-i40e",
@@ -85,6 +87,7 @@ name = "femu-amd"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
+ "femu-core",
  "femu-derive",
  "femu-i2c",
  "femu-net",
@@ -104,6 +107,17 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-core",
+]
+
+[[package]]
+name = "femu-aspeed"
+version = "0.1.0"
+dependencies = [
+ "femu-arm",
+ "femu-bus",
+ "femu-core",
+ "femu-spi",
+ "miniz_oxide",
 ]
 
 [[package]]

@@ -88,10 +88,7 @@ fn shift_reg(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) 
         // ASR
         2 => {
             if s < 32 {
-                (
-                    ((val as i32) >> s) as u32,
-                    (val >> (s - 1)) & 1 != 0,
-                )
+                (((val as i32) >> s) as u32, (val >> (s - 1)) & 1 != 0)
             } else {
                 let sign = (val >> 31) != 0;
                 (if sign { u32::MAX } else { 0 }, sign)
@@ -374,7 +371,11 @@ fn exec_signed_halfword_mul(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     let y_high = (instr >> 6) & 1 != 0;
 
     let op1_half = |v: u32, high: bool| -> i32 {
-        if high { (v >> 16) as i16 as i32 } else { v as i16 as i32 }
+        if high {
+            (v >> 16) as i16 as i32
+        } else {
+            v as i16 as i32
+        }
     };
     let y = op1_half(cpu.reg(rs), y_high);
 
@@ -443,7 +444,11 @@ fn exec_data_proc(cpu: &mut Cpu, instr: u32, imm_form: bool) -> Result<(), Trap>
         let shift_type = (instr >> 5) & 3;
         if (instr & (1 << 4)) != 0 {
             let rs_idx = ((instr >> 8) & 0xf) as usize;
-            let rm = if rm_idx == 15 { cpu.r[15].wrapping_add(12) } else { cpu.r[rm_idx] };
+            let rm = if rm_idx == 15 {
+                cpu.r[15].wrapping_add(12)
+            } else {
+                cpu.r[rm_idx]
+            };
             let rs = cpu.reg(rs_idx);
             let (v, c) = shift_reg(rm, shift_type, rs, c_in);
             (v, c, true)
@@ -462,8 +467,8 @@ fn exec_data_proc(cpu: &mut Cpu, instr: u32, imm_form: bool) -> Result<(), Trap>
     };
 
     let (res, write_rd, arith) = match opcode {
-        0x0 => (rn & op2, true, None),                           // AND
-        0x1 => (rn ^ op2, true, None),                           // EOR
+        0x0 => (rn & op2, true, None), // AND
+        0x1 => (rn ^ op2, true, None), // EOR
         0x2 => {
             let (r, c, v) = add_with_carry(rn, !op2, true);
             (r, true, Some((c, v)))
@@ -488,8 +493,8 @@ fn exec_data_proc(cpu: &mut Cpu, instr: u32, imm_form: bool) -> Result<(), Trap>
             let (r, c, v) = add_with_carry(!rn, op2, c_in);
             (r, true, Some((c, v)))
         } // RSC
-        0x8 => (rn & op2, false, None),                          // TST
-        0x9 => (rn ^ op2, false, None),                          // TEQ
+        0x8 => (rn & op2, false, None), // TST
+        0x9 => (rn ^ op2, false, None), // TEQ
         0xa => {
             let (r, c, v) = add_with_carry(rn, !op2, true);
             (r, false, Some((c, v)))
@@ -498,10 +503,10 @@ fn exec_data_proc(cpu: &mut Cpu, instr: u32, imm_form: bool) -> Result<(), Trap>
             let (r, c, v) = add_with_carry(rn, op2, false);
             (r, false, Some((c, v)))
         } // CMN
-        0xc => (rn | op2, true, None),                           // ORR
-        0xd => (op2, true, None),                                // MOV
-        0xe => (rn & !op2, true, None),                          // BIC
-        0xf => (!op2, true, None),                               // MVN
+        0xc => (rn | op2, true, None), // ORR
+        0xd => (op2, true, None),      // MOV
+        0xe => (rn & !op2, true, None), // BIC
+        0xf => (!op2, true, None),     // MVN
         _ => unreachable!(),
     };
 
@@ -576,6 +581,98 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
                 }
                 Ok(())
             }
+            // STREXD (ARMv6K)
+            0x1a => {
+                if cpu.exclusive_addr == Some(addr) {
+                    if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false) {
+                        cpu.data_abort(f);
+                        return Ok(());
+                    }
+                    if let Err(f) =
+                        cpu.write_mem(env, addr.wrapping_add(4), Width::B4, cpu.reg(rm + 1), false)
+                    {
+                        cpu.data_abort(f);
+                        return Ok(());
+                    }
+                    cpu.exclusive_addr = None;
+                    cpu.set_reg(rd, 0);
+                } else {
+                    cpu.set_reg(rd, 1);
+                }
+                Ok(())
+            }
+            // LDREXD (ARMv6K)
+            0x1b => {
+                let lo = match cpu.read_mem(env, addr, Width::B4, false) {
+                    Ok(v) => v,
+                    Err(f) => {
+                        cpu.data_abort(f);
+                        return Ok(());
+                    }
+                };
+                let hi = match cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false) {
+                    Ok(v) => v,
+                    Err(f) => {
+                        cpu.data_abort(f);
+                        return Ok(());
+                    }
+                };
+                cpu.exclusive_addr = Some(addr);
+                cpu.set_reg(rd, lo);
+                cpu.set_reg(rd + 1, hi);
+                Ok(())
+            }
+            // STREXB (ARMv6K)
+            0x1c => {
+                if cpu.exclusive_addr == Some(addr) {
+                    if let Err(f) = cpu.write_mem(env, addr, Width::B1, cpu.reg(rm) & 0xff, false) {
+                        cpu.data_abort(f);
+                        return Ok(());
+                    }
+                    cpu.exclusive_addr = None;
+                    cpu.set_reg(rd, 0);
+                } else {
+                    cpu.set_reg(rd, 1);
+                }
+                Ok(())
+            }
+            // LDREXB (ARMv6K)
+            0x1d => {
+                match cpu.read_mem(env, addr, Width::B1, false) {
+                    Ok(v) => {
+                        cpu.exclusive_addr = Some(addr);
+                        cpu.set_reg(rd, v & 0xff);
+                    }
+                    Err(f) => cpu.data_abort(f),
+                }
+                Ok(())
+            }
+            // STREXH (ARMv6K)
+            0x1e => {
+                if cpu.exclusive_addr == Some(addr) {
+                    if let Err(f) = cpu.write_mem(env, addr, Width::B2, cpu.reg(rm) & 0xffff, false)
+                    {
+                        cpu.data_abort(f);
+                        return Ok(());
+                    }
+                    cpu.exclusive_addr = None;
+                    cpu.set_reg(rd, 0);
+                } else {
+                    cpu.set_reg(rd, 1);
+                }
+                Ok(())
+            }
+            // LDREXH (ARMv6K)
+            0x1f => {
+                match cpu.read_mem(env, addr, Width::B2, false) {
+                    Ok(v) => {
+                        cpu.exclusive_addr = Some(addr);
+                        cpu.set_reg(rd, v & 0xffff);
+                    }
+                    Err(f) => cpu.data_abort(f),
+                }
+                Ok(())
+            }
             _ => Err(Trap::Unimplemented(format!("ARM sync {instr:#010x}"))),
         };
     }
@@ -598,7 +695,10 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
         }
         1 => {
             // MLA
-            let res = cpu.reg(rm).wrapping_mul(cpu.reg(rs)).wrapping_add(cpu.reg(rn));
+            let res = cpu
+                .reg(rm)
+                .wrapping_mul(cpu.reg(rs))
+                .wrapping_add(cpu.reg(rn));
             cpu.set_reg(rd, res);
             if s {
                 cpu.set_nz(res);
@@ -643,7 +743,9 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
         7 => {
             // SMLAL
             let acc = ((u64::from(cpu.reg(rd)) << 32) | u64::from(cpu.reg(rn))) as i64;
-            let res = acc.wrapping_add(i64::from(cpu.reg(rm) as i32) * i64::from(cpu.reg(rs) as i32)) as u64;
+            let res = acc
+                .wrapping_add(i64::from(cpu.reg(rm) as i32) * i64::from(cpu.reg(rs) as i32))
+                as u64;
             cpu.set_reg(rn, res as u32);
             cpu.set_reg(rd, (res >> 32) as u32);
             if s {
@@ -729,7 +831,13 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
                 cpu.data_abort(f);
                 return Ok(());
             }
-            if let Err(f) = cpu.write_mem(env, addr.wrapping_add(4), Width::B4, cpu.reg(rd_idx + 1), false) {
+            if let Err(f) = cpu.write_mem(
+                env,
+                addr.wrapping_add(4),
+                Width::B4,
+                cpu.reg(rd_idx + 1),
+                false,
+            ) {
                 cpu.data_abort(f);
                 return Ok(());
             }
@@ -779,7 +887,11 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
             }
             cpu.set_reg(rd_idx, val);
         }
-        _ => return Err(Trap::Unimplemented(format!("ARM extra ld/st {instr:#010x}"))),
+        _ => {
+            return Err(Trap::Unimplemented(format!(
+                "ARM extra ld/st {instr:#010x}"
+            )));
+        }
     }
     Ok(())
 }
@@ -860,10 +972,10 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Tra
     let count = reg_list.count_ones();
     let base = cpu.reg(rn_idx);
     let mut addr = match (u, p) {
-        (true, false) => base,                                     // IA
-        (true, true) => base.wrapping_add(4),                      // IB
+        (true, false) => base,                                          // IA
+        (true, true) => base.wrapping_add(4),                           // IB
         (false, false) => base.wrapping_sub(count * 4).wrapping_add(4), // DA
-        (false, true) => base.wrapping_sub(count * 4),             // DB
+        (false, true) => base.wrapping_sub(count * 4),                  // DB
     };
     let final_base = if u {
         base.wrapping_add(count * 4)
@@ -1041,45 +1153,46 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     }
 
     // SSAT / USAT (op1 in 0x0a..=0x0f with op2 bit 0 == 0)
-    if (op1 & 0x1c) == 0x0c || (op1 & 0x1e) == 0x0a || (op1 & 0x1e) == 0x0e {
-        if (op2 & 1) == 0 && (op1 & 0x1a) == 0x0a {
-            let unsigned = (op1 & 4) != 0;
-            let sat_imm = ((instr >> 16) & 0x1f) as u32;
-            let sh = (instr >> 6) & 1 != 0;
-            let shift = (instr >> 7) & 0x1f;
-            let raw = cpu.reg(rm) as i32;
-            let val = if sh {
-                if shift == 0 { raw >> 31 } else { raw >> shift }
+    if ((op1 & 0x1c) == 0x0c || (op1 & 0x1e) == 0x0a || (op1 & 0x1e) == 0x0e)
+        && (op2 & 1) == 0
+        && (op1 & 0x1a) == 0x0a
+    {
+        let unsigned = (op1 & 4) != 0;
+        let sat_imm = (instr >> 16) & 0x1f;
+        let sh = (instr >> 6) & 1 != 0;
+        let shift = (instr >> 7) & 0x1f;
+        let raw = cpu.reg(rm) as i32;
+        let val = if sh {
+            if shift == 0 { raw >> 31 } else { raw >> shift }
+        } else {
+            raw.wrapping_shl(shift)
+        };
+        let res = if unsigned {
+            let max = (1i64 << sat_imm) - 1;
+            if i64::from(val) > max {
+                cpu.cpsr |= CPSR_Q;
+                max as u32
+            } else if val < 0 {
+                cpu.cpsr |= CPSR_Q;
+                0
             } else {
-                raw.wrapping_shl(shift)
-            };
-            let res = if unsigned {
-                let max = (1i64 << sat_imm) - 1;
-                if i64::from(val) > max {
-                    cpu.cpsr |= CPSR_Q;
-                    max as u32
-                } else if val < 0 {
-                    cpu.cpsr |= CPSR_Q;
-                    0
-                } else {
-                    val as u32
-                }
+                val as u32
+            }
+        } else {
+            let max = (1i64 << sat_imm) - 1;
+            let min = -(1i64 << sat_imm);
+            if i64::from(val) > max {
+                cpu.cpsr |= CPSR_Q;
+                max as u32
+            } else if i64::from(val) < min {
+                cpu.cpsr |= CPSR_Q;
+                min as u32
             } else {
-                let max = (1i64 << sat_imm) - 1;
-                let min = -(1i64 << sat_imm);
-                if i64::from(val) > max {
-                    cpu.cpsr |= CPSR_Q;
-                    max as u32
-                } else if i64::from(val) < min {
-                    cpu.cpsr |= CPSR_Q;
-                    min as u32
-                } else {
-                    val as u32
-                }
-            };
-            cpu.set_reg(rd, res);
-            return Ok(());
-        }
+                val as u32
+            }
+        };
+        cpu.set_reg(rd, res);
+        return Ok(());
     }
 
     // Architecturally undefined space (0x07f0_00f0, e.g. Linux BUG() / UDF)
@@ -1107,16 +1220,23 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
 
     // MRC / MCR p15: bits[27:24] == 0b1110 && bit4 == 1
     if (instr & 0x0f00_0010) == 0x0e00_0010 {
-        if !cpu.privileged() {
-            cpu.take_exception(Exception::Undef);
-            return Ok(());
-        }
         let opc1 = ((instr >> 21) & 0x7) as u8;
         let is_read = (instr >> 20) & 1 != 0;
         let crn = ((instr >> 16) & 0xf) as u8;
         let rt = ((instr >> 12) & 0xf) as usize;
         let opc2 = ((instr >> 5) & 0x7) as u8;
         let crm = (instr & 0xf) as u8;
+
+        // ARMv6K allows EL0/User access to TPIDRURW (c13,0,c0,2), TPIDRURO read (c13,0,c0,3),
+        // and barrier ops DSB/DMB/ISB (c7,0,c10,4/5 and c7,0,c5,4).
+        let user_allowed = matches!(
+            (is_read, crn, opc1, crm, opc2),
+            (_, 13, 0, 0, 2) | (true, 13, 0, 0, 3) | (false, 7, 0, 10, 4 | 5) | (false, 7, 0, 5, 4)
+        );
+        if !cpu.privileged() && !user_allowed {
+            cpu.take_exception(Exception::Undef);
+            return Ok(());
+        }
 
         if is_read {
             let val = cpu.cp15.read(env, crn, opc1, crm, opc2);

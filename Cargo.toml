@@ -22,6 +22,7 @@ todo = "warn"
 femu-ahci = { path = "crates/ahci" }
 femu-amd = { path = "crates/amd" }
 femu-arm = { path = "crates/arm" }
+femu-aspeed = { path = "crates/aspeed" }
 femu-bus = { path = "crates/bus" }
 femu-core = { path = "crates/core" }
 femu-derive = { path = "crates/derive" }

@@ -135,6 +135,36 @@ impl Uart {
         self
     }
 
+    pub fn save_state(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&[
+            self.ier,
+            self.lcr,
+            self.mcr,
+            self.scr,
+            u8::from(self.fifo_enabled),
+            u8::from(self.overrun),
+            u8::from(self.thre_pending),
+        ]);
+        out.extend_from_slice(&self.divisor.to_le_bytes());
+    }
+
+    pub fn load_state(&mut self, data: &mut &[u8]) -> Result<(), String> {
+        if data.len() < 9 {
+            return Err("truncated UART state in snapshot".into());
+        }
+        self.ier = data[0];
+        self.lcr = data[1];
+        self.mcr = data[2];
+        self.scr = data[3];
+        self.fifo_enabled = data[4] != 0;
+        self.overrun = data[5] != 0;
+        self.thre_pending = data[6] != 0;
+        self.divisor = u16::from_le_bytes([data[7], data[8]]);
+        *data = &data[9..];
+        self.update_interrupt();
+        Ok(())
+    }
+
     /// Adds the DesignWare APB UART's component registers.
     pub fn designware(mut self, designware: DesignWare) -> Self {
         self.designware = Some(designware);

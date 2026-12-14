@@ -182,6 +182,7 @@ fn armv6_mmu_section_translation_and_fault() {
         r#"
         ldr r1, [r0]
         str r2, [r0]
+        str r2, [r3]
         "#,
     );
     let mut mem = FlatMem::new(0x20_0000);
@@ -191,7 +192,7 @@ fn armv6_mmu_section_translation_and_fault() {
 
     // L1 table at 0x0001_0000:
     // VA 0x0000_0000 -> PA 0x0000_0000 (1 MiB section, AP=0b11, domain 0)
-    mem.write_u32(0x0001_0000, 0x0000_0000 | (3 << 10) | 0x2);
+    mem.write_u32(0x0001_0000, (3 << 10) | 0x2);
     // VA 0xC000_0000 (index 0xc00) -> PA 0x0010_0000 (1 MiB section, AP=0b11, domain 0)
     mem.write_u32(0x0001_0000 + 0xc00 * 4, 0x0010_0000 | (3 << 10) | 0x2);
 
@@ -201,9 +202,20 @@ fn armv6_mmu_section_translation_and_fault() {
     cpu.cp15.sctlr |= SCTLR_M | SCTLR_XP;
     cpu.r[0] = 0xc000_0000;
     cpu.r[2] = 0x1234_5678;
+    cpu.r[3] = 0xd000_0004; // unmapped section
 
     cpu.step(&mut mem).unwrap();
     assert_eq!(cpu.r[1], 0xdead_beef);
     cpu.step(&mut mem).unwrap();
     assert_eq!(mem.read_u32(0x0010_0000), 0x1234_5678);
+    // Write to unmapped section triggers Data Abort with DFSR.WnR (bit 11) and section translation fault (0x5).
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x0000_0010); // Data Abort vector
+    assert_eq!(cpu.cp15.dfar, 0xd000_0004);
+    assert_eq!(
+        cpu.cp15.dfsr & (1 << 11),
+        1 << 11,
+        "DFSR.WnR must be set on write fault"
+    );
+    assert_eq!(cpu.cp15.dfsr & 0x0f, 0x05, "section translation fault");
 }

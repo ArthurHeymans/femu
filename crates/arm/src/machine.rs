@@ -1,4 +1,4 @@
-//! ARM SoC machine loop: ties [`Cpu`] to a [`Soc`], shared [`Clock`], [`Trace`], and [`Audit`].
+//! ARM SoC machine loop: ties [`Cpu`] to a [`Soc`], shared [`Clock`], [`Trace`], and [`femu_core::Audit`].
 
 use std::fmt::Arguments;
 use std::io;
@@ -30,6 +30,9 @@ pub struct Machine<S: Soc> {
     pub trace: Trace,
     pub instructions: u64,
     pub fast_forward: bool,
+    /// When false (e.g. inside DualMachine), caller drains `soc.take_trace_events()`.
+    pub drain_soc_events: bool,
+    idle_timer_reads: u32,
     trace_error: Option<io::Error>,
 }
 
@@ -42,6 +45,8 @@ impl<S: Soc> Machine<S> {
             trace,
             instructions: 0,
             fast_forward: true,
+            drain_soc_events: true,
+            idle_timer_reads: 0,
             trace_error: None,
         }
     }
@@ -49,12 +54,15 @@ impl<S: Soc> Machine<S> {
     pub fn step_once(&mut self) -> Result<(), StopReason> {
         if self.cpu.halted || self.instructions.is_multiple_of(QUANTUM) {
             self.soc.tick();
-            for event in self.soc.take_trace_events() {
-                if let Err(err) = self.trace.firmware_event(format_args!("{event}")) {
-                    return Err(StopReason::Trace(err));
+            if self.drain_soc_events {
+                for event in self.soc.take_trace_events() {
+                    if let Err(err) = self.trace.firmware_event(format_args!("{event}")) {
+                        return Err(StopReason::Trace(err));
+                    }
                 }
             }
             if self.soc.take_reset() {
+                self.soc.reset();
                 self.cpu = Cpu::reset();
                 if let Err(err) = self.trace.event(format_args!("RESET")) {
                     return Err(StopReason::Trace(err));
@@ -87,6 +95,7 @@ impl<S: Soc> Machine<S> {
             clock: &self.clock,
             trace: &mut self.trace,
             fast_forward: self.fast_forward,
+            idle_timer_reads: &mut self.idle_timer_reads,
             trace_error: &mut self.trace_error,
         };
         let res = self.cpu.step(&mut env);
@@ -109,6 +118,7 @@ struct MachineEnv<'a, S: Soc> {
     clock: &'a Clock,
     trace: &'a mut Trace,
     fast_forward: bool,
+    idle_timer_reads: &'a mut u32,
     trace_error: &'a mut Option<io::Error>,
 }
 
@@ -187,14 +197,38 @@ impl<S: Soc> MachineEnv<'_, S> {
 }
 
 impl<S: Soc> Env for MachineEnv<'_, S> {
+    #[inline]
     fn read_phys(&mut self, addr: u32, width: Width) -> u32 {
+        if let Some((base, ram)) = self.soc.ram_window()
+            && addr >= base
+        {
+            let off = (addr - base) as usize;
+            let len = width.bytes() as usize;
+            if off + len <= ram.len() {
+                return match width {
+                    Width::B1 => u32::from(ram[off]),
+                    Width::B2 => u32::from(u16::from_le_bytes([ram[off], ram[off + 1]])),
+                    Width::B4 | Width::B8 => {
+                        u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]])
+                    }
+                };
+            }
+        }
         let access = MemAccess {
             write: false,
             fetch: false,
         };
         if let Some(hit) = self.soc.memory(addr, access) {
+            let is_timer = !hit.quiet && matches!(hit.label.as_ref(), "timers" | "vic");
             let val = hit.device.read(hit.offset, width) as u32;
             Self::log_hit(self.trace, self.trace_error, &hit, addr, width, false, val);
+            if is_timer && self.fast_forward {
+                *self.idle_timer_reads = self.idle_timer_reads.saturating_add(1);
+                if *self.idle_timer_reads >= 32 {
+                    self.clock.advance(50_000);
+                    self.soc.tick();
+                }
+            }
             val
         } else {
             let val = width.mask() as u32;
@@ -203,12 +237,32 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         }
     }
 
+    #[inline]
     fn write_phys(&mut self, addr: u32, width: Width, value: u32) {
+        if let Some((base, ram)) = self.soc.ram_window()
+            && addr >= base
+        {
+            let off = (addr - base) as usize;
+            let len = width.bytes() as usize;
+            if off + len <= ram.len() {
+                match width {
+                    Width::B1 => ram[off] = value as u8,
+                    Width::B2 => ram[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+                    Width::B4 | Width::B8 => {
+                        ram[off..off + 4].copy_from_slice(&value.to_le_bytes())
+                    }
+                }
+                return;
+            }
+        }
         let access = MemAccess {
             write: true,
             fetch: false,
         };
         if let Some(hit) = self.soc.memory(addr, access) {
+            if !hit.quiet {
+                *self.idle_timer_reads = 0;
+            }
             hit.device.write(hit.offset, width, u64::from(value));
             Self::log_hit(self.trace, self.trace_error, &hit, addr, width, true, value);
         } else {
@@ -216,7 +270,20 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         }
     }
 
+    #[inline]
     fn fetch_phys(&mut self, addr: u32, width: Width) -> Option<u32> {
+        if let Some((base, ram)) = self.soc.ram_window()
+            && addr >= base
+        {
+            let off = (addr - base) as usize;
+            let len = width.bytes() as usize;
+            if off + len <= ram.len() {
+                return Some(match width {
+                    Width::B2 => u32::from(u16::from_le_bytes([ram[off], ram[off + 1]])),
+                    _ => u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]),
+                });
+            }
+        }
         let mut buf = [0u8; 4];
         let n = width.bytes() as usize;
         if self.soc.peek(addr, &mut buf[..n]) == n {

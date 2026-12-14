@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod dual;
 mod fw16;
 mod k11;
 mod linux;
@@ -534,6 +535,32 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 },
             )
         }
+        Board::Ast2500 => {
+            let clock = Clock::new();
+            let mut soc = femu_aspeed::Ast2500::mj11(
+                flash,
+                None,
+                clock.clone(),
+                options.console.writer(),
+                None,
+                None,
+            );
+            for (bus, addr, path) in &options.bmc.eeproms {
+                let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                soc.i2c.attach_eeprom(*bus, *addr, data);
+            }
+            let mut machine = femu_arm::Machine::new(soc, clock, trace);
+            if let Some(path) = &options.bmc.load {
+                femu_aspeed::snapshot::load(&mut machine, path)?;
+            }
+            let outcome =
+                runner::execute(&mut machine, options, options.max_instructions, |_| false)?;
+            if let Some(path) = &options.bmc.save {
+                femu_aspeed::snapshot::save(&machine, path)?;
+                eprintln!("[bmc] saved snapshot to {}", path.display());
+            }
+            outcome.check(options, &machine.trace)
+        }
         Board::Mj11 => {
             let pxe_payload = options
                 .pxe
@@ -553,6 +580,84 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 nic_link: options.nic_link,
                 pxe_payload,
             };
+            if let Some(bmc_path) = &options.bmc.flash {
+                let bmc_flash =
+                    std::fs::read(bmc_path).map_err(|e| format!("{}: {e}", bmc_path.display()))?;
+                let clock = Clock::new();
+                let mut host_chipset =
+                    mj11::chipset(flash, clock.clone(), options.console.writer(), &mj11_opts)?;
+                let shared_host_flash = host_chipset.flash.clone();
+                let bmc_out: Box<dyn std::io::Write> = match &options.bmc.console {
+                    Some(p) => {
+                        Box::new(File::create(p).map_err(|e| format!("{}: {e}", p.display()))?)
+                    }
+                    None => Box::new(io::stderr()),
+                };
+                let bmc_ready_flag = options
+                    .bmc
+                    .wait_serial
+                    .as_ref()
+                    .map(|_| std::rc::Rc::new(std::cell::Cell::new(false)));
+                let bmc_writer: Box<dyn std::io::Write> =
+                    match (&options.bmc.wait_serial, &bmc_ready_flag) {
+                        (Some(needle), Some(flag)) => Box::new(dual::ReadyWatcher::new(
+                            bmc_out,
+                            needle.clone(),
+                            flag.clone(),
+                        )),
+                        _ => bmc_out,
+                    };
+                let mut bmc_soc = femu_aspeed::Ast2500::mj11(
+                    bmc_flash,
+                    Some(shared_host_flash),
+                    clock.clone(),
+                    bmc_writer,
+                    None,
+                    None,
+                );
+                for (bus, addr, path) in &options.bmc.eeproms {
+                    let data =
+                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    bmc_soc.i2c.attach_eeprom(*bus, *addr, data);
+                }
+                let kcs = femu_core::KcsChannel::new(bmc_soc.lpc_irq_line());
+                bmc_soc.lpc.attach_kcs3(kcs.bmc_side());
+                host_chipset.attach_live_kcs(kcs.host_side());
+                if options.bmc.headstart > 0 || bmc_ready_flag.is_some() {
+                    host_chipset.gpio.set_line(149, false);
+                }
+                let reset_base = host_chipset.boot.reset_cs_base;
+                let mut host_machine = Machine::new(
+                    host_chipset,
+                    femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores),
+                    clock.clone(),
+                    trace,
+                );
+                host_machine.set_reset_cs_base(reset_base);
+                let mut bmc_machine = femu_arm::Machine::new(bmc_soc, clock, Trace::discard());
+                if let Some(path) = &options.bmc.load {
+                    femu_aspeed::snapshot::load(&mut bmc_machine, path)?;
+                    eprintln!(
+                        "[dual] loaded BMC snapshot {} (at {} BMC instrs)",
+                        path.display(),
+                        bmc_machine.instructions,
+                    );
+                }
+                let mut dual = dual::DualMachine::new(
+                    host_machine,
+                    bmc_machine,
+                    options.bmc.headstart,
+                    bmc_ready_flag,
+                );
+                let outcome = runner::execute(&mut dual, options, options.max_instructions, |d| {
+                    d.host.system.chipset.reset_pending()
+                })?;
+                if let Some(path) = &options.bmc.save {
+                    femu_aspeed::snapshot::save(&dual.bmc, path)?;
+                    eprintln!("[dual] saved BMC snapshot to {}", path.display());
+                }
+                return outcome.check(options, &dual.host.system.trace);
+            }
             runner::rebooting(
                 options,
                 flash,

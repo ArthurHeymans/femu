@@ -126,6 +126,106 @@ impl Cpu {
         }
     }
 
+    pub fn save_state(&self, out: &mut Vec<u8>) {
+        let mut w32 = |v: u32| out.extend_from_slice(&v.to_le_bytes());
+        for &v in &self.r {
+            w32(v);
+        }
+        w32(self.cpsr);
+        for &v in &self.spsr {
+            w32(v);
+        }
+        for &v in &self.banked_r13 {
+            w32(v);
+        }
+        for &v in &self.banked_r14 {
+            w32(v);
+        }
+        for &v in &self.banked_r8_12_usr {
+            w32(v);
+        }
+        for &v in &self.banked_r8_12_fiq {
+            w32(v);
+        }
+        w32(self.cp15.sctlr);
+        w32(self.cp15.actlr);
+        w32(self.cp15.cpacr);
+        w32(self.cp15.ttbr0);
+        w32(self.cp15.ttbr1);
+        w32(self.cp15.ttbcr);
+        w32(self.cp15.dacr);
+        w32(self.cp15.dfsr);
+        w32(self.cp15.ifsr);
+        w32(self.cp15.dfar);
+        w32(self.cp15.ifar);
+        w32(self.cp15.fcseidr);
+        w32(self.cp15.contextidr);
+        w32(self.cp15.tpidrurw);
+        w32(self.cp15.tpidruro);
+        w32(self.cp15.tpidrprw);
+        w32(self.cp15.ppremap);
+        w32(self.cp15.pmnc);
+        w32(self.cp15.ccnt);
+        out.push(u8::from(self.halted));
+    }
+
+    pub fn load_state(&mut self, data: &mut &[u8]) -> Result<(), String> {
+        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
+            if d.len() < 4 {
+                return Err("truncated cpu snapshot".into());
+            }
+            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
+            *d = &d[4..];
+            Ok(v)
+        };
+        for slot in &mut self.r {
+            *slot = r32(data)?;
+        }
+        self.cpsr = r32(data)?;
+        for slot in &mut self.spsr {
+            *slot = r32(data)?;
+        }
+        for slot in &mut self.banked_r13 {
+            *slot = r32(data)?;
+        }
+        for slot in &mut self.banked_r14 {
+            *slot = r32(data)?;
+        }
+        for slot in &mut self.banked_r8_12_usr {
+            *slot = r32(data)?;
+        }
+        for slot in &mut self.banked_r8_12_fiq {
+            *slot = r32(data)?;
+        }
+        self.cp15.sctlr = r32(data)?;
+        self.cp15.actlr = r32(data)?;
+        self.cp15.cpacr = r32(data)?;
+        self.cp15.ttbr0 = r32(data)?;
+        self.cp15.ttbr1 = r32(data)?;
+        self.cp15.ttbcr = r32(data)?;
+        self.cp15.dacr = r32(data)?;
+        self.cp15.dfsr = r32(data)?;
+        self.cp15.ifsr = r32(data)?;
+        self.cp15.dfar = r32(data)?;
+        self.cp15.ifar = r32(data)?;
+        self.cp15.fcseidr = r32(data)?;
+        self.cp15.contextidr = r32(data)?;
+        self.cp15.tpidrurw = r32(data)?;
+        self.cp15.tpidruro = r32(data)?;
+        self.cp15.tpidrprw = r32(data)?;
+        self.cp15.ppremap = r32(data)?;
+        self.cp15.pmnc = r32(data)?;
+        self.cp15.ccnt = r32(data)?;
+        if data.is_empty() {
+            return Err("truncated cpu halted flag".into());
+        }
+        self.halted = data[0] != 0;
+        *data = &data[1..];
+        self.exclusive_addr = None;
+        self.tlb.flush();
+        Ok(())
+    }
+
     pub fn mode(&self) -> Mode {
         Mode::from_cpsr(self.cpsr)
     }
@@ -174,11 +274,7 @@ impl Cpu {
 
     pub fn spsr(&self) -> u32 {
         let idx = self.mode().bank_index();
-        if idx == 0 {
-            self.cpsr
-        } else {
-            self.spsr[idx]
-        }
+        if idx == 0 { self.cpsr } else { self.spsr[idx] }
     }
 
     pub fn set_spsr(&mut self, val: u32) {
@@ -239,21 +335,21 @@ impl Cpu {
         let c = (self.cpsr & CPSR_C) != 0;
         let v = (self.cpsr & CPSR_V) != 0;
         match cond & 0xf {
-            0x0 => z,                // EQ
-            0x1 => !z,               // NE
-            0x2 => c,                // CS/HS
-            0x3 => !c,               // CC/LO
-            0x4 => n,                // MI
-            0x5 => !n,               // PL
-            0x6 => v,                // VS
-            0x7 => !v,               // VC
-            0x8 => c && !z,          // HI
-            0x9 => !c || z,          // LS
-            0xa => n == v,           // GE
-            0xb => n != v,           // LT
-            0xc => !z && (n == v),   // GT
-            0xd => z || (n != v),    // LE
-            0xe | 0xf => true,       // AL
+            0x0 => z,              // EQ
+            0x1 => !z,             // NE
+            0x2 => c,              // CS/HS
+            0x3 => !c,             // CC/LO
+            0x4 => n,              // MI
+            0x5 => !n,             // PL
+            0x6 => v,              // VS
+            0x7 => !v,             // VC
+            0x8 => c && !z,        // HI
+            0x9 => !c || z,        // LS
+            0xa => n == v,         // GE
+            0xb => n != v,         // LT
+            0xc => !z && (n == v), // GT
+            0xd => z || (n != v),  // LE
+            0xe | 0xf => true,     // AL
             _ => unreachable!(),
         }
     }
@@ -319,7 +415,10 @@ impl Cpu {
         if mask_fiq {
             new_cpsr |= CPSR_F;
         }
-        if matches!(exc, Exception::DataAbort | Exception::PrefetchAbort | Exception::Irq | Exception::Fiq) {
+        if matches!(
+            exc,
+            Exception::DataAbort | Exception::PrefetchAbort | Exception::Irq | Exception::Fiq
+        ) {
             new_cpsr |= CPSR_A;
         }
         self.write_cpsr(new_cpsr);
@@ -348,11 +447,19 @@ impl Cpu {
         self.take_exception(Exception::PrefetchAbort);
     }
 
-    pub fn read_mem(&mut self, env: &mut impl Env, va: u32, width: Width, force_user: bool) -> Result<u32, MmuFault> {
+    pub fn read_mem(
+        &mut self,
+        env: &mut impl Env,
+        va: u32,
+        width: Width,
+        force_user: bool,
+    ) -> Result<u32, MmuFault> {
         let priv_mode = !force_user && self.privileged();
         let align = width.bytes() as u32;
         if (va & (align - 1)) == 0 {
-            let pa = self.tlb.translate(&self.cp15, env, va, AccessKind::Read, priv_mode)?;
+            let pa = self
+                .tlb
+                .translate(&self.cp15, env, va, AccessKind::Read, priv_mode)?;
             return Ok(env.read_phys(pa, width));
         }
         // Unaligned access
@@ -360,14 +467,22 @@ impl Cpu {
             // ARMv6 unaligned model: read individual bytes (handles page boundary crossings).
             let mut val = 0u32;
             for i in 0..align {
-                let pa = self.tlb.translate(&self.cp15, env, va.wrapping_add(i), AccessKind::Read, priv_mode)?;
+                let pa = self.tlb.translate(
+                    &self.cp15,
+                    env,
+                    va.wrapping_add(i),
+                    AccessKind::Read,
+                    priv_mode,
+                )?;
                 val |= (env.read_phys(pa, Width::B1) & 0xff) << (i * 8);
             }
             Ok(val)
         } else {
             // Legacy ARMv5 rotated-word behavior for unaligned LDR.
             let aligned_va = va & !(align - 1);
-            let pa = self.tlb.translate(&self.cp15, env, aligned_va, AccessKind::Read, priv_mode)?;
+            let pa =
+                self.tlb
+                    .translate(&self.cp15, env, aligned_va, AccessKind::Read, priv_mode)?;
             let raw = env.read_phys(pa, width);
             if width == Width::B4 {
                 Ok(raw.rotate_right((va & 3) * 8))
@@ -377,23 +492,40 @@ impl Cpu {
         }
     }
 
-    pub fn write_mem(&mut self, env: &mut impl Env, va: u32, width: Width, val: u32, force_user: bool) -> Result<(), MmuFault> {
+    pub fn write_mem(
+        &mut self,
+        env: &mut impl Env,
+        va: u32,
+        width: Width,
+        val: u32,
+        force_user: bool,
+    ) -> Result<(), MmuFault> {
         let priv_mode = !force_user && self.privileged();
         let align = width.bytes() as u32;
         if (va & (align - 1)) == 0 {
-            let pa = self.tlb.translate(&self.cp15, env, va, AccessKind::Write, priv_mode)?;
+            let pa = self
+                .tlb
+                .translate(&self.cp15, env, va, AccessKind::Write, priv_mode)?;
             env.write_phys(pa, width, val);
             return Ok(());
         }
         if self.cp15.sctlr & SCTLR_U != 0 {
             for i in 0..align {
-                let pa = self.tlb.translate(&self.cp15, env, va.wrapping_add(i), AccessKind::Write, priv_mode)?;
+                let pa = self.tlb.translate(
+                    &self.cp15,
+                    env,
+                    va.wrapping_add(i),
+                    AccessKind::Write,
+                    priv_mode,
+                )?;
                 env.write_phys(pa, Width::B1, (val >> (i * 8)) & 0xff);
             }
             Ok(())
         } else {
             let aligned_va = va & !(align - 1);
-            let pa = self.tlb.translate(&self.cp15, env, aligned_va, AccessKind::Write, priv_mode)?;
+            let pa =
+                self.tlb
+                    .translate(&self.cp15, env, aligned_va, AccessKind::Write, priv_mode)?;
             env.write_phys(pa, width, val);
             Ok(())
         }
@@ -427,7 +559,10 @@ impl Cpu {
         let pc = self.r[15];
         let priv_mode = self.privileged();
         if self.is_thumb() {
-            let pa = match self.tlb.translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode) {
+            let pa = match self
+                .tlb
+                .translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode)
+            {
                 Ok(pa) => pa,
                 Err(fault) => {
                     self.prefetch_abort(fault);
@@ -443,7 +578,10 @@ impl Cpu {
                 self.r[15] = self.r[15].wrapping_add(2);
             }
         } else {
-            let pa = match self.tlb.translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode) {
+            let pa = match self
+                .tlb
+                .translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode)
+            {
                 Ok(pa) => pa,
                 Err(fault) => {
                     self.prefetch_abort(fault);
@@ -472,7 +610,14 @@ impl fmt::Display for Cpu {
         writeln!(
             f,
             "r8={:08x} r9={:08x} r10={:08x} r11={:08x} r12={:08x} sp={:08x} lr={:08x} pc={:08x}",
-            self.r[8], self.r[9], self.r[10], self.r[11], self.r[12], self.r[13], self.r[14], self.r[15]
+            self.r[8],
+            self.r[9],
+            self.r[10],
+            self.r[11],
+            self.r[12],
+            self.r[13],
+            self.r[14],
+            self.r[15]
         )?;
         write!(
             f,
