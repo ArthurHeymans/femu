@@ -17,6 +17,7 @@ use femu_pc::pit::Pit;
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, ConfigAddress, Function, Header, Identity, PciDma, PciEndpoint, Route,
 };
+use femu_spi::intel::{IntelSpiConfig, IntelSpiController};
 use tock_registers::register_bitfields;
 
 use crate::ehci::Ehci;
@@ -112,25 +113,28 @@ impl IchGeneration {
 pub enum IchSpi {
     Ich7(Box<Ich7Spi>),
     Ich8(Box<Ich8Spi>),
-    /// The ICH9 and later layout is the ICH8 one, moved to RCBA+0x3800.
-    Pch(Box<Ich8Spi>),
+    /// PCH6 (Cougar Point / ICH9-compatible layout at RCBA+0x3800) backed by `femu-spi`.
+    Pch(Box<IntelSpiController>),
 }
 
 impl IchSpi {
     /// The SPI host controller's offset in RCBA on ICH9 and later.
     pub const PCH_RCBA_OFFSET: u64 = 0x3800;
+    /// PCH SPIBAR window length (`0x000..0x200`).
+    pub const PCH_LEN: u64 = 0x200;
 
     pub fn rcba_window(&self) -> (u64, u64) {
         match self {
             Self::Ich7(_) => (Ich7Spi::RCBA_OFFSET, Ich7Spi::LEN),
             Self::Ich8(_) => (Ich8Spi::RCBA_OFFSET, Ich8Spi::LEN),
-            Self::Pch(_) => (Self::PCH_RCBA_OFFSET, Ich8Spi::LEN),
+            Self::Pch(_) => (Self::PCH_RCBA_OFFSET, Self::PCH_LEN),
         }
     }
     pub fn reset_registers(&mut self) {
         match self {
             Self::Ich7(spi) => spi.reset_registers(),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.reset_registers(),
+            Self::Ich8(spi) => spi.reset_registers(),
+            Self::Pch(spi) => spi.reset_registers(),
         }
     }
 }
@@ -139,21 +143,24 @@ impl Device for IchSpi {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         match self {
             Self::Ich7(spi) => spi.read(offset, width),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.read(offset, width),
+            Self::Ich8(spi) => spi.read(offset, width),
+            Self::Pch(spi) => spi.read(offset, width),
         }
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         match self {
             Self::Ich7(spi) => spi.write(offset, width, value),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.write(offset, width, value),
+            Self::Ich8(spi) => spi.write(offset, width, value),
+            Self::Pch(spi) => spi.write(offset, width, value),
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
         match self {
             Self::Ich7(spi) => spi.name(offset),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.name(offset),
+            Self::Ich8(spi) => spi.name(offset),
+            Self::Pch(spi) => spi.name(offset),
         }
     }
 }
@@ -533,7 +540,15 @@ impl IchSouthbridge {
         let spi = match generation {
             IchGeneration::Ich7 => IchSpi::Ich7(Box::new(Ich7Spi::new(flash.clone()))),
             IchGeneration::Ich8 => IchSpi::Ich8(Box::new(Ich8Spi::new(flash.clone()))),
-            IchGeneration::Pch6 => IchSpi::Pch(Box::new(Ich8Spi::new(flash.clone()))),
+            IchGeneration::Pch6 => {
+                let mut cfg = IntelSpiConfig::ich9();
+                cfg.cycle_delay_ns = 0;
+                IchSpi::Pch(Box::new(IntelSpiController::new(
+                    cfg,
+                    flash.nor().clone(),
+                    clock.clone(),
+                )))
+            }
         };
         let mut sb = Self {
             generation,

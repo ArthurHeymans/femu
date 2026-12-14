@@ -20,6 +20,7 @@ use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
     PcieFunction,
 };
+use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
@@ -722,350 +723,26 @@ impl Device for FchPmioPort {
 }
 
 /// Read-only MMIO view of the shared mutable SPI flash (for ROM2 `0xff00_0000..`).
-struct SharedFlash(Rc<RefCell<Vec<u8>>>);
+struct SharedFlash(NorFlash);
 
 impl SharedFlash {
     fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.0.len()
     }
 }
 
 impl Device for SharedFlash {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let data = self.0.borrow();
-        let mut val = 0u64;
-        for i in 0..width.bytes() {
-            let off = (offset + i) as usize;
-            let b = data.get(off).copied().unwrap_or(0xff);
-            val |= u64::from(b) << (8 * i);
-        }
-        val
+        let mut buf = [0xffu8; 8];
+        let n = width.bytes() as usize;
+        self.0.read_raw(offset as u32, &mut buf[..n]);
+        u64::from_le_bytes(buf)
     }
 
     fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
 
     fn name(&self, _offset: u64) -> Option<String> {
         Some("flash".into())
-    }
-}
-
-/// AMD FCH SPI100 controller at `0xfec1_0000` (backed by a Winbond W25Q256JV 32 MiB flash).
-///
-/// Enforces WREN (`0x06`), `SPI_RestrictedCmd` (`0x04..0x0c`), ROM Armor
-/// lockdown (`SPI_CNTRL0.ILLEGAL_ACCESS` bit 21 W1C), and protected flash
-/// ranges (e.g. active PSP A/B slot bounds).
-struct FchSpi {
-    regs: [u8; 0x100],
-    flash: Rc<RefCell<Vec<u8>>>,
-    wel: bool,
-    ext_addr: u8,
-    four_byte_mode: bool,
-    rom_armor_active: bool,
-    protected_ranges: Vec<(String, Range<u32>)>,
-    illegal_accesses: u64,
-    events: Vec<String>,
-}
-
-impl FchSpi {
-    #[cfg(test)]
-    fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
-        let len = flash.borrow().len();
-        // On 32 MiB AMD platforms, ROM2 (0xff00_0000..) maps the top 16 MiB bank
-        // so 3-byte SPI commands default to the top 16 MiB Extended Address bank.
-        let ext_addr = (len >> 24).saturating_sub(1) as u8;
-        Self::with_options(flash, ext_addr, false, Vec::new())
-    }
-
-    fn with_options(
-        flash: Rc<RefCell<Vec<u8>>>,
-        ext_addr: u8,
-        rom_armor_active: bool,
-        protected_ranges: Vec<(String, Range<u32>)>,
-    ) -> Self {
-        let len = flash.borrow().len();
-        let mut regs = [0u8; 0x100];
-        // SPI_CNTRL0: SpiHostAccessRomEn (bit 23) = 1.
-        regs[0x02] = 0x80;
-        // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing
-        // (SPIx50 SPI_ROM_ADDR32_CTRL0 bit 0 = 1) and maps ROM3 at 0xfd_0000_0000
-        // (SPIx60/SPIx64). SPIx5C (SPI_ROM_PAGE) is inverted from the top 16 MiB
-        // bank (0 = top 16 MiB, 1 = next 16 MiB down, etc.).
-        let max_bank = (len >> 24).saturating_sub(1) as u8;
-        regs[0x5c] = (3 ^ ext_addr) & max_bank;
-        if len > 16 * 1024 * 1024 {
-            regs[0x50] = 0x01;
-            regs[0x60..0x64].copy_from_slice(&0x0000_0000u32.to_le_bytes());
-            regs[0x64..0x68].copy_from_slice(&0x0000_00fdu32.to_le_bytes());
-        }
-        Self {
-            regs,
-            flash,
-            wel: false,
-            ext_addr,
-            four_byte_mode: len > 16 * 1024 * 1024,
-            rom_armor_active,
-            protected_ranges,
-            illegal_accesses: 0,
-            events: Vec::new(),
-        }
-    }
-
-    fn enable_rom_armor(&mut self, reason: &str) {
-        if !self.rom_armor_active {
-            self.rom_armor_active = true;
-            self.events.push(format!("SPI LOCKDOWN enabled ({reason})"));
-        }
-    }
-
-    fn take_trace_events(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.events)
-    }
-
-    fn record_illegal(&mut self, detail: String) {
-        // SPI_CNTRL0 bit 21 (byte 2 bit 5) = ILLEGAL_ACCESS (W1C).
-        self.regs[0x02] |= 1 << 5;
-        self.illegal_accesses += 1;
-        self.events.push(format!("SPI ILLEGAL_ACCESS {detail}"));
-    }
-
-    fn is_restricted_cmd(&self, cmd: u8) -> bool {
-        cmd != 0 && self.regs[0x04..0x0c].contains(&cmd)
-    }
-
-    fn check_protected_range(&self, addr: usize, len: usize) -> Option<&str> {
-        let start = addr as u32;
-        let end = start.saturating_add(len as u32);
-        for (name, range) in &self.protected_ranges {
-            if start < range.end && end > range.start {
-                return Some(name.as_str());
-            }
-        }
-        None
-    }
-
-    fn addr_from_fifo(&self, force_4b: bool) -> (usize, usize) {
-        if force_4b || self.four_byte_mode {
-            let a = ((self.regs[0x80] as usize) << 24)
-                | ((self.regs[0x81] as usize) << 16)
-                | ((self.regs[0x82] as usize) << 8)
-                | (self.regs[0x83] as usize);
-            (a, 4)
-        } else {
-            let a = ((self.ext_addr as usize) << 24)
-                | ((self.regs[0x80] as usize) << 16)
-                | ((self.regs[0x81] as usize) << 8)
-                | (self.regs[0x82] as usize);
-            (a, 3)
-        }
-    }
-
-    fn execute(&mut self) {
-        let cmd = self.regs[0x45];
-        let tx = usize::from(self.regs[0x48]).min(70);
-        let rx = usize::from(self.regs[0x4b]).min(70);
-
-        if self.is_restricted_cmd(cmd) {
-            self.record_illegal(format!("cmd={cmd:#04x} blocked by SPI_RestrictedCmd"));
-            self.regs[0x47] &= !0x80;
-            return;
-        }
-
-        let len = self.flash.borrow().len();
-        let rx_base = 0x80 + tx;
-        let write_rx = |regs: &mut [u8], i: usize, b: u8| {
-            let dst = rx_base + i;
-            if dst < 0xc8 {
-                regs[dst] = b;
-            }
-        };
-        match cmd {
-            // RDID: Winbond W25Q256JV (32 MiB) or W25Q128JV (16 MiB)
-            0x9f => {
-                let cap = if len <= 16 * 1024 * 1024 { 0x18 } else { 0x19 };
-                let id = [0xefu8, 0x40, cap];
-                for (i, &b) in id.iter().enumerate().take(rx) {
-                    write_rx(&mut self.regs, i, b);
-                }
-            }
-            // REMS
-            0x90 => {
-                let id = [0xefu8, 0x18];
-                for i in 0..rx {
-                    write_rx(&mut self.regs, i, id[i & 1]);
-                }
-            }
-            0x06 => self.wel = true,
-            0x04 => self.wel = false,
-            0xb7 => self.four_byte_mode = true,
-            0xe9 => self.four_byte_mode = false,
-            0xc5 if tx >= 1 => self.ext_addr = self.regs[0x80],
-            0xc8 => {
-                for i in 0..rx {
-                    write_rx(&mut self.regs, i, self.ext_addr);
-                }
-            }
-            // RDSR: bit 0 = BUSY(0), bit 1 = WEL
-            0x05 => {
-                let sr = if self.wel { 0x02 } else { 0x00 };
-                for i in 0..rx {
-                    write_rx(&mut self.regs, i, sr);
-                }
-            }
-            // RDSR2 / RDSR3
-            0x35 | 0x15 => {
-                let sr = if cmd == 0x15 && self.four_byte_mode {
-                    0x01
-                } else {
-                    0x00
-                };
-                for i in 0..rx {
-                    write_rx(&mut self.regs, i, sr);
-                }
-            }
-            // READ / FAST_READ (3-byte or 4-byte)
-            0x03 | 0x0b | 0x13 | 0x0c if len > 0 => {
-                let force_4b = matches!(cmd, 0x13 | 0x0c);
-                let (addr, hdr) = self.addr_from_fifo(force_4b);
-                if tx >= hdr {
-                    let flash = self.flash.borrow();
-                    // AMD SPI100 FIFO spans 0x80..0xc8 (72 bytes); stop before control regs.
-                    for i in 0..rx {
-                        write_rx(&mut self.regs, i, flash[(addr + i) % len]);
-                    }
-                }
-            }
-            // Page Program (3-byte or 4-byte)
-            0x02 | 0x12 if len > 0 => {
-                let (addr, hdr) = self.addr_from_fifo(cmd == 0x12);
-                let data_len = tx.saturating_sub(hdr);
-                if self.rom_armor_active {
-                    self.record_illegal(format!(
-                        "PROGRAM cmd={cmd:#04x} addr={addr:#x} len={data_len:#x} blocked by ROM Armor"
-                    ));
-                } else if !self.wel {
-                    self.record_illegal(format!(
-                        "PROGRAM cmd={cmd:#04x} addr={addr:#x} len={data_len:#x} without WREN"
-                    ));
-                } else if let Some(region) = self.check_protected_range(addr, data_len) {
-                    self.record_illegal(format!(
-                        "PROGRAM cmd={cmd:#04x} addr={addr:#x} len={data_len:#x} overlaps protected {region}"
-                    ));
-                } else if data_len > 0 {
-                    let mut flash = self.flash.borrow_mut();
-                    for i in 0..data_len {
-                        let off = (addr + i) % len;
-                        flash[off] &= self.regs[0x80 + hdr + i];
-                    }
-                    self.events
-                        .push(format!("SPI PROGRAM addr={addr:#x} len={data_len:#x}"));
-                }
-                self.wel = false;
-            }
-            // 4K Sector Erase
-            0x20 | 0x21 if len > 0 => {
-                let (addr, hdr) = self.addr_from_fifo(cmd == 0x21);
-                let base = addr & !0xfff;
-                if self.rom_armor_active {
-                    self.record_illegal(format!(
-                        "ERASE_4K cmd={cmd:#04x} addr={base:#x} blocked by ROM Armor"
-                    ));
-                } else if !self.wel {
-                    self.record_illegal(format!(
-                        "ERASE_4K cmd={cmd:#04x} addr={base:#x} without WREN"
-                    ));
-                } else if let Some(region) = self.check_protected_range(base, 0x1000) {
-                    self.record_illegal(format!(
-                        "ERASE_4K cmd={cmd:#04x} addr={base:#x} overlaps protected {region}"
-                    ));
-                } else if tx >= hdr {
-                    let mut flash = self.flash.borrow_mut();
-                    for i in 0..0x1000 {
-                        flash[(base + i) % len] = 0xff;
-                    }
-                    self.events.push(format!("SPI ERASE_4K addr={base:#x}"));
-                }
-                self.wel = false;
-            }
-            // 64K Block Erase
-            0xd8 | 0xdc if len > 0 => {
-                let (addr, hdr) = self.addr_from_fifo(cmd == 0xdc);
-                let base = addr & !0xffff;
-                if self.rom_armor_active {
-                    self.record_illegal(format!(
-                        "ERASE_64K cmd={cmd:#04x} addr={base:#x} blocked by ROM Armor"
-                    ));
-                } else if !self.wel {
-                    self.record_illegal(format!(
-                        "ERASE_64K cmd={cmd:#04x} addr={base:#x} without WREN"
-                    ));
-                } else if let Some(region) = self.check_protected_range(base, 0x1_0000) {
-                    self.record_illegal(format!(
-                        "ERASE_64K cmd={cmd:#04x} addr={base:#x} overlaps protected {region}"
-                    ));
-                } else if tx >= hdr {
-                    let mut flash = self.flash.borrow_mut();
-                    for i in 0..0x1_0000 {
-                        flash[(base + i) % len] = 0xff;
-                    }
-                    self.events.push(format!("SPI ERASE_64K addr={base:#x}"));
-                }
-                self.wel = false;
-            }
-            _ => {}
-        }
-        // Clear ExecuteOpCode (bit 7 of 0x47).
-        self.regs[0x47] &= !0x80;
-    }
-}
-
-impl Device for FchSpi {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let mut val = 0u64;
-        for i in 0..width.bytes() {
-            let off = (offset + i) as usize;
-            let b = if off < self.regs.len() {
-                self.regs[off]
-            } else {
-                0
-            };
-            val |= u64::from(b) << (8 * i);
-        }
-        val
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut trigger = false;
-        for i in 0..width.bytes() {
-            let off = (offset + i) as usize;
-            let b = (value >> (8 * i)) as u8;
-            if off < self.regs.len() {
-                // SPI_CNTRL0 byte 2 bit 5 (ILLEGAL_ACCESS) is W1C.
-                if off == 0x02 {
-                    let prev_illegal = self.regs[0x02] & (1 << 5);
-                    let next_illegal = if (b & (1 << 5)) != 0 { 0 } else { prev_illegal };
-                    self.regs[0x02] = (b & !(1 << 5)) | next_illegal;
-                } else if (0x04..0x0c).contains(&off) {
-                    // SPI_RestrictedCmd registers: log newly configured restricted opcodes.
-                    if b != 0 && self.regs[off] != b {
-                        self.events
-                            .push(format!("SPI RESTRICTED_CMD[{:#x}] <= {b:#04x}", off - 0x04));
-                    }
-                    self.regs[off] = b;
-                } else {
-                    self.regs[off] = b;
-                }
-                if off == 0x47 && (b & 0x80) != 0 {
-                    trigger = true;
-                }
-            }
-        }
-        if trigger {
-            self.execute();
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("fch_spi[{:#x}]", offset))
     }
 }
 
@@ -1387,7 +1064,7 @@ pub struct Phoenix {
     /// Tacoma I2C0..3, gated by AOAC devices 5..8.
     i2c: Option<[(DesignWareI2c, Line); 4]>,
     /// SPI controller MMIO at `0xfec1_0000` (4 KiB).
-    spi_mmio: FchSpi,
+    pub spi: AmdSpi100Controller,
     /// FCH eSPI/LPC MMIO at `0xfec2_0000` (4 KiB).
     espi_mmio: FchEspiMmio,
     /// FCH SMBus host controller (`0xfed8_0a00` / I/O `0x0b00`).
@@ -1887,19 +1564,28 @@ impl Phoenix {
         fch_mmio.write(0x732, Width::B1, 0x20);
         fch_mmio.write(0x748, Width::B1, 0x20);
 
-        let shared_flash = Rc::new(RefCell::new(flash_bytes));
-        let smn = Rc::new(RefCell::new(Smn::with_soc(
-            Rc::clone(&shared_flash),
-            cores,
-            config.soc,
-        )));
-        let flash_len = shared_flash.borrow().len();
+        let flash_len = flash_bytes.len();
+        let flash_cfg = if flash_len > 16 * 1024 * 1024 {
+            NorFlashConfig::w25q256jv()
+        } else {
+            NorFlashConfig::w25q128jv()
+        };
+        let nor_flash = NorFlash::from_bytes(flash_bytes, flash_cfg);
         let ext_addr =
             if config.soc != AmdSoc::Phoenix && flash_len >= 2 * crate::psp_boot::ROM_HALF_SIZE {
                 (boot.flash_window_base >> 24) as u8
             } else {
                 (flash_len >> 24).saturating_sub(1) as u8
             };
+        nor_flash.set_ext_addr(ext_addr);
+        if flash_len > 16 * 1024 * 1024 {
+            nor_flash.set_four_byte_mode(true);
+        }
+        let smn = Rc::new(RefCell::new(Smn::with_soc(
+            nor_flash.clone(),
+            cores,
+            config.soc,
+        )));
         let mut protected = config.spi_protected_ranges;
         if config.spi_lock
             && let Some(range) = boot.active_slot_range.clone()
@@ -1907,12 +1593,14 @@ impl Phoenix {
             let label = format!("active_slot_{:?}", boot.boot_slot);
             protected.push((label, range));
         }
-        let spi_mmio = FchSpi::with_options(
-            Rc::clone(&shared_flash),
-            ext_addr,
-            config.spi_lock,
-            protected,
-        );
+        let max_bank = (flash_len >> 24).saturating_sub(1) as u8;
+        let mut spi_cfg = AmdSpi100Config::phoenix();
+        spi_cfg.cycle_delay_ns = 0;
+        spi_cfg.write_protected = config.spi_lock;
+        spi_cfg.protected_ranges = protected;
+        spi_cfg.initial_rom_page = (3 ^ ext_addr) & max_bank;
+        let spi = AmdSpi100Controller::new(spi_cfg, nor_flash.clone(), clock.clone());
+        let shared_flash = nor_flash;
 
         let (mmconf_base, mmconf_len) = if config.soc == AmdSoc::Turin {
             (0x0000_3ffb_0000_0000u64, 1u64 << (20 + 9))
@@ -1986,7 +1674,7 @@ impl Phoenix {
             port61: Latch::default(),
             cf9: Cf9Reset::default(),
             fch_mmio,
-            spi_mmio,
+            spi,
             espi_mmio: FchEspiMmio::default(),
             smbus: AmdSmbus::default(),
             tpm: None,
@@ -2084,12 +1772,12 @@ impl Phoenix {
 
     /// Number of blocked/illegal SPI write or erase attempts.
     pub fn spi_illegal_accesses(&self) -> u64 {
-        self.spi_mmio.illegal_accesses
+        self.spi.stats().illegal_accesses
     }
 
     /// Whether SPI ROM Armor write protection is currently active.
     pub fn spi_write_protected(&self) -> bool {
-        self.spi_mmio.rom_armor_active
+        self.spi.is_write_protected()
     }
 
     /// BDF of the root port hosting the optional attached NIC.
@@ -2138,7 +1826,7 @@ impl Phoenix {
     }
 
     pub fn flash_bytes(&self) -> Vec<u8> {
-        self.flash.0.borrow().clone()
+        self.flash.0.snapshot(0, self.flash.0.len())
     }
 
     fn nvme_bus(&mut self) -> Option<u8> {
@@ -2247,7 +1935,7 @@ impl Phoenix {
                 }
                 // MBOX_BIOS_CMD_ROM_ARMOR1_ENFORCE / ARMOR_ENFORCE_LOCK
                 0x33 | 0x53 => {
-                    self.spi_mmio.enable_rom_armor(psp_cmd_name(cmd));
+                    self.spi.enable_rom_armor(psp_cmd_name(cmd));
                     "rom_armor=enforced".into()
                 }
                 // MBOX_BIOS_CMD_PSB_DISABLE (S8040/S4056: magic 0x50534244 at buf+0x0c)
@@ -2267,8 +1955,7 @@ impl Phoenix {
                     if valid_buf && buf + 12 <= ram_len {
                         self.ram.write(buf + 8, Width::B4, u64::from(flash_size));
                     }
-                    self.spi_mmio
-                        .enable_rom_armor("PSP 0x50 ARMOR_ENTER_SMM_MODE");
+                    self.spi.enable_rom_armor("PSP 0x50 ARMOR_ENTER_SMM_MODE");
                     format!("flash_size={flash_size:#x}")
                 }
                 // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: execute READ(1)/WRITE(2)/ERASE(3) against flash.
@@ -2282,9 +1969,7 @@ impl Phoenix {
                         let off = self.ram.read(buf + 20, Width::B4) as usize;
                         let len = self.ram.read(buf + 24, Width::B4) as usize;
                         let protected_hit = if matches!(tx, 2 | 3) {
-                            self.spi_mmio
-                                .check_protected_range(off, len)
-                                .map(str::to_string)
+                            self.spi.check_protected_range(off, len)
                         } else {
                             None
                         };
@@ -2292,33 +1977,34 @@ impl Phoenix {
                             status = MBOX_PSP_INVALID_PARAMETER;
                             format!("BLOCKED tx={tx} off={off:#x} len={len:#x} protected={region}")
                         } else {
-                            let mut flash = self.flash.0.borrow_mut();
-                            let flash_len = flash.len();
+                            let flash_len = self.flash.len();
                             let op = match tx {
                                 1 => {
-                                    for i in 0..len {
-                                        let b = if off + i < flash_len {
-                                            flash[off + i]
-                                        } else {
-                                            0xff
-                                        };
+                                    let mut tmp = vec![0xffu8; len];
+                                    if off < flash_len {
+                                        let avail = (flash_len - off).min(len);
+                                        self.flash.0.read_raw(off as u32, &mut tmp[..avail]);
+                                    }
+                                    for (i, &b) in tmp.iter().enumerate() {
                                         self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
                                     }
                                     "READ"
                                 }
                                 2 => {
-                                    for i in 0..len {
-                                        if off + i < flash_len {
-                                            flash[off + i] =
-                                                self.ram.read(ptr + i as u64, Width::B1) as u8;
+                                    if off < flash_len {
+                                        let avail = (flash_len - off).min(len);
+                                        let mut tmp = vec![0u8; avail];
+                                        for (i, slot) in tmp.iter_mut().enumerate() {
+                                            *slot = self.ram.read(ptr + i as u64, Width::B1) as u8;
                                         }
+                                        self.flash.0.program_raw(off as u32, &tmp);
                                     }
                                     "WRITE"
                                 }
                                 3 => {
                                     let end = (off + len).min(flash_len);
                                     if off < end {
-                                        flash[off..end].fill(0xff);
+                                        self.flash.0.erase_raw(off as u32, end - off);
                                     }
                                     "ERASE"
                                 }
@@ -2522,7 +2208,7 @@ impl Phoenix {
             let soc = self.host_bridge.smn.borrow().soc();
             if soc != AmdSoc::Phoenix && len >= 2 * crate::psp_boot::ROM_HALF_SIZE as u64 {
                 let max_bank = (len >> 24).saturating_sub(1);
-                let bank = ((3 ^ u64::from(self.spi_mmio.regs[0x5c] & 0x03)) & max_bank) << 24;
+                let bank = ((3 ^ u64::from(self.spi.rom_page())) & max_bank) << 24;
                 let half_off = bank + (addr - 0xff00_0000);
                 if half_off < len {
                     return Some(half_off);
@@ -2687,7 +2373,7 @@ impl Chipset for Phoenix {
         }
         // FCH SPI MMIO
         if (0xfec1_0000..0xfec1_1000).contains(&addr) {
-            return Some(Hit::new(&mut self.spi_mmio, addr - 0xfec1_0000, "fch_spi"));
+            return Some(Hit::new(&mut self.spi, addr - 0xfec1_0000, "fch_spi"));
         }
         // FCH eSPI MMIO
         if (0xfec2_0000..0xfec2_1000).contains(&addr) {
@@ -2940,13 +2626,10 @@ impl Chipset for Phoenix {
             return len;
         }
         if let Some(off) = self.flash_offset(addr) {
-            let bytes = self.flash.0.borrow();
-            if (off as usize) < bytes.len() {
-                let slice = &bytes[off as usize..];
-                let len = slice.len().min(buf.len());
-                buf[..len].copy_from_slice(&slice[..len]);
-                return len;
-            }
+            return self
+                .flash
+                .0
+                .peek_range(off as usize, self.flash.0.len(), buf);
         }
         if let Some(ref cxl) = self.cxl {
             let n = cxl.peek(addr, buf);
@@ -3061,7 +2744,7 @@ impl Chipset for Phoenix {
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut events = self.host_bridge.smn.borrow_mut().take_trace_events();
         events.extend(self.espi_mmio.take_trace_events());
-        events.extend(self.spi_mmio.take_trace_events());
+        events.extend(self.spi.take_trace_events());
         events.extend(self.post.take_trace_events());
         events.extend(self.extra_events.borrow_mut().drain(..));
         events
@@ -3165,8 +2848,17 @@ mod tests {
 
     #[test]
     fn fch_spi_jedec_program_and_erase_share_flash_backing() {
-        let backing = Rc::new(RefCell::new(vec![0xffu8; 32 * 1024 * 1024]));
-        let mut spi = FchSpi::new(Rc::clone(&backing));
+        let backing = NorFlash::new_erased(32 * 1024 * 1024, NorFlashConfig::w25q256jv());
+        backing.set_ext_addr(1);
+        backing.set_four_byte_mode(true);
+        let mut cfg = AmdSpi100Config::phoenix();
+        cfg.cycle_delay_ns = 0;
+        let mut spi = AmdSpi100Controller::new(cfg, backing.clone(), Clock::new());
+        let read_byte = |off: u32| {
+            let mut b = [0u8; 1];
+            backing.read_raw(off, &mut b);
+            b[0]
+        };
 
         // RDID (0x9f): Winbond W25Q256JV => ef 40 19.
         spi.write(0x45, Width::B1, 0x9f);
@@ -3214,8 +2906,8 @@ mod tests {
         spi.write(0x48, Width::B1, 5);
         spi.write(0x4b, Width::B1, 0);
         spi.write(0x47, Width::B1, 1 << 7);
-        assert_eq!(backing.borrow()[0x0100_2000], 0x5a);
-        assert_eq!(backing.borrow()[0x0100_2001], 0xa5);
+        assert_eq!(read_byte(0x0100_2000), 0x5a);
+        assert_eq!(read_byte(0x0100_2001), 0xa5);
 
         // WREN + 4K Sector Erase (0x20) restores 0xff.
         spi.write(0x45, Width::B1, 0x06);
@@ -3228,7 +2920,7 @@ mod tests {
         spi.write(0x82, Width::B1, 0x00);
         spi.write(0x48, Width::B1, 3);
         spi.write(0x47, Width::B1, 1 << 7);
-        assert_eq!(backing.borrow()[0x0100_2000], 0xff);
+        assert_eq!(read_byte(0x0100_2000), 0xff);
 
         // 32 MiB flash advertises SPI_ROM_ADDR32_CTRL0 (0x50 bit 0).
         assert_eq!(spi.read(0x50, Width::B1) & 1, 1);
@@ -3253,7 +2945,10 @@ mod tests {
         spi.write(0x48, Width::B1, 6);
         spi.write(0x4b, Width::B1, 0);
         spi.write(0x47, Width::B1, 1 << 7);
-        assert_eq!(&backing.borrow()[0x0048_5000..0x0048_5002], &[0x41, 0x50]);
+        assert_eq!(
+            [read_byte(0x0048_5000), read_byte(0x0048_5001)],
+            [0x41, 0x50]
+        );
 
         spi.write(0x45, Width::B1, 0x03);
         spi.write(0x80, Width::B1, 0x00);
@@ -3555,13 +3250,16 @@ mod tests {
 
     #[test]
     fn fch_spi_enforces_wren_restricted_cmd_rom_armor_and_ab_slot_bounds() {
-        let backing = Rc::new(RefCell::new(vec![0xffu8; 16 * 1024 * 1024]));
-        let mut spi = FchSpi::with_options(
-            Rc::clone(&backing),
-            0,
-            false,
-            vec![("active_slot_A".into(), 0x10_0000..0x20_0000)],
-        );
+        let backing = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
+        let mut cfg = AmdSpi100Config::phoenix();
+        cfg.cycle_delay_ns = 0;
+        cfg.protected_ranges = vec![("active_slot_A".into(), 0x10_0000..0x20_0000)];
+        let mut spi = AmdSpi100Controller::new(cfg, backing.clone(), Clock::new());
+        let read_byte = |off: u32| {
+            let mut b = [0u8; 1];
+            backing.read_raw(off, &mut b);
+            b[0]
+        };
 
         // 1. Page Program without WREN must be rejected and set ILLEGAL_ACCESS (bit 21).
         spi.write(0x45, Width::B1, 0x02);
@@ -3571,7 +3269,7 @@ mod tests {
         spi.write(0x83, Width::B1, 0x42);
         spi.write(0x48, Width::B1, 4);
         spi.write(0x47, Width::B1, 0x80);
-        assert_eq!(backing.borrow()[0x1000], 0xff);
+        assert_eq!(read_byte(0x1000), 0xff);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
         // W1C clears ILLEGAL_ACCESS.
         spi.write(0x02, Width::B1, 1 << 5);
@@ -3588,7 +3286,7 @@ mod tests {
         spi.write(0x83, Width::B1, 0xaa);
         spi.write(0x48, Width::B1, 4);
         spi.write(0x47, Width::B1, 0x80);
-        assert_eq!(backing.borrow()[0x10_0000], 0xff);
+        assert_eq!(read_byte(0x10_0000), 0xff);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
         spi.write(0x02, Width::B1, 1 << 5);
 
@@ -3603,7 +3301,7 @@ mod tests {
         spi.write(0x83, Width::B1, 0x55);
         spi.write(0x48, Width::B1, 4);
         spi.write(0x47, Width::B1, 0x80);
-        assert_eq!(backing.borrow()[0x30_0000], 0x55);
+        assert_eq!(read_byte(0x30_0000), 0x55);
 
         // 4. SPI_RestrictedCmd (0x04) blocks matching opcode (0x20 = 4K erase).
         spi.write(0x04, Width::B1, 0x20);
@@ -3616,7 +3314,7 @@ mod tests {
         spi.write(0x82, Width::B1, 0x00);
         spi.write(0x48, Width::B1, 3);
         spi.write(0x47, Width::B1, 0x80);
-        assert_eq!(backing.borrow()[0x30_0000], 0x55);
+        assert_eq!(read_byte(0x30_0000), 0x55);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
         spi.write(0x02, Width::B1, 1 << 5);
 
@@ -3632,7 +3330,7 @@ mod tests {
         spi.write(0x83, Width::B1, 0x77);
         spi.write(0x48, Width::B1, 4);
         spi.write(0x47, Width::B1, 0x80);
-        assert_eq!(backing.borrow()[0x30_0001], 0xff);
+        assert_eq!(read_byte(0x30_0001), 0xff);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
     }
 

@@ -5,9 +5,9 @@
 //! written values in a backing map so firmware read-modify-write sequences
 //! behave consistently.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+
+use femu_spi::NorFlash;
 
 /// AMD Zen SoC generation, selecting SMU/PSP/MPIO mailbox SMN addresses,
 /// CPUID identity, and EFS generation words.
@@ -331,7 +331,7 @@ pub struct Smn {
     soc: AmdSoc,
     regs: BTreeMap<u32, u32>,
     /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
-    flash: Rc<RefCell<Vec<u8>>>,
+    flash: NorFlash,
     /// PSP C2P mailbox command/status register.
     pub psp_cmd: u32,
     pub psp_buf_lo: u32,
@@ -366,15 +366,15 @@ pub struct Smn {
 }
 
 impl Smn {
-    pub fn new(flash: Rc<RefCell<Vec<u8>>>) -> Self {
+    pub fn new(flash: NorFlash) -> Self {
         Self::with_soc(flash, 1, AmdSoc::Phoenix)
     }
 
-    pub fn with_cores(flash: Rc<RefCell<Vec<u8>>>, cores: usize) -> Self {
+    pub fn with_cores(flash: NorFlash, cores: usize) -> Self {
         Self::with_soc(flash, cores, AmdSoc::Phoenix)
     }
 
-    pub fn with_soc(flash: Rc<RefCell<Vec<u8>>>, cores: usize, soc: AmdSoc) -> Self {
+    pub fn with_soc(flash: NorFlash, cores: usize, soc: AmdSoc) -> Self {
         let mut regs = BTreeMap::new();
         // MP0_C2PMSG_37 / PSP feature flags: report normal boot (not recovery).
         regs.insert(0x0381_0594, 0);
@@ -539,7 +539,10 @@ impl Smn {
 
 impl Default for Smn {
     fn default() -> Self {
-        Self::new(Rc::new(RefCell::new(Vec::new())))
+        Self::new(NorFlash::from_bytes(
+            Vec::new(),
+            femu_spi::NorFlashConfig::w25q128jv(),
+        ))
     }
 }
 
@@ -548,11 +551,13 @@ impl Smn {
         let aligned = addr & !3;
         // 64 MiB SMN SPI ROM window (0x4400_0000..0x4800_0000), wrapping at flash size.
         if (0x4400_0000..0x4800_0000).contains(&aligned) {
-            let flash = self.flash.borrow();
-            if !flash.is_empty() {
-                let off = ((aligned - 0x4400_0000) as usize) % flash.len();
-                if off + 4 <= flash.len() {
-                    return u32::from_le_bytes(flash[off..off + 4].try_into().unwrap());
+            let len = self.flash.len();
+            if len != 0 {
+                let off = ((aligned - 0x4400_0000) as usize) % len;
+                if off + 4 <= len {
+                    let mut buf = [0u8; 4];
+                    self.flash.read_raw(off as u32, &mut buf);
+                    return u32::from_le_bytes(buf);
                 }
                 return 0xffff_ffff;
             }
@@ -927,7 +932,8 @@ mod tests {
             (AmdSoc::Genoa, 0x3008_1018),
             (AmdSoc::Turin, 0x203c_0020),
         ] {
-            let mut smn = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 2, soc);
+            let empty = NorFlash::from_bytes(Vec::new(), femu_spi::NorFlashConfig::w25q128jv());
+            let mut smn = Smn::with_soc(empty, 2, soc);
             smn.write(SMU_THREAD_ENABLE, 3);
             assert_eq!(smn.take_released_cores(), 0);
             assert_eq!(smn.read(addr), 1);
@@ -940,8 +946,9 @@ mod tests {
 
     #[test]
     fn siena_and_turin_mailboxes_use_generation_specific_addresses() {
+        let empty = NorFlash::from_bytes(Vec::new(), femu_spi::NorFlashConfig::w25q128jv());
         // Siena: SMU RS (0x03b1_0530/057c/09c4) with ID limit 0x51.
-        let mut siena = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 1, AmdSoc::Siena);
+        let mut siena = Smn::with_soc(empty.clone(), 1, AmdSoc::Siena);
         siena.write(MP1_C2P_RESP_RS, 0);
         siena.write(MP1_C2P_ARG_BASE_SERVER, 0x10);
         siena.write(MP1_C2P_MSG_RS, 0x01);
@@ -952,7 +959,7 @@ mod tests {
         assert_eq!(siena.read(MP1_C2P_RESP_RS), SMU_RESP_UNKNOWN_CMD);
 
         // Turin: SMU BRH (0x03b1_0930/097c/09c4), PSP BRH (0x0381_0970), MPIO doorbell (0x0c91_0954).
-        let mut turin = Smn::with_soc(Rc::new(RefCell::new(Vec::new())), 1, AmdSoc::Turin);
+        let mut turin = Smn::with_soc(empty, 1, AmdSoc::Turin);
         turin.write(MP1_C2P_RESP_BRH, 0);
         turin.write(MP1_C2P_MSG_BRH, 0x02);
         assert_eq!(turin.read(MP1_C2P_RESP_BRH), SMU_RESP_OK);

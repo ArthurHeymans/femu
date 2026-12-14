@@ -982,6 +982,13 @@ impl IntelSpiController {
         self.state.borrow_mut().poll_pending();
     }
 
+    /// Resets controller registers while preserving the backing [`NorFlash`].
+    pub fn reset_registers(&self) {
+        let mut s = self.state.borrow_mut();
+        let fresh = IntelSpiState::new(s.config.clone(), s.flash.clone(), s.clock.clone());
+        *s = fresh;
+    }
+
     pub fn next_event_ns(&self) -> Option<u64> {
         self.state
             .borrow()

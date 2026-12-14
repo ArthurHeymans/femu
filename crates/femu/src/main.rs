@@ -351,13 +351,22 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 },
                 |machine| {
                     let cs = &mut machine.system.chipset;
-                    let illegal_spi = cs.spi_illegal_accesses();
-                    if illegal_spi != 0 || cs.spi_write_protected() {
+                    let spi_stats = cs.spi.stats();
+                    if spi_stats.commands != 0 || cs.spi.is_write_protected() {
                         eprintln!(
-                            "spi: {} illegal accesses, locked={}",
-                            illegal_spi,
-                            cs.spi_write_protected()
+                            "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, rom_page={}, locked={})",
+                            spi_stats.commands,
+                            spi_stats.reads,
+                            spi_stats.programs,
+                            spi_stats.erases_4k,
+                            spi_stats.erases_64k,
+                            spi_stats.illegal_accesses,
+                            cs.spi.rom_page(),
+                            cs.spi.is_write_protected(),
                         );
+                    }
+                    for v in cs.spi.take_violations() {
+                        eprintln!("spi100 violation: {v}");
                     }
                     let nic_bdf = cs.nic_bridge();
                     if let Some(nic) = &mut cs.nic {
