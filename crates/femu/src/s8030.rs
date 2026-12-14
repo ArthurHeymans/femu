@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 
+use femu_amd::fabric::SocketCount;
 use femu_amd::phoenix::CoreCount;
 use femu_amd::psp_boot::{self, Sp3Gen};
 use femu_amd::sp3::{Sp3, Sp3Config};
@@ -14,6 +15,7 @@ use femu_net::{
 
 pub struct S8030Options {
     pub generation: Sp3Gen,
+    pub sockets: SocketCount,
     pub cores: CoreCount,
     pub spi_locked: bool,
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
@@ -42,7 +44,8 @@ pub fn chipset(
         opts.cores.get(),
     );
 
-    let cfg = Sp3Config::s8030(opts.generation, opts.cores);
+    let mut cfg = Sp3Config::s8030(opts.generation, opts.cores);
+    cfg.sockets = opts.sockets;
     let mut sp3 = Sp3::new(flash, boot, clock, console, cfg);
     if opts.spi_locked {
         sp3.spi.set_write_protected(true);

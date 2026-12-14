@@ -7,6 +7,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use femu_amd::bmc::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
+use femu_amd::fabric::SocketCount;
 use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
@@ -17,6 +18,7 @@ use femu_pci::Bdf;
 #[derive(Debug, Clone)]
 pub struct Sp5BoardOptions {
     pub soc: AmdSoc,
+    pub sockets: SocketCount,
     pub cores: CoreCount,
     pub slot: Option<PspBootSlot>,
     pub spi_lock: bool,
@@ -65,7 +67,7 @@ fn build_sp5_chipset(
         PhoenixConfig {
             nvme_bridge: Bdf::new(0, 0x02, 5),
             cores: opts.cores,
-            sockets: femu_amd::fabric::SocketCount::One,
+            sockets: opts.sockets,
             soc: opts.soc,
             spi_lock: opts.spi_lock,
             spi_protected_ranges: opts.spi_protected_ranges,

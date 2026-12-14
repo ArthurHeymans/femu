@@ -409,6 +409,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             &console_writer,
                             sp5::Sp5BoardOptions {
                                 soc: AmdSoc::Siena,
+                                sockets: femu_amd::fabric::SocketCount::One,
                                 cores: phoenix_cores,
                                 slot: options.boot_slot,
                                 spi_lock: options.spi_lock,
@@ -421,6 +422,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             &console_writer,
                             sp5::Sp5BoardOptions {
                                 soc: soc_kind,
+                                sockets: options.sockets,
                                 cores: phoenix_cores,
                                 slot: options.boot_slot,
                                 spi_lock: options.spi_lock,
@@ -476,7 +478,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     )?;
                     Ok((
                         chipset,
-                        femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
+                        femu_amd::phoenix::cpu_model_for_sockets(
+                            soc_kind,
+                            options.sockets,
+                            phoenix_cores,
+                        ),
                     ))
                 },
                 |machine| {
@@ -543,6 +549,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             let mj11_cores = CoreCount::new(options.cores).expect("validated by cli");
             let mj11_opts = mj11::Mj11Options {
                 cores: mj11_cores,
+                sockets: options.sockets,
                 slot: options.boot_slot,
                 spi_locked: options.spi_lock,
                 spi_protected_ranges: options.spi_protect.clone(),
@@ -566,7 +573,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     )?;
                     Ok((
                         chipset,
-                        femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores),
+                        if options.sockets == femu_amd::fabric::SocketCount::Two {
+                            femu_amd::zeppelin::naples_with_sockets(options.sockets, mj11_cores)
+                        } else {
+                            femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores)
+                        },
                     ))
                 },
                 |machine| {
@@ -623,6 +634,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 .transpose()?;
             let s8030_opts = s8030::S8030Options {
                 generation,
+                sockets: options.sockets,
                 cores: s8030_cores,
                 spi_locked: options.spi_lock,
                 spi_protected_ranges: options.spi_protect.clone(),
@@ -648,10 +660,10 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         chipset,
                         match generation {
                             femu_amd::psp_boot::Sp3Gen::Rome => {
-                                femu_amd::sp3::epyc_7502p(s8030_cores)
+                                femu_amd::sp3::epyc_7502p_with_sockets(options.sockets, s8030_cores)
                             }
                             femu_amd::psp_boot::Sp3Gen::Milan => {
-                                femu_amd::sp3::epyc_7543p(s8030_cores)
+                                femu_amd::sp3::epyc_7543p_with_sockets(options.sockets, s8030_cores)
                             }
                         },
                     ))
@@ -719,6 +731,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         clock.clone(),
                         options.console.writer(),
                         &md25_cg0::Md25Cg0Options {
+                            sockets: options.sockets,
                             cores: options.cores,
                             slot: options.boot_slot,
                             spi_locked: options.spi_lock,
@@ -742,7 +755,10 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         usb_disk.as_deref(),
                         !options.keys.is_empty(),
                     )?;
-                    Ok((chipset, femu_amd::venice::venice_cpu(options.cores)))
+                    Ok((
+                        chipset,
+                        femu_amd::venice::venice_cpu_with_sockets(options.sockets, options.cores),
+                    ))
                 },
                 |machine| {
                     let cs = &mut machine.system.chipset;
