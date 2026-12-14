@@ -20,6 +20,8 @@ pub struct VeniceApobConfig {
     pub actual_nps: u8,
     pub asp_auth_mode: u8,
     pub cs_bitmap: u64,
+    pub sub_program: u8,
+    pub board_mask: u16,
 }
 
 impl Default for VeniceApobConfig {
@@ -34,6 +36,8 @@ impl Default for VeniceApobConfig {
             actual_nps: 1,
             asp_auth_mode: 0,
             cs_bitmap: 0x0000_00ff,
+            sub_program: 0,
+            board_mask: 0,
         }
     }
 }
@@ -73,7 +77,7 @@ impl SectionBuilder {
 /// Builds a valid APOB V2 container for Venice SP7.
 ///
 /// Section layout:
-/// - Section 0: common entries (instance 0: `9/9`, `9/0x13`, `0xC/0x22`, `1/0x10`, `8/8`, `7/1`)
+/// - Section 0: common entries (instance 0: `9/9`, `9/0x13`, `0xC/0x22`, `1/0x10`, `8/8`, `7/1`, `7/3`)
 /// - Sections `1..=(sockets * dies_per_socket)`: per-die entries (`3/3`, `1/0x84`, `10/0x78`)
 ///   indexed by `k = socket * dies_per_socket + die + 1`.
 pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec<u8> {
@@ -136,6 +140,15 @@ pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec
 
     // Group 7 / Type 1 (General config).
     common.push_entry(7, 1, 0, &[0u8; 0x200]);
+
+    // Group 7 / Type 3 (General config / boot info: SubProgram at +0x4d, BoardMask at +0x4e,
+    // MemoryContextRestore at +0x4c, DramSurvivesWarmReset at +0x50 from entry start).
+    {
+        let mut payload = vec![0u8; 0x200];
+        payload[0x0d] = cfg.sub_program;
+        payload[0x0e..0x10].copy_from_slice(&cfg.board_mask.to_le_bytes());
+        common.push_entry(7, 3, 0, &payload);
+    }
 
     sections.push(common.finish());
 
@@ -210,4 +223,108 @@ pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec
     let total_size = out.len() as u32;
     out[0x10..0x14].copy_from_slice(&total_size.to_le_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apob::HoleType;
+
+    fn read_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    fn read_u16(buf: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes(buf[off..off + 2].try_into().unwrap())
+    }
+
+    fn find_entry(
+        apob: &[u8],
+        section_idx: usize,
+        group: u32,
+        kind: u32,
+        instance: u32,
+    ) -> Option<&[u8]> {
+        let sec_count = read_u32(apob, 0x08) as usize;
+        assert!(section_idx < sec_count);
+        let sec_off = read_u32(apob, SECTION_OFFSETS_AT + section_idx * 4) as usize;
+        let sec_len = read_u32(apob, sec_off) as usize;
+        let sec = &apob[sec_off..sec_off + sec_len];
+        let mut cur = SECTION_HEADER_SIZE;
+        while cur + ENTRY_HEADER_SIZE <= sec.len() {
+            let g = read_u32(sec, cur);
+            let k = read_u32(sec, cur + 4);
+            let inst = read_u32(sec, cur + 8);
+            let stride = read_u32(sec, cur + 12) as usize;
+            assert!(stride >= ENTRY_HEADER_SIZE && cur + stride <= sec.len());
+            if g == group && k == kind && inst == instance {
+                return Some(&sec[cur..cur + stride]);
+            }
+            cur += stride;
+        }
+        None
+    }
+
+    #[test]
+    fn includes_general_boot_info_7_3_with_subprogram_and_board_mask() {
+        let cfg = VeniceApobConfig {
+            sub_program: 2,
+            board_mask: 0x1234,
+            ..Default::default()
+        };
+        let holes = [MemoryHole {
+            base: 0x8000_0000,
+            size: 0x8000_0000,
+            kind: HoleType::Mmio,
+        }];
+        let apob = build_venice_apob_v2(&cfg, &holes);
+
+        assert_eq!(&apob[0..4], b"APOB");
+        assert_eq!(read_u32(&apob, 0x04), APOB_V2_MAJOR);
+        assert_eq!(read_u32(&apob, 0x08), 3); // common + 2 dies
+        assert_eq!(read_u32(&apob, 0x10) as usize, apob.len());
+
+        let entry = find_entry(&apob, 0, 7, 3, 0).expect("APOB 7/3 instance 0 must be present");
+        assert!(entry.len() >= 0x54);
+        assert_eq!(entry[0x4c], 0, "MemoryContextRestore defaults to 0");
+        assert_eq!(entry[0x4d], 2, "SubProgram at entry +0x4d");
+        assert_eq!(read_u16(entry, 0x4e), 0x1234, "BoardMask at entry +0x4e");
+        assert_eq!(entry[0x50], 0, "DramSurvivesWarmReset defaults to 0");
+    }
+
+    #[test]
+    fn default_config_emits_required_common_and_per_die_entries() {
+        let cfg = VeniceApobConfig::default();
+        let holes = [MemoryHole {
+            base: 0x8000_0000,
+            size: 0x8000_0000,
+            kind: HoleType::Mmio,
+        }];
+        let apob = build_venice_apob_v2(&cfg, &holes);
+
+        for (group, kind) in [
+            (9, 9),
+            (9, 0x13),
+            (0x0c, 0x22),
+            (1, 0x10),
+            (8, 8),
+            (7, 1),
+            (7, 3),
+        ] {
+            assert!(
+                find_entry(&apob, 0, group, kind, 0).is_some(),
+                "missing common entry {group:#x}/{kind:#x}"
+            );
+        }
+        for die in 0..cfg.dies_per_socket {
+            let sec_idx = 1 + usize::from(die);
+            let inst = u32::from(die);
+            for (group, kind) in [(3, 3), (1, 0x84), (10, 0x78)] {
+                assert!(
+                    find_entry(&apob, sec_idx, group, kind, inst).is_some(),
+                    "missing per-die entry {group:#x}/{kind:#x} inst {inst:#x}"
+                );
+            }
+        }
+    }
 }
