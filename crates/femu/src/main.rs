@@ -60,6 +60,34 @@ fn read_spds(entries: &[(u8, std::path::PathBuf)]) -> Result<Vec<SpdEntry>, Box<
     Ok(spds)
 }
 
+fn attach_usb_devices(
+    bus: &femu_usb::SharedBus,
+    usb_disk: Option<&[u8]>,
+    attach_kbd: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut b = bus.borrow_mut();
+    if let Some(data) = usb_disk {
+        b.attach(
+            &femu_usb::PortPath(vec![1]),
+            Box::new(femu_usb::MassStorage::new(
+                femu_usb::UsbSpeed::High,
+                data.to_vec(),
+            )),
+        )
+        .map_err(|e| format!("usb-disk attach: {e}"))?;
+    }
+    if attach_kbd {
+        b.attach(
+            &femu_usb::PortPath(vec![2]),
+            Box::new(femu_usb::HidKeyboard::new(
+                femu_usb::KeyboardProfile::default(),
+            )),
+        )
+        .map_err(|e| format!("usb-kbd attach: {e}"))?;
+    }
+    Ok(())
+}
+
 fn run_machine<C>(
     mut chipset: C,
     spds: Vec<(u8, Vec<u8>)>,
@@ -101,6 +129,19 @@ where
             .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
         chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
     }
+    let usb_bus = chipset
+        .pci_endpoints
+        .get(&Bdf::new(0, 0x1d, 7))
+        .and_then(|ep| ep.as_any().downcast_ref::<femu_usb::EhciController>())
+        .map(|ehci| ehci.bus.clone());
+    if let Some(ref bus) = usb_bus {
+        let usb_disk = options
+            .usb_disk
+            .as_deref()
+            .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+            .transpose()?;
+        attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
+    }
     let mut machine = Machine::new(chipset, cpu, clock, trace);
     if let Some(path) = &options.kernel {
         let bzimage = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -121,7 +162,14 @@ where
     let mut next_key = 0;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |machine| {
         while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
-            machine.system.chipset.i8042.push_scancode(keys[next_key].1);
+            let scancode = keys[next_key].1;
+            machine.system.chipset.i8042.push_scancode(scancode);
+            if let Some(ref bus) = usb_bus
+                && let Some(usage) = femu_usb::ps2_set1_to_hid_usage(scancode)
+            {
+                bus.borrow_mut()
+                    .inject_key(&femu_usb::PortPath(vec![2]), 0, usage);
+            }
             next_key += 1;
         }
         false
@@ -289,6 +337,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 .as_deref()
                 .map(|p| read_pxe_file(p, "bootx64.efi"))
                 .transpose()?;
+            let usb_disk = options
+                .usb_disk
+                .as_deref()
+                .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+                .transpose()?;
             runner::rebooting(
                 options,
                 flash,
@@ -365,6 +418,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     for (addr, data) in &spds {
                         chipset.smbus.bus.attach(*addr, Eeprom::new(data.clone()));
                     }
+                    attach_usb_devices(
+                        &chipset.xhci.bus,
+                        usb_disk.as_deref(),
+                        !options.keys.is_empty(),
+                    )?;
                     Ok((
                         chipset,
                         femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
@@ -588,6 +646,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 .as_deref()
                 .map(|p| read_pxe_file(p, "boot.efi"))
                 .transpose()?;
+            let usb_disk = options
+                .usb_disk
+                .as_deref()
+                .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+                .transpose()?;
             let mailbox_log_path = options.mailbox_log.clone();
             runner::rebooting(
                 options,
@@ -617,6 +680,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     for (addr, data) in &spds {
                         chipset.smbus.bus.attach(*addr, Eeprom::new(data.clone()));
                     }
+                    attach_usb_devices(
+                        &chipset.xhci.bus,
+                        usb_disk.as_deref(),
+                        !options.keys.is_empty(),
+                    )?;
                     Ok((chipset, femu_amd::venice::venice_cpu(options.cores)))
                 },
                 |machine| {

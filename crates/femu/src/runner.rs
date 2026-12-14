@@ -195,9 +195,10 @@ pub(super) trait Reboot: Chipset {
     fn cmos_image(&self) -> [u8; 256];
     fn disk_image(&self) -> Option<Vec<u8>>;
     fn flash_image(&self) -> Vec<u8>;
+    fn inject_usb_key(&mut self, _usage: u8) {}
 }
 macro_rules! reboot {
-    ($ty:ty) => {
+    ($ty:ty $(, $usb:ident)?) => {
         impl Reboot for $ty {
             fn pending(&self) -> bool {
                 self.reset_pending()
@@ -222,13 +223,21 @@ macro_rules! reboot {
             fn flash_image(&self) -> Vec<u8> {
                 self.flash_bytes()
             }
+            $(
+                fn inject_usb_key(&mut self, usage: u8) {
+                    self.$usb
+                        .bus
+                        .borrow_mut()
+                        .inject_key(&femu_usb::PortPath(vec![2]), 0, usage);
+                }
+            )?
         }
     };
 }
-reboot!(femu_amd::phoenix::Phoenix);
+reboot!(femu_amd::phoenix::Phoenix, xhci);
 reboot!(femu_amd::zeppelin::Zeppelin);
 reboot!(femu_amd::sp3::Sp3);
-reboot!(femu_amd::venice::Venice);
+reboot!(femu_amd::venice::Venice, xhci);
 
 pub(super) fn rebooting<C: Reboot>(
     options: &Options,
@@ -252,7 +261,16 @@ pub(super) fn rebooting<C: Reboot>(
         let base = chipset.reset_base();
         let mut machine = Machine::new(chipset, cpu, clock, trace);
         machine.set_reset_cs_base(base);
+        let mut keys = options.keys.clone();
+        keys.sort_by_key(|&(when, _)| when);
+        let mut next_key = 0;
         let outcome = execute(&mut machine, options, remaining, |m| {
+            while next_key < keys.len() && m.system.instructions >= keys[next_key].0 {
+                if let Some(usage) = femu_usb::ps2_set1_to_hid_usage(keys[next_key].1) {
+                    m.system.chipset.inject_usb_key(usage);
+                }
+                next_key += 1;
+            }
             m.system.chipset.pending()
         })?;
         report(&mut machine);

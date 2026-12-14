@@ -213,6 +213,65 @@ pub enum KeyboardReportMode {
     NkroBitmap { id: u8 },
 }
 
+/// Translates a PS/2 set-1 make scancode (bit 7 clear) to a USB HID Keyboard
+/// Usage ID (Usage Page 0x07), returning `None` for break codes or unmapped keys.
+pub fn ps2_set1_to_hid_usage(scancode: u8) -> Option<u8> {
+    if scancode & 0x80 != 0 {
+        return None;
+    }
+    let usage = match scancode {
+        0x01 => 0x29,                          // Escape
+        0x02..=0x0a => scancode - 0x02 + 0x1e, // 1..=9
+        0x0b => 0x27,                          // 0
+        0x0c => 0x2d,                          // -
+        0x0d => 0x2e,                          // =
+        0x0e => 0x2a,                          // Backspace
+        0x0f => 0x2b,                          // Tab
+        0x10 => 0x14,                          // Q
+        0x11 => 0x1a,                          // W
+        0x12 => 0x08,                          // E
+        0x13 => 0x15,                          // R
+        0x14 => 0x17,                          // T
+        0x15 => 0x1c,                          // Y
+        0x16 => 0x18,                          // U
+        0x17 => 0x0c,                          // I
+        0x18 => 0x12,                          // O
+        0x19 => 0x13,                          // P
+        0x1a => 0x2f,                          // [
+        0x1b => 0x30,                          // ]
+        0x1c => 0x28,                          // Enter
+        0x1e => 0x04,                          // A
+        0x1f => 0x16,                          // S
+        0x20 => 0x07,                          // D
+        0x21 => 0x09,                          // F
+        0x22 => 0x0a,                          // G
+        0x23 => 0x0b,                          // H
+        0x24 => 0x0d,                          // J
+        0x25 => 0x0e,                          // K
+        0x26 => 0x0f,                          // L
+        0x27 => 0x33,                          // ;
+        0x28 => 0x34,                          // '
+        0x29 => 0x35,                          // `
+        0x2b => 0x31,                          // \
+        0x2c => 0x1d,                          // Z
+        0x2d => 0x1b,                          // X
+        0x2e => 0x06,                          // C
+        0x2f => 0x19,                          // V
+        0x30 => 0x05,                          // B
+        0x31 => 0x11,                          // N
+        0x32 => 0x10,                          // M
+        0x33 => 0x36,                          // ,
+        0x34 => 0x37,                          // .
+        0x35 => 0x38,                          // /
+        0x39 => 0x2c,                          // Space
+        0x3b..=0x44 => scancode - 0x3b + 0x3a, // F1..=F10
+        0x57 => 0x44,                          // F11
+        0x58 => 0x45,                          // F12
+        _ => return None,
+    };
+    Some(usage)
+}
+
 /// Configuration options for [`HidKeyboard`].
 #[derive(Debug, Clone, Copy)]
 pub struct KeyboardProfile {

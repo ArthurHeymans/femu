@@ -43,6 +43,7 @@ options:
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
                            port 0 on X220, NVMe on AMD boards); writes stay in memory
   --save-disk <file>       save the (possibly modified) disk image after the run
+  --usb-disk <file>        attach a raw USB mass-storage image on port 1 (X60/Phoenix/SP5/Venice)
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
   --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
@@ -105,6 +106,7 @@ pub struct BoardCaps {
     pub tpm: bool,
     pub mailbox_log: bool,
     pub x60_options: bool,
+    pub usb_host: bool,
 }
 
 impl Board {
@@ -127,6 +129,7 @@ impl Board {
                 tpm: false,
                 mailbox_log: false,
                 x60_options: true,
+                usb_host: true,
             },
             Self::X61 => BoardCaps {
                 name: "x61",
@@ -145,6 +148,7 @@ impl Board {
                 tpm: false,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: false,
             },
             Self::X220 => BoardCaps {
                 name: "x220",
@@ -163,6 +167,7 @@ impl Board {
                 tpm: false,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: false,
             },
             Self::K11 => BoardCaps {
                 name: "k11",
@@ -181,6 +186,7 @@ impl Board {
                 tpm: true,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: true,
             },
             Self::Fw16 => BoardCaps {
                 name: "fw16",
@@ -199,6 +205,7 @@ impl Board {
                 tpm: true,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: true,
             },
             Self::Mj11 => BoardCaps {
                 name: "mj11",
@@ -217,6 +224,7 @@ impl Board {
                 tpm: false,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: false,
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
@@ -235,6 +243,7 @@ impl Board {
                 tpm: false,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: false,
             },
             Self::S8030Milan => BoardCaps {
                 name: "s8030-milan",
@@ -253,6 +262,7 @@ impl Board {
                 tpm: false,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: false,
             },
             Self::Md25Cg0 => BoardCaps {
                 name: "md25-cg0",
@@ -271,6 +281,7 @@ impl Board {
                 tpm: true,
                 mailbox_log: true,
                 x60_options: false,
+                usb_host: true,
             },
             Self::S8040 => BoardCaps {
                 name: "s8040",
@@ -289,6 +300,7 @@ impl Board {
                 tpm: true,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: true,
             },
             Self::S4056Genoa => BoardCaps {
                 name: "s4056-genoa",
@@ -307,6 +319,7 @@ impl Board {
                 tpm: true,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: true,
             },
             Self::S4056Turin => BoardCaps {
                 name: "s4056-turin",
@@ -325,6 +338,7 @@ impl Board {
                 tpm: true,
                 mailbox_log: false,
                 x60_options: false,
+                usb_host: true,
             },
         }
     }
@@ -362,6 +376,8 @@ pub struct Options {
     pub disk: Option<PathBuf>,
     /// Optional path to save the disk image after the run.
     pub save_disk: Option<PathBuf>,
+    /// Optional raw USB mass-storage image attached to root port 1.
+    pub usb_disk: Option<PathBuf>,
     /// Optional 256-byte CMOS NVRAM image.
     pub cmos: Option<PathBuf>,
     /// Optional path to save the 256-byte CMOS NVRAM image after the run.
@@ -506,6 +522,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut spd = Vec::new();
     let mut disk = None;
     let mut save_disk = None;
+    let mut usb_disk = None;
     let mut cmos = None;
     let mut save_cmos = None;
     let mut dumps = Vec::new();
@@ -611,6 +628,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--spd" => spd.push(parse_spd(&value()?)?),
             "--disk" => disk = Some(PathBuf::from(value()?)),
             "--save-disk" => save_disk = Some(PathBuf::from(value()?)),
+            "--usb-disk" => usb_disk = Some(PathBuf::from(value()?)),
             "--cmos" => cmos = Some(PathBuf::from(value()?)),
             "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
             "--dump" => dumps.push(parse_dump(&value()?)?),
@@ -679,6 +697,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         spd,
         disk,
         save_disk,
+        usb_disk,
         cmos,
         save_cmos,
         dumps,
@@ -711,8 +730,11 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
             "options --kernel/--initrd are not supported on {name}"
         ));
     }
-    if !options.keys.is_empty() && !caps.ps2_keys {
+    if !options.keys.is_empty() && !caps.ps2_keys && !caps.usb_host {
         return Err(format!("option --key is not supported on {name}"));
+    }
+    if options.usb_disk.is_some() && !caps.usb_host {
+        return Err(format!("option --usb-disk is not supported on {name}"));
     }
     if options.routes && !caps.routes {
         return Err(format!("option --routes is not supported on {name}"));
@@ -886,7 +908,14 @@ mod tests {
             parse_err(&["--machine", "s8030-rome", "--kernel", "bzImage"]).contains("--kernel")
         );
         assert!(
-            parse_err(&["--machine", "md25-cg0", "--key", "0x1c@10", "rom.bin"]).contains("--key")
+            parse_err(&["--machine", "s8030-rome", "--key", "0x1c@10", "rom.bin"])
+                .contains("--key")
+        );
+        assert!(
+            parse_ok(&["--machine", "md25-cg0", "--key", "0x1c@10", "rom.bin"])
+                .keys
+                .len()
+                == 1
         );
         assert!(
             parse_err(&["--machine", "s8030-milan", "--routes", "rom.bin"]).contains("--routes")
@@ -894,6 +923,18 @@ mod tests {
         assert!(
             parse_err(&["--machine", "s8030-rome", "--spd", "0x50=a.bin", "rom.bin"])
                 .contains("--spd")
+        );
+        assert!(
+            parse_err(&["--machine", "x220", "--usb-disk", "usb.img", "rom.bin"])
+                .contains("--usb-disk")
+        );
+        assert_eq!(
+            parse_ok(&["--machine", "x60", "--usb-disk", "usb.img", "rom.bin"]).usb_disk,
+            Some(PathBuf::from("usb.img"))
+        );
+        assert_eq!(
+            parse_ok(&["--machine", "s8040", "--usb-disk", "usb.img", "rom.bin"]).usb_disk,
+            Some(PathBuf::from("usb.img"))
         );
 
         // --spi-protect is allowed on SP5/SP6 boards
