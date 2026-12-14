@@ -42,6 +42,7 @@ options:
                            example 0x50=dimm.bin; without one the slots are empty
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
                            port 0 on X220, NVMe on AMD boards); writes stay in memory
+  --save-disk <file>       save the (possibly modified) disk image after the run
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
   --dump <addr>+<len>=<file>  save guest memory to a file after the run (repeatable)
@@ -359,6 +360,8 @@ pub struct Options {
     pub spd: Vec<(u8, PathBuf)>,
     /// Optional raw disk image attached as primary ATA master / AHCI / NVMe.
     pub disk: Option<PathBuf>,
+    /// Optional path to save the disk image after the run.
+    pub save_disk: Option<PathBuf>,
     /// Optional 256-byte CMOS NVRAM image.
     pub cmos: Option<PathBuf>,
     /// Optional path to save the 256-byte CMOS NVRAM image after the run.
@@ -502,6 +505,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
+    let mut save_disk = None;
     let mut cmos = None;
     let mut save_cmos = None;
     let mut dumps = Vec::new();
@@ -606,6 +610,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
             "--disk" => disk = Some(PathBuf::from(value()?)),
+            "--save-disk" => save_disk = Some(PathBuf::from(value()?)),
             "--cmos" => cmos = Some(PathBuf::from(value()?)),
             "--save-cmos" => save_cmos = Some(PathBuf::from(value()?)),
             "--dump" => dumps.push(parse_dump(&value()?)?),
@@ -673,6 +678,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         routes,
         spd,
         disk,
+        save_disk,
         cmos,
         save_cmos,
         dumps,
@@ -750,6 +756,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if (options.x60_ahci || options.x60_tpm || options.x60_preamble.is_some()) && !caps.x60_options
     {
         return Err("X60 options require --machine x60".into());
+    }
+    if options.save_disk.is_some() && options.disk.is_none() {
+        return Err("option --save-disk requires --disk".into());
     }
     Ok(())
 }
@@ -906,6 +915,13 @@ mod tests {
             parse_ok(&["--machine", "s8040", "--pxe", "boot.efi", "rom.bin"])
                 .pxe
                 .is_some()
+        );
+
+        // --save-disk requires --disk
+        assert!(parse_err(&["--save-disk", "out.img", "rom.bin"]).contains("--save-disk"));
+        assert_eq!(
+            parse_ok(&["--disk", "in.img", "--save-disk", "out.img", "rom.bin"]).save_disk,
+            Some(PathBuf::from("out.img"))
         );
     }
 }

@@ -43,3 +43,6 @@ grep -q '^missing uart+' "$tmp/log"
 run --expect-serial OK --save-flash "$tmp/saved.rom" --save-cmos "$tmp/saved.cmos"
 cmp -s "$tmp/boot.rom" "$tmp/saved.rom"
 [ "$(wc -c <"$tmp/saved.cmos")" -eq 256 ]
+dd if=/dev/zero of="$tmp/disk.img" bs=512 count=2 status=none
+run --expect-serial OK --disk "$tmp/disk.img" --save-disk "$tmp/saved.img"
+cmp -s "$tmp/disk.img" "$tmp/saved.img"

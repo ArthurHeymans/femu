@@ -134,6 +134,27 @@ where
         std::fs::write(path, machine.system.chipset.cmos.dump())
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    if let Some(path) = &options.save_disk {
+        let sata_bdf = Bdf::new(0, 0x1f, 2);
+        let disk_bytes = machine
+            .system
+            .chipset
+            .pci_endpoints
+            .get(&sata_bdf)
+            .and_then(|ep| ep.as_any().downcast_ref::<femu_ahci::AhciController>())
+            .and_then(|ahci| ahci.port_disk_bytes(0))
+            .or_else(|| {
+                machine
+                    .system
+                    .chipset
+                    .ata_primary
+                    .drive(0)
+                    .map(AtaDrive::data)
+            });
+        if let Some(bytes) = disk_bytes {
+            std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
     let vga = machine.system.chipset.vga_text();
     if !vga.is_empty() {
         eprintln!("vga text:");

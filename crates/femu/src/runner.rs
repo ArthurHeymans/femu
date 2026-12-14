@@ -272,6 +272,11 @@ pub(super) fn rebooting<C: Reboot>(
         if let Some(path) = &options.save_cmos {
             std::fs::write(path, board.cmos_image())?;
         }
+        if let Some(path) = &options.save_disk
+            && let Some(bytes) = board.disk_image()
+        {
+            std::fs::write(path, bytes)?;
+        }
         if matches!(outcome, Outcome::Reset) && remaining == 0 {
             return Err("instruction budget exhausted at reset".into());
         }

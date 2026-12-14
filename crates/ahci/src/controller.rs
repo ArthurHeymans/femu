@@ -633,6 +633,14 @@ impl AhciController {
         }
     }
 
+    /// Returns the raw disk image bytes of a SATA disk attached to `port`, if any.
+    pub fn port_disk_bytes(&self, port: usize) -> Option<&[u8]> {
+        match self.ports.get(port)?.device.as_ref()? {
+            AhciDevice::Sata(disk) => Some(&disk.data),
+            AhciDevice::Atapi(_) => None,
+        }
+    }
+
     pub fn decoy_trap(&mut self, bar: usize) -> &mut DecoyBarTrap {
         &mut self.decoy_traps[bar]
     }
