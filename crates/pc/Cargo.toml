@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 femu-bus.workspace = true
+femu-core.workspace = true
 femu-i2c.workspace = true
 femu-pci.workspace = true
 femu-x86.workspace = true

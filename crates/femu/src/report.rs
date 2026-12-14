@@ -1,6 +1,6 @@
 //! Stable, sorted device-relative write sets. Never read a register to
 //! construct a snapshot: even a read can acknowledge a pending interrupt.
-use femu_pc::Trace;
+use femu_core::Trace;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,

@@ -11,6 +11,7 @@ repository.workspace = true
 femu-ahci.workspace = true
 femu-amd.workspace = true
 femu-bus.workspace = true
+femu-core.workspace = true
 femu-i40e.workspace = true
 femu-intel.workspace = true
 femu-net.workspace = true

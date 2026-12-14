@@ -1,8 +1,8 @@
 //! Execution policy is independent of board construction and diagnostics.
 use crate::cli::Options;
 use femu_bus::Clock;
-use femu_pc::{Chipset, CpuModel, Machine, Stop, Trace};
-use femu_x86::{Trap, seg};
+use femu_core::{Audit, Runnable, StopReason, Trace};
+use femu_pc::{Chipset, CpuModel, Machine};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -78,7 +78,7 @@ pub(super) enum Outcome {
     Reset,
     Serial,
     Write,
-    Stopped(Stop),
+    Stopped(StopReason),
 }
 impl Outcome {
     pub fn check(self, options: &Options, trace: &Trace) -> Result<(), Box<dyn Error>> {
@@ -92,27 +92,21 @@ impl Outcome {
                 options.console.expected.as_deref().unwrap()
             )
             .into()),
-            Self::Stopped(Stop::Halted) | Self::Limit => Ok(()),
+            Self::Stopped(StopReason::Halted) | Self::Limit => Ok(()),
             Self::Stopped(_) => Err("emulation stopped abnormally".into()),
         }
     }
 }
 
-pub(super) fn execute<C: Chipset>(
-    machine: &mut Machine<C>,
+pub(super) fn execute<M: Runnable>(
+    machine: &mut M,
     options: &Options,
     max_instructions: u64,
-    mut reset: impl FnMut(&mut Machine<C>) -> bool,
+    mut reset: impl FnMut(&mut M) -> bool,
 ) -> Result<Outcome, Box<dyn Error>> {
     let mut recent = VecDeque::with_capacity(64);
     let stop = loop {
-        if machine
-            .system
-            .trace
-            .audit
-            .as_ref()
-            .is_some_and(femu_pc::Audit::reached)
-        {
+        if machine.trace().audit.as_ref().is_some_and(Audit::reached) {
             break Outcome::Write;
         }
         if options.console.seen.get() {
@@ -121,35 +115,28 @@ pub(super) fn execute<C: Chipset>(
         if reset(machine) {
             break Outcome::Reset;
         }
-        if machine.system.instructions >= max_instructions {
+        if machine.instructions() >= max_instructions {
             break Outcome::Limit;
         }
-        let at = (machine.cpus[0].seg[seg::CS].selector, machine.cpus[0].ip);
+        let at = machine.pc();
         if recent.len() == recent.capacity() {
             recent.pop_front();
         }
         recent.push_back(at);
         if options.instructions {
             let text = machine.disassemble();
-            let note = format_args!("[{:04x}:{:08x}] {text}", at.0, at.1);
-            machine.system.trace.note(note)?;
+            let note = format_args!("[{at}] {text}");
+            machine.trace_mut().note(note)?;
         }
         if let Err(stop) = machine.step() {
             break Outcome::Stopped(stop);
         }
     };
-    machine.system.trace.flush()?;
-    if let Some(audit) = &mut machine.system.trace.audit {
-        machine.system.chipset.report_gaps(audit);
-    }
+    machine.trace_mut().flush()?;
+    machine.report_gaps();
     for (addr, len, path) in &options.dumps {
         let mut bytes = vec![0u8; *len];
-        let access = femu_pc::Access {
-            write: false,
-            fetch: false,
-            smm: false,
-        };
-        let got = machine.system.chipset.peek(*addr, access, &mut bytes);
+        let got = machine.peek_memory(*addr, &mut bytes);
         std::fs::write(path, &bytes[..got]).map_err(|e| format!("{}: {e}", path.display()))?;
     }
 
@@ -158,31 +145,26 @@ pub(super) fn execute<C: Chipset>(
         Outcome::Reset => "platform reset requested".into(),
         Outcome::Write => "write milestone reached".into(),
         Outcome::Serial => "serial milestone reached".into(),
-        Outcome::Stopped(Stop::Halted) => "processor halted with interrupts disabled".into(),
-        Outcome::Stopped(Stop::Trap(Trap::Fault(fault))) => format!("fault {fault:?}"),
-        Outcome::Stopped(Stop::Trap(Trap::Unimplemented(what))) => format!("unimplemented: {what}"),
-        Outcome::Stopped(Stop::FetchedUnmapped(addr)) => {
+        Outcome::Stopped(StopReason::Halted) => "processor halted with interrupts disabled".into(),
+        Outcome::Stopped(StopReason::Fault(fault)) => format!("fault {fault}"),
+        Outcome::Stopped(StopReason::Unimplemented(what)) => format!("unimplemented: {what}"),
+        Outcome::Stopped(StopReason::FetchedUnmapped(addr)) => {
             format!("executed unmapped memory at {addr:#010x}")
         }
-        Outcome::Stopped(Stop::Trace(error)) => {
+        Outcome::Stopped(StopReason::Trace(error)) => {
             return Err(io::Error::new(error.kind(), error.to_string()).into());
         }
     };
     eprintln!("stopped: {reason}");
     eprintln!(
         "{} instructions, {} logged accesses",
-        machine.system.instructions, machine.system.trace.events
+        machine.instructions(),
+        machine.trace().events
     );
-    let path: Vec<_> = recent
-        .iter()
-        .map(|(cs, ip)| format!("{cs:04x}:{ip:x}"))
-        .collect();
+    let path: Vec<_> = recent.iter().map(|pc| pc.short()).collect();
     eprintln!("last instructions: {}", path.join(" "));
     eprintln!("next: {}", machine.disassemble());
-    eprintln!("{}", machine.cpus[0]);
-    if machine.cpus.len() > 1 {
-        eprintln!("cpu1:\n{}", machine.cpus[1]);
-    }
+    machine.dump_state();
     Ok(stop)
 }
 

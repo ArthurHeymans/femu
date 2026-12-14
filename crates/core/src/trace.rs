@@ -1,7 +1,41 @@
 //! The access log: one line per access that reached a device or nothing.
 
-use std::fmt::Arguments;
+use std::fmt::{self, Arguments};
 use std::io::{self, BufWriter, Write};
+
+/// Program counter representation for trace formatting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pc {
+    /// Segmented x86 `cs:ip`.
+    Segmented(u16, u64),
+    /// Flat address (ARM, RISC-V, etc.).
+    Flat(u64),
+}
+
+impl Default for Pc {
+    fn default() -> Self {
+        Self::Segmented(0, 0)
+    }
+}
+
+impl fmt::Display for Pc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Segmented(cs, ip) => write!(f, "{cs:04x}:{ip:08x}"),
+            Self::Flat(addr) => write!(f, "{addr:08x}"),
+        }
+    }
+}
+
+impl Pc {
+    /// Compact format used in the recent-instruction history summary.
+    pub fn short(self) -> String {
+        match self {
+            Self::Segmented(cs, ip) => format!("{cs:04x}:{ip:x}"),
+            Self::Flat(addr) => format!("{addr:x}"),
+        }
+    }
+}
 
 pub struct Trace {
     pub audit: Option<crate::Audit>,
@@ -9,8 +43,10 @@ pub struct Trace {
     /// Optional dedicated high-level firmware event log (SMU/PSP/MPIO/SPI/IPMI/POST/PXE).
     /// Written independently of `out` so `--no-trace --event-log <file>` works at full speed.
     event_log: Option<BufWriter<Box<dyn Write>>>,
-    /// `cs:ip` of the instruction being executed.
-    pub at: (u16, u64),
+    /// Optional domain prefix (e.g. `"host "` or `"bmc "`) for multi-machine runs.
+    pub prefix: &'static str,
+    /// Program counter of the instruction being executed.
+    pub at: Pc,
     /// Which processor is executing it.
     pub cpu: usize,
     last: String,
@@ -24,7 +60,8 @@ impl Trace {
             audit: None,
             out: Some(BufWriter::new(out)),
             event_log: None,
-            at: (0, 0),
+            prefix: "",
+            at: Pc::default(),
             cpu: 0,
             last: String::new(),
             repeats: 0,
@@ -38,7 +75,8 @@ impl Trace {
             audit: None,
             out: None,
             event_log: None,
-            at: (0, 0),
+            prefix: "",
+            at: Pc::default(),
             cpu: 0,
             last: String::new(),
             repeats: 0,
@@ -46,7 +84,7 @@ impl Trace {
         }
     }
 
-    pub(crate) fn text_enabled(&self) -> bool {
+    pub fn text_enabled(&self) -> bool {
         self.out.is_some()
     }
 
@@ -63,7 +101,7 @@ impl Trace {
                 0 => String::new(),
                 cpu => format!("cpu{cpu} "),
             };
-            writeln!(log, "{cpu}[{:04x}:{:08x}] {what}", self.at.0, self.at.1)?;
+            writeln!(log, "{}{cpu}[{}] {what}", self.prefix, self.at)?;
             log.flush()?;
         }
         self.event(what)
@@ -82,7 +120,7 @@ impl Trace {
             0 => String::new(),
             cpu => format!("cpu{cpu} "),
         };
-        let line = format!("{cpu}[{:04x}:{:08x}] {what}", self.at.0, self.at.1);
+        let line = format!("{}{cpu}[{}] {what}", self.prefix, self.at);
         if line == self.last {
             self.repeats += 1;
             return Ok(());
