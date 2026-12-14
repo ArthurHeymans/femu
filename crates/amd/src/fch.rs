@@ -178,6 +178,21 @@ impl PciIntr {
             pic[usize::from(irq)].set(line.level());
         }
     }
+
+    pub(crate) fn deliver_level(
+        &self,
+        source: u8,
+        line: &Line,
+        ioapic: &mut IoApic,
+        pic: &[Line; 16],
+    ) {
+        if let Some(pin) = self.ioapic(source) {
+            ioapic.set_level(pin, line.level());
+        }
+        if let Some(irq) = self.pic(source) {
+            pic[usize::from(irq)].set(line.level());
+        }
+    }
 }
 
 impl Device for PciIntr {
@@ -435,8 +450,8 @@ impl Default for EspiSlaveCfg {
         Self {
             capabilities: 0x0304_000f,
             general: 0,
-            peripheral: 0x0000_0003,
-            vw: 0x0000_3f00,
+            peripheral: 0x0000_0001,
+            vw: 0x0000_0000,
             oob: 0x0000_0000,
             flash: 0x0000_0000,
         }
@@ -445,37 +460,54 @@ impl Default for EspiSlaveCfg {
 
 impl EspiSlaveCfg {
     pub(crate) const OPEN_DRAIN_SUPPORTED: u32 = 1 << 19;
+    /// Channel 0 RO capabilities: Max Payload Size Supported = 256B (bits [6:4] = 3).
+    const PERIPH_RO_CAPS: u32 = 0x0000_0030;
+    const PERIPH_RO_MASK: u32 = (1 << 1) | (0x7 << 4);
+    /// Channel 1 RO capabilities: Max Virtual Wire Count = 63 (bits [13:8] = 0x3f).
+    const VW_RO_CAPS: u32 = 0x0000_3f00;
+    const VW_RO_MASK: u32 = (1 << 1) | (0x3f << 8);
+    /// Channel 2 RO capabilities: Max Payload Size Supported = 256B (bits [6:4] = 3).
+    const OOB_RO_CAPS: u32 = 0x0000_0030;
+    const OOB_RO_MASK: u32 = (1 << 1) | (0x7 << 4);
+    /// Channel 3 RO capabilities: Block Erase Size = 4 KiB (bits [4:2] = 1),
+    /// Max Payload Size Supported = 64B (bits [7:5] = 1).
+    const FLASH_RO_CAPS: u32 = 0x0000_0024;
+    const FLASH_RO_MASK: u32 = (1 << 1) | (0x7 << 2) | (0x7 << 5) | (1 << 11);
 
     fn read(&self, reg: u16) -> u32 {
         match reg {
             0x0008 => self.capabilities | self.general,
-            0x0010 => self.peripheral,
-            0x0020 => self.vw,
-            0x0030 => self.oob,
-            0x0040 => self.flash,
+            0x0010 => Self::with_ready(self.peripheral) | Self::PERIPH_RO_CAPS,
+            0x0020 => Self::with_ready(self.vw) | Self::VW_RO_CAPS,
+            0x0030 => Self::with_ready(self.oob) | Self::OOB_RO_CAPS,
+            0x0040 => Self::with_ready(self.flash) | Self::FLASH_RO_CAPS,
             _ => 0,
         }
     }
 
-    fn write(&mut self, reg: u16, mut value: u32) -> u32 {
-        // Enabling a channel (bit 0) makes it immediately ready (bit 1).
-        if matches!(reg, 0x0010 | 0x0020 | 0x0030 | 0x0040) && (value & 1) != 0 {
-            value |= 1 << 1;
+    /// Derives Channel Ready (bit 1) from Channel Enable (bit 0).
+    fn with_ready(val: u32) -> u32 {
+        if (val & 1) != 0 {
+            val | (1 << 1)
+        } else {
+            val & !(1 << 1)
         }
+    }
+
+    fn write(&mut self, reg: u16, value: u32) -> u32 {
         match reg {
             0x0008 => {
                 // Keep the advertised channel, frequency, ALERT# and I/O
                 // capabilities independent of the host's selections.
                 self.general = value & !0x030f_000f;
-                value = self.read(reg);
             }
-            0x0010 => self.peripheral = value,
-            0x0020 => self.vw = value,
-            0x0030 => self.oob = value,
-            0x0040 => self.flash = value,
-            _ => {}
+            0x0010 => self.peripheral = value & !Self::PERIPH_RO_MASK,
+            0x0020 => self.vw = value & !Self::VW_RO_MASK,
+            0x0030 => self.oob = value & !Self::OOB_RO_MASK,
+            0x0040 => self.flash = value & !Self::FLASH_RO_MASK,
+            _ => return 0,
         }
-        value
+        self.read(reg)
     }
 }
 

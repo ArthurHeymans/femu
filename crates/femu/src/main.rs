@@ -1148,18 +1148,19 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
                         );
                     }
-                    let cxl = cs.cxl_state.borrow();
-                    eprintln!(
-                        "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-                        cxl.dvsec_ctrl,
-                        cxl.decoders[0].base,
-                        cxl.decoders[0].size,
-                        cxl.decoders[0].committed(),
-                        cxl.decoders[1].base,
-                        cxl.decoders[1].size,
-                        cxl.decoders[1].committed(),
-                    );
-                    drop(cxl);
+                    if let Some(cxl) = cs.cxl_state() {
+                        let cxl = cxl.borrow();
+                        eprintln!(
+                            "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                            cxl.dvsec_ctrl,
+                            cxl.decoders[0].base,
+                            cxl.decoders[0].size,
+                            cxl.decoders[0].committed(),
+                            cxl.decoders[1].base,
+                            cxl.decoders[1].size,
+                            cxl.decoders[1].committed(),
+                        );
+                    }
                     if let Some(ref path) = mailbox_log_path
                         && let Err(e) = write_venice_mailbox_log(path, cs)
                     {
@@ -1205,8 +1206,10 @@ fn write_venice_mailbox_log(
             e.args_out[0],
         );
     }
-    for line in cs.cxl_state.borrow().log() {
-        let _ = writeln!(out, "[cxl] {line}");
+    if let Some(cxl) = cs.cxl_state() {
+        for line in cxl.borrow().log() {
+            let _ = writeln!(out, "[cxl] {line}");
+        }
     }
     if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats() {
         let _ = writeln!(

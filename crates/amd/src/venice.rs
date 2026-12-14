@@ -10,9 +10,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{
-    AddressMap, Clock, Device, DmaContext, Hit, Latch, Line, MmioPeripheral, Ram, Width,
-};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::pxe::{PxeConfig, PxeWire};
 use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily, WireBackend};
@@ -23,10 +21,8 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec, ResetKind};
-use femu_pci::cxl::{
-    CXL_CHBCR_LEN, CXL_COMPONENT_LEN, CXL_DEVICE_LEN, CxlComponentMmio, CxlDeviceMmio,
-    CxlHostBridge, CxlMemoryMmio, CxlType3Pci, CxlType3State,
-};
+use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
+use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
     PciEndpoint, PcieFunction,
@@ -52,9 +48,13 @@ use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
 const IOMMU_MMIO_LEN: u64 = 0x8_0000;
 /// Base SMN offset for per-RB IOMMU PCI capability block (`0x13f0_0040 + rb * 0x10_0000`).
 const VENICE_IOMMU_SMN_BASE: u32 = 0x13f0_0000;
+/// Default 256 GiB HPA base for the synthetic CXL region reported in APOB V2.
+const DEFAULT_CXL_HPA_BASE: u64 = 0x40_0000_0000;
 
 /// Qilian FCH DesignWare I2C controller MMIO bases (I2C0..I2C3).
 const I2C_BASES: [u64; 4] = [0xfedc_2000, 0xfedc_3000, 0xfedc_4000, 0xfedc_5000];
+/// FCH PCI_INTR sources for DesignWare I2C0..I2C3.
+const I2C_SOURCES: [u8; 4] = [0x70, 0x71, 0x72, 0x73];
 
 /// AMD EPYC 9006 Venice (Family 1Ah Model 50h Stepping 1 / SP7 B0 — 3 IOS per IOD).
 pub const SIGNATURE: u32 = 0x00b5_0f01;
@@ -672,7 +672,7 @@ impl GppBridge {
             class: 0x06_04_00,
             header_type: 0x81,
         });
-        // Primary=0, Secondary=sec_bus, Subordinate=sub_bus
+        // Primary=0, Secondary=sec_bus, Subordinate=sub_bus; Command resets to 0 per PCIe spec.
         header.write(
             0x18,
             Width::B4,
@@ -693,6 +693,14 @@ impl GppBridge {
 
     fn subordinate_bus(&mut self) -> u8 {
         self.header.read(0x1a, Width::B1) as u8
+    }
+
+    fn forwards_mem_addr(&self, addr: u64) -> bool {
+        bridge_forwards_mmio(&self.header, addr)
+    }
+
+    fn forwards_dma(&self) -> bool {
+        (self.header.command.get() & CMD_BUS_MASTER) != 0
     }
 }
 
@@ -941,17 +949,13 @@ pub struct Venice {
     /// Optional Intel 82574L GbE NIC behind `00:01.0`.
     pub nic: Option<IntelGbE>,
     pxe_wire: Option<Rc<RefCell<PxeWire>>>,
-    /// Optional CXL Type-3 Memory Expander behind `00:01.1`.
-    pub cxl_state: Rc<RefCell<CxlType3State>>,
-    cxl_pci: Option<CxlType3Pci>,
-    cxl_comp_mmio: CxlComponentMmio,
-    cxl_dev_mmio: CxlDeviceMmio,
-    cxl_mem_mmio: CxlMemoryMmio,
-    /// CXL Host Bridge Component Registers (CHBCR) on RB0 at `CXL_CHBCR_BASE`.
-    cxl_chbcr: Option<CxlHostBridge>,
+    /// Optional paired CXL Host Bridge (CHBCR) and Type-3 Memory Expander behind `00:01.1`.
+    cxl: Option<CxlPort>,
     /// FCH peripherals.
     pub io: AddressMap,
     pic: Pic,
+    isa_irqs: [Line; 16],
+    pci_intr: PciIntr,
     pit: Pit,
     pit_irq: Line,
     pit_prev_level: bool,
@@ -965,7 +969,7 @@ pub struct Venice {
     psp_bar_mmio: PspBarMmio,
     pub fch_gpio: AmdGpio,
     i2c: [DesignWareI2c; 4],
-    dma_bus: femu_bus::DmaBus,
+    i2c_irqs: [Line; 4],
     fch_espi0: FchEspiMmio,
     pub smbus: AmdSmbus,
     pub tpm: Option<AmdTpm>,
@@ -1016,7 +1020,7 @@ impl Venice {
         if let Some(apob_dst) = boot.apob_dst {
             let cxl_regions = if config.enable_cxl && config.cxl_capacity > 0 {
                 vec![CxlApobRegion {
-                    base: 0x40_0000_0000, // 256 GiB HPA default CXL window
+                    base: DEFAULT_CXL_HPA_BASE,
                     size: config.cxl_capacity,
                     socket: 0,
                     phys_nbio_map: 0x01,
@@ -1118,23 +1122,10 @@ impl Venice {
             (None, None)
         };
 
-        // Optional CXL 2.0/3.0 Type-3 Memory Expander.
-        let cxl_state = Rc::new(RefCell::new(CxlType3State::new(config.cxl_capacity)));
-        let cxl_chbcr = config.enable_cxl.then(CxlHostBridge::default);
-        let cxl_pci = config
-            .enable_cxl
-            .then(|| CxlType3Pci::new(Rc::clone(&cxl_state)));
-        let cxl_comp_mmio = CxlComponentMmio {
-            state: Rc::clone(&cxl_state),
-        };
-        let cxl_dev_mmio = CxlDeviceMmio {
-            state: Rc::clone(&cxl_state),
-        };
-        let cxl_mem_mmio = CxlMemoryMmio {
-            state: Rc::clone(&cxl_state),
-        };
+        // Optional paired CXL Host Bridge (CHBCR) and Type-3 Memory Expander.
+        let cxl = config.enable_cxl.then(|| CxlPort::new(config.cxl_capacity));
 
-        // Legacy I/O address map (AST2700 SIO, COM1/COM2, POST 0x80, PMIO, PCI_INTR, PM_TMR).
+        // Legacy I/O address map (AST2700 SIO, COM1/COM2, POST 0x80, PMIO, PM_TMR).
         let mut io = AddressMap::new();
         let _ = io.map(0x2e, 2, "ast2700_sio", Ast2700Sio::default());
         let _ = io.map(0x4e, 2, "ast2700_sio_alt", Ast2700Sio::default());
@@ -1152,13 +1143,12 @@ impl Venice {
         let _ = io.map(0x408, 4, "acpi_pm_tmr_408", AcpiPmTimer::new(clock.clone()));
         let _ = io.map(0x800, 8, "acpi_pm1", Latch::<8>::default());
         let _ = io.map(0x808, 4, "acpi_pm_tmr", AcpiPmTimer::new(clock.clone()));
-        let _ = io.map(0xc00, 2, "pci_intr", PciIntr::default());
         let _ = io.map(0xcd6, 2, "fch_pmio", FchPmioPort::default());
 
-        let irq_lines: [Line; 16] = std::array::from_fn(|_| Line::new());
-        let pit_irq = irq_lines[0].clone();
+        let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
+        let pit_irq = isa_irqs[0].clone();
         let pit = Pit::new(clock.clone(), pit_irq.clone());
-        let pic = Pic::new(irq_lines);
+        let pic = Pic::new(isa_irqs.clone());
         let cmos = Cmos::default();
 
         let mut nbio_ioapics = Vec::with_capacity(total_iods * 4);
@@ -1188,6 +1178,7 @@ impl Venice {
                 );
             }
         }
+        let i2c_irqs: [Line; 4] = std::array::from_fn(|_| Line::new());
         let i2c = std::array::from_fn(|_| {
             DesignWareI2c::new(
                 DesignWareConfig::amd_fch(I2cSpeed::Standard100k),
@@ -1276,14 +1267,11 @@ impl Venice {
             xhci,
             nic,
             pxe_wire,
-            cxl_state,
-            cxl_pci,
-            cxl_comp_mmio,
-            cxl_dev_mmio,
-            cxl_mem_mmio,
-            cxl_chbcr,
+            cxl,
             io,
             pic,
+            isa_irqs,
+            pci_intr: PciIntr::default(),
             pit,
             pit_irq,
             pit_prev_level: false,
@@ -1296,7 +1284,7 @@ impl Venice {
             psp_bar_mmio,
             fch_gpio,
             i2c,
-            dma_bus: femu_bus::DmaBus::default(),
+            i2c_irqs,
             fch_espi0,
             smbus: AmdSmbus::default(),
             tpm: None,
@@ -1316,6 +1304,11 @@ impl Venice {
             boot_log,
             trace_events,
         }
+    }
+
+    /// Returns the attached CXL Type-3 expander state, if present.
+    pub fn cxl_state(&self) -> Option<&Rc<RefCell<CxlType3State>>> {
+        self.cxl.as_ref().map(|port| &port.endpoint.state)
     }
 
     /// Persistent (non-drained) boot and ROM Armor event log for `--mailbox-log`.
@@ -1441,7 +1434,7 @@ impl Venice {
             // GPP Root Port for NIC (00:01.0 -> secondary bus, default 2; always present as fn 0)
             (0x00, 0x01, 0) => Some(Hit::new(&mut self.gpp_nic, reg, "pci 00:01.0")),
             // GPP Root Port for CXL (00:01.1 -> secondary bus, default 3)
-            (0x00, 0x01, 1) if self.cxl_pci.is_some() => {
+            (0x00, 0x01, 1) if self.cxl.is_some() => {
                 Some(Hit::new(&mut self.gpp_cxl, reg, "pci 00:01.1"))
             }
             // GPP Root Port for NVMe (00:01.2 -> secondary bus, default 4)
@@ -1457,9 +1450,9 @@ impl Venice {
                 .map(|n| Hit::new(n.config_mut(), reg, "pci nic_82574l")),
             // CXL Type-3 Memory Expander behind GPP CXL bridge
             (bus, 0x00, 0) if bus != 0 && bus == cxl_bus => self
-                .cxl_pci
+                .cxl
                 .as_mut()
-                .map(|c| Hit::new(c, reg, "pci cxl_t3")),
+                .map(|port| Hit::new(&mut port.endpoint.pci, reg, "pci cxl_t3")),
             // NVMe SSD behind GPP NVMe bridge
             (bus, 0x00, 0) if bus != 0 && bus == nvme_bus => self
                 .nvme
@@ -1637,13 +1630,22 @@ impl Chipset for Venice {
             return self.pci_hit(bdf, reg);
         }
 
-        // 3. Intel 82574L NIC BAR0 (128 KiB), gated by Command.MSE
-        let nic_hit = self.nic.as_ref().and_then(|nic| {
-            let mse = (nic.config().command.get() & CMD_MEM_ENABLE) != 0;
-            let bar0 = u64::from(nic.config().bar[0].get() & !0xf);
-            (mse && bar0 != 0 && bar0 < 0xfffe_0000 && addr >= bar0 && addr < bar0 + 0x2_0000)
-                .then(|| addr - bar0)
-        });
+        // 3. Intel 82574L NIC BAR0 (128 KiB), gated by root port aperture/MSE + endpoint MSE
+        let nic_hit = self
+            .gpp_nic
+            .forwards_mem_addr(addr)
+            .then(|| {
+                self.nic.as_ref().and_then(|nic| {
+                    let mse = (nic.config().command.get() & CMD_MEM_ENABLE) != 0;
+                    let bar0 = u64::from(nic.config().bar[0].get() & !0xf);
+                    (mse && bar0 != 0
+                        && bar0 < 0xfffe_0000
+                        && addr >= bar0
+                        && addr < bar0 + 0x2_0000)
+                        .then(|| addr - bar0)
+                })
+            })
+            .flatten();
         if let Some(off) = nic_hit {
             return self
                 .nic
@@ -1651,33 +1653,43 @@ impl Chipset for Venice {
                 .map(|nic| Hit::new(nic, off, "nic_82574l"));
         }
 
-        // 4. CXL Type-3 BAR0 (Component/HDM), BAR2 (Device/Mailbox), and committed HPA memory
-        if let Some(ref cxl_pci) = self.cxl_pci {
-            if let Some(bar0) = cxl_pci.bar0()
-                && addr >= bar0
-                && addr < bar0 + CXL_COMPONENT_LEN
-            {
-                return Some(Hit::new(&mut self.cxl_comp_mmio, addr - bar0, "cxl_comp"));
-            }
-            if let Some(bar2) = cxl_pci.bar2()
-                && addr >= bar2
-                && addr < bar2 + CXL_DEVICE_LEN
-            {
-                return Some(Hit::new(&mut self.cxl_dev_mmio, addr - bar2, "cxl_dev"));
-            }
-            if let Some(dpa) = self.cxl_state.borrow().resolve_hpa(addr) {
-                return Some(Hit::new(&mut self.cxl_mem_mmio, dpa, "cxl_mem").quiet());
+        // 4. CXL Type-3 BAR0 (Component/HDM) and BAR2 (Device/Mailbox), gated by root port window
+        if self.gpp_cxl.forwards_mem_addr(addr)
+            && self
+                .cxl
+                .as_ref()
+                .is_some_and(|port| port.decodes_bars(addr))
+        {
+            return self.cxl.as_mut().and_then(|port| port.bar_memory(addr));
+        }
+
+        // 4a. CXL Host Bridge Component Registers (CHBCR, 64 KiB):
+        //     decoded at MPIO 0x30 registered trap base(s), falling back to CXL_CHBCR_BASE.
+        if self.cxl.is_some() {
+            let chbcr_base = {
+                let smn = self.smns[0].borrow();
+                if smn.chbcr_traps.is_empty() {
+                    (CXL_CHBCR_BASE..CXL_CHBCR_BASE + CXL_CHBCR_LEN)
+                        .contains(&addr)
+                        .then_some(CXL_CHBCR_BASE)
+                } else {
+                    smn.chbcr_traps
+                        .iter()
+                        .map(|&(trap, _)| trap)
+                        .find(|&base| addr >= base && addr < base.saturating_add(CXL_CHBCR_LEN))
+                }
+            };
+            if let Some(base) = chbcr_base {
+                return self
+                    .cxl
+                    .as_mut()
+                    .map(|port| Hit::new(&mut port.host_bridge, addr - base, "cxl_chbcr"));
             }
         }
 
-        // 4a. CXL Host Bridge Component Registers (CHBCR, 64 KiB at CXL_CHBCR_BASE)
-        if self.cxl_chbcr.is_some()
-            && (CXL_CHBCR_BASE..CXL_CHBCR_BASE + CXL_CHBCR_LEN).contains(&addr)
-        {
-            return self
-                .cxl_chbcr
-                .as_mut()
-                .map(|hb| Hit::new(hb, addr - CXL_CHBCR_BASE, "cxl_chbcr"));
+        // 4a2. CXL.mem committed HPA memory (gated by host-bridge + endpoint HDM decoders)
+        if self.cxl.as_ref().is_some_and(|port| port.decodes_mem(addr)) {
+            return self.cxl.as_mut().and_then(|port| port.cxl_memory(addr));
         }
 
         // 4b. AMD IOMMU MMIO (512 KiB per root bridge)
@@ -1688,8 +1700,9 @@ impl Chipset for Venice {
                 .map(|slot| Hit::new(&mut slot.iommu, addr - iommu_base, "iommu"));
         }
 
-        // 4c. PCIe NVMe controller BAR0 MMIO
-        if let Some(bar0) = self.nvme.as_ref().and_then(Nvme::bar0)
+        // 4c. PCIe NVMe controller BAR0 MMIO (gated by root port window + Command.MSE)
+        if self.gpp_nvme.forwards_mem_addr(addr)
+            && let Some(bar0) = self.nvme.as_ref().and_then(Nvme::bar0)
             && addr >= bar0
             && addr < bar0 + u64::from(nvme::BAR0_SIZE)
         {
@@ -1699,16 +1712,19 @@ impl Chipset for Venice {
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
         }
 
-        // 4d. Internal FCH xHCI0 controller BAR0 MMIO (64 KiB)
-        if let Some(bar0) = self.xhci_bar0()
+        // 4d. Internal FCH xHCI0 controller BAR0 MMIO (64 KiB, gated by Bus A bridge window + MSE)
+        if self.gpp_bus_a.forwards_mem_addr(addr)
+            && let Some(bar0) = self.xhci_bar0()
             && addr >= bar0
             && addr < bar0 + XHCI_MMIO_LEN
         {
             return Some(Hit::new(&mut self.xhci, addr - bar0, "xhci"));
         }
 
-        // 4e. Onboard ASPEED BMC VGA BAR MMIO windows (only inspect when MSE is set)
-        if (self.vga.config().command.get() & CMD_MEM_ENABLE) != 0
+        // 4e. Onboard ASPEED BMC VGA BAR MMIO windows (gated by root port, AST1150 bridge, and endpoint)
+        if self.gpp_vga.forwards_mem_addr(addr)
+            && bridge_forwards_mmio(&self.vga_bridge.header, addr)
+            && (self.vga.config().command.get() & CMD_MEM_ENABLE) != 0
             && let Some((bar, base, _)) = self
                 .vga
                 .mmio_windows()
@@ -1911,6 +1927,14 @@ impl Chipset for Venice {
                 ));
             }
         }
+        // FCH PCI_INTR routing table (0xC00/0xC01)
+        if (0xc00..=0xc01).contains(&port) {
+            return Some(Hit::new(
+                &mut self.pci_intr,
+                u64::from(port - 0xc00),
+                "pci_intr",
+            ));
+        }
         // IPMI KCS (0xCA2/0xCA3)
         if port == 0xca2 || port == 0xca3 {
             return Some(Hit::new(
@@ -1955,11 +1979,11 @@ impl Chipset for Venice {
                 return avail;
             }
         }
-        if self.cxl_pci.is_some()
-            && let Some((dpa, avail)) = self.cxl_state.borrow().resolve_hpa_window(addr)
-        {
-            let len = (buf.len() as u64).min(avail) as usize;
-            return self.cxl_state.borrow().read_mem(dpa, &mut buf[..len]);
+        if let Some(ref cxl) = self.cxl {
+            let n = cxl.peek(addr, buf);
+            if n > 0 {
+                return n;
+            }
         }
         0
     }
@@ -1982,9 +2006,10 @@ impl Chipset for Venice {
         for slot in self.iommus.values_mut() {
             slot.iommu.process_commands(&mut self.ram);
         }
-        // Tick NVMe DMA (translated through IOD0 RB0 IOMMU when enabled).
+        // Tick NVMe DMA (gated by root port Command.BME, translated through IOD0 RB0 IOMMU).
         let nvme_bus = self.gpp_nvme.secondary_bus();
         if nvme_bus != 0
+            && self.gpp_nvme.forwards_dma()
             && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
             && let Some(slot) = self.iommus.get(&0)
@@ -1995,11 +2020,13 @@ impl Chipset for Venice {
             };
             nvme.process_dma(&mut self.ram, &xlat);
         }
-        // Tick internal FCH xHCI0 DMA and mirror PCI Status.IS / INTx.
+        // Tick internal FCH xHCI0 DMA (gated by Bus Master Enable, independent of MSE)
+        // and mirror PCI Status.IS / INTx.
         let xhci_cmd = self.xhci.pci.header.command.get();
         if self.xhci_bar0().is_some() {
-            self.xhci
-                .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
+            self.xhci.set_dma_bme_enabled(
+                self.gpp_bus_a.forwards_dma() && (xhci_cmd & CMD_BUS_MASTER != 0),
+            );
             self.xhci.process(&mut self.ram);
         }
         let xhci_int_pending = self.xhci.interrupt_pending();
@@ -2013,15 +2040,21 @@ impl Chipset for Venice {
         if let Some((_, ioapic)) = self.nbio_ioapics.first_mut() {
             ioapic.set_level(3, xhci_irq_active);
         }
-        // Tick FCH DesignWare I2C controllers.
-        {
-            let mut dma = DmaContext::new(&mut self.ram, &mut self.dma_bus, true);
-            for ctrl in &mut self.i2c {
-                ctrl.tick(&mut dma);
-            }
+        // Tick FCH DesignWare I2C controllers and deliver routed level-triggered interrupts.
+        for (idx, (ctrl, line)) in self.i2c.iter_mut().zip(self.i2c_irqs.iter()).enumerate() {
+            ctrl.process();
+            line.set(ctrl.interrupt_pending());
+            self.pci_intr.deliver_level(
+                I2C_SOURCES[idx],
+                line,
+                &mut self.fch_ioapic,
+                &self.isa_irqs,
+            );
         }
-        // Tick Intel 82574L NIC DMA + wire RX/TX
-        if let Some(ref mut nic) = self.nic {
+        // Tick Intel 82574L NIC DMA + wire RX/TX (gated by root port Command.BME)
+        if self.gpp_nic.forwards_dma()
+            && let Some(ref mut nic) = self.nic
+        {
             nic.process(&mut self.ram);
         }
         self.fch_ioapic.set_level(11, self.nic_irq.level());
@@ -2224,7 +2257,7 @@ mod tests {
         };
         assert_ne!(iommu0_efr, 0);
 
-        // 4. CXL Type-3 HDM commit backs HPA memory via sparse pages.
+        // 4. CXL Type-3 BAR0 gated by root port aperture/MSE, and CXL.mem gated by MPIO-trapped CHBCR.
         {
             let hit = v.pci_hit(Bdf::new(3, 0, 0), 0x10).unwrap();
             hit.device.write(hit.offset, Width::B4, 0xe910_0000);
@@ -2234,7 +2267,19 @@ mod tests {
             hit.device
                 .write(hit.offset, Width::B2, u64::from(CMD_MEM_ENABLE));
         }
-        let hpa = 0x40_0000_0000u64;
+        // Root port 00:01.1 starts with Command=0, so CXL BAR0 must not decode yet.
+        assert!(v.memory(0xe910_1010, Access::default()).is_none());
+        // Program 00:01.1 Memory Base/Limit = 0xe910_0000..0xe91f_ffff and enable MSE.
+        {
+            let hit = v.pci_hit(Bdf::new(0, 1, 1), 0x20).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0xe910_e910);
+        }
+        {
+            let hit = v.pci_hit(Bdf::new(0, 1, 1), 0x04).unwrap();
+            hit.device
+                .write(hit.offset, Width::B2, u64::from(CMD_MEM_ENABLE));
+        }
+        let hpa = DEFAULT_CXL_HPA_BASE;
         for (off, val) in [
             (0x1020u64, hpa & 0xffff_ffff),
             (0x1024, hpa >> 32),
@@ -2244,6 +2289,34 @@ mod tests {
             (0x1014, 1 << 1), // HDM Global Enable
         ] {
             let hit = v.memory(0xe910_0000 + off, Access::default()).unwrap();
+            hit.device.write(hit.offset, Width::B4, val);
+        }
+        // Endpoint HDM is committed, but CHBCR is not yet enabled/committed, so HPA must not decode.
+        assert!(v.memory(hpa + 0x1230, Access::default()).is_none());
+        // Register CHBCR trap at 0xfe61_0000 via Venice MPIO opcode 0x30 and commit host-bridge HDM decoder 0.
+        let chbcr_trap = 0xfe61_0000u64;
+        {
+            use crate::venice_smn::{WH_MPIO_ARG0, WH_MPIO_CTRL, WH_MPIO_DOORBELL};
+            let mut smn = v.smns[0].borrow_mut();
+            smn.write(WH_MPIO_ARG0, chbcr_trap as u32);
+            smn.write(WH_MPIO_ARG0 + 4, (chbcr_trap >> 32) as u32);
+            smn.write(WH_MPIO_ARG0 + 8, 0);
+            smn.write(WH_MPIO_ARG0 + 12, 0);
+            smn.write(WH_MPIO_ARG0 + 16, 0);
+            smn.write(WH_MPIO_ARG0 + 20, 0);
+            smn.write(WH_MPIO_CTRL, 0x30 << 8);
+            smn.write(WH_MPIO_DOORBELL, 1);
+            assert_eq!(smn.read(WH_MPIO_CTRL), 0x8000_0001);
+        }
+        for (off, val) in [
+            (0x1020u64, hpa & 0xffff_ffff),
+            (0x1024, hpa >> 32),
+            (0x1028, 0x4000_0000),
+            (0x102c, 0),
+            (0x1030, 1 << 9), // Commit
+            (0x1014, 1 << 1), // HDM Global Enable
+        ] {
+            let hit = v.memory(chbcr_trap + off, Access::default()).unwrap();
             hit.device.write(hit.offset, Width::B4, val);
         }
         {
@@ -2256,6 +2329,9 @@ mod tests {
             hit.device.read(hit.offset, Width::B8)
         };
         assert_eq!(readback, 0x0123_4567_89ab_cdef);
+        let mut peek_buf = [0u8; 8];
+        assert_eq!(v.peek(hpa + 0x1230, Access::default(), &mut peek_buf), 8);
+        assert_eq!(u64::from_le_bytes(peek_buf), 0x0123_4567_89ab_cdef);
 
         // 5. NVMe, xHCI, BMC VGA, and I2C decode cleanly with expected vendor IDs.
         v.attach_nvme(vec![0u8; 4096]);
