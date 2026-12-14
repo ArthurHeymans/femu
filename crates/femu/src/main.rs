@@ -1022,78 +1022,92 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 }
                 None => None,
             };
-            let clock = Clock::new();
-            let chipset = md25_cg0::chipset(
-                flash,
-                clock.clone(),
-                options.console.writer(),
-                &md25_cg0::Md25Cg0Options {
-                    cores: options.cores,
-                    slot: options.boot_slot,
-                    spi_locked: options.spi_lock,
-                    pxe_bootfile,
-                },
-            )?;
-            let reset_cs_base = chipset.reset_cs_base();
-            let mut machine = Machine::new(
-                chipset,
-                femu_amd::venice::venice_cpu(options.cores),
-                clock,
-                trace,
-            );
-            machine.set_reset_cs_base(reset_cs_base);
             let mailbox_log_path = options.mailbox_log.clone();
-            let outcome =
-                runner::execute(&mut machine, options, options.max_instructions, |_| false)?;
-            let cs = &machine.system.chipset;
-            let spi = cs.spi.stats();
-            let mbox = cs.mailbox_log();
-            let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
-            let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
-            let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
-            let (mm_en, mm_base, mm_len) = cs.mmconf();
-            eprintln!(
-                "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
-                cs.boot.boot_slot,
-                spi.commands,
-                spi.reads,
-                spi.programs,
-                spi.erases_4k,
-                spi.erases_64k,
-                spi.illegal_accesses,
-                cs.spi.is_write_protected(),
-            );
-            if let Some(ref nic) = cs.nic {
-                eprintln!(
-                    "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
-                    nic.tx_frames(),
-                    nic.rx_frames(),
-                    nic.resets(),
-                );
-            }
-            if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
-                && (offers | acks | tftp_s | tftp_c) != 0
-            {
-                eprintln!(
-                    "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
-                );
-            }
-            let cxl = cs.cxl_state.borrow();
-            eprintln!(
-                "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-                cxl.dvsec_ctrl,
-                cxl.decoders[0].base,
-                cxl.decoders[0].size,
-                cxl.decoders[0].committed(),
-                cxl.decoders[1].base,
-                cxl.decoders[1].size,
-                cxl.decoders[1].committed(),
-            );
-            drop(cxl);
-            if let Some(ref path) = mailbox_log_path {
-                write_venice_mailbox_log(path, cs)?;
-            }
-            outcome.check(options, &machine.system.trace)
+            runner::rebooting(
+                options,
+                flash,
+                trace,
+                |current_flash, clock| {
+                    let chipset = md25_cg0::chipset(
+                        current_flash,
+                        clock,
+                        options.console.writer(),
+                        &md25_cg0::Md25Cg0Options {
+                            cores: options.cores,
+                            slot: options.boot_slot,
+                            spi_locked: options.spi_lock,
+                            pxe_bootfile: pxe_bootfile.clone(),
+                        },
+                    )?;
+                    Ok((chipset, femu_amd::venice::venice_cpu(options.cores)))
+                },
+                |machine| {
+                    let cs = &machine.system.chipset;
+                    let spi = cs.spi.stats();
+                    let mbox = cs.mailbox_log();
+                    let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
+                    let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
+                    let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
+                    let (mm_en, mm_base, mm_len) = cs.mmconf();
+                    eprintln!(
+                        "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
+                        cs.boot.boot_slot,
+                        spi.commands,
+                        spi.reads,
+                        spi.programs,
+                        spi.erases_4k,
+                        spi.erases_64k,
+                        spi.illegal_accesses,
+                        cs.spi.is_write_protected(),
+                    );
+                    if let Some(ref nic) = cs.nic {
+                        eprintln!(
+                            "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
+                            nic.tx_frames(),
+                            nic.rx_frames(),
+                            nic.resets(),
+                        );
+                    }
+                    if let Some(ref nvme) = cs.nvme {
+                        eprintln!(
+                            "venice nvme: {} reads, {} writes ({} dma violations)",
+                            nvme.reads,
+                            nvme.writes,
+                            nvme.dma_violations().len()
+                        );
+                    }
+                    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
+                        && (offers | acks | tftp_s | tftp_c) != 0
+                    {
+                        eprintln!(
+                            "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+                        );
+                    }
+                    let cxl = cs.cxl_state.borrow();
+                    eprintln!(
+                        "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                        cxl.dvsec_ctrl,
+                        cxl.decoders[0].base,
+                        cxl.decoders[0].size,
+                        cxl.decoders[0].committed(),
+                        cxl.decoders[1].base,
+                        cxl.decoders[1].size,
+                        cxl.decoders[1].committed(),
+                    );
+                    drop(cxl);
+                    if let Some(ref path) = mailbox_log_path
+                        && let Err(e) = write_venice_mailbox_log(path, cs)
+                    {
+                        eprintln!("venice mailbox log error: {e}");
+                    }
+                    for v in machine.system.chipset.fch_gpio.take_violations() {
+                        eprintln!("venice gpio violation: {v}");
+                    }
+                    for v in machine.system.chipset.xhci.take_violations() {
+                        eprintln!("venice xhci violation: {v}");
+                    }
+                },
+            )
         }
     }
 }

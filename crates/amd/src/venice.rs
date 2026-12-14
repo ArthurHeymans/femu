@@ -10,11 +10,15 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_bus::{
+    AddressMap, Clock, Device, DmaContext, Hit, Latch, Line, MmioPeripheral, Ram, Width,
+};
+use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::pxe::{PxeConfig, PxeWire};
 use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily, WireBackend};
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
+use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
@@ -23,19 +27,33 @@ use femu_pci::cxl::{
     CXL_COMPONENT_LEN, CXL_DEVICE_LEN, CxlComponentMmio, CxlDeviceMmio, CxlMemoryMmio, CxlType3Pci,
     CxlType3State,
 };
-use femu_pci::{Bdf, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PciEndpoint};
+use femu_pci::{
+    Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
+    PciEndpoint, PcieFunction,
+};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
+use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
-use crate::bmc::{Ast2700Sio, IpmiKcs, KcsUnknownPolicy};
+use crate::bmc::{Ast2700Sio, AstVga, IpmiKcs, KcsUnknownPolicy};
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
-use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
+use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
+use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::phoenix::Hpet;
 use crate::psp_boot::PspBootImage;
+use crate::smn::{IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT};
 use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
+
+/// AMD IOMMU MMIO window size (512 KiB per root bridge).
+const IOMMU_MMIO_LEN: u64 = 0x8_0000;
+/// Base SMN offset for per-RB IOMMU PCI capability block (`0x13f0_0040 + rb * 0x10_0000`).
+const VENICE_IOMMU_SMN_BASE: u32 = 0x13f0_0000;
+
+/// Qilian FCH DesignWare I2C controller MMIO bases (I2C0..I2C3).
+const I2C_BASES: [u64; 4] = [0xfedc_2000, 0xfedc_3000, 0xfedc_4000, 0xfedc_5000];
 
 /// AMD EPYC 9006 Venice (Family 1Ah Model 50h Stepping 1 / SP7 B0 — 3 IOS per IOD).
 pub const SIGNATURE: u32 = 0x00b5_0f01;
@@ -642,6 +660,10 @@ struct GppBridge {
 
 impl GppBridge {
     fn new(sec_bus: u8) -> Self {
+        Self::with_range(sec_bus, sec_bus)
+    }
+
+    fn with_range(sec_bus: u8, sub_bus: u8) -> Self {
         let mut header = Header::new(Identity {
             vendor: AMD_VENDOR,
             device: 0x153c, // Venice PCIe GPP Bridge
@@ -649,11 +671,11 @@ impl GppBridge {
             class: 0x06_04_00,
             header_type: 0x81,
         });
-        // Primary=0, Secondary=sec_bus, Subordinate=sec_bus
+        // Primary=0, Secondary=sec_bus, Subordinate=sub_bus
         header.write(
             0x18,
             Width::B4,
-            (u64::from(sec_bus) << 16) | (u64::from(sec_bus) << 8),
+            (u64::from(sub_bus) << 16) | (u64::from(sec_bus) << 8),
         );
         header.status.set(0x0010); // Capabilities List
         header.capabilities_ptr.set(0x58); // PCIe cap
@@ -666,6 +688,10 @@ impl GppBridge {
 
     fn secondary_bus(&mut self) -> u8 {
         self.header.read(0x19, Width::B1) as u8
+    }
+
+    fn subordinate_bus(&mut self) -> u8 {
+        self.header.read(0x1a, Width::B1) as u8
     }
 }
 
@@ -774,6 +800,107 @@ impl Device for PspBarMmio {
     }
 }
 
+/// Per-RB AMD IOMMU PCI function (`<rb_bus>:00.2`, `1022:153b`) aliasing its
+/// capability block (`0x40..0x54`) directly to that IOD's SMN (`0x13f0_0040 + rb * 0x10_0000`).
+struct VeniceIommuSlot {
+    pci: VeniceIommuPci,
+    iommu: AmdIommu,
+}
+
+struct VeniceIommuPci {
+    func: PcieFunction,
+    smn: Rc<RefCell<VeniceSmn>>,
+    smn_base: u32,
+}
+
+impl VeniceIommuPci {
+    fn new(smn: Rc<RefCell<VeniceSmn>>, rb_on_iod: u32) -> Self {
+        let smn_base = VENICE_IOMMU_SMN_BASE + rb_on_iod * 0x10_0000;
+        {
+            let mut s = smn.borrow_mut();
+            s.write(smn_base + 0x40, IOMMU_CAP_HEADER_DEFAULT);
+            s.write(smn_base + 0x44, 0);
+            s.write(smn_base + 0x48, 0);
+            s.write(smn_base + 0x50, IOMMU_CAP_MISC_DEFAULT);
+        }
+        let mut func = PcieFunction::new(Identity {
+            vendor: AMD_VENDOR,
+            device: 0x153b, // Venice/Weisshorn IOMMU
+            revision: 0x00,
+            class: 0x08_06_00,
+            header_type: 0x00,
+        });
+        for bar in 0..6 {
+            func.header.set_unused_bar(bar);
+        }
+        func.header.status.set(0x0010); // Capabilities List
+        func.header.capabilities_ptr.set(0x40);
+        Self {
+            func,
+            smn,
+            smn_base,
+        }
+    }
+
+    fn mmio_base(&self) -> Option<u64> {
+        let mut s = self.smn.borrow_mut();
+        let lo = s.read(self.smn_base + 0x44);
+        if lo & 1 == 0 {
+            return None;
+        }
+        let hi = s.read(self.smn_base + 0x48);
+        let base = (u64::from(hi) << 32) | u64::from(lo & !0x7_ffff);
+        (base != 0).then_some(base)
+    }
+}
+
+impl Device for VeniceIommuPci {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if (0x40..0x54).contains(&offset) {
+            let aligned = (offset as u32) & !3;
+            let shift = (offset & 3) * 8;
+            let val = self.smn.borrow_mut().read(self.smn_base + aligned);
+            return (u64::from(val) >> shift) & width.mask();
+        }
+        self.func.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (0x40..0x54).contains(&offset) {
+            let aligned = (offset as u32) & !3;
+            let shift = (offset & 3) * 8;
+            let mask = (width.mask() as u32).wrapping_shl(shift as u32);
+            let shifted = (value as u32).wrapping_shl(shift as u32) & mask;
+            let mut smn = self.smn.borrow_mut();
+            let cur = if width == Width::B4 {
+                0
+            } else {
+                smn.read(self.smn_base + aligned)
+            };
+            smn.write(self.smn_base + aligned, (cur & !mask) | shifted);
+            return;
+        }
+        self.func.write(offset, width, value);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("iommu_pci[{offset:#x}]"))
+    }
+}
+
+fn resolve_ioapic_rte(
+    iommus: &BTreeMap<u8, VeniceIommuSlot>,
+    ram: &mut Ram,
+    bus: u8,
+    dev_id: u16,
+    rte: u64,
+) -> Option<u8> {
+    iommus.get(&bus).map_or_else(
+        || Some((rte & 0xff) as u8),
+        |slot| slot.iommu.resolve_ioapic_vector(ram, dev_id, rte),
+    )
+}
+
 /// Complete AMD Venice SP7 chipset implementing [`femu_pc::Chipset`].
 pub struct Venice {
     pub config: VeniceConfig,
@@ -789,9 +916,27 @@ pub struct Venice {
     fch_lpc: FchPciFunc,
     /// Strict AMD FCH SPI100 controller at `0xFEC1_0000`.
     pub spi: AmdSpi100Controller,
-    /// PCIe GPP bridges: `00:01.0` -> bus 2 (NIC), `00:01.1` -> bus 3 (CXL).
+    /// PCIe GPP bridges:
+    /// - `00:01.0` -> bus 2 (NIC)
+    /// - `00:01.1` -> bus 3 (CXL)
+    /// - `00:01.2` -> bus 4 (NVMe)
+    /// - `00:01.3` -> bus 6 (AST1150 -> AST2600/2700 VGA on bus 7)
+    /// - `00:08.1` -> bus 5 (Internal Bus A: NBIF stub + FCH xHCI0)
     gpp_nic: GppBridge,
     gpp_cxl: GppBridge,
+    gpp_nvme: GppBridge,
+    gpp_vga: GppBridge,
+    gpp_bus_a: GppBridge,
+    /// Per-root-bridge AMD IOMMU PCI functions (`<rb_bus>:00.2`) and MMIO controllers.
+    iommus: BTreeMap<u8, VeniceIommuSlot>,
+    /// Optional PCIe NVMe SSD behind `00:01.2`.
+    pub nvme: Option<Nvme>,
+    /// Onboard ASPEED AST1150 bridge -> AST2600/2700 VGA behind `00:01.3`.
+    vga_bridge: PcieFunction,
+    vga: AstVga,
+    /// Internal Bus A multifunction NBIF stub (`bus_a:00.0`) + FCH USB 3.x xHCI0 (`bus_a:00.3`).
+    nbif_stub: PcieFunction,
+    pub xhci: XhciController,
     /// Optional Intel 82574L GbE NIC behind `00:01.0`.
     pub nic: Option<IntelGbE>,
     pxe_wire: Option<Rc<RefCell<PxeWire>>>,
@@ -809,12 +954,15 @@ pub struct Venice {
     pit_prev_level: bool,
     com1_irq: Line,
     nic_irq: Line,
-    cmos: Cmos,
+    pub cmos: Cmos,
     cf9: Cf9Reset,
     fch_ioapic: IoApic,
-    nbio_ioapics: Vec<IoApic>,
+    /// Per-root-bridge NBIO IOAPICs tagged with their RB bus for IOMMU DevID routing.
+    nbio_ioapics: Vec<(u8, IoApic)>,
     psp_bar_mmio: PspBarMmio,
-    fch_gpio: AmdGpio,
+    pub fch_gpio: AmdGpio,
+    i2c: [DesignWareI2c; 4],
+    dma_bus: femu_bus::DmaBus,
     fch_espi0: Latch<0x100>,
     fch_acpi_mmio: Latch<0x2000>,
     fch_secondary_mmio: Latch<0x2000>,
@@ -895,11 +1043,15 @@ impl Venice {
             bdf: Bdf::new(0, 0x14, 0),
             extra: Latch::default(),
         };
-        let fch_lpc = FchPciFunc {
+        let mut fch_lpc = FchPciFunc {
             spi: spi.clone(),
             bdf: Bdf::new(0, 0x14, 3),
             extra: Latch::default(),
         };
+        // Program Qilian FCH LPC ROM3 64-bit base (`0x2FFD_0000_0000`) at 0xA8/0xAC
+        // so DXE drivers such as AmdApcbDxeV4 find the linear 64 MiB flash window.
+        fch_lpc.extra.write(0xa8, Width::B4, 0x0000_0000);
+        fch_lpc.extra.write(0xac, Width::B4, 0x0000_2ffd);
 
         // Per-IOD SMN fabrics, Host Bridges, and Data Fabric functions (8 funcs per IOD).
         let total_iods =
@@ -991,21 +1143,72 @@ impl Venice {
         let cmos = Cmos::default();
 
         let mut nbio_ioapics = Vec::with_capacity(total_iods * 4);
-        for _ in 0..(total_iods * 4) {
-            nbio_ioapics.push(IoApic::with_8bit_id());
+        for iod in 0..total_iods {
+            let die_base_bus = (iod as u8).wrapping_mul(0x80);
+            for rb in 0..4u8 {
+                let rb_bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));
+                nbio_ioapics.push((rb_bus, IoApic::with_8bit_id()));
+            }
         }
 
         let psp_bar_mmio = PspBarMmio {
             smn: Rc::clone(&smns[0]),
         };
-        let fch_gpio = AmdGpio::new(256);
-        if config.gpio_default_high {
-            for pin in 0..256 {
-                if let Some(line) = fch_gpio.pin_line(pin) {
-                    line.set(true);
-                }
+        let mut fch_gpio = AmdGpio::new(256);
+        if !config.gpio_default_high {
+            // PinConfig::default() is active_low=true (unasserted line => PinSts=1).
+            // When gpio_default_high is false, switch to active_low=false so unasserted
+            // pins read low (PinSts=0) without falsely asserting InterruptSts.
+            for pin in 0..256u16 {
+                fch_gpio.configure_pin(
+                    pin,
+                    PinConfig {
+                        active_low: false,
+                        ..PinConfig::default()
+                    },
+                );
             }
         }
+        let i2c = std::array::from_fn(|_| {
+            DesignWareI2c::new(
+                DesignWareConfig::amd_fch(I2cSpeed::Standard100k),
+                clock.clone(),
+                I2cBus::new_shared(),
+            )
+        });
+
+        // Per-root-bridge AMD IOMMUs: IOD0 (00, 20, 40) and IOD1 (80, A0, C0),
+        // each aliasing its PCI capability block (`0x40..0x54`) to SMN `0x13f0_0040 + rb * 0x10_0000`.
+        let mut iommus = BTreeMap::new();
+        for (iod_idx, smn) in smns.iter().enumerate() {
+            let die_base_bus = (iod_idx as u8).wrapping_mul(0x80);
+            for rb in 0..3u32 {
+                let bus = die_base_bus.wrapping_add((rb as u8).wrapping_mul(0x20));
+                iommus.insert(
+                    bus,
+                    VeniceIommuSlot {
+                        pci: VeniceIommuPci::new(Rc::clone(smn), rb),
+                        iommu: AmdIommu::default(),
+                    },
+                );
+            }
+        }
+
+        // Internal Bus A multifunction NBIF stub (bus_a:00.0) + FCH USB 3.x xHCI0 (bus_a:00.3).
+        let nbif_stub = PcieFunction::new(Identity {
+            vendor: AMD_VENDOR,
+            device: 0x153e,
+            revision: 0x00,
+            class: 0x06_00_00,
+            header_type: 0x80,
+        });
+        let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
+        xhci.pci.header.interrupt_pin.set(4); // INTD#
+
+        // Onboard ASPEED AST1150 -> AST2600/2700 VGA behind 00:01.3 (bus 6 -> bus 7).
+        let mut vga_bridge = AstVga::ast1150_bridge();
+        vga_bridge.write(0x18, Width::B4, (7u64 << 16) | (7u64 << 8) | 6u64);
+        let vga = AstVga::ast2600();
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
         let mut fch_acpi_mmio = Latch::<0x2000>::default();
         // Default FCH PMIO SmiCmd port = 0xB2 (at FCH ACPI MMIO + 0x36A)
@@ -1053,6 +1256,15 @@ impl Venice {
             spi,
             gpp_nic: GppBridge::new(2),
             gpp_cxl: GppBridge::new(3),
+            gpp_nvme: GppBridge::new(4),
+            gpp_vga: GppBridge::with_range(6, 7),
+            gpp_bus_a: GppBridge::new(5),
+            iommus,
+            nvme: None,
+            vga_bridge,
+            vga,
+            nbif_stub,
+            xhci,
             nic,
             pxe_wire,
             cxl_state,
@@ -1073,6 +1285,8 @@ impl Venice {
             nbio_ioapics,
             psp_bar_mmio,
             fch_gpio,
+            i2c,
+            dma_bus: femu_bus::DmaBus::default(),
             fch_espi0,
             fch_acpi_mmio,
             fch_secondary_mmio: Latch::default(),
@@ -1134,9 +1348,65 @@ impl Venice {
         (self.mmconf_enabled, self.mmconf_base, self.mmconf_len)
     }
 
+    /// Attaches a PCIe NVMe SSD controller behind `00:01.2`, backed by `disk`.
+    pub fn attach_nvme(&mut self, disk: Vec<u8>) {
+        self.nvme = Some(Nvme::new(disk));
+    }
+
+    /// Returns a copy of the attached NVMe disk bytes, if present.
+    pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
+        self.nvme.as_ref().map(Nvme::disk_bytes)
+    }
+
+    /// Returns whether a CF9 platform reset is pending.
+    pub fn reset_pending(&self) -> bool {
+        self.cf9.triggered
+    }
+
+    /// Returns a full copy of the SPI NOR flash image.
+    pub fn flash_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0xffu8; self.flash.len()];
+        self.flash.read_raw(0, &mut out);
+        out
+    }
+
+    fn xhci_bar0(&self) -> Option<u64> {
+        if self.xhci.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
+            return None;
+        }
+        let lo = u64::from(self.xhci.pci.header.bar[0].get() & !0xf);
+        let hi = u64::from(self.xhci.pci.header.bar[1].get());
+        let base = lo | (hi << 32);
+        (base != 0).then_some(base)
+    }
+
+    fn iommu_mmio_base_for(&self, addr: u64) -> Option<(u8, u64)> {
+        for (&bus, slot) in &self.iommus {
+            if let Some(base) = slot.pci.mmio_base()
+                && addr >= base
+                && addr < base.saturating_add(IOMMU_MMIO_LEN)
+            {
+                return Some((bus, base));
+            }
+        }
+        None
+    }
+
+    fn rom3_base(&mut self) -> Option<u64> {
+        let lo = self.fch_lpc.extra.read(0xa8, Width::B4);
+        let hi = self.fch_lpc.extra.read(0xac, Width::B4);
+        let base = (hi << 32) | (lo & !0x03ff_ffff);
+        (base != 0).then_some(base)
+    }
+
     fn pci_hit(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
         let nic_bus = self.gpp_nic.secondary_bus();
         let cxl_bus = self.gpp_cxl.secondary_bus();
+        let nvme_bus = self.gpp_nvme.secondary_bus();
+        let bus_a = self.gpp_bus_a.secondary_bus();
+        let vga_br_bus = self.gpp_vga.secondary_bus();
+        let vga_br_sub = self.gpp_vga.subordinate_bus();
+        let vga_bus = self.vga_bridge.read(0x19, Width::B1) as u8;
         match (bdf.bus, bdf.device, bdf.function) {
             // IOD0 Root Bridges matching DF bus map (0x00, 0x20, 0x40)
             (0x00 | 0x20 | 0x40, 0x00, 0) => {
@@ -1146,14 +1416,23 @@ impl Venice {
             (0x80 | 0xa0 | 0xc0, 0x00, 0) if self.host_bridges.len() > 1 => {
                 Some(Hit::new(&mut self.host_bridges[1], reg, "pci iod1_nb"))
             }
-            // GPP Root Port for NIC (00:01.0 -> secondary bus, default 2)
-            (0x00, 0x01, 0) if self.nic.is_some() => {
-                Some(Hit::new(&mut self.gpp_nic, reg, "pci 00:01.0"))
-            }
+            // Per-root-bridge AMD IOMMUs (<rb_bus>:00.2)
+            (bus, 0x00, 2) if self.iommus.contains_key(&bus) => self
+                .iommus
+                .get_mut(&bus)
+                .map(|slot| Hit::new(&mut slot.pci, reg, "iommu_pci")),
+            // GPP Root Port for NIC (00:01.0 -> secondary bus, default 2; always present as fn 0)
+            (0x00, 0x01, 0) => Some(Hit::new(&mut self.gpp_nic, reg, "pci 00:01.0")),
             // GPP Root Port for CXL (00:01.1 -> secondary bus, default 3)
             (0x00, 0x01, 1) if self.cxl_pci.is_some() => {
                 Some(Hit::new(&mut self.gpp_cxl, reg, "pci 00:01.1"))
             }
+            // GPP Root Port for NVMe (00:01.2 -> secondary bus, default 4)
+            (0x00, 0x01, 2) => Some(Hit::new(&mut self.gpp_nvme, reg, "pci 00:01.2")),
+            // GPP Root Port for onboard BMC VGA (00:01.3 -> secondary bus, default 6)
+            (0x00, 0x01, 3) => Some(Hit::new(&mut self.gpp_vga, reg, "pci 00:01.3")),
+            // Internal PCIe GPP Bridge 0 to Bus A (00:08.1 -> secondary bus, default 5)
+            (0x00, 0x08, 1) => Some(Hit::new(&mut self.gpp_bus_a, reg, "pci 00:08.1")),
             // Intel 82574L NIC behind GPP NIC bridge
             (bus, 0x00, 0) if bus != 0 && bus == nic_bus => self
                 .nic
@@ -1164,6 +1443,27 @@ impl Venice {
                 .cxl_pci
                 .as_mut()
                 .map(|c| Hit::new(c, reg, "pci cxl_t3")),
+            // NVMe SSD behind GPP NVMe bridge
+            (bus, 0x00, 0) if bus != 0 && bus == nvme_bus => self
+                .nvme
+                .as_mut()
+                .map(|nvme| Hit::new(&mut nvme.pci, reg, "nvme_pci")),
+            // Internal Bus A: NBIF multifunction stub (bus_a:00.0) & FCH xHCI0 (bus_a:00.3)
+            (bus, 0x00, 0) if bus != 0 && bus == bus_a => {
+                Some(Hit::new(&mut self.nbif_stub, reg, "nbif_pci"))
+            }
+            (bus, 0x00, 3) if bus != 0 && bus == bus_a => {
+                Some(Hit::new(&mut self.xhci.pci, reg, "xhci_pci"))
+            }
+            // AST1150 bridge -> AST2600/2700 VGA behind 00:01.3
+            (bus, 0x00, 0) if bus != 0 && bus == vga_br_bus => {
+                Some(Hit::new(&mut self.vga_bridge, reg, "ast1150_bridge"))
+            }
+            (bus, 0x00, 0)
+                if bus != 0 && bus == vga_bus && vga_br_bus != 0 && bus > vga_br_bus && bus <= vga_br_sub =>
+            {
+                Some(Hit::new(self.vga.config_mut(), reg, "ast_vga"))
+            }
             // Qilian FCH SMBus (00:14.0) & LPC/eSPI (00:14.3)
             (0x00, 0x14, 0) => Some(Hit::new(&mut self.fch_smbus, reg, "pci 00:14.0 (SMBus)")),
             (0x00, 0x14, 3) => Some(Hit::new(&mut self.fch_lpc, reg, "pci 00:14.3 (LPC)")),
@@ -1317,12 +1617,17 @@ impl Chipset for Venice {
         }
 
         // 3. Intel 82574L NIC BAR0 (128 KiB), gated by Command.MSE
-        if let Some(ref mut nic) = self.nic {
+        let nic_hit = self.nic.as_ref().and_then(|nic| {
             let mse = (nic.config().command.get() & CMD_MEM_ENABLE) != 0;
             let bar0 = u64::from(nic.config().bar[0].get() & !0xf);
-            if mse && bar0 != 0 && bar0 < 0xfffe_0000 && addr >= bar0 && addr < bar0 + 0x2_0000 {
-                return Some(Hit::new(nic, addr - bar0, "nic_82574l"));
-            }
+            (mse && bar0 != 0 && bar0 < 0xfffe_0000 && addr >= bar0 && addr < bar0 + 0x2_0000)
+                .then(|| addr - bar0)
+        });
+        if let Some(off) = nic_hit {
+            return self
+                .nic
+                .as_mut()
+                .map(|nic| Hit::new(nic, off, "nic_82574l"));
         }
 
         // 4. CXL Type-3 BAR0 (Component/HDM), BAR2 (Device/Mailbox), and committed HPA memory
@@ -1344,6 +1649,47 @@ impl Chipset for Venice {
             }
         }
 
+        // 4b. AMD IOMMU MMIO (512 KiB per root bridge)
+        if let Some((bus, iommu_base)) = self.iommu_mmio_base_for(addr) {
+            return self
+                .iommus
+                .get_mut(&bus)
+                .map(|slot| Hit::new(&mut slot.iommu, addr - iommu_base, "iommu"));
+        }
+
+        // 4c. PCIe NVMe controller BAR0 MMIO
+        if let Some(bar0) = self.nvme.as_ref().and_then(Nvme::bar0)
+            && addr >= bar0
+            && addr < bar0 + u64::from(nvme::BAR0_SIZE)
+        {
+            return self
+                .nvme
+                .as_mut()
+                .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
+        }
+
+        // 4d. Internal FCH xHCI0 controller BAR0 MMIO (64 KiB)
+        if let Some(bar0) = self.xhci_bar0()
+            && addr >= bar0
+            && addr < bar0 + XHCI_MMIO_LEN
+        {
+            return Some(Hit::new(&mut self.xhci, addr - bar0, "xhci"));
+        }
+
+        // 4e. Onboard ASPEED BMC VGA BAR MMIO windows (only inspect when MSE is set)
+        if (self.vga.config().command.get() & CMD_MEM_ENABLE) != 0
+            && let Some((bar, base, _)) = self
+                .vga
+                .mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| addr >= base && addr < base + len)
+        {
+            return self
+                .vga
+                .bar_device_for(bar)
+                .map(|dev| Hit::new(dev, addr - base, "ast_vga"));
+        }
+
         // 5. PSP BAR MMIO (1 MiB, programmed via SMN 0x13B1_02E0/02E4 on IOD0)
         if let Some(psp_base) = self.smns[0].borrow().psp_bar_base()
             && addr >= psp_base
@@ -1363,7 +1709,7 @@ impl Chipset for Venice {
                     let idx = iod_idx * 4 + rb as usize;
                     drop(smn);
                     return Some(Hit::new(
-                        &mut self.nbio_ioapics[idx],
+                        &mut self.nbio_ioapics[idx].1,
                         addr - base,
                         "nbio_ioapic",
                     ));
@@ -1443,6 +1789,13 @@ impl Chipset for Venice {
             ));
         }
 
+        // 9b. Qilian FCH DesignWare I2C0..I2C3 (0xFEDC_2000..0xFEDC_6000)
+        for (idx, &base) in I2C_BASES.iter().enumerate() {
+            if (base..base + DESIGNWARE_MMIO_LEN).contains(&addr) {
+                return Some(Hit::new(&mut self.i2c[idx], addr - base, "fch_i2c"));
+            }
+        }
+
         // 10. Top 16 MiB Flash MMIO window (0xFF00_0000..0x1_0000_0000 -> BIOS region 0..16 MiB)
         if (0xff00_0000..0x1_0000_0000).contains(&addr) {
             return Some(Hit::new(
@@ -1452,13 +1805,11 @@ impl Chipset for Venice {
             ));
         }
 
-        // 11. Venice 64 MiB linear ROM3 window (0x2FFD_0000_0000..0x2FFD_0400_0000)
-        if (0x2ffd_0000_0000..0x2ffd_0400_0000).contains(&addr) {
-            return Some(Hit::new(
-                &mut self.flash_mmio,
-                addr - 0x2ffd_0000_0000,
-                "flash_rom3",
-            ));
+        // 11. Venice 64 MiB linear ROM3 window (base from FCH LPC 00:14.3 0xA8/0xAC)
+        if let Some(rom3) = self.rom3_base()
+            && (rom3..rom3 + 0x0400_0000).contains(&addr)
+        {
+            return Some(Hit::new(&mut self.flash_mmio, addr - rom3, "flash_rom3"));
         }
 
         None
@@ -1539,9 +1890,10 @@ impl Chipset for Venice {
             }
         }
         if self.cxl_pci.is_some()
-            && let Some(dpa) = self.cxl_state.borrow().resolve_hpa(addr)
+            && let Some((dpa, avail)) = self.cxl_state.borrow().resolve_hpa_window(addr)
         {
-            return self.cxl_state.borrow().read_mem(dpa, buf);
+            let len = (buf.len() as u64).min(avail) as usize;
+            return self.cxl_state.borrow().read_mem(dpa, &mut buf[..len]);
         }
         0
     }
@@ -1560,6 +1912,48 @@ impl Chipset for Venice {
         self.spi.tick();
         self.handle_pending_mpio_get_ask();
         self.handle_pending_psp_armor();
+        // Process IOMMU command buffers across all root bridges.
+        for slot in self.iommus.values_mut() {
+            slot.iommu.process_commands(&mut self.ram);
+        }
+        // Tick NVMe DMA (translated through IOD0 RB0 IOMMU when enabled).
+        let nvme_bus = self.gpp_nvme.secondary_bus();
+        if nvme_bus != 0
+            && let Some(nvme) = &mut self.nvme
+            && nvme.has_pending()
+            && let Some(slot) = self.iommus.get(&0)
+        {
+            let xlat = IommuTranslator {
+                iommu: &slot.iommu,
+                dev_id: u16::from(nvme_bus) << 8,
+            };
+            nvme.process_dma(&mut self.ram, &xlat);
+        }
+        // Tick internal FCH xHCI0 DMA and mirror PCI Status.IS / INTx.
+        let xhci_cmd = self.xhci.pci.header.command.get();
+        if self.xhci_bar0().is_some() {
+            self.xhci
+                .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
+            self.xhci.process(&mut self.ram);
+        }
+        let xhci_int_pending = self.xhci.interrupt_pending();
+        let xhci_sts = self.xhci.pci.header.status.get();
+        self.xhci.pci.header.status.set(if xhci_int_pending {
+            xhci_sts | (1 << 3)
+        } else {
+            xhci_sts & !(1 << 3)
+        });
+        let xhci_irq_active = xhci_int_pending && (xhci_cmd & CMD_INTX_DISABLE) == 0;
+        if let Some((_, ioapic)) = self.nbio_ioapics.first_mut() {
+            ioapic.set_level(3, xhci_irq_active);
+        }
+        // Tick FCH DesignWare I2C controllers.
+        {
+            let mut dma = DmaContext::new(&mut self.ram, &mut self.dma_bus, true);
+            for ctrl in &mut self.i2c {
+                ctrl.tick(&mut dma);
+            }
+        }
         // Tick Intel 82574L NIC DMA + wire RX/TX
         if let Some(ref mut nic) = self.nic {
             nic.process(&mut self.ram);
@@ -1568,16 +1962,24 @@ impl Chipset for Venice {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.hpet.next_event_ns()
+        [self.hpet.next_event_ns(), self.xhci.next_event_ns()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.fch_ioapic.highest_pending_vector().is_some()
-            || self
-                .nbio_ioapics
-                .iter()
-                .any(|io| io.highest_pending_vector().is_some())
-            || self.pic.pending()
+        let iommus = &self.iommus;
+        let ram = &mut self.ram;
+        let fch = self
+            .fch_ioapic
+            .highest_pending_vector_with(|rte| resolve_ioapic_rte(iommus, ram, 0, 0x00a0, rte))
+            .is_some();
+        fch || self.nbio_ioapics.iter().any(|(bus, io)| {
+            let dev_id = (u16::from(*bus) << 8) | 0x0001;
+            io.highest_pending_vector_with(|rte| resolve_ioapic_rte(iommus, ram, *bus, dev_id, rte))
+                .is_some()
+        }) || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -1586,11 +1988,19 @@ impl Chipset for Venice {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        if let Some(v) = self.fch_ioapic.acknowledge() {
+        let iommus = &self.iommus;
+        let ram = &mut self.ram;
+        if let Some(v) = self
+            .fch_ioapic
+            .acknowledge_with(|rte| resolve_ioapic_rte(iommus, ram, 0, 0x00a0, rte))
+        {
             return v;
         }
-        for io in &mut self.nbio_ioapics {
-            if let Some(v) = io.acknowledge() {
+        for (bus, io) in &mut self.nbio_ioapics {
+            let dev_id = (u16::from(*bus) << 8) | 0x0001;
+            if let Some(v) =
+                io.acknowledge_with(|rte| resolve_ioapic_rte(iommus, ram, *bus, dev_id, rte))
+            {
                 return v;
             }
         }
@@ -1598,9 +2008,16 @@ impl Chipset for Venice {
     }
 
     fn eoi(&mut self, vector: u8) {
-        self.fch_ioapic.eoi(vector);
-        for io in &mut self.nbio_ioapics {
-            io.eoi(vector);
+        let iommus = &self.iommus;
+        let ram = &mut self.ram;
+        self.fch_ioapic.eoi_with(vector, |rte| {
+            resolve_ioapic_rte(iommus, ram, 0, 0x00a0, rte)
+        });
+        for (bus, io) in &mut self.nbio_ioapics {
+            let dev_id = (u16::from(*bus) << 8) | 0x0001;
+            io.eoi_with(vector, |rte| {
+                resolve_ioapic_rte(iommus, ram, *bus, dev_id, rte)
+            });
         }
     }
 
@@ -1643,5 +2060,145 @@ impl Chipset for Venice {
             out.push(format!("SPI VIOLATION: {v}"));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_venice(gpio_default_high: bool) -> Venice {
+        let mut boot = PspBootImage {
+            efs_off: 0,
+            efs_gen_word: 0,
+            flash_window_base: 0,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            active_slot_range: None,
+            bios_dir_off: 0,
+            bl2_ram_addr: 0x10_0000,
+            bl2_bytes: vec![0; 0x100],
+            reset_dst: 0x7000_0000,
+            reset_image: vec![0x90; 0x1000],
+            reset_cs_base: 0x7000_0000,
+            apob_dst: Some(0x0020_0000),
+            rom_page: 0,
+        };
+        boot.reset_image[0xfff] = 0xf4;
+        Venice::new(
+            vec![0xff; 16 * 1024 * 1024],
+            boot,
+            Clock::new(),
+            Box::new(std::io::sink()),
+            VeniceConfig {
+                gpio_default_high,
+                ..VeniceConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn venice_exposes_rom3_base_gpio_polarity_iommus_cxl_mem_and_fch_peripherals() {
+        // 1. gpio_default_high=true => PinSts(bit 16)=1, InterruptSts(bit 28)=0.
+        let mut v = test_venice(true);
+        let pin0 = {
+            let hit = v.memory(0xfed8_1500, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B4) as u32
+        };
+        assert_ne!(pin0 & (1 << 16), 0, "PinSts must read high");
+        assert_eq!(pin0 & (1 << 28), 0, "InterruptSts must start clear");
+
+        // gpio_default_high=false => PinSts=0, InterruptSts=0.
+        let mut v_low = test_venice(false);
+        let pin0_low = {
+            let hit = v_low.memory(0xfed8_1500, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B4) as u32
+        };
+        assert_eq!(pin0_low & (1 << 16), 0, "PinSts must read low");
+        assert_eq!(pin0_low & (1 << 28), 0, "InterruptSts must start clear");
+
+        // 2. FCH LPC 00:14.3 exposes Venice ROM3 64-bit base (0x2FFD_0000_0000) at 0xA8/0xAC.
+        let rom3_lo = {
+            let hit = v.pci_hit(Bdf::new(0, 0x14, 3), 0xa8).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        let rom3_hi = {
+            let hit = v.pci_hit(Bdf::new(0, 0x14, 3), 0xac).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!((rom3_hi << 32) | rom3_lo, 0x2ffd_0000_0000);
+
+        // 3. Per-RB IOMMUs (IOD0 + IOD1) alias PCI capability 0x40..0x54 to SMN and decode 512 KiB MMIO.
+        for bus in [0x00u8, 0x20, 0x40, 0x80, 0xa0, 0xc0] {
+            let id = {
+                let hit = v.pci_hit(Bdf::new(bus, 0, 2), 0x00).unwrap();
+                hit.device.read(hit.offset, Width::B4) as u32
+            };
+            assert_eq!(id & 0xffff, 0x1022);
+        }
+        // Programming RB0 IOMMU base via SMN moves the 512 KiB MMIO decoder and reflects in PCI 0x44.
+        assert!(v.memory(0xfe80_0030, Access::default()).is_none());
+        v.smns[0].borrow_mut().write(0x13f0_0044, 0xfe80_0001);
+        let pci_bar = {
+            let hit = v.pci_hit(Bdf::new(0, 0, 2), 0x44).unwrap();
+            hit.device.read(hit.offset, Width::B4) as u32
+        };
+        assert_eq!(pci_bar, 0xfe80_0001);
+        let iommu0_efr = {
+            let hit = v.memory(0xfe80_0030, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B8)
+        };
+        assert_ne!(iommu0_efr, 0);
+
+        // 4. CXL Type-3 HDM commit backs HPA memory via sparse pages.
+        {
+            let hit = v.pci_hit(Bdf::new(3, 0, 0), 0x10).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0xe910_0000);
+        }
+        {
+            let hit = v.pci_hit(Bdf::new(3, 0, 0), 0x04).unwrap();
+            hit.device
+                .write(hit.offset, Width::B2, u64::from(CMD_MEM_ENABLE));
+        }
+        let hpa = 0x40_0000_0000u64;
+        for (off, val) in [
+            (0x1020u64, hpa & 0xffff_ffff),
+            (0x1024, hpa >> 32),
+            (0x1028, 0x4000_0000),
+            (0x102c, 0),
+            (0x1030, 1 << 9), // Commit
+            (0x1014, 1 << 1), // HDM Global Enable
+        ] {
+            let hit = v.memory(0xe910_0000 + off, Access::default()).unwrap();
+            hit.device.write(hit.offset, Width::B4, val);
+        }
+        {
+            let hit = v.memory(hpa + 0x1230, Access::default()).unwrap();
+            hit.device
+                .write(hit.offset, Width::B8, 0x0123_4567_89ab_cdef);
+        }
+        let readback = {
+            let hit = v.memory(hpa + 0x1230, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B8)
+        };
+        assert_eq!(readback, 0x0123_4567_89ab_cdef);
+
+        // 5. NVMe, xHCI, BMC VGA, and I2C decode cleanly with expected vendor IDs.
+        v.attach_nvme(vec![0u8; 4096]);
+        let nvme_vid = {
+            let hit = v.pci_hit(Bdf::new(4, 0, 0), 0x00).unwrap();
+            hit.device.read(hit.offset, Width::B2)
+        };
+        assert_eq!(nvme_vid, 0x144d);
+        let xhci_vid = {
+            let hit = v.pci_hit(Bdf::new(5, 0, 3), 0x00).unwrap();
+            hit.device.read(hit.offset, Width::B2)
+        };
+        assert_eq!(xhci_vid, 0x1022);
+        let vga_vid = {
+            let hit = v.pci_hit(Bdf::new(7, 0, 0), 0x00).unwrap();
+            hit.device.read(hit.offset, Width::B2)
+        };
+        assert_eq!(vga_vid, 0x1a03);
+        assert!(v.memory(0xfedc_2000, Access::default()).is_some()); // I2C0
     }
 }
