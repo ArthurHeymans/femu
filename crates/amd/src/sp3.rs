@@ -118,7 +118,7 @@ pub fn dxio_req_name(req: u32) -> &'static str {
         0x22 => "SET_VARIABLE",
         0x23 => "LOAD_DATA",
         0x24 => "LOAD_CAPS",
-        0x2b => "GET_CAPS",
+        0x2b => "GET_DELI_INFO",
         0x2d => "RELOAD_SM",
         0x34 => "POST_TRAINING",
         0x3a => "SET_RUNTIME_PROP",
@@ -493,6 +493,15 @@ impl Sp3Smn {
                                 0x0f => self.dxio_ret_after_conf = args[2] != 0,
                                 _ => {}
                             }
+                            self.set_smu_arg(0, DXIO_OK);
+                        }
+                        0x2b => {
+                            // Rome and Milan request a per-descriptor DELI dump.
+                            // We acknowledge it but do not populate the DMA buffer.
+                            detail.push_str(&format!(
+                                " descriptor={} dwords={} (assumed success)",
+                                args[4], args[3]
+                            ));
                             self.set_smu_arg(0, DXIO_OK);
                         }
                         0x307 => {
@@ -2314,8 +2323,17 @@ mod tests {
             smn.write(SMU_V11_ARG_BASE, 0x09); // GET_SM_STATE
             smn.write(SMU_V11_MSG, 0x08);
             assert_eq!(smn.read(SMU_V11_ARG_BASE + 8), 0x0f); // MAPPED
+
+            smn.write(SMU_V11_RESP, 0);
+            smn.write(SMU_V11_ARG_BASE, 0x2b);
+            smn.write(SMU_V11_ARG_BASE + 12, 0x1b);
+            smn.write(SMU_V11_ARG_BASE + 16, 0x10);
+            smn.write(SMU_V11_MSG, 0x08);
         }
         let events = sp3.take_trace_events();
+        assert!(events.iter().any(|e| {
+            e.contains("dxio=0x2b(GET_DELI_INFO) descriptor=16 dwords=27 (assumed success)")
+        }));
         assert!(events.iter().any(|e| e.contains("GetSmuVersion")));
         assert!(
             events
