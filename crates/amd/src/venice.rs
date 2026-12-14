@@ -33,6 +33,10 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::apob::{CxlApobRegion, HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
 use crate::bmc::{Ast2700Sio, AstVga, IpmiKcs, KcsUnknownPolicy};
+use crate::fabric::{
+    DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
+    SocketCount, SocketTopology, decode_ecam,
+};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FlashMmapView,
     PciIntr, PostPort, SwSmiState,
@@ -41,7 +45,6 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::phoenix::{CXL_CHBCR_BASE, Hpet};
 use crate::psp_boot::PspBootImage;
-use crate::smn::{IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT};
 use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
 
 /// AMD IOMMU MMIO window size (512 KiB per root bridge).
@@ -182,7 +185,8 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         0x8000_001e => {
             regs[0] = apic_id;
             regs[1] = apic_id;
-            regs[2] = 0;
+            let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
+            regs[2] = (nodes_per_proc << 8) | u32::from(topology.die);
         }
         _ => {}
     }
@@ -249,15 +253,34 @@ fn venice_msrs() -> Vec<MsrSpec> {
     msrs
 }
 
-/// Returns the Venice SP7 `CpuModel` for the given core count.
+/// Returns the Venice SP7 `CpuModel` for the given core count (1P).
 pub fn venice_cpu(cores: usize) -> CpuModel {
+    venice_cpu_with_sockets(SocketCount::One, cores)
+}
+
+/// Returns the Venice SP7 `CpuModel` for `sockets` (1P or 2P) with `cores_per_socket`
+/// logical cores per socket.
+pub fn venice_cpu_with_sockets(sockets: SocketCount, cores_per_socket: usize) -> CpuModel {
+    let per_socket = cores_per_socket.clamp(1, MAX_CORES);
+    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(4);
+    let topo = SocketTopology {
+        sockets,
+        dies_per_socket: 1,
+        rbs_per_die: 3,
+        buses_per_rb: 0x20,
+        cores_per_die: per_socket,
+        apic_socket_shift: shift,
+        apic_die_shift: 0,
+    };
+    let topology = topo.cpu_topologies();
+    let cores = topology.len();
     CpuModel {
         vendor: CpuVendor::Amd,
         signature: SIGNATURE,
         cpuid,
         msrs: venice_msrs(),
-        cores: cores.clamp(1, MAX_CORES),
-        topology: Vec::new(),
+        cores,
+        topology,
         tsc_mhz: 3200,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -346,119 +369,12 @@ impl Device for S5ResetStatus {
     }
 }
 
-/// Venice IOD Host Bridge (`bus:00.0`, `1022:153a`) providing SMN index/data access.
-struct VeniceHostBridge {
-    header: Header,
-    smn: Rc<RefCell<VeniceSmn>>,
-    smn_idx_60: u32,
-    smn_idx_b8: u32,
-    smn_idx_c4: u32,
-    extra: Latch<0xfc0>,
-}
-
-impl VeniceHostBridge {
-    fn new(smn: Rc<RefCell<VeniceSmn>>) -> Self {
-        let header = Header::new(Identity {
-            vendor: AMD_VENDOR,
-            device: 0x153a, // Venice/Weisshorn Root Complex
-            revision: 0x00,
-            class: 0x06_00_00,
-            header_type: 0x80,
-        });
-        Self {
-            header,
-            smn,
-            smn_idx_60: 0,
-            smn_idx_b8: 0,
-            smn_idx_c4: 0,
-            extra: Latch::default(),
-        }
-    }
-}
-
-impl Device for VeniceHostBridge {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if offset < 0x40 {
-            return self.header.read(offset, width);
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x60 => self.smn_idx_60,
-            0x64 => self.smn.borrow_mut().read(self.smn_idx_60),
-            0xb8 => self.smn_idx_b8,
-            0xbc => self.smn.borrow_mut().read(self.smn_idx_b8),
-            0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn.borrow_mut().read(self.smn_idx_c4),
-            _ => return self.extra.read(offset - 0x40, width),
-        };
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset < 0x40 {
-            self.header.write(offset, width, value);
-            return;
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        match aligned {
-            0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_60)
-                };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
-            0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_b8)
-                };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
-            0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_c4)
-                };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
-            _ => self.extra.write(offset - 0x40, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x60 => Some("smn_index_60".into()),
-            0x64 => Some(format!("smn[{:#010x}]", self.smn_idx_60)),
-            0xb8 => Some("smn_index".into()),
-            0xbc => Some(format!("smn[{:#010x}]", self.smn_idx_b8)),
-            0xc4 => Some("smn_index_c4".into()),
-            0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
-            _ if offset < 0x40 => self.header.name(offset),
-            _ => None,
-        }
-    }
-}
-
-/// Data Fabric v4.5 (Wh) PCI device group (`00:18.0..7` per IOD).
+/// Data Fabric v4.5 (Wh) PCI device group (`00:18..1B.0..7` per IOD).
 ///
 /// Supports direct broadcast accesses and FICAA (`F4x08C`) / FICAD (`F4x0B8`)
 /// instance-targeted indirect accesses, pre-populated with Venice topology and
 /// 32-slot 56-bit `F7x200` DRAM address maps.
-struct DataFabricIod {
+pub struct DataFabricIod {
     socket: u8,
     die: u8,
     ficaa: u32,
@@ -491,24 +407,27 @@ impl DataFabricIod {
             inst_regs.insert((inst, 0, 0x50), (fid << 8) | 0x0e);
         }
 
-        // Pre-populate CfgAddrMap (F0xC80..F0xCAC) for all 3 SP7 IOS root bridges per IOD:
-        // IOD0 (IOS 0x26..0x28): buses 0x00..0x1F, 0x20..0x3F, 0x40..0x7F
-        // IOD1 (IOS 0x66..0x68): buses 0x80..0x9F, 0xA0..0xBF, 0xC0..0xFF
+        // Pre-populate CfgAddrMap (F0xC80..F0xCFF) for all 3 SP7 IOS root bridges per IOD
+        // across all sockets (socket s uses PCI segment s):
+        //   IOD0 (IOS 0x26..0x28): buses 0x00..0x1F, 0x20..0x3F, 0x40..0x7F
+        //   IOD1 (IOS 0x66..0x68): buses 0x80..0x9F, 0xA0..0xBF, 0xC0..0xFF
         let rbs_per_iod: u32 = 3;
         let mut pair = 0u16;
-        for d in 0..u32::from(dies_per_socket.max(1)) {
-            let die_base = d * 0x80;
-            for rb in 0..rbs_per_iod {
-                let bus_base = die_base + rb * 0x20;
-                let bus_lim = if rb + 1 == rbs_per_iod {
-                    die_base + 0x7f
-                } else {
-                    bus_base + 0x1f
-                };
-                let dst_fid = (d << 6) | (0x26 + rb);
-                regs.insert((0, 0xc80 + pair * 8), (bus_base << 16) | 3);
-                regs.insert((0, 0xc84 + pair * 8), (bus_lim << 16) | dst_fid);
-                pair += 1;
+        for s in 0..u32::from(total_sockets.max(1)) {
+            for d in 0..u32::from(dies_per_socket.max(1)) {
+                let die_base = d * 0x80;
+                for rb in 0..rbs_per_iod {
+                    let bus_base = die_base + rb * 0x20;
+                    let bus_lim = if rb + 1 == rbs_per_iod {
+                        die_base + 0x7f
+                    } else {
+                        bus_base + 0x1f
+                    };
+                    let dst_fid = (s << 7) | (d << 6) | (0x26 + rb);
+                    regs.insert((0, 0xc80 + pair * 8), (bus_base << 16) | (s << 8) | 3);
+                    regs.insert((0, 0xc84 + pair * 8), (bus_lim << 16) | dst_fid);
+                    pair += 1;
+                }
             }
         }
 
@@ -591,36 +510,29 @@ impl DataFabricIod {
     }
 }
 
-/// Per-function PCI Device handle for one Data Fabric function (`00:18..1B.0..7`).
-struct DataFabricFunc {
-    df: Rc<RefCell<DataFabricIod>>,
-    func: u8,
-}
-
-impl Device for DataFabricFunc {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
+impl DfNode for DataFabricIod {
+    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
         let aligned = (offset & !3) as u16;
         let shift = (offset & 3) * 8;
-        let v = self.df.borrow().read_func(self.func, aligned);
+        let v = DataFabricIod::read_func(self, func, aligned);
         (u64::from(v) >> shift) & width.mask()
     }
 
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
+    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
         let aligned = (offset & !3) as u16;
         let shift = (offset & 3) * 8;
         let mask = (width.mask() as u32) << shift;
-        let mut df = self.df.borrow_mut();
         let cur = if width == Width::B4 {
             0
         } else {
-            df.read_func(self.func, aligned)
+            DataFabricIod::read_func(self, func, aligned)
         };
         let next = (cur & !mask) | (((value as u32) << shift) & mask);
-        df.write_func(self.func, aligned, next);
+        DataFabricIod::write_func(self, func, aligned, next);
     }
 
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(self.df.borrow().label(self.func, (offset & !3) as u16))
+    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
+        Some(self.label(func, (offset & !3) as u16))
     }
 }
 
@@ -784,149 +696,14 @@ impl Device for FchPmioPort {
     }
 }
 
-/// PSP BAR MMIO window (1 MiB) forwarding accesses to `VeniceSmn` at `0x0380_0000 + offset`.
-struct PspBarMmio {
-    smn: Rc<RefCell<VeniceSmn>>,
-}
-
-impl Device for PspBarMmio {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let aligned = (offset & !3) as u32;
-        let shift = (offset & 3) * 8;
-        let val = self.smn.borrow_mut().read(0x0380_0000 + aligned);
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let aligned = (offset & !3) as u32;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let mut smn = self.smn.borrow_mut();
-        let cur = if width == Width::B4 {
-            0
-        } else {
-            smn.read(0x0380_0000 + aligned)
-        };
-        let next = (cur & !mask) | (((value as u32) << shift) & mask);
-        smn.write(0x0380_0000 + aligned, next);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("psp_bar[{offset:#07x}]"))
-    }
-}
-
-/// Per-RB AMD IOMMU PCI function (`<rb_bus>:00.2`, `1022:153b`) aliasing its
-/// capability block (`0x40..0x54`) directly to that IOD's SMN (`0x13f0_0040 + rb * 0x10_0000`).
-struct VeniceIommuSlot {
-    pci: VeniceIommuPci,
-    iommu: AmdIommu,
-}
-
-struct VeniceIommuPci {
-    func: PcieFunction,
-    smn: Rc<RefCell<VeniceSmn>>,
-    smn_base: u32,
-}
-
-impl VeniceIommuPci {
-    fn new(smn: Rc<RefCell<VeniceSmn>>, rb_on_iod: u32) -> Self {
-        let smn_base = VENICE_IOMMU_SMN_BASE + rb_on_iod * 0x10_0000;
-        {
-            let mut s = smn.borrow_mut();
-            s.write(smn_base + 0x40, IOMMU_CAP_HEADER_DEFAULT);
-            s.write(smn_base + 0x44, 0);
-            s.write(smn_base + 0x48, 0);
-            s.write(smn_base + 0x50, IOMMU_CAP_MISC_DEFAULT);
-        }
-        let mut func = PcieFunction::new(Identity {
-            vendor: AMD_VENDOR,
-            device: 0x153b, // Venice/Weisshorn IOMMU
-            revision: 0x00,
-            class: 0x08_06_00,
-            header_type: 0x00,
-        });
-        for bar in 0..6 {
-            func.header.set_unused_bar(bar);
-        }
-        func.header.status.set(0x0010); // Capabilities List
-        func.header.capabilities_ptr.set(0x40);
-        Self {
-            func,
-            smn,
-            smn_base,
-        }
-    }
-
-    fn mmio_base(&self) -> Option<u64> {
-        let mut s = self.smn.borrow_mut();
-        let lo = s.read(self.smn_base + 0x44);
-        if lo & 1 == 0 {
-            return None;
-        }
-        let hi = s.read(self.smn_base + 0x48);
-        let base = (u64::from(hi) << 32) | u64::from(lo & !0x7_ffff);
-        (base != 0).then_some(base)
-    }
-}
-
-impl Device for VeniceIommuPci {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if (0x40..0x54).contains(&offset) {
-            let aligned = (offset as u32) & !3;
-            let shift = (offset & 3) * 8;
-            let val = self.smn.borrow_mut().read(self.smn_base + aligned);
-            return (u64::from(val) >> shift) & width.mask();
-        }
-        self.func.read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if (0x40..0x54).contains(&offset) {
-            let aligned = (offset as u32) & !3;
-            let shift = (offset & 3) * 8;
-            let mask = (width.mask() as u32).wrapping_shl(shift as u32);
-            let shifted = (value as u32).wrapping_shl(shift as u32) & mask;
-            let mut smn = self.smn.borrow_mut();
-            let cur = if width == Width::B4 {
-                0
-            } else {
-                smn.read(self.smn_base + aligned)
-            };
-            smn.write(self.smn_base + aligned, (cur & !mask) | shifted);
-            return;
-        }
-        self.func.write(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("iommu_pci[{offset:#x}]"))
-    }
-}
-
-fn resolve_ioapic_rte(
-    iommus: &BTreeMap<u8, VeniceIommuSlot>,
-    ram: &mut Ram,
-    bus: u8,
-    dev_id: u16,
-    rte: u64,
-) -> Option<u8> {
-    iommus.get(&bus).map_or_else(
-        || Some((rte & 0xff) as u8),
-        |slot| slot.iommu.resolve_ioapic_vector(ram, dev_id, rte),
-    )
-}
-
 /// Complete AMD Venice SP7 chipset implementing [`femu_pc::Chipset`].
 pub struct Venice {
     pub config: VeniceConfig,
     pub ram: Ram,
     pub flash: NorFlash,
     pub boot: PspBootImage,
-    /// Per-IOD SMN fabrics (index = `(socket << 1) | die`).
-    pub smns: Vec<Rc<RefCell<VeniceSmn>>>,
-    host_bridges: Vec<VeniceHostBridge>,
-    df_funcs: Vec<DataFabricFunc>,
+    /// Multi-socket/multi-IOD Venice fabric (DF nodes, SMNs, Host Bridges, IOMMUs, NBIO IOAPICs, PSP BARs, secondary FCHs).
+    pub fabric: ServerFabric<VeniceSmn, DataFabricIod>,
     /// Qilian FCH PCI config functions (`00:14.0` SMBus, `00:14.3` LPC/eSPI).
     fch_smbus: FchPciFunc,
     fch_lpc: FchPciFunc,
@@ -943,8 +720,6 @@ pub struct Venice {
     gpp_nvme: GppBridge,
     gpp_vga: GppBridge,
     gpp_bus_a: GppBridge,
-    /// Per-root-bridge AMD IOMMU PCI functions (`<rb_bus>:00.2`) and MMIO controllers.
-    iommus: BTreeMap<u8, VeniceIommuSlot>,
     /// Optional PCIe NVMe SSD behind `00:01.2`.
     pub nvme: Option<Nvme>,
     /// Onboard ASPEED AST1150 bridge -> AST2600/2700 VGA behind `00:01.3`.
@@ -971,9 +746,6 @@ pub struct Venice {
     pub cmos: Cmos,
     cf9: Cf9Reset,
     fch_ioapic: IoApic,
-    /// Per-root-bridge NBIO IOAPICs tagged with their RB bus for IOMMU DevID routing.
-    nbio_ioapics: Vec<(u8, IoApic)>,
-    psp_bar_mmio: PspBarMmio,
     pub fch_gpio: AmdGpio,
     i2c: [DesignWareI2c; 4],
     i2c_irqs: [Line; 4],
@@ -981,7 +753,6 @@ pub struct Venice {
     pub smbus: AmdSmbus,
     pub tpm: Option<AmdTpm>,
     fch_acpi_mmio: Latch<0x2000>,
-    fch_secondary_mmio: Latch<0x2000>,
     s5_reset_status: S5ResetStatus,
     sw_smi: Rc<RefCell<SwSmiState>>,
     apm_port: ApmPort,
@@ -991,6 +762,7 @@ pub struct Venice {
     ipmi_kcs: IpmiKcs,
     pci_cfg_addr: ConfigAddress,
     mmconf_base: u64,
+    mmconf_bus_bits: u8,
     mmconf_len: u64,
     mmconf_enabled: bool,
     /// Persistent (non-drained) boot/ROM-Armor event log for `--mailbox-log`.
@@ -1082,30 +854,44 @@ impl Venice {
         fch_lpc.extra.write(0xa8, Width::B4, 0x0000_0000);
         fch_lpc.extra.write(0xac, Width::B4, 0x0000_2ffd);
 
-        // Per-IOD SMN fabrics, Host Bridges, and Data Fabric functions (8 funcs per IOD).
-        let total_iods =
-            usize::from(config.sockets.max(1)) * usize::from(config.dies_per_socket.max(1));
-        let mut smns = Vec::with_capacity(total_iods);
-        let mut host_bridges = Vec::with_capacity(total_iods);
-        let mut df_funcs = Vec::with_capacity(total_iods * 8);
-        for s in 0..config.sockets.max(1) {
-            for d in 0..config.dies_per_socket.max(1) {
-                let idx = usize::from((s << 1) | d);
-                let smn = Rc::new(RefCell::new(VeniceSmn::new(idx, nor_flash.clone())));
-                host_bridges.push(VeniceHostBridge::new(Rc::clone(&smn)));
-                smns.push(smn);
-                let df = Rc::new(RefCell::new(DataFabricIod::new(
-                    s,
-                    d,
-                    config.sockets.max(1),
-                    config.dies_per_socket.max(1),
-                    DEFAULT_TOM,
-                )));
-                for func in 0..8u8 {
-                    df_funcs.push(DataFabricFunc {
-                        df: Rc::clone(&df),
-                        func,
-                    });
+        // Per-IOD SMN fabrics, Host Bridges, Data Fabric nodes, IOMMUs, and NBIO IOAPICs.
+        let sockets = config.sockets.max(1);
+        let dies_per_socket = config.dies_per_socket.max(1);
+        let cores_per_socket = config.cores.clamp(1, MAX_CORES);
+        let mut fabric = ServerFabric::new();
+        for s in 0..sockets {
+            for d in 0..dies_per_socket {
+                let idx = usize::from(s) * usize::from(dies_per_socket) + usize::from(d);
+                let mut smn_val = VeniceSmn::new(idx, nor_flash.clone());
+                smn_val.cores_per_ccd = cores_per_socket as u32;
+                let smn = Rc::new(RefCell::new(smn_val));
+                let df = DataFabricIod::new(s, d, sockets, dies_per_socket, DEFAULT_TOM);
+                let base_cpu = usize::from(s) * cores_per_socket;
+                let node_idx = fabric.add_node(s, d, base_cpu, Rc::clone(&smn), df);
+                let die_base_bus = d.wrapping_mul(0x80);
+                for rb in 0..3u8 {
+                    let bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));
+                    let seg_bus = PciSegBus::new(u16::from(s), bus);
+                    let smn_base = VENICE_IOMMU_SMN_BASE + u32::from(rb) * 0x10_0000;
+                    fabric.add_root_bridge(
+                        seg_bus,
+                        RootBridgeSlot {
+                            node: node_idx,
+                            rb_on_node: rb,
+                            host_bridge: HostBridge::new(0x153a, Rc::clone(&smn), rb),
+                            iommu: Some(IommuSlot {
+                                pci: IommuPci::new(
+                                    0x153b,
+                                    Rc::clone(&smn),
+                                    smn_base,
+                                    IOMMU_MMIO_LEN,
+                                ),
+                                iommu: AmdIommu::default(),
+                            }),
+                            ioapic: IoApic::with_8bit_id(),
+                            ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
+                        },
+                    );
                 }
             }
         }
@@ -1158,18 +944,6 @@ impl Venice {
         let pic = Pic::new(isa_irqs.clone());
         let cmos = Cmos::default();
 
-        let mut nbio_ioapics = Vec::with_capacity(total_iods * 4);
-        for iod in 0..total_iods {
-            let die_base_bus = (iod as u8).wrapping_mul(0x80);
-            for rb in 0..4u8 {
-                let rb_bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));
-                nbio_ioapics.push((rb_bus, IoApic::with_8bit_id()));
-            }
-        }
-
-        let psp_bar_mmio = PspBarMmio {
-            smn: Rc::clone(&smns[0]),
-        };
         let mut fch_gpio = AmdGpio::new(256);
         if !config.gpio_default_high {
             // PinConfig::default() is active_low=true (unasserted line => PinSts=1).
@@ -1193,23 +967,6 @@ impl Venice {
                 I2cBus::new_shared(),
             )
         });
-
-        // Per-root-bridge AMD IOMMUs: IOD0 (00, 20, 40) and IOD1 (80, A0, C0),
-        // each aliasing its PCI capability block (`0x40..0x54`) to SMN `0x13f0_0040 + rb * 0x10_0000`.
-        let mut iommus = BTreeMap::new();
-        for (iod_idx, smn) in smns.iter().enumerate() {
-            let die_base_bus = (iod_idx as u8).wrapping_mul(0x80);
-            for rb in 0..3u32 {
-                let bus = die_base_bus.wrapping_add((rb as u8).wrapping_mul(0x20));
-                iommus.insert(
-                    bus,
-                    VeniceIommuSlot {
-                        pci: VeniceIommuPci::new(Rc::clone(smn), rb),
-                        iommu: AmdIommu::default(),
-                    },
-                );
-            }
-        }
 
         // Internal Bus A multifunction NBIF stub (bus_a:00.0) + FCH USB 3.x xHCI0 (bus_a:00.3).
         let nbif_stub = PcieFunction::new(Identity {
@@ -1255,9 +1012,7 @@ impl Venice {
             ram,
             flash: nor_flash.clone(),
             boot,
-            smns,
-            host_bridges,
-            df_funcs,
+            fabric,
             fch_smbus,
             fch_lpc,
             spi,
@@ -1266,7 +1021,6 @@ impl Venice {
             gpp_nvme: GppBridge::new(4),
             gpp_vga: GppBridge::with_range(6, 7),
             gpp_bus_a: GppBridge::new(5),
-            iommus,
             nvme: None,
             vga_bridge,
             vga,
@@ -1287,8 +1041,6 @@ impl Venice {
             cmos,
             cf9: Cf9Reset::default(),
             fch_ioapic: IoApic::with_8bit_id(),
-            nbio_ioapics,
-            psp_bar_mmio,
             fch_gpio,
             i2c,
             i2c_irqs,
@@ -1296,7 +1048,6 @@ impl Venice {
             smbus: AmdSmbus::default(),
             tpm: None,
             fch_acpi_mmio,
-            fch_secondary_mmio: Latch::default(),
             s5_reset_status: S5ResetStatus::default(),
             apm_port: ApmPort(Rc::clone(&sw_smi)),
             fch_smi_sts: FchSmiStatusMmio(Rc::clone(&sw_smi)),
@@ -1306,6 +1057,7 @@ impl Venice {
             ipmi_kcs: IpmiKcs::with_product_id(0x2700, KcsUnknownPolicy::RejectInvalid),
             pci_cfg_addr: ConfigAddress::default(),
             mmconf_base: 0,
+            mmconf_bus_bits: 0,
             mmconf_len: 0,
             mmconf_enabled: false,
             boot_log,
@@ -1344,8 +1096,8 @@ impl Venice {
     /// Returns all structured SMU/MPIO/PSP mailbox calls across all IODs for diffing.
     pub fn mailbox_log(&self) -> Vec<MailboxLogEntry> {
         let mut all = Vec::new();
-        for smn in &self.smns {
-            all.extend(smn.borrow().mailbox_log.iter().cloned());
+        for node in &self.fabric.nodes {
+            all.extend(node.smn.borrow().mailbox_log.iter().cloned());
         }
         all
     }
@@ -1397,18 +1149,6 @@ impl Venice {
         (base != 0).then_some(base)
     }
 
-    fn iommu_mmio_base_for(&self, addr: u64) -> Option<(u8, u64)> {
-        for (&bus, slot) in &self.iommus {
-            if let Some(base) = slot.pci.mmio_base()
-                && addr >= base
-                && addr < base.saturating_add(IOMMU_MMIO_LEN)
-            {
-                return Some((bus, base));
-            }
-        }
-        None
-    }
-
     fn rom3_base(&mut self) -> Option<u64> {
         let lo = self.fch_lpc.extra.read(0xa8, Width::B4);
         let hi = self.fch_lpc.extra.read(0xac, Width::B4);
@@ -1417,6 +1157,22 @@ impl Venice {
     }
 
     fn pci_hit(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
+        self.pci_hit_seg(0, bdf, reg)
+    }
+
+    fn pci_hit_seg(&mut self, seg: u16, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
+        if let Some(hit) = self.fabric.pci_hit(EcamAddr {
+            segment: seg,
+            bus: bdf.bus,
+            dev: bdf.device,
+            func: bdf.function,
+            reg: reg as u16,
+        }) {
+            return Some(hit);
+        }
+        if seg != 0 {
+            return None;
+        }
         let nic_bus = self.gpp_nic.secondary_bus();
         let cxl_bus = self.gpp_cxl.secondary_bus();
         let nvme_bus = self.gpp_nvme.secondary_bus();
@@ -1425,19 +1181,6 @@ impl Venice {
         let vga_br_sub = self.gpp_vga.subordinate_bus();
         let vga_bus = self.vga_bridge.read(0x19, Width::B1) as u8;
         match (bdf.bus, bdf.device, bdf.function) {
-            // IOD0 Root Bridges matching DF bus map (0x00, 0x20, 0x40)
-            (0x00 | 0x20 | 0x40, 0x00, 0) => {
-                Some(Hit::new(&mut self.host_bridges[0], reg, "pci iod0_nb"))
-            }
-            // IOD1 Root Bridges matching DF bus map (0x80, 0xA0, 0xC0) if dual-IOD
-            (0x80 | 0xa0 | 0xc0, 0x00, 0) if self.host_bridges.len() > 1 => {
-                Some(Hit::new(&mut self.host_bridges[1], reg, "pci iod1_nb"))
-            }
-            // Per-root-bridge AMD IOMMUs (<rb_bus>:00.2)
-            (bus, 0x00, 2) if self.iommus.contains_key(&bus) => self
-                .iommus
-                .get_mut(&bus)
-                .map(|slot| Hit::new(&mut slot.pci, reg, "iommu_pci")),
             // GPP Root Port for NIC (00:01.0 -> secondary bus, default 2; always present as fn 0)
             (0x00, 0x01, 0) => Some(Hit::new(&mut self.gpp_nic, reg, "pci 00:01.0")),
             // GPP Root Port for CXL (00:01.1 -> secondary bus, default 3)
@@ -1488,20 +1231,14 @@ impl Venice {
             // Qilian FCH SMBus (00:14.0) & LPC/eSPI (00:14.3)
             (0x00, 0x14, 0) => Some(Hit::new(&mut self.fch_smbus, reg, "pci 00:14.0 (SMBus)")),
             (0x00, 0x14, 3) => Some(Hit::new(&mut self.fch_lpc, reg, "pci 00:14.3 (LPC)")),
-            // Data Fabric v4.5: 00:18..1B.0..7
-            (0x00, dev @ 0x18..=0x1b, func @ 0..=7) => {
-                let idx = ((dev - 0x18) as usize) * 8 + (func as usize);
-                self.df_funcs
-                    .get_mut(idx)
-                    .map(|df| Hit::new(df, reg, "pci df"))
-            }
             _ => None,
         }
     }
 
     fn handle_pending_mpio_get_ask(&mut self) {
         const ASK_STRIDE: u64 = 0x34;
-        for smn_rc in &self.smns {
+        for node in &self.fabric.nodes {
+            let smn_rc = &node.smn;
             let pending = smn_rc.borrow_mut().pending_mpio_get_ask.take();
             if let Some((buf, count, state)) = pending {
                 let mut per_group = [0u32; 16];
@@ -1525,7 +1262,8 @@ impl Venice {
     }
 
     fn handle_pending_psp_armor(&mut self) {
-        for smn_rc in &self.smns {
+        for node in &self.fabric.nodes {
+            let smn_rc = &node.smn;
             let pending = smn_rc.borrow_mut().pending_psp_cmd.take();
             if let Some((cmd, buf)) = pending {
                 let ram_len = self.ram.len() as u64;
@@ -1623,18 +1361,15 @@ impl Chipset for Venice {
             return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
         }
 
-        // 2. ECAM / MMCONF window
+        // 2. ECAM / MMCONF window (segment-aware)
         if self.mmconf_enabled
-            && addr >= self.mmconf_base
-            && addr < self.mmconf_base + self.mmconf_len
+            && let Some(ecam) = decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
         {
-            let off = addr - self.mmconf_base;
-            let bus = ((off >> 20) & 0xff) as u8;
-            let dev = ((off >> 15) & 0x1f) as u8;
-            let func = ((off >> 12) & 0x7) as u8;
-            let reg = off & 0xfff;
-            let bdf = Bdf::new(bus, dev, func);
-            return self.pci_hit(bdf, reg);
+            return self.pci_hit_seg(
+                ecam.segment,
+                Bdf::new(ecam.bus, ecam.dev, ecam.func),
+                u64::from(ecam.reg),
+            );
         }
 
         // 3. Intel 82574L NIC BAR0 (128 KiB), gated by root port aperture/MSE + endpoint MSE
@@ -1674,7 +1409,7 @@ impl Chipset for Venice {
         //     decoded at MPIO 0x30 registered trap base(s), falling back to CXL_CHBCR_BASE.
         if self.cxl.is_some() {
             let chbcr_base = {
-                let smn = self.smns[0].borrow();
+                let smn = self.fabric.nodes[0].smn.borrow();
                 if smn.chbcr_traps.is_empty() {
                     (CXL_CHBCR_BASE..CXL_CHBCR_BASE + CXL_CHBCR_LEN)
                         .contains(&addr)
@@ -1697,14 +1432,6 @@ impl Chipset for Venice {
         // 4a2. CXL.mem committed HPA memory (gated by host-bridge + endpoint HDM decoders)
         if self.cxl.as_ref().is_some_and(|port| port.decodes_mem(addr)) {
             return self.cxl.as_mut().and_then(|port| port.cxl_memory(addr));
-        }
-
-        // 4b. AMD IOMMU MMIO (512 KiB per root bridge)
-        if let Some((bus, iommu_base)) = self.iommu_mmio_base_for(addr) {
-            return self
-                .iommus
-                .get_mut(&bus)
-                .map(|slot| Hit::new(&mut slot.iommu, addr - iommu_base, "iommu"));
         }
 
         // 4c. PCIe NVMe controller BAR0 MMIO (gated by root port window + Command.MSE)
@@ -1744,42 +1471,9 @@ impl Chipset for Venice {
                 .map(|dev| Hit::new(dev, addr - base, "ast_vga"));
         }
 
-        // 5. PSP BAR MMIO (1 MiB, programmed via SMN 0x13B1_02E0/02E4 on IOD0)
-        if let Some(psp_base) = self.smns[0].borrow().psp_bar_base()
-            && addr >= psp_base
-            && addr < psp_base + 0x10_0000
-        {
-            return Some(Hit::new(&mut self.psp_bar_mmio, addr - psp_base, "psp_bar"));
-        }
-
-        // 5b. NBIO IOAPICs (256 B each, programmed via SMN 0x13B1_02F0/02F4 + rb*0x10_0000)
-        for (iod_idx, smn_rc) in self.smns.iter().enumerate() {
-            let smn = smn_rc.borrow();
-            for rb in 0..4u32 {
-                if let Some(base) = smn.ioapic_bar_base(rb)
-                    && addr >= base
-                    && addr < base + 0x100
-                {
-                    let idx = iod_idx * 4 + rb as usize;
-                    drop(smn);
-                    return Some(Hit::new(
-                        &mut self.nbio_ioapics[idx].1,
-                        addr - base,
-                        "nbio_ioapic",
-                    ));
-                }
-            }
-            if let Some(fch_base) = smn.fch_acpi_mmio_base
-                && addr >= fch_base
-                && addr < fch_base + 0x2000
-            {
-                drop(smn);
-                return Some(Hit::new(
-                    &mut self.fch_secondary_mmio,
-                    addr - fch_base,
-                    "fch_secondary_mmio",
-                ));
-            }
+        // 5. Fabric MMIO across all sockets/IODs (PSP BARs, IOMMUs, NBIO IOAPICs, secondary FCHs)
+        if self.fabric.has_mmio(addr) {
+            return self.fabric.mmio_hit(addr);
         }
 
         // 6. FCH IOAPIC (0xFEC0_0000, 4 KiB)
@@ -2010,8 +1704,10 @@ impl Chipset for Venice {
         self.handle_pending_mpio_get_ask();
         self.handle_pending_psp_armor();
         // Process IOMMU command buffers across all root bridges.
-        for slot in self.iommus.values_mut() {
-            slot.iommu.process_commands(&mut self.ram);
+        for slot in self.fabric.rbs.values_mut() {
+            if let Some(iommu) = slot.iommu.as_mut() {
+                iommu.iommu.process_commands(&mut self.ram);
+            }
         }
         // Tick NVMe DMA (gated by root port Command.BME, translated through IOD0 RB0 IOMMU).
         let nvme_bus = self.gpp_nvme.secondary_bus();
@@ -2019,7 +1715,11 @@ impl Chipset for Venice {
             && self.gpp_nvme.forwards_dma()
             && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
-            && let Some(slot) = self.iommus.get(&0)
+            && let Some(slot) = self
+                .fabric
+                .rbs
+                .get(&PciSegBus::new(0, 0))
+                .and_then(|rb| rb.iommu.as_ref())
         {
             let xlat = IommuTranslator {
                 iommu: &slot.iommu,
@@ -2044,8 +1744,8 @@ impl Chipset for Venice {
             xhci_sts & !(1 << 3)
         });
         let xhci_irq_active = xhci_int_pending && (xhci_cmd & CMD_INTX_DISABLE) == 0;
-        if let Some((_, ioapic)) = self.nbio_ioapics.first_mut() {
-            ioapic.set_level(3, xhci_irq_active);
+        if let Some(slot) = self.fabric.rbs.get_mut(&PciSegBus::new(0, 0)) {
+            slot.ioapic.set_level(3, xhci_irq_active);
         }
         // Tick FCH DesignWare I2C controllers and deliver routed level-triggered interrupts.
         for (idx, (ctrl, line)) in self.i2c.iter_mut().zip(self.i2c_irqs.iter()).enumerate() {
@@ -2083,17 +1783,20 @@ impl Chipset for Venice {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        let iommus = &self.iommus;
+        let fch_iommu = self
+            .fabric
+            .rbs
+            .get(&PciSegBus::new(0, 0))
+            .and_then(|s| s.iommu.as_ref());
         let ram = &mut self.ram;
         let fch = self
             .fch_ioapic
-            .highest_pending_vector_with(|rte| resolve_ioapic_rte(iommus, ram, 0, 0x00a0, rte))
+            .highest_pending_vector_with(|rte| match fch_iommu {
+                Some(slot) => slot.iommu.resolve_ioapic_vector(ram, 0x00a0, rte),
+                None => Some((rte & 0xff) as u8),
+            })
             .is_some();
-        fch || self.nbio_ioapics.iter().any(|(bus, io)| {
-            let dev_id = (u16::from(*bus) << 8) | 0x0001;
-            io.highest_pending_vector_with(|rte| resolve_ioapic_rte(iommus, ram, *bus, dev_id, rte))
-                .is_some()
-        }) || self.pic.pending()
+        fch || self.fabric.interrupt_pending(&mut self.ram) || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2102,37 +1805,36 @@ impl Chipset for Venice {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let iommus = &self.iommus;
+        let fch_iommu = self
+            .fabric
+            .rbs
+            .get(&PciSegBus::new(0, 0))
+            .and_then(|s| s.iommu.as_ref());
         let ram = &mut self.ram;
-        if let Some(v) = self
-            .fch_ioapic
-            .acknowledge_with(|rte| resolve_ioapic_rte(iommus, ram, 0, 0x00a0, rte))
-        {
+        if let Some(v) = self.fch_ioapic.acknowledge_with(|rte| match fch_iommu {
+            Some(slot) => slot.iommu.resolve_ioapic_vector(ram, 0x00a0, rte),
+            None => Some((rte & 0xff) as u8),
+        }) {
             return v;
         }
-        for (bus, io) in &mut self.nbio_ioapics {
-            let dev_id = (u16::from(*bus) << 8) | 0x0001;
-            if let Some(v) =
-                io.acknowledge_with(|rte| resolve_ioapic_rte(iommus, ram, *bus, dev_id, rte))
-            {
-                return v;
-            }
+        if let Some(v) = self.fabric.acknowledge_interrupt(&mut self.ram) {
+            return v;
         }
         self.pic.acknowledge()
     }
 
     fn eoi(&mut self, vector: u8) {
-        let iommus = &self.iommus;
+        let fch_iommu = self
+            .fabric
+            .rbs
+            .get(&PciSegBus::new(0, 0))
+            .and_then(|s| s.iommu.as_ref());
         let ram = &mut self.ram;
-        self.fch_ioapic.eoi_with(vector, |rte| {
-            resolve_ioapic_rte(iommus, ram, 0, 0x00a0, rte)
+        self.fch_ioapic.eoi_with(vector, |rte| match fch_iommu {
+            Some(slot) => slot.iommu.resolve_ioapic_vector(ram, 0x00a0, rte),
+            None => Some((rte & 0xff) as u8),
         });
-        for (bus, io) in &mut self.nbio_ioapics {
-            let dev_id = (u16::from(*bus) << 8) | 0x0001;
-            io.eoi_with(vector, |rte| {
-                resolve_ioapic_rte(iommus, ram, *bus, dev_id, rte)
-            });
-        }
+        self.fabric.eoi(vector, &mut self.ram);
     }
 
     fn take_reset(&mut self) -> Option<ResetKind> {
@@ -2147,20 +1849,15 @@ impl Chipset for Venice {
         if index == MSR_MMIO_CONF_BASE {
             self.mmconf_enabled = value & 1 != 0;
             let raw_bits = (value >> 2) & 0xf;
-            let bus_bits = if raw_bits == 0 { 8 } else { raw_bits.min(12) };
-            self.mmconf_len = 1u64 << (20 + bus_bits);
+            let bus_bits = if raw_bits == 0 { 8 } else { raw_bits.min(12) } as u8;
+            self.mmconf_bus_bits = bus_bits;
+            self.mmconf_len = 1u64 << (20 + u32::from(bus_bits));
             self.mmconf_base = value & 0x000f_ffff_fff0_0000;
         }
     }
 
     fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
-        let cores_per_ccd = self.config.cores.clamp(1, MAX_CORES) as u32;
-        for smn in &self.smns {
-            for (ccd, thread_bit) in smn.borrow_mut().pending_ap_launches.drain(..) {
-                let ap = ccd.saturating_mul(cores_per_ccd).saturating_add(thread_bit);
-                out.push(ap as usize);
-            }
-        }
+        self.fabric.drain_released_cores(out);
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
@@ -2248,7 +1945,10 @@ mod tests {
         }
         // Programming RB0 IOMMU base via SMN moves the 512 KiB MMIO decoder and reflects in PCI 0x44.
         assert!(v.memory(0xfe80_0030, Access::default()).is_none());
-        v.smns[0].borrow_mut().write(0x13f0_0044, 0xfe80_0001);
+        v.fabric.nodes[0]
+            .smn
+            .borrow_mut()
+            .write(0x13f0_0044, 0xfe80_0001);
         let pci_bar = {
             let hit = v.pci_hit(Bdf::new(0, 0, 2), 0x44).unwrap();
             hit.device.read(hit.offset, Width::B4) as u32
@@ -2300,7 +2000,7 @@ mod tests {
         let chbcr_trap = 0xfe61_0000u64;
         {
             use crate::venice_smn::{WH_MPIO_ARG0, WH_MPIO_CTRL, WH_MPIO_DOORBELL};
-            let mut smn = v.smns[0].borrow_mut();
+            let mut smn = v.fabric.nodes[0].smn.borrow_mut();
             smn.write(WH_MPIO_ARG0, chbcr_trap as u32);
             smn.write(WH_MPIO_ARG0 + 4, (chbcr_trap >> 32) as u32);
             smn.write(WH_MPIO_ARG0 + 8, 0);
@@ -2354,5 +2054,81 @@ mod tests {
         };
         assert_eq!(vga_vid, 0x1a03);
         assert!(v.memory(0xfedc_2000, Access::default()).is_some()); // I2C0
+    }
+
+    #[test]
+    fn venice_2p_exposes_four_iods_two_segments_and_socket1_aps() {
+        let boot = PspBootImage {
+            efs_off: 0,
+            efs_gen_word: 0,
+            flash_window_base: 0,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            active_slot_range: None,
+            bios_dir_off: 0,
+            bl2_ram_addr: 0x10_0000,
+            bl2_bytes: vec![0; 0x100],
+            reset_dst: 0x7000_0000,
+            reset_image: vec![0x90; 0x1000],
+            reset_cs_base: 0x7000_0000,
+            apob_dst: Some(0x0020_0000),
+            rom_page: 0,
+        };
+        let mut v = Venice::new(
+            vec![0xffu8; 16 * 1024 * 1024],
+            boot,
+            Clock::new(),
+            Box::new(std::io::sink()),
+            VeniceConfig {
+                sockets: 2,
+                dies_per_socket: 2,
+                cores: 4,
+                ..VeniceConfig::default()
+            },
+        );
+        // Enable 2-segment ECAM (9 bus bits = 512 buses) at 0x3ffb_0000_0000.
+        let ecam = 0x3ffb_0000_0000u64;
+        v.msr_written(MSR_MMIO_CONF_BASE, ecam | (9 << 2) | 1);
+
+        // All 4 DF nodes (00:18..1B.0) respond with Venice DF F0 ID 1022:166A.
+        for dev in 0x18u8..=0x1bu8 {
+            let addr = ecam + (u64::from(dev) << 15);
+            let id = {
+                let hit = v.memory(addr, Access::default()).unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(id, 0x166a_1022);
+        }
+
+        // Socket 1 IOD2 RB0 (seg 1, bus 0x00) and IOD3 RB2 (seg 1, bus 0xc0) decode
+        // Host Bridge (1022:153a) and IOMMU (1022:153b) without colliding with Socket 0.
+        for linear_bus in [0x000u64, 0x080, 0x100, 0x120, 0x140, 0x180, 0x1a0, 0x1c0] {
+            let hb_id = {
+                let hit = v
+                    .memory(ecam + (linear_bus << 20), Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(
+                hb_id, 0x153a_1022,
+                "host bridge at linear bus {linear_bus:#x}"
+            );
+            let iommu_id = {
+                let hit = v
+                    .memory(ecam + (linear_bus << 20) + (2 << 12), Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(iommu_id, 0x153b_1022, "iommu at linear bus {linear_bus:#x}");
+        }
+
+        // Socket 1 AP launch drains Socket 1 logical CPU index (>= 4).
+        v.fabric.nodes[2]
+            .smn
+            .borrow_mut()
+            .pending_ap_launches
+            .push((0, 1));
+        let mut released = Vec::new();
+        v.drain_released_cores(&mut released);
+        assert_eq!(released, vec![5]);
     }
 }

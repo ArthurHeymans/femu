@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, Latch, Ram, Width};
+use femu_bus::{Device, Hit, Latch, Ram, Width};
 use femu_pc::CpuTopology;
 use femu_pc::ioapic::IoApic;
 use femu_pci::{Header, Identity, PcieFunction};
@@ -481,9 +481,32 @@ pub struct FabricNode<S: SmnNode, D: DfNode> {
     pub die: u8,
     pub base_cpu: usize,
     pub smn: Rc<RefCell<S>>,
-    pub df: D,
+    pub df: Rc<RefCell<D>>,
+    df_funcs: [DfFunc<D>; 8],
     pub psp_mmio: PspBarMmio<S>,
     pub secondary_fch: Latch<0x2000>,
+}
+
+/// Owned PCI function adapter (`0..8`) for a shared [`DfNode`].
+struct DfFunc<D: DfNode> {
+    df: Rc<RefCell<D>>,
+    func: u8,
+}
+
+impl<D: DfNode> Device for DfFunc<D> {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.df.borrow_mut().read_func(self.func, offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.df
+            .borrow_mut()
+            .write_func(self.func, offset, width, value);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        self.df.borrow().func_name(self.func, offset)
+    }
 }
 
 /// One root bridge owned by a [`FabricNode`], keyed by [`PciSegBus`].
@@ -514,6 +537,13 @@ impl<D: DfNode> Device for DfFuncView<'_, D> {
     fn name(&self, offset: u64) -> Option<String> {
         self.df.func_name(self.func, offset)
     }
+}
+
+enum MmioHit {
+    Psp(usize, u64),
+    SecondaryFch(usize, u64),
+    Iommu(PciSegBus, u64),
+    IoApic(PciSegBus, u64),
 }
 
 /// Reusable multi-socket AMD server fabric routing DF nodes, per-RB host
@@ -547,12 +577,18 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     ) -> usize {
         let index = self.nodes.len();
         let psp_mmio = PspBarMmio::new(Rc::clone(&smn));
+        let df = Rc::new(RefCell::new(df));
+        let df_funcs = std::array::from_fn(|f| DfFunc {
+            df: Rc::clone(&df),
+            func: f as u8,
+        });
         self.nodes.push(FabricNode {
             socket,
             die,
             base_cpu,
             smn,
             df,
+            df_funcs,
             psp_mmio,
             secondary_fch: Latch::default(),
         });
@@ -561,6 +597,48 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
 
     pub fn add_root_bridge(&mut self, seg_bus: PciSegBus, slot: RootBridgeSlot<S>) {
         self.rbs.insert(seg_bus, slot);
+    }
+
+    /// Returns a [`Hit`] for a PCI config access targeting a DF node
+    /// (`00:18..1F.0..7`), a root-bridge Host Bridge (`<seg,bus>:00.0`), or
+    /// an IOMMU PCI function (`<seg,bus>:00.2`).
+    pub fn pci_hit(&mut self, addr: EcamAddr) -> Option<Hit<'_>> {
+        let reg = u64::from(addr.reg);
+        if addr.segment == 0
+            && addr.bus == 0
+            && addr.dev >= 0x18
+            && usize::from(addr.dev - 0x18) < self.nodes.len()
+        {
+            let node = &mut self.nodes[usize::from(addr.dev - 0x18)];
+            return node
+                .df_funcs
+                .get_mut(usize::from(addr.func))
+                .map(|df| Hit::new(df, reg, "pci df"));
+        }
+
+        let key = PciSegBus::new(addr.segment, addr.bus);
+        let slot = self.rbs.get_mut(&key)?;
+        match (addr.dev, addr.func) {
+            (0, 0) => Some(Hit::new(&mut slot.host_bridge, reg, "pci host_bridge")),
+            (0, 2) => slot
+                .iommu
+                .as_mut()
+                .map(|iommu| Hit::new(&mut iommu.pci, reg, "iommu_pci")),
+            _ => None,
+        }
+    }
+
+    /// Returns true if `addr` falls within any node's PSP BAR, secondary FCH
+    /// ACPI MMIO, or any root bridge's IOMMU MMIO or NBIO IOAPIC.
+    pub fn has_mmio(&self, addr: u64) -> bool {
+        self.find_mmio(addr).is_some()
+    }
+
+    /// Returns a [`Hit`] for an MMIO access targeting any node's PSP BAR,
+    /// secondary FCH ACPI MMIO, or any root bridge's IOMMU MMIO or NBIO IOAPIC.
+    pub fn mmio_hit(&mut self, addr: u64) -> Option<Hit<'_>> {
+        let (label, offset, dev) = self.mmio_device(addr)?;
+        Some(Hit::new(dev, offset, label))
     }
 
     /// Handles a PCI config read/write for DF nodes (`00:18..1F.0..7`),
@@ -579,16 +657,13 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
             && usize::from(addr.dev - 0x18) < self.nodes.len()
         {
             let node = &mut self.nodes[usize::from(addr.dev - 0x18)];
-            let mut view = DfFuncView {
-                df: &mut node.df,
-                func: addr.func,
-            };
+            let df_func = node.df_funcs.get_mut(usize::from(addr.func))?;
             let val = match write {
                 Some(v) => {
-                    view.write(u64::from(addr.reg), width, v);
+                    df_func.write(u64::from(addr.reg), width, v);
                     v
                 }
-                None => view.read(u64::from(addr.reg), width),
+                None => df_func.read(u64::from(addr.reg), width),
             };
             return Some(("df", val));
         }
@@ -621,68 +696,57 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         }
     }
 
-    /// Resolves an MMIO access against every node's PSP BAR, secondary FCH
-    /// ACPI MMIO, and every root bridge's IOMMU MMIO and NBIO IOAPIC.
-    pub fn mmio_device(&mut self, addr: u64) -> Option<(&'static str, u64, &mut dyn Device)> {
-        enum Hit {
-            Psp(usize, u64),
-            SecondaryFch(usize, u64),
-            Iommu(PciSegBus, u64),
-            IoApic(PciSegBus, u64),
-        }
-
-        let mut hit = None;
+    fn find_mmio(&self, addr: u64) -> Option<MmioHit> {
         for (idx, node) in self.nodes.iter().enumerate() {
             let smn = node.smn.borrow();
             if let Some((base, size)) = smn.psp_bar()
                 && addr >= base
                 && addr < base.saturating_add(size)
             {
-                hit = Some(Hit::Psp(idx, addr - base));
-                break;
+                return Some(MmioHit::Psp(idx, addr - base));
             }
             if let Some(base) = smn.secondary_fch_mmio()
                 && addr >= base
                 && addr < base.saturating_add(0x2000)
             {
-                hit = Some(Hit::SecondaryFch(idx, addr - base));
-                break;
+                return Some(MmioHit::SecondaryFch(idx, addr - base));
             }
         }
-        if hit.is_none() {
-            for (&key, slot) in &self.rbs {
-                if let Some(iommu_slot) = slot.iommu.as_ref()
-                    && let Some(base) = iommu_slot.pci.mmio_base()
-                    && addr >= base
-                    && addr < base.saturating_add(iommu_slot.pci.mmio_size())
-                {
-                    hit = Some(Hit::Iommu(key, addr - base));
-                    break;
-                }
-                let ioapic_base = self.nodes[slot.node]
-                    .smn
-                    .borrow()
-                    .nbio_ioapic_bar(slot.rb_on_node);
-                if let Some(base) = ioapic_base
-                    && addr >= base
-                    && addr < base.saturating_add(0x1000)
-                {
-                    hit = Some(Hit::IoApic(key, addr - base));
-                    break;
-                }
+        for (&key, slot) in &self.rbs {
+            if let Some(iommu_slot) = slot.iommu.as_ref()
+                && let Some(base) = iommu_slot.pci.mmio_base()
+                && addr >= base
+                && addr < base.saturating_add(iommu_slot.pci.mmio_size())
+            {
+                return Some(MmioHit::Iommu(key, addr - base));
+            }
+            let ioapic_base = self.nodes[slot.node]
+                .smn
+                .borrow()
+                .nbio_ioapic_bar(slot.rb_on_node);
+            if let Some(base) = ioapic_base
+                && addr >= base
+                && addr < base.saturating_add(0x1000)
+            {
+                return Some(MmioHit::IoApic(key, addr - base));
             }
         }
+        None
+    }
 
-        match hit? {
-            Hit::Psp(idx, off) => Some(("psp_bar", off, &mut self.nodes[idx].psp_mmio)),
-            Hit::SecondaryFch(idx, off) => {
+    /// Resolves an MMIO access against every node's PSP BAR, secondary FCH
+    /// ACPI MMIO, and every root bridge's IOMMU MMIO and NBIO IOAPIC.
+    pub fn mmio_device(&mut self, addr: u64) -> Option<(&'static str, u64, &mut dyn Device)> {
+        match self.find_mmio(addr)? {
+            MmioHit::Psp(idx, off) => Some(("psp_bar", off, &mut self.nodes[idx].psp_mmio)),
+            MmioHit::SecondaryFch(idx, off) => {
                 Some(("fch_secondary", off, &mut self.nodes[idx].secondary_fch))
             }
-            Hit::Iommu(key, off) => {
+            MmioHit::Iommu(key, off) => {
                 let iommu = self.rbs.get_mut(&key)?.iommu.as_mut()?;
                 Some(("iommu", off, &mut iommu.iommu))
             }
-            Hit::IoApic(key, off) => {
+            MmioHit::IoApic(key, off) => {
                 Some(("nbio_ioapic", off, &mut self.rbs.get_mut(&key)?.ioapic))
             }
         }
@@ -717,10 +781,16 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         None
     }
 
-    /// Broadcasts EOI to every NBIO IOAPIC across all sockets/dies.
-    pub fn eoi(&mut self, vector: u8) {
+    /// Broadcasts EOI to every NBIO IOAPIC across all sockets/dies, resolving
+    /// remapped RTE vectors through each root bridge's IOMMU if enabled.
+    pub fn eoi(&mut self, vector: u8, ram: &mut Ram) {
         for slot in self.rbs.values_mut() {
-            slot.ioapic.eoi(vector);
+            let dev_id = slot.ioapic_dev_id;
+            let iommu = slot.iommu.as_ref();
+            slot.ioapic.eoi_with(vector, |rte| match iommu {
+                Some(iommu) => iommu.iommu.resolve_ioapic_vector(ram, dev_id, rte),
+                None => Some((rte & 0xff) as u8),
+            });
         }
     }
 
