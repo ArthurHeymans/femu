@@ -154,14 +154,24 @@ impl PciIntr {
     /// an edge to the IOAPIC, the level to the PIC input.
     pub fn deliver_uarts(&self, uarts: &FchUarts, ioapic: &mut IoApic, pic: &[Line; 16]) {
         for (line, &source) in uarts.interrupts.iter().zip(&UART_SOURCES) {
-            if line.take_edge()
-                && let Some(pin) = self.ioapic(source)
-            {
-                ioapic.raise(pin);
-            }
-            if let Some(irq) = self.pic(source) {
-                pic[usize::from(irq)].set(line.level());
-            }
+            self.deliver_edge(source, line, ioapic, pic);
+        }
+    }
+
+    pub(crate) fn deliver_edge(
+        &self,
+        source: u8,
+        line: &Line,
+        ioapic: &mut IoApic,
+        pic: &[Line; 16],
+    ) {
+        if line.take_edge()
+            && let Some(pin) = self.ioapic(source)
+        {
+            ioapic.raise(pin);
+        }
+        if let Some(irq) = self.pic(source) {
+            pic[usize::from(irq)].set(line.level());
         }
     }
 }
