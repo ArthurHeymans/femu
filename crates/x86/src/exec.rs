@@ -2725,11 +2725,8 @@ impl Cpu {
             }
             M::Clts => self.cr0 &= !(1 << 3),
             M::Invd | M::Wbinvd => env.cache_invalidated(),
-            // No TLB or cache line state is modelled, so there is nothing to
-            // flush.
-            M::Invlpg
-            | M::Invpcid
-            | M::Clflush
+            M::Invlpg | M::Invpcid => self.flush_tlb(),
+            M::Clflush
             | M::Prefetch
             | M::Serialize
             | M::Endbr32
@@ -2782,6 +2779,7 @@ impl Cpu {
                         if index == IA32_EFER {
                             let lma = self.efer & EFER_LMA;
                             self.efer = (value & !EFER_LMA) | lma;
+                            self.flush_tlb();
                         }
                     }
                 }
@@ -2931,10 +2929,17 @@ impl Cpu {
                 }
                 // ET is hardwired on anything with a built-in FPU.
                 self.cr0 = value | 1 << 4;
+                self.flush_tlb();
             }
             (true, 2) => self.cr2 = value,
-            (true, 3) => self.cr3 = value,
-            (true, 4) => self.cr4 = value,
+            (true, 3) => {
+                self.cr3 = value;
+                self.flush_tlb();
+            }
+            (true, 4) => {
+                self.cr4 = value;
+                self.flush_tlb();
+            }
             (true, 8) => self.cr8 = value & 0xf,
             (false, n) => self.dr[n] = value,
             _ => return Err(Fault::InvalidOpcode.into()),
