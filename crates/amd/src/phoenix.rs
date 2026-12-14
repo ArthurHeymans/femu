@@ -556,7 +556,7 @@ pub fn cpu_model_for_sockets(
 pub struct Df4Node {
     socket: u8,
     soc: AmdSoc,
-    funcs: [PcieFunction; 8],
+    funcs: SharedDf,
 }
 
 impl Df4Node {
@@ -574,6 +574,14 @@ impl Df4Node {
             func
         });
         Self::populate(&mut funcs, soc, socket, sockets, cores);
+        Self {
+            socket,
+            soc,
+            funcs: Rc::new(RefCell::new(funcs)),
+        }
+    }
+
+    pub fn from_shared(soc: AmdSoc, socket: u8, funcs: SharedDf) -> Self {
         Self { socket, soc, funcs }
     }
 
@@ -721,9 +729,10 @@ impl Df4Node {
 
 impl DfNode for Df4Node {
     fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
+        let mut funcs = self.funcs.borrow_mut();
         if func == 4 && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0 {
             let pair = (offset - 0xa0) / 8;
-            let ficaa = self.funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
+            let ficaa = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
             let inst_en = (ficaa & 1) != 0;
             let inst_id = ((ficaa >> 16) & 0xff) as u8;
             let target_fn = ((ficaa >> 11) & 7) as usize;
@@ -749,37 +758,39 @@ impl DfNode for Df4Node {
                     _ => {}
                 }
             }
-            return self.funcs[target_fn].read(reg, width);
+            return funcs[target_fn].read(reg, width);
         }
-        self.funcs[usize::from(func)].read(offset, width)
+        funcs[usize::from(func)].read(offset, width)
     }
 
     fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
+        let mut funcs = self.funcs.borrow_mut();
         if func == 4 && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0 {
             let pair = (offset - 0xa0) / 8;
-            let ficaa = self.funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
+            let ficaa = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
             let target_fn = ((ficaa >> 11) & 7) as usize;
             let reg = u64::from(((ficaa >> 1) & 0x3ff) << 2) + (offset & 3);
-            self.funcs[target_fn].write(reg, width, value);
+            funcs[target_fn].write(reg, width, value);
             return;
         }
-        self.funcs[usize::from(func)].write(offset, width, value);
+        funcs[usize::from(func)].write(offset, width, value);
     }
 
     fn func_name(&self, func: u8, offset: u64) -> Option<String> {
-        self.funcs[usize::from(func)].name(offset)
+        self.funcs.borrow()[usize::from(func)].name(offset)
     }
 
     fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        let mut funcs = self.funcs.borrow_mut();
         let pairs: u64 = if self.soc == AmdSoc::Turin { 16 } else { 8 };
         for i in 0..pairs {
-            let base_reg = self.funcs[0].read(0xc80 + i * 8, Width::B4) as u32;
+            let base_reg = funcs[0].read(0xc80 + i * 8, Width::B4) as u32;
             if (base_reg & 3) != 3 {
                 continue;
             }
             let r_seg = ((base_reg >> 8) & 0x7f) as u16;
             let r_base = ((base_reg >> 16) & 0xff) as u8;
-            let limit_reg = self.funcs[0].read(0xc84 + i * 8, Width::B4) as u32;
+            let limit_reg = funcs[0].read(0xc84 + i * 8, Width::B4) as u32;
             let r_limit = ((limit_reg >> 16) & 0xff) as u8;
             if r_seg == seg && bus >= r_base && bus <= r_limit {
                 let dst = (limit_reg & 0xfff) as u16;
@@ -790,16 +801,17 @@ impl DfNode for Df4Node {
     }
 
     fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        let mut funcs = self.funcs.borrow_mut();
         let pairs: u64 = if self.soc == AmdSoc::Turin { 32 } else { 16 };
         for i in 0..pairs {
-            let ctrl = self.funcs[0].read(0xd88 + i * 16, Width::B4) as u32;
+            let ctrl = funcs[0].read(0xd88 + i * 16, Width::B4) as u32;
             if (ctrl & 3) == 0 {
                 continue;
             }
-            let ext = self.funcs[0].read(0xd8c + i * 16, Width::B4) as u32;
-            let base = (self.funcs[0].read(0xd80 + i * 16, Width::B4) << 16)
-                | (u64::from(ext & 0xff) << 48);
-            let limit = (self.funcs[0].read(0xd84 + i * 16, Width::B4) << 16)
+            let ext = funcs[0].read(0xd8c + i * 16, Width::B4) as u32;
+            let base =
+                (funcs[0].read(0xd80 + i * 16, Width::B4) << 16) | (u64::from(ext & 0xff) << 48);
+            let limit = (funcs[0].read(0xd84 + i * 16, Width::B4) << 16)
                 | 0xffff
                 | (u64::from((ext >> 16) & 0xff) << 48);
             if addr >= base && addr <= limit {
@@ -1849,6 +1861,11 @@ impl Phoenix {
         };
 
         let mut peer_fabric = ServerFabric::new();
+        peer_fabric.set_routing_df(Rc::new(RefCell::new(Df4Node::from_shared(
+            config.soc,
+            0,
+            Rc::clone(&df),
+        ))));
         if config.sockets == SocketCount::Two && matches!(config.soc, AmdSoc::Genoa | AmdSoc::Turin)
         {
             let mut s1_smn_inner = Smn::with_soc(shared_flash.clone(), cores, config.soc);
@@ -1858,10 +1875,12 @@ impl Phoenix {
             let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
             match config.soc {
                 AmdSoc::Genoa => {
-                    for rb in 0..4u8 {
+                    const GENOA_IOS_ORDER: [u8; 4] = [0x22, 0x20, 0x21, 0x23];
+                    for (rb_idx, &ios) in GENOA_IOS_ORDER.iter().enumerate() {
+                        let rb = rb_idx as u8;
                         let bus = 0x80 + rb * 0x20;
                         let smn_base = IOMMU_CAP_SMN_BASE + u32::from(rb) * 0x10_0000;
-                        let fabric_id = (1u16 << 8) | u16::from(0x20 + rb);
+                        let fabric_id = (1u16 << 8) | u16::from(ios);
                         peer_fabric.add_root_bridge_routed(
                             PciSegBus::new(0, bus),
                             fabric_id,
@@ -1885,14 +1904,17 @@ impl Phoenix {
                     }
                 }
                 AmdSoc::Turin => {
-                    for rb in 0..8u8 {
+                    const TURIN_IOS_ORDER: [u8; 8] =
+                        [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
+                    for (rb_idx, &ios) in TURIN_IOS_ORDER.iter().enumerate() {
+                        let rb = rb_idx as u8;
                         let bus = rb * 0x20;
                         let smn_base = (if rb < 4 {
                             IOMMU_CAP_SMN_BASE
                         } else {
                             0x1d30_0000
                         }) + u32::from(rb & 3) * 0x10_0000;
-                        let fabric_id = (1u16 << 8) | u16::from(0x20 + rb);
+                        let fabric_id = (1u16 << 8) | u16::from(ios);
                         peer_fabric.add_root_bridge_routed(
                             PciSegBus::new(1, bus),
                             fabric_id,
@@ -2641,13 +2663,16 @@ impl Chipset for Phoenix {
             && let Some(ecam) = decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
         {
             // Socket 1 DF4 node at 00:19.0..7 maps to peer_fabric node 0 (dev 0x18).
-            let peer_ecam = if ecam.segment == 0 && ecam.bus == 0 && ecam.dev == 0x19 {
-                EcamAddr { dev: 0x18, ..ecam }
-            } else {
-                ecam
-            };
-            if self.peer_fabric.has_pci(peer_ecam) {
-                return self.peer_fabric.pci_hit(peer_ecam);
+            // Never forward Socket 0's own 00:18.x DF node to peer_fabric.
+            if !(ecam.segment == 0 && ecam.bus == 0 && ecam.dev == 0x18) {
+                let peer_ecam = if ecam.segment == 0 && ecam.bus == 0 && ecam.dev == 0x19 {
+                    EcamAddr { dev: 0x18, ..ecam }
+                } else {
+                    ecam
+                };
+                if self.peer_fabric.has_pci(peer_ecam) {
+                    return self.peer_fabric.pci_hit(peer_ecam);
+                }
             }
             if ecam.segment != 0 {
                 // 1P Turin Segment 1 (RBs 4..7): expose root host bridges at <rb_bus>:00.0
@@ -3835,7 +3860,30 @@ mod tests {
                 hit.device.read(hit.offset, Width::B4)
             };
             assert_eq!(iommu, 0x14e9_1022);
+            // Verify Genoa S1 D0F0x70 RB index matches bus order (0..4, not scrambled by fabric ID).
+            let d0f0x70 = {
+                let hit = genoa
+                    .memory(ecam + (bus << 20) + 0x70, Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(d0f0x70, (bus - 0x80) / 0x20);
         }
+        // Verify ECAM 00:18.0 F0x50 reaches Socket 0's DF (0x2200), not Socket 1's (0x12200).
+        let g_s0_f50 = {
+            let hit = genoa
+                .memory(ecam + (0x18 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        let g_s1_f50 = {
+            let hit = genoa
+                .memory(ecam + (0x19 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(g_s0_f50, 0x0000_2200);
+        assert_eq!(g_s1_f50, 0x0001_2200);
 
         // 2P Turin: 16 RBs across Segment 0 (Socket 0) and Segment 1 (Socket 1).
         let mut turin = Phoenix::with_config(
@@ -3851,6 +3899,20 @@ mod tests {
             },
         );
         let t_ecam = 0x0000_3ffb_0000_0000u64;
+        let t_s0_f50 = {
+            let hit = turin
+                .memory(t_ecam + (0x18 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        let t_s1_f50 = {
+            let hit = turin
+                .memory(t_ecam + (0x19 << 15) + 0x50, Access::default())
+                .unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(t_s0_f50, 0x0000_2400);
+        assert_eq!(t_s1_f50, 0x0001_2400);
         let t_s1_df = {
             let hit = turin
                 .memory(t_ecam + (0x19 << 15), Access::default())
@@ -3867,6 +3929,13 @@ mod tests {
                 hit.device.read(hit.offset, Width::B4)
             };
             assert_eq!(hb, 0x14e8_1022);
+            let d0f0x70 = {
+                let hit = turin
+                    .memory(t_ecam + (linear_bus << 20) + 0x70, Access::default())
+                    .unwrap();
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(d0f0x70, rb);
             let iommu = {
                 let hit = turin
                     .memory(t_ecam + (linear_bus << 20) + (2 << 12), Access::default())

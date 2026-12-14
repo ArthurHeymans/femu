@@ -795,6 +795,30 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
             caps.max_cores, options.cores
         ));
     }
+    if options.sockets == femu_amd::fabric::SocketCount::Two
+        && !matches!(
+            options.board,
+            Board::Mj11
+                | Board::S8030Rome
+                | Board::S8030Milan
+                | Board::S4056Genoa
+                | Board::S4056Turin
+                | Board::Md25Cg0
+        )
+    {
+        return Err(format!("--sockets 2 is not supported on {name}"));
+    }
+    if let Some(base) = options.mmconf_base {
+        if !matches!(
+            options.board,
+            Board::S8040 | Board::S4056Genoa | Board::S4056Turin
+        ) {
+            return Err(format!("--mmconf-base is not supported on {name}"));
+        }
+        if base & ((256 << 20) - 1) != 0 {
+            return Err(format!("--mmconf-base {base:#x}: must be 256 MiB aligned"));
+        }
+    }
     if (options.kernel.is_some() || options.initrd.is_some()) && !caps.direct_kernel {
         return Err(format!(
             "options --kernel/--initrd are not supported on {name}"

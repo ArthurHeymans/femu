@@ -1879,6 +1879,7 @@ impl Zeppelin {
         let df_views = std::array::from_fn(|f| DataFabricView(Rc::clone(&df), f));
 
         let mut peer_fabric = ServerFabric::new();
+        peer_fabric.set_routing_df(Rc::clone(&df));
         for s in 0..sockets.get() {
             for d in 0..dies_per_socket {
                 if s == 0 && d == 0 {
@@ -2036,25 +2037,28 @@ impl Zeppelin {
 
     fn pci_device(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
         // Peer dies (00:19..1F.0..7 -> peer_fabric nodes 0..7; <die_bus>:00.0/.2 -> peer RBs).
-        let peer_ecam = if bdf.bus == 0 && bdf.device >= 0x19 && bdf.device <= 0x1f {
-            EcamAddr {
-                segment: 0,
-                bus: 0,
-                dev: bdf.device - 1,
-                func: bdf.function,
-                reg: reg as u16,
+        // Never forward Die 0's own 00:18.x DF node to peer_fabric.
+        if !(bdf.bus == 0 && bdf.device == 0x18) {
+            let peer_ecam = if bdf.bus == 0 && bdf.device >= 0x19 && bdf.device <= 0x1f {
+                EcamAddr {
+                    segment: 0,
+                    bus: 0,
+                    dev: bdf.device - 1,
+                    func: bdf.function,
+                    reg: reg as u16,
+                }
+            } else {
+                EcamAddr {
+                    segment: 0,
+                    bus: bdf.bus,
+                    dev: bdf.device,
+                    func: bdf.function,
+                    reg: reg as u16,
+                }
+            };
+            if self.peer_fabric.has_pci(peer_ecam) {
+                return self.peer_fabric.pci_hit(peer_ecam);
             }
-        } else {
-            EcamAddr {
-                segment: 0,
-                bus: bdf.bus,
-                dev: bdf.device,
-                func: bdf.function,
-                reg: reg as u16,
-            }
-        };
-        if self.peer_fabric.has_pci(peer_ecam) {
-            return self.peer_fabric.pci_hit(peer_ecam);
         }
         if bdf == Bdf::new(0, 0, 0) {
             return Some(Hit::new(&mut self.host_bridge, reg, "zp_host_bridge"));
@@ -2978,6 +2982,17 @@ mod tests {
             hit.device.read(hit.offset, Width::B4)
         };
         assert_eq!(f1_204, 8);
+        // Verify 00:18.0 F0x84 reaches Die 0 (bus base 0), while 00:19.0 reaches Die 1 (bus base 0x20).
+        let d0_bus = {
+            let hit = zp.pci_device(Bdf::new(0, 0x18, 0), 0x84).unwrap();
+            hit.device.read(hit.offset, Width::B4) & 0xff
+        };
+        let d1_bus = {
+            let hit = zp.pci_device(Bdf::new(0, 0x19, 0), 0x84).unwrap();
+            hit.device.read(hit.offset, Width::B4) & 0xff
+        };
+        assert_eq!(d0_bus, 0x00);
+        assert_eq!(d1_bus, 0x20);
         // Die 6 (Socket 1, Die 2) on bus 0xC0 exposes Host Bridge (1022:1450) + IOMMU (1022:1451).
         let hb = {
             let hit = zp.pci_device(Bdf::new(0xc0, 0, 0), 0x00).unwrap();

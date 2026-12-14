@@ -573,6 +573,9 @@ pub struct ServerFabric<S: SmnNode, D: DfNode> {
     pub nodes: Vec<FabricNode<S, D>>,
     pub rbs: BTreeMap<PciSegBus, RootBridgeSlot<S>>,
     fabric_ids: BTreeMap<u16, PciSegBus>,
+    /// Optional external primary DF node used for live `route_cfg`/`route_mmio`
+    /// when this fabric only owns peer sockets/dies (e.g. Phoenix / Zeppelin).
+    routing_df: Option<Rc<RefCell<D>>>,
 }
 
 impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
@@ -581,6 +584,7 @@ impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
             nodes: Vec::new(),
             rbs: BTreeMap::new(),
             fabric_ids: BTreeMap::new(),
+            routing_df: None,
         }
     }
 }
@@ -588,6 +592,17 @@ impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
 impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the primary DF node queried for live `CfgAddressMap` and MMIO rules.
+    pub fn set_routing_df(&mut self, df: Rc<RefCell<D>>) {
+        self.routing_df = Some(df);
+    }
+
+    fn routing_df(&self) -> Option<&Rc<RefCell<D>>> {
+        self.routing_df
+            .as_ref()
+            .or_else(|| self.nodes.first().map(|n| &n.df))
     }
 
     pub fn add_node(
@@ -637,9 +652,8 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     fn resolve_rb_key(&self, seg: u16, bus: u8) -> Option<PciSegBus> {
         if !self.fabric_ids.is_empty()
             && let Some(route) = self
-                .nodes
-                .first()
-                .and_then(|n| n.df.borrow_mut().route_cfg(seg, bus))
+                .routing_df()
+                .and_then(|df| df.borrow_mut().route_cfg(seg, bus))
         {
             let (fid, base_bus) = route?;
             if bus != base_bus {
@@ -771,9 +785,8 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     fn find_mmio(&self, addr: u64) -> Option<MmioHit> {
         let routed_key = if !self.fabric_ids.is_empty()
             && let Some(route) = self
-                .nodes
-                .first()
-                .and_then(|n| n.df.borrow_mut().route_mmio(addr))
+                .routing_df()
+                .and_then(|df| df.borrow_mut().route_mmio(addr))
         {
             let fid = route?;
             Some(self.fabric_ids.get(&fid).copied())

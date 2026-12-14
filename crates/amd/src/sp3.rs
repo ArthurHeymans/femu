@@ -1600,15 +1600,18 @@ impl Sp3 {
             const IOMS_ORDER: [u16; 4] = [0x1b, 0x18, 0x19, 0x1a];
             for rb in 0..4u8 {
                 let bus = (s * 4 + rb).wrapping_mul(per_rb);
-                let smn_base = 0x13f0_0000 + u32::from(rb) * 0x10_0000;
-                let fabric_id = (u16::from(s) << 5) | IOMS_ORDER[usize::from(rb)];
+                let ioms = IOMS_ORDER[usize::from(rb)];
+                // NBIO/IOHC SMN bank ordinal is `ioms - 0x18` (IOMS 0x1B -> bank 3, 0x18 -> 0, ...).
+                let bank = (ioms - 0x18) as u8;
+                let smn_base = 0x13f0_0000 + u32::from(bank) * 0x10_0000;
+                let fabric_id = (u16::from(s) << 5) | ioms;
                 fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
                     fabric_id,
                     RootBridgeSlot {
                         node: node_idx,
-                        rb_on_node: rb,
-                        host_bridge: HostBridge::new(0x1480, Rc::clone(&smn), rb),
+                        rb_on_node: bank,
+                        host_bridge: HostBridge::new(0x1480, Rc::clone(&smn), bank),
                         iommu: Some(IommuSlot {
                             pci: IommuPci::new(0x1481, Rc::clone(&smn), smn_base, 0x8_0000),
                             iommu: AmdIommu::default(),
@@ -1845,6 +1848,9 @@ impl Sp3 {
             0
         };
         let mut status = if buf != 0 && !valid_buf {
+            MBOX_PSP_INVALID_PARAMETER
+        } else if node_idx != 0 && (0x50..=0x58).contains(&cmd) {
+            // Only the master socket's PSP owns SPI flash / ROM Armor.
             MBOX_PSP_INVALID_PARAMETER
         } else {
             0

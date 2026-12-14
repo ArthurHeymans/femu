@@ -1332,86 +1332,93 @@ impl Venice {
             let pending = smn_rc.borrow_mut().pending_psp_cmd.take();
             if let Some((cmd, buf)) = pending {
                 let ram_len = self.ram.len() as u64;
-                let status = match cmd {
-                    // ARMOR_ENTER_SMM_MODE (0x50): write flash_size to buf+0x08, lock SPI100.
-                    0x50 => {
-                        if buf == 0 || buf + 0x10 > ram_len {
-                            C2P_STATUS_INVALID_PARAM
-                        } else {
-                            self.spi.set_write_protected(true);
-                            self.ram.write(buf + 0x04, Width::B4, 0);
-                            self.ram
-                                .write(buf + 0x08, Width::B4, self.flash.len() as u64);
-                            let msg = format!(
-                                "PSP ROM Armor ENTER_SMM_MODE (buf={buf:#018x}) => flash_size={:#x} spi_locked=true",
-                                self.flash.len()
-                            );
-                            self.boot_log.push(msg.clone());
-                            self.trace_events.push(msg);
-                            0
+                let status = if node.socket != 0 && (0x50..=0x58).contains(&cmd) {
+                    // Only the master socket's PSP owns SPI flash / ROM Armor.
+                    C2P_STATUS_INVALID_PARAM
+                } else {
+                    match cmd {
+                        // ARMOR_ENTER_SMM_MODE (0x50): write flash_size to buf+0x08, lock SPI100.
+                        0x50 => {
+                            if buf == 0 || buf + 0x10 > ram_len {
+                                C2P_STATUS_INVALID_PARAM
+                            } else {
+                                self.spi.set_write_protected(true);
+                                self.ram.write(buf + 0x04, Width::B4, 0);
+                                self.ram
+                                    .write(buf + 0x08, Width::B4, self.flash.len() as u64);
+                                let msg = format!(
+                                    "PSP ROM Armor ENTER_SMM_MODE (buf={buf:#018x}) => flash_size={:#x} spi_locked=true",
+                                    self.flash.len()
+                                );
+                                self.boot_log.push(msg.clone());
+                                self.trace_events.push(msg);
+                                0
+                            }
                         }
-                    }
-                    // ARMOR_SPI_TRANSACTION (0x51): execute RA_READ(1)/RA_WRITE(2)/RA_ERASE(3) against NorFlash.
-                    0x51 => {
-                        if buf == 0 || buf + 0x20 > ram_len {
-                            C2P_STATUS_INVALID_PARAM
-                        } else {
-                            let tx = self.ram.read(buf + 0x08, Width::B4) as u32;
-                            let data_ptr = self.ram.read(buf + 0x0c, Width::B8);
-                            let offset = self.ram.read(buf + 0x14, Width::B4) as u32;
-                            let size = self.ram.read(buf + 0x18, Width::B4) as usize;
-                            let in_flash = (offset as usize)
-                                .checked_add(size)
-                                .is_some_and(|end| end <= self.flash.len());
-                            let st = match tx {
-                                1 if in_flash
-                                    && data_ptr != 0
-                                    && data_ptr.saturating_add(size as u64) <= ram_len =>
-                                {
-                                    let mut tmp = vec![0u8; size];
-                                    self.flash.read_raw(offset, &mut tmp);
-                                    for (i, &b) in tmp.iter().enumerate() {
-                                        self.ram.write(
-                                            data_ptr + i as u64,
-                                            Width::B1,
-                                            u64::from(b),
-                                        );
+                        // ARMOR_SPI_TRANSACTION (0x51): execute RA_READ(1)/RA_WRITE(2)/RA_ERASE(3) against NorFlash.
+                        0x51 => {
+                            if buf == 0 || buf + 0x20 > ram_len {
+                                C2P_STATUS_INVALID_PARAM
+                            } else {
+                                let tx = self.ram.read(buf + 0x08, Width::B4) as u32;
+                                let data_ptr = self.ram.read(buf + 0x0c, Width::B8);
+                                let offset = self.ram.read(buf + 0x14, Width::B4) as u32;
+                                let size = self.ram.read(buf + 0x18, Width::B4) as usize;
+                                let in_flash = (offset as usize)
+                                    .checked_add(size)
+                                    .is_some_and(|end| end <= self.flash.len());
+                                let st = match tx {
+                                    1 if in_flash
+                                        && data_ptr != 0
+                                        && data_ptr.saturating_add(size as u64) <= ram_len =>
+                                    {
+                                        let mut tmp = vec![0u8; size];
+                                        self.flash.read_raw(offset, &mut tmp);
+                                        for (i, &b) in tmp.iter().enumerate() {
+                                            self.ram.write(
+                                                data_ptr + i as u64,
+                                                Width::B1,
+                                                u64::from(b),
+                                            );
+                                        }
+                                        0
                                     }
-                                    0
-                                }
-                                2 if in_flash
-                                    && data_ptr != 0
-                                    && data_ptr.saturating_add(size as u64) <= ram_len =>
-                                {
-                                    let mut tmp = vec![0u8; size];
-                                    for (i, slot) in tmp.iter_mut().enumerate() {
-                                        *slot = self.ram.read(data_ptr + i as u64, Width::B1) as u8;
+                                    2 if in_flash
+                                        && data_ptr != 0
+                                        && data_ptr.saturating_add(size as u64) <= ram_len =>
+                                    {
+                                        let mut tmp = vec![0u8; size];
+                                        for (i, slot) in tmp.iter_mut().enumerate() {
+                                            *slot =
+                                                self.ram.read(data_ptr + i as u64, Width::B1) as u8;
+                                        }
+                                        self.flash.program_raw(offset, &tmp);
+                                        0
                                     }
-                                    self.flash.program_raw(offset, &tmp);
-                                    0
-                                }
-                                3 if in_flash
-                                    && (offset & 0xfff) == 0
-                                    && size > 0
-                                    && (size & 0xfff) == 0 =>
-                                {
-                                    for sector in (offset..offset + size as u32).step_by(0x1000) {
-                                        self.flash.erase_raw(sector, 0x1000);
+                                    3 if in_flash
+                                        && (offset & 0xfff) == 0
+                                        && size > 0
+                                        && (size & 0xfff) == 0 =>
+                                    {
+                                        for sector in (offset..offset + size as u32).step_by(0x1000)
+                                        {
+                                            self.flash.erase_raw(sector, 0x1000);
+                                        }
+                                        0
                                     }
-                                    0
-                                }
-                                _ => C2P_STATUS_INVALID_PARAM,
-                            };
-                            self.ram.write(buf + 0x04, Width::B4, u64::from(st));
-                            let msg = format!(
-                                "PSP ROM Armor SPI_TRANSACTION tx={tx} off={offset:#x} len={size:#x} => status={st:#x}"
-                            );
-                            self.boot_log.push(msg.clone());
-                            self.trace_events.push(msg);
-                            st
+                                    _ => C2P_STATUS_INVALID_PARAM,
+                                };
+                                self.ram.write(buf + 0x04, Width::B4, u64::from(st));
+                                let msg = format!(
+                                    "PSP ROM Armor SPI_TRANSACTION tx={tx} off={offset:#x} len={size:#x} => status={st:#x}"
+                                );
+                                self.boot_log.push(msg.clone());
+                                self.trace_events.push(msg);
+                                st
+                            }
                         }
+                        _ => C2P_STATUS_INVALID_PARAM,
                     }
-                    _ => C2P_STATUS_INVALID_PARAM,
                 };
                 smn_rc.borrow_mut().complete_psp_cmd(status);
             }
