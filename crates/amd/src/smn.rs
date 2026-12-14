@@ -155,6 +155,19 @@ pub const NBIO_PSP_BAR_LO: u32 = 0x13b1_02e0;
 pub const NBIO_PSP_BAR_HI: u32 = 0x13b1_02e4;
 const NBIO_IOAPIC_BAR_LO: u32 = 0x13b1_02f0;
 
+/// Primary IOMMU (`00:00.2`) PCI capability registers aliased in SMN (`IOMMU::L2`, PPR 55570).
+pub const IOMMU_CAP_SMN_BASE: u32 = 0x13f0_0000;
+const IOMMU_CAP_HEADER: u32 = IOMMU_CAP_SMN_BASE + 0x40;
+const IOMMU_CAP_BAR_LO: u32 = IOMMU_CAP_SMN_BASE + 0x44;
+const IOMMU_CAP_BAR_HI: u32 = IOMMU_CAP_SMN_BASE + 0x48;
+const IOMMU_CAP_RANGE: u32 = IOMMU_CAP_SMN_BASE + 0x4c;
+const IOMMU_CAP_MISC: u32 = IOMMU_CAP_SMN_BASE + 0x50;
+/// Default `IOMMU_CAP_HEADER` (`D00F2x040`): CapID=0x0f, CapType=3, CapRev=1, EFRSup=1.
+pub const IOMMU_CAP_HEADER_DEFAULT: u32 = 0x080b_000f;
+/// Default `IOMMU_CAP_MISC` (`D00F2x050`, PPR 55570): GVA_SIZE=0x2 (48-bit),
+/// PA_SIZE=0x30 (48-bit), VA_SIZE=0x40 (64-bit).
+pub const IOMMU_CAP_MISC_DEFAULT: u32 = 0x0020_3040;
+
 /// A GET_ASK the chipset completes against RAM: the ASKs at `buffer`, the
 /// SETUP_LINK `phase` they come back from.
 #[derive(Debug, Clone, Copy)]
@@ -380,6 +393,10 @@ impl Smn {
         // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
         regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
         regs.insert(NBIO_BR_INT_ROUTING_BASE + 16 * 4, 0x0000_0023);
+        // Primary IOMMU capability block (D00F2x040..050 aliased at SMN 0x13f0_0040..050).
+        regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT);
+        regs.insert(IOMMU_CAP_RANGE, 0);
+        regs.insert(IOMMU_CAP_MISC, IOMMU_CAP_MISC_DEFAULT);
         Self {
             soc,
             regs,
@@ -833,6 +850,18 @@ impl Smn {
         } else {
             None
         }
+    }
+
+    /// Returns the 512 KiB-aligned primary IOMMU MMIO base from
+    /// `SMN 0x13f0_0044`/`0x13f0_0048` (aliased with `00:00.2 0x44`/`0x48`), if enabled.
+    pub fn iommu_bar_base(&self) -> Option<u64> {
+        let lo = self.regs.get(&IOMMU_CAP_BAR_LO).copied().unwrap_or(0);
+        if lo & 1 == 0 {
+            return None;
+        }
+        let hi = self.regs.get(&IOMMU_CAP_BAR_HI).copied().unwrap_or(0);
+        let base = (u64::from(hi) << 32) | u64::from(lo & !0x7_ffff);
+        (base != 0).then_some(base)
     }
 }
 

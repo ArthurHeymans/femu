@@ -27,7 +27,13 @@ use crate::fch::{
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
-use crate::smn::{AmdSoc, MpioTransferAsk, Smn, psp_cmd_name};
+use crate::smn::{
+    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, MpioTransferAsk,
+    Smn, psp_cmd_name,
+};
+
+/// AMD IOMMU MMIO window size (512 KiB, matching AMD PPR 55570 D00F2x044).
+const IOMMU_MMIO_LEN: u64 = 0x8_0000;
 
 /// AMD Ryzen 9 8945HS (Phoenix / Hawk Point, Family 19h Model 75h Stepping 2).
 pub const SIGNATURE: u32 = 0x00a7_0f52;
@@ -1568,6 +1574,8 @@ pub struct Phoenix {
     pub xhci: XhciController,
     /// Per-root-bridge AMD IOMMU MMIO controllers (keyed by RB bus, e.g. `00:00.2`, `20:00.2`).
     iommus: BTreeMap<u8, AmdIommu>,
+    /// Primary IOMMU PCI function (`00:00.2`) aliasing capability offsets `0x40..0x54` to SMN.
+    iommu0_pci: IommuPci,
     /// Backing wrapper for PSP BAR MMIO (forwarded to `host_bridge.smn` on access).
     psp_mmio_proxy: PspBarProxy,
     /// Shared event queue for board-attached devices (BMC KCS, PXE wire, etc.).
@@ -1579,6 +1587,59 @@ struct PcieSlot {
     root_port: Bdf,
     upstream_bridge: Option<PcieFunction>,
     endpoint: Box<dyn femu_pci::PciEndpoint>,
+}
+
+/// Primary IOMMU PCI function (`00:00.2`, `1022:14e9`) aliasing its capability
+/// block (`0x40..0x54`) directly to SMN (`0x13f0_0040..0x13f0_0054`).
+struct IommuPci {
+    func: PcieFunction,
+    smn: Rc<RefCell<Smn>>,
+}
+
+impl IommuPci {
+    fn new(smn: Rc<RefCell<Smn>>) -> Self {
+        let mut func = PcieFunction::new(amd(0x14e9, 0x00, 0x08_06_00, 0x00));
+        for i in 0..6 {
+            func.header.set_unused_bar(i);
+        }
+        func.header.status.set(0x0010); // Capabilities List
+        func.header.capabilities_ptr.set(0x40);
+        Self { func, smn }
+    }
+}
+
+impl Device for IommuPci {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if (0x40..0x54).contains(&offset) {
+            let aligned = (offset as u32) & !3;
+            let shift = (offset & 3) * 8;
+            let val = self.smn.borrow_mut().read(IOMMU_CAP_SMN_BASE + aligned);
+            return (u64::from(val) >> shift) & width.mask();
+        }
+        self.func.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (0x40..0x54).contains(&offset) {
+            let aligned = (offset as u32) & !3;
+            let shift = (offset & 3) * 8;
+            let mask = (width.mask() as u32).wrapping_shl(shift as u32);
+            let shifted = (value as u32).wrapping_shl(shift as u32) & mask;
+            let mut smn = self.smn.borrow_mut();
+            let cur = if width == Width::B4 {
+                0
+            } else {
+                smn.read(IOMMU_CAP_SMN_BASE + aligned)
+            };
+            smn.write(IOMMU_CAP_SMN_BASE + aligned, (cur & !mask) | shifted);
+            return;
+        }
+        self.func.write(offset, width, value);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("iommu_pci[{offset:#x}]"))
+    }
 }
 
 /// Thin `Device` wrapper that forwards PSP BAR MMIO to `Smn` (`0x0380_0000 + off`).
@@ -1625,8 +1686,6 @@ const fn amd(device: u16, revision: u8, class: u32, header_type: u8) -> Identity
 }
 
 const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
-    // IOMMU
-    (Bdf::new(0, 0x00, 2), amd(0x14e9, 0x00, 0x08_06_00, 0x00)),
     // PCIe Dummy Host Bridges & Root Ports (matching real K11 lspci topology)
     (Bdf::new(0, 0x01, 0), amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
     (Bdf::new(0, 0x02, 0), amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
@@ -1872,8 +1931,8 @@ impl Phoenix {
             df_ref[4].write(0x180, Width::B4, 0x0000_0000);
             df_ref[4].write(0x184, Width::B4, (ioms_count << 8) | 0x01);
         }
-        // IOMMU (00:00.2, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU (secure device)
-        // capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
+        // IOMMU (00:00.2 via `iommu0_pci`, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU
+        // (secure device) capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
         let iommu_buses: &[u8] = match config.soc {
             AmdSoc::Phoenix => &[0x00],
             AmdSoc::Siena | AmdSoc::Genoa => &[0x00, 0x40, 0x80, 0xc0],
@@ -1882,6 +1941,9 @@ impl Phoenix {
         let mut iommus = BTreeMap::new();
         for (idx, &bus) in iommu_buses.iter().enumerate() {
             iommus.insert(bus, AmdIommu::default());
+            if bus == 0 {
+                continue;
+            }
             let iommu = pci_functions
                 .entry(Bdf::new(bus, 0x00, 2))
                 .or_insert_with(|| {
@@ -1893,13 +1955,13 @@ impl Phoenix {
                 });
             iommu.header.status.set(0x0010); // Capabilities List
             iommu.header.capabilities_ptr.set(0x40);
-            // ID 0x0F, next 0, CapType 3, CapRev 1, EFRSup.
-            iommu.write(0x40, Width::B4, 0x080b_000f);
-            // Default non-overlapping IOMMU MMIO base (overwritten by firmware that
+            iommu.write(0x40, Width::B4, u64::from(IOMMU_CAP_HEADER_DEFAULT));
+            iommu.write(0x50, Width::B4, u64::from(IOMMU_CAP_MISC_DEFAULT));
+            // Default non-overlapping 512 KiB IOMMU MMIO base (overwritten by firmware that
             // explicitly assigns IOMMU BARs; prevents IVRS from seeing a zero BAR on
             // secondary Turin IOHCs).
             if config.soc == AmdSoc::Turin {
-                let default_bar = 0xfe80_0001u64 + (idx as u64) * 0x1_0000;
+                let default_bar = 0xfe80_0001u64 + (idx as u64) * IOMMU_MMIO_LEN;
                 iommu.write(0x44, Width::B4, default_bar);
             }
         }
@@ -2017,6 +2079,10 @@ impl Phoenix {
         };
 
         let df_views = std::array::from_fn(|f| DfView(Rc::clone(&df), f));
+        let mut iommu0_pci = IommuPci::new(Rc::clone(&smn));
+        if config.soc == AmdSoc::Turin {
+            iommu0_pci.write(0x44, Width::B4, 0xfe80_0001);
+        }
 
         Self {
             ram,
@@ -2073,6 +2139,7 @@ impl Phoenix {
             pcie_slots: Vec::new(),
             xhci,
             iommus,
+            iommu0_pci,
             psp_mmio_proxy: PspBarProxy { smn },
             extra_events: Rc::new(RefCell::new(Vec::new())),
         }
@@ -2177,6 +2244,11 @@ impl Phoenix {
     }
 
     fn iommu_mmio_base_for(&mut self, addr: u64) -> Option<(u8, u64)> {
+        if let Some(base) = self.host_bridge.smn.borrow().iommu_bar_base()
+            && (base..base + IOMMU_MMIO_LEN).contains(&addr)
+        {
+            return Some((0, base));
+        }
         for (bdf, func) in &mut self.pci_functions {
             if bdf.device != 0 || bdf.function != 2 {
                 continue;
@@ -2186,8 +2258,8 @@ impl Phoenix {
                 continue;
             }
             let hi = func.read(0x48, Width::B4) as u32;
-            let base = (u64::from(hi) << 32) | u64::from(lo & !0x3fff);
-            if base != 0 && (base..base + 0x4000).contains(&addr) {
+            let base = (u64::from(hi) << 32) | u64::from(lo & !0x7_ffff);
+            if base != 0 && (base..base + IOMMU_MMIO_LEN).contains(&addr) {
                 return Some((bdf.bus, base));
             }
         }
@@ -2411,6 +2483,9 @@ impl Phoenix {
                 .borrow_mut()
                 .sync_nbio_ioapic_id(self.nbio_ioapic.id());
             return Some(Hit::new(&mut self.host_bridge, offset, "pci 00:00.0"));
+        }
+        if bdf == Bdf::new(0, 0, 2) {
+            return Some(Hit::new(&mut self.iommu0_pci, offset, "iommu_pci"));
         }
         // AMD DF4 Fabric Indirect Config Access Data (FICAD0..3 at 00:18.4 0xa0..0xc0),
         // addressed by FICAA0..3 at 00:18.4 0x80..0x90 (bits 23:16 = instance,
@@ -2750,7 +2825,7 @@ impl Chipset for Phoenix {
                 "psp_bar",
             ));
         }
-        // AMD IOMMU MMIO (16 KiB window configured via each RB's `bus:00.2` 0x44/0x48)
+        // AMD IOMMU MMIO (512 KiB window configured via each RB's `bus:00.2` 0x44/0x48)
         if let Some((bus, iommu_base)) = self.iommu_mmio_base_for(addr) {
             return self
                 .iommus
@@ -3500,5 +3575,84 @@ mod tests {
         spi.write(0x47, Width::B1, 0x80);
         assert_eq!(backing.borrow()[0x30_0001], 0xff);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
+    }
+
+    #[test]
+    fn iommu_capability_aliases_smn_and_decodes_512k_mmio() {
+        let boot = PspBootImage {
+            reset_image: Vec::new(),
+            reset_dst: 0x0100_0000,
+            reset_cs_base: 0x0100_0000,
+            bl2_ram_addr: 0x0100_1000,
+            bl2_bytes: Vec::new(),
+            apob_dst: None,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            bios_dir_off: 0,
+            rom_page: 0,
+            efs_off: 0,
+            flash_window_base: 0,
+            efs_gen_word: 0,
+            active_slot_range: None,
+        };
+        let mut phx = Phoenix::new(
+            vec![0xff; 0x1000],
+            boot,
+            Clock::new(),
+            Box::new(std::io::sink()),
+        );
+        let d0f2 = Bdf::new(0, 0, 2);
+
+        // Capability header, range, and misc defaults match PPR 55570 via both PCI and SMN.
+        let read_pci = |phx: &mut Phoenix, off: u64| {
+            let hit = phx.pci_device(d0f2, off).unwrap();
+            hit.device.read(hit.offset, Width::B4) as u32
+        };
+        assert_eq!(read_pci(&mut phx, 0x40), IOMMU_CAP_HEADER_DEFAULT);
+        assert_eq!(read_pci(&mut phx, 0x4c), 0);
+        assert_eq!(read_pci(&mut phx, 0x50), IOMMU_CAP_MISC_DEFAULT);
+        assert_eq!(
+            phx.host_bridge.smn.borrow_mut().read(0x13f0_0040),
+            IOMMU_CAP_HEADER_DEFAULT
+        );
+        assert_eq!(
+            phx.host_bridge.smn.borrow_mut().read(0x13f0_0050),
+            IOMMU_CAP_MISC_DEFAULT
+        );
+
+        // Writing D0F2 0x44/0x48 updates SMN 0x13f0_0044/0x13f0_0048 and enables 512 KiB MMIO.
+        {
+            let hit = phx.pci_device(d0f2, 0x48).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0);
+        }
+        {
+            let hit = phx.pci_device(d0f2, 0x44).unwrap();
+            hit.device.write(hit.offset, Width::B4, 0xfd30_0001);
+        }
+        assert_eq!(
+            phx.host_bridge.smn.borrow_mut().read(0x13f0_0044),
+            0xfd30_0001
+        );
+        let efr = {
+            let hit = phx.memory(0xfd30_0030, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B8)
+        };
+        assert_ne!(efr, u64::MAX);
+        assert_ne!(efr, 0);
+        // Counter configuration register at +0x4000 (past 16 KiB) decodes as 0, not unmapped 0xff.
+        let counter_cfg = {
+            let hit = phx.memory(0xfd30_4000, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B8)
+        };
+        assert_eq!(counter_cfg, 0);
+        assert!(phx.memory(0xfd37_fff8, Access::default()).is_some());
+        assert!(phx.memory(0xfd38_0000, Access::default()).is_none());
+
+        // Writing via SMN 0x13f0_0044 is reflected through PCI D0F2 0x44 (and disables MMIO).
+        phx.host_bridge
+            .smn
+            .borrow_mut()
+            .write(0x13f0_0044, 0xfd30_0000);
+        assert_eq!(read_pci(&mut phx, 0x44), 0xfd30_0000);
+        assert!(phx.memory(0xfd30_0030, Access::default()).is_none());
     }
 }
