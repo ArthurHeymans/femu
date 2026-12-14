@@ -24,8 +24,8 @@ use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec, ResetKind};
 use femu_pci::cxl::{
-    CXL_COMPONENT_LEN, CXL_DEVICE_LEN, CxlComponentMmio, CxlDeviceMmio, CxlMemoryMmio, CxlType3Pci,
-    CxlType3State,
+    CXL_CHBCR_LEN, CXL_COMPONENT_LEN, CXL_DEVICE_LEN, CxlComponentMmio, CxlDeviceMmio,
+    CxlHostBridge, CxlMemoryMmio, CxlType3Pci, CxlType3State,
 };
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
@@ -34,7 +34,7 @@ use femu_pci::{
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
-use crate::apob::{HoleType, MemoryHole};
+use crate::apob::{CxlApobRegion, HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
 use crate::bmc::{Ast2700Sio, AstVga, IpmiKcs, KcsUnknownPolicy};
 use crate::fch::{
@@ -43,7 +43,7 @@ use crate::fch::{
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use crate::iommu::{AmdIommu, IommuTranslator};
-use crate::phoenix::Hpet;
+use crate::phoenix::{CXL_CHBCR_BASE, Hpet};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT};
 use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
@@ -947,6 +947,8 @@ pub struct Venice {
     cxl_comp_mmio: CxlComponentMmio,
     cxl_dev_mmio: CxlDeviceMmio,
     cxl_mem_mmio: CxlMemoryMmio,
+    /// CXL Host Bridge Component Registers (CHBCR) on RB0 at `CXL_CHBCR_BASE`.
+    cxl_chbcr: Option<CxlHostBridge>,
     /// FCH peripherals.
     pub io: AddressMap,
     pic: Pic,
@@ -1012,6 +1014,18 @@ impl Venice {
 
         // Populate synthetic APOB V2 at entry 0x61 destination.
         if let Some(apob_dst) = boot.apob_dst {
+            let cxl_regions = if config.enable_cxl && config.cxl_capacity > 0 {
+                vec![CxlApobRegion {
+                    base: 0x40_0000_0000, // 256 GiB HPA default CXL window
+                    size: config.cxl_capacity,
+                    socket: 0,
+                    phys_nbio_map: 0x01,
+                    interleave_ways: 0, // 1-way
+                    interleave_granularity: 0,
+                }]
+            } else {
+                Vec::new()
+            };
             let apob_cfg = VeniceApobConfig {
                 top_of_system_memory: DEFAULT_TOM,
                 sockets: config.sockets,
@@ -1019,6 +1033,7 @@ impl Venice {
                 ccds_per_die: 1,
                 cores_per_ccd: config.cores.clamp(1, MAX_CORES) as u8,
                 threads_per_core: 1,
+                cxl_regions,
                 ..Default::default()
             };
             let holes = [MemoryHole {
@@ -1105,6 +1120,7 @@ impl Venice {
 
         // Optional CXL 2.0/3.0 Type-3 Memory Expander.
         let cxl_state = Rc::new(RefCell::new(CxlType3State::new(config.cxl_capacity)));
+        let cxl_chbcr = config.enable_cxl.then(CxlHostBridge::default);
         let cxl_pci = config
             .enable_cxl
             .then(|| CxlType3Pci::new(Rc::clone(&cxl_state)));
@@ -1265,6 +1281,7 @@ impl Venice {
             cxl_comp_mmio,
             cxl_dev_mmio,
             cxl_mem_mmio,
+            cxl_chbcr,
             io,
             pic,
             pit,
@@ -1651,6 +1668,16 @@ impl Chipset for Venice {
             if let Some(dpa) = self.cxl_state.borrow().resolve_hpa(addr) {
                 return Some(Hit::new(&mut self.cxl_mem_mmio, dpa, "cxl_mem").quiet());
             }
+        }
+
+        // 4a. CXL Host Bridge Component Registers (CHBCR, 64 KiB at CXL_CHBCR_BASE)
+        if self.cxl_chbcr.is_some()
+            && (CXL_CHBCR_BASE..CXL_CHBCR_BASE + CXL_CHBCR_LEN).contains(&addr)
+        {
+            return self
+                .cxl_chbcr
+                .as_mut()
+                .map(|hb| Hit::new(hb, addr - CXL_CHBCR_BASE, "cxl_chbcr"));
         }
 
         // 4b. AMD IOMMU MMIO (512 KiB per root bridge)

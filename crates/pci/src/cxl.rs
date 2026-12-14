@@ -28,11 +28,15 @@ use crate::{CMD_MEM_ENABLE, Header, Identity};
 pub const CXL_COMPONENT_LEN: u64 = 0x1_0000;
 /// Size of CXL Device Registers BAR2 (64 KiB).
 pub const CXL_DEVICE_LEN: u64 = 0x1_0000;
+/// Size of CXL Host Bridge Component Registers (CHBCR, 64 KiB).
+pub const CXL_CHBCR_LEN: u64 = 0x1_0000;
 
 /// CXL DVSEC Control Register bit 2: `Mem_Enable` (CXL 2.0/3.0 §8.1.3.2).
 pub const DVSEC_CTRL_MEM_ENABLE: u16 = 1 << 2;
 /// HDM Decoder Global Control bit 1: `HDM Decoder Enable` (CXL 2.0/3.0 §8.2.4.19.2).
 pub const HDM_GLOBAL_ENABLE: u32 = 1 << 1;
+/// HDM Decoder Control bit 8: `Lock On Commit`.
+const HDM_CTRL_LOCK_ON_COMMIT: u32 = 1 << 8;
 /// HDM Decoder Control bit 9: `Commit`.
 const HDM_CTRL_COMMIT: u32 = 1 << 9;
 /// HDM Decoder Control bit 10: `Committed`.
@@ -72,6 +76,10 @@ pub struct HdmDecoder {
 impl HdmDecoder {
     pub fn committed(&self) -> bool {
         (self.control & HDM_CTRL_COMMITTED) != 0
+    }
+
+    pub fn locked(&self) -> bool {
+        self.committed() && (self.control & HDM_CTRL_LOCK_ON_COMMIT) != 0
     }
 }
 
@@ -508,6 +516,9 @@ impl Device for CxlComponentMmio {
                 let mut log_msg = None;
                 {
                     let dec = &mut st.decoders[idx];
+                    if dec.locked() {
+                        return;
+                    }
                     match reg {
                         0x00 => {
                             dec.base = (dec.base & !0xffff_ffff) | u64::from(v & 0xf000_0000);
@@ -703,8 +714,8 @@ impl CxlType3 {
         }
     }
 
-    /// Returns whether `addr` falls within BAR0, BAR2, or a committed CXL.mem HPA range.
-    pub fn decodes(&self, addr: u64) -> bool {
+    /// Returns whether `addr` falls within BAR0 or BAR2 MMIO registers.
+    pub fn decodes_bars(&self, addr: u64) -> bool {
         self.pci
             .bar0()
             .is_some_and(|b| (b..b + CXL_COMPONENT_LEN).contains(&addr))
@@ -712,11 +723,20 @@ impl CxlType3 {
                 .pci
                 .bar2()
                 .is_some_and(|b| (b..b + CXL_DEVICE_LEN).contains(&addr))
-            || self.state.borrow().resolve_hpa(addr).is_some()
     }
 
-    /// Decodes an MMIO/memory address against BAR0, BAR2, or committed CXL.mem HPA ranges.
-    pub fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+    /// Returns whether `addr` falls within a committed CXL.mem HPA range.
+    pub fn decodes_mem(&self, addr: u64) -> bool {
+        self.state.borrow().resolve_hpa(addr).is_some()
+    }
+
+    /// Returns whether `addr` falls within BAR0, BAR2, or a committed CXL.mem HPA range.
+    pub fn decodes(&self, addr: u64) -> bool {
+        self.decodes_bars(addr) || self.decodes_mem(addr)
+    }
+
+    /// Decodes an MMIO address against BAR0 (Component/HDM) or BAR2 (Device/Mailbox).
+    pub fn bar_memory(&mut self, addr: u64) -> Option<Hit<'_>> {
         if let Some(bar0) = self.pci.bar0()
             && addr >= bar0
             && addr < bar0 + CXL_COMPONENT_LEN
@@ -729,8 +749,21 @@ impl CxlType3 {
         {
             return Some(Hit::new(&mut self.dev, addr - bar2, "cxl_dev"));
         }
+        None
+    }
+
+    /// Decodes a committed CXL.mem HPA address against sparse DPA storage.
+    pub fn cxl_memory(&mut self, addr: u64) -> Option<Hit<'_>> {
         let dpa = self.state.borrow().resolve_hpa(addr)?;
         Some(Hit::new(&mut self.mem, dpa, "cxl_mem").quiet())
+    }
+
+    /// Decodes an MMIO/memory address against BAR0, BAR2, or committed CXL.mem HPA ranges.
+    pub fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+        if self.decodes_bars(addr) {
+            return self.bar_memory(addr);
+        }
+        self.cxl_memory(addr)
     }
 
     /// Non-mutating read from committed CXL.mem HPA space, clamped to the resolved HPA window.
@@ -741,6 +774,158 @@ impl CxlType3 {
         };
         let len = (buf.len() as u64).min(avail) as usize;
         st.read_mem(dpa, &mut buf[..len])
+    }
+}
+
+/// CXL Host Bridge Component Registers (CHBCR, 64 KiB, CXL 2.0/3.0 §8.2.4 / CEDT CHBS).
+///
+/// Models a 2-decoder host-bridge `CXL.cachemem` HDM Decoder Capability (`+0x1000`)
+/// with target list registers (`+0x14`/`+0x18`), `Commit` -> `Committed`, and
+/// `Lock On Commit` enforcement.
+#[derive(Default)]
+pub struct CxlHostBridge {
+    pub decoders: [HdmDecoder; 2],
+    pub hdm_global_ctrl: u32,
+}
+
+impl CxlHostBridge {
+    /// Returns whether host-bridge HDM decoding is globally enabled.
+    pub fn enabled(&self) -> bool {
+        (self.hdm_global_ctrl & HDM_GLOBAL_ENABLE) != 0
+    }
+
+    /// Returns whether `addr` is routed by a committed host-bridge HDM decoder.
+    pub fn decodes_hpa(&self, addr: u64) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        self.decoders.iter().any(|dec| {
+            dec.committed()
+                && dec.size > 0
+                && addr >= dec.base
+                && addr < dec.base.saturating_add(dec.size)
+        })
+    }
+}
+
+/// Paired CXL 2.0/3.0 Host Bridge (CHBCR) and Type-3 Memory Expander endpoint.
+///
+/// Enforces that CXL.mem HPA accesses (both MMIO and non-mutating `peek`) pass
+/// through an enabled, committed host-bridge HDM decoder before reaching the
+/// endpoint's HPA-to-DPA translation, while PCI BAR0/BAR2 MMIO remains routed
+/// independently by the upstream PCIe root port.
+pub struct CxlPort {
+    pub host_bridge: CxlHostBridge,
+    pub endpoint: CxlType3,
+}
+
+impl CxlPort {
+    pub fn new(capacity_bytes: u64) -> Self {
+        Self {
+            host_bridge: CxlHostBridge::default(),
+            endpoint: CxlType3::new(capacity_bytes),
+        }
+    }
+
+    pub fn decodes_bars(&self, addr: u64) -> bool {
+        self.endpoint.decodes_bars(addr)
+    }
+
+    pub fn bar_memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+        self.endpoint.bar_memory(addr)
+    }
+
+    pub fn decodes_mem(&self, addr: u64) -> bool {
+        self.host_bridge.decodes_hpa(addr) && self.endpoint.decodes_mem(addr)
+    }
+
+    pub fn cxl_memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+        if !self.host_bridge.decodes_hpa(addr) {
+            return None;
+        }
+        self.endpoint.cxl_memory(addr)
+    }
+
+    pub fn peek(&self, addr: u64, buf: &mut [u8]) -> usize {
+        if !self.host_bridge.decodes_hpa(addr) {
+            return 0;
+        }
+        self.endpoint.peek(addr, buf)
+    }
+}
+
+impl Device for CxlHostBridge {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let dw = match offset & !3 {
+            // CXL Capability Header: CapID=0x0001, Version=1, CacheMemVersion=1, ArraySize=1
+            0x1000 => (1 << 24) | (1 << 20) | (1 << 16) | 0x0001,
+            // HDM Decoder Capability Header: CapID=0x0005, Version=1, Ptr=0x0010
+            0x1004 => (0x0010 << 20) | (1 << 16) | 0x0005,
+            // HDM Decoder Capability: DecoderCount=1 (2 decoders), TargetCount=2 (bits 7:4)
+            0x1010 => 0x0000_0021,
+            0x1014 => self.hdm_global_ctrl,
+            off @ 0x1020..=0x105c => {
+                let idx = ((off - 0x1020) / 0x20) as usize;
+                let reg = (off - 0x1020) % 0x20;
+                let dec = &self.decoders[idx];
+                match reg {
+                    0x00 => dec.base as u32,
+                    0x04 => (dec.base >> 32) as u32,
+                    0x08 => dec.size as u32,
+                    0x0c => (dec.size >> 32) as u32,
+                    0x10 => dec.control,
+                    0x14 => dec.target_list as u32,
+                    0x18 => (dec.target_list >> 32) as u32,
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        };
+        let shift = (offset & 3) * 8;
+        (u64::from(dw) >> shift) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        match offset & !3 {
+            0x1014 => self.hdm_global_ctrl = value as u32,
+            off @ 0x1020..=0x105c => {
+                let idx = ((off - 0x1020) / 0x20) as usize;
+                let reg = (off - 0x1020) % 0x20;
+                let v = value as u32;
+                let dec = &mut self.decoders[idx];
+                if dec.locked() {
+                    return;
+                }
+                match reg {
+                    0x00 => dec.base = (dec.base & !0xffff_ffff) | u64::from(v & 0xf000_0000),
+                    0x04 => dec.base = (dec.base & 0xffff_ffff) | (u64::from(v) << 32),
+                    0x08 => dec.size = (dec.size & !0xffff_ffff) | u64::from(v & 0xf000_0000),
+                    0x0c => dec.size = (dec.size & 0xffff_ffff) | (u64::from(v) << 32),
+                    0x10 => {
+                        let mut ctrl = v;
+                        if (ctrl & HDM_CTRL_COMMIT) != 0 {
+                            ctrl |= HDM_CTRL_COMMITTED;
+                            ctrl &= !HDM_CTRL_ERR;
+                        } else {
+                            ctrl &= !HDM_CTRL_COMMITTED;
+                        }
+                        dec.control = ctrl;
+                    }
+                    0x14 => {
+                        dec.target_list = (dec.target_list & !0xffff_ffff) | u64::from(v);
+                    }
+                    0x18 => {
+                        dec.target_list = (dec.target_list & 0xffff_ffff) | (u64::from(v) << 32);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("cxl_chbcr[{offset:#06x}]"))
     }
 }
 
@@ -849,5 +1034,36 @@ mod tests {
         assert_eq!(mem.read(dpa1, Width::B8), pattern1);
         assert_eq!(mem.read(dpa0 + 4, Width::B4), 0xdead_beef);
         assert_eq!(mem.read(0x4000, Width::B8), 0);
+    }
+
+    #[test]
+    fn cxl_chbcr_commits_routes_and_enforces_lock_on_commit() {
+        let mut hb = CxlHostBridge::default();
+        let base = 0x40_0000_0000u64;
+        let size = 0x1_0000_0000u64;
+        assert_eq!(hb.read(0x1000, Width::B4) & 0xffff, 0x0001);
+        assert_eq!(hb.read(0x1004, Width::B4) & 0xffff, 0x0005);
+
+        hb.write(0x1020, Width::B4, base & 0xffff_ffff);
+        hb.write(0x1024, Width::B4, base >> 32);
+        hb.write(0x1028, Width::B4, size & 0xffff_ffff);
+        hb.write(0x102c, Width::B4, size >> 32);
+        hb.write(0x1034, Width::B4, 0x0000_0001); // TargetListLo
+        hb.write(
+            0x1030,
+            Width::B4,
+            u64::from(HDM_CTRL_COMMIT | HDM_CTRL_LOCK_ON_COMMIT),
+        );
+        hb.write(0x1014, Width::B4, u64::from(HDM_GLOBAL_ENABLE));
+        assert!(hb.decoders[0].committed());
+        assert!(hb.decoders[0].locked());
+        assert!(hb.decodes_hpa(base + 0x1000));
+        assert!(!hb.decodes_hpa(base + size));
+
+        // Lock-on-commit rejects subsequent mutations to decoder 0.
+        hb.write(0x1020, Width::B4, 0x5000_0000);
+        hb.write(0x1030, Width::B4, 0);
+        assert_eq!(hb.decoders[0].base, base);
+        assert!(hb.decoders[0].committed());
     }
 }

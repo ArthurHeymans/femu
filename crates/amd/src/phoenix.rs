@@ -15,7 +15,7 @@ use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
-use femu_pci::cxl::{CxlType3, CxlType3State};
+use femu_pci::cxl::{CXL_CHBCR_LEN, CxlHostBridge, CxlType3, CxlType3State};
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
     PcieFunction,
@@ -34,6 +34,9 @@ use crate::smn::{
     AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, MpioTransferAsk,
     Smn, psp_cmd_name,
 };
+
+/// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
+pub const CXL_CHBCR_BASE: u64 = 0xfe60_0000;
 
 /// AMD IOMMU MMIO window size (512 KiB, matching AMD PPR 55570 D00F2x044).
 const IOMMU_MMIO_LEN: u64 = 0x8_0000;
@@ -1407,6 +1410,8 @@ pub struct Phoenix {
     cxl_bridge: Bdf,
     /// Optional CXL 2.0/3.0 Type-3 Memory Expander behind `cxl_bridge`.
     cxl: Option<CxlType3>,
+    /// Optional CXL Host Bridge Component Registers (CHBCR) at `CXL_CHBCR_BASE`.
+    cxl_chbcr: Option<CxlHostBridge>,
     /// DMA bus used by PCIe endpoints (e.g. NIC).
     dma_bus: femu_bus::DmaBus,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
@@ -1995,6 +2000,7 @@ impl Phoenix {
             nic: None,
             cxl_bridge: Bdf::new(0, 0x02, 2),
             cxl: None,
+            cxl_chbcr: None,
             dma_bus: femu_bus::DmaBus::default(),
             igpu,
             pcie_slots: Vec::new(),
@@ -2072,6 +2078,7 @@ impl Phoenix {
         // Gen5 x16 active link + slot presence detect.
         rp.configure_pcie_root_port(0x58, 0x0010_0105, 0x2105, 0x0040);
         self.cxl = Some(CxlType3::new(capacity));
+        self.cxl_chbcr = Some(CxlHostBridge::default());
     }
 
     /// Returns the attached CXL Type-3 expander state, if present.
@@ -2795,6 +2802,15 @@ impl Chipset for Phoenix {
                 .as_mut()
                 .and_then(|n| n.bar_device())
                 .map(|dev| Hit::new(dev, addr - base, "nic"));
+        }
+        // CXL Host Bridge Component Registers (CHBCR, 64 KiB at CXL_CHBCR_BASE)
+        if self.cxl_chbcr.is_some()
+            && (CXL_CHBCR_BASE..CXL_CHBCR_BASE + CXL_CHBCR_LEN).contains(&addr)
+        {
+            return self
+                .cxl_chbcr
+                .as_mut()
+                .map(|hb| Hit::new(hb, addr - CXL_CHBCR_BASE, "cxl_chbcr"));
         }
         // CXL Type-3 BAR0 (Component/HDM), BAR2 (Device/Mailbox), and committed HPA memory
         if self.cxl.as_ref().is_some_and(|cxl| cxl.decodes(addr)) {
