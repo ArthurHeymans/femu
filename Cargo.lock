@@ -99,6 +99,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-arm"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+ "femu-core",
+]
+
+[[package]]
 name = "femu-bus"
 version = "0.1.0"
 dependencies = [
