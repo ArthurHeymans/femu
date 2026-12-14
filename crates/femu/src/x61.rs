@@ -8,37 +8,76 @@ use femu_pci::{Bdf, Identity};
 
 use crate::thinkpad::{self, BoardIdentity};
 
-const INTEL: u16 = 0x8086;
-
-const fn intel(device: u16, revision: u8, class: u32, header_type: u8) -> Identity {
-    Identity {
-        vendor: INTEL,
-        device,
-        revision,
-        class,
-        header_type,
-    }
-}
-
 /// The functions on bus 0 besides the host and LPC bridges.
 const FUNCTIONS: &[(Bdf, Identity)] = &[
-    (Bdf::new(0, 0x02, 0), intel(0x2a02, 0x0c, 0x03_00_00, 0x80)), // GM965 IGD
-    (Bdf::new(0, 0x02, 1), intel(0x2a03, 0x0c, 0x03_80_00, 0x80)),
-    (Bdf::new(0, 0x1a, 0), intel(0x2834, 0x03, 0x0c_03_00, 0x80)), // UHCI #4
-    (Bdf::new(0, 0x1a, 1), intel(0x2835, 0x03, 0x0c_03_00, 0x00)), // UHCI #5
-    (Bdf::new(0, 0x1a, 7), intel(0x283a, 0x03, 0x0c_03_20, 0x00)), // EHCI #2
-    (Bdf::new(0, 0x1b, 0), intel(0x284b, 0x03, 0x04_03_00, 0x00)), // HD audio
-    (Bdf::new(0, 0x1c, 0), intel(0x283f, 0x03, 0x06_04_00, 0x81)), // PCIe ports
-    (Bdf::new(0, 0x1c, 1), intel(0x2841, 0x03, 0x06_04_00, 0x81)),
-    (Bdf::new(0, 0x1c, 2), intel(0x2843, 0x03, 0x06_04_00, 0x81)),
-    (Bdf::new(0, 0x1c, 3), intel(0x2845, 0x03, 0x06_04_00, 0x81)),
-    (Bdf::new(0, 0x1d, 0), intel(0x2830, 0x03, 0x0c_03_00, 0x80)), // UHCI #1
-    (Bdf::new(0, 0x1d, 1), intel(0x2831, 0x03, 0x0c_03_00, 0x00)), // UHCI #2
-    (Bdf::new(0, 0x1d, 2), intel(0x2832, 0x03, 0x0c_03_00, 0x00)), // UHCI #3
-    (Bdf::new(0, 0x1d, 7), intel(0x2836, 0x03, 0x0c_03_20, 0x00)), // EHCI #1
-    (Bdf::new(0, 0x1e, 0), intel(0x2448, 0xf3, 0x06_04_01, 0x01)), // PCI bridge
-    (Bdf::new(0, 0x1f, 2), intel(0x2828, 0x03, 0x01_01_8f, 0x00)), // SATA (IDE mode)
-    (Bdf::new(0, 0x1f, 3), intel(0x283e, 0x03, 0x0c_05_00, 0x00)), // SMBus
+    (
+        Bdf::new(0, 0x02, 0),
+        Identity::intel(0x2a02, 0x0c, 0x03_00_00, 0x80),
+    ), // GM965 IGD
+    (
+        Bdf::new(0, 0x02, 1),
+        Identity::intel(0x2a03, 0x0c, 0x03_80_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x1a, 0),
+        Identity::intel(0x2834, 0x03, 0x0c_03_00, 0x80),
+    ), // UHCI #4
+    (
+        Bdf::new(0, 0x1a, 1),
+        Identity::intel(0x2835, 0x03, 0x0c_03_00, 0x00),
+    ), // UHCI #5
+    (
+        Bdf::new(0, 0x1a, 7),
+        Identity::intel(0x283a, 0x03, 0x0c_03_20, 0x00),
+    ), // EHCI #2
+    (
+        Bdf::new(0, 0x1b, 0),
+        Identity::intel(0x284b, 0x03, 0x04_03_00, 0x00),
+    ), // HD audio
+    (
+        Bdf::new(0, 0x1c, 0),
+        Identity::intel(0x283f, 0x03, 0x06_04_00, 0x81),
+    ), // PCIe ports
+    (
+        Bdf::new(0, 0x1c, 1),
+        Identity::intel(0x2841, 0x03, 0x06_04_00, 0x81),
+    ),
+    (
+        Bdf::new(0, 0x1c, 2),
+        Identity::intel(0x2843, 0x03, 0x06_04_00, 0x81),
+    ),
+    (
+        Bdf::new(0, 0x1c, 3),
+        Identity::intel(0x2845, 0x03, 0x06_04_00, 0x81),
+    ),
+    (
+        Bdf::new(0, 0x1d, 0),
+        Identity::intel(0x2830, 0x03, 0x0c_03_00, 0x80),
+    ), // UHCI #1
+    (
+        Bdf::new(0, 0x1d, 1),
+        Identity::intel(0x2831, 0x03, 0x0c_03_00, 0x00),
+    ), // UHCI #2
+    (
+        Bdf::new(0, 0x1d, 2),
+        Identity::intel(0x2832, 0x03, 0x0c_03_00, 0x00),
+    ), // UHCI #3
+    (
+        Bdf::new(0, 0x1d, 7),
+        Identity::intel(0x2836, 0x03, 0x0c_03_20, 0x00),
+    ), // EHCI #1
+    (
+        Bdf::new(0, 0x1e, 0),
+        Identity::intel(0x2448, 0xf3, 0x06_04_01, 0x01),
+    ), // PCI bridge
+    (
+        Bdf::new(0, 0x1f, 2),
+        Identity::intel(0x2828, 0x03, 0x01_01_8f, 0x00),
+    ), // SATA (IDE mode)
+    (
+        Bdf::new(0, 0x1f, 3),
+        Identity::intel(0x283e, 0x03, 0x0c_05_00, 0x00),
+    ), // SMBus
 ];
 
 const IDENTITY: BoardIdentity<'static> = BoardIdentity {
@@ -60,8 +99,8 @@ pub fn chipset(
 ) -> Gm965Ich8 {
     let mut chipset = Gm965Ich8::new(
         flash,
-        intel(0x2a00, 0x0c, 0x06_00_00, 0x00), // GM965 host bridge
-        intel(0x2815, 0x03, 0x06_01_00, 0x80), // ICH8-M LPC
+        Identity::intel(0x2a00, 0x0c, 0x06_00_00, 0x00), // GM965 host bridge
+        Identity::intel(0x2815, 0x03, 0x06_01_00, 0x80), // ICH8-M LPC
         FUNCTIONS.iter().copied(),
         clock,
     );

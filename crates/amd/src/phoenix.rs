@@ -562,7 +562,7 @@ pub struct Df4Node {
 impl Df4Node {
     pub fn new(soc: AmdSoc, socket: u8, sockets: SocketCount, cores: usize) -> Self {
         let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
-            let mut func = PcieFunction::new(amd(
+            let mut func = PcieFunction::new(Identity::amd(
                 0x14f0 + f as u16,
                 0x00,
                 0x06_00_00,
@@ -844,7 +844,7 @@ impl Device for DfView {
 
 fn default_df_functions() -> SharedDf {
     let funcs = std::array::from_fn(|f| {
-        let mut func = PcieFunction::new(amd(
+        let mut func = PcieFunction::new(Identity::amd(
             0x14f0 + f as u16,
             0x00,
             0x06_00_00,
@@ -1456,7 +1456,7 @@ struct IommuPci {
 
 impl IommuPci {
     fn new(smn: Rc<RefCell<Smn>>) -> Self {
-        let mut func = PcieFunction::new(amd(0x14e9, 0x00, 0x08_06_00, 0x00));
+        let mut func = PcieFunction::new(Identity::amd(0x14e9, 0x00, 0x08_06_00, 0x00));
         for i in 0..6 {
             func.header.set_unused_bar(i);
         }
@@ -1533,36 +1533,74 @@ impl Device for PspBarProxy {
     }
 }
 
-const fn amd(device: u16, revision: u8, class: u32, header_type: u8) -> Identity {
-    Identity {
-        vendor: AMD_VENDOR,
-        device,
-        revision,
-        class,
-        header_type,
-    }
-}
-
 const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
     // PCIe Dummy Host Bridges & Root Ports (matching real K11 lspci topology)
-    (Bdf::new(0, 0x01, 0), amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x02, 0), amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x02, 5), amd(0x14ed, 0x00, 0x06_04_00, 0x01)), // M.2 NVMe GPP bridge
-    (Bdf::new(0, 0x04, 0), amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x08, 0), amd(0x14ea, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x08, 1), amd(0x14eb, 0x00, 0x06_04_00, 0x01)),
+    (
+        Bdf::new(0, 0x01, 0),
+        Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x02, 0),
+        Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x02, 5),
+        Identity::amd(0x14ed, 0x00, 0x06_04_00, 0x01),
+    ), // M.2 NVMe GPP bridge
+    (
+        Bdf::new(0, 0x04, 0),
+        Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x08, 0),
+        Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x08, 1),
+        Identity::amd(0x14eb, 0x00, 0x06_04_00, 0x01),
+    ),
     // FCH SMBus & LPC Bridge
-    (Bdf::new(0, 0x14, 0), amd(0x790b, 0x71, 0x0c_05_00, 0x80)),
-    (Bdf::new(0, 0x14, 3), amd(0x790e, 0x51, 0x06_01_00, 0x80)),
+    (
+        Bdf::new(0, 0x14, 0),
+        Identity::amd(0x790b, 0x71, 0x0c_05_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x14, 3),
+        Identity::amd(0x790e, 0x51, 0x06_01_00, 0x80),
+    ),
     // Data Fabric Functions 0..7
-    (Bdf::new(0, 0x18, 0), amd(0x14f0, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x18, 1), amd(0x14f1, 0x00, 0x06_00_00, 0x00)),
-    (Bdf::new(0, 0x18, 2), amd(0x14f2, 0x00, 0x06_00_00, 0x00)),
-    (Bdf::new(0, 0x18, 3), amd(0x14f3, 0x00, 0x06_00_00, 0x00)),
-    (Bdf::new(0, 0x18, 4), amd(0x14f4, 0x00, 0x06_00_00, 0x00)),
-    (Bdf::new(0, 0x18, 5), amd(0x14f5, 0x00, 0x06_00_00, 0x00)),
-    (Bdf::new(0, 0x18, 6), amd(0x14f6, 0x00, 0x06_00_00, 0x00)),
-    (Bdf::new(0, 0x18, 7), amd(0x14f7, 0x00, 0x06_00_00, 0x00)),
+    (
+        Bdf::new(0, 0x18, 0),
+        Identity::amd(0x14f0, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x18, 1),
+        Identity::amd(0x14f1, 0x00, 0x06_00_00, 0x00),
+    ),
+    (
+        Bdf::new(0, 0x18, 2),
+        Identity::amd(0x14f2, 0x00, 0x06_00_00, 0x00),
+    ),
+    (
+        Bdf::new(0, 0x18, 3),
+        Identity::amd(0x14f3, 0x00, 0x06_00_00, 0x00),
+    ),
+    (
+        Bdf::new(0, 0x18, 4),
+        Identity::amd(0x14f4, 0x00, 0x06_00_00, 0x00),
+    ),
+    (
+        Bdf::new(0, 0x18, 5),
+        Identity::amd(0x14f5, 0x00, 0x06_00_00, 0x00),
+    ),
+    (
+        Bdf::new(0, 0x18, 6),
+        Identity::amd(0x14f6, 0x00, 0x06_00_00, 0x00),
+    ),
+    (
+        Bdf::new(0, 0x18, 7),
+        Identity::amd(0x14f7, 0x00, 0x06_00_00, 0x00),
+    ),
 ];
 
 const DEFAULT_NVME_BRIDGE: Bdf = Bdf::new(0, 0x02, 5);
@@ -1714,7 +1752,7 @@ impl Phoenix {
             let iommu = pci_functions
                 .entry(Bdf::new(bus, 0x00, 2))
                 .or_insert_with(|| {
-                    let mut func = PcieFunction::new(amd(0x14e9, 0x00, 0x08_06_00, 0x00));
+                    let mut func = PcieFunction::new(Identity::amd(0x14e9, 0x00, 0x08_06_00, 0x00));
                     for i in 0..6 {
                         func.header.set_unused_bar(i);
                     }
@@ -1737,7 +1775,7 @@ impl Phoenix {
             pci_functions.remove(&DEFAULT_NVME_BRIDGE);
         }
         let rp = pci_functions.entry(nvme_bridge).or_insert_with(|| {
-            let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+            let mut func = PcieFunction::new(Identity::amd(0x14ed, 0x00, 0x06_04_00, 0x01));
             func.header.configure_type1_bridge();
             func
         });
@@ -2054,9 +2092,9 @@ impl Phoenix {
     ) {
         self.pci_functions
             .entry(Bdf::new(root_port.bus, root_port.device, 0))
-            .or_insert_with(|| PcieFunction::new(amd(0x14ea, 0x00, 0x06_00_00, 0x80)));
+            .or_insert_with(|| PcieFunction::new(Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80)));
         self.pci_functions.entry(root_port).or_insert_with(|| {
-            let mut rp = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+            let mut rp = PcieFunction::new(Identity::amd(0x14ed, 0x00, 0x06_04_00, 0x01));
             rp.header.configure_type1_bridge();
             rp.configure_pcie_root_port(0x58, 0x0010_0012, 0x2012, 0x0040);
             rp
@@ -2075,7 +2113,7 @@ impl Phoenix {
             .pci_functions
             .entry(self.nic_bridge)
             .or_insert_with(|| {
-                let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+                let mut func = PcieFunction::new(Identity::amd(0x14ed, 0x00, 0x06_04_00, 0x01));
                 func.header.configure_type1_bridge();
                 func
             });
@@ -2091,7 +2129,7 @@ impl Phoenix {
             .pci_functions
             .entry(self.cxl_bridge)
             .or_insert_with(|| {
-                let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+                let mut func = PcieFunction::new(Identity::amd(0x14ed, 0x00, 0x06_04_00, 0x01));
                 func.header.configure_type1_bridge();
                 func
             });

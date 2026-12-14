@@ -88,6 +88,35 @@ pub struct Identity {
     pub header_type: u8,
 }
 
+impl Identity {
+    /// PCI vendor ID for Intel (`0x8086`).
+    pub const VENDOR_INTEL: u16 = 0x8086;
+    /// PCI vendor ID for AMD (`0x1022`).
+    pub const VENDOR_AMD: u16 = 0x1022;
+
+    /// Constructs an Intel (`0x8086`) PCI function identity.
+    pub const fn intel(device: u16, revision: u8, class: u32, header_type: u8) -> Self {
+        Self {
+            vendor: Self::VENDOR_INTEL,
+            device,
+            revision,
+            class,
+            header_type,
+        }
+    }
+
+    /// Constructs an AMD (`0x1022`) PCI function identity.
+    pub const fn amd(device: u16, revision: u8, class: u32, header_type: u8) -> Self {
+        Self {
+            vendor: Self::VENDOR_AMD,
+            device,
+            revision,
+            class,
+            header_type,
+        }
+    }
+}
+
 /// Six 32-bit PCI base address registers with optional power-of-two sizing.
 pub struct Bars {
     regs: [Reg<u32>; 6],

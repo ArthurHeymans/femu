@@ -1,18 +1,25 @@
 //! Adapters mounting strict [`femu_usb`](crate) host controllers onto
-//! [`femu_pci::PciFabric`] (`PciEndpoint`) and [`femu_pc::test_board::TestBoard`]
-//! (`MmioPeripheral`).
+//! [`femu_pci::PciFabric`] (`PciEndpoint`).
 
 use std::any::Any;
+#[cfg(test)]
 use std::ops::{Deref, DerefMut};
 
-use femu_bus::{Clock, Device, Hit, Width};
+#[cfg(test)]
+use femu_bus::{Clock, Hit};
+use femu_bus::{Device, Width};
+#[cfg(test)]
 use femu_pc::test_board::{MmioPeripheral, PostHandoffReport};
+#[cfg(test)]
 use femu_pc::{Access, Chipset};
 use femu_pci::{
-    Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, DeviceViolation, EndpointViolation, Header, PciDma,
-    PciEndpoint, QuiesceIssue, StrictFunctionConfig,
+    Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, PciDma, PciEndpoint,
+    QuiesceIssue,
 };
+#[cfg(test)]
+use femu_pci::{DeviceViolation, StrictFunctionConfig};
 
+#[cfg(test)]
 pub use femu_pc::test_board::{SerialCapture, TestBoard};
 
 use crate::ehci::{EHCI_MMIO_LEN, EhciController};
@@ -179,6 +186,7 @@ impl PciEndpoint for EhciController {
     }
 }
 
+#[cfg(test)]
 impl MmioPeripheral for EhciController {
     fn label(&self) -> &'static str {
         "ehci_mmio"
@@ -336,10 +344,12 @@ impl PciEndpoint for UhciController {
 }
 
 /// Thin USB convenience wrapper over [`TestBoard`].
+#[cfg(test)]
 pub struct UsbTestChipset {
     pub board: TestBoard,
 }
 
+#[cfg(test)]
 impl UsbTestChipset {
     pub fn new(ram_bytes: usize, clock: Clock) -> Self {
         Self {
@@ -373,6 +383,7 @@ impl UsbTestChipset {
     }
 }
 
+#[cfg(test)]
 impl Deref for UsbTestChipset {
     type Target = TestBoard;
 
@@ -381,12 +392,14 @@ impl Deref for UsbTestChipset {
     }
 }
 
+#[cfg(test)]
 impl DerefMut for UsbTestChipset {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.board
     }
 }
 
+#[cfg(test)]
 impl Chipset for UsbTestChipset {
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
         self.board.memory(addr, access)

@@ -1629,16 +1629,6 @@ impl Default for ZeppelinConfig {
     }
 }
 
-const fn amd(device: u16, revision: u8, class: u32, header_type: u8) -> Identity {
-    Identity {
-        vendor: AMD_VENDOR,
-        device,
-        revision,
-        class,
-        header_type,
-    }
-}
-
 /// Zeppelin IOMMU PCI function (`00:00.2`, `1022:1451`) sharing its capability
 /// BAR (`0x44`/`0x48`) directly with SMN (`0x13f0_0044`/`0x13f0_0048`).
 struct ZpIommuPci {
@@ -1650,7 +1640,7 @@ impl ZpIommuPci {
     const SMN_IOMMU_BASE: u32 = 0x13f0_0000;
 
     fn new(smn: Rc<RefCell<ZpSmn>>) -> Self {
-        let mut func = PcieFunction::new(amd(0x1451, 0x00, 0x08_06_00, 0x00));
+        let mut func = PcieFunction::new(Identity::amd(0x1451, 0x00, 0x08_06_00, 0x00));
         for i in 0..6 {
             func.header.set_unused_bar(i);
         }
@@ -1701,23 +1691,65 @@ impl Device for ZpIommuPci {
 /// Standard Zeppelin PCI functions on bus 0 (matching MJ11 `BOARD_MJ11.md` §3.2).
 const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
     // PCIe Core 0 Dummy Host Bridge + GPP Root Ports 1.1..1.5
-    (Bdf::new(0, 0x01, 0), amd(0x1452, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x01, 1), amd(0x1453, 0x00, 0x06_04_00, 0x01)), // AST2500 VGA
-    (Bdf::new(0, 0x01, 2), amd(0x1453, 0x00, 0x06_04_00, 0x01)), // SlimSAS
-    (Bdf::new(0, 0x01, 3), amd(0x1453, 0x00, 0x06_04_00, 0x01)), // M.2 NVMe
-    (Bdf::new(0, 0x01, 4), amd(0x1453, 0x00, 0x06_04_00, 0x01)), // LAN1 (I210)
-    (Bdf::new(0, 0x01, 5), amd(0x1453, 0x00, 0x06_04_00, 0x01)), // LAN2 (I210)
+    (
+        Bdf::new(0, 0x01, 0),
+        Identity::amd(0x1452, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x01, 1),
+        Identity::amd(0x1453, 0x00, 0x06_04_00, 0x01),
+    ), // AST2500 VGA
+    (
+        Bdf::new(0, 0x01, 2),
+        Identity::amd(0x1453, 0x00, 0x06_04_00, 0x01),
+    ), // SlimSAS
+    (
+        Bdf::new(0, 0x01, 3),
+        Identity::amd(0x1453, 0x00, 0x06_04_00, 0x01),
+    ), // M.2 NVMe
+    (
+        Bdf::new(0, 0x01, 4),
+        Identity::amd(0x1453, 0x00, 0x06_04_00, 0x01),
+    ), // LAN1 (I210)
+    (
+        Bdf::new(0, 0x01, 5),
+        Identity::amd(0x1453, 0x00, 0x06_04_00, 0x01),
+    ), // LAN2 (I210)
     // PCIe Core 1 Dummy Host Bridge + x16 slot root port
-    (Bdf::new(0, 0x03, 0), amd(0x1452, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x03, 1), amd(0x1453, 0x00, 0x06_04_00, 0x01)), // x16 slot
+    (
+        Bdf::new(0, 0x03, 0),
+        Identity::amd(0x1452, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x03, 1),
+        Identity::amd(0x1453, 0x00, 0x06_04_00, 0x01),
+    ), // x16 slot
     // Internal PCIe GPP Bridges (Bus A & Bus B)
-    (Bdf::new(0, 0x07, 0), amd(0x1452, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x07, 1), amd(0x1454, 0x00, 0x06_04_00, 0x01)),
-    (Bdf::new(0, 0x08, 0), amd(0x1452, 0x00, 0x06_00_00, 0x80)),
-    (Bdf::new(0, 0x08, 1), amd(0x1454, 0x00, 0x06_04_00, 0x01)),
+    (
+        Bdf::new(0, 0x07, 0),
+        Identity::amd(0x1452, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x07, 1),
+        Identity::amd(0x1454, 0x00, 0x06_04_00, 0x01),
+    ),
+    (
+        Bdf::new(0, 0x08, 0),
+        Identity::amd(0x1452, 0x00, 0x06_00_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x08, 1),
+        Identity::amd(0x1454, 0x00, 0x06_04_00, 0x01),
+    ),
     // FCH Taishan SMBus (`00:14.0`, rev 0x59) & LPC (`00:14.3`, rev 0x51)
-    (Bdf::new(0, 0x14, 0), amd(0x790b, 0x59, 0x0c_05_00, 0x80)),
-    (Bdf::new(0, 0x14, 3), amd(0x790e, 0x51, 0x06_01_00, 0x80)),
+    (
+        Bdf::new(0, 0x14, 0),
+        Identity::amd(0x790b, 0x59, 0x0c_05_00, 0x80),
+    ),
+    (
+        Bdf::new(0, 0x14, 3),
+        Identity::amd(0x790e, 0x51, 0x06_01_00, 0x80),
+    ),
 ];
 
 /// AMD Zeppelin (Family 17h SP4r2) SoC chipset.
