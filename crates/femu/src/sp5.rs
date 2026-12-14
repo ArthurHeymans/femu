@@ -65,6 +65,7 @@ fn build_sp5_chipset(
         PhoenixConfig {
             nvme_bridge: Bdf::new(0, 0x02, 5),
             cores: opts.cores,
+            sockets: femu_amd::fabric::SocketCount::One,
             soc: opts.soc,
             spi_lock: opts.spi_lock,
             spi_protected_ranges: opts.spi_protected_ranges,

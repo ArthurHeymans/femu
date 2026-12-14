@@ -871,6 +871,33 @@ impl Smn {
     }
 }
 
+impl crate::fabric::SmnNode for Smn {
+    fn read(&mut self, addr: u32) -> u32 {
+        Smn::read(self, addr)
+    }
+
+    fn write(&mut self, addr: u32, value: u32) {
+        Smn::write(self, addr, value);
+    }
+
+    fn psp_bar(&self) -> Option<(u64, u64)> {
+        self.psp_bar_base().map(|base| (base, 0x10_0000))
+    }
+
+    fn nbio_ioapic_bar(&self, rb: u8) -> Option<u64> {
+        self.nbio_ioapic_for_rb(rb).map(|(base, _)| base)
+    }
+
+    fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
+        let mask = self.take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(base_cpu + bit);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
