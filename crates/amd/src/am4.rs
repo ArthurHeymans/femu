@@ -29,7 +29,8 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fch::{
-    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FlashMmapView,
+    PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -474,8 +475,31 @@ struct Am4Smn {
 impl Am4Smn {
     fn new(cpu: Am4Cpu, cores: usize) -> Self {
         let mut regs = BTreeMap::new();
-        // SMU_THREAD_CONFIG: bits[7:0]=cores-1, bits[15:8]=complexes-1, bit[8]=SMT(0)
-        let thread_cfg = ((cores.saturating_sub(1)) as u32) & 0xff;
+        // SMU::FUSED_CPUID (0x0005_a86c)
+        regs.insert(0x0005_a86c, cpu.signature());
+        // Core-disable fuse (ZP 0x0005_d25c, RV/PCO 0x0005_d254, SSP/VMR 0x3008_1a38/1d98):
+        // bits = disabled core mask so enabled_cores + popcount(fuse_dis) == max_cores,
+        // SMT fuse bit = 0 (1 thread/core).
+        let disabled_8 = 0xffu32 & !((1u32 << cores.clamp(1, 8)) - 1);
+        let disabled_4 = 0x0fu32 & !((1u32 << cores.clamp(1, 4)) - 1);
+        regs.insert(0x0005_d25c, disabled_8);
+        regs.insert(0x0005_d254, disabled_4);
+        // SSP/VMR CCD present (0x5d218 / 0x5d228) & per-CCD core-disable fuses.
+        regs.insert(0x0005_d218, 0x0040_0001);
+        regs.insert(0x0005_d21c, 0);
+        regs.insert(0x0005_d228, 1 << 22);
+        regs.insert(0x0005_d22c, 0);
+        regs.insert(0x3008_1a38, disabled_8);
+        regs.insert(0x3208_1a38, disabled_8);
+        regs.insert(0x3008_1d98, disabled_8);
+        regs.insert(0x3208_1d98, disabled_8);
+        // Renoir (0x5d3e8) and Cezanne (0x5d448) core-disable fuses: bit 10 = SMT(0), bits[18:11] = CoreDis.
+        regs.insert(0x0005_d3e8, disabled_8 << 11);
+        regs.insert(0x0005_d448, disabled_8 << 11);
+        // NBIO IOMMU capability header (D0F2x40 SMN alias)
+        regs.insert(0x13f0_0040, 0x080b_000f);
+        // SMU_THREAD_CONFIG: bits[7:0]=cores-1, bit[8]=NOT_SMT(1)
+        let thread_cfg = (((cores.saturating_sub(1)) as u32) & 0xff) | (1 << 8);
         regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg);
         regs.insert(SMU_THREAD_CONFIG_SSP, thread_cfg);
         regs.insert(SMU_THREAD_ENABLE_LEGACY, 1);
@@ -694,7 +718,7 @@ impl Am4Smn {
         let cmd = ((val >> 16) & 0xff) as u8;
         let buf_addr = u64::from(self.c2p_buf_lo) | (u64::from(self.c2p_buf_hi) << 32);
         self.pending_psp_cmd = Some((cmd, buf_addr));
-        self.c2p_cmd = (val & 0x00ff_0000) | MP0_C2P_READY;
+        self.c2p_cmd = MP0_C2P_READY;
         self.pending_events
             .push(format!("PSP C2P cmd={cmd:#04x} buf={buf_addr:#x}"));
     }
@@ -842,6 +866,8 @@ impl Am4Df {
                 funcs[0].write(0x080, Width::B4, 0x7f00_0043);
                 // DF2: SystemCfg at F1x200 (1 node, 1 socket, 1 die)
                 funcs[1].write(0x200, Width::B4, 0x0000_0001);
+                // DF2: SystemComponentCnt at F1x204 (bits[7:0]=1 die, bits[23:16]=1 root bridge)
+                funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF2: SystemFabricIdMask at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
                 // DF2: DramBase0/Limit0 (0..2 GiB)
@@ -1152,8 +1178,10 @@ pub struct Am4 {
     apm_port: ApmPort,
     fch_smi_sts: FchSmiStatusMmio,
     port61: Latch<1>,
-    smbus_io: Latch<0x20>,
+    pub smbus0: AmdSmbus,
+    pub smbus1: AmdSmbus,
     cf9: Cf9Reset,
+    espi_mmio: FchEspiMmio,
     fch_mmio_view: Am4FchMmioView,
     i2c: [DesignWareI2c; 4],
     sblink_bridge: Bdf,
@@ -1409,8 +1437,14 @@ impl Am4 {
             apm_port,
             fch_smi_sts,
             port61: Latch::default(),
-            smbus_io: Latch::default(),
+            smbus0: AmdSmbus::default(),
+            smbus1: AmdSmbus::default(),
             cf9,
+            espi_mmio: {
+                let mut espi = FchEspiMmio::default();
+                espi.write(0x2c, Width::B4, 0x0000_0001);
+                espi
+            },
             fch_mmio_view,
             i2c,
             sblink_bridge,
@@ -1601,6 +1635,9 @@ impl Chipset for Am4 {
         if (spi_base..spi_base + spi_len).contains(&addr) {
             return Some(Hit::new(&mut self.spi, addr - spi_base, "amd_spi100"));
         }
+        if (0xfec2_0000..0xfec2_1000).contains(&addr) {
+            return Some(Hit::new(&mut self.espi_mmio, addr - 0xfec2_0000, "fch_espi"));
+        }
         if (PROMONTORY_GPIO_BASE..PROMONTORY_GPIO_BASE + PROMONTORY_GPIO_LEN).contains(&addr) {
             return Some(Hit::new(
                 &mut self.pt_gpio,
@@ -1676,9 +1713,14 @@ impl Chipset for Am4 {
             0x0800..=0x0807 => Some(Hit::new(&mut self.pm1, u64::from(port - 0x800), "pm1")),
             0x0808..=0x080b => Some(Hit::new(&mut self.pm_tmr, u64::from(port - 0x808), "pm_tmr")),
             0x0b00..=0x0b1f => Some(Hit::new(
-                &mut self.smbus_io,
+                &mut self.smbus0,
                 u64::from(port - 0xb00),
-                "smbus_io",
+                "smbus0",
+            )),
+            0x0b20..=0x0b3f => Some(Hit::new(
+                &mut self.smbus1,
+                u64::from(port - 0xb20),
+                "smbus1",
             )),
             0x0c00..=0x0c01 => Some(Hit::new(
                 &mut self.pci_intr,

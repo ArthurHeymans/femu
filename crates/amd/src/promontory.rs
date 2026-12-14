@@ -12,7 +12,9 @@
 //! `0xfec3_0000`.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use femu_bus::{Device, Width};
 use femu_pci::{CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
@@ -32,8 +34,41 @@ pub const PROMONTORY_GPIO_LEN: u64 = 0x1000;
 /// Promontory B450 xHCI controller (`1022:43d5`) with `_PT_` firmware upload
 /// and minimal xHCI 1.1 capability/operational registers.
 pub struct PromontoryXhci {
-    cfg: PcieFunction,
+    cfg: PromontoryXhciCfg,
     mmio: PromontoryXhciMmio,
+}
+
+struct PromontoryXhciCfg {
+    pci: PcieFunction,
+    fw_addr_e2: Rc<Cell<u16>>,
+    fw_loaded: Rc<Cell<bool>>,
+}
+
+impl Device for PromontoryXhciCfg {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if (0xe2..=0xe3).contains(&offset) {
+            let val = self.fw_addr_e2.get();
+            let shift = (offset - 0xe2) * 8;
+            return (u64::from(val) >> shift) & width.mask();
+        }
+        if (0xf0..=0xf3).contains(&offset) && self.fw_loaded.get() {
+            let shift = (offset - 0xf0) * 8;
+            return (0x55aa_55aau64 >> shift) & width.mask();
+        }
+        self.pci.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (0xe2..=0xe3).contains(&offset) {
+            let cur = u64::from(self.fw_addr_e2.get());
+            let shift = (offset - 0xe2) * 8;
+            let mask = width.mask() << shift;
+            let next = ((cur & !mask) | ((value & width.mask()) << shift)) as u16;
+            self.fw_addr_e2.set(next);
+            return;
+        }
+        self.pci.write(offset, width, value);
+    }
 }
 
 struct PromontoryXhciMmio {
@@ -45,21 +80,24 @@ struct PromontoryXhciMmio {
     indirect_addr: u16,
     /// Indirect register backing store (`+0x3004` write, `+0x3008` read).
     indirect_regs: BTreeMap<u16, u32>,
+    /// Shared PCI config `0xe2` firmware upload address/pacing counter (auto-increments by 2 per DWORD).
+    fw_addr_e2: Rc<Cell<u16>>,
     /// Number of firmware DWORDs streamed to `+0x3010`.
     uploaded_dwords: u64,
     /// True once firmware upload completes (`5040h = 3` after streaming DWORDs).
-    fw_loaded: bool,
+    fw_loaded: Rc<Cell<bool>>,
 }
 
 impl PromontoryXhciMmio {
-    fn new() -> Self {
+    fn new(fw_addr_e2: Rc<Cell<u16>>, fw_loaded: Rc<Cell<bool>>) -> Self {
         Self {
             usbcmd: 0,
             op_regs: BTreeMap::new(),
             indirect_addr: 0,
             indirect_regs: BTreeMap::new(),
+            fw_addr_e2,
             uploaded_dwords: 0,
-            fw_loaded: false,
+            fw_loaded,
         }
     }
 
@@ -115,11 +153,13 @@ impl PromontoryXhciMmio {
             0x3004 => {
                 self.indirect_regs.insert(self.indirect_addr, val);
                 if self.indirect_addr == 0x5040 && val == 3 && self.uploaded_dwords > 0 {
-                    self.fw_loaded = true;
+                    self.fw_loaded.set(true);
                 }
             }
             0x3010 => {
                 self.uploaded_dwords += 1;
+                // Hardware auto-increments PCI config 0xe2 by 2 after accepting each firmware DWORD.
+                self.fw_addr_e2.set(self.fw_addr_e2.get().wrapping_add(2));
             }
             _ => {
                 self.op_regs.insert(aligned, val);
@@ -164,7 +204,7 @@ impl Device for PromontoryXhciMmio {
             let next = (cur & !0xff) | (value as u32 & 0xff);
             self.indirect_regs.insert(self.indirect_addr, next);
             if self.indirect_addr == 0x5040 && next == 3 && self.uploaded_dwords > 0 {
-                self.fw_loaded = true;
+                self.fw_loaded.set(true);
             }
             return;
         }
@@ -197,41 +237,40 @@ impl Device for PromontoryXhciMmio {
 
 impl PromontoryXhci {
     pub fn new() -> Self {
-        let mut cfg = PcieFunction::new(Identity {
+        let mut pci = PcieFunction::new(Identity {
             vendor: AMD_VENDOR,
             device: PROMONTORY_B450_XHCI_DID,
             revision: 0x01,
             class: 0x0c_03_30, // USB 3.0 xHCI
             header_type: 0x80, // Multi-function device 0 (00.0 xHCI, 00.1 SATA, 00.2 Switch)
         });
-        cfg.header.set_mmio64_bar(0, 0x0001_0000, false);
+        pci.header.set_mmio64_bar(0, 0x0001_0000, false);
         for i in 2..6 {
-            cfg.header.set_unused_bar(i);
+            pci.header.set_unused_bar(i);
         }
         let subsys = 0x1849u32 | (u32::from(PROMONTORY_B450_XHCI_DID) << 16);
-        cfg.header.write(0x2c, Width::B4, u64::from(subsys));
-        cfg.header.write(0x3d, Width::B1, 1); // INTA#
+        pci.header.write(0x2c, Width::B4, u64::from(subsys));
+        pci.header.write(0x3d, Width::B1, 1); // INTA#
+        let fw_addr_e2 = Rc::new(Cell::new(0u16));
+        let fw_loaded = Rc::new(Cell::new(false));
         Self {
-            cfg,
-            mmio: PromontoryXhciMmio::new(),
+            cfg: PromontoryXhciCfg {
+                pci,
+                fw_addr_e2: Rc::clone(&fw_addr_e2),
+                fw_loaded: Rc::clone(&fw_loaded),
+            },
+            mmio: PromontoryXhciMmio::new(fw_addr_e2, fw_loaded),
         }
     }
 
     /// Returns `true` once `FchPromontoryXhciPei` has uploaded the `_PT_` firmware.
     pub fn fw_loaded(&self) -> bool {
-        self.mmio.fw_loaded
+        self.mmio.fw_loaded.get()
     }
 
     /// Number of `_PT_` firmware DWORDs streamed by firmware.
     pub fn uploaded_dwords(&self) -> u64 {
         self.mmio.uploaded_dwords
-    }
-
-    /// Synchronize PCI config `0xf0` (`0x55aa_55aa` once FW is loaded).
-    fn sync_fw_signature(&mut self) {
-        if self.mmio.fw_loaded {
-            self.cfg.write(0xf0, Width::B4, 0x55aa_55aa);
-        }
     }
 }
 
@@ -247,20 +286,19 @@ impl PciEndpoint for PromontoryXhci {
     }
 
     fn config(&self) -> &Header {
-        &self.cfg.header
+        &self.cfg.pci.header
     }
 
     fn config_mut(&mut self) -> &mut dyn Device {
-        self.sync_fw_signature();
         &mut self.cfg
     }
 
     fn mmio_window(&self) -> Option<(u64, u64)> {
-        if self.cfg.header.command.get() & CMD_MEM_ENABLE == 0 {
+        if self.cfg.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
             return None;
         }
-        let lo = u64::from(self.cfg.header.bar[0].get() & !0xf);
-        let hi = u64::from(self.cfg.header.bar[1].get());
+        let lo = u64::from(self.cfg.pci.header.bar[0].get() & !0xf);
+        let hi = u64::from(self.cfg.pci.header.bar[1].get());
         let base = lo | (hi << 32);
         (base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000)
             .then_some((base, 0x0001_0000))
