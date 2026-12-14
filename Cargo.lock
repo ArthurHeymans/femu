@@ -87,6 +87,7 @@ dependencies = [
  "femu-net",
  "femu-pc",
  "femu-pci",
+ "femu-smbus",
  "femu-spi",
  "femu-usb",
  "miniz_oxide",

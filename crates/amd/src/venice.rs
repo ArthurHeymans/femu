@@ -38,7 +38,8 @@ use crate::apob::{HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
 use crate::bmc::{Ast2700Sio, AstVga, IpmiKcs, KcsUnknownPolicy};
 use crate::fch::{
-    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FlashMmapView,
+    PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -963,7 +964,9 @@ pub struct Venice {
     pub fch_gpio: AmdGpio,
     i2c: [DesignWareI2c; 4],
     dma_bus: femu_bus::DmaBus,
-    fch_espi0: Latch<0x100>,
+    fch_espi0: FchEspiMmio,
+    pub smbus: AmdSmbus,
+    pub tpm: Option<AmdTpm>,
     fch_acpi_mmio: Latch<0x2000>,
     fch_secondary_mmio: Latch<0x2000>,
     s5_reset_status: S5ResetStatus,
@@ -1211,24 +1214,14 @@ impl Venice {
         let vga = AstVga::ast2600();
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
         let mut fch_acpi_mmio = Latch::<0x2000>::default();
+        // Default FCH PMIO Smbus0En (0x300): bit 4 = enable, bits 15:8 = 0x0B00
+        fch_acpi_mmio.write(0x300, Width::B2, 0x0b10);
         // Default FCH PMIO SmiCmd port = 0xB2 (at FCH ACPI MMIO + 0x36A)
         fch_acpi_mmio.write(0x36a, Width::B2, 0x00b2);
 
         // Program board-supplied Qilian eSPI0 (0xFEC2_0000) I/O decode ranges (up to 3).
-        let mut fch_espi0 = Latch::<0x100>::default();
-        if !config.espi_io_ranges.is_empty() {
-            let mut enable_bits = 0b110u32;
-            for (i, &(base, size)) in config.espi_io_ranges.iter().take(3).enumerate() {
-                enable_bits |= 1u32 << (8 + i);
-                fch_espi0.write(0x44 + (i as u64) * 2, Width::B2, u64::from(base));
-                fch_espi0.write(
-                    0x4c + i as u64,
-                    Width::B1,
-                    u64::from(size.saturating_sub(1)),
-                );
-            }
-            fch_espi0.write(0x40, Width::B4, u64::from(enable_bits));
-        }
+        let mut fch_espi0 = FchEspiMmio::default();
+        fch_espi0.program_io_ranges(&config.espi_io_ranges);
 
         let boot_line = format!(
             "VENICE PSP boot: slot={:?} bl2={:#x} 0x62={:#x}@{:#010x} cs_base={:#010x} apob={:?} spi_lock={}",
@@ -1288,6 +1281,8 @@ impl Venice {
             i2c,
             dma_bus: femu_bus::DmaBus::default(),
             fch_espi0,
+            smbus: AmdSmbus::default(),
+            tpm: None,
             fch_acpi_mmio,
             fch_secondary_mmio: Latch::default(),
             s5_reset_status: S5ResetStatus::default(),
@@ -1351,6 +1346,11 @@ impl Venice {
     /// Attaches a PCIe NVMe SSD controller behind `00:01.2`, backed by `disk`.
     pub fn attach_nvme(&mut self, disk: Vec<u8>) {
         self.nvme = Some(Nvme::new(disk));
+    }
+
+    /// Attaches a TPM 2.0 interface (CRB or TIS) at `0xFED4_0000`.
+    pub fn attach_tpm(&mut self, tpm: AmdTpm) {
+        self.tpm = Some(tpm);
     }
 
     /// Returns a copy of the attached NVMe disk bytes, if present.
@@ -1460,7 +1460,11 @@ impl Venice {
                 Some(Hit::new(&mut self.vga_bridge, reg, "ast1150_bridge"))
             }
             (bus, 0x00, 0)
-                if bus != 0 && bus == vga_bus && vga_br_bus != 0 && bus > vga_br_bus && bus <= vga_br_sub =>
+                if bus != 0
+                    && bus == vga_bus
+                    && vga_br_bus != 0
+                    && bus > vga_br_bus
+                    && bus <= vga_br_sub =>
             {
                 Some(Hit::new(self.vga.config_mut(), reg, "ast_vga"))
             }
@@ -1743,8 +1747,8 @@ impl Chipset for Venice {
             return Some(Hit::new(&mut self.spi, addr - spi_base, "amd_spi100"));
         }
 
-        // 6b. Qilian FCH eSPI0 MMIO (0xFEC2_0000, 256 B)
-        if (0xfec2_0000..0xfec2_0100).contains(&addr) {
+        // 6b. Qilian FCH eSPI0 MMIO (0xFEC2_0000, 4 KiB)
+        if (0xfec2_0000..0xfec2_1000).contains(&addr) {
             return Some(Hit::new(
                 &mut self.fch_espi0,
                 addr - 0xfec2_0000,
@@ -1755,6 +1759,18 @@ impl Chipset for Venice {
         // 7. HPET (0xFED0_0000, 1 KiB)
         if (0xfed0_0000..0xfed0_0400).contains(&addr) {
             return Some(Hit::new(&mut self.hpet, addr - 0xfed0_0000, "hpet"));
+        }
+
+        // 7b. Optional TPM 2.0 (CRB or TIS at 0xFED4_0000)
+        if self
+            .tpm
+            .as_ref()
+            .is_some_and(|tpm| (AmdTpm::BASE..AmdTpm::BASE + tpm.mmio_len()).contains(&addr))
+        {
+            return self
+                .tpm
+                .as_mut()
+                .map(|tpm| Hit::new(tpm, addr - AmdTpm::BASE, "tpm2"));
         }
 
         // 8. Qilian FCH GPIO (0xFED8_1500..0xFED8_1900)
@@ -1777,6 +1793,15 @@ impl Chipset for Venice {
                 &mut self.s5_reset_status,
                 addr - 0xfed8_03c0,
                 "fch_s5_reset_status",
+            ));
+        }
+
+        // 8d. Qilian FCH SMBus host controller (0xFED8_0A00..0xFED8_0A20)
+        if (AmdSmbus::MMIO_BASE..AmdSmbus::MMIO_BASE + AmdSmbus::LEN).contains(&addr) {
+            return Some(Hit::new(
+                &mut self.smbus,
+                addr - AmdSmbus::MMIO_BASE,
+                "fch_smbus",
             ));
         }
 
@@ -1844,6 +1869,20 @@ impl Chipset for Venice {
                 u64::from(port - smi_port),
                 "apm_smi",
             ));
+        }
+        // FCH SMBus I/O window controlled by PMx00 (0xFED8_0300: bit 4 = enable, [15:8] = base)
+        let pm00 = self.fch_acpi_mmio.read(0x300, Width::B2) as u16;
+        if (pm00 & 0x0010) != 0 {
+            let smbus_base = pm00 & 0xff00;
+            if smbus_base != 0
+                && (smbus_base..smbus_base.saturating_add(AmdSmbus::LEN as u16)).contains(&port)
+            {
+                return Some(Hit::new(
+                    &mut self.smbus,
+                    u64::from(port - smbus_base),
+                    "fch_smbus",
+                ));
+            }
         }
         // IPMI KCS (0xCA2/0xCA3)
         if port == 0xca2 || port == 0xca3 {
@@ -1959,13 +1998,21 @@ impl Chipset for Venice {
             nic.process(&mut self.ram);
         }
         self.fch_ioapic.set_level(11, self.nic_irq.level());
+        if let Some(tpm) = &mut self.tpm {
+            tpm.tick(&mut self.ram);
+        }
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        [self.hpet.next_event_ns(), self.xhci.next_event_ns()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.hpet.next_event_ns(),
+            self.xhci.next_event_ns(),
+            self.tpm.as_ref().and_then(AmdTpm::next_event_ns),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.i2c.iter().filter_map(DesignWareI2c::next_event_ns))
+        .min()
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -2055,6 +2102,7 @@ impl Chipset for Venice {
 
     fn take_trace_events(&mut self) -> Vec<String> {
         let mut out = std::mem::take(&mut self.trace_events);
+        out.extend(self.fch_espi0.take_trace_events());
         out.extend(self.ipmi_kcs.take_trace_events());
         for v in self.spi.take_violations() {
             out.push(format!("SPI VIOLATION: {v}"));

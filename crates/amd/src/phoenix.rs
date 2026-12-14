@@ -24,7 +24,8 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fch::{
-    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchSmiStatusMmio,
+    FchUarts, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -1322,147 +1323,6 @@ impl Device for FchAcpiMmio {
     }
 }
 
-/// eSPI slave configuration register space (general + four channels).
-///
-/// Per the eSPI specification, only Channel 0 (Peripheral) is enabled and ready
-/// out of reset; VW, OOB, and Flash channels start disabled until firmware
-/// enables them via `SET_CONFIGURATION`.
-struct EspiSlaveCfg {
-    /// General Capabilities (`0x0008`): channel, frequency and I/O support.
-    capabilities: u32,
-    /// Negotiated mode, reset independently of the slave's capabilities.
-    general: u32,
-    /// Channel 0 Peripheral (`0x0010`).
-    peripheral: u32,
-    /// Channel 1 Virtual Wire (`0x0020`).
-    vw: u32,
-    /// Channel 2 OOB (`0x0030`).
-    oob: u32,
-    /// Channel 3 Flash (`0x0040`).
-    flash: u32,
-}
-
-impl Default for EspiSlaveCfg {
-    fn default() -> Self {
-        Self {
-            capabilities: 0x0304_000f,
-            general: 0,
-            peripheral: 0x0000_0003,
-            vw: 0x0000_3f00,
-            oob: 0x0000_0000,
-            flash: 0x0000_0000,
-        }
-    }
-}
-
-impl EspiSlaveCfg {
-    const OPEN_DRAIN_SUPPORTED: u32 = 1 << 19;
-
-    fn read(&self, reg: u16) -> u32 {
-        match reg {
-            0x0008 => self.capabilities | self.general,
-            0x0010 => self.peripheral,
-            0x0020 => self.vw,
-            0x0030 => self.oob,
-            0x0040 => self.flash,
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, reg: u16, mut value: u32) -> u32 {
-        // Enabling a channel (bit 0) makes it immediately ready (bit 1).
-        if matches!(reg, 0x0010 | 0x0020 | 0x0030 | 0x0040) && (value & 1) != 0 {
-            value |= 1 << 1;
-        }
-        match reg {
-            0x0008 => {
-                // Keep the advertised channel, frequency, ALERT# and I/O
-                // capabilities independent of the host's selections.
-                self.general = value & !0x030f_000f;
-                value = self.read(reg);
-            }
-            0x0010 => self.peripheral = value,
-            0x0020 => self.vw = value,
-            0x0030 => self.oob = value,
-            0x0040 => self.flash = value,
-            _ => {}
-        }
-        value
-    }
-}
-
-/// FCH eSPI controller MMIO at `0xfec2_0000` (4 KiB).
-///
-/// Models downstream command framing (`DN_TXHDR_0..2`, `DN_TXDATA`,
-/// `SLAVE0_INT_STS`) using AMD FCH `DN_TXHDR_0[2:0]` command types
-/// (`0` = `SET_CONFIGURATION`, `1` = `GET_CONFIGURATION`, `2` = `IN_BAND_RESET`,
-/// `4` = `PERIPHERAL`, `5` = `VW`, `6` = `OOB`, `7` = `FLASH`).
-#[derive(Default)]
-struct FchEspiMmio {
-    regs: Latch<0x1000>,
-    slave_cfg: EspiSlaveCfg,
-    trace_events: Vec<String>,
-}
-
-impl FchEspiMmio {
-    fn take_trace_events(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.trace_events)
-    }
-
-    fn execute_downstream(&mut self) {
-        let hdr0 = self.regs.read(0x00, Width::B4) as u32;
-        let hdr1 = self.regs.read(0x04, Width::B4) as u32;
-        let cmd_type = (hdr0 & 0x07) as u8;
-        let reg_addr = (((hdr0 >> 8) & 0xff) << 8 | ((hdr0 >> 16) & 0xff)) as u16;
-        match cmd_type {
-            // SET_CONFIGURATION
-            0x00 => {
-                let val = self.slave_cfg.write(reg_addr, hdr1);
-                self.trace_events
-                    .push(format!("eSPI SET_CFG reg={reg_addr:#06x} <= {val:#010x}"));
-            }
-            // GET_CONFIGURATION
-            0x01 => {
-                let val = self.slave_cfg.read(reg_addr);
-                self.regs.write(0x04, Width::B4, u64::from(val));
-                self.regs.write(0x0c, Width::B4, u64::from(val));
-                self.trace_events
-                    .push(format!("eSPI GET_CFG reg={reg_addr:#06x} => {val:#010x}"));
-            }
-            // IN_BAND_RESET
-            0x02 => {
-                self.slave_cfg = EspiSlaveCfg {
-                    capabilities: self.slave_cfg.capabilities,
-                    ..EspiSlaveCfg::default()
-                };
-                self.trace_events.push("eSPI IN_BAND_RESET".into());
-            }
-            0x04 => self.trace_events.push(format!(
-                "eSPI PERIPHERAL hdr0={hdr0:#010x} hdr1={hdr1:#010x}"
-            )),
-            0x05 => self
-                .trace_events
-                .push(format!("eSPI VW hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
-            0x06 => self
-                .trace_events
-                .push(format!("eSPI OOB hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
-            0x07 => self
-                .trace_events
-                .push(format!("eSPI FLASH hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
-            other => {
-                self.trace_events.push(format!(
-                    "eSPI cmd={other:#x} hdr0={hdr0:#010x} hdr1={hdr1:#010x}"
-                ));
-            }
-        }
-        // Clear DNCMD_STATUS (bit 3) and assert DNCMD_INT (bit 28) in SLAVE0_INT_STS.
-        self.regs
-            .write(0x00, Width::B4, u64::from(hdr0 & !(1 << 3)));
-        let sts = self.regs.read(0x70, Width::B4);
-        self.regs.write(0x70, Width::B4, sts | (1 << 28));
-    }
-}
-
 #[test]
 fn espi_open_drain_capability_survives_configuration_and_reset() {
     let mut espi = FchEspiMmio::default();
@@ -1480,45 +1340,6 @@ fn espi_open_drain_capability_survives_configuration_and_reset() {
     espi.write(0, Width::B4, 0x0a);
     espi.write(0, Width::B4, get);
     assert_eq!(espi.read(4, Width::B4) & 0x88_0000, 0x08_0000);
-}
-
-impl Device for FchEspiMmio {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.regs.read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset == 0x70 && width == Width::B4 {
-            // ESPI_SLAVE0_INT_STS: write-1-to-clear.
-            let cur = self.regs.read(0x70, Width::B4);
-            self.regs.write(0x70, Width::B4, cur & !value);
-            return;
-        }
-        self.regs.write(offset, width, value);
-        if offset == 0x00 && (value & (1 << 3)) != 0 {
-            self.execute_downstream();
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        let name = match offset & !3 {
-            0x00 => "espi[dn_txhdr_0]".into(),
-            0x04 => "espi[dn_txhdr_1]".into(),
-            0x08 => "espi[dn_txhdr_2]".into(),
-            0x0c => "espi[dn_txdata]".into(),
-            0x30 => "espi[global_ctrl0]".into(),
-            0x34 => "espi[global_ctrl1]".into(),
-            0x40 => "espi[slave0_decode_en]".into(),
-            0x44 => "espi[slave0_io_base0]".into(),
-            0x48 => "espi[slave0_io_base1]".into(),
-            0x4c => "espi[slave0_io_size]".into(),
-            0x68 => "espi[slave0_config]".into(),
-            0x6c => "espi[slave0_int_en]".into(),
-            0x70 => "espi[slave0_int_sts]".into(),
-            _ => format!("espi[{offset:#x}]"),
-        };
-        Some(name)
-    }
 }
 
 /// AMD Zen SoC chipset (Phoenix / Siena / Genoa / Turin).
@@ -1566,6 +1387,10 @@ pub struct Phoenix {
     spi_mmio: FchSpi,
     /// FCH eSPI/LPC MMIO at `0xfec2_0000` (4 KiB).
     espi_mmio: FchEspiMmio,
+    /// FCH SMBus host controller (`0xfed8_0a00` / I/O `0x0b00`).
+    pub smbus: AmdSmbus,
+    /// Optional TPM 2.0 (CRB or TIS) at `0xfed4_0000`.
+    pub tpm: Option<AmdTpm>,
     /// Extra MMIO devices.
     pub mmio: AddressMap,
     /// Extra I/O port devices (board-specific, e.g. ChromeOS EC on Framework 16).
@@ -2035,8 +1860,10 @@ impl Phoenix {
         let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
         xhci.pci.header.interrupt_pin.set(4); // INTD#
 
-        // Pre-initialize FCH MMIO ACPI timer/power defaults.
+        // Pre-initialize FCH MMIO ACPI timer/power/SMBus defaults.
         let mut fch_mmio = FchAcpiMmio::default();
+        // PMIO +0x300 (Smbus0En): bit 4 = enable, bits 15:8 = I/O base (0x0b00)
+        fch_mmio.write(0x300, Width::B2, 0x0b10);
         // PMIO +0x304 (AcpiMmioEn) = 1
         fch_mmio.write(0x304, Width::B4, 1);
         // PMIO +0x360..0x36b: PM1Evt=0x800, PM1Cnt=0x804, PmTmr=0x808, SmiCmd=0xb2
@@ -2158,6 +1985,8 @@ impl Phoenix {
             fch_mmio,
             spi_mmio,
             espi_mmio: FchEspiMmio::default(),
+            smbus: AmdSmbus::default(),
+            tpm: None,
             mmio: AddressMap::default(),
             io: AddressMap::default(),
             nvme_bridge,
@@ -2180,6 +2009,11 @@ impl Phoenix {
     /// Attaches a PCIe NVMe SSD controller behind `nvme_bridge`, backed by `disk`.
     pub fn attach_nvme(&mut self, disk: Vec<u8>) {
         self.nvme = Some(Nvme::new(disk));
+    }
+
+    /// Attaches a TPM 2.0 interface (CRB or TIS) at `0xFED4_0000`.
+    pub fn attach_tpm(&mut self, tpm: AmdTpm) {
+        self.tpm = Some(tpm);
     }
 
     /// Attaches a board-specific PCIe endpoint behind `root_port` (creating the
@@ -2849,6 +2683,17 @@ impl Chipset for Phoenix {
         if (0xfed0_0000..0xfed0_0400).contains(&addr) {
             return Some(Hit::new(&mut self.hpet, addr - 0xfed0_0000, "hpet"));
         }
+        // Optional TPM 2.0 (CRB or TIS at 0xfed4_0000)
+        if self
+            .tpm
+            .as_ref()
+            .is_some_and(|tpm| (AmdTpm::BASE..AmdTpm::BASE + tpm.mmio_len()).contains(&addr))
+        {
+            return self
+                .tpm
+                .as_mut()
+                .map(|tpm| Hit::new(tpm, addr - AmdTpm::BASE, "tpm2"));
+        }
         // FCH SMI EventStatus (0x200) and SmiSciStatus (0x210): W1C, always 0.
         if (0xfed8_0200..0xfed8_0204).contains(&addr) || (0xfed8_0210..0xfed8_0214).contains(&addr)
         {
@@ -2865,6 +2710,14 @@ impl Chipset for Phoenix {
         // FCH ACPI MMIO PM Timer at 0xfed8_0808
         if (0xfed8_0808..0xfed8_080c).contains(&addr) {
             return Some(Hit::new(&mut self.pm_tmr, addr - 0xfed8_0808, "fch_pm_tmr"));
+        }
+        // FCH SMBus host controller at 0xfed8_0a00..0xfed8_0a20
+        if (AmdSmbus::MMIO_BASE..AmdSmbus::MMIO_BASE + AmdSmbus::LEN).contains(&addr) {
+            return Some(Hit::new(
+                &mut self.smbus,
+                addr - AmdSmbus::MMIO_BASE,
+                "fch_smbus",
+            ));
         }
         // FCH GPIO (AMD0030) at 0xfed8_1500..0xfed8_1900 (256 pins)
         if (0xfed8_1500..0xfed8_1500 + AMD_GPIO_MMIO_LEN).contains(&addr) {
@@ -3002,6 +2855,20 @@ impl Chipset for Phoenix {
                 self.pci_device(bdf, reg)
             }
             _ => {
+                let pm00 = self.fch_mmio.read(0x300, Width::B2) as u16;
+                if (pm00 & 0x0010) != 0 {
+                    let smbus_base = pm00 & 0xff00;
+                    if smbus_base != 0
+                        && (smbus_base..smbus_base.saturating_add(AmdSmbus::LEN as u16))
+                            .contains(&port)
+                    {
+                        return Some(Hit::new(
+                            &mut self.smbus,
+                            u64::from(port - smbus_base),
+                            "fch_smbus",
+                        ));
+                    }
+                }
                 let smi_cmd = self.fch_mmio.read(0x36a, Width::B2) as u16;
                 if smi_cmd != 0 && (smi_cmd..smi_cmd.saturating_add(2)).contains(&port) {
                     return Some(Hit::new(
@@ -3137,19 +3004,26 @@ impl Chipset for Phoenix {
         {
             self.nbio_ioapic.set_level(nbio_pin, irq_active);
         }
+        if let Some(tpm) = &mut self.tpm {
+            tpm.tick(&mut self.ram);
+        }
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        [self.hpet.next_event_ns(), self.xhci.next_event_ns()]
-            .into_iter()
-            .flatten()
-            .chain(
-                self.i2c
-                    .iter()
-                    .flatten()
-                    .filter_map(|(controller, _)| controller.next_event_ns()),
-            )
-            .min()
+        [
+            self.hpet.next_event_ns(),
+            self.xhci.next_event_ns(),
+            self.tpm.as_ref().and_then(AmdTpm::next_event_ns),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            self.i2c
+                .iter()
+                .flatten()
+                .filter_map(|(controller, _)| controller.next_event_ns()),
+        )
+        .min()
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {

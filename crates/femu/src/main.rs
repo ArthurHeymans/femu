@@ -80,9 +80,16 @@ options:
   --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030)
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
   --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6 boards
+  --tpm <crb|tis>          attach a TPM 2.0 (CRB or TIS at 0xFED4_0000) on AMD boards
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
+
+#[derive(Clone, Copy)]
+enum TpmKind {
+    Crb,
+    Tis,
+}
 
 #[derive(Clone, Copy)]
 enum Board {
@@ -145,6 +152,8 @@ struct Options {
     mailbox_log: Option<PathBuf>,
     /// Attach a 4 GiB CXL 2.0/3.0 Type-3 Memory Expander on AMD SP5/SP6 boards.
     cxl: bool,
+    /// Optional TPM 2.0 interface (CRB or TIS) on AMD boards.
+    tpm: Option<TpmKind>,
 }
 
 fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
@@ -262,6 +271,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut spi_protect = Vec::new();
     let mut mailbox_log = None;
     let mut cxl = false;
+    let mut tpm = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -382,6 +392,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--mailbox-log" => mailbox_log = Some(PathBuf::from(value()?)),
             "--cxl" => cxl = true,
+            "--tpm" => {
+                tpm = Some(match value()?.as_str() {
+                    "crb" => TpmKind::Crb,
+                    "tis" => TpmKind::Tis,
+                    other => return Err(format!("unknown --tpm {other} (expected crb or tis)")),
+                });
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -426,6 +443,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     ) && cxl
     {
         return Err("option --cxl is only supported on AMD SP5/SP6/SP7 server boards".into());
+    }
+    if !matches!(
+        board,
+        Board::K11
+            | Board::Fw16
+            | Board::S8040
+            | Board::S4056Genoa
+            | Board::S4056Turin
+            | Board::Md25Cg0
+    ) && tpm.is_some()
+    {
+        return Err("option --tpm is only supported on AMD Phoenix/SP5/SP6/SP7 boards".into());
     }
     if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
         && !spi_protect.is_empty()
@@ -485,6 +514,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         spi_protect,
         mailbox_log,
         cxl,
+        tpm,
     })
 }
 
@@ -691,12 +721,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::K11 | Board::Fw16 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin => {
             if options.kernel.is_some()
                 || options.initrd.is_some()
-                || !options.spd.is_empty()
                 || !options.keys.is_empty()
                 || options.routes
             {
                 return Err(
-                    "options --kernel/--initrd/--spd/--key/--routes are not supported on AMD boards"
+                    "options --kernel/--initrd/--key/--routes are not supported on AMD boards"
                         .into(),
                 );
             }
@@ -786,6 +815,24 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     }
                     if options.cxl {
                         chipset.attach_cxl(4 * 1024 * 1024 * 1024);
+                    }
+                    if let Some(kind) = options.tpm {
+                        let dev = match kind {
+                            TpmKind::Crb => femu_amd::fch::AmdTpm::crb(clock.clone()),
+                            TpmKind::Tis => femu_amd::fch::AmdTpm::tis(clock.clone()),
+                        };
+                        chipset.attach_tpm(dev);
+                    }
+                    for &(addr, ref path) in &options.spd {
+                        let data =
+                            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        if data.is_empty() {
+                            return Err(format!("{}: SPD image is empty", path.display()).into());
+                        }
+                        chipset
+                            .smbus
+                            .bus
+                            .attach(addr, femu_smbus::Eeprom::new(data));
                     }
                     Ok((
                         chipset,
@@ -1028,9 +1075,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 flash,
                 trace,
                 |current_flash, clock| {
-                    let chipset = md25_cg0::chipset(
+                    let mut chipset = md25_cg0::chipset(
                         current_flash,
-                        clock,
+                        clock.clone(),
                         options.console.writer(),
                         &md25_cg0::Md25Cg0Options {
                             cores: options.cores,
@@ -1039,6 +1086,24 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             pxe_bootfile: pxe_bootfile.clone(),
                         },
                     )?;
+                    if let Some(kind) = options.tpm {
+                        let dev = match kind {
+                            TpmKind::Crb => femu_amd::fch::AmdTpm::crb(clock),
+                            TpmKind::Tis => femu_amd::fch::AmdTpm::tis(clock),
+                        };
+                        chipset.attach_tpm(dev);
+                    }
+                    for &(addr, ref path) in &options.spd {
+                        let data =
+                            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        if data.is_empty() {
+                            return Err(format!("{}: SPD image is empty", path.display()).into());
+                        }
+                        chipset
+                            .smbus
+                            .bus
+                            .attach(addr, femu_smbus::Eeprom::new(data));
+                    }
                     Ok((chipset, femu_amd::venice::venice_cpu(options.cores)))
                 },
                 |machine| {

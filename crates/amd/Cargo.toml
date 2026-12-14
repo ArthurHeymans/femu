@@ -15,6 +15,7 @@ femu-i2c = { workspace = true }
 femu-net = { workspace = true }
 femu-pc = { workspace = true }
 femu-pci = { workspace = true }
+femu-smbus = { workspace = true }
 femu-spi = { workspace = true }
 femu-usb = { workspace = true }
 miniz_oxide = { workspace = true }
