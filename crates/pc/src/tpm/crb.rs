@@ -98,6 +98,8 @@ pub struct Tpm2CrbConfig {
     pub preseed_last_response: bool,
     /// If true, the next `CTRL_START` hangs until `CTRL_CANCEL` is written.
     pub hang_next_command: bool,
+    /// `TPM_INTERFACE_ID[63:32]` (`DID[31:16] | VID[15:0]`, TCG PTP §5.5.2.5).
+    pub did_vid: u32,
 }
 
 impl Default for Tpm2CrbConfig {
@@ -114,6 +116,7 @@ impl Default for Tpm2CrbConfig {
             zero_buffers_when_idle: true,
             preseed_last_response: false,
             hang_next_command: false,
+            did_vid: 0x001b_15d1,
         }
     }
 }
@@ -359,7 +362,8 @@ impl Tpm2Crb {
                 }
             }
             INTF_ID_LO => 0x0000_0001, // CRB interface (bits 3:0 = 1)
-            INTF_ID_HI => 0,
+            // TCG PTP §5.5.2.5: INTF_ID[63:32] holds DID (bits 63:48) and VID (bits 47:32).
+            INTF_ID_HI => self.config.did_vid,
             CTRL_REQ => {
                 if matches!(self.state, CrbState::BecomingReady { .. }) {
                     CTRL_REQ_CMD_READY

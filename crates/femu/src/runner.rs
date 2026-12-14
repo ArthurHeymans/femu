@@ -215,6 +215,7 @@ macro_rules! reboot {
 reboot!(femu_amd::phoenix::Phoenix);
 reboot!(femu_amd::zeppelin::Zeppelin);
 reboot!(femu_amd::sp3::Sp3);
+reboot!(femu_amd::venice::Venice);
 
 pub(super) fn rebooting<C: Reboot>(
     options: &Options,

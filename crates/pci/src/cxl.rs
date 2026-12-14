@@ -11,14 +11,16 @@
 //!   (`Media Ready`), and Primary Mailbox (`GET_SUPPORTED_LOGS 0x0400`, `GET_LOG 0x0401`,
 //!   `SET_TIMESTAMP 0x0301`, `IDENTIFY 0x4000`, `GET_PARTITION_INFO 0x4100`,
 //!   `GET_HEALTH_INFO 0x4200`, `GET_EVENT_RECORDS 0x0100`).
-//!
-//! Scope note: committed HDM decoders record their programmed HPA base/size and report
-//! `Committed`, but do not yet back host-memory apertures in the emulator's RAM map.
+//! - Sparse page-backed CXL.mem storage ([`CxlMemoryMmio`]): committed HDM decoders
+//!   (when `HDM_GLOBAL_CTRL.Enable` is set) or DVSEC Range 1 (when `DVSEC_CTRL.Mem_Enable`
+//!   is set) resolve host physical addresses (HPAs) to device physical addresses (DPAs)
+//!   backed by on-demand 4 KiB pages.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, Width};
+use femu_bus::{Device, Hit, Width};
 
 use crate::{CMD_MEM_ENABLE, Header, Identity};
 
@@ -26,6 +28,17 @@ use crate::{CMD_MEM_ENABLE, Header, Identity};
 pub const CXL_COMPONENT_LEN: u64 = 0x1_0000;
 /// Size of CXL Device Registers BAR2 (64 KiB).
 pub const CXL_DEVICE_LEN: u64 = 0x1_0000;
+
+/// CXL DVSEC Control Register bit 2: `Mem_Enable` (CXL 2.0/3.0 §8.1.3.2).
+pub const DVSEC_CTRL_MEM_ENABLE: u16 = 1 << 2;
+/// HDM Decoder Global Control bit 1: `HDM Decoder Enable` (CXL 2.0/3.0 §8.2.4.19.2).
+pub const HDM_GLOBAL_ENABLE: u32 = 1 << 1;
+/// HDM Decoder Control bit 9: `Commit`.
+const HDM_CTRL_COMMIT: u32 = 1 << 9;
+/// HDM Decoder Control bit 10: `Committed`.
+const HDM_CTRL_COMMITTED: u32 = 1 << 10;
+/// HDM Decoder Control bit 11: `Error Not Committed`.
+const HDM_CTRL_ERR: u32 = 1 << 11;
 
 const CXL_VENDOR_ID: u16 = 0x1e98;
 const PCIE_EXT_CAP_DVSEC: u16 = 0x0023;
@@ -58,7 +71,7 @@ pub struct HdmDecoder {
 
 impl HdmDecoder {
     pub fn committed(&self) -> bool {
-        (self.control & (1 << 10)) != 0
+        (self.control & HDM_CTRL_COMMITTED) != 0
     }
 }
 
@@ -85,6 +98,8 @@ pub struct CxlType3State {
     pub mbox_cmd: u64,
     pub mbox_status: u64,
     pub mbox_payload: [u8; 256],
+    /// Sparse 4 KiB pages backing CXL.mem DPA space on demand.
+    pages: BTreeMap<u64, Box<[u8; 4096]>>,
     /// Non-drained CXL mailbox/HDM event log.
     log: Vec<String>,
 }
@@ -112,6 +127,7 @@ impl CxlType3State {
             mbox_cmd: 0,
             mbox_status: 0,
             mbox_payload: [0u8; 256],
+            pages: BTreeMap::new(),
             log: Vec::new(),
         }
     }
@@ -119,6 +135,101 @@ impl CxlType3State {
     /// Returns the persistent (non-drained) CXL mailbox/HDM event log.
     pub fn log(&self) -> &[String] {
         &self.log
+    }
+
+    /// Resolves a host physical address (HPA) to `(dpa, remaining_bytes_in_window)`
+    /// when either HDM decoding (`HDM_GLOBAL_ENABLE`) or DVSEC `Mem_Enable`
+    /// (`DVSEC_CTRL_MEM_ENABLE`, bit 2) routes `addr` to this expander.
+    ///
+    /// Per CXL 2.0/3.0 §8.2.4.19.6, committed HDM decoders allocate DPA space
+    /// sequentially: decoder `i` starts at `end(i - 1) + decoders[i].dpa_skip`.
+    pub fn resolve_hpa_window(&self, addr: u64) -> Option<(u64, u64)> {
+        if (self.hdm_global_ctrl & HDM_GLOBAL_ENABLE) != 0 {
+            let mut dpa_cursor = 0u64;
+            for dec in &self.decoders {
+                if !dec.committed() || dec.size == 0 {
+                    continue;
+                }
+                let dpa_base = dpa_cursor.saturating_add(dec.dpa_skip);
+                let dpa_end = dpa_base.saturating_add(dec.size);
+                let hpa_end = dec.base.saturating_add(dec.size);
+                if addr >= dec.base && addr < hpa_end {
+                    let off = addr - dec.base;
+                    let dpa = dpa_base.saturating_add(off);
+                    if dpa < self.volatile_capacity {
+                        let win_rem = hpa_end - addr;
+                        let cap_rem = self.volatile_capacity - dpa;
+                        return Some((dpa, win_rem.min(cap_rem)));
+                    }
+                    return None;
+                }
+                dpa_cursor = dpa_end;
+            }
+            return None;
+        }
+        if (self.dvsec_ctrl & DVSEC_CTRL_MEM_ENABLE) != 0 && self.range1_base != 0 {
+            let hpa_end = self.range1_base.saturating_add(self.volatile_capacity);
+            if addr >= self.range1_base && addr < hpa_end {
+                let dpa = addr - self.range1_base;
+                return Some((dpa, hpa_end - addr));
+            }
+        }
+        None
+    }
+
+    /// Resolves a host physical address (HPA) to a device physical address (DPA).
+    pub fn resolve_hpa(&self, addr: u64) -> Option<u64> {
+        self.resolve_hpa_window(addr).map(|(dpa, _)| dpa)
+    }
+
+    fn page_chunks(
+        dpa: u64,
+        len: usize,
+        cap: u64,
+    ) -> impl Iterator<Item = (u64, usize, usize, usize)> {
+        let total = cap.saturating_sub(dpa).min(len as u64) as usize;
+        let mut done = 0usize;
+        std::iter::from_fn(move || {
+            if done >= total {
+                return None;
+            }
+            let cur = dpa + done as u64;
+            let page_idx = cur >> 12;
+            let page_off = (cur & 0xfff) as usize;
+            let chunk = (4096 - page_off).min(total - done);
+            let offset_in_buf = done;
+            done += chunk;
+            Some((page_idx, page_off, offset_in_buf, chunk))
+        })
+    }
+
+    /// Reads bytes from CXL.mem DPA space into `buf`, returning bytes copied.
+    pub fn read_mem(&self, dpa: u64, buf: &mut [u8]) -> usize {
+        let mut total = 0;
+        for (page_idx, page_off, dst, chunk) in
+            Self::page_chunks(dpa, buf.len(), self.volatile_capacity)
+        {
+            if let Some(page) = self.pages.get(&page_idx) {
+                buf[dst..dst + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
+            } else {
+                buf[dst..dst + chunk].fill(0);
+            }
+            total += chunk;
+        }
+        total
+    }
+
+    /// Writes bytes to CXL.mem DPA space, allocating 4 KiB pages on demand.
+    pub fn write_mem(&mut self, dpa: u64, buf: &[u8]) {
+        for (page_idx, page_off, src, chunk) in
+            Self::page_chunks(dpa, buf.len(), self.volatile_capacity)
+        {
+            let page = self
+                .pages
+                .entry(page_idx)
+                .or_insert_with(|| Box::new([0u8; 4096]));
+            page[page_off..page_off + chunk].copy_from_slice(&buf[src..src + chunk]);
+        }
     }
 
     fn execute_mailbox(&mut self) {
@@ -314,7 +425,7 @@ impl Device for CxlType3Pci {
                 st.dvsec_ctrl = ctrl;
                 st.log.push(format!(
                     "CXL DVSEC_CTRL <= {ctrl:#06x} (Mem_Enable={})",
-                    (ctrl >> 1) & 1
+                    (ctrl & DVSEC_CTRL_MEM_ENABLE) != 0
                 ));
             }
             0x110 if offset == 0x110 => {
@@ -412,15 +523,15 @@ impl Device for CxlComponentMmio {
                         }
                         0x10 => {
                             let mut ctrl = v;
-                            if (ctrl & (1 << 9)) != 0 {
-                                ctrl |= 1 << 10; // Committed
-                                ctrl &= !(1 << 11); // Error = 0
+                            if (ctrl & HDM_CTRL_COMMIT) != 0 {
+                                ctrl |= HDM_CTRL_COMMITTED;
+                                ctrl &= !HDM_CTRL_ERR;
                                 log_msg = Some(format!(
                                     "CXL HDM[{idx}] COMMIT base={:#018x} size={:#018x} ctrl={ctrl:#010x}",
                                     dec.base, dec.size
                                 ));
                             } else {
-                                ctrl &= !(1 << 10);
+                                ctrl &= !HDM_CTRL_COMMITTED;
                             }
                             dec.control = ctrl;
                         }
@@ -539,6 +650,100 @@ impl Device for CxlDeviceMmio {
     }
 }
 
+/// Sparse page-backed CXL.mem DPA memory aperture accessed via committed HDM decoders
+/// or DVSEC Range 1.
+pub struct CxlMemoryMmio {
+    pub state: Rc<RefCell<CxlType3State>>,
+}
+
+impl Device for CxlMemoryMmio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut buf = [0u8; 8];
+        let n = width.bytes() as usize;
+        self.state.borrow().read_mem(offset, &mut buf[..n]);
+        u64::from_le_bytes(buf) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let buf = value.to_le_bytes();
+        let n = width.bytes() as usize;
+        self.state.borrow_mut().write_mem(offset, &buf[..n]);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("cxl_mem[{offset:#010x}]"))
+    }
+}
+
+/// Complete CXL 2.0/3.0 Type-3 Memory Expander bundling PCI config space,
+/// BAR0 Component/HDM, BAR2 Device/Mailbox, and sparse CXL.mem HPA decoding.
+pub struct CxlType3 {
+    pub state: Rc<RefCell<CxlType3State>>,
+    pub pci: CxlType3Pci,
+    comp: CxlComponentMmio,
+    dev: CxlDeviceMmio,
+    mem: CxlMemoryMmio,
+}
+
+impl CxlType3 {
+    pub fn new(volatile_capacity: u64) -> Self {
+        let state = Rc::new(RefCell::new(CxlType3State::new(volatile_capacity)));
+        Self {
+            pci: CxlType3Pci::new(Rc::clone(&state)),
+            comp: CxlComponentMmio {
+                state: Rc::clone(&state),
+            },
+            dev: CxlDeviceMmio {
+                state: Rc::clone(&state),
+            },
+            mem: CxlMemoryMmio {
+                state: Rc::clone(&state),
+            },
+            state,
+        }
+    }
+
+    /// Returns whether `addr` falls within BAR0, BAR2, or a committed CXL.mem HPA range.
+    pub fn decodes(&self, addr: u64) -> bool {
+        self.pci
+            .bar0()
+            .is_some_and(|b| (b..b + CXL_COMPONENT_LEN).contains(&addr))
+            || self
+                .pci
+                .bar2()
+                .is_some_and(|b| (b..b + CXL_DEVICE_LEN).contains(&addr))
+            || self.state.borrow().resolve_hpa(addr).is_some()
+    }
+
+    /// Decodes an MMIO/memory address against BAR0, BAR2, or committed CXL.mem HPA ranges.
+    pub fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+        if let Some(bar0) = self.pci.bar0()
+            && addr >= bar0
+            && addr < bar0 + CXL_COMPONENT_LEN
+        {
+            return Some(Hit::new(&mut self.comp, addr - bar0, "cxl_comp"));
+        }
+        if let Some(bar2) = self.pci.bar2()
+            && addr >= bar2
+            && addr < bar2 + CXL_DEVICE_LEN
+        {
+            return Some(Hit::new(&mut self.dev, addr - bar2, "cxl_dev"));
+        }
+        let dpa = self.state.borrow().resolve_hpa(addr)?;
+        Some(Hit::new(&mut self.mem, dpa, "cxl_mem").quiet())
+    }
+
+    /// Non-mutating read from committed CXL.mem HPA space, clamped to the resolved HPA window.
+    pub fn peek(&self, addr: u64, buf: &mut [u8]) -> usize {
+        let st = self.state.borrow();
+        let Some((dpa, avail)) = st.resolve_hpa_window(addr) else {
+            return 0;
+        };
+        let len = (buf.len() as u64).min(avail) as usize;
+        st.read_mem(dpa, &mut buf[..len])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +779,75 @@ mod tests {
         dev.write(0x204, Width::B4, 1);
         assert_eq!(dev.read(0x223, Width::B1), 0);
         assert_eq!(dev.read(0x224, Width::B2), 35);
+    }
+
+    #[test]
+    fn cxl_hdm_and_dvsec_back_sparse_memory_across_pages() {
+        let state = Rc::new(RefCell::new(CxlType3State::new(4 * 1024 * 1024 * 1024)));
+        let mut pci = CxlType3Pci::new(Rc::clone(&state));
+        let mut comp = CxlComponentMmio {
+            state: Rc::clone(&state),
+        };
+        let mut mem = CxlMemoryMmio {
+            state: Rc::clone(&state),
+        };
+
+        let hpa_base: u64 = 0x10_0000_0000; // 64 GiB
+        assert_eq!(state.borrow().resolve_hpa(hpa_base), None);
+
+        // DVSEC Range 1 fallback requires Mem_Enable (bit 2), not IO_Enable (bit 1).
+        pci.write(0x120, Width::B4, hpa_base >> 32);
+        pci.write(0x124, Width::B4, hpa_base & 0xffff_ffff);
+        pci.write(0x10c, Width::B2, 1 << 1); // IO_Enable only
+        assert_eq!(state.borrow().resolve_hpa(hpa_base + 0x100), None);
+        pci.write(0x10c, Width::B2, u64::from(DVSEC_CTRL_MEM_ENABLE));
+        assert_eq!(state.borrow().resolve_hpa(hpa_base + 0x100), Some(0x100));
+
+        // Program HDM decoder 0 at 0x20_0000_0000 (size 1 GiB, dpa_skip 0x1000) and commit.
+        let hdm0_base: u64 = 0x20_0000_0000;
+        let hdm0_size: u64 = 0x4000_0000;
+        comp.write(0x1020, Width::B4, hdm0_base & 0xffff_ffff);
+        comp.write(0x1024, Width::B4, hdm0_base >> 32);
+        comp.write(0x1028, Width::B4, hdm0_size & 0xffff_ffff);
+        comp.write(0x102c, Width::B4, hdm0_size >> 32);
+        comp.write(0x1034, Width::B4, 0x1000); // dpa_skip
+        comp.write(0x1030, Width::B4, u64::from(HDM_CTRL_COMMIT));
+        assert!(state.borrow().decoders[0].committed());
+
+        // Program HDM decoder 1 at 0x21_0000_0000 (size 1 GiB, dpa_skip 0x2000) and commit.
+        // Its DPA base must follow decoder 0's end (0x4000_1000 + 0x2000 = 0x4000_3000).
+        let hdm1_base: u64 = 0x21_0000_0000;
+        let hdm1_size: u64 = 0x4000_0000;
+        comp.write(0x1040, Width::B4, hdm1_base & 0xffff_ffff);
+        comp.write(0x1044, Width::B4, hdm1_base >> 32);
+        comp.write(0x1048, Width::B4, hdm1_size & 0xffff_ffff);
+        comp.write(0x104c, Width::B4, hdm1_size >> 32);
+        comp.write(0x1054, Width::B4, 0x2000); // dpa_skip
+        comp.write(0x1050, Width::B4, u64::from(HDM_CTRL_COMMIT));
+        assert!(state.borrow().decoders[1].committed());
+
+        // Enable HDM global control (overrides DVSEC Range 1).
+        comp.write(0x1014, Width::B4, u64::from(HDM_GLOBAL_ENABLE));
+        assert_eq!(state.borrow().resolve_hpa(hpa_base), None);
+        let dpa0 = state
+            .borrow()
+            .resolve_hpa(hdm0_base + 0xffc)
+            .expect("committed HDM0 HPA must resolve");
+        assert_eq!(dpa0, 0x1ffc);
+        let dpa1 = state
+            .borrow()
+            .resolve_hpa(hdm1_base + 0xffc)
+            .expect("committed HDM1 HPA must resolve");
+        assert_eq!(dpa1, hdm0_size + 0x1000 + 0x2000 + 0xffc);
+
+        // Cross-page 8-byte write & readback; decoder 0 and decoder 1 stay disjoint.
+        let pattern0 = 0xdead_beef_cafe_babeu64;
+        let pattern1 = 0x1122_3344_5566_7788u64;
+        mem.write(dpa0, Width::B8, pattern0);
+        mem.write(dpa1, Width::B8, pattern1);
+        assert_eq!(mem.read(dpa0, Width::B8), pattern0);
+        assert_eq!(mem.read(dpa1, Width::B8), pattern1);
+        assert_eq!(mem.read(dpa0 + 4, Width::B4), 0xdead_beef);
+        assert_eq!(mem.read(0x4000, Width::B8), 0);
     }
 }

@@ -6,9 +6,13 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, Line, Width};
+use femu_bus::{Clock, Device, Latch, Line, Ram, Width};
 use femu_pc::ioapic::IoApic;
+use femu_pc::tpm::{
+    Tpm2Config, Tpm2Crb, Tpm2CrbConfig, Tpm2Engine, Tpm2Tis, Tpm2TisConfig, TpmViolation,
+};
 use femu_pc::uart::{DesignWare, Uart};
+use femu_smbus::Bus as SmbusBus;
 use femu_spi::NorFlash;
 
 /// The UARTs' MMIO blocks, UART0 to UART3.
@@ -406,6 +410,470 @@ impl Device for FlashMmapView {
     }
 }
 
+/// eSPI slave configuration register space (general + four channels).
+///
+/// Per the eSPI specification, only Channel 0 (Peripheral) is enabled and ready
+/// out of reset; VW, OOB, and Flash channels start disabled until firmware
+/// enables them via `SET_CONFIGURATION`.
+pub(crate) struct EspiSlaveCfg {
+    /// General Capabilities (`0x0008`): channel, frequency and I/O support.
+    pub(crate) capabilities: u32,
+    /// Negotiated mode, reset independently of the slave's capabilities.
+    general: u32,
+    /// Channel 0 Peripheral (`0x0010`).
+    peripheral: u32,
+    /// Channel 1 Virtual Wire (`0x0020`).
+    vw: u32,
+    /// Channel 2 OOB (`0x0030`).
+    oob: u32,
+    /// Channel 3 Flash (`0x0040`).
+    flash: u32,
+}
+
+impl Default for EspiSlaveCfg {
+    fn default() -> Self {
+        Self {
+            capabilities: 0x0304_000f,
+            general: 0,
+            peripheral: 0x0000_0003,
+            vw: 0x0000_3f00,
+            oob: 0x0000_0000,
+            flash: 0x0000_0000,
+        }
+    }
+}
+
+impl EspiSlaveCfg {
+    pub(crate) const OPEN_DRAIN_SUPPORTED: u32 = 1 << 19;
+
+    fn read(&self, reg: u16) -> u32 {
+        match reg {
+            0x0008 => self.capabilities | self.general,
+            0x0010 => self.peripheral,
+            0x0020 => self.vw,
+            0x0030 => self.oob,
+            0x0040 => self.flash,
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, reg: u16, mut value: u32) -> u32 {
+        // Enabling a channel (bit 0) makes it immediately ready (bit 1).
+        if matches!(reg, 0x0010 | 0x0020 | 0x0030 | 0x0040) && (value & 1) != 0 {
+            value |= 1 << 1;
+        }
+        match reg {
+            0x0008 => {
+                // Keep the advertised channel, frequency, ALERT# and I/O
+                // capabilities independent of the host's selections.
+                self.general = value & !0x030f_000f;
+                value = self.read(reg);
+            }
+            0x0010 => self.peripheral = value,
+            0x0020 => self.vw = value,
+            0x0030 => self.oob = value,
+            0x0040 => self.flash = value,
+            _ => {}
+        }
+        value
+    }
+}
+
+/// FCH eSPI controller MMIO at `0xfec2_0000` (4 KiB).
+///
+/// Models downstream command framing (`DN_TXHDR_0..2`, `DN_TXDATA`,
+/// `SLAVE0_INT_STS`) using AMD FCH `DN_TXHDR_0[2:0]` command types
+/// (`0` = `SET_CONFIGURATION`, `1` = `GET_CONFIGURATION`, `2` = `IN_BAND_RESET`,
+/// `4` = `PERIPHERAL`, `5` = `VW`, `6` = `OOB`, `7` = `FLASH`).
+#[derive(Default)]
+pub(crate) struct FchEspiMmio {
+    regs: Latch<0x1000>,
+    pub(crate) slave_cfg: EspiSlaveCfg,
+    trace_events: Vec<String>,
+}
+
+impl FchEspiMmio {
+    pub(crate) fn take_trace_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.trace_events)
+    }
+
+    /// Pre-programs up to 3 slave0 I/O decode ranges `(base, size)` as ABL does.
+    pub(crate) fn program_io_ranges(&mut self, ranges: &[(u16, u8)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut enable_bits = 0b110u32;
+        for (i, &(base, size)) in ranges.iter().take(3).enumerate() {
+            enable_bits |= 1u32 << (8 + i);
+            self.regs
+                .write(0x44 + (i as u64) * 2, Width::B2, u64::from(base));
+            self.regs.write(
+                0x4c + i as u64,
+                Width::B1,
+                u64::from(size.saturating_sub(1)),
+            );
+        }
+        self.regs.write(0x40, Width::B4, u64::from(enable_bits));
+    }
+
+    fn execute_downstream(&mut self) {
+        let hdr0 = self.regs.read(0x00, Width::B4) as u32;
+        let hdr1 = self.regs.read(0x04, Width::B4) as u32;
+        let cmd_type = (hdr0 & 0x07) as u8;
+        let reg_addr = (((hdr0 >> 8) & 0xff) << 8 | ((hdr0 >> 16) & 0xff)) as u16;
+        match cmd_type {
+            // SET_CONFIGURATION
+            0x00 => {
+                let val = self.slave_cfg.write(reg_addr, hdr1);
+                self.trace_events
+                    .push(format!("eSPI SET_CFG reg={reg_addr:#06x} <= {val:#010x}"));
+            }
+            // GET_CONFIGURATION
+            0x01 => {
+                let val = self.slave_cfg.read(reg_addr);
+                self.regs.write(0x04, Width::B4, u64::from(val));
+                self.regs.write(0x0c, Width::B4, u64::from(val));
+                self.trace_events
+                    .push(format!("eSPI GET_CFG reg={reg_addr:#06x} => {val:#010x}"));
+            }
+            // IN_BAND_RESET
+            0x02 => {
+                self.slave_cfg = EspiSlaveCfg {
+                    capabilities: self.slave_cfg.capabilities,
+                    ..EspiSlaveCfg::default()
+                };
+                self.trace_events.push("eSPI IN_BAND_RESET".into());
+            }
+            0x04 => self.trace_events.push(format!(
+                "eSPI PERIPHERAL hdr0={hdr0:#010x} hdr1={hdr1:#010x}"
+            )),
+            0x05 => self
+                .trace_events
+                .push(format!("eSPI VW hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
+            0x06 => self
+                .trace_events
+                .push(format!("eSPI OOB hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
+            0x07 => self
+                .trace_events
+                .push(format!("eSPI FLASH hdr0={hdr0:#010x} hdr1={hdr1:#010x}")),
+            other => {
+                self.trace_events.push(format!(
+                    "eSPI cmd={other:#x} hdr0={hdr0:#010x} hdr1={hdr1:#010x}"
+                ));
+            }
+        }
+        // Clear DNCMD_STATUS (bit 3) and assert DNCMD_INT (bit 28) in SLAVE0_INT_STS.
+        self.regs
+            .write(0x00, Width::B4, u64::from(hdr0 & !(1 << 3)));
+        let sts = self.regs.read(0x70, Width::B4);
+        self.regs.write(0x70, Width::B4, sts | (1 << 28));
+    }
+}
+
+impl Device for FchEspiMmio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.regs.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if offset == 0x70 && width == Width::B4 {
+            // ESPI_SLAVE0_INT_STS: write-1-to-clear.
+            let cur = self.regs.read(0x70, Width::B4);
+            self.regs.write(0x70, Width::B4, cur & !value);
+            return;
+        }
+        self.regs.write(offset, width, value);
+        if offset == 0x00 && (value & (1 << 3)) != 0 {
+            self.execute_downstream();
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        let name = match offset & !3 {
+            0x00 => "espi[dn_txhdr_0]".into(),
+            0x04 => "espi[dn_txhdr_1]".into(),
+            0x08 => "espi[dn_txhdr_2]".into(),
+            0x0c => "espi[dn_txdata]".into(),
+            0x30 => "espi[global_ctrl0]".into(),
+            0x34 => "espi[global_ctrl1]".into(),
+            0x40 => "espi[slave0_decode_en]".into(),
+            0x44 => "espi[slave0_io_base0]".into(),
+            0x48 => "espi[slave0_io_base1]".into(),
+            0x4c => "espi[slave0_io_size]".into(),
+            0x68 => "espi[slave0_config]".into(),
+            0x6c => "espi[slave0_int_en]".into(),
+            0x70 => "espi[slave0_int_sts]".into(),
+            _ => format!("espi[{offset:#x}]"),
+        };
+        Some(name)
+    }
+}
+
+/// AMD FCH PIIX4-compatible SMBus host controller (`0xFED8_0A00` / I/O `0x0B00`, 32 bytes).
+///
+/// Backed by [`femu_smbus::Bus`]. Reading `SMBHSTCNT` (`+0x02`) resets the internal
+/// 32-byte block FIFO index to 0 per AMD FCH PPR.
+#[derive(Default)]
+pub struct AmdSmbus {
+    status: u8,
+    control: u8,
+    command: u8,
+    address: u8,
+    data0: u8,
+    data1: u8,
+    block_buf: [u8; 32],
+    block_idx: usize,
+    slave_ctrl: u8,
+    aux_ctrl: u8,
+    pub bus: SmbusBus,
+}
+
+impl AmdSmbus {
+    pub const MMIO_BASE: u64 = 0xfed8_0a00;
+    pub const IO_BASE: u16 = 0x0b00;
+    pub const LEN: u64 = 0x20;
+
+    const STS_INTR: u8 = 1 << 1;
+    const STS_DEV_ERR: u8 = 1 << 2;
+    const STS_FAILED: u8 = 1 << 4;
+    const CNT_KILL: u8 = 1 << 1;
+    const CNT_START: u8 = 1 << 6;
+
+    fn execute(&mut self) {
+        let addr = self.address >> 1;
+        let is_read = (self.address & 1) != 0;
+        let proto = (self.control >> 2) & 0x07;
+        let Some(slave) = self.bus.slave(addr) else {
+            self.status = Self::STS_DEV_ERR;
+            return;
+        };
+        let ok = match proto {
+            // Quick
+            0 => slave.quick(is_read),
+            // Byte
+            1 => {
+                if is_read {
+                    if let Some(b) = slave.receive_byte() {
+                        self.data0 = b;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    slave.send_byte(self.command)
+                }
+            }
+            // Byte Data
+            2 => {
+                if is_read {
+                    if let Some(b) = slave.read_byte_data(self.command) {
+                        self.data0 = b;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    slave.write_byte_data(self.command, self.data0)
+                }
+            }
+            // Word Data
+            3 => {
+                if is_read {
+                    if let Some(w) = slave.read_word_data(self.command) {
+                        self.data0 = w as u8;
+                        self.data1 = (w >> 8) as u8;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let w = u16::from(self.data0) | (u16::from(self.data1) << 8);
+                    slave.write_word_data(self.command, w)
+                }
+            }
+            // Block Data
+            5 => {
+                if is_read {
+                    if let Some(bytes) = slave.read_block_data(self.command) {
+                        let len = bytes.len().min(32);
+                        self.data0 = len as u8;
+                        self.block_buf[..len].copy_from_slice(&bytes[..len]);
+                        self.block_idx = 0;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let len = usize::from(self.data0).min(32);
+                    slave.write_block_data(self.command, &self.block_buf[..len])
+                }
+            }
+            _ => false,
+        };
+        self.status = if ok {
+            Self::STS_INTR
+        } else {
+            Self::STS_DEV_ERR
+        };
+    }
+
+    fn read_byte(&mut self, offset: u64) -> u8 {
+        match offset {
+            0x00 => self.status,
+            0x02 => {
+                self.block_idx = 0;
+                self.control
+            }
+            0x03 => self.command,
+            0x04 => self.address,
+            0x05 => self.data0,
+            0x06 => self.data1,
+            0x07 => {
+                let b = self.block_buf[self.block_idx & 0x1f];
+                self.block_idx = (self.block_idx + 1) & 0x1f;
+                b
+            }
+            0x08 => self.slave_ctrl,
+            0x0e => self.aux_ctrl,
+            _ => 0,
+        }
+    }
+
+    fn write_byte(&mut self, offset: u64, value: u8) -> bool {
+        match offset {
+            0x00 => self.status &= !(value & 0xfe),
+            0x02 => {
+                self.control = value & !Self::CNT_START;
+                if (value & Self::CNT_KILL) != 0 {
+                    self.status = Self::STS_FAILED;
+                } else if (value & Self::CNT_START) != 0 {
+                    return true;
+                }
+            }
+            0x03 => self.command = value,
+            0x04 => self.address = value,
+            0x05 => self.data0 = value,
+            0x06 => self.data1 = value,
+            0x07 => {
+                self.block_buf[self.block_idx & 0x1f] = value;
+                self.block_idx = (self.block_idx + 1) & 0x1f;
+            }
+            0x08 => self.slave_ctrl = value,
+            0x0e => self.aux_ctrl = value,
+            _ => {}
+        }
+        false
+    }
+}
+
+impl Device for AmdSmbus {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut out = 0u64;
+        for i in 0..width.bytes() as usize {
+            out |= u64::from(self.read_byte(offset + i as u64)) << (i * 8);
+        }
+        out
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let mut trigger = false;
+        for i in 0..width.bytes() as usize {
+            trigger |= self.write_byte(offset + i as u64, ((value >> (i * 8)) & 0xff) as u8);
+        }
+        if trigger {
+            self.execute();
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(match offset {
+            0x00 => "fch_smbus[hst_sts]".into(),
+            0x02 => "fch_smbus[hst_cnt]".into(),
+            0x03 => "fch_smbus[hst_cmd]".into(),
+            0x04 => "fch_smbus[hst_add]".into(),
+            0x05 => "fch_smbus[hst_dat0]".into(),
+            0x06 => "fch_smbus[hst_dat1]".into(),
+            0x07 => "fch_smbus[blk_dat]".into(),
+            _ => format!("fch_smbus[{offset:#04x}]"),
+        })
+    }
+}
+
+/// Optional TPM 2.0 interface (CRB or TIS) attached at `0xFED4_0000` on AMD boards.
+pub enum AmdTpm {
+    Crb(Tpm2Crb),
+    Tis(Tpm2Tis),
+}
+
+impl AmdTpm {
+    pub const BASE: u64 = Tpm2Tis::BASE;
+
+    pub fn crb(clock: Clock) -> Self {
+        let engine = Rc::new(RefCell::new(Tpm2Engine::new(Tpm2Config::default())));
+        let cfg = Tpm2CrbConfig {
+            did_vid: 0x0001_1022, // AMD fTPM/CRB VID=0x1022, DID=0x0001
+            ..Tpm2CrbConfig::default()
+        };
+        Self::Crb(Tpm2Crb::new(cfg, engine, clock))
+    }
+
+    pub fn tis(clock: Clock) -> Self {
+        let engine = Rc::new(RefCell::new(Tpm2Engine::new(Tpm2Config::default())));
+        Self::Tis(Tpm2Tis::new(Tpm2TisConfig::default(), engine, clock))
+    }
+
+    pub fn mmio_len(&self) -> u64 {
+        match self {
+            Self::Crb(_) => Tpm2Crb::LEN,
+            Self::Tis(_) => Tpm2Tis::LEN,
+        }
+    }
+
+    pub fn tick(&mut self, ram: &mut Ram) {
+        match self {
+            Self::Crb(crb) => crb.tick(ram),
+            Self::Tis(tis) => tis.tick(),
+        }
+    }
+
+    pub fn next_event_ns(&self) -> Option<u64> {
+        match self {
+            Self::Crb(crb) => crb.next_event_ns(),
+            Self::Tis(tis) => tis.next_event_ns(),
+        }
+    }
+
+    pub fn take_violations(&mut self) -> Vec<TpmViolation> {
+        match self {
+            Self::Crb(crb) => crb.take_violations(),
+            Self::Tis(tis) => tis.take_violations(),
+        }
+    }
+}
+
+impl Device for AmdTpm {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        match self {
+            Self::Crb(crb) => crb.read(offset, width),
+            Self::Tis(tis) => tis.read(offset, width),
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match self {
+            Self::Crb(crb) => crb.write(offset, width, value),
+            Self::Tis(tis) => tis.write(offset, width, value),
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match self {
+            Self::Crb(crb) => crb.name(offset),
+            Self::Tis(tis) => tis.name(offset),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +918,55 @@ mod tests {
         intr.write(0, Width::B1, 0xf4);
         intr.write(1, Width::B1, 0xff);
         assert_eq!(intr.read(1, Width::B1), 0x1f, "bits 7:5 reserved");
+    }
+
+    #[test]
+    fn amd_smbus_reads_and_writes_eeprom_and_resets_block_index() {
+        let mut smbus = AmdSmbus::default();
+        let mut spd = vec![0u8; 64];
+        spd[0] = 0x23;
+        spd[1] = 0x11;
+        spd[2] = 0x12; // DDR5
+        smbus.bus.attach(0x50, femu_smbus::Eeprom::new(spd));
+
+        // Byte Data read at offset 2 from 7-bit address 0x50.
+        smbus.write(0x04, Width::B1, (0x50 << 1) | 1);
+        smbus.write(0x03, Width::B1, 2);
+        smbus.write(0x02, Width::B1, (2 << 2) | (1 << 6)); // ByteData + START
+        assert_eq!(smbus.read(0x00, Width::B1), AmdSmbus::STS_INTR as u64);
+        assert_eq!(smbus.read(0x05, Width::B1), 0x12);
+
+        // Missing address sets DEV_ERR.
+        smbus.write(0x00, Width::B1, 0xfe);
+        smbus.write(0x04, Width::B1, (0x51 << 1) | 1);
+        smbus.write(0x02, Width::B1, (2 << 2) | (1 << 6));
+        assert_eq!(smbus.read(0x00, Width::B1), AmdSmbus::STS_DEV_ERR as u64);
+
+        // Block read from 0x50 offset 0 + reading SMBHSTCNT resets block FIFO index.
+        smbus.write(0x00, Width::B1, 0xfe);
+        smbus.write(0x04, Width::B1, (0x50 << 1) | 1);
+        smbus.write(0x03, Width::B1, 0);
+        smbus.write(0x02, Width::B1, (5 << 2) | (1 << 6)); // Block + START
+        assert_eq!(smbus.read(0x00, Width::B1), AmdSmbus::STS_INTR as u64);
+        assert_eq!(smbus.read(0x07, Width::B1), 0x23);
+        assert_eq!(smbus.read(0x07, Width::B1), 0x11);
+        let _ = smbus.read(0x02, Width::B1); // resets block_idx
+        assert_eq!(smbus.read(0x07, Width::B1), 0x23);
+    }
+
+    #[test]
+    fn amd_tpm_crb_and_tis_expose_valid_interface_ids() {
+        let clock = Clock::new();
+        let mut crb = AmdTpm::crb(clock.clone());
+        assert_eq!(crb.mmio_len(), 0x1000);
+        // CRB Interface ID at +0x30 reports CRB interface type (1) in bits 3:0.
+        assert_eq!(crb.read(0x30, Width::B4) & 0xf, 1);
+
+        let mut tis = AmdTpm::tis(clock);
+        assert_eq!(tis.mmio_len(), 0x5000);
+        // TIS DID_VID at +0xF00 is non-zero and not all-ones.
+        let did_vid = tis.read(0xf00, Width::B4);
+        assert_ne!(did_vid, 0);
+        assert_ne!(did_vid, 0xffff_ffff);
     }
 }

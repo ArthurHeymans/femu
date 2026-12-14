@@ -79,9 +79,17 @@ options:
   --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0, approx LockSpi)
   --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030)
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
+  --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6 boards
+  --tpm <crb|tis>          attach a TPM 2.0 (CRB or TIS at 0xFED4_0000) on AMD boards
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
+
+#[derive(Clone, Copy)]
+enum TpmKind {
+    Crb,
+    Tis,
+}
 
 #[derive(Clone, Copy)]
 enum Board {
@@ -142,6 +150,10 @@ struct Options {
     spi_protect: Vec<(String, std::ops::Range<u32>)>,
     /// Optional structured SMU/MPIO/PSP/CXL/PXE mailbox log output (`--mailbox-log <file>`).
     mailbox_log: Option<PathBuf>,
+    /// Attach a 4 GiB CXL 2.0/3.0 Type-3 Memory Expander on AMD SP5/SP6 boards.
+    cxl: bool,
+    /// Optional TPM 2.0 interface (CRB or TIS) on AMD boards.
+    tpm: Option<TpmKind>,
 }
 
 fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
@@ -258,6 +270,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut boot_slot = None;
     let mut spi_protect = Vec::new();
     let mut mailbox_log = None;
+    let mut cxl = false;
+    let mut tpm = None;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -377,6 +391,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 spi_protect.push((format!("range{idx}"), start..start.saturating_add(len)));
             }
             "--mailbox-log" => mailbox_log = Some(PathBuf::from(value()?)),
+            "--cxl" => cxl = true,
+            "--tpm" => {
+                tpm = Some(match value()?.as_str() {
+                    "crb" => TpmKind::Crb,
+                    "tis" => TpmKind::Tis,
+                    other => return Err(format!("unknown --tpm {other} (expected crb or tis)")),
+                });
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -414,6 +436,25 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     ) && spi_lock
     {
         return Err("option --spi-lock is only supported on AMD server boards".into());
+    }
+    if !matches!(
+        board,
+        Board::S8040 | Board::S4056Genoa | Board::S4056Turin | Board::Md25Cg0
+    ) && cxl
+    {
+        return Err("option --cxl is only supported on AMD SP5/SP6/SP7 server boards".into());
+    }
+    if !matches!(
+        board,
+        Board::K11
+            | Board::Fw16
+            | Board::S8040
+            | Board::S4056Genoa
+            | Board::S4056Turin
+            | Board::Md25Cg0
+    ) && tpm.is_some()
+    {
+        return Err("option --tpm is only supported on AMD Phoenix/SP5/SP6/SP7 boards".into());
     }
     if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
         && !spi_protect.is_empty()
@@ -472,6 +513,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         boot_slot,
         spi_protect,
         mailbox_log,
+        cxl,
+        tpm,
     })
 }
 
@@ -678,12 +721,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::K11 | Board::Fw16 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin => {
             if options.kernel.is_some()
                 || options.initrd.is_some()
-                || !options.spd.is_empty()
                 || !options.keys.is_empty()
                 || options.routes
             {
                 return Err(
-                    "options --kernel/--initrd/--spd/--key/--routes are not supported on AMD boards"
+                    "options --kernel/--initrd/--key/--routes are not supported on AMD boards"
                         .into(),
                 );
             }
@@ -771,6 +813,27 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         };
                         chipset.attach_nic(Box::new(IntelGbE::new(cfg, wire)));
                     }
+                    if options.cxl {
+                        chipset.attach_cxl(4 * 1024 * 1024 * 1024);
+                    }
+                    if let Some(kind) = options.tpm {
+                        let dev = match kind {
+                            TpmKind::Crb => femu_amd::fch::AmdTpm::crb(clock.clone()),
+                            TpmKind::Tis => femu_amd::fch::AmdTpm::tis(clock.clone()),
+                        };
+                        chipset.attach_tpm(dev);
+                    }
+                    for &(addr, ref path) in &options.spd {
+                        let data =
+                            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        if data.is_empty() {
+                            return Err(format!("{}: SPD image is empty", path.display()).into());
+                        }
+                        chipset
+                            .smbus
+                            .bus
+                            .attach(addr, femu_smbus::Eeprom::new(data));
+                    }
                     Ok((
                         chipset,
                         femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
@@ -792,6 +855,19 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     let xhci_violations = machine.system.chipset.xhci.take_violations();
                     for v in &xhci_violations {
                         eprintln!("xhci violation: {v}");
+                    }
+                    if let Some(cxl) = machine.system.chipset.cxl_state() {
+                        let cxl = cxl.borrow();
+                        eprintln!(
+                            "cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                            cxl.dvsec_ctrl,
+                            cxl.decoders[0].base,
+                            cxl.decoders[0].size,
+                            cxl.decoders[0].committed(),
+                            cxl.decoders[1].base,
+                            cxl.decoders[1].size,
+                            cxl.decoders[1].committed(),
+                        );
                     }
                 },
             )
@@ -993,78 +1069,110 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 }
                 None => None,
             };
-            let clock = Clock::new();
-            let chipset = md25_cg0::chipset(
-                flash,
-                clock.clone(),
-                options.console.writer(),
-                &md25_cg0::Md25Cg0Options {
-                    cores: options.cores,
-                    slot: options.boot_slot,
-                    spi_locked: options.spi_lock,
-                    pxe_bootfile,
-                },
-            )?;
-            let reset_cs_base = chipset.reset_cs_base();
-            let mut machine = Machine::new(
-                chipset,
-                femu_amd::venice::venice_cpu(options.cores),
-                clock,
-                trace,
-            );
-            machine.set_reset_cs_base(reset_cs_base);
             let mailbox_log_path = options.mailbox_log.clone();
-            let outcome =
-                runner::execute(&mut machine, options, options.max_instructions, |_| false)?;
-            let cs = &machine.system.chipset;
-            let spi = cs.spi.stats();
-            let mbox = cs.mailbox_log();
-            let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
-            let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
-            let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
-            let (mm_en, mm_base, mm_len) = cs.mmconf();
-            eprintln!(
-                "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
-                cs.boot.boot_slot,
-                spi.commands,
-                spi.reads,
-                spi.programs,
-                spi.erases_4k,
-                spi.erases_64k,
-                spi.illegal_accesses,
-                cs.spi.is_write_protected(),
-            );
-            if let Some(ref nic) = cs.nic {
-                eprintln!(
-                    "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
-                    nic.tx_frames(),
-                    nic.rx_frames(),
-                    nic.resets(),
-                );
-            }
-            if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
-                && (offers | acks | tftp_s | tftp_c) != 0
-            {
-                eprintln!(
-                    "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
-                );
-            }
-            let cxl = cs.cxl_state.borrow();
-            eprintln!(
-                "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-                cxl.dvsec_ctrl,
-                cxl.decoders[0].base,
-                cxl.decoders[0].size,
-                cxl.decoders[0].committed(),
-                cxl.decoders[1].base,
-                cxl.decoders[1].size,
-                cxl.decoders[1].committed(),
-            );
-            drop(cxl);
-            if let Some(ref path) = mailbox_log_path {
-                write_venice_mailbox_log(path, cs)?;
-            }
-            outcome.check(options, &machine.system.trace)
+            runner::rebooting(
+                options,
+                flash,
+                trace,
+                |current_flash, clock| {
+                    let mut chipset = md25_cg0::chipset(
+                        current_flash,
+                        clock.clone(),
+                        options.console.writer(),
+                        &md25_cg0::Md25Cg0Options {
+                            cores: options.cores,
+                            slot: options.boot_slot,
+                            spi_locked: options.spi_lock,
+                            pxe_bootfile: pxe_bootfile.clone(),
+                        },
+                    )?;
+                    if let Some(kind) = options.tpm {
+                        let dev = match kind {
+                            TpmKind::Crb => femu_amd::fch::AmdTpm::crb(clock),
+                            TpmKind::Tis => femu_amd::fch::AmdTpm::tis(clock),
+                        };
+                        chipset.attach_tpm(dev);
+                    }
+                    for &(addr, ref path) in &options.spd {
+                        let data =
+                            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        if data.is_empty() {
+                            return Err(format!("{}: SPD image is empty", path.display()).into());
+                        }
+                        chipset
+                            .smbus
+                            .bus
+                            .attach(addr, femu_smbus::Eeprom::new(data));
+                    }
+                    Ok((chipset, femu_amd::venice::venice_cpu(options.cores)))
+                },
+                |machine| {
+                    let cs = &machine.system.chipset;
+                    let spi = cs.spi.stats();
+                    let mbox = cs.mailbox_log();
+                    let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
+                    let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
+                    let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
+                    let (mm_en, mm_base, mm_len) = cs.mmconf();
+                    eprintln!(
+                        "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
+                        cs.boot.boot_slot,
+                        spi.commands,
+                        spi.reads,
+                        spi.programs,
+                        spi.erases_4k,
+                        spi.erases_64k,
+                        spi.illegal_accesses,
+                        cs.spi.is_write_protected(),
+                    );
+                    if let Some(ref nic) = cs.nic {
+                        eprintln!(
+                            "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
+                            nic.tx_frames(),
+                            nic.rx_frames(),
+                            nic.resets(),
+                        );
+                    }
+                    if let Some(ref nvme) = cs.nvme {
+                        eprintln!(
+                            "venice nvme: {} reads, {} writes ({} dma violations)",
+                            nvme.reads,
+                            nvme.writes,
+                            nvme.dma_violations().len()
+                        );
+                    }
+                    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
+                        && (offers | acks | tftp_s | tftp_c) != 0
+                    {
+                        eprintln!(
+                            "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+                        );
+                    }
+                    let cxl = cs.cxl_state.borrow();
+                    eprintln!(
+                        "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                        cxl.dvsec_ctrl,
+                        cxl.decoders[0].base,
+                        cxl.decoders[0].size,
+                        cxl.decoders[0].committed(),
+                        cxl.decoders[1].base,
+                        cxl.decoders[1].size,
+                        cxl.decoders[1].committed(),
+                    );
+                    drop(cxl);
+                    if let Some(ref path) = mailbox_log_path
+                        && let Err(e) = write_venice_mailbox_log(path, cs)
+                    {
+                        eprintln!("venice mailbox log error: {e}");
+                    }
+                    for v in machine.system.chipset.fch_gpio.take_violations() {
+                        eprintln!("venice gpio violation: {v}");
+                    }
+                    for v in machine.system.chipset.xhci.take_violations() {
+                        eprintln!("venice xhci violation: {v}");
+                    }
+                },
+            )
         }
     }
 }
