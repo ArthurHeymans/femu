@@ -1219,7 +1219,7 @@ impl PciFabric {
     }
 }
 
-fn bridge_forwards_mmio(hdr: &Header, addr: u64) -> bool {
+pub fn bridge_forwards_mmio(hdr: &Header, addr: u64) -> bool {
     if hdr.command.get() & CMD_MEM_ENABLE == 0 {
         return false;
     }

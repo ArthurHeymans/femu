@@ -322,7 +322,7 @@ impl Device for Ast2700Sio {
 }
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use femu_bus::Latch;
@@ -964,13 +964,33 @@ impl Device for AstVgaMmio {
     }
 }
 
-struct AstVgaFb(Vec<u8>);
+/// Sparse 4 KiB page-backed framebuffer covering the full 16 MiB BAR0 window.
+struct AstVgaFb {
+    len: u64,
+    pages: BTreeMap<u64, Box<[u8; 4096]>>,
+}
+
+impl AstVgaFb {
+    fn new(len: u64) -> Self {
+        Self {
+            len,
+            pages: BTreeMap::new(),
+        }
+    }
+}
 
 impl Device for AstVgaFb {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let mut out = 0u64;
         for i in 0..width.bytes() {
-            let b = self.0.get((offset + i) as usize).copied().unwrap_or(0);
+            let addr = offset + i;
+            if addr >= self.len {
+                continue;
+            }
+            let b = self
+                .pages
+                .get(&(addr >> 12))
+                .map_or(0, |page| page[(addr & 0xfff) as usize]);
             out |= u64::from(b) << (8 * i);
         }
         out
@@ -978,9 +998,15 @@ impl Device for AstVgaFb {
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         for i in 0..width.bytes() {
-            if let Some(slot) = self.0.get_mut((offset + i) as usize) {
-                *slot = (value >> (8 * i)) as u8;
+            let addr = offset + i;
+            if addr >= self.len {
+                continue;
             }
+            let page = self
+                .pages
+                .entry(addr >> 12)
+                .or_insert_with(|| Box::new([0u8; 4096]));
+            page[(addr & 0xfff) as usize] = (value >> (8 * i)) as u8;
         }
     }
 
@@ -1024,7 +1050,7 @@ impl AstVga {
                 seq: [0; 256],
                 vsync_toggle: false,
             },
-            fb: AstVgaFb(vec![0; 4 * 1024 * 1024]),
+            fb: AstVgaFb::new(Self::FB_BAR_LEN),
         }
     }
 
@@ -1143,5 +1169,17 @@ mod tests {
         assert!(size >= 16);
 
         assert_eq!(events.borrow().len(), 3);
+    }
+
+    #[test]
+    fn ast_vga_backs_full_16mib_framebuffer_sparsely() {
+        let mut vga = AstVga::ast2600();
+        let fb = vga.bar_device_for(0).unwrap();
+        // Write across a 4 KiB boundary above the old 4 MiB truncation limit.
+        let off = 15 * 1024 * 1024 + 0xffc;
+        fb.write(off, Width::B8, 0x1122_3344_5566_7788);
+        assert_eq!(fb.read(off, Width::B8), 0x1122_3344_5566_7788);
+        // Out-of-range reads return 0 without panicking.
+        assert_eq!(fb.read(16 * 1024 * 1024, Width::B4), 0);
     }
 }

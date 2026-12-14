@@ -21,8 +21,38 @@ pub const GROUP_APCB: u32 = 10;
 
 pub const TYPE_SYS_MEM_MAP: u32 = 9;
 pub const TYPE_SYS_NPS_INFO: u32 = 0x13;
+pub const TYPE_SYS_CXL_INFO: u32 = 0x14;
+pub const TYPE_SYS_CXL_INFO_V2: u32 = 0x18;
 pub const TYPE_SYS_RB_ORDER_INFO: u32 = 0x2c;
 pub const TYPE_APCB_UPDATES: u32 = 120;
+
+/// One CXL region reported in Venice APOB V2 Group 9 / Type `0x18` (`ApobV2GetCxlDevice`).
+#[derive(Debug, Clone, Copy)]
+pub struct CxlApobRegion {
+    pub base: u64,
+    pub size: u64,
+    pub socket: u8,
+    pub phys_nbio_map: u8,
+    pub interleave_ways: u8,
+    pub interleave_granularity: u8,
+}
+
+impl CxlApobRegion {
+    /// Serializes into the 64-byte Venice APOB V2 Group 9 / Type `0x18` entry
+    /// consumed by `ApobV2GetCxlDevice` (`status: u16 = 0` at `+0x10`,
+    /// `socket: u8` at `+0x14`, `phys_nbio_map: u8` at `+0x16`).
+    pub fn to_v2_bytes(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0x00..0x08].copy_from_slice(&self.base.to_le_bytes());
+        out[0x08..0x10].copy_from_slice(&self.size.to_le_bytes());
+        out[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // status = 0 (success)
+        out[0x14] = self.socket;
+        out[0x16] = self.phys_nbio_map;
+        out[0x17] = self.interleave_ways;
+        out[0x18] = self.interleave_granularity;
+        out
+    }
+}
 
 /// Memory hole types in APOB Group 9 / Type 9 (`MEMORY_HOLE_TYPES`).
 #[repr(u32)]
@@ -314,7 +344,7 @@ pub fn build_sp3_apob(
     // Group 9 / Type 0x13: NPS info (+0x30 RequestedNps=1, +0x31 ActualNps=1 -> 1 domain/socket).
     push_entry(&mut out, GROUP_FABRIC, 0x13, 0, &[1, 1, 0, 0, 0, 0, 0, 0]);
     // Group 9 / Type 0x14: SLink/CXL region info (none present).
-    push_zero_entry(&mut out, GROUP_FABRIC, 0x14, 0, 0x100);
+    push_zero_entry(&mut out, GROUP_FABRIC, TYPE_SYS_CXL_INFO, 0, 0x100);
     push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
     push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
 

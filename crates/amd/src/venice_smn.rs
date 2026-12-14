@@ -96,6 +96,8 @@ pub fn wh_mpio_req_name(req: u32) -> &'static str {
         0x10 => "ENABLE_CG",
         0x15 => "SET_CXL_CONFIG",
         0x26 => "WRITE_PCIE_REG",
+        0x2c => "CNLI_INITIALIZE",
+        0x30 => "CXL_HOST_BRIDGE_TRAP",
         0x304 => "SETUP_LINK_WH",
         0x322 => "UPDATE_LINK_WH",
         _ => "MPIO_REQ",
@@ -161,6 +163,8 @@ pub struct VeniceSmn {
     pub fch_acpi_mmio_base: Option<u64>,
     /// Pending AP launches `(ccd, thread_bit)` triggered via Zen 6 CCX SMN writes.
     pub pending_ap_launches: Vec<(u32, u32)>,
+    /// Registered CXL host-bridge CHBCR trap windows `(trap_mmio, dram_shadow)` via MPIO `0x30`.
+    pub chbcr_traps: Vec<(u64, u64)>,
     pub mailbox_log: Vec<MailboxLogEntry>,
     pub last_read_addr: u32,
 }
@@ -213,6 +217,7 @@ impl VeniceSmn {
             pending_psp_cmd: None,
             fch_acpi_mmio_base: None,
             pending_ap_launches: Vec::new(),
+            chbcr_traps: Vec::new(),
             mailbox_log: Vec::new(),
             last_read_addr: 0,
         }
@@ -434,6 +439,17 @@ impl VeniceSmn {
                 } else {
                     self.mpio_ctrl = MPIO_READY_OK;
                 }
+            }
+            0x30 => {
+                // MPIO_MSG_HOST_BRIDGE: register a 64 KiB CHBCR trap window (unless finalize bit).
+                if args_in[4] != 0x8000_0000 {
+                    let trap = u64::from(args_in[0]) | (u64::from(args_in[1]) << 32);
+                    let shadow = u64::from(args_in[2]) | (u64::from(args_in[3]) << 32);
+                    if trap != 0 && !self.chbcr_traps.iter().any(|&(t, _)| t == trap) {
+                        self.chbcr_traps.push((trap, shadow));
+                    }
+                }
+                self.mpio_ctrl = MPIO_READY_OK;
             }
             _ => {
                 self.mpio_ctrl = MPIO_READY_OK;

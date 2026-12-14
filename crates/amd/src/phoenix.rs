@@ -15,7 +15,7 @@ use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
-use femu_pci::cxl::{CxlType3, CxlType3State};
+use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
     PcieFunction,
@@ -34,6 +34,9 @@ use crate::smn::{
     AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, MpioTransferAsk,
     Smn, psp_cmd_name,
 };
+
+/// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
+pub const CXL_CHBCR_BASE: u64 = 0xfe60_0000;
 
 /// AMD IOMMU MMIO window size (512 KiB, matching AMD PPR 55570 D00F2x044).
 const IOMMU_MMIO_LEN: u64 = 0x8_0000;
@@ -1405,8 +1408,8 @@ pub struct Phoenix {
     pub nic: Option<Box<dyn femu_pci::PciEndpoint>>,
     /// PCIe GPP Root Port BDF that hosts an optional CXL Type-3 expander (`00:02.2`).
     cxl_bridge: Bdf,
-    /// Optional CXL 2.0/3.0 Type-3 Memory Expander behind `cxl_bridge`.
-    cxl: Option<CxlType3>,
+    /// Optional paired CXL Host Bridge (CHBCR) and Type-3 Memory Expander behind `cxl_bridge`.
+    cxl: Option<CxlPort>,
     /// DMA bus used by PCIe endpoints (e.g. NIC).
     dma_bus: femu_bus::DmaBus,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
@@ -2071,12 +2074,12 @@ impl Phoenix {
             });
         // Gen5 x16 active link + slot presence detect.
         rp.configure_pcie_root_port(0x58, 0x0010_0105, 0x2105, 0x0040);
-        self.cxl = Some(CxlType3::new(capacity));
+        self.cxl = Some(CxlPort::new(capacity));
     }
 
     /// Returns the attached CXL Type-3 expander state, if present.
     pub fn cxl_state(&self) -> Option<&Rc<RefCell<CxlType3State>>> {
-        self.cxl.as_ref().map(|slot| &slot.state)
+        self.cxl.as_ref().map(|port| &port.endpoint.state)
     }
 
     fn bridge_sec_bus(&mut self, bridge: Bdf) -> Option<u8> {
@@ -2440,7 +2443,7 @@ impl Phoenix {
                 return self
                     .cxl
                     .as_mut()
-                    .map(|cxl| Hit::new(&mut cxl.pci, offset, "cxl_pci"));
+                    .map(|cxl| Hit::new(&mut cxl.endpoint.pci, offset, "cxl_pci"));
             }
             if bdf.function == 0 {
                 // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
@@ -2796,9 +2799,23 @@ impl Chipset for Phoenix {
                 .and_then(|n| n.bar_device())
                 .map(|dev| Hit::new(dev, addr - base, "nic"));
         }
-        // CXL Type-3 BAR0 (Component/HDM), BAR2 (Device/Mailbox), and committed HPA memory
-        if self.cxl.as_ref().is_some_and(|cxl| cxl.decodes(addr)) {
-            return self.cxl.as_mut().and_then(|cxl| cxl.memory(addr));
+        // CXL Host Bridge Component Registers (CHBCR, 64 KiB at CXL_CHBCR_BASE)
+        if self.cxl.is_some() && (CXL_CHBCR_BASE..CXL_CHBCR_BASE + CXL_CHBCR_LEN).contains(&addr) {
+            return self
+                .cxl
+                .as_mut()
+                .map(|port| Hit::new(&mut port.host_bridge, addr - CXL_CHBCR_BASE, "cxl_chbcr"));
+        }
+        // CXL Type-3 BAR0/BAR2 MMIO and CHBCR-gated CXL.mem HPA memory
+        if self
+            .cxl
+            .as_ref()
+            .is_some_and(|port| port.decodes_bars(addr))
+        {
+            return self.cxl.as_mut().and_then(|port| port.bar_memory(addr));
+        }
+        if self.cxl.as_ref().is_some_and(|port| port.decodes_mem(addr)) {
+            return self.cxl.as_mut().and_then(|port| port.cxl_memory(addr));
         }
         // Internal Phoenix xHCI0 controller BAR0 MMIO (64 KiB)
         if let Some(bar0) = self.xhci_bar0()
@@ -3316,9 +3333,10 @@ mod tests {
         assert_eq!(espi.read(0x04, Width::B4), 0x0304_000f);
         assert_ne!(espi.read(0x70, Width::B4) & (1 << 28), 0);
 
-        // Out of reset: Peripheral (0x0010) is enabled+ready (0x3), VW (0x0020) is disabled.
+        // Out of reset: Peripheral (0x0010) is enabled+ready + 256B max payload RO cap (0x33),
+        // VW (0x0020) is disabled with max VW count RO cap (0x3f00).
         espi.write(0x00, Width::B4, (0x10 << 16) | 0x08 | 0x01);
-        assert_eq!(espi.read(0x04, Width::B4), 0x0000_0003);
+        assert_eq!(espi.read(0x04, Width::B4), 0x0000_0033);
         espi.write(0x00, Width::B4, (0x20 << 16) | 0x08 | 0x01);
         assert_eq!(espi.read(0x04, Width::B4) & 0x3, 0);
 

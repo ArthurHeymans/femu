@@ -1,6 +1,6 @@
 //! Synthetic AMD PSP Output Block V2 (`APOB` major `0x20`) builder for Venice (SP7).
 
-use crate::apob::MemoryHole;
+use crate::apob::{CxlApobRegion, MemoryHole};
 
 const APOB_SIGNATURE: &[u8; 4] = b"APOB";
 const APOB_V2_MAJOR: u32 = 0x20;
@@ -22,6 +22,8 @@ pub struct VeniceApobConfig {
     pub cs_bitmap: u64,
     pub sub_program: u8,
     pub board_mask: u16,
+    /// Optional CXL memory regions emitted in Group 9 / Type `0x14`.
+    pub cxl_regions: Vec<CxlApobRegion>,
 }
 
 impl Default for VeniceApobConfig {
@@ -38,6 +40,7 @@ impl Default for VeniceApobConfig {
             cs_bitmap: 0x0000_00ff,
             sub_program: 0,
             board_mask: 0,
+            cxl_regions: Vec::new(),
         }
     }
 }
@@ -107,6 +110,27 @@ pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec
 
     // Group 9 / Type 0x13 (Actual NPS).
     common.push_entry(9, 0x13, 0, &[0, cfg.actual_nps, 0, 0]);
+
+    // Group 9 / Type 0x18 (Venice CXL address map consumed by ApobV2GetCxlDevice):
+    // +0x40 (payload +0x00) = offset from entry start to 64-byte record array,
+    // +0x48 (payload +0x08) = record count.
+    if !cfg.cxl_regions.is_empty() {
+        let count = cfg.cxl_regions.len().min(8);
+        let array_off = (ENTRY_HEADER_SIZE + 0x10) as u32;
+        let mut payload = vec![0u8; 0x10 + count * 64];
+        payload[0x00..0x04].copy_from_slice(&array_off.to_le_bytes());
+        payload[0x08..0x0c].copy_from_slice(&(count as u32).to_le_bytes());
+        for (i, region) in cfg.cxl_regions.iter().take(count).enumerate() {
+            let off = 0x10 + i * 64;
+            payload[off..off + 64].copy_from_slice(&region.to_v2_bytes());
+        }
+        common.push_entry(
+            crate::apob::GROUP_FABRIC,
+            crate::apob::TYPE_SYS_CXL_INFO_V2,
+            0,
+            &payload,
+        );
+    }
 
     // Group 0x0C / Type 0x22 (Fabric topology counts).
     {
@@ -326,5 +350,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cxl_regions_emit_group_9_type_18_with_64_byte_records() {
+        let cfg = VeniceApobConfig {
+            cxl_regions: vec![CxlApobRegion {
+                base: 0x40_0000_0000,
+                size: 0x4000_0000,
+                socket: 0,
+                phys_nbio_map: 0x01,
+                interleave_ways: 0,
+                interleave_granularity: 0,
+            }],
+            ..VeniceApobConfig::default()
+        };
+        let apob = build_venice_apob_v2(&cfg, &[]);
+        let entry = find_entry(&apob, 0, 9, 0x18, 0).expect("missing APOB V2 9/0x18 CXL entry");
+        let array_off = read_u32(entry, 0x40) as usize;
+        let count = read_u32(entry, 0x48);
+        assert_eq!(count, 1);
+        assert!(array_off + 64 <= entry.len());
+        let rec = &entry[array_off..array_off + 64];
+        assert_eq!(
+            u64::from_le_bytes(rec[0x00..0x08].try_into().unwrap()),
+            0x40_0000_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(rec[0x08..0x10].try_into().unwrap()),
+            0x4000_0000
+        );
+        assert_eq!(u16::from_le_bytes(rec[0x10..0x12].try_into().unwrap()), 0);
+        assert_eq!(rec[0x14], 0);
+        assert_eq!(rec[0x16], 0x01);
     }
 }
