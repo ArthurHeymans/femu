@@ -188,23 +188,24 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
-    let num_cores = topology.cores.max(1) as u32;
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x1 => {
-            regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+            regs[1] = (regs[1] & !0x00ff_0000) | ((per_socket & 0xff) << 16);
+            if topology.sockets > 1 || topology.dies_per_socket > 1 {
+                // Advertise x2APIC (ECX bit 21) on SP3 Naples.
+                regs[2] |= 1 << 21;
+            }
         }
         0xb => match subleaf {
             0 => {
                 regs = [0, 1, 0x100, apic_id];
             }
             1 => {
-                regs = [
-                    num_cores.next_power_of_two().trailing_zeros(),
-                    num_cores,
-                    0x201,
-                    apic_id,
-                ];
+                regs = [pkg_shift, per_socket, 0x201, apic_id];
             }
             _ => {
                 regs = [0, 0, subleaf & 0xff, apic_id];
@@ -217,19 +218,19 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
             }
         }
         0x8000_0008 => {
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
                 0
             } else {
-                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+                pkg_shift.min(0xf)
             };
             regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
         }
         0x8000_001e => {
             regs[0] = apic_id;
-            regs[1] = apic_id;
+            regs[1] = local_core;
             let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
-            regs[2] = (nodes_per_proc << 8) | u32::from(topology.die);
+            regs[2] = (nodes_per_proc << 8) | u32::from(topology.node_id());
         }
         _ => {}
     }
@@ -353,7 +354,8 @@ pub fn epyc_3151_with_cores(cores: CoreCount) -> CpuModel {
 /// AMD EPYC 7001 (Naples, SP3) multi-socket CPU model (`sockets` × 4 dies).
 pub fn naples_with_sockets(sockets: SocketCount, cores_per_die: CoreCount) -> CpuModel {
     let per_die = cores_per_die.get();
-    let die_shift = (per_die.next_power_of_two().trailing_zeros() as u8).max(3);
+    // Naples SP3 places die in bits [5:4] and socket in bit 6 (matches fstart ccx::topology).
+    let die_shift = (per_die.next_power_of_two().trailing_zeros() as u8).max(4);
     let topo = SocketTopology {
         sockets,
         dies_per_socket: 4,

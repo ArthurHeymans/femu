@@ -167,11 +167,13 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
-    let num_cores = topology.cores.max(1) as u32;
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x1 => {
-            regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+            regs[1] = (regs[1] & !0x00ff_0000) | ((per_socket & 0xff) << 16);
         }
         0xb => {
             match subleaf {
@@ -181,10 +183,10 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
                     regs[1] = 1;
                     regs[3] = apic_id;
                 }
-                // Subleaf 1 (Core level): `num_cores` logical processors in package.
+                // Subleaf 1 (Core level): `per_socket` logical processors in package.
                 1 => {
-                    regs[0] = num_cores.next_power_of_two().trailing_zeros();
-                    regs[1] = num_cores;
+                    regs[0] = pkg_shift;
+                    regs[1] = per_socket;
                     regs[3] = apic_id;
                 }
                 // Subleaves >= 2: level type 0, ECX[7:0] = subleaf, EDX = x2APIC ID.
@@ -194,12 +196,12 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
             }
         }
         0x8000_0008 => {
-            // ECX[7:0] = NC (logical cores - 1), ECX[15:12] = ApicIdSize.
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
+            // ECX[7:0] = NC (logical cores per package - 1), ECX[15:12] = ApicIdSize.
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
                 0
             } else {
-                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+                pkg_shift.min(0xf)
             };
             regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
         }
@@ -207,8 +209,9 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
             // AMD Processor Topology Information:
             // EAX = ExtendedApicId, EBX[7:0] = CoreId, EBX[15:8] = ThreadsPerCore - 1 (0 = 1 thread).
             regs[0] = apic_id;
-            regs[1] = apic_id;
-            regs[2] = 0;
+            regs[1] = local_core;
+            let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
+            regs[2] = (nodes_per_proc << 8) | u32::from(topology.node_id());
         }
         _ => {}
     }
@@ -341,8 +344,10 @@ fn cpuid_epyc(
     max_ext: u32,
 ) -> [u32; 4] {
     let mut regs = cpuid(leaf, subleaf, topology);
-    let num_cores = topology.cores.max(1) as u32;
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x1 => {
             regs[0] = signature;
@@ -365,22 +370,21 @@ fn cpuid_epyc(
             let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
             regs = [
                 apic_id,
-                apic_id,
-                (nodes_per_proc << 8) | u32::from(topology.die),
+                local_core,
+                (nodes_per_proc << 8) | u32::from(topology.node_id()),
                 0,
             ];
         }
         0x8000_0026 => {
             // Extended CPU Topology (Zen 5 / Turin):
             // subleaf 0: Core level, subleaf 1: Complex/CCX, subleaf 2: CCD, subleaf 3: Socket.
-            let per_socket = (num_cores / u32::from(topology.sockets.max(1))).max(1);
             let ccx_shift = per_socket.next_power_of_two().trailing_zeros().max(4);
-            let socket_shift = ccx_shift + 4;
+            let socket_shift = pkg_shift.max(ccx_shift);
             match subleaf {
                 0 => regs = [0, 1, 0x0100, apic_id],
-                1 => regs = [ccx_shift, num_cores, 0x0201, apic_id],
-                2 => regs = [ccx_shift, num_cores, 0x0302, apic_id],
-                3 => regs = [socket_shift, num_cores, 0x0403, apic_id],
+                1 => regs = [ccx_shift, per_socket, 0x0201, apic_id],
+                2 => regs = [ccx_shift, per_socket, 0x0302, apic_id],
+                3 => regs = [socket_shift, per_socket, 0x0403, apic_id],
                 _ => regs = [0, 0, subleaf & 0xff, apic_id],
             }
         }

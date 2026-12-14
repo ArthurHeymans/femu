@@ -167,16 +167,17 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         Sp3Gen::Rome => ROME_SIGNATURE,
         Sp3Gen::Milan => MILAN_SIGNATURE,
     };
-    let num_cores = topology.cores.max(1) as u32;
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     match leaf {
         0x0 => [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
         0x1 => [
             sig,
-            (apic_id << 24) | ((num_cores & 0xff) << 16) | 0x0000_0800,
-            // Clear unemulated/reset-off bits: bit 28 (AVX), bit 27 (OSXSAVE),
-            // bit 25 (AES-NI), bit 20 (SSE4.2).
-            0x64c8_320b,
+            (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
+            // Advertise x2APIC (bit 21); clear unemulated AVX/OSXSAVE/AES-NI/SSE4.2.
+            0x64c8_320b | (1 << 21),
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
@@ -184,12 +185,7 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x7 if subleaf == 0 => [0, 0x2194_91a9, 0x0040_0004, 0], // ADX (bit 19) clear
         0xb => match subleaf {
             0 => [0, 1, 0x0100, apic_id],
-            1 => [
-                num_cores.next_power_of_two().trailing_zeros(),
-                num_cores,
-                0x0201,
-                apic_id,
-            ],
+            1 => [pkg_shift, per_socket, 0x0201, apic_id],
             _ => [0, 0, subleaf & 0xff, apic_id],
         },
         0xd => match subleaf {
@@ -212,11 +208,11 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x8000_0006 => [0x6000_6400, 0x6400_6400, 0x0200_6140, 0x0100_9140],
         0x8000_0007 => [0, 0, 0, 0x0000_6599],
         0x8000_0008 => {
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = if num_cores <= 1 {
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
                 0
             } else {
-                num_cores.next_power_of_two().trailing_zeros().min(0xf)
+                pkg_shift.min(0xf)
             };
             [
                 0x0000_3030,
@@ -231,8 +227,8 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
             let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
             [
                 apic_id,
-                apic_id,
-                (nodes_per_proc << 8) | u32::from(topology.die),
+                local_core,
+                (nodes_per_proc << 8) | u32::from(topology.node_id()),
                 0,
             ]
         }
@@ -327,7 +323,8 @@ fn sp3_msrs() -> Vec<MsrSpec> {
 
 fn sp3_cpu_topology(sockets: SocketCount, cores_per_socket: CoreCount) -> Vec<CpuTopology> {
     let per_socket = cores_per_socket.get();
-    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(4);
+    // Rome/Milan SP3 hardware places the socket bit at bit 6 (non-SMT, 64 cores/socket).
+    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(6);
     SocketTopology {
         sockets,
         dies_per_socket: 1,

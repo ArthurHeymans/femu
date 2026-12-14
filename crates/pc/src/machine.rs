@@ -690,6 +690,11 @@ impl<C: Chipset> Env for System<C> {
 
     fn rdmsr(&mut self, index: u32) -> Option<u64> {
         if (0x800..=0x83f).contains(&index) {
+            let apic_base = self.msrs.read(self.current, 0x1b).unwrap_or(0);
+            // x2APIC MSRs require IA32_APIC_BASE.EN (bit 11) and EXTD (bit 10).
+            if (apic_base & 0xc00) != 0xc00 {
+                return None;
+            }
             let lapic = &mut self.cores[self.current].lapic;
             let value = match index {
                 0x802 => u64::from(lapic.x2apic_id()),
@@ -720,6 +725,10 @@ impl<C: Chipset> Env for System<C> {
 
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
         if (0x800..=0x83f).contains(&index) {
+            let apic_base = self.msrs.read(self.current, 0x1b).unwrap_or(0);
+            if (apic_base & 0xc00) != 0xc00 {
+                return None;
+            }
             let lapic = &mut self.cores[self.current].lapic;
             match index {
                 0x830 => lapic.write_x2apic_icr(value),

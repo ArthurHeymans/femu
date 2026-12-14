@@ -151,44 +151,49 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
-    let num_cores = topology.cores.max(1) as u32;
-    let per_socket = (num_cores / u32::from(topology.sockets.max(1))).max(1);
+    let per_socket = topology.cores_per_socket();
+    let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
+    let local_core = topology.local_apic_id() & 0xff;
     let core_shift = if per_socket <= 1 {
         0
     } else {
         per_socket.next_power_of_two().trailing_zeros()
     };
-    let socket_shift = per_socket.next_power_of_two().trailing_zeros().max(4);
+    let socket_shift = pkg_shift.max(core_shift);
 
     match leaf {
         0x1 => {
-            regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
+            regs[1] = (regs[1] & !0x00ff_0000) | ((per_socket & 0xff) << 16);
         }
         0xb => match subleaf {
             0 => regs = [0, 1, 0x0100, apic_id],
-            1 => regs = [core_shift, num_cores, 0x0201, apic_id],
+            1 => regs = [socket_shift, per_socket, 0x0201, apic_id],
             _ => regs = [0, 0, subleaf & 0xff, apic_id],
         },
         // AMD Extended CPU Topology (leaf 0x8000_0026)
         // level_type: 1=thread, 2=core, 3=CCX/CCD, 4=socket
         0x8000_0026 => match subleaf {
             0 => regs = [0, 1, 1 << 8, apic_id], // thread shift 0
-            1 => regs = [core_shift, num_cores, (2 << 8) | 1, apic_id], // core
-            2 => regs = [core_shift, num_cores, (3 << 8) | 2, apic_id], // CCX/CCD
-            3 => regs = [socket_shift, num_cores, (4 << 8) | 3, apic_id], // socket
+            1 => regs = [core_shift, per_socket, (2 << 8) | 1, apic_id], // core
+            2 => regs = [core_shift, per_socket, (3 << 8) | 2, apic_id], // CCX/CCD
+            3 => regs = [socket_shift, per_socket, (4 << 8) | 3, apic_id], // socket
             _ => regs = [0, 0, subleaf & 0xff, apic_id],
         },
         0x8000_0008 => {
-            let nc = num_cores.saturating_sub(1) & 0xff;
-            let apic_id_size = core_shift.min(0xf);
+            let nc = per_socket.saturating_sub(1) & 0xff;
+            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
+                0
+            } else {
+                socket_shift.min(0xf)
+            };
             regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
         }
         0x8000_001e => {
             regs[0] = apic_id;
-            regs[1] = apic_id;
+            regs[1] = local_core;
             let nodes_per_proc = u32::from(topology.dies_per_socket.saturating_sub(1)) & 0x7;
-            regs[2] = (nodes_per_proc << 8) | u32::from(topology.die);
+            regs[2] = (nodes_per_proc << 8) | u32::from(topology.node_id());
         }
         _ => {}
     }

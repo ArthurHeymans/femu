@@ -163,6 +163,7 @@ impl SocketTopology {
                         die,
                         sockets: self.sockets.get(),
                         dies_per_socket: self.dies_per_socket,
+                        apic_socket_shift: self.apic_socket_shift,
                     });
                 }
             }

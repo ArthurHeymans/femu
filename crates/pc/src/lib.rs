@@ -153,6 +153,8 @@ pub struct CpuTopology {
     pub sockets: u8,
     /// Total dies per socket (`1..`).
     pub dies_per_socket: u8,
+    /// Bit position of the socket field in `apic_id` (0 for flat 1P).
+    pub apic_socket_shift: u8,
 }
 
 impl CpuTopology {
@@ -165,6 +167,51 @@ impl CpuTopology {
             die: 0,
             sockets: 1,
             dies_per_socket: 1,
+            apic_socket_shift: 0,
+        }
+    }
+
+    /// Logical processors per package (socket).
+    pub const fn cores_per_socket(&self) -> u32 {
+        let s = if self.sockets == 0 {
+            1
+        } else {
+            self.sockets as usize
+        };
+        let c = self.cores / s;
+        if c == 0 { 1 } else { c as u32 }
+    }
+
+    /// Package-local APIC / core ID with the socket bits masked off.
+    pub const fn local_apic_id(&self) -> u32 {
+        if self.apic_socket_shift == 0 || self.apic_socket_shift >= 32 {
+            self.apic_id
+        } else {
+            self.apic_id & ((1u32 << self.apic_socket_shift) - 1)
+        }
+    }
+
+    /// System-unique NUMA/die node ID (`socket * dies_per_socket + die`).
+    pub const fn node_id(&self) -> u8 {
+        let dps = if self.dies_per_socket == 0 {
+            1
+        } else {
+            self.dies_per_socket
+        };
+        self.socket.saturating_mul(dps).saturating_add(self.die)
+    }
+
+    /// Bit width of the package-local APIC ID space (`0xb` subleaf 1 / `0x8000_0008`).
+    pub const fn package_shift(&self) -> u32 {
+        if self.apic_socket_shift > 0 {
+            self.apic_socket_shift as u32
+        } else {
+            let per = self.cores_per_socket();
+            if per <= 1 {
+                0
+            } else {
+                per.next_power_of_two().trailing_zeros()
+            }
         }
     }
 }
