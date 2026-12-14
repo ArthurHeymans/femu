@@ -38,3 +38,11 @@ echo 'Unmapped write IO+00000080/1' >"$tmp/allow"
 run --allow-gaps "$tmp/allow" --expect-write IO+00000080/1=80 --compare "$tmp/writes"
 grep -q 'write milestone reached' "$tmp/log"
 grep -q '^missing uart+' "$tmp/log"
+"$femu" --help | grep -q 'usage: femu'
+"$femu" --version | grep -Eq '^femu [0-9]+\.[0-9]+\.[0-9]+'
+run --expect-serial OK --save-flash "$tmp/saved.rom" --save-cmos "$tmp/saved.cmos"
+cmp -s "$tmp/boot.rom" "$tmp/saved.rom"
+[ "$(wc -c <"$tmp/saved.cmos")" -eq 256 ]
+dd if=/dev/zero of="$tmp/disk.img" bs=512 count=2 status=none
+run --expect-serial OK --disk "$tmp/disk.img" --save-disk "$tmp/saved.img"
+cmp -s "$tmp/disk.img" "$tmp/saved.img"

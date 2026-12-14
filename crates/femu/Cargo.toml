@@ -2,16 +2,21 @@
 name = "femu"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+description.workspace = true
+repository.workspace = true
 
 [dependencies]
 femu-ahci.workspace = true
 femu-amd.workspace = true
 femu-bus.workspace = true
+femu-i40e.workspace = true
 femu-intel.workspace = true
 femu-net.workspace = true
 femu-pc.workspace = true
 femu-pci.workspace = true
+femu-sdhci.workspace = true
 femu-smbus.workspace = true
 femu-spi.workspace = true
 femu-usb.workspace = true

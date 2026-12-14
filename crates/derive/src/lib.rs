@@ -1,5 +1,7 @@
 //! `#[derive(Device)]`: see the `femu-bus` crate documentation.
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::{format_ident, quote};

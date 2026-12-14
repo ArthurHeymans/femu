@@ -124,3 +124,48 @@ impl Slave for Eeprom {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eeprom_pointer_wraps_on_sequential_and_command_reads() {
+        let mut eeprom = Eeprom::new(vec![0x10, 0x20, 0x30, 0x40]);
+        assert_eq!(eeprom.receive_byte(), Some(0x10));
+        assert_eq!(eeprom.receive_byte(), Some(0x20));
+        assert!(eeprom.send_byte(3));
+        assert_eq!(eeprom.receive_byte(), Some(0x40));
+        assert_eq!(eeprom.receive_byte(), Some(0x10));
+        // Command modulo length wraps cleanly.
+        assert_eq!(eeprom.read_byte_data(5), Some(0x20));
+        assert_eq!(eeprom.receive_byte(), Some(0x30));
+    }
+
+    #[test]
+    fn eeprom_write_and_block_operations() {
+        let mut data: Vec<u8> = (0u8..64).collect();
+        let mut eeprom = Eeprom::new(data.clone());
+        assert!(eeprom.write_byte_data(2, 0xaa));
+        assert_eq!(eeprom.read_byte_data(2), Some(0xaa));
+
+        // Block read caps at 32 bytes and clamps at end of EEPROM.
+        assert_eq!(eeprom.read_block_data(0).unwrap().len(), 32);
+        assert_eq!(eeprom.read_block_data(60), Some(vec![60, 61, 62, 63]));
+        assert_eq!(eeprom.read_block_data(64), None);
+
+        // Block write wraps around the end of the EEPROM.
+        assert!(eeprom.write_block_data(62, &[0xd1, 0xd2, 0xd3, 0xd4]));
+        assert_eq!(eeprom.read_byte_data(62), Some(0xd1));
+        assert_eq!(eeprom.read_byte_data(63), Some(0xd2));
+        assert_eq!(eeprom.read_byte_data(0), Some(0xd3));
+        assert_eq!(eeprom.read_byte_data(1), Some(0xd4));
+
+        // Bus routes by 7-bit address and returns None for empty slots.
+        data[0] = 0x55;
+        let mut bus = Bus::default();
+        bus.attach(0x50, Eeprom::new(data));
+        assert_eq!(bus.slave(0x50).unwrap().read_byte_data(0), Some(0x55));
+        assert!(bus.slave(0x51).is_none());
+    }
+}

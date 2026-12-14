@@ -10,9 +10,9 @@ use std::rc::Rc;
 use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::IntelGbE;
+use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
-use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
@@ -2178,8 +2178,8 @@ impl Chipset for Zeppelin {
         if let Some(off) = self.flash_offset(addr) {
             return Some(Hit::new(&mut self.flash_mmap, off, "flash").rom());
         }
-        if let Some((dev, off, _name)) = self.mmio.lookup(addr) {
-            return Some(Hit::new(dev, off, "mmio"));
+        if let Some((dev, off, name)) = self.mmio.lookup(addr) {
+            return Some(Hit::new(dev, off, name.to_owned()));
         }
         None
     }
@@ -2254,8 +2254,8 @@ impl Chipset for Zeppelin {
                 if pm1_base != 0 && (pm1_base..pm1_base.saturating_add(8)).contains(&port) {
                     return Some(Hit::new(&mut self.pm1, u64::from(port - pm1_base), "pm1"));
                 }
-                if let Some((dev, off, _name)) = self.io.lookup(u64::from(port)) {
-                    return Some(Hit::new(dev, off, "io"));
+                if let Some((dev, off, name)) = self.io.lookup(u64::from(port)) {
+                    return Some(Hit::new(dev, off, name.to_owned()));
                 }
                 None
             }

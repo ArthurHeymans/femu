@@ -14,9 +14,9 @@ use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::pxe::{PxeConfig, PxeWire};
 use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily, WireBackend};
+use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
 use femu_pc::ioapic::IoApic;
-use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
@@ -276,6 +276,10 @@ pub struct VeniceConfig {
     pub espi_io_ranges: Vec<(u16, u8)>,
     /// Attach an Intel 82574L GbE NIC behind `00:01.0` with virtual PXE/DHCP/TFTP wire.
     pub enable_nic: bool,
+    /// Link speed/state for the onboard Intel 82574L NIC.
+    pub nic_link: LinkMode,
+    /// Filename advertised over DHCP/TFTP on the NIC wire.
+    pub pxe_filename: String,
     /// Optional PXE bootfile served by the virtual TFTP server on the NIC wire.
     pub pxe_bootfile: Vec<u8>,
     /// Attach a CXL 2.0/3.0 Type-3 Memory Expander behind `00:01.1`.
@@ -294,6 +298,8 @@ impl Default for VeniceConfig {
             gpio_default_high: false,
             espi_io_ranges: Vec::new(),
             enable_nic: true,
+            nic_link: LinkMode::Speed1000Full,
+            pxe_filename: "boot.efi".into(),
             pxe_bootfile: b"FEMU-VENICE-PXE-BOOTFILE".to_vec(),
             enable_cxl: true,
             cxl_capacity: 4 * 1024 * 1024 * 1024,
@@ -1108,11 +1114,11 @@ impl Venice {
         let (nic, pxe_wire) = if config.enable_nic {
             let nic_cfg = IntelGbEConfig::new(MacFamily::Discrete82574L)
                 .with_mac([0x00, 0x16, 0x3e, 0x52, 0x54, 0x01])
-                .with_link(LinkMode::Speed1000Full)
+                .with_link(config.nic_link)
                 .with_bar0_base(0xf020_0000)
                 .with_interrupt_line(11);
             let wire = Rc::new(RefCell::new(PxeWire::new(PxeConfig::new(
-                "boot.efi",
+                config.pxe_filename.clone(),
                 config.pxe_bootfile.clone(),
             ))));
             let nic = IntelGbE::new(nic_cfg, Box::new(SharedPxeWire(Rc::clone(&wire))))
@@ -1959,7 +1965,7 @@ impl Chipset for Venice {
         }
         self.io
             .lookup(u64::from(port))
-            .map(|(dev, off, _label)| Hit::new(dev, off, "io"))
+            .map(|(dev, off, label)| Hit::new(dev, off, label.to_owned()))
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {

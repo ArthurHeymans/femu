@@ -2,7 +2,7 @@
 
 use femu_bus::Clock;
 use femu_intel::gm965::Gm965Ich8;
-use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
+use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily};
 use femu_pc::tpm::TpmTis;
 use femu_pci::{Bdf, Identity};
 
@@ -52,7 +52,12 @@ const IDENTITY: BoardIdentity<'static> = BoardIdentity {
     ],
 };
 
-pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -> Gm965Ich8 {
+pub fn chipset(
+    flash: Vec<u8>,
+    clock: Clock,
+    console: Box<dyn std::io::Write>,
+    nic_link: LinkMode,
+) -> Gm965Ich8 {
     let mut chipset = Gm965Ich8::new(
         flash,
         intel(0x2a00, 0x0c, 0x06_00_00, 0x00), // GM965 host bridge
@@ -71,6 +76,7 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
     let gbe = IntelGbE::new(
         IntelGbEConfig::new(MacFamily::Ich8)
             .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x61])
+            .with_link(nic_link)
             .with_bar0_base(0)
             .with_bar1_base(0),
         Box::new(LoopbackWire::new()),

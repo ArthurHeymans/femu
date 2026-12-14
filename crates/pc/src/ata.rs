@@ -59,6 +59,10 @@ impl AtaDrive {
         (self.data.len() / SECTOR_SIZE) as u64
     }
 
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     fn cylinders(&self) -> u16 {
         let cyls = self.sectors() / (u64::from(self.heads) * u64::from(self.sectors_per_track));
         cyls.clamp(1, 16_383) as u16
@@ -213,6 +217,10 @@ impl AtaChannel {
 
     pub fn has_drive(&self, slot: usize) -> bool {
         self.drives.get(slot).is_some_and(Option::is_some)
+    }
+
+    pub fn drive(&self, slot: usize) -> Option<&AtaDrive> {
+        self.drives.get(slot)?.as_ref()
     }
 
     fn selected_index(&self) -> usize {

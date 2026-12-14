@@ -17,6 +17,7 @@ use femu_pc::pit::Pit;
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, ConfigAddress, Function, Header, Identity, PciDma, PciEndpoint, Route,
 };
+use femu_spi::intel::{IntelSpiConfig, IntelSpiController};
 use tock_registers::register_bitfields;
 
 use crate::ehci::Ehci;
@@ -112,25 +113,28 @@ impl IchGeneration {
 pub enum IchSpi {
     Ich7(Box<Ich7Spi>),
     Ich8(Box<Ich8Spi>),
-    /// The ICH9 and later layout is the ICH8 one, moved to RCBA+0x3800.
-    Pch(Box<Ich8Spi>),
+    /// PCH6 (Cougar Point / ICH9-compatible layout at RCBA+0x3800) backed by `femu-spi`.
+    Pch(Box<IntelSpiController>),
 }
 
 impl IchSpi {
     /// The SPI host controller's offset in RCBA on ICH9 and later.
     pub const PCH_RCBA_OFFSET: u64 = 0x3800;
+    /// PCH SPIBAR window length (`0x000..0x200`).
+    pub const PCH_LEN: u64 = 0x200;
 
     pub fn rcba_window(&self) -> (u64, u64) {
         match self {
             Self::Ich7(_) => (Ich7Spi::RCBA_OFFSET, Ich7Spi::LEN),
             Self::Ich8(_) => (Ich8Spi::RCBA_OFFSET, Ich8Spi::LEN),
-            Self::Pch(_) => (Self::PCH_RCBA_OFFSET, Ich8Spi::LEN),
+            Self::Pch(_) => (Self::PCH_RCBA_OFFSET, Self::PCH_LEN),
         }
     }
     pub fn reset_registers(&mut self) {
         match self {
             Self::Ich7(spi) => spi.reset_registers(),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.reset_registers(),
+            Self::Ich8(spi) => spi.reset_registers(),
+            Self::Pch(spi) => spi.reset_registers(),
         }
     }
 }
@@ -139,21 +143,24 @@ impl Device for IchSpi {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         match self {
             Self::Ich7(spi) => spi.read(offset, width),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.read(offset, width),
+            Self::Ich8(spi) => spi.read(offset, width),
+            Self::Pch(spi) => spi.read(offset, width),
         }
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         match self {
             Self::Ich7(spi) => spi.write(offset, width, value),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.write(offset, width, value),
+            Self::Ich8(spi) => spi.write(offset, width, value),
+            Self::Pch(spi) => spi.write(offset, width, value),
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
         match self {
             Self::Ich7(spi) => spi.name(offset),
-            Self::Ich8(spi) | Self::Pch(spi) => spi.name(offset),
+            Self::Ich8(spi) => spi.name(offset),
+            Self::Pch(spi) => spi.name(offset),
         }
     }
 }
@@ -482,6 +489,8 @@ pub struct IchSouthbridge {
     dma_bus: DmaBus,
     /// Devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`), keyed by `(dev, func)`.
     pci_bridge_children: BTreeMap<(u8, u8), Function>,
+    /// Rich [`PciEndpoint`] devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`).
+    pub pci_bridge_endpoints: BTreeMap<(u8, u8), Box<dyn PciEndpoint>>,
     pub absent: Absent,
     pub ram: Ram,
     /// Legacy VGA video memory (A0000h..C0000h) when not claimed by SMRAM.
@@ -533,7 +542,15 @@ impl IchSouthbridge {
         let spi = match generation {
             IchGeneration::Ich7 => IchSpi::Ich7(Box::new(Ich7Spi::new(flash.clone()))),
             IchGeneration::Ich8 => IchSpi::Ich8(Box::new(Ich8Spi::new(flash.clone()))),
-            IchGeneration::Pch6 => IchSpi::Pch(Box::new(Ich8Spi::new(flash.clone()))),
+            IchGeneration::Pch6 => {
+                let mut cfg = IntelSpiConfig::ich9();
+                cfg.cycle_delay_ns = 0;
+                IchSpi::Pch(Box::new(IntelSpiController::new(
+                    cfg,
+                    flash.nor().clone(),
+                    clock.clone(),
+                )))
+            }
         };
         let mut sb = Self {
             generation,
@@ -561,6 +578,7 @@ impl IchSouthbridge {
             endpoint_irqs: BTreeMap::new(),
             dma_bus: DmaBus::default(),
             pci_bridge_children: BTreeMap::new(),
+            pci_bridge_endpoints: BTreeMap::new(),
             absent: Absent,
             ram: Ram::new(0),
             vram: Ram::new(0x2_0000),
@@ -661,6 +679,19 @@ impl IchSouthbridge {
             .insert((device, function), Function::new(identity));
     }
 
+    /// Attaches a rich [`PciEndpoint`] behind the ICH PCI-to-PCI bridge (`00:1e.0`),
+    /// replacing any stub [`Function`] at `(device, function)`.
+    pub fn attach_endpoint_behind_pci_bridge(
+        &mut self,
+        device: u8,
+        function: u8,
+        endpoint: Box<dyn PciEndpoint>,
+    ) {
+        self.pci_bridge_children.remove(&(device, function));
+        self.pci_bridge_endpoints
+            .insert((device, function), endpoint);
+    }
+
     /// Decodes a PCI config access for LPC, southbridge functions, or children
     /// behind `00:1e.0`. Host bridge and PEG are handled by the northbridge first.
     pub fn config_southbridge(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
@@ -672,15 +703,23 @@ impl IchSouthbridge {
                 .map(|b| b.header.read(0x19, Width::B1) as u8)
             && sec_bus != 0
             && sec_bus == bdf.bus
-            && let Some(child) = self
+        {
+            if let Some(ep) = self
+                .pci_bridge_endpoints
+                .get_mut(&(bdf.device, bdf.function))
+            {
+                return Hit::new(ep.config_mut(), register, label);
+            }
+            if let Some(child) = self
                 .pci_bridge_children
                 .get_mut(&(bdf.device, bdf.function))
-        {
-            return if register < 0x100 {
-                Hit::new(child, register, label)
-            } else {
-                Hit::new(&mut self.absent, register, format!("{label} (extended)"))
-            };
+            {
+                return if register < 0x100 {
+                    Hit::new(child, register, label)
+                } else {
+                    Hit::new(&mut self.absent, register, format!("{label} (extended)"))
+                };
+            }
         }
         if let Some(ep) = self.pci_endpoints.get_mut(&bdf) {
             return Hit::new(ep.config_mut(), register, label);
@@ -978,7 +1017,11 @@ impl IchSouthbridge {
             Some(false) => {}
         }
         self.poll_ata_irqs();
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
             let mut dma = PciDma::new(&mut self.ram, &mut self.dma_bus, bme);
             ep.tick(&mut dma);
@@ -1115,7 +1158,11 @@ impl IchSouthbridge {
         for child in self.pci_bridge_children.values_mut() {
             child.reset();
         }
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             ep.config_mut().reset();
             if let Some(dev) = ep.bar_device() {
                 dev.reset();
@@ -1228,7 +1275,11 @@ impl IchSouthbridge {
             }
         }
 
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             if ep.config().command.get() & 2 == 0 {
                 continue;
             }
@@ -1367,7 +1418,11 @@ impl IchSouthbridge {
             _ => {}
         }
 
-        for ep in self.pci_endpoints.values_mut() {
+        for ep in self
+            .pci_endpoints
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
+        {
             if ep.config().command.get() & 1 == 0 {
                 continue;
             }

@@ -13,6 +13,7 @@ femu-bus = { workspace = true }
 femu-derive = { workspace = true }
 femu-i2c = { workspace = true }
 femu-net = { workspace = true }
+femu-nvme = { workspace = true }
 femu-pc = { workspace = true }
 femu-pci = { workspace = true }
 femu-smbus = { workspace = true }

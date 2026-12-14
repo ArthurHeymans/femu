@@ -114,9 +114,12 @@ impl AmdSpi100State {
         regs[0x02] = 0x80;
         // SPEED_CFG: default 33.33 MHz
         regs[0x22] = 0x11;
-        // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing (SPIx50 bit 0).
+        // On >16 MiB flash parts, PSP enables 32-bit SPI ROM addressing (SPIx50 bit 0)
+        // and maps ROM3 at 0xfd_0000_0000 (SPIx60/SPIx64).
         if flash.len() > 16 * 1024 * 1024 {
             regs[0x50] = 0x01;
+            regs[0x60..0x64].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+            regs[0x64..0x68].copy_from_slice(&0x0000_00fdu32.to_le_bytes());
         }
         // SPI_ROM_PAGE (SPIx5C): controller-side 16 MiB bank selector for ROM2.
         // Kept independent of the flash chip's WREAR/EAR register.
@@ -309,6 +312,8 @@ impl AmdSpi100State {
                 let payload_len = tx.saturating_sub(hdr);
                 if tx >= hdr && payload_len > 0 {
                     if self.config.require_wren && !self.flash.wel() {
+                        self.regs[0x02] |= 1 << 5;
+                        self.stats.illegal_accesses += 1;
                         self.violations
                             .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
                     } else if self.check_write_bounds(addr, payload_len as u32) {
@@ -327,6 +332,8 @@ impl AmdSpi100State {
                 let (addr, hdr) = self.addr_from_fifo(cmd == 0x21);
                 if tx >= hdr {
                     if self.config.require_wren && !self.flash.wel() {
+                        self.regs[0x02] |= 1 << 5;
+                        self.stats.illegal_accesses += 1;
                         self.violations
                             .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
                     } else {
@@ -352,6 +359,8 @@ impl AmdSpi100State {
                 let (addr, hdr) = self.addr_from_fifo(cmd == 0xdc);
                 if tx >= hdr {
                     if self.config.require_wren && !self.flash.wel() {
+                        self.regs[0x02] |= 1 << 5;
+                        self.stats.illegal_accesses += 1;
                         self.violations
                             .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
                     } else {
@@ -469,6 +478,41 @@ impl AmdSpi100Controller {
     /// Current `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2.
     pub fn rom_page(&self) -> u8 {
         self.state.borrow().regs[0x5c] & 0x03
+    }
+
+    /// Engages ROM Armor write lockdown (`SpiHostAccessRomEn=0`, write/erase blocked).
+    pub fn enable_rom_armor(&self, reason: &str) {
+        let mut s = self.state.borrow_mut();
+        s.config.write_protected = true;
+        s.regs[0x02] &= !0x80;
+        s.trace_events
+            .push(format!("SPI100 ROM_ARMOR enabled ({reason})"));
+    }
+
+    /// Returns the name of the first protected flash range overlapping `[addr, addr + len)`.
+    pub fn check_protected_range(&self, addr: usize, len: usize) -> Option<String> {
+        if len == 0 {
+            return None;
+        }
+        let s = self.state.borrow();
+        let flash_len = s.flash.len();
+        if flash_len == 0 {
+            return None;
+        }
+        let eff_len = len.min(flash_len);
+        let start = addr % flash_len;
+        let first_end = (start + eff_len).min(flash_len);
+        let wrap_end = (start + eff_len).saturating_sub(flash_len);
+        for (slot_name, range) in &s.config.protected_ranges {
+            let r_start = range.start as usize;
+            let r_end = range.end as usize;
+            let hit_first = start < r_end && first_end > r_start;
+            let hit_wrap = wrap_end > 0 && 0 < r_end && wrap_end > r_start;
+            if hit_first || hit_wrap {
+                return Some(slot_name.clone());
+            }
+        }
+        None
     }
 
     pub fn flash(&self) -> NorFlash {

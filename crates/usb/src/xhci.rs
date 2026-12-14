@@ -58,7 +58,7 @@ pub struct XhciConfig {
     pub context_size_64: bool,
     pub ac64: bool,
     pub hci_version: u16,
-    /// Number of scratchpad buffers requested in HCSPARAMS2 (validated in DCBAA[0] on start).
+    /// Number of scratchpad buffers requested in `HCSPARAMS2` (validated in `DCBAA[0]` on start).
     pub max_scratchpad: u16,
     /// Report `CC_SUCCESS` with non-zero residual on short TX (models controllers that trigger
     /// Linux's "Successful completion on short TX" handling).
