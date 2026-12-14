@@ -373,7 +373,8 @@ fn cpuid_epyc(
         0x8000_0026 => {
             // Extended CPU Topology (Zen 5 / Turin):
             // subleaf 0: Core level, subleaf 1: Complex/CCX, subleaf 2: CCD, subleaf 3: Socket.
-            let ccx_shift = num_cores.next_power_of_two().trailing_zeros().max(4);
+            let per_socket = (num_cores / u32::from(topology.sockets.max(1))).max(1);
+            let ccx_shift = per_socket.next_power_of_two().trailing_zeros().max(4);
             let socket_shift = ccx_shift + 4;
             match subleaf {
                 0 => regs = [0, 1, 0x0100, apic_id],
@@ -458,7 +459,7 @@ pub fn cpu_model_for_sockets(
     cores_per_socket: CoreCount,
 ) -> CpuModel {
     let per_socket = cores_per_socket.get();
-    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(4);
+    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(4) + 4;
     let rbs_per_die = match soc {
         AmdSoc::Turin => 8,
         AmdSoc::Genoa | AmdSoc::Siena => 4,
@@ -1591,7 +1592,12 @@ impl Phoenix {
         let pic = Pic::new(irq_lines);
         let ioapic = IoApic::with_8bit_id();
         let cmos = Cmos::default();
-        let uarts = FchUarts::new(console);
+        let mut console = Some(console);
+        let uarts = FchUarts::new_with(|n| match n {
+            0 => console.take().expect("one console"),
+            1 => Box::new(std::io::stderr()),
+            _ => Box::new(std::io::sink()),
+        });
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
 
         let mut pci_functions = BTreeMap::new();
@@ -1625,6 +1631,7 @@ impl Phoenix {
         // (secure device) capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
         let iommu_buses: &[u8] = match config.soc {
             AmdSoc::Phoenix => &[0x00],
+            AmdSoc::Genoa if config.sockets == SocketCount::Two => &[0x00, 0x20, 0x40, 0x60],
             AmdSoc::Siena | AmdSoc::Genoa => &[0x00, 0x40, 0x80, 0xc0],
             AmdSoc::Turin => &[0x00, 0x20, 0x40, 0x60, 0x80, 0xa0, 0xc0, 0xe0],
         };

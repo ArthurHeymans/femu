@@ -152,12 +152,14 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
     let num_cores = topology.cores.max(1) as u32;
+    let per_socket = (num_cores / u32::from(topology.sockets.max(1))).max(1);
     let apic_id = topology.apic_id;
-    let core_shift = if num_cores <= 1 {
+    let core_shift = if per_socket <= 1 {
         0
     } else {
-        num_cores.next_power_of_two().trailing_zeros()
+        per_socket.next_power_of_two().trailing_zeros()
     };
+    let socket_shift = per_socket.next_power_of_two().trailing_zeros().max(4);
 
     match leaf {
         0x1 => {
@@ -174,7 +176,7 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
             0 => regs = [0, 1, 1 << 8, apic_id], // thread shift 0
             1 => regs = [core_shift, num_cores, (2 << 8) | 1, apic_id], // core
             2 => regs = [core_shift, num_cores, (3 << 8) | 2, apic_id], // CCX/CCD
-            3 => regs = [core_shift + 1, num_cores, (4 << 8) | 3, apic_id], // socket
+            3 => regs = [socket_shift, num_cores, (4 << 8) | 3, apic_id], // socket
             _ => regs = [0, 0, subleaf & 0xff, apic_id],
         },
         0x8000_0008 => {
@@ -193,7 +195,7 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     regs
 }
 
-fn venice_msrs() -> Vec<MsrSpec> {
+fn venice_msrs(sockets: SocketCount) -> Vec<MsrSpec> {
     let mut msrs = vec![
         MsrSpec::rw(0x1b, 0x0000_0000_fee0_0900), // IA32_APIC_BASE (BSP + EN)
         MsrSpec::ro(0xfe, 0x0000_0000_0000_0508), // IA32_MTRRCAP
@@ -216,10 +218,17 @@ fn venice_msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_001a, DEFAULT_TOM), // TOP_MEM
         MsrSpec::rw(0xc001_001d, 0),           // TOP_MEM2
         MsrSpec::rw(0xc001_0020, 0),           // PATCH_LOADER
-        MsrSpec::rw(MSR_MMIO_CONF_BASE, 0x0000_0020), // MMIO_CONF_BASE (BusRange=8, disabled until SEC enables)
+        MsrSpec::rw(
+            MSR_MMIO_CONF_BASE,
+            if sockets == SocketCount::Two {
+                0x2ffc_8000_0000 | (9 << 2) | 1
+            } else {
+                0x0000_0020
+            },
+        ), // MMIO_CONF_BASE (BusRange=9 for 2P 2 segments, else BusRange=8 disabled)
         MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
-        MsrSpec::rw(0xc001_0062, 0),                  // PSTATE_CTL
-        MsrSpec::ro(0xc001_0063, 0),                  // PSTATE_STAT
+        MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
+        MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
         MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_0002), // PSTATE_0 (Family 1Ah FID=2 -> 10 MHz for fast sim delays)
         MsrSpec::rw(0xc001_0073, 0),                     // CSTATE_BASE_ADDR
         MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000), // SMM_BASE
@@ -278,7 +287,7 @@ pub fn venice_cpu_with_sockets(sockets: SocketCount, cores_per_socket: usize) ->
         vendor: CpuVendor::Amd,
         signature: SIGNATURE,
         cpuid,
-        msrs: venice_msrs(),
+        msrs: venice_msrs(sockets),
         cores,
         topology,
         tsc_mhz: 3200,
@@ -389,6 +398,8 @@ impl DataFabricIod {
         let mut regs = BTreeMap::new();
         let mut inst_regs = BTreeMap::new();
 
+        // SystemCfg (F4x180): OtherSocketPresent in bit 8.
+        regs.insert((4, 0x180), u32::from(total_sockets > 1) << 8);
         // SystemFabricIdMask1 (F4x1B4: SocketIdShift=7 in [11:8]) &
         // SystemFabricIdMask2 (F4x1B8: SocketIdMask=0x80 in [31:16]).
         regs.insert((4, 0x1b4), (7 << 8) | 6);
@@ -1056,10 +1067,10 @@ impl Venice {
             flash_mmio: FlashMmapView(nor_flash),
             ipmi_kcs: IpmiKcs::with_product_id(0x2700, KcsUnknownPolicy::RejectInvalid),
             pci_cfg_addr: ConfigAddress::default(),
-            mmconf_base: 0,
-            mmconf_bus_bits: 0,
-            mmconf_len: 0,
-            mmconf_enabled: false,
+            mmconf_base: if sockets > 1 { 0x2ffc_8000_0000 } else { 0 },
+            mmconf_bus_bits: if sockets > 1 { 9 } else { 0 },
+            mmconf_len: if sockets > 1 { 1u64 << (9 + 20) } else { 0 },
+            mmconf_enabled: sockets > 1,
             boot_log,
             trace_events,
         }

@@ -1545,7 +1545,13 @@ impl Sp3 {
         let cmos = Cmos::default();
         // AST2500 SUART1 (COM1 at 0x3f8) is the primary S8030 serial console!
         let com1 = Uart::new(console).with_interrupt(isa_irqs[4].clone());
-        let uarts = FchUarts::new(Box::new(std::io::sink()));
+        let uarts = FchUarts::new_with(|n| {
+            if n <= 1 {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::sink())
+            }
+        });
 
         let mut pci_functions = BTreeMap::new();
         let mut add_fn = |bdf: Bdf, id: Identity| {

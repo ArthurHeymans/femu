@@ -33,14 +33,17 @@ pub struct FchUarts {
 
 impl FchUarts {
     pub fn new(console: Box<dyn Write>) -> Self {
-        let interrupts: [Line; 4] = std::array::from_fn(|_| Line::new());
         let mut console = Some(console);
+        Self::new_with(|n| match n {
+            0 => console.take().expect("one console"),
+            _ => Box::new(std::io::sink()),
+        })
+    }
+
+    pub fn new_with(mut output_for: impl FnMut(usize) -> Box<dyn Write>) -> Self {
+        let interrupts: [Line; 4] = std::array::from_fn(|_| Line::new());
         let uarts = std::array::from_fn(|n| {
-            let output = match n {
-                0 => console.take().expect("one console"),
-                _ => Box::new(std::io::sink()),
-            };
-            Uart::new(output)
+            Uart::new(output_for(n))
                 .with_register_shift(2)
                 // CPR and UCV aren't recovered: zero is "not implemented", and
                 // software probes the 16550A instead.
