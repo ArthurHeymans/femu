@@ -12,6 +12,7 @@ pub mod fch;
 pub mod gpio;
 pub mod iommu;
 pub mod phoenix;
+pub mod promontory;
 pub mod psp_boot;
 pub mod smn;
 pub mod sp3;
