@@ -15,6 +15,7 @@ use femu_pc::nvme::{self, Nvme};
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
+use femu_pci::cxl::{CxlType3, CxlType3State};
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
     PcieFunction,
@@ -1577,6 +1578,10 @@ pub struct Phoenix {
     nic_bridge: Bdf,
     /// Optional PCIe NIC endpoint behind `nic_bridge` (e.g. Intel I210 / 82574L).
     pub nic: Option<Box<dyn femu_pci::PciEndpoint>>,
+    /// PCIe GPP Root Port BDF that hosts an optional CXL Type-3 expander (`00:02.2`).
+    cxl_bridge: Bdf,
+    /// Optional CXL 2.0/3.0 Type-3 Memory Expander behind `cxl_bridge`.
+    cxl: Option<CxlType3>,
     /// DMA bus used by PCIe endpoints (e.g. NIC).
     dma_bus: femu_bus::DmaBus,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
@@ -2159,6 +2164,8 @@ impl Phoenix {
             nvme: None,
             nic_bridge,
             nic: None,
+            cxl_bridge: Bdf::new(0, 0x02, 2),
+            cxl: None,
             dma_bus: femu_bus::DmaBus::default(),
             igpu,
             pcie_slots: Vec::new(),
@@ -2216,6 +2223,28 @@ impl Phoenix {
         self.nic = Some(nic);
     }
 
+    /// Attaches a CXL 2.0/3.0 Type-3 Memory Expander behind `cxl_bridge` (`00:02.2`),
+    /// exposing PCIe DVSEC, Component/HDM BAR0, Device/Mailbox BAR2, and sparse
+    /// page-backed CXL.mem storage for committed HDM decoders.
+    pub fn attach_cxl(&mut self, capacity: u64) {
+        let rp = self
+            .pci_functions
+            .entry(self.cxl_bridge)
+            .or_insert_with(|| {
+                let mut func = PcieFunction::new(amd(0x14ed, 0x00, 0x06_04_00, 0x01));
+                func.header.configure_type1_bridge();
+                func
+            });
+        // Gen5 x16 active link + slot presence detect.
+        rp.configure_pcie_root_port(0x58, 0x0010_0105, 0x2105, 0x0040);
+        self.cxl = Some(CxlType3::new(capacity));
+    }
+
+    /// Returns the attached CXL Type-3 expander state, if present.
+    pub fn cxl_state(&self) -> Option<&Rc<RefCell<CxlType3State>>> {
+        self.cxl.as_ref().map(|slot| &slot.state)
+    }
+
     fn bridge_sec_bus(&mut self, bridge: Bdf) -> Option<u8> {
         let rp = self.pci_functions.get_mut(&bridge)?;
         let sec = rp.read(0x19, Width::B1) as u8;
@@ -2224,6 +2253,10 @@ impl Phoenix {
 
     fn nic_bus(&mut self) -> Option<u8> {
         self.bridge_sec_bus(self.nic_bridge)
+    }
+
+    fn cxl_bus(&mut self) -> Option<u8> {
+        self.bridge_sec_bus(self.cxl_bridge)
     }
 
     /// The board's eSPI slave supports open-drain ALERT# signaling.
@@ -2495,6 +2528,7 @@ impl Phoenix {
                 && (bdf.bus & 0x1f) == 0
                 && self.nvme_bus() != Some(bdf.bus)
                 && self.nic_bus() != Some(bdf.bus)
+                && self.cxl_bus() != Some(bdf.bus)
                 && self.internal_bus_a() != Some(bdf.bus));
         if is_root_host_bridge {
             let rb = match soc {
@@ -2567,6 +2601,12 @@ impl Phoenix {
                     .nic
                     .as_mut()
                     .map(|nic| Hit::new(nic.config_mut(), offset, "nic_pci"));
+            }
+            if bdf.function == 0 && self.cxl_bus() == Some(bdf.bus) && self.cxl.is_some() {
+                return self
+                    .cxl
+                    .as_mut()
+                    .map(|cxl| Hit::new(&mut cxl.pci, offset, "cxl_pci"));
             }
             if bdf.function == 0 {
                 // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
@@ -2903,6 +2943,10 @@ impl Chipset for Phoenix {
                 .and_then(|n| n.bar_device())
                 .map(|dev| Hit::new(dev, addr - base, "nic"));
         }
+        // CXL Type-3 BAR0 (Component/HDM), BAR2 (Device/Mailbox), and committed HPA memory
+        if self.cxl.as_ref().is_some_and(|cxl| cxl.decodes(addr)) {
+            return self.cxl.as_mut().and_then(|cxl| cxl.memory(addr));
+        }
         // Internal Phoenix xHCI0 controller BAR0 MMIO (64 KiB)
         if let Some(bar0) = self.xhci_bar0()
             && addr >= bar0
@@ -3003,6 +3047,12 @@ impl Chipset for Phoenix {
                 let len = slice.len().min(buf.len());
                 buf[..len].copy_from_slice(&slice[..len]);
                 return len;
+            }
+        }
+        if let Some(ref cxl) = self.cxl {
+            let n = cxl.peek(addr, buf);
+            if n > 0 {
+                return n;
             }
         }
         0

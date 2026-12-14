@@ -20,7 +20,8 @@ use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec, ResetKind};
 use femu_pci::cxl::{
-    CXL_COMPONENT_LEN, CXL_DEVICE_LEN, CxlComponentMmio, CxlDeviceMmio, CxlType3Pci, CxlType3State,
+    CXL_COMPONENT_LEN, CXL_DEVICE_LEN, CxlComponentMmio, CxlDeviceMmio, CxlMemoryMmio, CxlType3Pci,
+    CxlType3State,
 };
 use femu_pci::{Bdf, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PciEndpoint};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
@@ -799,6 +800,7 @@ pub struct Venice {
     cxl_pci: Option<CxlType3Pci>,
     cxl_comp_mmio: CxlComponentMmio,
     cxl_dev_mmio: CxlDeviceMmio,
+    cxl_mem_mmio: CxlMemoryMmio,
     /// FCH peripherals.
     pub io: AddressMap,
     pic: Pic,
@@ -957,6 +959,9 @@ impl Venice {
         let cxl_dev_mmio = CxlDeviceMmio {
             state: Rc::clone(&cxl_state),
         };
+        let cxl_mem_mmio = CxlMemoryMmio {
+            state: Rc::clone(&cxl_state),
+        };
 
         // Legacy I/O address map (AST2700 SIO, COM1/COM2, POST 0x80, PMIO, PCI_INTR, PM_TMR).
         let mut io = AddressMap::new();
@@ -1054,6 +1059,7 @@ impl Venice {
             cxl_pci,
             cxl_comp_mmio,
             cxl_dev_mmio,
+            cxl_mem_mmio,
             io,
             pic,
             pit,
@@ -1319,7 +1325,7 @@ impl Chipset for Venice {
             }
         }
 
-        // 4. CXL Type-3 BAR0 (Component/HDM) & BAR2 (Device/Mailbox)
+        // 4. CXL Type-3 BAR0 (Component/HDM), BAR2 (Device/Mailbox), and committed HPA memory
         if let Some(ref cxl_pci) = self.cxl_pci {
             if let Some(bar0) = cxl_pci.bar0()
                 && addr >= bar0
@@ -1332,6 +1338,9 @@ impl Chipset for Venice {
                 && addr < bar2 + CXL_DEVICE_LEN
             {
                 return Some(Hit::new(&mut self.cxl_dev_mmio, addr - bar2, "cxl_dev"));
+            }
+            if let Some(dpa) = self.cxl_state.borrow().resolve_hpa(addr) {
+                return Some(Hit::new(&mut self.cxl_mem_mmio, dpa, "cxl_mem").quiet());
             }
         }
 
@@ -1528,6 +1537,11 @@ impl Chipset for Venice {
                 self.flash.read_raw(start as u32, &mut buf[..avail]);
                 return avail;
             }
+        }
+        if self.cxl_pci.is_some()
+            && let Some(dpa) = self.cxl_state.borrow().resolve_hpa(addr)
+        {
+            return self.cxl_state.borrow().read_mem(dpa, buf);
         }
         0
     }

@@ -79,6 +79,7 @@ options:
   --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0, approx LockSpi)
   --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030)
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
+  --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6 boards
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -142,6 +143,8 @@ struct Options {
     spi_protect: Vec<(String, std::ops::Range<u32>)>,
     /// Optional structured SMU/MPIO/PSP/CXL/PXE mailbox log output (`--mailbox-log <file>`).
     mailbox_log: Option<PathBuf>,
+    /// Attach a 4 GiB CXL 2.0/3.0 Type-3 Memory Expander on AMD SP5/SP6 boards.
+    cxl: bool,
 }
 
 fn parse_nic(arg: &str, ulp: bool) -> Result<(MacFamily, Option<u16>), String> {
@@ -258,6 +261,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut boot_slot = None;
     let mut spi_protect = Vec::new();
     let mut mailbox_log = None;
+    let mut cxl = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -377,6 +381,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 spi_protect.push((format!("range{idx}"), start..start.saturating_add(len)));
             }
             "--mailbox-log" => mailbox_log = Some(PathBuf::from(value()?)),
+            "--cxl" => cxl = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -414,6 +419,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     ) && spi_lock
     {
         return Err("option --spi-lock is only supported on AMD server boards".into());
+    }
+    if !matches!(
+        board,
+        Board::S8040 | Board::S4056Genoa | Board::S4056Turin | Board::Md25Cg0
+    ) && cxl
+    {
+        return Err("option --cxl is only supported on AMD SP5/SP6/SP7 server boards".into());
     }
     if !matches!(board, Board::Mj11 | Board::S8030Rome | Board::S8030Milan)
         && !spi_protect.is_empty()
@@ -472,6 +484,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         boot_slot,
         spi_protect,
         mailbox_log,
+        cxl,
     })
 }
 
@@ -771,6 +784,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         };
                         chipset.attach_nic(Box::new(IntelGbE::new(cfg, wire)));
                     }
+                    if options.cxl {
+                        chipset.attach_cxl(4 * 1024 * 1024 * 1024);
+                    }
                     Ok((
                         chipset,
                         femu_amd::phoenix::cpu_model_for(soc_kind, phoenix_cores),
@@ -792,6 +808,19 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     let xhci_violations = machine.system.chipset.xhci.take_violations();
                     for v in &xhci_violations {
                         eprintln!("xhci violation: {v}");
+                    }
+                    if let Some(cxl) = machine.system.chipset.cxl_state() {
+                        let cxl = cxl.borrow();
+                        eprintln!(
+                            "cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+                            cxl.dvsec_ctrl,
+                            cxl.decoders[0].base,
+                            cxl.decoders[0].size,
+                            cxl.decoders[0].committed(),
+                            cxl.decoders[1].base,
+                            cxl.decoders[1].size,
+                            cxl.decoders[1].committed(),
+                        );
                     }
                 },
             )
