@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod am4;
 pub mod apob;
 pub mod apob_v2;
 pub mod bmc;

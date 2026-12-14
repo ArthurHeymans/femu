@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use femu_amd::psp_boot::PspBootSlot;
+use femu_amd::psp_boot::{Am4Cpu, PspBootSlot};
 use femu_net::{LinkMode, MacFamily, MeMode, UlpBoot};
 
 use crate::{report, runner};
@@ -16,7 +16,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin>
+  --machine <x60|x61|x220|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
@@ -106,6 +106,7 @@ pub enum Board {
     S8040,
     S4056Genoa,
     S4056Turin,
+    B450(Am4Cpu),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -407,6 +408,36 @@ impl Board {
                 usb_host: true,
                 sd_slot: false,
             },
+            Self::B450(cpu) => BoardCaps {
+                name: match cpu {
+                    Am4Cpu::Summit => "b450-summit",
+                    Am4Cpu::Pinnacle => "b450-pinnacle",
+                    Am4Cpu::Raven => "b450-raven",
+                    Am4Cpu::Picasso => "b450-picasso",
+                    Am4Cpu::Matisse => "b450-matisse",
+                    Am4Cpu::Renoir => "b450-renoir",
+                    Am4Cpu::Vermeer => "b450-vermeer",
+                    Am4Cpu::Cezanne => "b450-cezanne",
+                },
+                max_cores: 8,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: false,
+                custom_nic: false,
+                i40e_nic: false,
+                integrated_nic: false,
+                pxe: false,
+                boot_slot: false,
+                spi_lock: true,
+                spi_protect: true,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+                usb_host: false,
+                sd_slot: false,
+            },
         }
     }
 }
@@ -673,9 +704,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     "s8040" => Board::S8040,
                     "s4056-genoa" => Board::S4056Genoa,
                     "s4056-turin" => Board::S4056Turin,
+                    "b450-summit" => Board::B450(Am4Cpu::Summit),
+                    "b450-pinnacle" => Board::B450(Am4Cpu::Pinnacle),
+                    "b450-raven" => Board::B450(Am4Cpu::Raven),
+                    "b450-picasso" => Board::B450(Am4Cpu::Picasso),
+                    "b450-matisse" => Board::B450(Am4Cpu::Matisse),
+                    "b450-renoir" => Board::B450(Am4Cpu::Renoir),
+                    "b450-vermeer" => Board::B450(Am4Cpu::Vermeer),
+                    "b450-cezanne" => Board::B450(Am4Cpu::Cezanne),
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, or s4056-turin)"
+                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, s4056-turin, or b450-<summit|pinnacle|raven|picasso|matisse|renoir|vermeer|cezanne>)"
                         ));
                     }
                 };

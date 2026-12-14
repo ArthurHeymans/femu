@@ -220,6 +220,7 @@ reboot!(femu_amd::phoenix::Phoenix, xhci);
 reboot!(femu_amd::zeppelin::Zeppelin);
 reboot!(femu_amd::sp3::Sp3);
 reboot!(femu_amd::venice::Venice, xhci);
+reboot!(femu_amd::am4::Am4);
 
 pub(super) fn rebooting<C: Reboot>(
     options: &Options,

@@ -1,6 +1,7 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 #![forbid(unsafe_code)]
 
+mod b450;
 mod cli;
 mod dual;
 mod fw16;
@@ -938,6 +939,59 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     }
                     for v in cs.xhci.take_violations() {
                         eprintln!("venice xhci violation: {v}");
+                    }
+                },
+            )
+        }
+        Board::B450(cpu) => {
+            let b450_cores = CoreCount::new(options.cores).expect("validated by cli");
+            let b450_opts = b450::B450Options {
+                cpu,
+                cores: b450_cores,
+                spi_locked: options.spi_lock,
+                spi_protected_ranges: options.spi_protect.clone(),
+            };
+            runner::rebooting(
+                options,
+                flash,
+                trace,
+                |current_flash, clock| {
+                    let chipset = b450::chipset(
+                        current_flash,
+                        clock.clone(),
+                        options.console.writer(),
+                        &b450_opts,
+                    )?;
+                    Ok((chipset, femu_amd::am4::am4_cpu(cpu, b450_cores)))
+                },
+                |machine| {
+                    let cs = &mut machine.system.chipset;
+                    let spi_stats = cs.spi.stats();
+                    eprintln!(
+                        "b450 spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, locked={})",
+                        spi_stats.commands,
+                        spi_stats.reads,
+                        spi_stats.programs,
+                        spi_stats.erases_4k,
+                        spi_stats.erases_64k,
+                        spi_stats.illegal_accesses,
+                        cs.spi.is_write_protected(),
+                    );
+                    eprintln!(
+                        "b450 promontory: fw_loaded={} uploaded_dwords={}",
+                        cs.pt_xhci.fw_loaded(),
+                        cs.pt_xhci.uploaded_dwords(),
+                    );
+                    if let Some(ref nvme) = cs.nvme {
+                        eprintln!(
+                            "b450 nvme: {} reads, {} writes ({} dma violations)",
+                            nvme.reads,
+                            nvme.writes,
+                            nvme.dma_violations().len()
+                        );
+                    }
+                    for v in cs.gpio.take_violations() {
+                        eprintln!("b450 gpio violation: {v}");
                     }
                 },
             )
