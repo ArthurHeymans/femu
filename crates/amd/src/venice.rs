@@ -924,7 +924,8 @@ impl Venice {
             for d in 0..dies_per_socket {
                 let idx = usize::from(s) * usize::from(dies_per_socket) + usize::from(d);
                 let mut smn_val = VeniceSmn::new(idx, nor_flash.clone());
-                smn_val.cores_per_ccd = cores_per_socket as u32;
+                // Only IOD0 carries CCDs in the synthetic APOB; IOD1 must not alias IOD0's cores.
+                smn_val.cores_per_ccd = if d == 0 { cores_per_socket as u32 } else { 0 };
                 let smn = Rc::new(RefCell::new(smn_val));
                 let df = DataFabricIod::new(s, d, sockets, dies_per_socket, DEFAULT_TOM);
                 let base_cpu = usize::from(s) * cores_per_socket;
@@ -934,7 +935,8 @@ impl Venice {
                     let bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));
                     let seg_bus = PciSegBus::new(u16::from(s), bus);
                     let smn_base = VENICE_IOMMU_SMN_BASE + u32::from(rb) * 0x10_0000;
-                    let fabric_id = (u16::from(s) << 7) | (u16::from(d) << 6) | u16::from(0x26 + rb);
+                    let fabric_id =
+                        (u16::from(s) << 7) | (u16::from(d) << 6) | u16::from(0x26 + rb);
                     fabric.add_root_bridge_routed(
                         seg_bus,
                         fabric_id,

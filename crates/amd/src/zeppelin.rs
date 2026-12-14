@@ -509,6 +509,7 @@ pub struct ZpSmn {
     dxio_engine_heap: Vec<u8>,
     pending_dxio: Option<PendingDxioDma>,
     pending_nbio_ioapic_id: Option<u32>,
+    cores: usize,
     thread_enable: u32,
     pending_released_cores: u32,
     usb_warm_poll: u32,
@@ -541,6 +542,7 @@ impl ZpSmn {
             dxio_engine_heap: Vec::new(),
             pending_dxio: None,
             pending_nbio_ioapic_id: None,
+            cores,
             thread_enable: 1,
             pending_released_cores: 0,
             usb_warm_poll: 0,
@@ -780,7 +782,9 @@ impl ZpSmn {
             }
             SMU_V9_RESP => self.smu_resp = value,
             SMU_THREAD_ENABLE => {
-                let low16 = value & 0xffff;
+                let present_mask =
+                    1u64.wrapping_shl(self.cores.min(16) as u32).wrapping_sub(1) as u32;
+                let low16 = value & 0xffff & present_mask;
                 let newly_enabled = low16 & !(self.thread_enable & 0xffff);
                 self.thread_enable =
                     (self.thread_enable & !0xffff) | (self.thread_enable & 0xffff) | low16;
@@ -860,6 +864,13 @@ impl SmnNode for ZpSmn {
 
     fn nbio_ioapic_bar(&self, _rb: u8) -> Option<u64> {
         self.ioapic_bar_base()
+    }
+
+    fn nbio_ioapic_id(&self, _rb: u8) -> Option<u32> {
+        self.regs
+            .get(&NBIO_IOAPIC_ID_REG)
+            .copied()
+            .filter(|&v| v != 0)
     }
 
     fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
@@ -2522,6 +2533,7 @@ impl Chipset for Zeppelin {
         self.process_dxio_dma();
         self.process_psp_cmd();
         self.iommu.process_commands(&mut self.ram);
+        self.peer_fabric.tick_iommus(&mut self.ram);
         let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
         if let Some(nvme) = &mut self.nvme
             && nvme.has_pending()
@@ -2586,7 +2598,7 @@ impl Chipset for Zeppelin {
             .nbio_ioapic
             .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
             .is_some();
-        fch || nbio || self.pic.pending()
+        fch || nbio || self.peer_fabric.interrupt_pending(&mut self.ram) || self.pic.pending()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2616,7 +2628,10 @@ impl Chipset for Zeppelin {
                 .nbio_ioapic
                 .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
                 .unwrap(),
-            (None, None) => self.pic.acknowledge(),
+            (None, None) => self
+                .peer_fabric
+                .acknowledge_interrupt(&mut self.ram)
+                .unwrap_or_else(|| self.pic.acknowledge()),
         }
     }
 
@@ -2627,6 +2642,7 @@ impl Chipset for Zeppelin {
             .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
         self.nbio_ioapic
             .eoi_with(vector, |rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
+        self.peer_fabric.eoi(vector, &mut self.ram);
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {

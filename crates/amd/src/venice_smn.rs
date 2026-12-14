@@ -517,10 +517,15 @@ impl crate::fabric::SmnNode for VeniceSmn {
     }
 
     fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
-        let per_ccd = self.cores_per_ccd.max(1);
+        if self.cores_per_ccd == 0 {
+            self.pending_ap_launches.clear();
+            return;
+        }
+        let per_ccd = self.cores_per_ccd;
         for (ccd, thread_bit) in self.pending_ap_launches.drain(..) {
-            let local = ccd.saturating_mul(per_ccd).saturating_add(thread_bit) as usize;
-            out.push(base_cpu.saturating_add(local));
+            if ccd == 0 && thread_bit < per_ccd {
+                out.push(base_cpu.saturating_add(thread_bit as usize));
+            }
         }
     }
 }

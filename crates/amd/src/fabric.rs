@@ -863,6 +863,15 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         }
     }
 
+    /// Processes queued IOMMU command-buffer entries on every root bridge in this fabric.
+    pub fn tick_iommus(&mut self, ram: &mut Ram) {
+        for slot in self.rbs.values_mut() {
+            if let Some(iommu) = slot.iommu.as_mut() {
+                iommu.iommu.process_commands(ram);
+            }
+        }
+    }
+
     /// Returns true if any NBIO IOAPIC across any socket/die has a pending interrupt.
     pub fn interrupt_pending(&self, ram: &mut Ram) -> bool {
         self.rbs.values().any(|slot| {

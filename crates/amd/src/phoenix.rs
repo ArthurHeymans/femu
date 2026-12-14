@@ -696,7 +696,7 @@ impl Df4Node {
                 df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
             }
         }
-        let core_mask = (1u32 << cores) - 1;
+        let core_mask = 1u64.wrapping_shl(cores.min(32) as u32).wrapping_sub(1) as u32;
         df_ref[1].write(0x104, Width::B4, 0x0000_0001);
         df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
         df_ref[7].write(0x104, Width::B4, 0x8000_0001);
@@ -3018,9 +3018,21 @@ impl Chipset for Phoenix {
             }
         }
         self.process_psp_cmd();
+        for node in &self.peer_fabric.nodes {
+            if let Some((cmd, _buf)) = node.smn.borrow().pending_psp_cmd {
+                // Only Socket 0 master PSP owns SPI/ROM-Armor; peer PSP rejects SPI writes.
+                let status: u16 = if matches!(cmd, 0x16 | 0x50..=0x53) {
+                    1
+                } else {
+                    0
+                };
+                node.smn.borrow_mut().complete_psp_cmd(status);
+            }
+        }
         for iommu in self.iommus.values_mut() {
             iommu.process_commands(&mut self.ram);
         }
+        self.peer_fabric.tick_iommus(&mut self.ram);
         if let Some(nvme_bus) = self.nvme_bus()
             && let Some(nvme) = &mut self.nvme
             && nvme.has_pending()

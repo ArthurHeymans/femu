@@ -399,6 +399,7 @@ pub struct Sp3Smn {
     dxio_ret_after_conf: bool,
     dxio_sm_state: u32,
     pending_nbio_ioapic_id: Option<u32>,
+    cores: usize,
     thread_enable: u32,
     pending_released_cores: u32,
     trace_events: Vec<String>,
@@ -441,6 +442,7 @@ impl Sp3Smn {
             dxio_ret_after_conf: false,
             dxio_sm_state: 0x0d, // DONE
             pending_nbio_ioapic_id: None,
+            cores,
             thread_enable: 1,
             pending_released_cores: 0,
             trace_events: Vec::new(),
@@ -688,12 +690,15 @@ impl Sp3Smn {
             }
             SMU_V11_RESP => self.smu_resp = value,
             0x3008_1018 => {
-                let newly_enabled = value & !self.thread_enable;
-                self.thread_enable |= value;
+                let present_mask =
+                    1u64.wrapping_shl(self.cores.min(32) as u32).wrapping_sub(1) as u32;
+                let enabled = value & present_mask;
+                let newly_enabled = enabled & !self.thread_enable;
+                self.thread_enable |= enabled;
                 if newly_enabled != 0 {
                     self.pending_released_cores |= newly_enabled;
                     self.trace_events.push(format!(
-                        "SMN THREAD_ENABLE <= {value:#x} (released={newly_enabled:#x})"
+                        "SMN THREAD_ENABLE <= {enabled:#x} (released={newly_enabled:#x})"
                     ));
                 }
             }
@@ -2160,6 +2165,7 @@ impl Chipset for Sp3 {
         self.hpet.tick(&mut self.ioapic);
         self.spi.tick();
         self.process_psp_cmd();
+        self.fabric.tick_iommus(&mut self.ram);
 
         for node_idx in 0..self.fabric.nodes.len() {
             if let Some(id) = self.fabric.nodes[node_idx]
