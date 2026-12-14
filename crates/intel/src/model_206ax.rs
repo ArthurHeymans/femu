@@ -176,6 +176,7 @@ pub fn i5_2540m() -> CpuModel {
         cpuid,
         msrs: msrs(),
         cores: 4,
+        topology: Vec::new(),
         tsc_mhz: 2600,
         smm_format: femu_pc::SmmFormat::Intel,
     }
@@ -187,10 +188,7 @@ mod tests {
 
     #[test]
     fn cpuid_clamps_leaves_and_keeps_subleaves() {
-        let topo = CpuTopology {
-            apic_id: 0,
-            cores: 4,
-        };
+        let topo = CpuTopology::flat(0, 4);
         assert_eq!(cpuid(1, 7, topo)[0], SIGNATURE);
         assert_eq!(cpuid(4, 3, topo)[0], 0x1c03_c163);
         assert_eq!(cpuid(0xb, 1, topo)[1], 4);

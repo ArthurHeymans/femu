@@ -163,7 +163,7 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         Sp3Gen::Milan => MILAN_SIGNATURE,
     };
     let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let apic_id = topology.apic_id;
     match leaf {
         0x0 => [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
         0x1 => [
@@ -320,6 +320,7 @@ pub fn epyc_7502p(cores: CoreCount) -> CpuModel {
         cpuid: cpuid_rome,
         msrs: sp3_msrs(),
         cores: cores.get(),
+        topology: Vec::new(),
         tsc_mhz: 2500,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -333,6 +334,7 @@ pub fn epyc_7543p(cores: CoreCount) -> CpuModel {
         cpuid: cpuid_milan,
         msrs: sp3_msrs(),
         cores: cores.get(),
+        topology: Vec::new(),
         tsc_mhz: 2800,
         smm_format: femu_pc::SmmFormat::Amd64,
     }

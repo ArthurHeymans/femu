@@ -185,7 +185,7 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
     let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let apic_id = topology.apic_id;
     match leaf {
         0x1 => {
             regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
@@ -333,6 +333,7 @@ pub fn epyc_3151_with_cores(cores: CoreCount) -> CpuModel {
         cpuid,
         msrs: msrs(),
         cores: cores.get(),
+        topology: Vec::new(),
         tsc_mhz: 2900,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -2324,8 +2325,13 @@ impl Chipset for Zeppelin {
         events
     }
 
-    fn take_released_cores(&mut self) -> u64 {
-        self.host_bridge.smn.borrow_mut().take_released_cores()
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
+        let mask = self.host_bridge.smn.borrow_mut().take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(bit);
+            }
+        }
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -2399,10 +2405,7 @@ mod tests {
     #[test]
     fn zeppelin_cpuid_passes_sp4r2_soc_gate() {
         let model = epyc_3151_with_cores(CoreCount::new(4).unwrap());
-        let topo = CpuTopology {
-            apic_id: 0,
-            cores: 4,
-        };
+        let topo = CpuTopology::flat(0, 4);
         let ext1 = (model.cpuid)(0x8000_0001, 0, topo);
         assert_eq!(
             ext1[0] & 0x0fff_0f00,

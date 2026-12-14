@@ -107,16 +107,26 @@ impl Entry {
     }
 }
 
-/// All model-specific registers of a multi-core processor.
+/// All model-specific registers of a multi-core, multi-socket processor.
 pub struct MsrBank {
-    package: BTreeMap<u32, Entry>,
+    packages: Vec<BTreeMap<u32, Entry>>,
+    core_sockets: Vec<u8>,
     cores: Vec<BTreeMap<u32, Entry>>,
 }
 
 impl MsrBank {
     pub fn new(specs: &[MsrSpec], core_count: usize) -> Self {
-        let mut package = BTreeMap::new();
-        let mut cores = vec![BTreeMap::new(); core_count];
+        Self::new_with_sockets(specs, &vec![0u8; core_count])
+    }
+
+    pub fn new_with_sockets(specs: &[MsrSpec], core_sockets: &[u8]) -> Self {
+        let socket_count = core_sockets
+            .iter()
+            .copied()
+            .max()
+            .map_or(1, |max| usize::from(max) + 1);
+        let mut packages = vec![BTreeMap::new(); socket_count];
+        let mut cores = vec![BTreeMap::new(); core_sockets.len()];
         for spec in specs {
             let entry = Entry {
                 value: spec.reset,
@@ -125,7 +135,9 @@ impl MsrBank {
             };
             match spec.scope {
                 MsrScope::Package => {
-                    package.insert(spec.index, entry);
+                    for pkg in &mut packages {
+                        pkg.insert(spec.index, entry);
+                    }
                 }
                 MsrScope::Core => {
                     for bank in &mut cores {
@@ -134,13 +146,18 @@ impl MsrBank {
                 }
             }
         }
-        Self { package, cores }
+        Self {
+            packages,
+            core_sockets: core_sockets.to_vec(),
+            cores,
+        }
     }
 
     pub fn read(&self, core: usize, index: u32) -> Option<u64> {
+        let pkg = usize::from(self.core_sockets[core]);
         self.cores[core]
             .get(&index)
-            .or_else(|| self.package.get(&index))
+            .or_else(|| self.packages[pkg].get(&index))
             .map(|entry| entry.value)
     }
 
@@ -148,7 +165,8 @@ impl MsrBank {
         if let Some(entry) = self.cores[core].get_mut(&index) {
             return entry.write(value);
         }
-        if let Some(entry) = self.package.get_mut(&index) {
+        let pkg = usize::from(self.core_sockets[core]);
+        if let Some(entry) = self.packages[pkg].get_mut(&index) {
             return entry.write(value);
         }
         // Keep unmodelled writes per core so firmware reads back what it wrote.
@@ -170,7 +188,8 @@ impl MsrBank {
             entry.value = value;
             return;
         }
-        if let Some(entry) = self.package.get_mut(&index) {
+        let pkg = usize::from(self.core_sockets[core]);
+        if let Some(entry) = self.packages[pkg].get_mut(&index) {
             entry.value = value;
             return;
         }

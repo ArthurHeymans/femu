@@ -164,7 +164,7 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
     let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let apic_id = topology.apic_id;
     match leaf {
         0x1 => {
             regs[1] = (regs[1] & !0x00ff_0000) | ((num_cores & 0xff) << 16);
@@ -314,6 +314,7 @@ pub fn ryzen_8945hs_with_cores(cores: CoreCount) -> CpuModel {
         cpuid,
         msrs: msrs(),
         cores: cores.get(),
+        topology: Vec::new(),
         tsc_mhz: 4000,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -337,7 +338,7 @@ fn cpuid_epyc(
 ) -> [u32; 4] {
     let mut regs = cpuid(leaf, subleaf, topology);
     let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let apic_id = topology.apic_id;
     match leaf {
         0x1 => {
             regs[0] = signature;
@@ -467,6 +468,7 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
             cpuid: cpuid_siena,
             msrs: cpu_msrs,
             cores: cores.get(),
+            topology: Vec::new(),
             tsc_mhz: 2650,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
@@ -476,6 +478,7 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
             cpuid: cpuid_genoa,
             msrs: cpu_msrs,
             cores: cores.get(),
+            topology: Vec::new(),
             tsc_mhz: 3250,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
@@ -485,6 +488,7 @@ pub fn cpu_model_for(soc: AmdSoc, cores: CoreCount) -> CpuModel {
             cpuid: cpuid_turin,
             msrs: cpu_msrs,
             cores: cores.get(),
+            topology: Vec::new(),
             tsc_mhz: 3550,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
@@ -2750,8 +2754,13 @@ impl Chipset for Phoenix {
         events
     }
 
-    fn take_released_cores(&mut self) -> u64 {
-        self.host_bridge.smn.borrow_mut().take_released_cores()
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
+        let mask = self.host_bridge.smn.borrow_mut().take_released_cores();
+        for bit in 0..64 {
+            if (mask & (1u64 << bit)) != 0 {
+                out.push(bit);
+            }
+        }
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -3205,10 +3214,7 @@ mod tests {
     #[test]
     fn xsave_cpuid_subleaves_match_advertised_xcr0_size() {
         let model = ryzen_8945hs();
-        let topo = CpuTopology {
-            apic_id: 0,
-            cores: model.cores,
-        };
+        let topo = CpuTopology::flat(0, model.cores);
         let [xcr0_lo, cur_size, max_size, _] = (model.cpuid)(0xd, 0, topo);
         assert_eq!(xcr0_lo, 0x7); // x87 + SSE + AVX
         let [avx_size, avx_offset, _, _] = (model.cpuid)(0xd, 2, topo);
@@ -3222,10 +3228,7 @@ mod tests {
     fn phoenix_cpuid_reports_per_core_topology() {
         let model = ryzen_8945hs_with_cores(CoreCount::new(4).unwrap());
         for core in 0..model.cores {
-            let topo = CpuTopology {
-                apic_id: core as u8,
-                cores: model.cores,
-            };
+            let topo = CpuTopology::flat(core as u32, model.cores);
             let [_, ebx1, _, _] = (model.cpuid)(0x1, 0, topo);
             assert_eq!((ebx1 >> 16) & 0xff, model.cores as u32);
 

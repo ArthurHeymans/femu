@@ -103,6 +103,10 @@ pub struct LocalApic {
     isr: [u32; 8],
     /// Last vector acknowledged via EOI, waiting to be broadcast to the chipset's I/O APICs.
     pending_eoi: Option<u8>,
+    /// Full 32-bit x2APIC ID for this processor.
+    x2apic_id: u32,
+    /// Destination APIC ID captured on the last ICR write (32-bit in x2APIC, 8-bit in xAPIC).
+    pending_destination: u32,
 }
 
 /// AMD's extended APIC registers (PPR 57019 APICx400-APICx530): the feature
@@ -184,18 +188,38 @@ impl LocalApic {
 
     /// The local APIC of the processor with this APIC ID, timed by `clock`;
     /// `amd` adds AMD's extended APIC space.
-    pub fn new(id: u8, clock: Clock, amd: bool) -> Self {
+    pub fn new(id: u32, clock: Clock, amd: bool) -> Self {
         let mut apic = Self {
             clock,
             extended: ExtendedApic {
                 present: amd,
                 ..ExtendedApic::default()
             },
+            x2apic_id: id,
             ..Self::default()
         };
         apic.reset();
-        apic.id.set(u32::from(id) << 24);
+        apic.id.set((id & 0xff) << 24);
         apic
+    }
+
+    /// Full 32-bit x2APIC ID (returned by MSR `0x802`).
+    pub fn x2apic_id(&self) -> u32 {
+        self.x2apic_id
+    }
+
+    /// Reads the 64-bit x2APIC ICR (MSR `0x830`).
+    pub fn read_x2apic_icr(&self) -> u64 {
+        u64::from(self.interrupt_command.get()) | (u64::from(self.pending_destination) << 32)
+    }
+
+    /// Writes the 64-bit x2APIC ICR (MSR `0x830`) with a full 32-bit destination.
+    pub fn write_x2apic_icr(&mut self, value: u64) {
+        let dest = (value >> 32) as u32;
+        self.pending_destination = dest;
+        self.interrupt_destination.set((dest & 0xff) << 24);
+        self.interrupt_command.set(value as u32);
+        self.command = Some(self.interrupt_command.get());
     }
 
     /// Nanoseconds per count with divide configuration `bits`.
@@ -273,6 +297,7 @@ impl LocalApic {
     }
 
     fn command_written(&mut self, _old: u32) {
+        self.pending_destination = self.interrupt_destination.get() >> 24;
         self.command = Some(self.interrupt_command.get());
     }
 
@@ -332,10 +357,9 @@ impl LocalApic {
         None
     }
 
-    /// The interrupt command just written, with its destination APIC ID.
-    pub fn take_command(&mut self) -> Option<(Reg<u32, ICR::Register>, u8)> {
-        let destination = (self.interrupt_destination.get() >> 24) as u8;
-        Some((Reg::new(self.command.take()?), destination))
+    /// The interrupt command just written, with its 32-bit destination APIC ID.
+    pub fn take_command(&mut self) -> Option<(Reg<u32, ICR::Register>, u32)> {
+        Some((Reg::new(self.command.take()?), self.pending_destination))
     }
 }
 
@@ -358,6 +382,18 @@ mod tests {
         );
         assert_eq!(apic.read(0x320, Width::B4), u64::from(MASKED));
         assert_eq!(apic.name(0x300).as_deref(), Some("interrupt_command"));
+    }
+
+    #[test]
+    fn x2apic_preserves_32bit_id_and_icr_destination() {
+        let mut apic = LocalApic::new(0x104, Clock::new(), true);
+        assert_eq!(apic.x2apic_id(), 0x104);
+        assert_eq!(apic.read(0x20, Width::B4) >> 24, 0x04);
+        apic.write_x2apic_icr((0x180u64 << 32) | 0x0000_4608);
+        assert_eq!(apic.read_x2apic_icr(), (0x180u64 << 32) | 0x0000_4608);
+        let (cmd, dest) = apic.take_command().unwrap();
+        assert_eq!(dest, 0x180);
+        assert_eq!(cmd.read(ICR::VECTOR), 0x08);
     }
 
     #[test]

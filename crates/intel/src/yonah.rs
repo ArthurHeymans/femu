@@ -118,6 +118,7 @@ pub fn t2400() -> CpuModel {
         cpuid,
         msrs: msrs(),
         cores: 2,
+        topology: Vec::new(),
         tsc_mhz: 1833,
         smm_format: femu_pc::SmmFormat::Intel,
     }

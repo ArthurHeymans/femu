@@ -149,7 +149,7 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
     let num_cores = topology.cores.max(1) as u32;
-    let apic_id = u32::from(topology.apic_id);
+    let apic_id = topology.apic_id;
     let core_shift = if num_cores <= 1 {
         0
     } else {
@@ -257,6 +257,7 @@ pub fn venice_cpu(cores: usize) -> CpuModel {
         cpuid,
         msrs: venice_msrs(),
         cores: cores.clamp(1, MAX_CORES),
+        topology: Vec::new(),
         tsc_mhz: 3200,
         smm_format: femu_pc::SmmFormat::Amd64,
     }
@@ -2152,18 +2153,14 @@ impl Chipset for Venice {
         }
     }
 
-    fn take_released_cores(&mut self) -> u64 {
+    fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
         let cores_per_ccd = self.config.cores.clamp(1, MAX_CORES) as u32;
-        let mut mask = 0u64;
         for smn in &self.smns {
             for (ccd, thread_bit) in smn.borrow_mut().pending_ap_launches.drain(..) {
                 let ap = ccd.saturating_mul(cores_per_ccd).saturating_add(thread_bit);
-                if ap < 64 {
-                    mask |= 1u64 << ap;
-                }
+                out.push(ap as usize);
             }
         }
-        mask
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
