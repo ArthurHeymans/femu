@@ -514,6 +514,7 @@ impl Cpu {
             | M::Movupd
             | M::Lddqu
             | M::Movntdq
+            | M::Movntdqa
             | M::Movntps
             | M::Movntpd => {
                 let value = self.read_xmm(env, instr, 1)?;

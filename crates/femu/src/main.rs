@@ -414,6 +414,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                                 slot: options.boot_slot,
                                 spi_lock: options.spi_lock,
                                 spi_protected_ranges: options.spi_protect.clone(),
+                                mmconf_base: options.mmconf_base,
                             },
                         )?,
                         Board::S4056Genoa | Board::S4056Turin => sp5::msi_s4056(
@@ -427,6 +428,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                                 slot: options.boot_slot,
                                 spi_lock: options.spi_lock,
                                 spi_protected_ranges: options.spi_protect.clone(),
+                                mmconf_base: options.mmconf_base,
                             },
                         )?,
                         _ => unreachable!(),

@@ -1525,6 +1525,8 @@ pub struct PhoenixConfig {
     pub spi_lock: bool,
     /// Additional write-protected SPI flash byte ranges (e.g. active A/B slot).
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
+    /// Optional override for initial ECAM (MMCONF) base address.
+    pub mmconf_base: Option<u64>,
 }
 
 impl Default for PhoenixConfig {
@@ -1536,6 +1538,7 @@ impl Default for PhoenixConfig {
             soc: AmdSoc::Phoenix,
             spi_lock: false,
             spi_protected_ranges: Vec::new(),
+            mmconf_base: None,
         }
     }
 }
@@ -1777,10 +1780,14 @@ impl Phoenix {
         let shared_flash = nor_flash;
 
         let (mmconf_base, mmconf_bus_bits, mmconf_len) = if config.soc == AmdSoc::Turin {
-            (0x0000_3ffb_0000_0000u64, 9u8, 1u64 << (20 + 9))
+            (
+                config.mmconf_base.unwrap_or(0x0000_3ffb_0000_0000u64),
+                9u8,
+                1u64 << (20 + 9),
+            )
         } else {
             (
-                DEFAULT_MMCONF_BASE,
+                config.mmconf_base.unwrap_or(DEFAULT_MMCONF_BASE),
                 MMCONF_BUS_BITS as u8,
                 1u64 << (20 + MMCONF_BUS_BITS),
             )

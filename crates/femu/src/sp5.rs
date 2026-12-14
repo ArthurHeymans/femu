@@ -23,6 +23,7 @@ pub struct Sp5BoardOptions {
     pub slot: Option<PspBootSlot>,
     pub spi_lock: bool,
     pub spi_protected_ranges: Vec<(String, std::ops::Range<u32>)>,
+    pub mmconf_base: Option<u64>,
 }
 
 fn build_sp5_chipset(
@@ -71,6 +72,7 @@ fn build_sp5_chipset(
             soc: opts.soc,
             spi_lock: opts.spi_lock,
             spi_protected_ranges: opts.spi_protected_ranges,
+            mmconf_base: opts.mmconf_base,
         },
     );
     soc.extra_events.borrow_mut().push(boot_summary);

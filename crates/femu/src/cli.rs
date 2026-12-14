@@ -20,6 +20,7 @@ options:
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
+  --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
   --save-flash <file>      save the (possibly modified) SPI flash image after the run
@@ -393,6 +394,7 @@ pub struct Options {
     pub board: Board,
     pub cores: usize,
     pub sockets: femu_amd::fabric::SocketCount,
+    pub mmconf_base: Option<u64>,
     pub spi_lock: bool,
     pub save_flash: Option<PathBuf>,
     pub event_log: Option<PathBuf>,
@@ -551,6 +553,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut board = Board::X60;
     let mut cores: usize = 1;
     let mut sockets = femu_amd::fabric::SocketCount::One;
+    let mut mmconf_base = None;
     let mut spi_lock = false;
     let mut save_flash = None;
     let mut event_log = None;
@@ -645,6 +648,15 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 sockets = femu_amd::fabric::SocketCount::new(n)
                     .ok_or_else(|| format!("{arg}: must be 1 or 2"))?;
             }
+            "--mmconf-base" => {
+                let raw = value()?;
+                let trimmed = raw
+                    .strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .unwrap_or(&raw);
+                mmconf_base =
+                    Some(u64::from_str_radix(trimmed, 16).map_err(|e| format!("{arg}: {e}"))?);
+            }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
@@ -735,6 +747,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         board,
         cores,
         sockets,
+        mmconf_base,
         spi_lock,
         save_flash,
         event_log,
