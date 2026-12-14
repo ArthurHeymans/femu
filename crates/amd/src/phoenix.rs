@@ -1144,6 +1144,10 @@ impl Hpet {
     }
 
     pub(crate) fn tick(&mut self, ioapic: &mut IoApic) {
+        self.tick_with_legacy(ioapic, None);
+    }
+
+    pub(crate) fn tick_with_legacy(&mut self, ioapic: &mut IoApic, legacy_irq0: Option<&Line>) {
         if self.config & 1 == 0 {
             return;
         }
@@ -1163,6 +1167,12 @@ impl Hpet {
                     self.int_status |= 1 << i;
                 } else {
                     ioapic.raise(irq);
+                    if legacy_rt
+                        && i == 0
+                        && let Some(line) = legacy_irq0
+                    {
+                        line.pulse();
+                    }
                 }
                 let periodic = t.config & (1 << 3) != 0;
                 if periodic && t.period > 0 {
@@ -1179,6 +1189,12 @@ impl Hpet {
             if level {
                 let asserted = (self.int_status & (1 << i)) != 0 && (t.config & (1 << 2)) != 0;
                 ioapic.set_level(irq, asserted);
+                if legacy_rt
+                    && i == 0
+                    && let Some(line) = legacy_irq0
+                {
+                    line.set(asserted);
+                }
             }
         }
     }
@@ -1238,8 +1254,10 @@ impl Device for Hpet {
                 let t = &mut self.timers[idx];
                 let periodic = t.config & (1 << 3) != 0;
                 if periodic && t.config & (1 << 6) != 0 {
-                    // VAL_SET_CNF is set: write loads the comparator, then auto-clears.
+                    // VAL_SET_CNF is set: write loads the comparator (and default period
+                    // for single-write callers like AmiHpetTimer), then auto-clears.
                     t.comparator = (t.comparator & !mask) | shifted;
+                    t.period = t.comparator;
                     t.config &= !(1 << 6);
                     t.armed = true;
                 } else if periodic && t.val_set_next_period {

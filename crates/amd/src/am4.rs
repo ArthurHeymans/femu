@@ -277,7 +277,7 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
             brand_word(brand, 11),
         ],
         0x8000_0005 => [0xff40_ff40, 0xff40_ff40, 0x2008_0140, 0x2008_0140],
-        0x8000_0006 => [0x6000_6400, 0x6400_6400, 0x0200_6140, 0x0100_9140],
+        0x8000_0006 => [0x6000_6400, 0x6400_6400, 0x0200_6140, 0x0100_8140],
         0x8000_0007 => [0, 0, 0, 0x0000_6599],
         0x8000_0008 => {
             let nc = per_socket.saturating_sub(1) & 0xff;
@@ -581,7 +581,11 @@ impl Am4Smn {
         match addr {
             MP0_C2P_BUF_LO => self.c2p_buf_lo = val,
             MP0_C2P_BUF_HI => self.c2p_buf_hi = val,
-            MP0_FTPM_CMD => self.ftpm_cmd = val,
+            MP0_FTPM_CMD => {
+                // PSP completes fTPM mailbox command and clears MP0_C2PMSG_7 (0x0381_051c) to 0.
+                self.ftpm_cmd = 0;
+                self.pending_events.push(format!("PSP fTPM cmd={val:#x}"));
+            }
             MP0_C2P_CMD => self.handle_psp_cmd(val, ram),
             NBIO_IOHC0_PSP_BAR_LO | NBIO_IOHC3_PSP_BAR_LO => {
                 self.psp_bar = (self.psp_bar & 0xffff_ffff_0000_0000) | u64::from(val & !0xfff);
@@ -788,51 +792,37 @@ impl Device for Am4HostBridge {
     }
 }
 
-/// PSP BAR MMIO proxy forwarding `+0x10570..78` to `Am4Smn`.
+/// PSP BAR MMIO proxy forwarding `0x0380_0000 + offset` to `Am4Smn`.
 struct Am4PspBarProxy {
     smn: Rc<RefCell<Am4Smn>>,
-    regs: BTreeMap<u64, u32>,
 }
 
 impl Am4PspBarProxy {
     fn new(smn: Rc<RefCell<Am4Smn>>) -> Self {
-        Self {
-            smn,
-            regs: BTreeMap::new(),
-        }
+        Self { smn }
     }
 }
 
 impl Device for Am4PspBarProxy {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let aligned = offset & !3;
-        let val = match aligned {
-            0x1051c => self.smn.borrow().read(MP0_FTPM_CMD),
-            0x10570 => self.smn.borrow().read(MP0_C2P_CMD),
-            0x10574 => self.smn.borrow().read(MP0_C2P_BUF_LO),
-            0x10578 => self.smn.borrow().read(MP0_C2P_BUF_HI),
-            _ => self.regs.get(&aligned).copied().unwrap_or(0),
-        };
+        let aligned = (offset as u32) & !3;
+        let val = self.smn.borrow().read(0x0380_0000 + aligned);
         let shift = (offset & 3) * 8;
         (u64::from(val) >> shift) & width.mask()
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let aligned = offset & !3;
-        let val = value as u32;
-        match aligned {
-            0x1051c => self.smn.borrow_mut().write(MP0_FTPM_CMD, val, None),
-            0x10570 => self.smn.borrow_mut().write(MP0_C2P_CMD, val, None),
-            0x10574 => self.smn.borrow_mut().write(MP0_C2P_BUF_LO, val, None),
-            0x10578 => self.smn.borrow_mut().write(MP0_C2P_BUF_HI, val, None),
-            _ => {
-                let shift = (offset & 3) * 8;
-                let mask = (width.mask() << shift) as u32;
-                let cur = self.regs.get(&aligned).copied().unwrap_or(0);
-                self.regs
-                    .insert(aligned, (cur & !mask) | (((value & width.mask()) as u32) << shift));
-            }
-        }
+        let aligned = (offset as u32) & !3;
+        let shift = (offset & 3) * 8;
+        let mask = (width.mask() as u32) << shift;
+        let mut smn = self.smn.borrow_mut();
+        let cur = if width == Width::B4 {
+            0
+        } else {
+            smn.read(0x0380_0000 + aligned)
+        };
+        let next = (cur & !mask) | (((value & width.mask()) as u32) << shift);
+        smn.write(0x0380_0000 + aligned, next, None);
     }
 }
 
@@ -870,6 +860,8 @@ impl Am4Df {
                 funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF2: SystemFabricIdMask at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
+                // DF2: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
+                funcs[0].write(0x104, Width::B4, 0x8000_0001);
                 // DF2: DramBase0/Limit0 (0..2 GiB)
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
                 funcs[0].write(0x114, Width::B4, 0x0007_f000);
@@ -892,6 +884,8 @@ impl Am4Df {
                 funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF3: SystemFabricIdMask0 at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
+                // DF3: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
+                funcs[0].write(0x104, Width::B4, 0x8000_0001);
                 // DF3: DramBase0/Limit0 (0..2 GiB)
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
                 funcs[0].write(0x114, Width::B4, 0x0007_f000);
@@ -953,6 +947,37 @@ impl Device for Am4DfView {
     }
 }
 
+/// PC/AT Port `0x61` (NMI Status and Control) with 15.085 us refresh toggle on bit 4.
+struct Port61 {
+    val: u8,
+    clock: Clock,
+}
+
+impl Port61 {
+    fn new(clock: Clock) -> Self {
+        Self { val: 0, clock }
+    }
+}
+
+impl Device for Port61 {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        let refresh = if (self.clock.now() / 15_085) & 1 != 0 {
+            0x10
+        } else {
+            0x00
+        };
+        u64::from((self.val & 0x0f) | refresh)
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
+        self.val = (value as u8) & 0x0f;
+    }
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("port61".into())
+    }
+}
+
 /// FCH ACPI MMIO block (`0xfed8_0000..0xfed8_2000`) covering SMI, PMIO, PMIO2,
 /// IOMUX, MISC, and AOAC (all devices powered on).
 struct Am4FchMmio {
@@ -981,6 +1006,18 @@ impl Am4FchMmio {
         regs.insert(0x374, 0x01);
         // MISC+0x40: clock control
         regs.insert(0xe40, 0x04);
+        // FCH::CMOSRAM (0xfed8_0700..0x7ff): valid BCD RTC date/time (2026-08-01 12:00:00)
+        // and status A/B/D (VRT=1), matching Cmos::default().
+        regs.insert(0x704, 0x12);
+        regs.insert(0x706, 0x07);
+        regs.insert(0x707, 0x01);
+        regs.insert(0x708, 0x08);
+        regs.insert(0x709, 0x26);
+        regs.insert(0x70a, 0x26);
+        regs.insert(0x70b, 0x02);
+        regs.insert(0x70d, 0x80);
+        regs.insert(0x732, 0x20);
+        regs.insert(0x748, 0x20);
         Self { regs }
     }
 }
@@ -1008,6 +1045,15 @@ impl Device for Am4FchMmio {
         for i in 0..u64::from(width.bytes()) {
             let off = offset + i;
             let byte = ((value >> (i * 8)) & 0xff) as u8;
+            // FCH SMI EventStatus (0x200), SmiSciStatus (0x210), and PMxC0 S5_RESET_STATUS (0x3c0) are W1C.
+            if (0x200..0x204).contains(&off)
+                || (0x210..0x214).contains(&off)
+                || (0x3c0..0x3c4).contains(&off)
+            {
+                let cur = self.regs.get(&off).copied().unwrap_or(0);
+                self.regs.insert(off, cur & !byte);
+                continue;
+            }
             self.regs.insert(off, byte);
             // Mirror AOAC control byte bit 3 (PwrOnDev) into status byte (+1) bit 0..1.
             if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 0 {
@@ -1177,7 +1223,7 @@ pub struct Am4 {
     sw_smi: Rc<RefCell<SwSmiState>>,
     apm_port: ApmPort,
     fch_smi_sts: FchSmiStatusMmio,
-    port61: Latch<1>,
+    port61: Port61,
     pub smbus0: AmdSmbus,
     pub smbus1: AmdSmbus,
     cf9: Cf9Reset,
@@ -1436,7 +1482,7 @@ impl Am4 {
             sw_smi,
             apm_port,
             fch_smi_sts,
-            port61: Latch::default(),
+            port61: Port61::new(clock),
             smbus0: AmdSmbus::default(),
             smbus1: AmdSmbus::default(),
             cf9,
@@ -1742,7 +1788,30 @@ impl Chipset for Am4 {
                 let (bdf, reg) = self.pci_address.target(port)?;
                 self.pci_device(bdf, reg)
             }
-            _ => None,
+            _ => {
+                let smi_cmd = self.fch_mmio_view.read(0x36a, Width::B2) as u16;
+                if smi_cmd != 0 && (smi_cmd..smi_cmd.saturating_add(2)).contains(&port) {
+                    return Some(Hit::new(
+                        &mut self.apm_port,
+                        u64::from(port - smi_cmd),
+                        "apm",
+                    ));
+                }
+                let pm_tmr_base = self.fch_mmio_view.read(0x364, Width::B2) as u16;
+                if pm_tmr_base != 0 && (pm_tmr_base..pm_tmr_base.saturating_add(4)).contains(&port)
+                {
+                    return Some(Hit::new(
+                        &mut self.pm_tmr,
+                        u64::from(port - pm_tmr_base),
+                        "pm_tmr",
+                    ));
+                }
+                let pm1_base = self.fch_mmio_view.read(0x360, Width::B2) as u16;
+                if pm1_base != 0 && (pm1_base..pm1_base.saturating_add(8)).contains(&port) {
+                    return Some(Hit::new(&mut self.pm1, u64::from(port - pm1_base), "pm1"));
+                }
+                None
+            }
         }
     }
 
@@ -1763,10 +1832,10 @@ impl Chipset for Am4 {
 
     fn tick(&mut self) {
         self.pit.tick();
-        self.ioapic.set_level(2, self.irq_pit.level());
         self.ioapic.set_level(1, self.irq_kbc.level());
         self.ioapic.set_level(4, self.irq_com1.level());
-        self.hpet.tick(&mut self.ioapic);
+        self.hpet
+            .tick_with_legacy(&mut self.ioapic, Some(&self.irq_pit));
         self.spi.tick();
         for ctrl in &mut self.i2c {
             ctrl.process();

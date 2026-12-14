@@ -475,14 +475,16 @@ pub fn build_am4_apob(
     }
     push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_MEM_MAP, 0, &mem_map);
 
-    // Group 1 / Type 2 (Instance 0): Memory general config (DDR4 memclk).
+    // Group 1 / Type 2 (Instance 0): Memory general config (DDR4 memclk +
+    // populated channel row at entry+0xd4 / payload+0xa4 for ApobGetMemGeneralParameterSsp/Rn).
     let memclk: u16 = match cpu {
         Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => 1333,
         Am4Cpu::Matisse | Am4Cpu::Renoir | Am4Cpu::Vermeer | Am4Cpu::Cezanne => 1600,
     };
-    let mut mem_cfg = vec![0u8; 0x100];
+    let mut mem_cfg = vec![0u8; 0x140];
     mem_cfg[0x04..0x06].copy_from_slice(&memclk.to_le_bytes());
     mem_cfg[0x06..0x08].copy_from_slice(&memclk.to_le_bytes());
+    mem_cfg[0xa4] = 1; // channel 0 populated (entry+0xd4 != 0)
     push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
 
     match cpu {
@@ -509,12 +511,9 @@ pub fn build_am4_apob(
             push_entry(&mut out, GROUP_CCX, 1, 0, &map);
         }
         Am4Cpu::Matisse | Am4Cpu::Vermeer | Am4Cpu::Renoir | Am4Cpu::Cezanne => {
-            // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × N cores).
-            let per_ccx = if matches!(cpu, Am4Cpu::Vermeer | Am4Cpu::Cezanne) {
-                8usize
-            } else {
-                4usize
-            };
+            // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 cores = 0x198 bytes).
+            // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
+            let per_ccx = 8usize;
             let core_count = cores.clamp(1, per_ccx);
             let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + per_ccx * 3)));
             for ccd in 0..8u8 {
