@@ -16,7 +16,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|k11|fw16|mj11|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin>
+  --machine <x60|x61|x220|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
@@ -65,6 +65,13 @@ options:
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
   --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6/SP7 boards
   --tpm <crb|tis>          attach a TPM 2.0 (CRB or TIS at 0xFED4_0000) on AMD boards
+  --bmc-flash <file>       attach an emulated AST2500 BMC running <file> alongside MJ11 host
+  --bmc-console <file>     write BMC UART5 output to <file> (defaults to stderr)
+  --bmc-headstart <n>      BMC standby instructions before releasing host from reset (default 0)
+  --bmc-wait-serial <text> hold host in reset until BMC UART5 prints <text>
+  --bmc-save <file>        save AST2500 BMC state snapshot after the run
+  --bmc-load <file>        restore AST2500 BMC state snapshot before running
+  --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -92,6 +99,7 @@ pub enum Board {
     K11,
     Fw16,
     Mj11,
+    Ast2500,
     S8030Rome,
     S8030Milan,
     Md25Cg0,
@@ -252,6 +260,27 @@ impl Board {
                 usb_host: false,
                 sd_slot: false,
             },
+            Self::Ast2500 => BoardCaps {
+                name: "ast2500",
+                max_cores: 1,
+                direct_kernel: false,
+                ps2_keys: false,
+                routes: false,
+                spd: false,
+                custom_nic: false,
+                i40e_nic: false,
+                integrated_nic: false,
+                pxe: false,
+                boot_slot: false,
+                spi_lock: false,
+                spi_protect: false,
+                cxl: false,
+                tpm: false,
+                mailbox_log: false,
+                x60_options: false,
+                usb_host: false,
+                sd_slot: false,
+            },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
                 max_cores: 8,
@@ -388,6 +417,37 @@ pub enum CliAction {
     Run(Box<Options>),
 }
 
+/// AST2500 BMC configuration for `--machine ast2500` or `--machine mj11 --bmc-flash`.
+#[derive(Debug, Default)]
+pub struct BmcOptions {
+    /// Optional BMC SPI flash image for host+BMC co-simulation (MJ11 AST2500).
+    pub flash: Option<PathBuf>,
+    /// Optional separate log file for BMC UART5 serial output.
+    pub console: Option<PathBuf>,
+    /// BMC standby instructions before releasing host from reset.
+    pub headstart: u64,
+    /// Optional BMC serial readiness string before releasing host from reset.
+    pub wait_serial: Option<String>,
+    /// Optional path to save AST2500 BMC state snapshot after the run.
+    pub save: Option<PathBuf>,
+    /// Optional path to restore AST2500 BMC state snapshot before running.
+    pub load: Option<PathBuf>,
+    /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr_7bit, path)`.
+    pub eeproms: Vec<(usize, u8, PathBuf)>,
+}
+
+impl BmcOptions {
+    pub fn has_any_flag(&self) -> bool {
+        self.flash.is_some()
+            || self.console.is_some()
+            || self.headstart > 0
+            || self.wait_serial.is_some()
+            || self.save.is_some()
+            || self.load.is_some()
+            || !self.eeproms.is_empty()
+    }
+}
+
 pub struct Options {
     pub report: report::Report,
     pub console: runner::Console,
@@ -443,6 +503,8 @@ pub struct Options {
     pub cxl: bool,
     /// Optional TPM 2.0 interface (CRB or TIS) on AMD boards.
     pub tpm: Option<TpmKind>,
+    /// AST2500 BMC options (`--bmc-*`).
+    pub bmc: BmcOptions,
 }
 
 pub(crate) fn strip_hex(v: &str) -> &str {
@@ -589,6 +651,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut mailbox_log = None;
     let mut cxl = false;
     let mut tpm = None;
+    let mut bmc = BmcOptions::default();
 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -603,6 +666,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     "k11" => Board::K11,
                     "fw16" => Board::Fw16,
                     "mj11" => Board::Mj11,
+                    "ast2500" => Board::Ast2500,
                     "s8030-rome" => Board::S8030Rome,
                     "s8030-milan" => Board::S8030Milan,
                     "md25-cg0" => Board::Md25Cg0,
@@ -611,7 +675,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     "s4056-turin" => Board::S4056Turin,
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, or s4056-turin)"
+                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, or s4056-turin)"
                         ));
                     }
                 };
@@ -720,6 +784,31 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     other => return Err(format!("unknown --tpm {other} (expected crb or tis)")),
                 });
             }
+            "--bmc-flash" => bmc.flash = Some(PathBuf::from(value()?)),
+            "--bmc-console" => bmc.console = Some(PathBuf::from(value()?)),
+            "--bmc-headstart" => {
+                bmc.headstart = value()?
+                    .parse()
+                    .map_err(|_| "expected integer for --bmc-headstart")?;
+            }
+            "--bmc-wait-serial" => bmc.wait_serial = Some(value()?),
+            "--bmc-save" => bmc.save = Some(PathBuf::from(value()?)),
+            "--bmc-load" => bmc.load = Some(PathBuf::from(value()?)),
+            "--bmc-eeprom" => {
+                let raw = value()?;
+                let (loc, path) = raw
+                    .split_once('=')
+                    .ok_or("--bmc-eeprom takes <bus>:<hex_addr>=<file>")?;
+                let (bus_s, addr_s) = loc
+                    .split_once(':')
+                    .ok_or("--bmc-eeprom takes <bus>:<hex_addr>=<file>")?;
+                let bus: usize = bus_s
+                    .parse()
+                    .map_err(|_| format!("invalid I2C bus in --bmc-eeprom {raw}"))?;
+                let addr = u8::from_str_radix(strip_hex(addr_s), 16)
+                    .map_err(|_| format!("invalid hex addr in --bmc-eeprom {raw}"))?;
+                bmc.eeproms.push((bus, addr, PathBuf::from(path)));
+            }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if image.is_some() => return Err("more than one image".into()),
             _ => image = Some(PathBuf::from(arg)),
@@ -780,6 +869,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         mailbox_log,
         cxl,
         tpm,
+        bmc,
     };
     validate(&options, nic_link.is_some())?;
     Ok(CliAction::Run(Box::new(options)))
@@ -881,6 +971,15 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if options.save_disk.is_some() && options.disk.is_none() {
         return Err("option --save-disk requires --disk".into());
+    }
+    if options.bmc.flash.is_some() && !matches!(options.board, Board::Mj11) {
+        return Err("option --bmc-flash is only supported on --machine mj11".into());
+    }
+    let has_bmc = matches!(options.board, Board::Ast2500) || options.bmc.flash.is_some();
+    if !has_bmc && options.bmc.has_any_flag() {
+        return Err(
+            "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),
+        );
     }
     Ok(())
 }

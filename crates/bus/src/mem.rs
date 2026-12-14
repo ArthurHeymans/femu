@@ -30,6 +30,10 @@ impl Ram {
         self.0.is_empty()
     }
 
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
     /// Makes the memory at least `len` bytes long, keeping its contents.
     pub fn grow(&mut self, len: usize) {
         if len > self.0.len() {

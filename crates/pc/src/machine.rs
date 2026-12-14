@@ -4,13 +4,12 @@
 use std::io;
 
 use femu_bus::{Clock, Device, Hit, Width};
+use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
-use crate::audit::{AccessEvent, Coverage};
 use crate::car::{self, CacheAsRam};
 use crate::lapic::{ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
-use crate::trace::Trace;
 use crate::{
     Access, Chipset, CpuModel, CpuTopology, CpuVendor, NANOSECONDS_PER_INSTRUCTION,
     NANOSECONDS_PER_IO,
@@ -310,13 +309,13 @@ impl<C: Chipset> Machine<C> {
         system.current = index;
         system.smm = cpu.smm;
         system.trace.cpu = index;
-        system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
+        system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
         if self.smi[index] && !cpu.smm {
             self.smi[index] = false;
             system.smm = true;
             system.log(format_args!("SMI"));
             cpu.enter_smm(system);
-            system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
+            system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
         }
         if cpu.interruptible() {
             let vector = system.cores[index].lapic.next_vector().or_else(|| {
@@ -330,7 +329,7 @@ impl<C: Chipset> Machine<C> {
                 system.idle_time_reads = 0;
                 system.log(format_args!("INT {vector:02x}"));
                 cpu.interrupt(system, vector).map_err(Stop::Trap)?;
-                system.trace.at = (cpu.seg[seg::CS].selector, cpu.ip);
+                system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
             }
         }
         let is_amd_smm = cpu.smm_format == femu_x86::SmmFormat::Amd64;
@@ -837,6 +836,69 @@ impl<C: Chipset> Env for System<C> {
     fn cache_invalidated(&mut self) {
         if self.cores[self.current].cache.invalidate() {
             self.log(format_args!("CAR invalidated"));
+        }
+    }
+}
+
+impl From<Stop> for StopReason {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Halted => Self::Halted,
+            Stop::Trap(Trap::Fault(fault)) => Self::Fault(format!("{fault:?}")),
+            Stop::Trap(Trap::Unimplemented(what)) => Self::Unimplemented(what),
+            Stop::FetchedUnmapped(addr) => Self::FetchedUnmapped(addr),
+            Stop::Trace(err) => Self::Trace(err),
+        }
+    }
+}
+
+impl<C: Chipset> Runnable for Machine<C> {
+    fn step(&mut self) -> Result<(), StopReason> {
+        Machine::step(self).map_err(StopReason::from)
+    }
+
+    fn pc(&self) -> Pc {
+        Pc::Segmented(self.cpus[0].seg[seg::CS].selector, self.cpus[0].ip)
+    }
+
+    fn disassemble(&mut self) -> String {
+        Machine::disassemble(self)
+    }
+
+    fn instructions(&self) -> u64 {
+        self.system.instructions
+    }
+
+    fn trace(&self) -> &Trace {
+        &self.system.trace
+    }
+
+    fn trace_mut(&mut self) -> &mut Trace {
+        &mut self.system.trace
+    }
+
+    fn peek_memory(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+        self.system.chipset.peek(
+            addr,
+            Access {
+                write: false,
+                fetch: false,
+                smm: false,
+            },
+            buf,
+        )
+    }
+
+    fn report_gaps(&mut self) {
+        if let Some(audit) = &mut self.system.trace.audit {
+            self.system.chipset.report_gaps(audit);
+        }
+    }
+
+    fn dump_state(&self) {
+        eprintln!("{}", self.cpus[0]);
+        if self.cpus.len() > 1 {
+            eprintln!("cpu1:\n{}", self.cpus[1]);
         }
     }
 }

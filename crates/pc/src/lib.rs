@@ -9,7 +9,6 @@
 
 pub mod acpi;
 pub mod ata;
-mod audit;
 mod car;
 pub mod chromeec;
 pub mod cmos;
@@ -25,16 +24,14 @@ pub mod pit;
 pub mod superio;
 pub mod test_board;
 pub mod tpm;
-mod trace;
 pub mod uart;
 
 use femu_bus::{Hit, Width};
 
-pub use audit::Audit;
+pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
 pub use femu_x86::SmmFormat;
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
-pub use trace::Trace;
 
 /// Nanoseconds of machine time per instruction executed. Time only moves
 /// with instructions, which keeps a run reproducible.

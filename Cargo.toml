@@ -21,7 +21,10 @@ todo = "warn"
 [workspace.dependencies]
 femu-ahci = { path = "crates/ahci" }
 femu-amd = { path = "crates/amd" }
+femu-arm = { path = "crates/arm" }
+femu-aspeed = { path = "crates/aspeed" }
 femu-bus = { path = "crates/bus" }
+femu-core = { path = "crates/core" }
 femu-derive = { path = "crates/derive" }
 femu-i2c = { path = "crates/i2c" }
 femu-i40e = { path = "crates/i40e" }

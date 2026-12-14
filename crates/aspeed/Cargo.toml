@@ -1,0 +1,16 @@
+[package]
+name = "femu-aspeed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+femu-arm.workspace = true
+femu-bus.workspace = true
+femu-core.workspace = true
+femu-spi.workspace = true
+miniz_oxide.workspace = true

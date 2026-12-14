@@ -1,6 +1,8 @@
 //! Optional access accounting before the text trace folds repeated polls.
-use femu_bus::Width;
+
 use std::collections::BTreeMap;
+
+use femu_bus::Width;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Coverage {
@@ -15,7 +17,7 @@ pub enum Coverage {
 
 /// The target is relative to the device, not the BAR chosen by firmware.
 /// For an undriven bus use the physical address and the address space instead.
-pub(crate) struct AccessEvent<'a> {
+pub struct AccessEvent<'a> {
     pub target: &'a str,
     pub offset: u64,
     pub width: Width,
@@ -46,7 +48,7 @@ impl Audit {
         self.reached
     }
 
-    pub(crate) fn record(&mut self, e: AccessEvent<'_>) {
+    pub fn record(&mut self, e: AccessEvent<'_>) {
         if e.coverage == Coverage::Decoded && !e.write {
             return;
         }
@@ -72,18 +74,29 @@ impl Audit {
         }
     }
 
-    pub(crate) fn msr(
+    pub fn msr(&mut self, cpu: usize, index: u32, write: bool, value: u64, coverage: Coverage) {
+        self.record(AccessEvent {
+            target: &format!("cpu{cpu}.msr"),
+            offset: index.into(),
+            width: Width::B8,
+            write,
+            value,
+            coverage,
+        });
+    }
+
+    pub fn sysreg(
         &mut self,
-        cpu: usize,
+        domain: &str,
         index: u32,
         write: bool,
         value: u64,
         coverage: Coverage,
     ) {
         self.record(AccessEvent {
-            target: &format!("cpu{cpu}.msr"),
+            target: domain,
             offset: index.into(),
-            width: Width::B8,
+            width: Width::B4,
             write,
             value,
             coverage,
