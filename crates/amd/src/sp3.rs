@@ -741,6 +741,11 @@ impl SmnNode for Sp3Smn {
         self.ioapic_bar_for_rb(rb)
     }
 
+    fn nbio_ioapic_id(&self, rb: u8) -> Option<u32> {
+        let id_reg = 0x0280_1000u32 + u32::from(rb) * 0x10_0000;
+        self.regs.get(&id_reg).copied().filter(|&v| v != 0)
+    }
+
     fn drain_released_cores(&mut self, base_cpu: usize, out: &mut Vec<usize>) {
         let mask = self.take_released_cores();
         for bit in 0..64 {
@@ -804,9 +809,11 @@ impl Df3Node {
         funcs[0].write(0x204, Width::B4, 0x0000_dfff); // MMIO limit 0xdfff_ffff
         funcs[0].write(0x208, Width::B4, (0x1b << 4) | 0x3); // -> IOMS 0x1b
 
-        // DF3 F1: F1x200[27]=OtherSocketPresent, F1x200[7:0]=present dies;
+        // DF3 F1: F1x200[27]=OtherSocketPresent, F1x200[11:8]=NodeId, F1x200[7:0]=DiePresent bitmask;
         // F1x204[23:16]=total root bridges, F1x204[7:0]=total dies.
-        let f1_200 = (u32::from(total_sockets > 1) << 27) | u32::from(total_sockets);
+        let die_present_mask = (1u32 << total_sockets) - 1;
+        let f1_200 =
+            (u32::from(total_sockets > 1) << 27) | (u32::from(socket) << 8) | die_present_mask;
         let f1_204 = (u32::from(total_rbs) << 16) | u32::from(total_sockets);
         funcs[1].write(0x200, Width::B4, u64::from(f1_200));
         funcs[1].write(0x204, Width::B4, u64::from(f1_204));
@@ -859,6 +866,45 @@ impl DfNode for Df3Node {
             }
         }
         self.funcs[usize::from(func)].name(offset)
+    }
+
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        if seg != 0 {
+            return Some(None);
+        }
+        for i in 0..8u64 {
+            let val = self.funcs[0].read(0x0a0 + i * 4, Width::B4) as u32;
+            if (val & 3) != 3 {
+                continue;
+            }
+            let base = ((val >> 16) & 0xff) as u8;
+            let limit = ((val >> 24) & 0xff) as u8;
+            if bus >= base && bus <= limit {
+                let dst = ((val >> 4) & 0x3ff) as u16;
+                return Some(Some((dst, base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        for i in 0..16u64 {
+            let ctrl = self.funcs[0].read(0x208 + i * 16, Width::B4) as u32;
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let ext = self.funcs[0].read(0x20c + i * 16, Width::B4) as u32;
+            let base = (self.funcs[0].read(0x200 + i * 16, Width::B4) << 16)
+                | (u64::from(ext & 0xff) << 48);
+            let limit = (self.funcs[0].read(0x204 + i * 16, Width::B4) << 16)
+                | 0xffff
+                | (u64::from((ext >> 16) & 0xff) << 48);
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 4) & 0x3ff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
     }
 }
 
@@ -1546,11 +1592,14 @@ impl Sp3 {
             let smn = Rc::new(RefCell::new(smn_inner));
             let df = Df3Node::new(config.generation, s, sockets);
             let node_idx = fabric.add_node(s, 0, usize::from(s) * cores, Rc::clone(&smn), df);
+            const IOMS_ORDER: [u16; 4] = [0x1b, 0x18, 0x19, 0x1a];
             for rb in 0..4u8 {
                 let bus = (s * 4 + rb).wrapping_mul(per_rb);
                 let smn_base = 0x13f0_0000 + u32::from(rb) * 0x10_0000;
-                fabric.add_root_bridge(
+                let fabric_id = (u16::from(s) << 5) | IOMS_ORDER[usize::from(rb)];
+                fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
+                    fabric_id,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: rb,

@@ -217,6 +217,20 @@ pub trait DfNode {
     fn func_name(&self, _func: u8, _offset: u64) -> Option<String> {
         None
     }
+
+    /// Resolves `(segment, bus)` through live `CfgAddressMap` registers to
+    /// `(fabric_id, base_bus)`. Returns `Some(None)` when live routing is
+    /// active and no enabled rule matches (master-abort); `None` uses static map.
+    fn route_cfg(&mut self, _seg: u16, _bus: u8) -> Option<Option<(u16, u8)>> {
+        None
+    }
+
+    /// Resolves `addr` through live DF MMIO rules to a destination fabric ID.
+    /// Returns `Some(None)` when live routing is active and no enabled rule
+    /// matches (master-abort); `None` uses static BAR matching.
+    fn route_mmio(&mut self, _addr: u64) -> Option<Option<u16>> {
+        None
+    }
 }
 
 /// Generic AMD Host Bridge (`<rb_bus>:00.0`) forwarding SMN index/data pairs
@@ -558,6 +572,7 @@ enum MmioHit {
 pub struct ServerFabric<S: SmnNode, D: DfNode> {
     pub nodes: Vec<FabricNode<S, D>>,
     pub rbs: BTreeMap<PciSegBus, RootBridgeSlot<S>>,
+    fabric_ids: BTreeMap<u16, PciSegBus>,
 }
 
 impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
@@ -565,6 +580,7 @@ impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
         Self {
             nodes: Vec::new(),
             rbs: BTreeMap::new(),
+            fabric_ids: BTreeMap::new(),
         }
     }
 }
@@ -606,6 +622,35 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         self.rbs.insert(seg_bus, slot);
     }
 
+    /// Registers a root bridge bound to its DF destination `fabric_id` so live
+    /// `CfgAddressMap` and MMIO rules resolve directly to it.
+    pub fn add_root_bridge_routed(
+        &mut self,
+        seg_bus: PciSegBus,
+        fabric_id: u16,
+        slot: RootBridgeSlot<S>,
+    ) {
+        self.fabric_ids.insert(fabric_id, seg_bus);
+        self.rbs.insert(seg_bus, slot);
+    }
+
+    fn resolve_rb_key(&self, seg: u16, bus: u8) -> Option<PciSegBus> {
+        if !self.fabric_ids.is_empty()
+            && let Some(route) = self
+                .nodes
+                .first()
+                .and_then(|n| n.df.borrow_mut().route_cfg(seg, bus))
+        {
+            let (fid, base_bus) = route?;
+            if bus != base_bus {
+                return None;
+            }
+            return self.fabric_ids.get(&fid).copied();
+        }
+        let key = PciSegBus::new(seg, bus);
+        self.rbs.contains_key(&key).then_some(key)
+    }
+
     /// Returns true if `addr` targets a DF node, Host Bridge, or IOMMU owned by this fabric.
     pub fn has_pci(&self, addr: EcamAddr) -> bool {
         if addr.segment == 0
@@ -616,7 +661,10 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         {
             return true;
         }
-        let Some(slot) = self.rbs.get(&PciSegBus::new(addr.segment, addr.bus)) else {
+        let Some(key) = self.resolve_rb_key(addr.segment, addr.bus) else {
+            return false;
+        };
+        let Some(slot) = self.rbs.get(&key) else {
             return false;
         };
         matches!((addr.dev, addr.func), (0, 0))
@@ -640,7 +688,7 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
                 .map(|df| Hit::new(df, reg, "pci df"));
         }
 
-        let key = PciSegBus::new(addr.segment, addr.bus);
+        let key = self.resolve_rb_key(addr.segment, addr.bus)?;
         let slot = self.rbs.get_mut(&key)?;
         match (addr.dev, addr.func) {
             (0, 0) => Some(Hit::new(&mut slot.host_bridge, reg, "pci host_bridge")),
@@ -692,7 +740,7 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
             return Some(("df", val));
         }
 
-        let key = PciSegBus::new(addr.segment, addr.bus);
+        let key = self.resolve_rb_key(addr.segment, addr.bus)?;
         let slot = self.rbs.get_mut(&key)?;
         match (addr.dev, addr.func) {
             (0, 0) => {
@@ -721,22 +769,52 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     }
 
     fn find_mmio(&self, addr: u64) -> Option<MmioHit> {
+        let routed_key = if !self.fabric_ids.is_empty()
+            && let Some(route) = self
+                .nodes
+                .first()
+                .and_then(|n| n.df.borrow_mut().route_mmio(addr))
+        {
+            let fid = route?;
+            Some(self.fabric_ids.get(&fid).copied())
+        } else {
+            None
+        };
         for (idx, node) in self.nodes.iter().enumerate() {
             let smn = node.smn.borrow();
             if let Some((base, size)) = smn.psp_bar()
                 && addr >= base
                 && addr < base.saturating_add(size)
             {
-                return Some(MmioHit::Psp(idx, addr - base));
+                let allowed = match routed_key {
+                    None => true,
+                    Some(Some(k)) => self.rbs.get(&k).is_some_and(|s| s.node == idx),
+                    Some(None) => false,
+                };
+                if allowed {
+                    return Some(MmioHit::Psp(idx, addr - base));
+                }
             }
             if let Some(base) = smn.secondary_fch_mmio()
                 && addr >= base
                 && addr < base.saturating_add(0x2000)
             {
-                return Some(MmioHit::SecondaryFch(idx, addr - base));
+                let allowed = match routed_key {
+                    None => true,
+                    Some(Some(k)) => self.rbs.get(&k).is_some_and(|s| s.node == idx),
+                    Some(None) => false,
+                };
+                if allowed {
+                    return Some(MmioHit::SecondaryFch(idx, addr - base));
+                }
             }
         }
         for (&key, slot) in &self.rbs {
+            if let Some(expected) = routed_key
+                && expected != Some(key)
+            {
+                continue;
+            }
             if let Some(iommu_slot) = slot.iommu.as_ref()
                 && let Some(base) = iommu_slot.pci.mmio_base()
                 && addr >= base

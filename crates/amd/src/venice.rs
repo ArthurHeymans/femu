@@ -448,6 +448,10 @@ impl DataFabricIod {
         }
 
         // Pre-populate Venice DramHoleControl (F7x104 & F0x104): DramHoleValid=1, Base=TOM[31:24].
+        // Also pre-populate default MMIO rule 0 (below-4G MMIO -> primary IOS 0x26) as ABL leaves it.
+        regs.insert((0, 0xd80), (tom >> 16) as u32);
+        regs.insert((0, 0xd84), 0x0000_ffff);
+        regs.insert((0, 0xd88), (0x26 << 16) | 0x3);
         let dram_hole_ctl = ((tom as u32) & 0xff00_0000) | 1;
         regs.insert((7, 0x104), dram_hole_ctl);
         regs.insert((0, 0x104), dram_hole_ctl);
@@ -549,6 +553,44 @@ impl DfNode for DataFabricIod {
 
     fn func_name(&self, func: u8, offset: u64) -> Option<String> {
         Some(self.label(func, (offset & !3) as u16))
+    }
+
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        for i in 0..16u16 {
+            let base_reg = DataFabricIod::read_func(self, 0, 0xc80 + i * 8);
+            if (base_reg & 3) != 3 {
+                continue;
+            }
+            let r_seg = ((base_reg >> 8) & 0xff) as u16;
+            let r_base = ((base_reg >> 16) & 0xff) as u8;
+            let limit_reg = DataFabricIod::read_func(self, 0, 0xc84 + i * 8);
+            let r_limit = ((limit_reg >> 16) & 0xff) as u8;
+            if r_seg == seg && bus >= r_base && bus <= r_limit {
+                let dst = (limit_reg & 0xff) as u16;
+                return Some(Some((dst, r_base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        for i in 0..32u16 {
+            let ctrl = DataFabricIod::read_func(self, 0, 0xd88 + i * 16);
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let ext = DataFabricIod::read_func(self, 0, 0xd8c + i * 16);
+            let base = (u64::from(DataFabricIod::read_func(self, 0, 0xd80 + i * 16)) << 16)
+                | (u64::from(ext & 0xff) << 48);
+            let limit = (u64::from(DataFabricIod::read_func(self, 0, 0xd84 + i * 16)) << 16)
+                | 0xffff
+                | (u64::from((ext >> 16) & 0xff) << 48);
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 16) & 0xff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
     }
 }
 
@@ -892,8 +934,10 @@ impl Venice {
                     let bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));
                     let seg_bus = PciSegBus::new(u16::from(s), bus);
                     let smn_base = VENICE_IOMMU_SMN_BASE + u32::from(rb) * 0x10_0000;
-                    fabric.add_root_bridge(
+                    let fabric_id = (u16::from(s) << 7) | (u16::from(d) << 6) | u16::from(0x26 + rb);
+                    fabric.add_root_bridge_routed(
                         seg_bus,
+                        fabric_id,
                         RootBridgeSlot {
                             node: node_idx,
                             rb_on_node: rb,

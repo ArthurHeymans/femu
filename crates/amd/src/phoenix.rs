@@ -769,6 +769,46 @@ impl DfNode for Df4Node {
     fn func_name(&self, func: u8, offset: u64) -> Option<String> {
         self.funcs[usize::from(func)].name(offset)
     }
+
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        let pairs: u64 = if self.soc == AmdSoc::Turin { 16 } else { 8 };
+        for i in 0..pairs {
+            let base_reg = self.funcs[0].read(0xc80 + i * 8, Width::B4) as u32;
+            if (base_reg & 3) != 3 {
+                continue;
+            }
+            let r_seg = ((base_reg >> 8) & 0x7f) as u16;
+            let r_base = ((base_reg >> 16) & 0xff) as u8;
+            let limit_reg = self.funcs[0].read(0xc84 + i * 8, Width::B4) as u32;
+            let r_limit = ((limit_reg >> 16) & 0xff) as u8;
+            if r_seg == seg && bus >= r_base && bus <= r_limit {
+                let dst = (limit_reg & 0xfff) as u16;
+                return Some(Some((dst, r_base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        let pairs: u64 = if self.soc == AmdSoc::Turin { 32 } else { 16 };
+        for i in 0..pairs {
+            let ctrl = self.funcs[0].read(0xd88 + i * 16, Width::B4) as u32;
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let ext = self.funcs[0].read(0xd8c + i * 16, Width::B4) as u32;
+            let base = (self.funcs[0].read(0xd80 + i * 16, Width::B4) << 16)
+                | (u64::from(ext & 0xff) << 48);
+            let limit = (self.funcs[0].read(0xd84 + i * 16, Width::B4) << 16)
+                | 0xffff
+                | (u64::from((ext >> 16) & 0xff) << 48);
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 16) & 0xfff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
+    }
 }
 
 /// Shared DF4 (`00:18.0..7`) PCI config space, aliased into SMN at `0x4900_0000..0x4900_7fff`.
@@ -1821,8 +1861,10 @@ impl Phoenix {
                     for rb in 0..4u8 {
                         let bus = 0x80 + rb * 0x20;
                         let smn_base = IOMMU_CAP_SMN_BASE + u32::from(rb) * 0x10_0000;
-                        peer_fabric.add_root_bridge(
+                        let fabric_id = (1u16 << 8) | u16::from(0x20 + rb);
+                        peer_fabric.add_root_bridge_routed(
                             PciSegBus::new(0, bus),
+                            fabric_id,
                             RootBridgeSlot {
                                 node: node_idx,
                                 rb_on_node: rb,
@@ -1850,8 +1892,10 @@ impl Phoenix {
                         } else {
                             0x1d30_0000
                         }) + u32::from(rb & 3) * 0x10_0000;
-                        peer_fabric.add_root_bridge(
+                        let fabric_id = (1u16 << 8) | u16::from(0x20 + rb);
+                        peer_fabric.add_root_bridge_routed(
                             PciSegBus::new(1, bus),
+                            fabric_id,
                             RootBridgeSlot {
                                 node: node_idx,
                                 rb_on_node: rb,
@@ -2340,7 +2384,13 @@ impl Phoenix {
         if is_root_host_bridge {
             let rb = match soc {
                 AmdSoc::Turin => bdf.bus >> 5,
-                AmdSoc::Siena | AmdSoc::Genoa => bdf.bus >> 6,
+                AmdSoc::Siena | AmdSoc::Genoa => {
+                    if self.peer_fabric.nodes.is_empty() {
+                        bdf.bus >> 6
+                    } else {
+                        bdf.bus >> 5
+                    }
+                }
                 AmdSoc::Phoenix => 0,
             };
             self.host_bridge.set_rb_index(rb);

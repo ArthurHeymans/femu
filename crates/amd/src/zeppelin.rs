@@ -1530,6 +1530,41 @@ impl DfNode for DataFabric {
     fn func_name(&self, func: u8, offset: u64) -> Option<String> {
         Some(format!("df_f{func}[{offset:#x}]"))
     }
+
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+        if seg != 0 {
+            return Some(None);
+        }
+        for i in 0..8u64 {
+            let val = self.read_fn(0, 0x0a0 + i * 4, Width::B4) as u32;
+            if (val & 3) != 3 {
+                continue;
+            }
+            let base = ((val >> 16) & 0xff) as u8;
+            let limit = ((val >> 24) & 0xff) as u8;
+            if bus >= base && bus <= limit {
+                let dst = ((val >> 4) & 0xff) as u16;
+                return Some(Some((dst, base)));
+            }
+        }
+        Some(None)
+    }
+
+    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+        for i in 0..16u64 {
+            let ctrl = self.read_fn(0, 0x208 + i * 16, Width::B4) as u32;
+            if (ctrl & 3) == 0 {
+                continue;
+            }
+            let base = self.read_fn(0, 0x200 + i * 16, Width::B4) << 16;
+            let limit = (self.read_fn(0, 0x204 + i * 16, Width::B4) << 16) | 0xffff;
+            if addr >= base && addr <= limit {
+                let dst = ((ctrl >> 4) & 0xff) as u16;
+                return Some(Some(dst));
+            }
+        }
+        Some(None)
+    }
 }
 
 struct DataFabricView(Rc<RefCell<DataFabric>>, usize);
@@ -1851,8 +1886,10 @@ impl Zeppelin {
                     Rc::clone(&peer_smn),
                     peer_df,
                 );
-                peer_fabric.add_root_bridge(
+                let fabric_id = (u16::from(s) << 7) | (u16::from(d) << 5) | 0x04;
+                peer_fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
+                    fabric_id,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: 0,
