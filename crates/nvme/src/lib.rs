@@ -16,6 +16,11 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use zerocopy::{
+    FromBytes, FromZeros, Immutable, IntoBytes,
+    little_endian::{U16, U32, U64},
+};
+
 use femu_bus::{
     Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma, Ram, Width,
 };
@@ -438,13 +443,79 @@ struct CompQueue {
     phase: bool,
 }
 
-struct Cqe {
-    cqid: u16,
-    sqid: u16,
-    sq_head: u16,
-    cid: u16,
-    dw0: u32,
-    status: u16,
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Submission {
+    opcode: u8,
+    flags: u8,
+    cid: U16,
+    nsid: U32,
+    _reserved: U64,
+    metadata: U64,
+    prp1: U64,
+    prp2: U64,
+    cdw10: U32,
+    cdw11: U32,
+    cdw12: U32,
+    _cdw13_15: [U32; 3],
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Completion {
+    result: U32,
+    _reserved: U32,
+    sq_head: U16,
+    sqid: U16,
+    cid: U16,
+    status_and_phase: U16,
+}
+
+const _: () = {
+    assert!(size_of::<Submission>() == 64);
+    assert!(size_of::<Completion>() == 16);
+};
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct IdentifyController {
+    vendor: U16,
+    subsystem_vendor: U16,
+    serial: [u8; 20],
+    model: [u8; 40],
+    firmware: [u8; 8],
+    _unused72: [u8; 5],
+    mdts: u8,
+    controller_id: U16,
+    version: U32,
+    _unused84: [u8; 512 - 84],
+    sq_entry_size: u8,
+    cq_entry_size: u8,
+    _unused514: U16,
+    namespace_count: U32,
+    _unused520: [u8; 4096 - 520],
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct LbaFormat {
+    metadata_size: U16,
+    data_size_log2: u8,
+    relative_performance: u8,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct IdentifyNamespace {
+    size: U64,
+    capacity: U64,
+    utilization: U64,
+    features: u8,
+    last_format: u8,
+    active_format: u8,
+    _unused27: [u8; 128 - 27],
+    formats: [LbaFormat; 16],
+    _unused192: [u8; 4096 - 192],
 }
 
 /// Ordered 32-bit low-then-high write state for `ASQ` and `ACQ`.
@@ -917,10 +988,12 @@ impl Nvme {
                         _ => break,
                     };
                     budget -= 1;
-                    let mut raw = [0u8; 64];
+                    let mut sqe = Submission::new_zeroed();
                     let ok = sq_base
-                        .checked_add(u64::from(sq_head) * 64)
-                        .is_some_and(|sqe_addr| dma.read_bytes("nvme_sqe", sqe_addr, 4, &mut raw));
+                        .checked_add(u64::from(sq_head) * size_of::<Submission>() as u64)
+                        .is_some_and(|sqe_addr| {
+                            dma.read_bytes("nvme_sqe", sqe_addr, 4, sqe.as_mut_bytes())
+                        });
                     let next_head = (sq_head + 1) % sq_size;
                     if let Some(sq) = self.sqs.get_mut(&qid) {
                         sq.head = next_head;
@@ -928,12 +1001,6 @@ impl Nvme {
                     if !ok {
                         continue;
                     }
-                    let mut sqe = [0u32; 16];
-                    for (i, w) in sqe.iter_mut().enumerate() {
-                        *w = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
-                    }
-
-                    let cid = (sqe[0] >> 16) as u16;
                     let (status, dw0) = if qid == 0 {
                         self.exec_admin(&sqe, &mut dma)
                     } else {
@@ -942,13 +1009,14 @@ impl Nvme {
                     if let Some(status) = status {
                         self.post_cqe(
                             &mut dma,
-                            Cqe {
-                                cqid,
-                                sqid: qid,
-                                sq_head: next_head,
-                                cid,
-                                dw0,
-                                status,
+                            cqid,
+                            Completion {
+                                result: dw0.into(),
+                                _reserved: U32::ZERO,
+                                sq_head: next_head.into(),
+                                sqid: qid.into(),
+                                cid: sqe.cid,
+                                status_and_phase: (status << 1).into(),
                             },
                         );
                     }
@@ -965,24 +1033,26 @@ impl Nvme {
         }
     }
 
-    fn post_cqe<T: DmaTranslator>(&mut self, dma: &mut DmaView<'_, T>, cqe: Cqe) {
-        let Some(cq) = self.cqs.get_mut(&cqe.cqid) else {
+    fn post_cqe<T: DmaTranslator>(
+        &mut self,
+        dma: &mut DmaView<'_, T>,
+        cqid: u16,
+        mut cqe: Completion,
+    ) {
+        let Some(cq) = self.cqs.get_mut(&cqid) else {
             return;
         };
         if cq.size == 0 {
             return;
         }
-        let Some(cqe_addr) = cq.base.checked_add(u64::from(cq.tail) * 16) else {
+        let Some(cqe_addr) = cq
+            .base
+            .checked_add(u64::from(cq.tail) * size_of::<Completion>() as u64)
+        else {
             return;
         };
-        let phase_bit = u32::from(cq.phase);
-        let dw2 = u32::from(cqe.sq_head) | (u32::from(cqe.sqid) << 16);
-        let dw3 = u32::from(cqe.cid) | (phase_bit << 16) | (u32::from(cqe.status) << 17);
-        let mut raw = [0u8; 16];
-        raw[0..4].copy_from_slice(&cqe.dw0.to_le_bytes());
-        raw[8..12].copy_from_slice(&dw2.to_le_bytes());
-        raw[12..16].copy_from_slice(&dw3.to_le_bytes());
-        if !dma.write_bytes("nvme_cqe", cqe_addr, 4, &raw) {
+        cqe.status_and_phase |= u16::from(cq.phase);
+        if !dma.write_bytes("nvme_cqe", cqe_addr, 4, cqe.as_bytes()) {
             return;
         }
         cq.tail += 1;
@@ -998,15 +1068,15 @@ impl Nvme {
 
     fn exec_admin<T: DmaTranslator>(
         &mut self,
-        sqe: &[u32; 16],
+        sqe: &Submission,
         dma: &mut DmaView<'_, T>,
     ) -> (Option<u16>, u32) {
-        let opcode = (sqe[0] & 0xff) as u8;
-        let nsid = sqe[1];
-        let prp1 = u64::from(sqe[6]) | (u64::from(sqe[7]) << 32);
-        let prp2 = u64::from(sqe[8]) | (u64::from(sqe[9]) << 32);
-        let cdw10 = sqe[10];
-        let cdw11 = sqe[11];
+        let opcode = sqe.opcode;
+        let nsid = sqe.nsid.get();
+        let prp1 = sqe.prp1.get();
+        let prp2 = sqe.prp2.get();
+        let cdw10 = sqe.cdw10.get();
+        let cdw11 = sqe.cdw11.get();
 
         match opcode {
             ADMIN_IDENTIFY => {
@@ -1014,16 +1084,17 @@ impl Nvme {
                 let mut buf = [0u8; 4096];
                 match cns {
                     0x01 => {
-                        buf[0..2].copy_from_slice(&self.config.vendor.to_le_bytes());
-                        buf[2..4].copy_from_slice(&self.config.vendor.to_le_bytes());
-                        write_ascii(&mut buf[4..24], self.config.serial.as_bytes());
-                        write_ascii(&mut buf[24..64], self.config.model.as_bytes());
-                        write_ascii(&mut buf[64..72], self.config.firmware.as_bytes());
-                        buf[77] = self.config.mdts;
-                        buf[80..84].copy_from_slice(&self.config.version.to_le_bytes());
-                        buf[512] = 0x66;
-                        buf[513] = 0x44;
-                        buf[516..520].copy_from_slice(&self.max_nsid().to_le_bytes());
+                        let id: &mut IdentifyController = zerocopy::transmute_mut!(&mut buf);
+                        id.vendor.set(self.config.vendor);
+                        id.subsystem_vendor = id.vendor;
+                        write_ascii(&mut id.serial, self.config.serial.as_bytes());
+                        write_ascii(&mut id.model, self.config.model.as_bytes());
+                        write_ascii(&mut id.firmware, self.config.firmware.as_bytes());
+                        id.mdts = self.config.mdts;
+                        id.version.set(self.config.version);
+                        id.sq_entry_size = 0x66; // Required and maximum sizes are 2^6 bytes.
+                        id.cq_entry_size = 0x44;
+                        id.namespace_count.set(self.max_nsid());
                     }
                     0x00 => {
                         let max_nn = self.max_nsid();
@@ -1033,18 +1104,17 @@ impl Nvme {
                         if let Some(ns) = self.namespaces.get(&nsid)
                             && ns.active
                         {
-                            let block_size = ns.block_size();
-                            let sectors = (ns.disk.len() / block_size) as u64;
-                            buf[0..8].copy_from_slice(&sectors.to_le_bytes());
-                            buf[8..16].copy_from_slice(&sectors.to_le_bytes());
-                            buf[16..24].copy_from_slice(&sectors.to_le_bytes());
-                            let nlbaf = ns.lba_formats.len().saturating_sub(1).min(15) as u8;
-                            buf[25] = nlbaf;
-                            buf[26] = ns.flbas_index & 0x0f;
-                            for (i, &(lbads, ms)) in ns.lba_formats.iter().take(16).enumerate() {
-                                let entry = (u32::from(lbads) << 16) | u32::from(ms);
-                                let off = 128 + i * 4;
-                                buf[off..off + 4].copy_from_slice(&entry.to_le_bytes());
+                            let id: &mut IdentifyNamespace = zerocopy::transmute_mut!(&mut buf);
+                            id.size.set((ns.disk.len() / ns.block_size()) as u64);
+                            id.capacity = id.size;
+                            id.utilization = id.size;
+                            id.last_format =
+                                ns.lba_formats.len().min(id.formats.len()).saturating_sub(1) as u8;
+                            id.active_format = ns.flbas_index & 0x0f;
+                            for (entry, &(lbads, ms)) in id.formats.iter_mut().zip(&ns.lba_formats)
+                            {
+                                entry.metadata_size.set(ms);
+                                entry.data_size_log2 = lbads;
                             }
                         }
                     }
@@ -1055,16 +1125,13 @@ impl Nvme {
                         if nsid >= 0xffff_fffe {
                             return (Some(STATUS_INVALID_NAMESPACE), 0);
                         }
-                        let mut slot = 0usize;
-                        for (&id, ns) in &self.namespaces {
-                            if ns.active && id > nsid {
-                                if slot >= 1024 {
-                                    break;
-                                }
-                                let off = slot * 4;
-                                buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
-                                slot += 1;
-                            }
+                        let ids: &mut [U32; 1024] = zerocopy::transmute_mut!(&mut buf);
+                        let active = self
+                            .namespaces
+                            .range(nsid + 1..)
+                            .filter(|(_, ns)| ns.active);
+                        for (slot, (&id, _)) in ids.iter_mut().zip(active) {
+                            slot.set(id);
                         }
                     }
                     _ => {}
@@ -1207,15 +1274,15 @@ impl Nvme {
 
     fn exec_nvm<T: DmaTranslator>(
         &mut self,
-        sqe: &[u32; 16],
+        sqe: &Submission,
         dma: &mut DmaView<'_, T>,
     ) -> (Option<u16>, u32) {
-        let opcode = (sqe[0] & 0xff) as u8;
-        let nsid = sqe[1];
-        let prp1 = u64::from(sqe[6]) | (u64::from(sqe[7]) << 32);
-        let prp2 = u64::from(sqe[8]) | (u64::from(sqe[9]) << 32);
-        let slba = u64::from(sqe[10]) | (u64::from(sqe[11]) << 32);
-        let nlb = u64::from(sqe[12] & 0xffff) + 1;
+        let opcode = sqe.opcode;
+        let nsid = sqe.nsid.get();
+        let prp1 = sqe.prp1.get();
+        let prp2 = sqe.prp2.get();
+        let slba = u64::from(sqe.cdw10.get()) | (u64::from(sqe.cdw11.get()) << 32);
+        let nlb = u64::from(sqe.cdw12.get() & 0xffff) + 1;
 
         if self.config.faults.transient_io_errors > 0 {
             self.config.faults.transient_io_errors -= 1;

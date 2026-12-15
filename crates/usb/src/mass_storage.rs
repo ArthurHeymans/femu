@@ -3,6 +3,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use femu_storage::scsi;
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, big_endian as be, little_endian::U32,
+};
+
 use crate::bus::{SetupPacket, TransferResult, UsbDevice, UsbSpeed};
 
 const SECTOR_SIZE: usize = 512;
@@ -35,6 +40,95 @@ pub struct StorageFaults {
     pub non_zero_interface: bool,
 }
 
+/// USB bulk-only transport wrappers use little endian. SCSI fields use big endian.
+#[derive(FromBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct CommandBlockWrapper {
+    signature: U32,
+    tag: U32,
+    transfer_length: U32,
+    flags: u8,
+    lun: u8,
+    command_length: u8,
+    command: [u8; 16],
+}
+
+/// READ, WRITE and SYNCHRONIZE CACHE share this ten-byte command format.
+#[derive(FromBytes, Immutable)]
+#[repr(C)]
+struct BlockCommand10 {
+    opcode: u8,
+    flags: u8,
+    lba: be::U32,
+    group: u8,
+    blocks: be::U16,
+    control: u8,
+    _padding: [u8; 6],
+}
+
+#[derive(Clone, Copy, IntoBytes, Immutable)]
+#[repr(C)]
+struct CommandStatusWrapper {
+    signature: U32,
+    tag: U32,
+    residue: U32,
+    status: u8,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Inquiry {
+    peripheral: u8,
+    removable: u8,
+    version: u8,
+    response_format: u8,
+    additional_length: u8,
+    flags: [u8; 3],
+    vendor: [u8; 8],
+    product: [u8; 16],
+    revision: [u8; 4],
+}
+
+const DISK_INQUIRY: Inquiry = Inquiry {
+    peripheral: 0,
+    removable: 0x80,
+    version: 4,
+    response_format: 2,
+    additional_length: 31,
+    flags: [0; 3],
+    vendor: *b"FEMU    ",
+    product: *b"VIRTUAL USB DISK",
+    revision: *b"0001",
+};
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct ModeHeader6 {
+    length: u8,
+    medium: u8,
+    device_specific: u8,
+    descriptor_length: u8,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct ModeHeader10 {
+    length: be::U16,
+    medium: u8,
+    device_specific: u8,
+    long_lba: u8,
+    reserved: u8,
+    descriptor_length: be::U16,
+}
+
+const _: () = {
+    assert!(size_of::<CommandBlockWrapper>() == 31);
+    assert!(size_of::<CommandStatusWrapper>() == 13);
+    assert!(size_of::<Inquiry>() == 36);
+    assert!(size_of::<ModeHeader6>() == 4);
+    assert!(size_of::<ModeHeader10>() == 8);
+};
+
 enum BotPhase {
     Command,
     DataIn {
@@ -52,10 +146,10 @@ enum BotPhase {
     },
     /// BOT §6.7.2: STALL bulk-in on data-in error before returning CSW.
     StallThenStatus {
-        csw: [u8; 13],
+        csw: CommandStatusWrapper,
     },
     Status {
-        csw: [u8; 13],
+        csw: CommandStatusWrapper,
     },
 }
 
@@ -122,13 +216,13 @@ impl MassStorage {
         (self.disk.borrow().len() / SECTOR_SIZE) as u32
     }
 
-    fn make_csw(tag: u32, residue: u32, status: u8) -> [u8; 13] {
-        let mut csw = [0u8; 13];
-        csw[0..4].copy_from_slice(&CSW_SIGNATURE.to_le_bytes());
-        csw[4..8].copy_from_slice(&tag.to_le_bytes());
-        csw[8..12].copy_from_slice(&residue.to_le_bytes());
-        csw[12] = status;
-        csw
+    fn make_csw(tag: u32, residue: u32, status: u8) -> CommandStatusWrapper {
+        CommandStatusWrapper {
+            signature: CSW_SIGNATURE.into(),
+            tag: tag.into(),
+            residue: residue.into(),
+            status,
+        }
     }
 
     fn msc_interface(&self) -> u8 {
@@ -221,17 +315,27 @@ impl MassStorage {
     }
 
     fn handle_cbw(&mut self, data: &[u8]) -> TransferResult {
-        if data.len() != 31 {
+        let Ok(cbw) = CommandBlockWrapper::ref_from_bytes(data) else {
+            return TransferResult::Stall;
+        };
+        if cbw.signature.get() != CBW_SIGNATURE {
             return TransferResult::Stall;
         }
-        let sig = u32::from_le_bytes(data[0..4].try_into().unwrap());
-        if sig != CBW_SIGNATURE {
-            return TransferResult::Stall;
-        }
-        let tag = u32::from_le_bytes(data[4..8].try_into().unwrap());
-        let transfer_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-        let flags = data[12];
-        let cb = &data[15..31];
+        let tag = cbw.tag.get();
+        let transfer_len = cbw.transfer_length.get() as usize;
+        let flags = cbw.flags;
+        let cb = &cbw.command;
+        let block: &BlockCommand10 = zerocopy::transmute_ref!(cb);
+        let reply = |mut buf: Vec<u8>| {
+            buf.truncate(transfer_len);
+            BotPhase::DataIn {
+                tag,
+                buf,
+                offset: 0,
+                expected: transfer_len,
+                status: 0,
+            }
+        };
 
         match cb[0] {
             0x00 => {
@@ -256,41 +360,11 @@ impl MassStorage {
                 TransferResult::ack()
             }
             0x03 => {
-                let mut buf = vec![0u8; 18];
-                buf[0] = 0x70;
-                buf[2] = self.sense.0;
-                buf[7] = 10;
-                buf[12] = self.sense.1;
-                buf[13] = self.sense.2;
-                self.sense = (0, 0, 0);
-                buf.truncate(transfer_len);
-                self.phase = BotPhase::DataIn {
-                    tag,
-                    buf,
-                    offset: 0,
-                    expected: transfer_len,
-                    status: 0,
-                };
+                self.phase = reply(scsi::request_sense(std::mem::take(&mut self.sense)));
                 TransferResult::ack()
             }
             0x12 => {
-                let mut buf = vec![0u8; 36];
-                buf[0] = 0x00;
-                buf[1] = 0x80;
-                buf[2] = 0x04;
-                buf[3] = 0x02;
-                buf[4] = 31;
-                buf[8..16].copy_from_slice(b"FEMU    ");
-                buf[16..32].copy_from_slice(b"VIRTUAL USB DISK");
-                buf[32..36].copy_from_slice(b"0001");
-                buf.truncate(transfer_len);
-                self.phase = BotPhase::DataIn {
-                    tag,
-                    buf,
-                    offset: 0,
-                    expected: transfer_len,
-                    status: 0,
-                };
+                self.phase = reply(DISK_INQUIRY.as_bytes().to_vec());
                 TransferResult::ack()
             }
             0x1a | 0x5a => {
@@ -304,44 +378,41 @@ impl MassStorage {
                     };
                 } else {
                     let wp = if self.faults.write_protected { 0x80 } else { 0 };
-                    // MODE SENSE(6) and (10) place device-specific parameters
-                    // at different offsets. This device has no block descriptors.
                     let (mut buf, allocation) = if cb[0] == 0x1a {
-                        (vec![3, 0, wp, 0], usize::from(cb[4]))
+                        let header = ModeHeader6 {
+                            length: 3,
+                            medium: 0,
+                            device_specific: wp,
+                            descriptor_length: 0,
+                        };
+                        (header.as_bytes().to_vec(), usize::from(cb[4]))
                     } else {
+                        let header = ModeHeader10 {
+                            length: 6.into(),
+                            medium: 0,
+                            device_specific: wp,
+                            long_lba: 0,
+                            reserved: 0,
+                            descriptor_length: be::U16::ZERO,
+                        };
                         (
-                            vec![0, 6, 0, wp, 0, 0, 0, 0],
+                            header.as_bytes().to_vec(),
                             usize::from(u16::from_be_bytes([cb[7], cb[8]])),
                         )
                     };
-                    buf.truncate(transfer_len.min(allocation));
-                    self.phase = BotPhase::DataIn {
-                        tag,
-                        buf,
-                        offset: 0,
-                        expected: transfer_len,
-                        status: 0,
-                    };
+                    buf.truncate(allocation);
+                    self.phase = reply(buf);
                 }
                 TransferResult::ack()
             }
             0x25 => {
                 let last_lba = self.sector_count().saturating_sub(1);
-                let mut buf = [0u8; 8];
-                buf[0..4].copy_from_slice(&last_lba.to_be_bytes());
-                buf[4..8].copy_from_slice(&(SECTOR_SIZE as u32).to_be_bytes());
-                self.phase = BotPhase::DataIn {
-                    tag,
-                    buf: buf[..buf.len().min(transfer_len)].to_vec(),
-                    offset: 0,
-                    expected: transfer_len,
-                    status: 0,
-                };
+                self.phase = reply(scsi::read_capacity_10(last_lba, SECTOR_SIZE as u32));
                 TransferResult::ack()
             }
             0x28 => {
-                let lba = u32::from_be_bytes(cb[2..6].try_into().unwrap()) as usize;
-                let blocks = u16::from_be_bytes(cb[7..9].try_into().unwrap()) as usize;
+                let lba = block.lba.get() as usize;
+                let blocks = usize::from(block.blocks.get());
                 let start = lba.saturating_mul(SECTOR_SIZE);
                 let len = blocks.saturating_mul(SECTOR_SIZE);
                 if self.faults.phase_error_on_read_count > 0 {
@@ -381,9 +452,9 @@ impl MassStorage {
             }
             // SYNCHRONIZE CACHE(10). WRITE(10) commits to the backing image
             // before returning its CSW, so there is no volatile cache to drain.
-            0x35 if (10..=16).contains(&data[14]) && transfer_len == 0 => {
-                let lba = u32::from_be_bytes(cb[2..6].try_into().unwrap());
-                let blocks = u32::from(u16::from_be_bytes(cb[7..9].try_into().unwrap()));
+            0x35 if (10..=16).contains(&cbw.command_length) && transfer_len == 0 => {
+                let lba = block.lba.get();
+                let blocks = u32::from(block.blocks.get());
                 let sectors = self.sector_count();
                 let invalid = lba >= sectors || blocks > sectors - lba;
                 if invalid {
@@ -395,8 +466,8 @@ impl MassStorage {
                 TransferResult::ack()
             }
             0x2a => {
-                let lba = u32::from_be_bytes(cb[2..6].try_into().unwrap()) as u64;
-                let blocks = u16::from_be_bytes(cb[7..9].try_into().unwrap()) as usize;
+                let lba = u64::from(block.lba.get());
+                let blocks = usize::from(block.blocks.get());
                 let len = blocks.saturating_mul(SECTOR_SIZE);
                 if len == 0 {
                     self.phase = BotPhase::Status {
@@ -596,6 +667,7 @@ impl UsbDevice for MassStorage {
                 TransferResult::Stall
             }
             BotPhase::Status { csw } => {
+                let csw = csw.as_bytes();
                 let out = csw[..csw.len().min(max_len)].to_vec();
                 self.phase = BotPhase::Command;
                 TransferResult::Done(out)

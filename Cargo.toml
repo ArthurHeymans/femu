@@ -36,8 +36,10 @@ femu-pci = { path = "crates/pci" }
 femu-sdhci = { path = "crates/sdhci" }
 femu-smbus = { path = "crates/smbus" }
 femu-spi = { path = "crates/spi" }
+femu-storage = { path = "crates/storage" }
 femu-usb = { path = "crates/usb" }
 femu-x86 = { path = "crates/x86" }
+zerocopy = { version = "0.8", features = ["derive"] }
 miniz_oxide = "0.8"
 sha1 = "0.10"
 sha2 = "0.10"

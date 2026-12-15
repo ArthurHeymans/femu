@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 femu-bus.workspace = true
 femu-pci.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 femu-pc.workspace = true

@@ -80,6 +80,9 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "femu-storage",
+ "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
@@ -188,6 +191,7 @@ dependencies = [
  "femu-bus",
  "femu-pc",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]
@@ -198,6 +202,7 @@ dependencies = [
  "femu-core",
  "femu-i2c",
  "femu-pci",
+ "femu-storage",
  "femu-x86",
  "sha1",
  "sha2",
@@ -217,6 +222,7 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]
@@ -232,13 +238,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-storage"
+version = "0.1.0"
+dependencies = [
+ "tock-registers",
+ "zerocopy",
+]
+
+[[package]]
 name = "femu-usb"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-pc",
  "femu-pci",
+ "femu-storage",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
@@ -363,3 +379,23 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "zerocopy"
+version = "0.8.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
+dependencies = [
+ "zerocopy-derive",
+]
+
+[[package]]
+name = "zerocopy-derive"
+version = "0.8.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
