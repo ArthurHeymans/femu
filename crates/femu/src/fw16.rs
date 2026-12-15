@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
 use femu_amd::psp_boot;
-use femu_bus::{Clock, Latch};
+use femu_bus::{Clock, Device, Latch, Width};
 use femu_pc::chromeec::{ChromeEcCmdPort, ChromeEcMemmap, ChromeEcPacket, ChromeEcState};
 use femu_pci::Bdf;
 
@@ -61,9 +61,10 @@ pub fn chipset(
     phoenix
         .io
         .map(0xe00, 256, "chromeec_mem", ChromeEcMemmap(ec))?;
-    phoenix
-        .io
-        .map(0xf00, 256, "chromeec_ext", Latch::<256>::default())?;
+    let mut ec_ext = Latch::<256>::default();
+    // Framework EC UCSI 2.0 version at memmap 0x112..0x113 (I/O 0xf12..0xf13).
+    ec_ext.write(0x12, Width::B2, 0x0200);
+    phoenix.io.map(0xf00, 256, "chromeec_ext", ec_ext)?;
 
     Ok(phoenix)
 }
