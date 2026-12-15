@@ -34,7 +34,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode};
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
     FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
@@ -746,7 +746,7 @@ impl Am4Smn {
                 // Echoes arg0 (7)
                 self.smu_args[0] = arg0;
             }
-            (Am4SmuGen::V10, 0x03) => {
+            (Am4SmuGen::V10 | Am4SmuGen::V12, 0x03) => {
                 // BiosIfVersion 0x13
                 self.smu_args[0] = 0x13;
             }
@@ -770,6 +770,13 @@ impl Am4Smn {
             // ReadBistInfo (0 = pass)
             (Am4SmuGen::V11, 0x0f) | (Am4SmuGen::V12, 0x45) => {
                 self.smu_args[0] = 0;
+            }
+            // SmuV11 CPPC nominal / lowest frequency queries (MHz)
+            (Am4SmuGen::V11, 0x3f) => {
+                self.smu_args[0] = 3600;
+            }
+            (Am4SmuGen::V11, 0x40) => {
+                self.smu_args[0] = 2200;
             }
             _ => {}
         }
@@ -1254,6 +1261,8 @@ pub struct Am4 {
     pub ioapic: IoApic,
     pub nbio_ioapic: IoApic,
     pub com1: Uart,
+    pub fch_uarts: FchUarts,
+    isa_irqs: [Line; 16],
     irq_pit: Line,
     irq_kbc: Line,
     irq_com1: Line,
@@ -1295,6 +1304,40 @@ fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
     for (i, &b) in data.iter().enumerate() {
         ram.write(addr + i as u64, Width::B1, u64::from(b));
     }
+}
+
+/// Builds a 256-byte JEDEC DDR4 UDIMM SPD image (8 GiB 1Rx8 DDR4-3200) with a
+/// valid CRC-16 over bytes `0..126` for SMBus0 DIMM0 (`0x50`).
+fn ddr4_spd_256() -> Vec<u8> {
+    let mut spd = vec![0u8; 256];
+    spd[0] = 0x23; // 384 bytes used, 512 bytes total
+    spd[1] = 0x11; // SPD revision 1.1
+    spd[2] = 0x0c; // DDR4 SDRAM
+    spd[3] = 0x02; // UDIMM
+    spd[4] = 0x85; // 8 Gb die, 4 bank groups, 4 banks/group
+    spd[5] = 0x21; // 16 row bits, 10 col bits
+    spd[6] = 0x00; // monolithic
+    spd[11] = 0x03; // 1.2V operable/endurant
+    spd[12] = 0x01; // 1 rank, x8 device width
+    spd[13] = 0x03; // 64-bit primary bus, no ECC
+    spd[17] = 0x00; // MTB = 125 ps, FTB = 1 ps
+    spd[18] = 0x05; // tCKAVGmin = 0.625 ns (DDR4-3200)
+    spd[19] = 0x0d; // tCKAVGmax = 1.6 ns
+    // CRC-16 (poly 0x1021, init 0) over bytes 0..126 stored little-endian at 126..128.
+    let mut crc = 0u16;
+    for &b in &spd[..126] {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    spd[126] = (crc & 0xff) as u8;
+    spd[127] = (crc >> 8) as u8;
+    spd
 }
 
 impl Am4 {
@@ -1449,11 +1492,14 @@ impl Am4 {
         for i in 0..6 {
             lpc.header.set_unused_bar(i);
         }
-        // Enable legacy COM1 (0x3f8), KBC (0x60/0x64), and SIO (0x2e/0x2f) decodes; SPI base = 0xfec1_0002.
+        // Enable legacy COM1 (0x3f8), KBC (0x60/0x64), and SIO (0x2e/0x2f) decodes;
+        // ROM2 = 0xff00_0000..=0xffff_ffff, SPI base = 0xfec1_0002, ROM3 = 0xfd_0000_0000.
         lpc.write(0x44, Width::B4, 0xff03_ffd5);
         lpc.write(0x48, Width::B4, 0x0100_0001);
         lpc.write(0x6c, Width::B4, 0xffff_ff00);
         lpc.write(0xa0, Width::B4, 0xfec1_0002);
+        lpc.write(0xa8, Width::B4, 0x0000_0000);
+        lpc.write(0xac, Width::B4, 0x0000_00fd);
         pci_functions.insert(Bdf::new(0, 0x14, 3), lpc);
 
         let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
@@ -1465,8 +1511,9 @@ impl Am4 {
         let irq_com1 = isa_irqs[4].clone();
         let pit = Pit::new(clock.clone(), irq_pit.clone());
         let com1 = Uart::new(console).with_interrupt(irq_com1.clone());
+        let fch_uarts = FchUarts::new(Box::new(std::io::sink()));
         let kbc = I8042::new(irq_kbc.clone());
-        let pic = Pic::new(isa_irqs);
+        let pic = Pic::new(isa_irqs.clone());
 
         let cmos = Cmos::default();
         let gpio = AmdGpio::new(256);
@@ -1498,6 +1545,10 @@ impl Am4 {
         let psp_mmio_proxy = PspBarMmio::new(smn.clone());
         let pt_xhci = PromontoryXhci::new(clock.clone());
         let pt_sata = PromontorySata::new(clock.clone());
+        let mut smbus0 = AmdSmbus::default();
+        smbus0
+            .bus
+            .attach(0x50, femu_smbus::Eeprom::new(ddr4_spd_256()));
 
         Self {
             cpu,
@@ -1523,6 +1574,8 @@ impl Am4 {
             ioapic,
             nbio_ioapic,
             com1,
+            fch_uarts,
+            isa_irqs,
             irq_pit,
             irq_kbc,
             irq_com1,
@@ -1543,7 +1596,7 @@ impl Am4 {
             apm_port,
             fch_smi_sts,
             port61: Port61::new(clock),
-            smbus0: AmdSmbus::default(),
+            smbus0,
             smbus1: AmdSmbus::default(),
             cf9,
             espi_mmio: {
@@ -1601,14 +1654,42 @@ impl Am4 {
         (base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000).then_some(base)
     }
 
-    fn flash_offset(&self, addr: u64) -> Option<u64> {
+    fn flash_offset(&mut self, addr: u64) -> Option<u64> {
         let flash_len = self.flash.len() as u64;
-        let rom_base = 0x1_0000_0000u64.saturating_sub(flash_len.min(0x0100_0000));
-        if addr >= rom_base && addr < 0x1_0000_0000 {
-            Some(addr - rom_base)
-        } else {
-            None
+        if flash_len == 0 {
+            return None;
         }
+        // 1. ROM2 top-of-4G window (0xff00_0000..=0xffff_ffff), honoring SPIx5C rom_page for >16 MiB flash.
+        let rom2_size = flash_len.min(0x0100_0000);
+        let rom2_base = 0x1_0000_0000u64 - rom2_size;
+        if (rom2_base..0x1_0000_0000).contains(&addr) {
+            if flash_len > 0x0100_0000 {
+                let max_bank = (flash_len >> 24).saturating_sub(1);
+                let bank = (u64::from(self.spi.rom_page()) & max_bank) << 24;
+                let off = bank + (addr - 0xff00_0000);
+                if off < flash_len {
+                    return Some(off);
+                }
+            }
+            return Some(addr - rom2_base);
+        }
+        // 2. ROM3 64 MiB linear window (SPIx60/SPIx64 or LPC 00:14.3 0xa8/0xac).
+        let rom3 = self.spi.rom3_base().or_else(|| {
+            let lpc = self.pci_functions.get_mut(&Bdf::new(0, 0x14, 3))?;
+            let lo = lpc.read(0xa8, Width::B4);
+            let hi = lpc.read(0xac, Width::B4);
+            let base = (hi << 32) | (lo & !0x03ff_ffff);
+            (base != 0).then_some(base)
+        });
+        if let Some(rom3) = rom3
+            && (rom3..rom3 + 0x0400_0000).contains(&addr)
+        {
+            let off = addr - rom3;
+            if off < flash_len {
+                return Some(off);
+            }
+        }
+        None
     }
 
     fn process_psp_cmd(&mut self) {
@@ -1829,6 +1910,12 @@ impl Chipset for Am4 {
                 return Some(Hit::new(&mut self.i2c[i], addr - base, "fch_i2c"));
             }
         }
+        if FchUarts::decodes(addr) {
+            return self
+                .fch_uarts
+                .memory(addr)
+                .map(|(uart, off)| Hit::new(uart, off, "fch_uart"));
+        }
         if let Some(base) = self.iommu_mmio_base()
             && (base..base + 0x8_0000).contains(&addr)
         {
@@ -1920,6 +2007,17 @@ impl Chipset for Am4 {
                 if pm1_base != 0 && (pm1_base..pm1_base.saturating_add(8)).contains(&port) {
                     return Some(Hit::new(&mut self.pm1, u64::from(port - pm1_base), "pm1"));
                 }
+                let pm00 = self.fch_mmio_view.read(0x300, Width::B2) as u16;
+                let smbus_base = pm00 & 0xff00;
+                if smbus_base != 0
+                    && (smbus_base..smbus_base.saturating_add(0x20)).contains(&port)
+                {
+                    return Some(Hit::new(
+                        &mut self.smbus0,
+                        u64::from(port - smbus_base),
+                        "smbus0",
+                    ));
+                }
                 None
             }
         }
@@ -1942,6 +2040,8 @@ impl Chipset for Am4 {
 
     fn tick(&mut self) {
         self.pit.tick();
+        self.pci_intr
+            .deliver_uarts(&self.fch_uarts, &mut self.ioapic, &self.isa_irqs);
         self.ioapic.set_level(1, self.irq_kbc.level());
         self.ioapic.set_level(4, self.irq_com1.level());
         self.hpet
@@ -2237,5 +2337,61 @@ mod tests {
         assert_eq!(vmr_map[1], 0);
         assert_eq!(vmr_map[1 + 1 + 5 * 3], 5); // Vermeer CCX 0 core 5 active
         assert_eq!(vmr_map[1 + 1 + 8 * 3], 0xff); // Vermeer CCX 1 unused
+    }
+
+    #[test]
+    fn rom3_window_and_ddr4_spd_are_valid() {
+        let spd = ddr4_spd_256();
+        assert_eq!(spd[2], 0x0c); // DDR4
+        let mut crc = 0u16;
+        for &b in &spd[..126] {
+            crc ^= u16::from(b) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        assert_eq!(u16::from_le_bytes([spd[126], spd[127]]), crc);
+
+        // Verify ROM3 base (0xfd_0000_0000) decodes flash linearly alongside ROM2.
+        let mut flash = vec![0xffu8; 16 * 1024 * 1024];
+        flash[0x20000..0x20004].copy_from_slice(&0x55aa_55aau32.to_le_bytes());
+        let boot = PspBootImage {
+            efs_off: 0x20000,
+            reset_image: vec![0x90; 0x100],
+            reset_dst: 0x09bf_ffe0,
+            reset_cs_base: 0x09ff_0000,
+            bl2_ram_addr: 0x0a00_0000,
+            bl2_bytes: Vec::new(),
+            apob_dst: None,
+            boot_slot: crate::psp_boot::PspBootSlot::Single,
+            bios_dir_off: 0,
+            rom_page: 0,
+            active_slot_range: None,
+            efs_gen_word: 0,
+            flash_window_base: 0,
+        };
+        let mut am4 = Am4::new(
+            flash,
+            boot,
+            Clock::new(),
+            Box::new(std::io::sink()),
+            Am4Config::b450(Am4Cpu::Vermeer, CoreCount::new(2).unwrap()),
+        );
+        let rom2 = {
+            let hit = am4.memory(0xff02_0000, Access::default()).expect("ROM2 hit");
+            hit.device.read(hit.offset, Width::B4)
+        };
+        let rom3 = {
+            let hit = am4
+                .memory(0x0000_00fd_0002_0000, Access::default())
+                .expect("ROM3 hit");
+            hit.device.read(hit.offset, Width::B4)
+        };
+        assert_eq!(rom2, 0x55aa_55aa);
+        assert_eq!(rom3, 0x55aa_55aa);
     }
 }
