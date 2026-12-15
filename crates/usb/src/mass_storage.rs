@@ -1,6 +1,6 @@
 //! Virtual USB Mass Storage (Bulk-Only Transport + SCSI) with fault injection.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::bus::{SetupPacket, TransferResult, UsbDevice, UsbSpeed};
@@ -23,6 +23,8 @@ pub struct StorageFaults {
     pub phase_error_on_read_count: u32,
     /// Linux `US_FL_NO_WP_DETECT`: fail MODE SENSE(6) and MODE SENSE(10) with CHECK CONDITION.
     pub fail_mode_sense: bool,
+    /// Report WP in MODE SENSE and reject WRITE(10) with DATA PROTECT.
+    pub write_protected: bool,
     /// Linux `US_FL_MAX_SECTORS_64`: cap `READ(10)` data phase to N sectors with accurate residue.
     pub max_read_sectors: Option<u16>,
     /// BOT §3.2: STALL `GET_MAX_LUN` on single-LUN devices.
@@ -63,7 +65,7 @@ pub struct MassStorage {
     address: u8,
     configured: bool,
     bulk_in_halted: bool,
-    disk: Vec<u8>,
+    disk: Rc<RefCell<Vec<u8>>>,
     phase: BotPhase,
     sense: (u8, u8, u8),
     pub faults: StorageFaults,
@@ -84,7 +86,7 @@ impl MassStorage {
             address: 0,
             configured: false,
             bulk_in_halted: false,
-            disk,
+            disk: Rc::new(RefCell::new(disk)),
             phase: BotPhase::Command,
             sense: (0, 0, 0),
             faults: StorageFaults::default(),
@@ -109,8 +111,15 @@ impl MassStorage {
         Rc::clone(&self.writes)
     }
 
+    /// Retain a readback handle before attaching the device to a USB bus.
+    /// Each call returns an independent image suitable for a new machine.
+    pub fn snapshot_reader(&self) -> impl Fn() -> Vec<u8> + use<> {
+        let disk = Rc::clone(&self.disk);
+        move || disk.borrow().clone()
+    }
+
     fn sector_count(&self) -> u32 {
-        (self.disk.len() / SECTOR_SIZE) as u32
+        (self.disk.borrow().len() / SECTOR_SIZE) as u32
     }
 
     fn make_csw(tag: u32, residue: u32, status: u8) -> [u8; 13] {
@@ -284,7 +293,7 @@ impl MassStorage {
                 };
                 TransferResult::ack()
             }
-            0x1a => {
+            0x1a | 0x5a => {
                 if self.faults.fail_mode_sense {
                     self.sense = (0x05, 0x20, 0x00);
                     let csw = Self::make_csw(tag, transfer_len as u32, 1);
@@ -294,8 +303,18 @@ impl MassStorage {
                         BotPhase::Status { csw }
                     };
                 } else {
-                    let mut buf = vec![3, 0, 0, 0];
-                    buf.truncate(transfer_len);
+                    let wp = if self.faults.write_protected { 0x80 } else { 0 };
+                    // MODE SENSE(6) and (10) place device-specific parameters
+                    // at different offsets. This device has no block descriptors.
+                    let (mut buf, allocation) = if cb[0] == 0x1a {
+                        (vec![3, 0, wp, 0], usize::from(cb[4]))
+                    } else {
+                        (
+                            vec![0, 6, 0, wp, 0, 0, 0, 0],
+                            usize::from(u16::from_be_bytes([cb[7], cb[8]])),
+                        )
+                    };
+                    buf.truncate(transfer_len.min(allocation));
                     self.phase = BotPhase::DataIn {
                         tag,
                         buf,
@@ -339,7 +358,7 @@ impl MassStorage {
                     self.phase = BotPhase::StallThenStatus {
                         csw: Self::make_csw(tag, transfer_len as u32, 2),
                     };
-                } else if start.saturating_add(len) > self.disk.len() {
+                } else if start.saturating_add(len) > self.disk.borrow().len() {
                     self.sense = (0x05, 0x21, 0x00);
                     self.phase = BotPhase::StallThenStatus {
                         csw: Self::make_csw(tag, transfer_len as u32, 1),
@@ -352,12 +371,27 @@ impl MassStorage {
                     self.reads.set(self.reads.get() + 1);
                     self.phase = BotPhase::DataIn {
                         tag,
-                        buf: self.disk[start..start + capped_len].to_vec(),
+                        buf: self.disk.borrow()[start..start + capped_len].to_vec(),
                         offset: 0,
                         expected: transfer_len,
                         status: 0,
                     };
                 }
+                TransferResult::ack()
+            }
+            // SYNCHRONIZE CACHE(10). WRITE(10) commits to the backing image
+            // before returning its CSW, so there is no volatile cache to drain.
+            0x35 if (10..=16).contains(&data[14]) && transfer_len == 0 => {
+                let lba = u32::from_be_bytes(cb[2..6].try_into().unwrap());
+                let blocks = u32::from(u16::from_be_bytes(cb[7..9].try_into().unwrap()));
+                let sectors = self.sector_count();
+                let invalid = lba >= sectors || blocks > sectors - lba;
+                if invalid {
+                    self.sense = (0x05, 0x21, 0x00);
+                }
+                self.phase = BotPhase::Status {
+                    csw: Self::make_csw(tag, 0, u8::from(invalid)),
+                };
                 TransferResult::ack()
             }
             0x2a => {
@@ -489,16 +523,22 @@ impl UsbDevice for MassStorage {
                 *remaining_bytes -= take;
                 if *remaining_bytes == 0 {
                     let start = (*lba as usize).saturating_mul(SECTOR_SIZE);
-                    let status = if start.saturating_add(buf.len()) <= self.disk.len() {
-                        self.disk[start..start + buf.len()].copy_from_slice(buf);
+                    let mut disk = self.disk.borrow_mut();
+                    let status = if self.faults.write_protected {
+                        self.sense = (0x07, 0x27, 0x00);
+                        1
+                    } else if start.saturating_add(buf.len()) <= disk.len() {
+                        disk[start..start + buf.len()].copy_from_slice(buf);
                         self.writes.set(self.writes.get() + 1);
                         0
                     } else {
+                        self.sense = (0x05, 0x21, 0x00);
                         1
                     };
                     let tag = *tag;
+                    let residue = if status == 0 { 0 } else { buf.len() as u32 };
                     self.phase = BotPhase::Status {
-                        csw: Self::make_csw(tag, 0, status),
+                        csw: Self::make_csw(tag, residue, status),
                     };
                 }
                 TransferResult::ack()
