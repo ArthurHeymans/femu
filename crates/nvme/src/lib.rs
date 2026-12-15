@@ -1113,6 +1113,8 @@ impl Nvme {
                         id.sq_entry_size = 0x66; // Required and maximum sizes are 2^6 bytes.
                         id.cq_entry_size = 0x44;
                         id.namespace_count.set(self.max_nsid());
+                        let subnqn = b"nqn.2014-08.org.nvmexpress:uuid:00000000-0000-0000-0000-000000000001";
+                        buf[768..768 + subnqn.len()].copy_from_slice(subnqn);
                     }
                     0x00 => {
                         let max_nn = self.max_nsid();

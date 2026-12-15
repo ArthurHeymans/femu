@@ -318,9 +318,10 @@ impl<C: Chipset> Machine<C> {
             system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
         }
         if cpu.interruptible() {
+            let apic_id = system.cores[index].topology.apic_id;
             let vector = system.cores[index].lapic.next_vector().or_else(|| {
-                (index == 0 && system.chipset.interrupt_pending()).then(|| {
-                    let vec = system.chipset.acknowledge_interrupt();
+                system.chipset.interrupt_pending_for(apic_id).then(|| {
+                    let vec = system.chipset.acknowledge_interrupt_for(apic_id);
                     system.cores[index].lapic.mark_in_service(vec);
                     vec
                 })

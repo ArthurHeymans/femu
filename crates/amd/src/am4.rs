@@ -531,22 +531,26 @@ impl Am4Smn {
         regs.insert(SMU_THREAD_ENABLE_LEGACY, 1);
         regs.insert(SMU_THREAD_ENABLE_SSP, 1);
         regs.insert(NBIO_IOAPIC_ID_REG, 24);
-        // Default IOHC bridge remap + NBIO IOAPIC interrupt routing for sblink, nvme, and 00:08.1
-        // (groups 0, 1, 2 so devices behind each root port get distinct non-overlapping pins).
-        let sblink = cpu.sblink_bridge();
-        let nvme = cpu.nvme_bridge();
-        regs.insert(
-            IOHC_DEV_REMAP_BASE,
-            u32::from((sblink.device << 3) | sblink.function),
-        );
-        regs.insert(NBIO_BR_INT_ROUTING_BASE, 0x0000_0000); // group 0, swizzle 0 -> pins 0..3
-        regs.insert(
-            IOHC_DEV_REMAP_BASE + 4,
-            u32::from((nvme.device << 3) | nvme.function),
-        );
-        regs.insert(NBIO_BR_INT_ROUTING_BASE + 4, 0x0000_0001); // group 1, swizzle 0 -> pins 4..7
-        regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
-        regs.insert(NBIO_BR_INT_ROUTING_BASE + 16 * 4, 0x0000_0022); // group 2, swizzle 2 -> pins 8..11
+        // Hardware reset defaults for IOHC_DEV_REMAP (0x13b1_00b8 + idx*4) and
+        // NBIO_BR_INT_ROUTING (0x1430_0040 + idx*4) matching AMD NBIO PPR bridge indices
+        // so firmware writes to 0x1430_0040 + idx*4 match the intended root port.
+        let bridge_remaps: &[(u32, u8, u32)] = &[
+            (0, (1 << 3) | 1, 0x0000_0000),  // 00:01.1 (GPP0 / NVMe) -> group 0 (GSI 24..27)
+            (1, (1 << 3) | 2, 0x0000_0000),  // 00:01.2 (GPP1 / ZP-RV sblink) -> group 0
+            (2, (1 << 3) | 3, 0x0000_0000),  // 00:01.3 (GPP2 / SSP sblink) -> group 0
+            (3, (1 << 3) | 4, 0x0000_0001),  // 00:01.4 -> group 1
+            (4, (1 << 3) | 5, 0x0000_0001),  // 00:01.5 -> group 1
+            (5, (1 << 3) | 6, 0x0000_0001),  // 00:01.6 (RV NVMe) -> group 1
+            (6, (1 << 3) | 7, 0x0000_0001),  // 00:01.7 -> group 1
+            (7, (2 << 3) | 1, 0x0000_0000),  // 00:02.1 (RN sblink) -> group 0
+            (8, (2 << 3) | 2, 0x0000_0001),  // 00:02.2 (RN NVMe) -> group 1
+            (9, (3 << 3) | 1, 0x0000_0002),  // 00:03.1 (x16 PEG) -> group 2
+            (16, (8 << 3) | 1, 0x0000_0023), // 00:08.1 (Internal Bus A) -> group 3, swizzle 2
+        ];
+        for &(idx, devfn, default_routing) in bridge_remaps {
+            regs.insert(IOHC_DEV_REMAP_BASE + idx * 4, u32::from(devfn));
+            regs.insert(NBIO_BR_INT_ROUTING_BASE + idx * 4, default_routing);
+        }
         // LC_STATE0 = 0x10 (L0 active) for early-trained sb_link polling
         for port in 0..8u32 {
             regs.insert(0x1114_0294 + (port << 12), 0x10);
@@ -2158,17 +2162,29 @@ impl Chipset for Am4 {
     }
 
     fn interrupt_pending(&mut self) -> bool {
+        self.interrupt_pending_for(0)
+    }
+
+    fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
         let iommu = &self.iommu;
         let ram = &mut self.ram;
         let fch = self
             .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+            .highest_pending_vector_with(|rte| {
+                IoApic::rte_matches_apic(rte, apic_id)
+                    .then(|| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+                    .flatten()
+            })
             .is_some();
         let nbio = self
             .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+            .highest_pending_vector_with(|rte| {
+                IoApic::rte_matches_apic(rte, apic_id)
+                    .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                    .flatten()
+            })
             .is_some();
-        fch || nbio || self.pic.pending()
+        fch || nbio || (apic_id == 0 && self.pic.pending())
     }
 
     fn take_smi(&mut self) -> bool {
@@ -2177,26 +2193,46 @@ impl Chipset for Am4 {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
+        self.acknowledge_interrupt_for(0)
+    }
+
+    fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
         let iommu = &self.iommu;
         let ram = &mut self.ram;
-        let fch_vec = self
-            .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
-        let nbio_vec = self
-            .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
+        let fch_vec = self.ioapic.highest_pending_vector_with(|rte| {
+            IoApic::rte_matches_apic(rte, apic_id)
+                .then(|| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+                .flatten()
+        });
+        let nbio_vec = self.nbio_ioapic.highest_pending_vector_with(|rte| {
+            IoApic::rte_matches_apic(rte, apic_id)
+                .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .flatten()
+        });
         match (fch_vec, nbio_vec) {
             (Some(fch), Some(nbio)) if nbio > fch => self
                 .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .acknowledge_with(|rte| {
+                    IoApic::rte_matches_apic(rte, apic_id)
+                        .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                        .flatten()
+                })
                 .unwrap(),
             (Some(_), _) => self
                 .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+                .acknowledge_with(|rte| {
+                    IoApic::rte_matches_apic(rte, apic_id)
+                        .then(|| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
+                        .flatten()
+                })
                 .unwrap(),
             (None, Some(_)) => self
                 .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                .acknowledge_with(|rte| {
+                    IoApic::rte_matches_apic(rte, apic_id)
+                        .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
+                        .flatten()
+                })
                 .unwrap(),
             (None, None) => self.pic.acknowledge(),
         }

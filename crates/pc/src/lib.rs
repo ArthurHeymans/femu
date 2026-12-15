@@ -108,6 +108,17 @@ pub trait Chipset {
         unreachable!("no interrupt controller requested an interrupt")
     }
 
+    /// Whether an external interrupt is pending for the CPU with `apic_id`.
+    /// Defaults to routing all chipset interrupts to APIC ID 0 (BSP).
+    fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
+        apic_id == 0 && self.interrupt_pending()
+    }
+
+    /// Acknowledges and returns the highest-priority pending vector for `apic_id`.
+    fn acknowledge_interrupt_for(&mut self, _apic_id: u32) -> u8 {
+        self.acknowledge_interrupt()
+    }
+
     /// Broadcasts a local APIC EOI for `vector` to chipset I/O APICs.
     fn eoi(&mut self, _vector: u8) {}
 
