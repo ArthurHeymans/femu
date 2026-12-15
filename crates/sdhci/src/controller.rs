@@ -1159,7 +1159,7 @@ impl SdhciController {
             card.commit_write(byte_offset, &buf);
         }
         if auto_cmd12 && let Some(card) = &mut self.card {
-            card.finish_auto_cmd12();
+            self.response[3] = card.finish_auto_cmd12();
         }
         if self.transfer_mode & TM_BLKCNT_EN != 0 {
             self.block_count = 0;

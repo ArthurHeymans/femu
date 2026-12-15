@@ -1032,10 +1032,17 @@ impl Card {
         }
     }
 
-    pub fn finish_auto_cmd12(&mut self) {
+    /// Finish the data phase and return the stop response for SDHCI RESP3.
+    pub fn finish_auto_cmd12(&mut self) -> u32 {
         match self {
-            Self::Sd(c) => c.finish_auto_cmd12(),
-            Self::Emmc(c) => c.finish_auto_cmd12(),
+            Self::Sd(c) => {
+                c.finish_auto_cmd12();
+                c.r1(0)
+            }
+            Self::Emmc(c) => {
+                c.finish_auto_cmd12();
+                c.r1(0)
+            }
         }
     }
 
