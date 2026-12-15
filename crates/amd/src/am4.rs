@@ -16,6 +16,7 @@ use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
+use femu_pc::hpet::Hpet;
 use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
@@ -31,14 +32,13 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode};
+use crate::fabric::{CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
     FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
-use crate::phoenix::{CoreCount, Hpet};
 use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
 

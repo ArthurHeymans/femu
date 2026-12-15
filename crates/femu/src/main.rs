@@ -26,7 +26,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cli::{Board, CliAction, NicSpec, Options, TpmKind, USAGE};
-use femu_amd::phoenix::CoreCount;
+use femu_amd::fabric::CoreCount;
 use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;

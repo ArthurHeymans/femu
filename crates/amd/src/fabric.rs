@@ -105,6 +105,32 @@ pub fn decode_ecam(addr: u64, mmconf_base: u64, bus_bits: u8) -> Option<EcamAddr
     })
 }
 
+/// Validated per-socket/per-die core count (`1..=8`, 1 thread per core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreCount(usize);
+
+impl CoreCount {
+    pub const ONE: Self = Self(1);
+
+    pub const fn new(count: usize) -> Option<Self> {
+        if count >= 1 && count <= 8 {
+            Some(Self(count))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for CoreCount {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+
 /// Deterministic multi-socket AMD server topology description.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketTopology {

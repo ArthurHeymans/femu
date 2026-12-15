@@ -11,6 +11,7 @@ use femu_bus::{AddressMap, Clock, Device, DmaBus, DmaContext, Hit, Latch, Line, 
 use femu_net::IntelGbE;
 use femu_nvme::Nvme;
 use femu_pc::cmos::Cmos;
+use femu_pc::hpet::Hpet;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
@@ -21,13 +22,13 @@ use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
-    DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
-    SmnNode, SocketCount, SocketTopology, decode_ecam,
+    CoreCount, DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
+    ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{AcpiPmTimer, Cf9Reset, FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::AmdIommu;
-use crate::phoenix::{CoreCount, DEFAULT_MMCONF_BASE, DEFAULT_TOM, Hpet};
+use crate::phoenix::{DEFAULT_MMCONF_BASE, DEFAULT_TOM};
 use crate::psp_boot::{PspBootImage, Sp3Gen};
 
 /// EPYC 7502P (Rome / SSP, Family 17h Model 31h Stepping 0).

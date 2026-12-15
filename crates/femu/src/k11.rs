@@ -3,7 +3,8 @@
 use std::error::Error;
 use std::io::Write;
 
-use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
+use femu_amd::fabric::CoreCount;
+use femu_amd::phoenix::{Phoenix, PhoenixConfig};
 use femu_amd::psp_boot;
 use femu_bus::Clock;
 

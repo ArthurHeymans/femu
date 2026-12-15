@@ -6,7 +6,7 @@ use std::io::Write;
 use std::ops::Range;
 
 use femu_amd::am4::{Am4, Am4Config};
-use femu_amd::phoenix::CoreCount;
+use femu_amd::fabric::CoreCount;
 use femu_amd::promontory::Promontory;
 use femu_amd::psp_boot::{self, Am4Cpu};
 use femu_bus::Clock;

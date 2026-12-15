@@ -7,8 +7,8 @@ use std::io::Write;
 use std::rc::Rc;
 
 use femu_amd::bmc::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
-use femu_amd::fabric::SocketCount;
-use femu_amd::phoenix::{CoreCount, Phoenix, PhoenixConfig};
+use femu_amd::fabric::{CoreCount, SocketCount};
+use femu_amd::phoenix::{Phoenix, PhoenixConfig};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;

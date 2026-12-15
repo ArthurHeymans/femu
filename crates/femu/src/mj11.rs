@@ -4,8 +4,7 @@ use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 
-use femu_amd::fabric::SocketCount;
-use femu_amd::phoenix::CoreCount;
+use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::{self, PspBootSlot};
 use femu_amd::zeppelin::{Zeppelin, ZeppelinConfig};
 use femu_bus::Clock;

@@ -16,6 +16,7 @@ use femu_net::pxe::{PxeConfig, PxeWire};
 use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily, WireBackend};
 use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
+use femu_pc::hpet::Hpet;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
@@ -43,7 +44,7 @@ use crate::fch::{
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use crate::iommu::{AmdIommu, IommuTranslator};
-use crate::phoenix::{CXL_CHBCR_BASE, Hpet};
+use crate::phoenix::CXL_CHBCR_BASE;
 use crate::psp_boot::PspBootImage;
 use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
 

@@ -13,6 +13,7 @@ use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2c
 use femu_net::IntelGbE;
 use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
+use femu_pc::hpet::Hpet;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
@@ -28,15 +29,14 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::bmc::IpmiKcs;
 use crate::fabric::{
-    DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci, IommuSlot,
-    PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
+    CoreCount, DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci,
+    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
-use crate::phoenix::{CoreCount, Hpet};
 use crate::psp_boot::PspBootImage;
 
 /// AMD EPYC Embedded 3151 (Zeppelin ZP-B2, Family 17h Model 01h Stepping 2).
