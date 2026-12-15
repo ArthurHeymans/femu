@@ -44,6 +44,10 @@ fn inc_bcd(value: u8, limit: u8) -> u8 {
 }
 
 impl Cmos {
+    /// Offset added to direct MMIO register indices (`0x00..=0xff`) when
+    /// dispatching FCH `CMOSRAM` (`0xfed8_0700..0xfed8_0800`) through [`Device`].
+    pub const MMIO_OFFSET: u64 = 0x100;
+
     /// Initializes CMOS RAM from a 256-byte image (e.g. board factory defaults).
     pub fn load(&mut self, image: &[u8; 256]) {
         self.ram = *image;
@@ -53,56 +57,72 @@ impl Cmos {
     pub fn dump(&self) -> &[u8; 256] {
         &self.ram
     }
+
+    /// Reads a single CMOS register (`0x00..=0xff`), advancing the RTC UIP tick on `0x0a`.
+    pub fn read_reg(&mut self, reg: u8) -> u8 {
+        if reg == 0x0a {
+            let mut uip = false;
+            if self.ram[0x0b] & 0x80 == 0 {
+                let was_uip = self.uip_phase == 3;
+                self.uip_phase = (self.uip_phase + 1) & 3;
+                uip = self.uip_phase == 3;
+                if was_uip && !uip {
+                    self.ram[0x00] = if self.ram[0x0b] & 0x04 != 0 {
+                        (self.ram[0x00].wrapping_add(1)) % 60
+                    } else {
+                        inc_bcd(self.ram[0x00], 60)
+                    };
+                }
+            }
+            return (self.ram[0x0a] & 0x7f) | if uip { 0x80 } else { 0 };
+        }
+        self.ram[usize::from(reg)]
+    }
+
+    /// Writes a single CMOS register (`0x00..=0xff`); status registers `0x0c`/`0x0d` are read-only.
+    pub fn write_reg(&mut self, reg: u8, value: u8) {
+        if reg != 0x0c && reg != 0x0d {
+            self.ram[usize::from(reg)] = value;
+        }
+    }
 }
 
 impl Device for Cmos {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if (Self::MMIO_OFFSET..Self::MMIO_OFFSET + 0x100).contains(&offset) {
+            let base = offset - Self::MMIO_OFFSET;
+            let mut out = 0u64;
+            for i in 0..width.bytes() {
+                let reg = (base + i) as u8;
+                out |= u64::from(self.read_reg(reg)) << (i * 8);
+            }
+            return out;
+        }
         match offset {
             0 => u64::from(self.index),
-            1 => {
-                let reg = usize::from(self.index & 0x7f);
-                if reg == 0x0a {
-                    // Lightweight RTC-alive tick: pulse UIP=1 on 1 of every 4 reads
-                    // of Status A and advance seconds when UIP falls (unless RegB.SET
-                    // freezes updates). Leaving UIP=0 for consecutive reads lets Linux
-                    // mc146818_get_time() complete its bracketed UIP check while BIOS
-                    // POST still observes UIP transitions and advancing seconds.
-                    let mut uip = false;
-                    if self.ram[0x0b] & 0x80 == 0 {
-                        let was_uip = self.uip_phase == 3;
-                        self.uip_phase = (self.uip_phase + 1) & 3;
-                        uip = self.uip_phase == 3;
-                        if was_uip && !uip {
-                            self.ram[0x00] = if self.ram[0x0b] & 0x04 != 0 {
-                                (self.ram[0x00].wrapping_add(1)) % 60
-                            } else {
-                                inc_bcd(self.ram[0x00], 60)
-                            };
-                        }
-                    }
-                    return u64::from((self.ram[0x0a] & 0x7f) | if uip { 0x80 } else { 0 });
-                }
-                u64::from(self.ram[reg])
-            }
+            1 => u64::from(self.read_reg(self.index & 0x7f)),
             2 => u64::from(self.ext_index),
-            3 => u64::from(self.ram[0x80 | usize::from(self.ext_index & 0x7f)]),
+            3 => u64::from(self.read_reg(0x80 | (self.ext_index & 0x7f))),
             _ => 0xff,
         }
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (Self::MMIO_OFFSET..Self::MMIO_OFFSET + 0x100).contains(&offset) {
+            let base = offset - Self::MMIO_OFFSET;
+            for i in 0..width.bytes() {
+                let reg = (base + i) as u8;
+                let byte = ((value >> (i * 8)) & 0xff) as u8;
+                self.write_reg(reg, byte);
+            }
+            return;
+        }
         let byte = value as u8;
         match offset {
             0 => self.index = byte,
-            1 => {
-                let reg = usize::from(self.index & 0x7f);
-                // Status registers C and D are read-only.
-                if reg != 0x0c && reg != 0x0d {
-                    self.ram[reg] = byte;
-                }
-            }
+            1 => self.write_reg(self.index & 0x7f, byte),
             2 => self.ext_index = byte,
-            3 => self.ram[0x80 | usize::from(self.ext_index & 0x7f)] = byte,
+            3 => self.write_reg(0x80 | (self.ext_index & 0x7f), byte),
             _ => {}
         }
     }

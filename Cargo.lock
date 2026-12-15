@@ -89,6 +89,7 @@ dependencies = [
 name = "femu-amd"
 version = "0.1.0"
 dependencies = [
+ "femu-ahci",
  "femu-bus",
  "femu-core",
  "femu-derive",

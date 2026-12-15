@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+femu-ahci = { workspace = true }
 femu-bus = { workspace = true }
 femu-core = { workspace = true }
 femu-derive = { workspace = true }

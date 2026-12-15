@@ -441,6 +441,8 @@ struct CompQueue {
     head: u16,
     tail: u16,
     phase: bool,
+    ien: bool,
+    iv: u16,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -656,6 +658,7 @@ impl Nvme {
         }
         let subsys = u32::from(config.vendor) | (u32::from(config.device) << 16);
         pci.header.write(0x2c, Width::B4, u64::from(subsys));
+        pci.header.interrupt_pin.set(1); // INTA#
 
         let mut ns_map = BTreeMap::new();
         for ns in namespaces {
@@ -866,6 +869,8 @@ impl Nvme {
                 head: 0,
                 tail: 0,
                 phase: true,
+                ien: true,
+                iv: 0,
             },
         );
         self.state = CtrlState::Ready;
@@ -960,6 +965,19 @@ impl Nvme {
     /// with identity address translation.
     pub fn process(&mut self, ram: &mut Ram) {
         self.process_dma(ram, &IdentityDma);
+    }
+
+    /// Returns whether any interrupt-enabled completion queue has unconsumed
+    /// entries whose vector is not masked in `INTMS`.
+    pub fn interrupt_pending(&self) -> bool {
+        if self.state != CtrlState::Ready {
+            return false;
+        }
+        self.cqs.values().any(|cq| {
+            cq.ien
+                && cq.head != cq.tail
+                && (cq.iv >= 32 || (self.intms & (1u32 << cq.iv)) == 0)
+        })
     }
 
     /// Processes up to `Self::MAX_COMMANDS_PER_TICK` pending submission queue
@@ -1176,6 +1194,8 @@ impl Nvme {
                         head: 0,
                         tail: 0,
                         phase: true,
+                        ien: cdw11 & 0x2 != 0,
+                        iv: (cdw11 >> 16) as u16,
                     },
                 );
                 (Some(STATUS_SUCCESS), 0)

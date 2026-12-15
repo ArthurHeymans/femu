@@ -511,25 +511,32 @@ pub fn build_am4_apob(
             push_entry(&mut out, GROUP_CCX, 1, 0, &map);
         }
         Am4Cpu::Matisse | Am4Cpu::Vermeer | Am4Cpu::Renoir | Am4Cpu::Cezanne => {
-            // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 cores = 0x198 bytes).
+            // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 core slots = 0x198 bytes).
             // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
-            let per_ccx = 8usize;
-            let core_count = cores.clamp(1, per_ccx);
-            let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + per_ccx * 3)));
+            // Zen 2 (Matisse/Renoir) has 4 cores/CCX across 2 CCXs; Zen 3 (Vermeer/Cezanne)
+            // has 8 cores/CCX in a single CCX.
+            const SLOTS_PER_CCX: usize = 8;
+            let cores_per_ccx = match cpu {
+                Am4Cpu::Matisse | Am4Cpu::Renoir => 4,
+                Am4Cpu::Vermeer | Am4Cpu::Cezanne => 8,
+                _ => unreachable!(),
+            };
+            let core_count = cores.clamp(1, 8);
+            let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + SLOTS_PER_CCX * 3)));
             for ccd in 0..8u8 {
                 let on = ccd == 0;
                 map.push(if on { 0 } else { 0xff });
-                map.push(if on { 0 } else { 0xff });
-                for c in 0..per_ccx {
-                    if on && c < core_count {
-                        map.extend_from_slice(&[c as u8, 1, 0]);
-                    } else {
-                        map.extend_from_slice(&[0xff, 0, 0]);
+                for ccx in 0..2u8 {
+                    let base = usize::from(ccx) * cores_per_ccx;
+                    let ccx_on = on && base < core_count;
+                    map.push(if ccx_on { ccx } else { 0xff });
+                    for slot in 0..SLOTS_PER_CCX {
+                        if ccx_on && slot < cores_per_ccx && base + slot < core_count {
+                            map.extend_from_slice(&[slot as u8, 1, 0]);
+                        } else {
+                            map.extend_from_slice(&[0xff, 0, 0]);
+                        }
                     }
-                }
-                map.push(0xff);
-                for _ in 0..per_ccx {
-                    map.extend_from_slice(&[0xff, 0, 0]);
                 }
             }
             push_entry(&mut out, GROUP_CCX, 3, 0, &map);

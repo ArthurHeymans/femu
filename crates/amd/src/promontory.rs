@@ -2,24 +2,30 @@
 //!
 //! On AM4 boards such as the ASRock B450 Pro4, the Promontory chipset sits
 //! behind the CPU's `sb_link` PCIe root port as a multi-function endpoint:
-//! - Function 0 (`1022:43d5`): Promontory xHCI USB 3.1 controller with the
-//!   `_PT_` firmware upload engine (`MMIO +0x3000..+0x3010`, PCI config
-//!   `0xe2`/`0xef`/`0xf0`) driven by `FchPromontoryXhciPei`.
-//! - Function 1 (`1022:43c8`): Promontory AHCI SATA controller.
+//! - Function 0 (`1022:43d5`): Promontory xHCI USB 3.1 controller combining
+//!   the real [`XhciController`] engine (`MMIO +0x0000..+0x2fff`) with the
+//!   `_PT_` firmware upload engine (`MMIO +0x3000..+0x3014`, PCI config
+//!   `0xe2`/`0xf0`) driven by `FchPromontoryXhciPei`.
+//! - Function 1 (`1022:43c8`): Promontory AHCI SATA controller backed by the
+//!   real [`AhciController`] (4 ports, 64-bit DMA, INTB#).
 //! - Function 2 (`1022:43c6`): Promontory PCIe switch upstream port.
 //!
 //! In DXE, `FchPromontoryGpioDxe` also accesses Promontory GPIO MMIO at
 //! `0xfec3_0000`.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, Width};
-use femu_pci::{CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
+use femu_ahci::{AhciConfig, AhciController, AhciDevice};
+use femu_bus::{Clock, Device, Line, Ram, Width};
+use femu_pci::{CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
+use femu_usb::{SharedBus, XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 const AMD_VENDOR: u16 = 0x1022;
+/// ASRock PCI subsystem vendor ID.
+const ASROCK_SUBSYS_VENDOR: u16 = 0x1849;
 /// B450 400-series Promontory xHCI device ID.
 pub const PROMONTORY_B450_XHCI_DID: u16 = 0x43d5;
 /// Promontory AHCI SATA controller device ID.
@@ -31,15 +37,68 @@ pub const PROMONTORY_SWITCH_DID: u16 = 0x43c6;
 pub const PROMONTORY_GPIO_BASE: u64 = 0xfec3_0000;
 pub const PROMONTORY_GPIO_LEN: u64 = 0x1000;
 
-/// Promontory B450 xHCI controller (`1022:43d5`) with `_PT_` firmware upload
-/// and minimal xHCI 1.1 capability/operational registers.
+/// Returns the [`XhciConfig`] for a Promontory B450 xHCI controller (`1022:43d5`,
+/// 6 USB 2.0 + 4 USB 3.1 ports, multi-function header).
+pub fn promontory_xhci_config() -> XhciConfig {
+    XhciConfig {
+        intel_routing: false,
+        usb2_ports: 6,
+        usb3_ports: 4,
+        max_slots: 32,
+        context_size_64: false,
+        ac64: true,
+        hci_version: 0x0110,
+        max_scratchpad: 0,
+        short_tx_reports_success: false,
+        bios_owned_handoff: false,
+        pci_identity: Identity {
+            vendor: AMD_VENDOR,
+            device: PROMONTORY_B450_XHCI_DID,
+            revision: 0x01,
+            class: 0x0c_03_30, // USB 3.0 xHCI
+            header_type: 0x80, // Multi-function device 0 (00.0 xHCI, 00.1 SATA, 00.2 Switch)
+        },
+    }
+}
+
+/// Returns the [`AhciConfig`] for a Promontory B450 AHCI SATA controller (`1022:43c8`,
+/// 4 ports, 64-bit DMA, AHCI-only, multi-function header).
+pub fn promontory_sata_config() -> AhciConfig {
+    AhciConfig {
+        pci_identity: Identity {
+            vendor: AMD_VENDOR,
+            device: PROMONTORY_SATA_DID,
+            revision: 0x01,
+            class: 0x01_06_01, // SATA AHCI
+            header_type: 0x80,
+        },
+        num_ports: 4,
+        ports_implemented: 0x0000_000f,
+        num_cmd_slots: 32,
+        s64a: true,
+        supports_sss: false,
+        supports_clo: true,
+        supports_sxs: false,
+        supports_ahci_only: true,
+        decoy_bars: false,
+        intel_pcs_quirk: false,
+        hba_reset_delay_ns: 0,
+        bios_handoff_delay_ns: 0,
+        stop_delay_ns: 0,
+        clo_delay_ns: 0,
+    }
+}
+
+/// Promontory B450 xHCI controller (`1022:43d5`) wrapping [`XhciController`] with
+/// the `_PT_` firmware upload sideband (`MMIO +0x3000..+0x3014`, PCI `0xe2`/`0xf0`).
 pub struct PromontoryXhci {
+    xhci: Rc<RefCell<XhciController>>,
     cfg: PromontoryXhciCfg,
     mmio: PromontoryXhciMmio,
 }
 
 struct PromontoryXhciCfg {
-    pci: PcieFunction,
+    xhci: Rc<RefCell<XhciController>>,
     fw_addr_e2: Rc<Cell<u16>>,
     fw_loaded: Rc<Cell<bool>>,
 }
@@ -55,7 +114,7 @@ impl Device for PromontoryXhciCfg {
             let shift = (offset - 0xf0) * 8;
             return (0x55aa_55aau64 >> shift) & width.mask();
         }
-        self.pci.read(offset, width)
+        self.xhci.borrow_mut().pci.read(offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
@@ -67,15 +126,12 @@ impl Device for PromontoryXhciCfg {
             self.fw_addr_e2.set(next);
             return;
         }
-        self.pci.write(offset, width, value);
+        self.xhci.borrow_mut().pci.write(offset, width, value);
     }
 }
 
 struct PromontoryXhciMmio {
-    /// xHCI operational USBCMD (`+0x20`).
-    usbcmd: u32,
-    /// xHCI operational DNCTRL (`+0x34`), CRCR (`+0x38`), DCBAAP (`+0x50`), CONFIG (`+0x58`).
-    op_regs: BTreeMap<u64, u32>,
+    xhci: Rc<RefCell<XhciController>>,
     /// Indirect register address (`+0x3000` lo, `+0x3001` hi).
     indirect_addr: u16,
     /// Indirect register backing store (`+0x3004` write, `+0x3008` read).
@@ -89,10 +145,13 @@ struct PromontoryXhciMmio {
 }
 
 impl PromontoryXhciMmio {
-    fn new(fw_addr_e2: Rc<Cell<u16>>, fw_loaded: Rc<Cell<bool>>) -> Self {
+    fn new(
+        xhci: Rc<RefCell<XhciController>>,
+        fw_addr_e2: Rc<Cell<u16>>,
+        fw_loaded: Rc<Cell<bool>>,
+    ) -> Self {
         Self {
-            usbcmd: 0,
-            op_regs: BTreeMap::new(),
+            xhci,
             indirect_addr: 0,
             indirect_regs: BTreeMap::new(),
             fw_addr_e2,
@@ -101,52 +160,34 @@ impl PromontoryXhciMmio {
         }
     }
 
-    fn read_u32(&self, aligned: u64) -> u32 {
+    fn is_pt_offset(offset: u64) -> bool {
+        (0x3000..0x3014).contains(&offset)
+    }
+
+    fn read_pt_u32(&self, aligned: u64) -> u32 {
         match aligned {
-            // xHCI 1.1 capability registers (CAPLENGTH = 0x20, HCIVERSION = 0x0110)
-            0x00 => 0x0110_0020,
-            // HCSPARAMS1: 10 ports, 4 interrupters, 32 device slots
-            0x04 => 0x0a00_0420,
-            // HCSPARAMS2: IST=1, ERSTMax=1
-            0x08 => 0x0000_0011,
-            // HCSPARAMS3
-            0x0c => 0x0000_0000,
-            // HCCPARAMS1: AC64=1, XECP=0x0100 (offset 0x400)
-            0x10 => 0x0100_0001,
-            // DBOFF = 0x1000
-            0x14 => 0x0000_1000,
-            // RTSOFF = 0x0600
-            0x18 => 0x0000_0600,
-            // HCCPARAMS2
-            0x1c => 0x0000_0000,
-            // Operational USBCMD (HCRST bit 1 always reads 0 once reset completes)
-            0x20 => self.usbcmd & !0x2,
-            // Operational USBSTS: HCH (bit 0) = 1 when R/S (bit 0 of USBCMD) is 0; CNR (bit 11) = 0
-            0x24 => u32::from(self.usbcmd & 1 == 0),
-            // PAGESIZE = 4 KiB
-            0x28 => 0x0000_0001,
             // Promontory indirect address (`+0x3000`/`+0x3001`)
             0x3000 => u32::from(self.indirect_addr),
             // Promontory indirect write data (`+0x3004`)
-            0x3004 => self.indirect_regs.get(&self.indirect_addr).copied().unwrap_or(0),
+            0x3004 => self
+                .indirect_regs
+                .get(&self.indirect_addr)
+                .copied()
+                .unwrap_or(0),
             // Promontory indirect read data (`+0x3008`), busy bit at `+0x3009` bit 7 = 0 (ready)
-            0x3008 => self.indirect_regs.get(&self.indirect_addr).copied().unwrap_or(0) & 0x00ff_ffff,
-            // Fallback for other operational/runtime/extended-cap registers
-            _ => self.op_regs.get(&aligned).copied().unwrap_or(0),
+            0x3008 => {
+                self.indirect_regs
+                    .get(&self.indirect_addr)
+                    .copied()
+                    .unwrap_or(0)
+                    & 0x00ff_ffff
+            }
+            _ => 0,
         }
     }
 
-    fn write_u32(&mut self, aligned: u64, val: u32) {
+    fn write_pt_u32(&mut self, aligned: u64, val: u32) {
         match aligned {
-            0x20 => {
-                if val & 0x2 != 0 {
-                    // HCRST resets operational state and self-clears.
-                    self.usbcmd = 0;
-                    self.op_regs.clear();
-                } else {
-                    self.usbcmd = val;
-                }
-            }
             0x3000 => {
                 self.indirect_addr = (val & 0xffff) as u16;
             }
@@ -161,15 +202,16 @@ impl PromontoryXhciMmio {
                 // Hardware auto-increments PCI config 0xe2 by 2 after accepting each firmware DWORD.
                 self.fw_addr_e2.set(self.fw_addr_e2.get().wrapping_add(2));
             }
-            _ => {
-                self.op_regs.insert(aligned, val);
-            }
+            _ => {}
         }
     }
 }
 
 impl Device for PromontoryXhciMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if !Self::is_pt_offset(offset) {
+            return self.xhci.borrow_mut().read(offset, width);
+        }
         if offset == 0x3009 && width == Width::B1 {
             // Bit 7 = busy (0 = ready).
             return 0;
@@ -182,10 +224,14 @@ impl Device for PromontoryXhciMmio {
         }
         let aligned = offset & !3;
         let shift = (offset & 3) * 8;
-        (u64::from(self.read_u32(aligned)) >> shift) & width.mask()
+        (u64::from(self.read_pt_u32(aligned)) >> shift) & width.mask()
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if !Self::is_pt_offset(offset) {
+            self.xhci.borrow_mut().write(offset, width, value);
+            return;
+        }
         if offset == 0x3000 && width == Width::B1 {
             self.indirect_addr = (self.indirect_addr & 0xff00) | (value as u16 & 0xff);
             return;
@@ -214,52 +260,42 @@ impl Device for PromontoryXhciMmio {
         let next = if width == Width::B4 && (offset & 3) == 0 {
             value as u32
         } else {
-            let cur = u64::from(self.read_u32(aligned));
+            let cur = u64::from(self.read_pt_u32(aligned));
             ((cur & !mask) | ((value & width.mask()) << shift)) as u32
         };
-        self.write_u32(aligned, next);
+        self.write_pt_u32(aligned, next);
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        Some(match offset {
-            0x00..=0x1f => format!("xhci_cap+{offset:#x}"),
-            0x20 => "usbcmd".into(),
-            0x24 => "usbsts".into(),
-            0x3000..=0x3001 => "pt_ind_addr".into(),
-            0x3004 => "pt_ind_wdata".into(),
-            0x3008 => "pt_ind_rdata".into(),
-            0x3009 => "pt_ind_status".into(),
-            0x3010 => "pt_fw_stream".into(),
-            _ => format!("pt_xhci+{offset:#x}"),
-        })
+        match offset {
+            0x3000..=0x3001 => Some("pt_ind_addr".into()),
+            0x3004 => Some("pt_ind_wdata".into()),
+            0x3008 => Some("pt_ind_rdata".into()),
+            0x3009 => Some("pt_ind_status".into()),
+            0x3010 => Some("pt_fw_stream".into()),
+            _ => self.xhci.borrow().name(offset),
+        }
     }
 }
 
 impl PromontoryXhci {
-    pub fn new() -> Self {
-        let mut pci = PcieFunction::new(Identity {
-            vendor: AMD_VENDOR,
-            device: PROMONTORY_B450_XHCI_DID,
-            revision: 0x01,
-            class: 0x0c_03_30, // USB 3.0 xHCI
-            header_type: 0x80, // Multi-function device 0 (00.0 xHCI, 00.1 SATA, 00.2 Switch)
-        });
-        pci.header.set_mmio64_bar(0, 0x0001_0000, false);
-        for i in 2..6 {
-            pci.header.set_unused_bar(i);
-        }
-        let subsys = 0x1849u32 | (u32::from(PROMONTORY_B450_XHCI_DID) << 16);
-        pci.header.write(0x2c, Width::B4, u64::from(subsys));
-        pci.header.write(0x3d, Width::B1, 1); // INTA#
+    pub fn new(clock: Clock) -> Self {
+        let mut xhci = XhciController::new(promontory_xhci_config(), clock);
+        let subsys = u32::from(ASROCK_SUBSYS_VENDOR) | (u32::from(PROMONTORY_B450_XHCI_DID) << 16);
+        xhci.pci.header.write(0x2c, Width::B4, u64::from(subsys));
+        xhci.pci.header.interrupt_pin.set(1); // INTA#
+
+        let xhci = Rc::new(RefCell::new(xhci));
         let fw_addr_e2 = Rc::new(Cell::new(0u16));
         let fw_loaded = Rc::new(Cell::new(false));
         Self {
+            xhci: Rc::clone(&xhci),
             cfg: PromontoryXhciCfg {
-                pci,
+                xhci: Rc::clone(&xhci),
                 fw_addr_e2: Rc::clone(&fw_addr_e2),
                 fw_loaded: Rc::clone(&fw_loaded),
             },
-            mmio: PromontoryXhciMmio::new(fw_addr_e2, fw_loaded),
+            mmio: PromontoryXhciMmio::new(xhci, fw_addr_e2, fw_loaded),
         }
     }
 
@@ -272,162 +308,109 @@ impl PromontoryXhci {
     pub fn uploaded_dwords(&self) -> u64 {
         self.mmio.uploaded_dwords
     }
-}
 
-impl Default for PromontoryXhci {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PciEndpoint for PromontoryXhci {
-    fn label(&self) -> &'static str {
-        "promontory-xhci"
+    /// Returns the shared USB bus for attaching virtual USB devices.
+    pub fn bus(&self) -> SharedBus {
+        self.xhci.borrow().bus.clone()
     }
 
-    fn config(&self) -> &Header {
-        &self.cfg.pci.header
+    /// Returns the enabled BAR0 MMIO window `(base, len)` if Memory Space Enable is set.
+    pub fn mmio_window(&self) -> Option<(u64, u64)> {
+        let xhci = self.xhci.borrow();
+        if xhci.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
+            return None;
+        }
+        let lo = u64::from(xhci.pci.header.bar[0].get() & !0xf);
+        let hi = u64::from(xhci.pci.header.bar[1].get());
+        let base = lo | (hi << 32);
+        (base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000)
+            .then_some((base, XHCI_MMIO_LEN))
     }
 
-    fn config_mut(&mut self) -> &mut dyn Device {
+    /// Returns the PCI config space device (intercepting `0xe2`/`0xf0`).
+    pub fn config_mut(&mut self) -> &mut dyn Device {
         &mut self.cfg
     }
 
-    fn mmio_window(&self) -> Option<(u64, u64)> {
-        if self.cfg.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let lo = u64::from(self.cfg.pci.header.bar[0].get() & !0xf);
-        let hi = u64::from(self.cfg.pci.header.bar[1].get());
+    /// Returns the BAR0 MMIO device (intercepting `_PT_` `+0x3000..+0x3014`).
+    pub fn bar_device(&mut self) -> &mut dyn Device {
+        &mut self.mmio
+    }
+
+    /// Drives the xHCI command/transfer rings against `ram` and updates PCI `Status.IS`.
+    /// Returns `(intx_pin_zero_based, irq_active)` for NBIO IOAPIC delivery.
+    pub fn tick(&mut self, ram: &mut Ram) -> (u8, bool) {
+        let mut xhci = self.xhci.borrow_mut();
+        let cmd = xhci.pci.header.command.get();
+        let mem_en = cmd & CMD_MEM_ENABLE != 0;
+        let lo = u64::from(xhci.pci.header.bar[0].get() & !0xf);
+        let hi = u64::from(xhci.pci.header.bar[1].get());
         let base = lo | (hi << 32);
-        (base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000)
-            .then_some((base, 0x0001_0000))
-    }
-
-    fn bar_device(&mut self) -> Option<&mut dyn Device> {
-        Some(&mut self.mmio)
-    }
-
-    fn as_any(&self) -> &(dyn Any + 'static) {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut (dyn Any + 'static) {
-        self
-    }
-}
-
-/// Promontory AHCI SATA controller (`1022:43c8`, 0 attached drives).
-pub struct PromontorySata {
-    cfg: PcieFunction,
-    mmio: PromontorySataMmio,
-}
-
-struct PromontorySataMmio {
-    ghc: u32,
-    regs: BTreeMap<u64, u32>,
-}
-
-impl Device for PromontorySataMmio {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let aligned = offset & !3;
-        let val = match aligned {
-            0x00 => 0xc734_ff03, // CAP: 4 ports, 64-bit, AHCI-only, 6 Gbps
-            0x04 => self.ghc & !1, // GHC (HR self-clears)
-            0x0c => 0x0000_0000, // PI: no SATA drives attached
-            0x10 => 0x0001_0301, // VS: AHCI 1.3.1
-            _ => self.regs.get(&aligned).copied().unwrap_or(0),
-        };
-        let shift = (offset & 3) * 8;
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let aligned = offset & !3;
-        let val = value as u32;
-        if aligned == 0x04 {
-            if val & 1 != 0 {
-                self.ghc = 0x8000_0000;
-            } else {
-                self.ghc = val | 0x8000_0000;
-            }
-        } else {
-            let shift = (offset & 3) * 8;
-            let mask = width.mask() << shift;
-            let cur = u64::from(self.regs.get(&aligned).copied().unwrap_or(0));
-            let next = ((cur & !mask) | ((value & width.mask()) << shift)) as u32;
-            self.regs.insert(aligned, next);
+        if mem_en && base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000 {
+            xhci.set_dma_bme_enabled(cmd & CMD_BUS_MASTER != 0);
+            xhci.process(ram);
         }
+        let int_pending = xhci.interrupt_pending();
+        let status = xhci.pci.header.status.get();
+        xhci.pci.header.status.set(if int_pending {
+            status | (1 << 3)
+        } else {
+            status & !(1 << 3)
+        });
+        let irq_active = int_pending && (cmd & CMD_INTX_DISABLE) == 0;
+        let intx_pin = xhci.pci.header.interrupt_pin.get().saturating_sub(1);
+        (intx_pin, irq_active)
     }
+
+    pub fn next_event_ns(&self) -> Option<u64> {
+        self.xhci.borrow().next_event_ns()
+    }
+}
+
+/// Promontory AHCI SATA controller (`1022:43c8`, 4 ports) backed by [`AhciController`].
+pub struct PromontorySata {
+    pub ahci: AhciController,
+    irq: Line,
 }
 
 impl PromontorySata {
-    pub fn new() -> Self {
-        let mut cfg = PcieFunction::new(Identity {
-            vendor: AMD_VENDOR,
-            device: PROMONTORY_SATA_DID,
-            revision: 0x01,
-            class: 0x01_06_01, // SATA AHCI
-            header_type: 0x80,
-        });
-        for i in 0..5 {
-            cfg.header.set_unused_bar(i);
-        }
-        cfg.header.set_mmio_bar(5, 0x2000);
-        let subsys = 0x1849u32 | (u32::from(PROMONTORY_SATA_DID) << 16);
-        cfg.header.write(0x2c, Width::B4, u64::from(subsys));
-        cfg.header.write(0x3d, Width::B1, 2); // INTB#
-        Self {
-            cfg,
-            mmio: PromontorySataMmio {
-                ghc: 0x8000_0000,
-                regs: BTreeMap::new(),
-            },
-        }
-    }
-}
-
-impl Default for PromontorySata {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PciEndpoint for PromontorySata {
-    fn label(&self) -> &'static str {
-        "promontory-sata"
+    pub fn new(clock: Clock) -> Self {
+        let irq = Line::new();
+        let mut ahci = AhciController::new(promontory_sata_config(), clock).with_irq_line(irq.clone());
+        let subsys = u32::from(ASROCK_SUBSYS_VENDOR) | (u32::from(PROMONTORY_SATA_DID) << 16);
+        ahci.config_mut().write(0x2c, Width::B4, u64::from(subsys));
+        ahci.config_mut().write(0x3d, Width::B1, 2); // INTB#
+        Self { ahci, irq }
     }
 
-    fn config(&self) -> &Header {
-        &self.cfg.header
+    /// Attaches a SATA device to port `port` (`0..4`).
+    pub fn attach_device(&mut self, port: usize, dev: AhciDevice) {
+        self.ahci.attach(port, dev);
     }
 
-    fn config_mut(&mut self) -> &mut dyn Device {
-        &mut self.cfg
+    /// Drives pending AHCI DMA/state transitions and returns `(intx_pin_zero_based, irq_active)`.
+    pub fn tick(&mut self, ram: &mut Ram) -> (u8, bool) {
+        self.ahci.process(ram);
+        let cmd = self.ahci.config().command.get();
+        let irq_active = self.irq.level() && (cmd & CMD_INTX_DISABLE) == 0;
+        let intx_pin = self.ahci.config().interrupt_pin.get().saturating_sub(1);
+        (intx_pin, irq_active)
     }
 
-    fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
-        if self.cfg.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return Vec::new();
-        }
-        let base = u64::from(self.cfg.header.bar[5].get() & !0xf);
-        if base != 0 && base != 0xffff_e000 {
-            vec![(5, base, 0x2000)]
-        } else {
-            Vec::new()
-        }
+    pub fn next_event_ns(&self) -> Option<u64> {
+        self.ahci.next_event_ns()
     }
 
-    fn bar_device_for(&mut self, bar: u8) -> Option<&mut dyn Device> {
-        (bar == 5).then_some(&mut self.mmio as &mut dyn Device)
+    pub fn config_mut(&mut self) -> &mut dyn Device {
+        self.ahci.config_mut()
     }
 
-    fn as_any(&self) -> &(dyn Any + 'static) {
-        self
+    pub fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
+        self.ahci.mmio_windows()
     }
 
-    fn as_any_mut(&mut self) -> &mut (dyn Any + 'static) {
-        self
+    pub fn bar_device_for(&mut self, bar: u8) -> Option<&mut dyn Device> {
+        self.ahci.bar_device_for(bar)
     }
 }
 
@@ -528,12 +511,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn firmware_upload_sets_running_signature() {
-        let mut xhci = PromontoryXhci::new();
+    fn firmware_upload_sets_running_signature_and_exposes_real_xhci_caps() {
+        let mut xhci = PromontoryXhci::new(Clock::new());
         assert_eq!(xhci.config_mut().read(0xf0, Width::B4), 0);
 
-        let mmio = xhci.bar_device().unwrap();
-        // Indirect 5040h = 2, 5042h = 1, 500eh = 1
+        let mmio = xhci.bar_device();
+        // Real xHCI 1.1 capability registers and Supported Protocol extended caps.
+        assert_eq!(mmio.read(0x00, Width::B4) >> 16, 0x0110);
+        let hccparams1 = mmio.read(0x10, Width::B4);
+        let xecp_off = ((hccparams1 >> 16) & 0xffff) * 4;
+        assert_ne!(xecp_off, 0);
+        // First extended cap is Supported Protocol (ID = 2, "USB ").
+        assert_eq!(mmio.read(xecp_off, Width::B4) & 0xff, 2);
+        assert_eq!(mmio.read(xecp_off + 4, Width::B4), u64::from(u32::from_le_bytes(*b"USB ")));
+
+        // Promontory _PT_ indirect 5040h = 2, 5042h = 1
         mmio.write(0x3000, Width::B2, 0x5040);
         mmio.write(0x3004, Width::B4, 2);
         mmio.write(0x3000, Width::B2, 0x5042);
@@ -553,6 +545,20 @@ mod tests {
 
         assert!(xhci.fw_loaded());
         assert_eq!(xhci.uploaded_dwords(), 16);
+        assert_eq!(xhci.config_mut().read(0xe2, Width::B2), 32);
         assert_eq!(xhci.config_mut().read(0xf0, Width::B4), 0x55aa_55aa);
+    }
+
+    #[test]
+    fn promontory_sata_exposes_real_ahci_controller() {
+        let mut sata = PromontorySata::new(Clock::new());
+        assert_eq!(sata.config_mut().read(0x00, Width::B4), 0x43c8_1022);
+        sata.config_mut().write(0x24, Width::B4, 0xfe00_0000);
+        sata.config_mut().write(0x04, Width::B2, u64::from(CMD_MEM_ENABLE));
+        let mmio = sata.bar_device_for(5).expect("BAR5 AHCI MMIO");
+        // 4 ports implemented (0x0f), AHCI 1.3.1, 64-bit addressing.
+        assert_eq!(mmio.read(0x0c, Width::B4), 0x0f);
+        assert_eq!(mmio.read(0x10, Width::B4), 0x0001_0301);
+        assert_ne!(mmio.read(0x00, Width::B4) & (1 << 31), 0);
     }
 }
