@@ -35,7 +35,8 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
-    FlashMmapView, PciIntr, PostPort, SwSmiState,
+    FlashMmapView, PciIntr, Port61, PostPort, SharedFchMmio, SharedFchMmioView, SharedPmioPort,
+    SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -1042,169 +1043,6 @@ impl Device for Am4DfView {
 }
 
 /// PC/AT Port `0x61` (NMI Status and Control) with 15.085 us refresh toggle on bit 4.
-struct Port61 {
-    val: u8,
-    clock: Clock,
-}
-
-impl Port61 {
-    fn new(clock: Clock) -> Self {
-        Self { val: 0, clock }
-    }
-}
-
-impl Device for Port61 {
-    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
-        let refresh = if (self.clock.now() / 15_085) & 1 != 0 {
-            0x10
-        } else {
-            0x00
-        };
-        u64::from((self.val & 0x0f) | refresh)
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
-        self.val = (value as u8) & 0x0f;
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("port61".into())
-    }
-}
-
-/// FCH ACPI MMIO block (`0xfed8_0000..0xfed8_2000`) covering SMI, PMIO, PMIO2,
-/// IOMUX, MISC, and AOAC (all devices powered on).
-struct Am4FchMmio {
-    regs: BTreeMap<u64, u8>,
-}
-
-impl Am4FchMmio {
-    fn new() -> Self {
-        let mut regs = BTreeMap::new();
-        // PMIO default ACPI base addresses:
-        // PM1_EVT = 0x800, PM1_CNT = 0x804, PM_TMR = 0x808, GPE0 = 0x820, SMI_CMD = 0xb2
-        regs.insert(0x360, 0x00);
-        regs.insert(0x361, 0x08);
-        regs.insert(0x362, 0x04);
-        regs.insert(0x363, 0x08);
-        regs.insert(0x364, 0x08);
-        regs.insert(0x365, 0x08);
-        regs.insert(0x368, 0x20);
-        regs.insert(0x369, 0x08);
-        regs.insert(0x36a, 0xb2);
-        // PMIO+0x00: DecodeEn (SMBus/Legacy/HPET/IOAPIC enabled)
-        regs.insert(0x300, 0x01);
-        // PMIO+0x04: AcpiMmioEn
-        regs.insert(0x304, 0x01);
-        // PMIO+0x74: AcpiEnable
-        regs.insert(0x374, 0x01);
-        // MISC+0x40: clock control
-        regs.insert(0xe40, 0x04);
-        Self { regs }
-    }
-}
-
-impl Device for Am4FchMmio {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        // AOAC (`0x1e40..0x1e80`): device power status registers (odd bytes = status).
-        // Report powered on (0x03 = IsSwPwrOn | IsSwRstB) so FCH AOAC polling completes.
-        let mut out = 0u64;
-        for i in 0..width.bytes() {
-            let off = offset + i;
-            let byte = if let Some(&v) = self.regs.get(&off) {
-                v
-            } else if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 1 {
-                0x03
-            } else {
-                0
-            };
-            out |= u64::from(byte) << (i * 8);
-        }
-        out
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        for i in 0..width.bytes() {
-            let off = offset + i;
-            let byte = ((value >> (i * 8)) & 0xff) as u8;
-            // FCH SMI EventStatus (0x200), SmiSciStatus (0x210), and PMxC0 S5_RESET_STATUS (0x3c0) are W1C.
-            if (0x200..0x204).contains(&off)
-                || (0x210..0x214).contains(&off)
-                || (0x3c0..0x3c4).contains(&off)
-            {
-                let cur = self.regs.get(&off).copied().unwrap_or(0);
-                self.regs.insert(off, cur & !byte);
-                continue;
-            }
-            self.regs.insert(off, byte);
-            // Mirror AOAC control byte bit 3 (PwrOnDev) into status byte (+1) bit 0..1.
-            if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 0 {
-                let st = if byte & 0x08 != 0 { 0x03 } else { 0x00 };
-                self.regs.insert(off + 1, st);
-            }
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(match offset {
-            0x200..=0x2ff => format!("fch_smi+{:#x}", offset - 0x200),
-            0x300..=0x3ff => format!("fch_pmio+{:#x}", offset - 0x300),
-            0x400..=0x4ff => format!("fch_pmio2+{:#x}", offset - 0x400),
-            0xd00..=0xdff => format!("fch_iomux+{:#x}", offset - 0xd00),
-            0xe00..=0xeff => format!("fch_misc+{:#x}", offset - 0xe00),
-            0x1e00..=0x1eff => format!("fch_aoac+{:#x}", offset - 0x1e00),
-            _ => format!("fch+{offset:#x}"),
-        })
-    }
-}
-
-/// FCH PMIO index/data I/O port pair (`0xcd6`/`0xcd7`).
-struct Am4PmioPort {
-    index: u8,
-    fch: Rc<RefCell<Am4FchMmio>>,
-}
-
-impl Device for Am4PmioPort {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => self
-                .fch
-                .borrow_mut()
-                .read(0x300 + u64::from(self.index), Width::B1),
-            _ => 0xff,
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            1 => self
-                .fch
-                .borrow_mut()
-                .write(0x300 + u64::from(self.index), Width::B1, value),
-            _ => {}
-        }
-    }
-}
-
-/// Shared view over `Am4FchMmio` for MMIO dispatch.
-struct Am4FchMmioView(Rc<RefCell<Am4FchMmio>>);
-
-impl Device for Am4FchMmioView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.borrow_mut().read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.0.borrow_mut().write(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        self.0.borrow().name(offset)
-    }
-}
-
 /// Configuration for [`Am4`].
 pub struct Am4Config {
     pub cpu: Am4Cpu,
@@ -1265,7 +1103,7 @@ pub struct Am4 {
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio_port: Am4PmioPort,
+    pmio_port: SharedPmioPort,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
@@ -1279,7 +1117,7 @@ pub struct Am4 {
     pub smbus1: AmdSmbus,
     cf9: Cf9Reset,
     espi_mmio: FchEspiMmio,
-    fch_mmio_view: Am4FchMmioView,
+    fch_mmio_view: SharedFchMmioView,
     i2c: [DesignWareI2c; 4],
     sblink_bridge: Bdf,
     nvme_bridge: Bdf,
@@ -1479,12 +1317,9 @@ impl Am4 {
         let gpio = AmdGpio::new(256);
         let pci_intr = PciIntr::default();
         let post = PostPort::default();
-        let fch_mmio = Rc::new(RefCell::new(Am4FchMmio::new()));
-        let pmio_port = Am4PmioPort {
-            index: 0,
-            fch: fch_mmio.clone(),
-        };
-        let fch_mmio_view = Am4FchMmioView(fch_mmio);
+        let fch_mmio = Rc::new(RefCell::new(SharedFchMmio::new()));
+        let pmio_port = SharedPmioPort::new(fch_mmio.clone());
+        let fch_mmio_view = SharedFchMmioView(fch_mmio);
         let pm_tmr = AcpiPmTimer::new(clock.clone());
         let hpet = Hpet::new(clock.clone());
         let iommu = AmdIommu::default();
@@ -2228,7 +2063,7 @@ mod tests {
 
     #[test]
     fn fch_smi_event_status_is_w1c_and_port61_toggles_refresh() {
-        let mut fch = Am4FchMmio::new();
+        let mut fch = SharedFchMmio::new();
         fch.write(0x200, Width::B4, 0xffff_ffff);
         fch.write(0x210, Width::B4, 0xffff_ffff);
         assert_eq!(fch.read(0x200, Width::B4), 0);

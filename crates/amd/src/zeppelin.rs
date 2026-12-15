@@ -33,7 +33,8 @@ use crate::fabric::{
     IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
 };
 use crate::fch::{
-    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort,
+    SharedFchMmio, SharedFchMmioView, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -1184,117 +1185,6 @@ impl Device for Ast2500FbView {
     }
 }
 
-/// Port `0xcd6`/`0xcd7` AMD FCH PMIO index/data pair, backed by FCH ACPI MMIO `+0x300`.
-struct FchPmioPort {
-    index: u8,
-    mmio: Rc<RefCell<FchAcpiMmio>>,
-}
-
-impl FchPmioPort {
-    fn new(mmio: Rc<RefCell<FchAcpiMmio>>) -> Self {
-        Self { index: 0, mmio }
-    }
-}
-
-impl Device for FchPmioPort {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => {
-                let mut mmio = self.mmio.borrow_mut();
-                let mut val = 0u64;
-                for i in 0..width.bytes() {
-                    let idx = u64::from(self.index.wrapping_add(i as u8));
-                    val |= mmio.read(0x300 + idx, Width::B1) << (8 * i);
-                }
-                val
-            }
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            1 => {
-                let mut mmio = self.mmio.borrow_mut();
-                for i in 0..width.bytes() {
-                    let idx = u64::from(self.index.wrapping_add(i as u8));
-                    mmio.write(0x300 + idx, Width::B1, (value >> (8 * i)) & 0xff);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset {
-            0 => Some("pmio_index".into()),
-            1 => Some(format!("pmio[{:#04x}]", self.index)),
-            _ => None,
-        }
-    }
-}
-
-/// FCH ACPI MMIO block (`0xfed8_0000..0xfed8_2000`) with AOAC power-state mirroring.
-struct FchAcpiMmio {
-    regs: Latch<0x2000>,
-}
-
-impl FchAcpiMmio {
-    fn new() -> Self {
-        let mut regs = Latch::default();
-        // Default PMIO block at +0x300
-        regs.write(0x304, Width::B1, 0x01); // AcpiMmioEn
-        regs.write(0x360, Width::B2, 0x0800); // PM1_EVT
-        regs.write(0x362, Width::B2, 0x0804); // PM1_CNT
-        regs.write(0x364, Width::B2, 0x0808); // PM_TMR
-        regs.write(0x36a, Width::B2, 0x00b2); // SMI_CMD
-        // AOAC device status registers (+0x1e40..0x1e80): powered on by default
-        for dev in 0..32u64 {
-            regs.write(0x1e40 + dev * 2, Width::B2, 0x0308);
-        }
-        Self { regs }
-    }
-}
-
-impl Device for FchAcpiMmio {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.regs.read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.regs.write(offset, width, value);
-        // Mirror AOAC PwrOnDev (bit 3) into PwrOnStat (bits 9:8 = 0b11) so firmware polls succeed.
-        if (0x1e40..0x1e80).contains(&offset) {
-            let base = offset & !1;
-            let ctrl = self.regs.read(base, Width::B1) as u8;
-            let stat: u8 = if ctrl & (1 << 3) != 0 { 0x03 } else { 0x00 };
-            self.regs.write(base + 1, Width::B1, u64::from(stat));
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("fch_mmio[{offset:#x}]"))
-    }
-}
-
-struct FchAcpiMmioView(Rc<RefCell<FchAcpiMmio>>);
-
-impl Device for FchAcpiMmioView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.borrow_mut().read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.0.borrow_mut().write(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        self.0.borrow().name(offset)
-    }
-}
-
 /// Zeppelin / Naples Data Fabric (`00:18..1F.0..7`) with FICAA (`F4x5C`) / FICAD (`F4x98`).
 pub struct DataFabric {
     funcs: [PcieFunction; 8],
@@ -1692,7 +1582,7 @@ pub struct Zeppelin {
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio_port: FchPmioPort,
+    pmio_port: SharedPmioPort,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
@@ -1702,8 +1592,8 @@ pub struct Zeppelin {
     fch_smi_sts: FchSmiStatusMmio,
     port61: Latch<1>,
     cf9: Cf9Reset,
-    fch_mmio: Rc<RefCell<FchAcpiMmio>>,
-    fch_mmio_view: FchAcpiMmioView,
+    fch_mmio: Rc<RefCell<SharedFchMmio>>,
+    fch_mmio_view: SharedFchMmioView,
     i2c: [DesignWareI2c; 6],
     ipmi_kcs: KcsPort,
     ast2500_vga: Rc<RefCell<Ast2500Vga>>,
@@ -1872,9 +1762,9 @@ impl Zeppelin {
         let ast2500_mmio_view = Ast2500MmioView(Rc::clone(&ast2500_vga));
         let ast2500_fb_view = Ast2500FbView(Rc::clone(&ast2500_vga));
 
-        let fch_mmio = Rc::new(RefCell::new(FchAcpiMmio::new()));
-        let fch_mmio_view = FchAcpiMmioView(Rc::clone(&fch_mmio));
-        let pmio_port = FchPmioPort::new(Rc::clone(&fch_mmio));
+        let fch_mmio = Rc::new(RefCell::new(SharedFchMmio::new()));
+        let fch_mmio_view = SharedFchMmioView(Rc::clone(&fch_mmio));
+        let pmio_port = SharedPmioPort::new(Rc::clone(&fch_mmio));
 
         Self {
             ram,

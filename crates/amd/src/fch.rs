@@ -3,6 +3,7 @@
 //! and the IOAPIC.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -906,6 +907,255 @@ impl Device for AmdTpm {
             Self::Crb(crb) => crb.name(offset),
             Self::Tis(tis) => tis.name(offset),
         }
+    }
+}
+
+/// Legacy PC speaker / DRAM refresh port `0x61` (bit 4 toggles every ~15.085 µs).
+pub(crate) struct Port61 {
+    val: u8,
+    clock: Clock,
+}
+
+impl Port61 {
+    pub(crate) fn new(clock: Clock) -> Self {
+        Self { val: 0, clock }
+    }
+}
+
+impl Device for Port61 {
+    fn read(&mut self, _offset: u64, _width: Width) -> u64 {
+        let refresh = if (self.clock.now() / 15_085) & 1 != 0 {
+            0x10
+        } else {
+            0x00
+        };
+        u64::from((self.val & 0x0f) | refresh)
+    }
+
+    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
+        self.val = (value as u8) & 0x0f;
+    }
+
+    fn name(&self, _offset: u64) -> Option<String> {
+        Some("port61".into())
+    }
+}
+
+/// Standalone port `0xcd6`/`0xcd7` AMD FCH PMIO index/data pair.
+pub(crate) struct FchPmioPort {
+    index: u8,
+    pub(crate) regs: [u8; 256],
+}
+
+impl FchPmioPort {
+    pub(crate) fn with_sp3_defaults() -> Self {
+        let mut p = Self::default();
+        p.regs[0x04] = 0x02; // AcpiMmioDecodeEn
+        p.regs[0x6a] = 0xb2; // SMI_CMD = 0xb2
+        p
+    }
+}
+
+impl Default for FchPmioPort {
+    fn default() -> Self {
+        let mut regs = [0u8; 256];
+        regs[0x00] = 0x01; // DecodeEn / AcpiMmioEn
+        regs[0x04] = 0x01; // AcpiMmioEn
+        regs[0x60] = 0x00; // PM1_EVT = 0x0800
+        regs[0x61] = 0x08;
+        regs[0x62] = 0x04; // PM1_CNT = 0x0804
+        regs[0x63] = 0x08;
+        regs[0x64] = 0x08; // PM_TMR = 0x0808
+        regs[0x65] = 0x08;
+        Self { index: 0, regs }
+    }
+}
+
+impl Device for FchPmioPort {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        match offset {
+            0 => u64::from(self.index),
+            1 => {
+                let mut val = 0u64;
+                for i in 0..width.bytes() {
+                    let idx = self.index.wrapping_add(i as u8) as usize;
+                    val |= u64::from(self.regs[idx]) << (8 * i);
+                }
+                val
+            }
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match offset {
+            0 => self.index = value as u8,
+            1 => {
+                for i in 0..width.bytes() {
+                    let idx = self.index.wrapping_add(i as u8) as usize;
+                    self.regs[idx] = (value >> (8 * i)) as u8;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match offset {
+            0 => Some("pmio_index".into()),
+            1 => Some(format!("pmio[{:#04x}]", self.index)),
+            _ => None,
+        }
+    }
+}
+
+/// Shared FCH ACPI MMIO block (`0xfed8_0000..0xfed8_2000`) covering SMI, PMIO
+/// (`+0x300`, mirrored to `0xcd6`/`0xcd7` via [`SharedPmioPort`]), PMIO2,
+/// IOMUX, MISC, and AOAC power-state mirroring.
+pub(crate) struct SharedFchMmio {
+    regs: BTreeMap<u64, u8>,
+}
+
+impl SharedFchMmio {
+    pub(crate) fn new() -> Self {
+        let mut regs = BTreeMap::new();
+        // PMIO default ACPI base addresses:
+        // PM1_EVT = 0x800, PM1_CNT = 0x804, PM_TMR = 0x808, GPE0 = 0x820, SMI_CMD = 0xb2
+        regs.insert(0x360, 0x00);
+        regs.insert(0x361, 0x08);
+        regs.insert(0x362, 0x04);
+        regs.insert(0x363, 0x08);
+        regs.insert(0x364, 0x08);
+        regs.insert(0x365, 0x08);
+        regs.insert(0x368, 0x20);
+        regs.insert(0x369, 0x08);
+        regs.insert(0x36a, 0xb2);
+        regs.insert(0x300, 0x01); // DecodeEn
+        regs.insert(0x304, 0x01); // AcpiMmioEn
+        regs.insert(0x374, 0x01); // AcpiEnable
+        regs.insert(0xe40, 0x04); // MISC+0x40 clock control
+        Self { regs }
+    }
+}
+
+impl Device for SharedFchMmio {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let mut out = 0u64;
+        for i in 0..width.bytes() {
+            let off = offset + i;
+            let byte = if let Some(&v) = self.regs.get(&off) {
+                v
+            } else if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 1 {
+                0x03 // IsSwPwrOn | IsSwRstB
+            } else {
+                0
+            };
+            out |= u64::from(byte) << (i * 8);
+        }
+        out
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        for i in 0..width.bytes() {
+            let off = offset + i;
+            let byte = ((value >> (i * 8)) & 0xff) as u8;
+            // FCH SMI EventStatus (0x200), SmiSciStatus (0x210), and PMxC0 S5_RESET_STATUS (0x3c0) are W1C.
+            if (0x200..0x204).contains(&off)
+                || (0x210..0x214).contains(&off)
+                || (0x3c0..0x3c4).contains(&off)
+            {
+                let cur = self.regs.get(&off).copied().unwrap_or(0);
+                self.regs.insert(off, cur & !byte);
+                continue;
+            }
+            self.regs.insert(off, byte);
+            // Mirror AOAC control byte bit 3 (PwrOnDev) into status byte (+1) bits 1:0.
+            if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 0 {
+                let st = if byte & 0x08 != 0 { 0x03 } else { 0x00 };
+                self.regs.insert(off + 1, st);
+            }
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(match offset {
+            0x200..=0x2ff => format!("fch_smi+{:#x}", offset - 0x200),
+            0x300..=0x3ff => format!("fch_pmio+{:#x}", offset - 0x300),
+            0x400..=0x4ff => format!("fch_pmio2+{:#x}", offset - 0x400),
+            0xd00..=0xdff => format!("fch_iomux+{:#x}", offset - 0xd00),
+            0xe00..=0xeff => format!("fch_misc+{:#x}", offset - 0xe00),
+            0x1e00..=0x1eff => format!("fch_aoac+{:#x}", offset - 0x1e00),
+            _ => format!("fch+{offset:#x}"),
+        })
+    }
+}
+
+/// Port `0xcd6`/`0xcd7` FCH PMIO index/data pair backed by [`SharedFchMmio`] `+0x300`.
+pub(crate) struct SharedPmioPort {
+    index: u8,
+    fch: Rc<RefCell<SharedFchMmio>>,
+}
+
+impl SharedPmioPort {
+    pub(crate) fn new(fch: Rc<RefCell<SharedFchMmio>>) -> Self {
+        Self { index: 0, fch }
+    }
+}
+
+impl Device for SharedPmioPort {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        match offset {
+            0 => u64::from(self.index),
+            1 => {
+                let mut fch = self.fch.borrow_mut();
+                let mut val = 0u64;
+                for i in 0..width.bytes() {
+                    let idx = u64::from(self.index.wrapping_add(i as u8));
+                    val |= fch.read(0x300 + idx, Width::B1) << (8 * i);
+                }
+                val
+            }
+            _ => 0xff,
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match offset {
+            0 => self.index = value as u8,
+            1 => {
+                let mut fch = self.fch.borrow_mut();
+                for i in 0..width.bytes() {
+                    let idx = u64::from(self.index.wrapping_add(i as u8));
+                    fch.write(0x300 + idx, Width::B1, (value >> (8 * i)) & 0xff);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match offset {
+            0 => Some("pmio_index".into()),
+            1 => Some(format!("pmio[{:#04x}]", self.index)),
+            _ => None,
+        }
+    }
+}
+
+/// Shared MMIO view over [`SharedFchMmio`].
+pub(crate) struct SharedFchMmioView(pub(crate) Rc<RefCell<SharedFchMmio>>);
+
+impl Device for SharedFchMmioView {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.0.borrow_mut().read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.0.borrow_mut().write(offset, width, value);
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        self.0.borrow().name(offset)
     }
 }
 

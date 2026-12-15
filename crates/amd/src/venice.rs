@@ -38,8 +38,8 @@ use crate::fabric::{
     SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FlashMmapView,
-    PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchPmioPort, FchSmiStatusMmio,
+    FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -708,53 +708,6 @@ impl Device for GppBridge {
         } else {
             Some(format!("gpp_bridge[{offset:#05x}]"))
         }
-    }
-}
-
-/// Port 0xCD6/0xCD7 AMD FCH PMIO index/data pair.
-struct FchPmioPort {
-    index: u8,
-    regs: [u8; 256],
-}
-
-impl Default for FchPmioPort {
-    fn default() -> Self {
-        let mut regs = [0u8; 256];
-        regs[0x00] = 0x01; // AcpiMmioEn
-        regs[0x04] = 0x01;
-        regs[0x60] = 0x00; // PM1_EVT = 0x0800
-        regs[0x61] = 0x08;
-        regs[0x62] = 0x04; // PM1_CNT = 0x0804
-        regs[0x63] = 0x08;
-        regs[0x64] = 0x08; // PM_TMR = 0x0808
-        regs[0x65] = 0x08;
-        Self { index: 0, regs }
-    }
-}
-
-impl Device for FchPmioPort {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => u64::from(self.regs[self.index as usize]),
-            _ => 0xff,
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            1 => self.regs[self.index as usize] = value as u8,
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(match offset {
-            0 => "fch_pmio_idx".into(),
-            1 => format!("fch_pmio[{:#04x}]", self.index),
-            _ => return None,
-        })
     }
 }
 

@@ -25,7 +25,7 @@ use crate::fabric::{
     CoreCount, DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
     ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
-use crate::fch::{AcpiPmTimer, Cf9Reset, FchUarts, PciIntr};
+use crate::fch::{AcpiPmTimer, Cf9Reset, FchPmioPort, FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::AmdIommu;
 use crate::phoenix::{DEFAULT_MMCONF_BASE, DEFAULT_TOM};
@@ -984,51 +984,6 @@ impl Df3Indirect {
     }
 }
 
-/// FCH PMIO index/data (`0xcd6`/`0xcd7`) backed by ACPI MMIO PM block (`0xfed8_0300`).
-struct FchPmio {
-    index: u8,
-    regs: [u8; 0x100],
-}
-
-impl Default for FchPmio {
-    fn default() -> Self {
-        let mut regs = [0u8; 0x100];
-        regs[0x04] = 0x02; // AcpiMmioDecodeEn
-        regs[0x60] = 0x00;
-        regs[0x61] = 0x08; // PM1a_EVT_BLK = 0x800
-        regs[0x62] = 0x04;
-        regs[0x63] = 0x08; // PM1a_CNT_BLK = 0x804
-        regs[0x64] = 0x08;
-        regs[0x65] = 0x08; // PM_TMR_BLK = 0x808
-        regs[0x6a] = 0xb2; // SMI_CMD = 0xb2
-        Self { index: 0, regs }
-    }
-}
-
-impl Device for FchPmio {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            _ => u64::from(self.regs[usize::from(self.index)]),
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            _ => self.regs[usize::from(self.index)] = value as u8,
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        if offset == 0 {
-            Some("fch_pmio_idx".into())
-        } else {
-            Some(format!("fch_pmio[{:#04x}]", self.index))
-        }
-    }
-}
-
 /// FCH ACPI MMIO (`0xfed8_0000`, 8 KiB) with SMI status/control and PM registers.
 struct FchAcpiMmio {
     bytes: [u8; 0x2000],
@@ -1237,7 +1192,7 @@ pub struct Sp3 {
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio: FchPmio,
+    pmio: FchPmioPort,
     abcfg: Latch<8>,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
@@ -1463,7 +1418,7 @@ impl Sp3 {
             gpio: AmdGpio::new(256),
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
-            pmio: FchPmio::default(),
+            pmio: FchPmioPort::with_sp3_defaults(),
             abcfg: Latch::default(),
             pm1: Latch::default(),
             pm_tmr: AcpiPmTimer::legacy(clock.clone()),

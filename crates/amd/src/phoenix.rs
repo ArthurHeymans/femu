@@ -30,8 +30,8 @@ use crate::fabric::{
     IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchSmiStatusMmio,
-    FchUarts, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
+    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -964,66 +964,6 @@ impl Device for HostBridge {
             0xc4 => Some("smn_index_c4".into()),
             0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
             _ if offset < 0x40 => self.header.name(offset),
-            _ => None,
-        }
-    }
-}
-
-/// Port 0xcd6/0xcd7 AMD FCH PMIO index/data pair.
-struct FchPmioPort {
-    index: u8,
-    regs: [u8; 256],
-}
-
-impl Default for FchPmioPort {
-    fn default() -> Self {
-        let mut regs = [0u8; 256];
-        // AcpiPm1EvtBlk = 0x0800, AcpiPm1CntBlk = 0x0804, AcpiPmTmrBlk = 0x0808
-        regs[0x60] = 0x00;
-        regs[0x61] = 0x08;
-        regs[0x62] = 0x04;
-        regs[0x63] = 0x08;
-        regs[0x64] = 0x08;
-        regs[0x65] = 0x08;
-        // AcpiMmioEn: 0xfed8_0000 enabled (bit 0 = 1)
-        regs[0x04] = 0x01;
-        Self { index: 0, regs }
-    }
-}
-
-impl Device for FchPmioPort {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => {
-                let mut val = 0u64;
-                for i in 0..width.bytes() {
-                    let idx = self.index.wrapping_add(i as u8) as usize;
-                    val |= u64::from(self.regs[idx]) << (8 * i);
-                }
-                val
-            }
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            1 => {
-                for i in 0..width.bytes() {
-                    let idx = self.index.wrapping_add(i as u8) as usize;
-                    self.regs[idx] = (value >> (8 * i)) as u8;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset {
-            0 => Some("pmio_index".into()),
-            1 => Some(format!("pmio[{:#04x}]", self.index)),
             _ => None,
         }
     }
