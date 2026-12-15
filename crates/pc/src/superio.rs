@@ -104,9 +104,80 @@ impl Device for SuperIo {
     }
 }
 
+/// Nuvoton NCT6791D hardware monitor banked I/O ports (typically `0x290..0x2af`:
+/// index at `+5`, data at `+6`).
+#[derive(Default)]
+pub struct Nct6791dHwm {
+    index: u8,
+    bank: u8,
+    regs: BTreeMap<(u8, u8), u8>,
+    aux: [u8; 0x20],
+}
+
+impl Nct6791dHwm {
+    pub const LEN: u64 = 0x20;
+}
+
+impl Device for Nct6791dHwm {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        match offset {
+            5 => u64::from(self.index),
+            6 => {
+                if self.index == 0x4e {
+                    u64::from(self.bank)
+                } else if self.index == 0x4f && matches!(self.bank & 0x0f, 0 | 4) {
+                    // Nuvoton vendor ID 0x5ca3 (HBACS bit 7 selects high byte 0x5c vs low byte 0xa3).
+                    if self.bank & 0x80 != 0 { 0x5c } else { 0xa3 }
+                } else if self.index == 0x58 && (self.bank & 0x0f) == 0 {
+                    // NCT6791D HWM chip ID.
+                    0xc1
+                } else {
+                    u64::from(
+                        self.regs
+                            .get(&(self.bank & 0x0f, self.index))
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                }
+            }
+            o if (o as usize) < self.aux.len() => u64::from(self.aux[o as usize]),
+            _ => 0xff,
+        }
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let byte = value as u8;
+        match offset {
+            5 => self.index = byte,
+            6 => {
+                if self.index == 0x4e {
+                    self.bank = byte;
+                } else {
+                    self.regs.insert((self.bank & 0x0f, self.index), byte);
+                }
+            }
+            o if (o as usize) < self.aux.len() => self.aux[o as usize] = byte,
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nct6791d_hwm_reports_nuvoton_vendor_id_across_hbacs() {
+        let mut hwm = Nct6791dHwm::default();
+        hwm.write(5, Width::B1, 0x4e);
+        hwm.write(6, Width::B1, 0x00); // bank 0, HBACS=0 -> low byte 0xa3
+        hwm.write(5, Width::B1, 0x4f);
+        assert_eq!(hwm.read(6, Width::B1), 0xa3);
+        hwm.write(5, Width::B1, 0x4e);
+        hwm.write(6, Width::B1, 0x80); // bank 0, HBACS=1 -> high byte 0x5c
+        hwm.write(5, Width::B1, 0x4f);
+        assert_eq!(hwm.read(6, Width::B1), 0x5c);
+    }
 
     #[test]
     fn reports_chip_id_and_banks_per_ldn() {

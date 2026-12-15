@@ -977,11 +977,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         spi_stats.illegal_accesses,
                         cs.spi.is_write_protected(),
                     );
-                    eprintln!(
-                        "b450 promontory: fw_loaded={} uploaded_dwords={}",
-                        cs.pt_xhci.fw_loaded(),
-                        cs.pt_xhci.uploaded_dwords(),
-                    );
+                    if let Some(pt) = &cs.promontory {
+                        eprintln!(
+                            "b450 promontory: fw_loaded={} uploaded_dwords={}",
+                            pt.xhci.fw_loaded(),
+                            pt.xhci.uploaded_dwords(),
+                        );
+                    }
                     if let Some(ref nvme) = cs.nvme {
                         eprintln!(
                             "b450 nvme: {} reads, {} writes ({} dma violations)",

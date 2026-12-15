@@ -26,8 +26,6 @@ use femu_pci::{
 use femu_usb::{SharedBus, XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 const AMD_VENDOR: u16 = 0x1022;
-/// ASRock PCI subsystem vendor ID.
-const ASROCK_SUBSYS_VENDOR: u16 = 0x1849;
 /// B450 400-series Promontory xHCI device ID.
 pub const PROMONTORY_B450_XHCI_DID: u16 = 0x43d5;
 /// Promontory AHCI SATA controller device ID.
@@ -281,9 +279,9 @@ impl Device for PromontoryXhciMmio {
 }
 
 impl PromontoryXhci {
-    pub fn new(clock: Clock) -> Self {
+    pub fn new(clock: Clock, subsys_vendor: u16) -> Self {
         let mut xhci = XhciController::new(promontory_xhci_config(), clock);
-        let subsys = u32::from(ASROCK_SUBSYS_VENDOR) | (u32::from(PROMONTORY_B450_XHCI_DID) << 16);
+        let subsys = u32::from(subsys_vendor) | (u32::from(PROMONTORY_B450_XHCI_DID) << 16);
         xhci.pci.header.write(0x2c, Width::B4, u64::from(subsys));
         xhci.pci.header.interrupt_pin.set(1); // INTA#
 
@@ -376,11 +374,11 @@ pub struct PromontorySata {
 }
 
 impl PromontorySata {
-    pub fn new(clock: Clock) -> Self {
+    pub fn new(clock: Clock, subsys_vendor: u16) -> Self {
         let irq = Line::new();
         let mut ahci =
             AhciController::new(promontory_sata_config(), clock).with_irq_line(irq.clone());
-        let subsys = u32::from(ASROCK_SUBSYS_VENDOR) | (u32::from(PROMONTORY_SATA_DID) << 16);
+        let subsys = u32::from(subsys_vendor) | (u32::from(PROMONTORY_SATA_DID) << 16);
         ahci.config_mut().write(0x2c, Width::B4, u64::from(subsys));
         ahci.config_mut().write(0x3d, Width::B1, 2); // INTB#
         Self { ahci, irq }
@@ -465,6 +463,26 @@ impl PciEndpoint for PromontorySwitch {
     }
 }
 
+/// Discrete AMD Promontory (B450 / 400-series) chipset attached behind an AM4
+/// CPU's `sb_link` PCIe root port.
+pub struct Promontory {
+    pub xhci: PromontoryXhci,
+    pub sata: PromontorySata,
+    pub switch: PromontorySwitch,
+    pub gpio: PromontoryGpio,
+}
+
+impl Promontory {
+    pub fn new(clock: Clock, subsys_vendor: u16) -> Self {
+        Self {
+            xhci: PromontoryXhci::new(clock.clone(), subsys_vendor),
+            sata: PromontorySata::new(clock, subsys_vendor),
+            switch: PromontorySwitch::new(),
+            gpio: PromontoryGpio::default(),
+        }
+    }
+}
+
 /// Promontory DXE GPIO MMIO block (`0xfec3_0000`, 4 KiB).
 #[derive(Default)]
 pub struct PromontoryGpio {
@@ -515,7 +533,7 @@ mod tests {
 
     #[test]
     fn firmware_upload_sets_running_signature_and_exposes_real_xhci_caps() {
-        let mut xhci = PromontoryXhci::new(Clock::new());
+        let mut xhci = PromontoryXhci::new(Clock::new(), AMD_VENDOR);
         assert_eq!(xhci.config_mut().read(0xf0, Width::B4), 0);
 
         let mmio = xhci.bar_device();

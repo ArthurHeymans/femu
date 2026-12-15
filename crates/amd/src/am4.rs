@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
@@ -20,7 +20,6 @@ use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
-use femu_pc::superio::SuperIo;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::{
@@ -40,10 +39,7 @@ use crate::fch::{
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::phoenix::{CoreCount, Hpet};
-use crate::promontory::{
-    PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, PromontoryGpio, PromontorySata, PromontorySwitch,
-    PromontoryXhci,
-};
+use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
 
 const AMD_VENDOR: u16 = 0x1022;
@@ -1209,77 +1205,33 @@ impl Device for Am4FchMmioView {
     }
 }
 
-/// NCT6791D hardware monitor banked I/O ports (`0x290..0x2af`: index `0x295`, data `0x296`).
-#[derive(Default)]
-struct Nct6791dHwm {
-    index: u8,
-    bank: u8,
-    regs: BTreeMap<(u8, u8), u8>,
-    aux: [u8; 0x20],
-}
-
-impl Device for Nct6791dHwm {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            5 => u64::from(self.index),
-            6 => {
-                if self.index == 0x4e {
-                    u64::from(self.bank)
-                } else if self.index == 0x4f && matches!(self.bank & 0x0f, 0 | 4) {
-                    // Nuvoton vendor ID 0x5ca3 (HBACS bit 7 selects high byte 0x5c vs low byte 0xa3).
-                    if self.bank & 0x80 != 0 { 0x5c } else { 0xa3 }
-                } else if self.index == 0x58 && (self.bank & 0x0f) == 0 {
-                    // NCT6791D HWM chip ID.
-                    0xc1
-                } else {
-                    u64::from(
-                        self.regs
-                            .get(&(self.bank & 0x0f, self.index))
-                            .copied()
-                            .unwrap_or(0),
-                    )
-                }
-            }
-            o if (o as usize) < self.aux.len() => u64::from(self.aux[o as usize]),
-            _ => 0xff,
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let byte = value as u8;
-        match offset {
-            5 => self.index = byte,
-            6 => {
-                if self.index == 0x4e {
-                    self.bank = byte;
-                } else {
-                    self.regs.insert((self.bank & 0x0f, self.index), byte);
-                }
-            }
-            o if (o as usize) < self.aux.len() => self.aux[o as usize] = byte,
-            _ => {}
-        }
-    }
-}
-
 /// Configuration for [`Am4`].
 pub struct Am4Config {
     pub cpu: Am4Cpu,
     pub cores: CoreCount,
     pub spi: AmdSpi100Config,
+    /// PCIe root port BDF hosting the discrete chipset (`sb_link`).
+    pub sblink_bridge: Bdf,
+    /// PCIe root port BDF hosting the primary M.2 NVMe slot.
+    pub nvme_bridge: Bdf,
 }
 
 impl Am4Config {
-    pub fn b450(cpu: Am4Cpu, cores: CoreCount) -> Self {
+    pub fn new(cpu: Am4Cpu, cores: CoreCount) -> Self {
         Self {
             cpu,
             cores,
             spi: AmdSpi100Config::zeppelin(),
+            sblink_bridge: cpu.sblink_bridge(),
+            nvme_bridge: cpu.nvme_bridge(),
         }
     }
 }
 
-/// AMD AM4 desktop SoC + ASRock B450 Pro4 board chipset.
+/// AMD AM4 desktop SoC (CPU, DF, NBIO, FCH, IOMMU, internal Bus A).
+/// Board-specific devices (Super I/O, HWM, discrete Promontory chipset, DIMM
+/// SPDs, NVMe) are attached by the board layer via `io`, `mmio`,
+/// `attach_promontory`, `smbus0.bus`, and `attach_nvme`.
 pub struct Am4 {
     pub cpu: Am4Cpu,
     pub ram: Ram,
@@ -1309,11 +1261,8 @@ pub struct Am4 {
     irq_pit: Line,
     irq_kbc: Line,
     irq_com1: Line,
-    pub sio: SuperIo,
-    hwm: Nct6791dHwm,
     pub kbc: I8042,
     pub gpio: AmdGpio,
-    pub pt_gpio: PromontoryGpio,
     pci_intr: PciIntr,
     post: PostPort,
     pmio_port: Am4PmioPort,
@@ -1334,51 +1283,19 @@ pub struct Am4 {
     i2c: [DesignWareI2c; 4],
     sblink_bridge: Bdf,
     nvme_bridge: Bdf,
-    pub pt_xhci: PromontoryXhci,
-    pub pt_sata: PromontorySata,
-    pub pt_switch: PromontorySwitch,
+    pub promontory: Option<Promontory>,
     pub nvme: Option<Nvme>,
     psp_mmio_proxy: PspBarMmio<Am4Smn>,
+    /// Board-specific I/O port devices (e.g. Super I/O, hardware monitor, EC).
+    pub io: AddressMap,
+    /// Board-specific MMIO devices.
+    pub mmio: AddressMap,
 }
 
 fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
     for (i, &b) in data.iter().enumerate() {
         ram.write(addr + i as u64, Width::B1, u64::from(b));
     }
-}
-
-/// Builds a 256-byte JEDEC DDR4 UDIMM SPD image (8 GiB 1Rx8 DDR4-3200) with a
-/// valid CRC-16 over bytes `0..126` for SMBus0 DIMM0 (`0x50`).
-fn ddr4_spd_256() -> Vec<u8> {
-    let mut spd = vec![0u8; 256];
-    spd[0] = 0x23; // 384 bytes used, 512 bytes total
-    spd[1] = 0x11; // SPD revision 1.1
-    spd[2] = 0x0c; // DDR4 SDRAM
-    spd[3] = 0x02; // UDIMM
-    spd[4] = 0x85; // 8 Gb die, 4 bank groups, 4 banks/group
-    spd[5] = 0x21; // 16 row bits, 10 col bits
-    spd[6] = 0x00; // monolithic
-    spd[11] = 0x03; // 1.2V operable/endurant
-    spd[12] = 0x01; // 1 rank, x8 device width
-    spd[13] = 0x03; // 64-bit primary bus, no ECC
-    spd[17] = 0x00; // MTB = 125 ps, FTB = 1 ps
-    spd[18] = 0x05; // tCKAVGmin = 0.625 ns (DDR4-3200)
-    spd[19] = 0x0d; // tCKAVGmax = 1.6 ns
-    // CRC-16 (poly 0x1021, init 0) over bytes 0..126 stored little-endian at 126..128.
-    let mut crc = 0u16;
-    for &b in &spd[..126] {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-    }
-    spd[126] = (crc & 0xff) as u8;
-    spd[127] = (crc >> 8) as u8;
-    spd
 }
 
 impl Am4 {
@@ -1443,8 +1360,8 @@ impl Am4 {
             pci_functions.insert(bdf, func);
         };
 
-        let sblink_bridge = cpu.sblink_bridge();
-        let nvme_bridge = cpu.nvme_bridge();
+        let sblink_bridge = config.sblink_bridge;
+        let nvme_bridge = config.nvme_bridge;
 
         // Dummy host bridges on bus 0
         for dev in [0x01, 0x02, 0x03, 0x04, 0x07, 0x08] {
@@ -1560,7 +1477,6 @@ impl Am4 {
 
         let cmos = Cmos::default();
         let gpio = AmdGpio::new(256);
-        let pt_gpio = PromontoryGpio::default();
         let pci_intr = PciIntr::default();
         let post = PostPort::default();
         let fch_mmio = Rc::new(RefCell::new(Am4FchMmio::new()));
@@ -1584,14 +1500,8 @@ impl Am4 {
                 I2cBus::new_shared(),
             )
         });
-        let sio = SuperIo::new(0xc8, 0x03); // NCT6791D chip ID 0xc8, rev 0x03
         let psp_mmio_proxy = PspBarMmio::new(smn.clone());
-        let pt_xhci = PromontoryXhci::new(clock.clone());
-        let pt_sata = PromontorySata::new(clock.clone());
-        let mut smbus0 = AmdSmbus::default();
-        smbus0
-            .bus
-            .attach(0x50, femu_smbus::Eeprom::new(ddr4_spd_256()));
+        let smbus0 = AmdSmbus::default();
 
         Self {
             cpu,
@@ -1622,11 +1532,8 @@ impl Am4 {
             irq_pit,
             irq_kbc,
             irq_com1,
-            sio,
-            hwm: Nct6791dHwm::default(),
             kbc,
             gpio,
-            pt_gpio,
             pci_intr,
             post,
             pmio_port,
@@ -1651,12 +1558,16 @@ impl Am4 {
             i2c,
             sblink_bridge,
             nvme_bridge,
-            pt_xhci,
-            pt_sata,
-            pt_switch: PromontorySwitch::new(),
+            promontory: None,
             nvme: None,
             psp_mmio_proxy,
+            io: AddressMap::new(),
+            mmio: AddressMap::new(),
         }
+    }
+
+    pub fn attach_promontory(&mut self, pt: Promontory) {
+        self.promontory = Some(pt);
     }
 
     pub fn attach_nvme(&mut self, data: Vec<u8>) {
@@ -1786,15 +1697,12 @@ impl Am4 {
         if let Some(sec) = self.bridge_secondary_bus(self.sblink_bridge)
             && bdf.bus == sec
             && bdf.device == 0
+            && let Some(ref mut pt) = self.promontory
         {
             return match bdf.function {
-                0 => Some(Hit::new(self.pt_xhci.config_mut(), reg, "promontory-xhci")),
-                1 => Some(Hit::new(self.pt_sata.config_mut(), reg, "promontory-sata")),
-                2 => Some(Hit::new(
-                    self.pt_switch.config_mut(),
-                    reg,
-                    "promontory-switch",
-                )),
+                0 => Some(Hit::new(pt.xhci.config_mut(), reg, "promontory-xhci")),
+                1 => Some(Hit::new(pt.sata.config_mut(), reg, "promontory-sata")),
+                2 => Some(Hit::new(pt.switch.config_mut(), reg, "promontory-switch")),
                 _ => None,
             };
         }
@@ -1843,24 +1751,27 @@ impl Chipset for Am4 {
         }
 
         // 3. Promontory xHCI / SATA BARs, CPU xHCI BAR0, & NVMe BAR0
-        if let Some((base, len)) = self.pt_xhci.mmio_window()
+        if let Some((base, len)) = self
+            .promontory
+            .as_ref()
+            .and_then(|pt| pt.xhci.mmio_window())
             && (base..base + len).contains(&addr)
         {
-            return Some(Hit::new(
-                self.pt_xhci.bar_device(),
-                addr - base,
-                "promontory-xhci-mmio",
-            ));
-        }
-        if let Some((bar, base, _len)) = self
-            .pt_sata
-            .mmio_windows()
-            .into_iter()
-            .find(|&(_, base, len)| (base..base + len).contains(&addr))
-        {
             return self
-                .pt_sata
-                .bar_device_for(bar)
+                .promontory
+                .as_mut()
+                .map(|pt| Hit::new(pt.xhci.bar_device(), addr - base, "promontory-xhci-mmio"));
+        }
+        if let Some((bar, base, _len)) = self.promontory.as_ref().and_then(|pt| {
+            pt.sata
+                .mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| (base..base + len).contains(&addr))
+        }) {
+            return self
+                .promontory
+                .as_mut()
+                .and_then(|pt| pt.sata.bar_device_for(bar))
                 .map(|dev| Hit::new(dev, addr - base, "promontory-sata-mmio"));
         }
         if let Some(bar0) = self.xhci_bar0()
@@ -1915,9 +1826,11 @@ impl Chipset for Am4 {
                 "fch_espi",
             ));
         }
-        if (PROMONTORY_GPIO_BASE..PROMONTORY_GPIO_BASE + PROMONTORY_GPIO_LEN).contains(&addr) {
+        if (PROMONTORY_GPIO_BASE..PROMONTORY_GPIO_BASE + PROMONTORY_GPIO_LEN).contains(&addr)
+            && let Some(ref mut pt) = self.promontory
+        {
             return Some(Hit::new(
-                &mut self.pt_gpio,
+                &mut pt.gpio,
                 addr - PROMONTORY_GPIO_BASE,
                 "promontory-gpio",
             ));
@@ -1978,9 +1891,13 @@ impl Chipset for Am4 {
         {
             return Some(Hit::new(&mut self.iommu, addr - base, "iommu"));
         }
-        // 6. Top-of-4G memory-mapped SPI ROM2 window (`0xff00_0000..=0xffff_ffff`)
+        // 6. Top-of-4G memory-mapped SPI ROM2/ROM3 flash windows
         if let Some(off) = self.flash_offset(addr) {
             return Some(Hit::new(&mut self.flash_mmap, off, "flash-rom").quiet());
+        }
+        // 7. Board-specific MMIO devices
+        if let Some((dev, off, name)) = self.mmio.lookup(addr) {
+            return Some(Hit::new(dev, off, name.to_owned()));
         }
         None
     }
@@ -1992,7 +1909,6 @@ impl Chipset for Am4 {
                 u64::from(port - 0x20),
                 "pic0",
             )),
-            0x002e..=0x002f => Some(Hit::new(&mut self.sio, u64::from(port - 0x2e), "nct6791d")),
             0x0040..=0x0043 => Some(Hit::new(&mut self.pit, u64::from(port - 0x40), "pit")),
             0x0060 | 0x0064 => Some(Hit::new(&mut self.kbc, u64::from(port - 0x60), "kbc")),
             0x0061 => Some(Hit::new(&mut self.port61, 0, "port61")),
@@ -2004,11 +1920,6 @@ impl Chipset for Am4 {
                 "pic1",
             )),
             0x00b2..=0x00b3 => Some(Hit::new(&mut self.apm_port, u64::from(port - 0xb2), "apm")),
-            0x0290..=0x02af => Some(Hit::new(
-                &mut self.hwm,
-                u64::from(port - 0x290),
-                "nct6791d-hwm",
-            )),
             0x03f8..=0x03ff => Some(Hit::new(&mut self.com1, u64::from(port - 0x3f8), "com1")),
             0x0800..=0x0807 => Some(Hit::new(&mut self.pm1, u64::from(port - 0x800), "pm1")),
             0x0808..=0x080b => Some(Hit::new(
@@ -2078,6 +1989,9 @@ impl Chipset for Am4 {
                         "smbus0",
                     ));
                 }
+                if let Some((dev, off, name)) = self.io.lookup(u64::from(port)) {
+                    return Some(Hit::new(dev, off, name.to_owned()));
+                }
                 None
             }
         }
@@ -2119,20 +2033,22 @@ impl Chipset for Am4 {
         let sblink_devfn = (self.sblink_bridge.device << 3) | self.sblink_bridge.function;
         let nvme_devfn = (self.nvme_bridge.device << 3) | self.nvme_bridge.function;
 
-        // Promontory xHCI + SATA behind sblink_bridge.
-        let (pt_xhci_pin, pt_xhci_irq) = self.pt_xhci.tick(&mut self.ram);
-        if pt_xhci_irq
-            && let Some(pin) = smn.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin)
-            && pin < 32
-        {
-            nbio_pins_active |= 1u32 << pin;
-        }
-        let (pt_sata_pin, pt_sata_irq) = self.pt_sata.tick(&mut self.ram);
-        if pt_sata_irq
-            && let Some(pin) = smn.nbio_bridge_irq_pin(sblink_devfn, pt_sata_pin)
-            && pin < 32
-        {
-            nbio_pins_active |= 1u32 << pin;
+        // Promontory xHCI + SATA behind sblink_bridge (when attached by the board).
+        if let Some(ref mut pt) = self.promontory {
+            let (pt_xhci_pin, pt_xhci_irq) = pt.xhci.tick(&mut self.ram);
+            if pt_xhci_irq
+                && let Some(pin) = smn.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin)
+                && pin < 32
+            {
+                nbio_pins_active |= 1u32 << pin;
+            }
+            let (pt_sata_pin, pt_sata_irq) = pt.sata.tick(&mut self.ram);
+            if pt_sata_irq
+                && let Some(pin) = smn.nbio_bridge_irq_pin(sblink_devfn, pt_sata_pin)
+                && pin < 32
+            {
+                nbio_pins_active |= 1u32 << pin;
+            }
         }
 
         let update_pci_intx = |header: &mut femu_pci::Header,
@@ -2205,8 +2121,12 @@ impl Chipset for Am4 {
         [
             self.hpet.next_event_ns(),
             self.spi.next_event_ns(),
-            self.pt_xhci.next_event_ns(),
-            self.pt_sata.next_event_ns(),
+            self.promontory
+                .as_ref()
+                .and_then(|pt| pt.xhci.next_event_ns()),
+            self.promontory
+                .as_ref()
+                .and_then(|pt| pt.sata.next_event_ns()),
             self.xhci.next_event_ns(),
             self.tpm.next_event_ns(),
         ]
@@ -2323,7 +2243,7 @@ mod tests {
     }
 
     #[test]
-    fn iommu_pci_aliases_smn_and_hwm_reports_nuvoton_vendor_id() {
+    fn iommu_pci_aliases_smn() {
         let smn = Rc::new(RefCell::new(Am4Smn::new(Am4Cpu::Vermeer, 4)));
         let mut iommu = IommuPci::new(0x1481, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN);
         assert_eq!(iommu.read(0x06, Width::B2) & 0x10, 0x10);
@@ -2333,16 +2253,5 @@ mod tests {
             .write(IOMMU_CAP_SMN_BASE + 0x44, 0xfeb0_0001, None);
         assert_eq!(iommu.read(0x44, Width::B4), 0xfeb0_0001);
         assert_eq!(iommu.mmio_base(), Some(0xfeb0_0000));
-
-        // NCT6791D HWM reports Nuvoton vendor ID 0x5ca3 across HBACS bit 7.
-        let mut hwm = Nct6791dHwm::default();
-        hwm.write(5, Width::B1, 0x4e);
-        hwm.write(6, Width::B1, 0x00); // bank 0, HBACS=0 -> low byte 0xa3
-        hwm.write(5, Width::B1, 0x4f);
-        assert_eq!(hwm.read(6, Width::B1), 0xa3);
-        hwm.write(5, Width::B1, 0x4e);
-        hwm.write(6, Width::B1, 0x80); // bank 0, HBACS=1 -> high byte 0x5c
-        hwm.write(5, Width::B1, 0x4f);
-        assert_eq!(hwm.read(6, Width::B1), 0x5c);
     }
 }
