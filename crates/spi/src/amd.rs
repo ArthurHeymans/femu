@@ -480,15 +480,6 @@ impl AmdSpi100Controller {
         self.state.borrow().regs[0x5c] & 0x03
     }
 
-    /// Returns the 64 MiB-aligned ROM3 MMIO base address from `SPIx60/SPIx64`, if non-zero.
-    pub fn rom3_base(&self) -> Option<u64> {
-        let s = self.state.borrow();
-        let lo = u32::from_le_bytes(s.regs[0x60..0x64].try_into().unwrap());
-        let hi = u32::from_le_bytes(s.regs[0x64..0x68].try_into().unwrap());
-        let base = (u64::from(hi) << 32) | u64::from(lo & !0x03ff_ffff);
-        (base != 0).then_some(base)
-    }
-
     /// Engages ROM Armor write lockdown (`SpiHostAccessRomEn=0`, write/erase blocked).
     pub fn enable_rom_armor(&self, reason: &str) {
         let mut s = self.state.borrow_mut();

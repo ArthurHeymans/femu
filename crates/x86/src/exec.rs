@@ -2726,11 +2726,7 @@ impl Cpu {
             M::Clts => self.cr0 &= !(1 << 3),
             M::Invd | M::Wbinvd => env.cache_invalidated(),
             M::Invlpg | M::Invpcid => self.flush_tlb(),
-            M::Clflush
-            | M::Prefetch
-            | M::Serialize
-            | M::Endbr32
-            | M::Endbr64 => {}
+            M::Clflush | M::Prefetch | M::Serialize | M::Endbr32 | M::Endbr64 => {}
             M::Cpuid => {
                 let leaf = self.gpr[gpr::AX] as u32;
                 let subleaf = self.gpr[gpr::CX] as u32;

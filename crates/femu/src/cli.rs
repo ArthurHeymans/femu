@@ -419,7 +419,7 @@ impl Board {
                     Am4Cpu::Vermeer => "b450-vermeer",
                     Am4Cpu::Cezanne => "b450-cezanne",
                 },
-                max_cores: 8,
+                max_cores: cpu.max_cores(),
                 direct_kernel: false,
                 ps2_keys: false,
                 routes: false,

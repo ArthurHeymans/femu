@@ -1258,6 +1258,7 @@ impl Device for Hpet {
                     // for single-write callers like AmiHpetTimer), then auto-clears.
                     t.comparator = (t.comparator & !mask) | shifted;
                     t.period = t.comparator;
+                    t.val_set_next_period = false;
                     t.config &= !(1 << 6);
                     t.armed = true;
                 } else if periodic && t.val_set_next_period {

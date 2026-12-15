@@ -93,8 +93,9 @@ impl Device for Cmos {
             let base = offset - Self::MMIO_OFFSET;
             let mut out = 0u64;
             for i in 0..width.bytes() {
-                let reg = (base + i) as u8;
-                out |= u64::from(self.read_reg(reg)) << (i * 8);
+                if base + i < 0x100 {
+                    out |= u64::from(self.read_reg((base + i) as u8)) << (i * 8);
+                }
             }
             return out;
         }
@@ -111,9 +112,10 @@ impl Device for Cmos {
         if (Self::MMIO_OFFSET..Self::MMIO_OFFSET + 0x100).contains(&offset) {
             let base = offset - Self::MMIO_OFFSET;
             for i in 0..width.bytes() {
-                let reg = (base + i) as u8;
-                let byte = ((value >> (i * 8)) & 0xff) as u8;
-                self.write_reg(reg, byte);
+                if base + i < 0x100 {
+                    let byte = ((value >> (i * 8)) & 0xff) as u8;
+                    self.write_reg((base + i) as u8, byte);
+                }
             }
             return;
         }

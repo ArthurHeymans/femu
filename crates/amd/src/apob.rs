@@ -487,18 +487,31 @@ pub fn build_am4_apob(
     mem_cfg[0xa4] = 1; // channel 0 populated (entry+0xd4 != 0)
     push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
 
+    let core_count = cores.clamp(1, cpu.max_cores());
+    let two_ccx_counts = |n: usize| -> [usize; 2] {
+        if n <= 1 {
+            [n, 0]
+        } else {
+            [n.div_ceil(2), n / 2]
+        }
+    };
+
     match cpu {
         Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
             // Group 3 / Type 1: ZP/RV complex map (2 complexes × 0x0d bytes:
             // phys_complex + 4 × { phys_core, thread0_en, thread1_en }).
-            let core_count = cores.clamp(1, 8);
+            // Raven/Picasso have a single 4-core CCX; Summit/Pinnacle split symmetrically
+            // across 2 CCXs (e.g. 6 cores -> 3+3, 4 cores -> 2+2).
+            let per_ccx = match cpu {
+                Am4Cpu::Raven | Am4Cpu::Picasso => [core_count, 0],
+                _ => two_ccx_counts(core_count),
+            };
             let mut map = Vec::with_capacity(2 * 0x0d);
-            for ccx in 0..2u8 {
-                let base = usize::from(ccx) * 4;
-                if base < core_count {
-                    map.push(ccx);
+            for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
+                if ccx_cores > 0 {
+                    map.push(ccx as u8);
                     for c in 0..4u8 {
-                        if base + usize::from(c) < core_count {
+                        if usize::from(c) < ccx_cores {
                             map.extend_from_slice(&[c, 1, 0]);
                         } else {
                             map.extend_from_slice(&[0xff, 0, 0]);
@@ -513,25 +526,23 @@ pub fn build_am4_apob(
         Am4Cpu::Matisse | Am4Cpu::Vermeer | Am4Cpu::Renoir | Am4Cpu::Cezanne => {
             // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 core slots = 0x198 bytes).
             // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
-            // Zen 2 (Matisse/Renoir) has 4 cores/CCX across 2 CCXs; Zen 3 (Vermeer/Cezanne)
-            // has 8 cores/CCX in a single CCX.
+            // Zen 2 (Matisse/Renoir) splits symmetrically across 2 CCXs (up to 4 cores/CCX);
+            // Zen 3 (Vermeer/Cezanne) places all cores in CCX 0 (up to 8 cores/CCX).
             const SLOTS_PER_CCX: usize = 8;
-            let cores_per_ccx = match cpu {
-                Am4Cpu::Matisse | Am4Cpu::Renoir => 4,
-                Am4Cpu::Vermeer | Am4Cpu::Cezanne => 8,
+            let per_ccx = match cpu {
+                Am4Cpu::Matisse | Am4Cpu::Renoir => two_ccx_counts(core_count),
+                Am4Cpu::Vermeer | Am4Cpu::Cezanne => [core_count, 0],
                 _ => unreachable!(),
             };
-            let core_count = cores.clamp(1, 8);
             let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + SLOTS_PER_CCX * 3)));
             for ccd in 0..8u8 {
                 let on = ccd == 0;
                 map.push(if on { 0 } else { 0xff });
-                for ccx in 0..2u8 {
-                    let base = usize::from(ccx) * cores_per_ccx;
-                    let ccx_on = on && base < core_count;
-                    map.push(if ccx_on { ccx } else { 0xff });
+                for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
+                    let ccx_on = on && ccx_cores > 0;
+                    map.push(if ccx_on { ccx as u8 } else { 0xff });
                     for slot in 0..SLOTS_PER_CCX {
-                        if ccx_on && slot < cores_per_ccx && base + slot < core_count {
+                        if ccx_on && slot < ccx_cores {
                             map.extend_from_slice(&[slot as u8, 1, 0]);
                         } else {
                             map.extend_from_slice(&[0xff, 0, 0]);

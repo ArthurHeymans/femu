@@ -208,17 +208,15 @@ pub struct Cpu {
     pub(crate) tlb: Tlb,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct TlbEntry {
     vpn: u64,
-    /// Physical page base (`paddr & !0xfff`) OR'd with `TLB_*` flag bits.
-    pfn_flags: u64,
+    pfn: u64,
+    valid: bool,
+    writable: bool,
+    user: bool,
+    dirty: bool,
 }
-
-const TLB_VALID: u64 = 1 << 0;
-const TLB_WRITABLE: u64 = 1 << 1;
-const TLB_USER: u64 = 1 << 2;
-const TLB_DIRTY: u64 = 1 << 6;
 
 const TLB_SIZE: usize = 16;
 
@@ -227,7 +225,9 @@ pub(crate) struct Tlb([std::cell::Cell<TlbEntry>; TLB_SIZE]);
 
 impl Default for Tlb {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| std::cell::Cell::new(TlbEntry::default())))
+        Self(std::array::from_fn(|_| {
+            std::cell::Cell::new(TlbEntry::default())
+        }))
     }
 }
 
@@ -237,6 +237,7 @@ impl std::fmt::Debug for Tlb {
     }
 }
 
+/// Microarchitectural TLB contents are not part of architectural CPU equality.
 impl PartialEq for Tlb {
     fn eq(&self, _other: &Self) -> bool {
         true
@@ -248,21 +249,17 @@ impl Eq for Tlb {}
 impl Tlb {
     fn lookup(&self, vpn: u64) -> Option<TlbEntry> {
         let entry = self.0[(vpn as usize) & (TLB_SIZE - 1)].get();
-        if entry.pfn_flags & TLB_VALID != 0 && entry.vpn == vpn {
-            Some(entry)
-        } else {
-            None
-        }
+        (entry.valid && entry.vpn == vpn).then_some(entry)
     }
 
     fn insert(&self, vpn: u64, pfn: u64, writable: bool, user: bool, dirty: bool) {
-        let flags = TLB_VALID
-            | if writable { TLB_WRITABLE } else { 0 }
-            | if user { TLB_USER } else { 0 }
-            | if dirty { TLB_DIRTY } else { 0 };
         self.0[(vpn as usize) & (TLB_SIZE - 1)].set(TlbEntry {
             vpn,
-            pfn_flags: (pfn & !0xfff) | flags,
+            pfn: pfn & !0xfff,
+            valid: true,
+            writable,
+            user,
+            dirty,
         });
     }
 
@@ -457,11 +454,11 @@ impl Cpu {
         let check_write = write && (user || self.cr0 & CR0_WP != 0);
         let vpn = vaddr >> 12;
         if let Some(entry) = self.tlb.lookup(vpn) {
-            let ok_user = !user || entry.pfn_flags & TLB_USER != 0;
-            let ok_write = !check_write || entry.pfn_flags & TLB_WRITABLE != 0;
-            let ok_dirty = !write || entry.pfn_flags & TLB_DIRTY != 0;
+            let ok_user = !user || entry.user;
+            let ok_write = !check_write || entry.writable;
+            let ok_dirty = !write || entry.dirty;
             if ok_user && ok_write && ok_dirty {
-                return Ok((entry.pfn_flags & !0xfff) | (vaddr & 0xfff));
+                return Ok(entry.pfn | (vaddr & 0xfff));
             }
         }
         let base_err = (u16::from(write) << 1) | (u16::from(user) << 2) | (u16::from(fetch) << 4);

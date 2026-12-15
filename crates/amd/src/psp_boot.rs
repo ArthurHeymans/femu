@@ -79,6 +79,20 @@ pub enum Am4Cpu {
 }
 
 impl Am4Cpu {
+    /// Maximum physical core count for this AM4 silicon (4 for Raven/Picasso single-CCX APUs,
+    /// 8 for all other AM4 families modeled here).
+    pub const fn max_cores(self) -> usize {
+        match self {
+            Self::Raven | Self::Picasso => 4,
+            Self::Summit
+            | Self::Pinnacle
+            | Self::Matisse
+            | Self::Renoir
+            | Self::Vermeer
+            | Self::Cezanne => 8,
+        }
+    }
+
     /// EFS offset of the BIOS directory pointer for this AM4 family:
     /// `bios0` (`+0x18`) ZP, `bios1` (`+0x1c`) RV/PCO, `bios2` (`+0x20`) MTS/VMR,
     /// `bios3` (`+0x28` -> `2BHD`) RN/CZN.

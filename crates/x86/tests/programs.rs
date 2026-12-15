@@ -1099,19 +1099,15 @@ fn tlb_survives_live_pde_split_until_cr3_reload() {
     // Replacement 4 KiB PT at 0x6000 mapping only page 0x4000 (code page).
     put_u64(&mut env.ram, 0x6000 + 4 * 8, 0x4000 | 0x3);
 
-    // Code at 0x4000 mimics EDK2 CpuDxe Split2MPageTo4K:
-    //   andq $0x67, (%rbx)   ; clears PDE address & PS bit (live page!)
-    //   orq  %rdx, (%rbx)    ; installs new 4 KiB PT base 0x6000
-    //   mov  %cr3, %rax
-    //   mov  %rax, %cr3      ; flushes TLB
-    //   hlt
-    env.ram[0x4000..0x400e].copy_from_slice(&[
-        0x48, 0x83, 0x23, 0x67, // andq $0x67, (%rbx)
-        0x48, 0x09, 0x13, // orq %rdx, (%rbx)
-        0x0f, 0x20, 0xd8, // mov %cr3, %rax
-        0x0f, 0x22, 0xd8, // mov %rax, %cr3
-        0xf4, // hlt
-    ]);
+    // Assemble EDK2 CpuDxe Split2MPageTo4K sequence at 0x4000 using iced-x86.
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.and(qword_ptr(rbx), 0x67i32).unwrap();
+    a.or(qword_ptr(rbx), rdx).unwrap();
+    a.mov(rax, cr3).unwrap();
+    a.mov(cr3, rax).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(0x4000).unwrap();
+    env.ram[0x4000..0x4000 + code.len()].copy_from_slice(&code);
 
     let mut cpu = Cpu::reset(0);
     cpu.cr0 = 0x8005_0033;

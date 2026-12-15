@@ -193,6 +193,70 @@ impl AmdIommu {
         self.remap_ioapic_rte(ram, dev_id, rte).vector(rte)
     }
 
+    /// Resolve an IOAPIC redirection-table entry targeted at `apic_id`.
+    /// When interrupt remapping is active for `dev_id`, checks the IRTE's own
+    /// destination and destination-mode fields; on pass-through, checks the raw RTE.
+    pub fn resolve_ioapic_vector_for(
+        &self,
+        ram: &mut Ram,
+        dev_id: u16,
+        rte: u64,
+        apic_id: u32,
+    ) -> Option<u8> {
+        let dest_matches = |dest: u32, logical: bool| -> bool {
+            if logical {
+                (dest & (1u32 << (apic_id & 7))) != 0
+            } else {
+                dest == apic_id || dest == 0xff
+            }
+        };
+        if !self.iommu_enabled() {
+            return femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id)
+                .then_some((rte & 0xff) as u8);
+        }
+        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
+        if dte_base == 0 {
+            return femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id)
+                .then_some((rte & 0xff) as u8);
+        }
+        let dte2 = ram.read(dte_base + u64::from(dev_id) * 32 + 16, Width::B8);
+        if dte2 & 1 == 0 || ((dte2 >> 60) & 3) == 0b01 {
+            return femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id)
+                .then_some((rte & 0xff) as u8);
+        }
+        if ((dte2 >> 60) & 3) != 0b10 {
+            return None;
+        }
+        let int_tab_len = ((dte2 >> 1) & 0xf) as u32;
+        let max_entries = 1u64 << int_tab_len.min(11);
+        let idx = rte & 0x7ff;
+        let root = dte2 & 0x000f_ffff_ffff_ffc0;
+        if idx >= max_entries || root == 0 {
+            return None;
+        }
+        match self.irte_format() {
+            IrteFormat::Legacy32 => {
+                let irte = ram.read(root + idx * 4, Width::B4) as u32;
+                if irte & 1 == 0 {
+                    return None;
+                }
+                let logical = (irte & (1 << 6)) != 0;
+                let dest = (irte >> 8) & 0xff;
+                dest_matches(dest, logical).then_some(((irte >> 16) & 0xff) as u8)
+            }
+            IrteFormat::Ga128 => {
+                let lo = ram.read(root + idx * 16, Width::B8);
+                let hi = ram.read(root + idx * 16 + 8, Width::B8);
+                if lo & 1 == 0 {
+                    return None;
+                }
+                let logical = (lo & (1 << 6)) != 0;
+                let dest = (((lo >> 8) & 0xff) | (((lo >> 32) & 0x00ff_ffff) << 8)) as u32;
+                dest_matches(dest, logical).then_some((hi & 0xff) as u8)
+            }
+        }
+    }
+
     pub fn translate(&self, ram: &mut Ram, dev_id: u16, iova: u64) -> Option<u64> {
         if !self.iommu_enabled() {
             return Some(iova);

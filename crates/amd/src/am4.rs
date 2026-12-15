@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_bus::{Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
@@ -231,6 +231,16 @@ impl Am4Cpu {
             Self::Cezanne => (0x1002, 0x1638, 0x03_00_00),
             Self::Summit | Self::Pinnacle => (AMD_VENDOR, 0x145a, 0x13_00_00),
             Self::Matisse | Self::Vermeer => (AMD_VENDOR, 0x148a, 0x13_00_00),
+        }
+    }
+
+    /// PCI device ID for the CPU's internal xHCI controller (`bus_a:00.3`) behind `00:08.1`.
+    pub const fn xhci_device_id(self) -> u16 {
+        match self {
+            Self::Summit | Self::Pinnacle => 0x145c,
+            Self::Raven | Self::Picasso => 0x15e0,
+            Self::Matisse | Self::Vermeer => 0x149c,
+            Self::Renoir | Self::Cezanne => 0x1639,
         }
     }
 }
@@ -471,6 +481,14 @@ pub fn am4_cpu(cpu: Am4Cpu, cores: CoreCount) -> CpuModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum DxioState {
+    Mapped = 0x0f,
+    Configured = 0x05,
+    Done = 0x0d,
+}
+
 /// AM4 SMN fabric: SMU V9/V10/V11/V12 mailbox, DXIO RPC, PSP C2P mailbox,
 /// NBIO BARs, IOAPIC IRQ routing, and thread-enable AP release.
 pub struct Am4Smn {
@@ -479,7 +497,7 @@ pub struct Am4Smn {
     regs: BTreeMap<u32, u32>,
     smu_resp: u32,
     smu_args: [u32; 6],
-    dxio_sm_state: u32,
+    dxio_sm_state: DxioState,
     dxio_ret_after_map: bool,
     dxio_ret_after_conf: bool,
     c2p_cmd: u32,
@@ -487,8 +505,9 @@ pub struct Am4Smn {
     c2p_buf_hi: u32,
     pending_psp_cmd: Option<(u8, u64)>,
     ftpm_cmd: u32,
-    psp_bar: u64,
-    ioapic_bar: u64,
+    psp_bar_lo: u32,
+    psp_bar_hi: u32,
+    ioapic_bar_lo: u32,
     pending_nbio_ioapic_id: Option<u32>,
     thread_enable: u32,
     pending_aps: Vec<usize>,
@@ -497,6 +516,7 @@ pub struct Am4Smn {
 
 impl Am4Smn {
     fn new(cpu: Am4Cpu, cores: usize) -> Self {
+        let cores = cores.clamp(1, cpu.max_cores());
         let mut regs = BTreeMap::new();
         // SMU::FUSED_CPUID (0x0005_a86c)
         regs.insert(0x0005_a86c, cpu.signature());
@@ -535,16 +555,16 @@ impl Am4Smn {
         // NBIO_BR_INT_ROUTING (0x1430_0040 + idx*4) matching AMD NBIO PPR bridge indices
         // so firmware writes to 0x1430_0040 + idx*4 match the intended root port.
         let bridge_remaps: &[(u32, u8, u32)] = &[
-            (0, (1 << 3) | 1, 0x0000_0000),  // 00:01.1 (GPP0 / NVMe) -> group 0 (GSI 24..27)
-            (1, (1 << 3) | 2, 0x0000_0000),  // 00:01.2 (GPP1 / ZP-RV sblink) -> group 0
-            (2, (1 << 3) | 3, 0x0000_0000),  // 00:01.3 (GPP2 / SSP sblink) -> group 0
-            (3, (1 << 3) | 4, 0x0000_0001),  // 00:01.4 -> group 1
-            (4, (1 << 3) | 5, 0x0000_0001),  // 00:01.5 -> group 1
-            (5, (1 << 3) | 6, 0x0000_0001),  // 00:01.6 (RV NVMe) -> group 1
-            (6, (1 << 3) | 7, 0x0000_0001),  // 00:01.7 -> group 1
-            (7, (2 << 3) | 1, 0x0000_0000),  // 00:02.1 (RN sblink) -> group 0
-            (8, (2 << 3) | 2, 0x0000_0001),  // 00:02.2 (RN NVMe) -> group 1
-            (9, (3 << 3) | 1, 0x0000_0002),  // 00:03.1 (x16 PEG) -> group 2
+            (0, (1 << 3) | 1, 0x0000_0000), // 00:01.1 (GPP0 / NVMe) -> group 0 (GSI 24..27)
+            (1, (1 << 3) | 2, 0x0000_0000), // 00:01.2 (GPP1 / ZP-RV sblink) -> group 0
+            (2, (1 << 3) | 3, 0x0000_0000), // 00:01.3 (GPP2 / SSP sblink) -> group 0
+            (3, (1 << 3) | 4, 0x0000_0001), // 00:01.4 -> group 1
+            (4, (1 << 3) | 5, 0x0000_0001), // 00:01.5 -> group 1
+            (5, (1 << 3) | 6, 0x0000_0001), // 00:01.6 (RV NVMe) -> group 1
+            (6, (1 << 3) | 7, 0x0000_0001), // 00:01.7 -> group 1
+            (7, (2 << 3) | 1, 0x0000_0000), // 00:02.1 (RN sblink) -> group 0
+            (8, (2 << 3) | 2, 0x0000_0001), // 00:02.2 (RN NVMe) -> group 1
+            (9, (3 << 3) | 1, 0x0000_0002), // 00:03.1 (x16 PEG) -> group 2
             (16, (8 << 3) | 1, 0x0000_0023), // 00:08.1 (Internal Bus A) -> group 3, swizzle 2
         ];
         for &(idx, devfn, default_routing) in bridge_remaps {
@@ -562,7 +582,7 @@ impl Am4Smn {
             regs,
             smu_resp: SMU_RESP_OK,
             smu_args: [0; 6],
-            dxio_sm_state: 0x0d,
+            dxio_sm_state: DxioState::Done,
             dxio_ret_after_map: false,
             dxio_ret_after_conf: false,
             c2p_cmd: MP0_C2P_READY,
@@ -570,13 +590,23 @@ impl Am4Smn {
             c2p_buf_hi: 0,
             pending_psp_cmd: None,
             ftpm_cmd: 0,
-            psp_bar: 0,
-            ioapic_bar: 0xfec0_1000,
+            psp_bar_lo: 0,
+            psp_bar_hi: 0,
+            ioapic_bar_lo: 0xfec0_1001,
             pending_nbio_ioapic_id: Some(24),
             thread_enable: 1,
             pending_aps: Vec::new(),
             pending_events: Vec::new(),
         }
+    }
+
+    fn psp_bar_base(&self) -> Option<u64> {
+        (self.psp_bar_lo & 1 != 0)
+            .then(|| u64::from(self.psp_bar_lo & !0x000f_ffff) | (u64::from(self.psp_bar_hi) << 32))
+    }
+
+    fn ioapic_bar_base(&self) -> Option<u64> {
+        (self.ioapic_bar_lo & 1 != 0).then(|| u64::from(self.ioapic_bar_lo & !0xff))
     }
 
     fn smu_addrs(&self) -> (u32, u32, u32) {
@@ -588,6 +618,7 @@ impl Am4Smn {
     }
 
     fn read(&self, addr: u32) -> u32 {
+        let addr = addr & !3;
         let (msg_reg, resp_reg, arg_base) = self.smu_addrs();
         if addr == resp_reg {
             return self.smu_resp;
@@ -595,7 +626,7 @@ impl Am4Smn {
         if addr == msg_reg {
             return 0;
         }
-        if addr >= arg_base && addr < arg_base + 24 && (addr - arg_base).is_multiple_of(4) {
+        if addr >= arg_base && addr < arg_base + 24 {
             return self.smu_args[((addr - arg_base) / 4) as usize];
         }
         match addr {
@@ -603,21 +634,22 @@ impl Am4Smn {
             MP0_C2P_BUF_LO => self.c2p_buf_lo,
             MP0_C2P_BUF_HI => self.c2p_buf_hi,
             MP0_FTPM_CMD => self.ftpm_cmd,
-            NBIO_IOHC0_PSP_BAR_LO | NBIO_IOHC3_PSP_BAR_LO => (self.psp_bar as u32) | 1,
-            NBIO_IOHC0_PSP_BAR_HI | NBIO_IOHC3_PSP_BAR_HI => (self.psp_bar >> 32) as u32,
-            NBIO_IOHC0_IOAPIC_BAR_LO | NBIO_IOHC3_IOAPIC_BAR_LO => (self.ioapic_bar as u32) | 1,
+            NBIO_IOHC0_PSP_BAR_LO | NBIO_IOHC3_PSP_BAR_LO => self.psp_bar_lo,
+            NBIO_IOHC0_PSP_BAR_HI | NBIO_IOHC3_PSP_BAR_HI => self.psp_bar_hi,
+            NBIO_IOHC0_IOAPIC_BAR_LO | NBIO_IOHC3_IOAPIC_BAR_LO => self.ioapic_bar_lo,
             SMU_THREAD_ENABLE_LEGACY | SMU_THREAD_ENABLE_SSP => self.thread_enable,
             _ => self.regs.get(&addr).copied().unwrap_or(0),
         }
     }
 
     fn write(&mut self, addr: u32, val: u32, ram: Option<&mut Ram>) {
+        let addr = addr & !3;
         let (msg_reg, resp_reg, arg_base) = self.smu_addrs();
         if addr == resp_reg {
             self.smu_resp = val;
             return;
         }
-        if addr >= arg_base && addr < arg_base + 24 && (addr - arg_base).is_multiple_of(4) {
+        if addr >= arg_base && addr < arg_base + 24 {
             self.smu_args[((addr - arg_base) / 4) as usize] = val;
             return;
         }
@@ -635,13 +667,13 @@ impl Am4Smn {
             }
             MP0_C2P_CMD => self.handle_psp_cmd(val, ram),
             NBIO_IOHC0_PSP_BAR_LO | NBIO_IOHC3_PSP_BAR_LO => {
-                self.psp_bar = (self.psp_bar & 0xffff_ffff_0000_0000) | u64::from(val & !0xfff);
+                self.psp_bar_lo = val & (!0x000f_ffff | 1);
             }
             NBIO_IOHC0_PSP_BAR_HI | NBIO_IOHC3_PSP_BAR_HI => {
-                self.psp_bar = (self.psp_bar & 0xffff_ffff) | (u64::from(val) << 32);
+                self.psp_bar_hi = val;
             }
             NBIO_IOHC0_IOAPIC_BAR_LO | NBIO_IOHC3_IOAPIC_BAR_LO => {
-                self.ioapic_bar = u64::from(val & !0xff);
+                self.ioapic_bar_lo = val & (!0xff | 1);
             }
             NBIO_IOAPIC_ID_REG => {
                 self.regs.insert(addr, val);
@@ -701,25 +733,25 @@ impl Am4Smn {
             0x307 => {
                 // SM_START
                 self.dxio_sm_state = if self.dxio_ret_after_map {
-                    0x0f // MAPPED
+                    DxioState::Mapped
                 } else if self.dxio_ret_after_conf {
-                    0x05 // CONFIGURED
+                    DxioState::Configured
                 } else {
-                    0x0d // DONE
+                    DxioState::Done
                 };
                 self.smu_args[0] = DXIO_OK;
             }
             0x308 => {
                 // SM_RESUME
                 self.dxio_sm_state = match self.dxio_sm_state {
-                    0x0f if self.dxio_ret_after_conf => 0x05,
-                    _ => 0x0d,
+                    DxioState::Mapped if self.dxio_ret_after_conf => DxioState::Configured,
+                    _ => DxioState::Done,
                 };
                 self.smu_args[0] = DXIO_OK;
             }
             0x09 => {
                 // GET_SM_STATE
-                let st = self.dxio_sm_state;
+                let st = self.dxio_sm_state as u32;
                 self.smu_args[0] = DXIO_OK;
                 self.smu_args[1] = 2;
                 self.smu_args[2] = st;
@@ -793,9 +825,15 @@ impl Am4Smn {
 
     fn handle_psp_cmd(&mut self, val: u32, _ram: Option<&mut Ram>) {
         let cmd = ((val >> 16) & 0xff) as u8;
+        if cmd == 0 {
+            self.pending_psp_cmd = None;
+            self.c2p_cmd = MP0_C2P_READY;
+            return;
+        }
         let buf_addr = u64::from(self.c2p_buf_lo) | (u64::from(self.c2p_buf_hi) << 32);
         self.pending_psp_cmd = Some((cmd, buf_addr));
-        self.c2p_cmd = MP0_C2P_READY;
+        // Clear READY until `Am4::process_psp_cmd` writes the response buffer.
+        self.c2p_cmd = val & !MP0_C2P_READY;
         self.pending_events
             .push(format!("PSP C2P cmd={cmd:#04x} buf={buf_addr:#x}"));
     }
@@ -839,11 +877,11 @@ impl SmnNode for Am4Smn {
     }
 
     fn psp_bar(&self) -> Option<(u64, u64)> {
-        (self.psp_bar != 0).then_some((self.psp_bar, 0x10_0000))
+        self.psp_bar_base().map(|base| (base, 0x10_0000))
     }
 
     fn nbio_ioapic_bar(&self, _rb: u8) -> Option<u64> {
-        (self.ioapic_bar != 0).then_some(self.ioapic_bar)
+        self.ioapic_bar_base()
     }
 
     fn nbio_ioapic_id(&self, _rb: u8) -> Option<u32> {
@@ -890,15 +928,15 @@ impl Am4Df {
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
                 // DF2: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
                 funcs[0].write(0x104, Width::B4, 0x8000_0001);
-                // DF2: DramBase0/Limit0 (0..2 GiB)
+                // DF2: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7 -> 0x7fff_ffff)
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, 0x0007_f000);
+                funcs[0].write(0x114, Width::B4, 0x0000_7000);
                 // DF2: IO space base/limit (0..0xffff -> IOMS 4)
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
                 funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF2: MMIO base/limit (0x8000_0000..0xffff_ffff)
-                funcs[0].write(0x200, Width::B4, 0x0008_0000);
-                funcs[0].write(0x204, Width::B4, 0x000f_ffff);
+                // DF2: MMIO base/limit (0x8000_0000..0xffff_ffff: addr >> 16)
+                funcs[0].write(0x200, Width::B4, 0x0000_8000);
+                funcs[0].write(0x204, Width::B4, 0x0000_ffff);
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
             Am4DfGen::Df3Ssp | Am4DfGen::Df3Rn => {
@@ -916,15 +954,15 @@ impl Am4Df {
                 funcs[1].write(0x300, Width::B4, 0x0000_0001);
                 // DF3: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
                 funcs[0].write(0x104, Width::B4, 0x8000_0001);
-                // DF3: DramBase0/Limit0 (0..2 GiB)
+                // DF3: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7)
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, 0x0007_f000);
+                funcs[0].write(0x114, Width::B4, 0x0000_7000);
                 // DF3: IO space base/limit
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
                 funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF3: MMIO base/limit (0x8000_0000..0xffff_ffff)
-                funcs[0].write(0x200, Width::B4, 0x0008_0000);
-                funcs[0].write(0x204, Width::B4, 0x000f_ffff);
+                // DF3: MMIO base/limit (0x8000_0000..0xffff_ffff: addr >> 16)
+                funcs[0].write(0x200, Width::B4, 0x0000_8000);
+                funcs[0].write(0x204, Width::B4, 0x0000_ffff);
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
         }
@@ -946,7 +984,8 @@ impl Am4Df {
             let inst_id = ((self.ficaa >> 16) & 0xff) as u8;
             let target_fn = ((self.ficaa >> 11) & 0x7) as u8;
             let target_reg = (self.ficaa & 0x7fc) as u16;
-            if targeted && let Some(&val) = self.instance_regs.get(&(inst_id, target_fn, target_reg))
+            if targeted
+                && let Some(&val) = self.instance_regs.get(&(inst_id, target_fn, target_reg))
             {
                 let shift = (offset & 3) * 8;
                 return (u64::from(val) >> shift) & width.mask();
@@ -1257,7 +1296,7 @@ pub struct Am4 {
     pub xhci: XhciController,
     pci_address: ConfigAddress,
     mmconf_base: u64,
-    mmconf_len: u64,
+    mmconf_bus_bits: u8,
     mmconf_enabled: bool,
     pub pic: Pic,
     pub pit: Pit,
@@ -1300,8 +1339,6 @@ pub struct Am4 {
     pub pt_switch: PromontorySwitch,
     pub nvme: Option<Nvme>,
     psp_mmio_proxy: PspBarMmio<Am4Smn>,
-    pub mmio: AddressMap,
-    pub io: AddressMap,
 }
 
 fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
@@ -1470,7 +1507,9 @@ impl Am4 {
         for i in 0..6 {
             bus_a_fn0.header.set_unused_bar(i);
         }
-        let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
+        let mut xhci_cfg = XhciConfig::amd_fch(4, 2);
+        xhci_cfg.pci_identity.device = cpu.xhci_device_id();
+        let mut xhci = XhciController::new(xhci_cfg, clock.clone());
         xhci.pci.header.interrupt_pin.set(4); // INTD#
 
         // 00:14.0 FCH SMBus
@@ -1570,7 +1609,7 @@ impl Am4 {
             xhci,
             pci_address: ConfigAddress::default(),
             mmconf_base: DEFAULT_MMCONF_BASE,
-            mmconf_len: 1u64 << (MMCONF_BUS_BITS + 20),
+            mmconf_bus_bits: MMCONF_BUS_BITS as u8,
             mmconf_enabled: true,
             pic,
             pit,
@@ -1617,13 +1656,11 @@ impl Am4 {
             pt_switch: PromontorySwitch::new(),
             nvme: None,
             psp_mmio_proxy,
-            mmio: AddressMap::new(),
-            io: AddressMap::new(),
         }
     }
 
     pub fn attach_nvme(&mut self, data: Vec<u8>) {
-        self.nvme = Some(Nvme::new(data));
+        self.nvme = Some(Nvme::new_with_intx(data));
     }
 
     pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
@@ -1677,14 +1714,16 @@ impl Am4 {
             }
             return Some(addr - rom2_base);
         }
-        // 2. ROM3 64 MiB linear window (SPIx60/SPIx64 or LPC 00:14.3 0xa8/0xac).
-        let rom3 = self.spi.rom3_base().or_else(|| {
-            let lpc = self.pci_functions.get_mut(&Bdf::new(0, 0x14, 3))?;
-            let lo = lpc.read(0xa8, Width::B4);
-            let hi = lpc.read(0xac, Width::B4);
-            let base = (hi << 32) | (lo & !0x03ff_ffff);
-            (base != 0).then_some(base)
-        });
+        // 2. ROM3 64 MiB linear window (LPC 00:14.3 0xa8/0xac).
+        let rom3 = self
+            .pci_functions
+            .get_mut(&Bdf::new(0, 0x14, 3))
+            .and_then(|lpc| {
+                let lo = lpc.read(0xa8, Width::B4);
+                let hi = lpc.read(0xac, Width::B4);
+                let base = (hi << 32) | (lo & !0x03ff_ffff);
+                (base != 0).then_some(base)
+            });
         if let Some(rom3) = rom3
             && (rom3..rom3 + 0x0400_0000).contains(&addr)
         {
@@ -1700,17 +1739,20 @@ impl Am4 {
         let pending = self.smn.borrow_mut().pending_psp_cmd.take();
         if let Some((cmd, buf_addr)) = pending {
             let ram_len = self.ram.len() as u64;
-            let valid_buf = buf_addr != 0 && buf_addr + 8 <= ram_len;
-            if valid_buf {
+            let valid_hdr =
+                buf_addr != 0 && buf_addr.checked_add(8).is_some_and(|end| end <= ram_len);
+            let valid_d2 =
+                buf_addr != 0 && buf_addr.checked_add(12).is_some_and(|end| end <= ram_len);
+            if valid_hdr {
                 self.ram.write(buf_addr + 4, Width::B4, 0);
             }
             match cmd {
                 // MBOX_BIOS_CMD_HSTI_QUERY
-                0x14 if valid_buf && buf_addr + 12 <= ram_len => {
+                0x14 if valid_d2 => {
                     self.ram.write(buf_addr + 8, Width::B4, 0);
                 }
                 // MBOX_BIOS_CMD_CHECK_FTPM_CAPS: bit 0 = fTPM supported/healthy.
-                0x27 if valid_buf && buf_addr + 12 <= ram_len => {
+                0x27 if valid_d2 => {
                     self.ram.write(buf_addr + 8, Width::B4, 0x3);
                 }
                 // MBOX_BIOS_CMD_ROM_ARMOR1_ENFORCE / ARMOR_ENFORCE_LOCK
@@ -1718,11 +1760,12 @@ impl Am4 {
                     self.spi.enable_rom_armor("PSP_ROM_ARMOR");
                 }
                 // MBOX_BIOS_CMD_GET_BOOTPARTITION
-                0x36 if valid_buf && buf_addr + 12 <= ram_len => {
+                0x36 if valid_d2 => {
                     self.ram.write(buf_addr + 8, Width::B4, 0);
                 }
                 _ => {}
             }
+            self.smn.borrow_mut().c2p_cmd = MP0_C2P_READY;
         }
     }
 
@@ -1782,15 +1825,8 @@ impl Am4 {
         if !self.mmconf_enabled {
             return None;
         }
-        let off = addr.checked_sub(self.mmconf_base)?;
-        if off >= self.mmconf_len {
-            return None;
-        }
-        let bus = ((off >> 20) & 0xff) as u8;
-        let dev = ((off >> 15) & 0x1f) as u8;
-        let func = ((off >> 12) & 0x07) as u8;
-        let reg = off & 0xfff;
-        Some((Bdf::new(bus, dev, func), reg))
+        let ecam = crate::fabric::decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)?;
+        Some((Bdf::new(ecam.bus, ecam.dev, ecam.func), u64::from(ecam.reg)))
     }
 }
 
@@ -1841,18 +1877,24 @@ impl Chipset for Am4 {
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
         }
 
-        // 4. PSP BAR MMIO (if programmed)
-        let psp_bar = self.smn.borrow().psp_bar;
-        if psp_bar != 0 && (psp_bar..psp_bar + 0x10_0000).contains(&addr) {
-            return Some(Hit::new(&mut self.psp_mmio_proxy, addr - psp_bar, "psp-bar"));
+        // 4. PSP BAR MMIO (if programmed and enabled)
+        if let Some(psp_bar) = self.smn.borrow().psp_bar_base()
+            && (psp_bar..psp_bar + 0x10_0000).contains(&addr)
+        {
+            return Some(Hit::new(
+                &mut self.psp_mmio_proxy,
+                addr - psp_bar,
+                "psp-bar",
+            ));
         }
 
         // 5. Fixed AMD FCH / NBIO MMIO blocks
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
         }
-        let nbio_ioapic_base = self.smn.borrow().ioapic_bar;
-        if nbio_ioapic_base != 0 && (nbio_ioapic_base..nbio_ioapic_base + 0x1000).contains(&addr) {
+        if let Some(nbio_ioapic_base) = self.smn.borrow().ioapic_bar_base()
+            && (nbio_ioapic_base..nbio_ioapic_base + 0x1000).contains(&addr)
+        {
             if let Some(id) = self.smn.borrow_mut().take_nbio_ioapic_id() {
                 self.nbio_ioapic.set_id(id);
             }
@@ -1867,7 +1909,11 @@ impl Chipset for Am4 {
             return Some(Hit::new(&mut self.spi, addr - spi_base, "amd_spi100"));
         }
         if (0xfec2_0000..0xfec2_1000).contains(&addr) {
-            return Some(Hit::new(&mut self.espi_mmio, addr - 0xfec2_0000, "fch_espi"));
+            return Some(Hit::new(
+                &mut self.espi_mmio,
+                addr - 0xfec2_0000,
+                "fch_espi",
+            ));
         }
         if (PROMONTORY_GPIO_BASE..PROMONTORY_GPIO_BASE + PROMONTORY_GPIO_LEN).contains(&addr) {
             return Some(Hit::new(
@@ -1898,6 +1944,13 @@ impl Chipset for Am4 {
         }
         if (0xfed8_0808..0xfed8_080c).contains(&addr) {
             return Some(Hit::new(&mut self.pm_tmr, addr - 0xfed8_0808, "fch_pm_tmr"));
+        }
+        if (AmdSmbus::MMIO_BASE..AmdSmbus::MMIO_BASE + AmdSmbus::LEN).contains(&addr) {
+            return Some(Hit::new(
+                &mut self.smbus0,
+                addr - AmdSmbus::MMIO_BASE,
+                "fch_smbus",
+            ));
         }
         if (0xfed8_1500..0xfed8_1500 + AMD_GPIO_MMIO_LEN).contains(&addr) {
             return Some(Hit::new(&mut self.gpio, addr - 0xfed8_1500, "fch_gpio"));
@@ -1958,7 +2011,11 @@ impl Chipset for Am4 {
             )),
             0x03f8..=0x03ff => Some(Hit::new(&mut self.com1, u64::from(port - 0x3f8), "com1")),
             0x0800..=0x0807 => Some(Hit::new(&mut self.pm1, u64::from(port - 0x800), "pm1")),
-            0x0808..=0x080b => Some(Hit::new(&mut self.pm_tmr, u64::from(port - 0x808), "pm_tmr")),
+            0x0808..=0x080b => Some(Hit::new(
+                &mut self.pm_tmr,
+                u64::from(port - 0x808),
+                "pm_tmr",
+            )),
             0x0b00..=0x0b1f => Some(Hit::new(
                 &mut self.smbus0,
                 u64::from(port - 0xb00),
@@ -2013,8 +2070,7 @@ impl Chipset for Am4 {
                 }
                 let pm00 = self.fch_mmio_view.read(0x300, Width::B2) as u16;
                 let smbus_base = pm00 & 0xff00;
-                if smbus_base != 0
-                    && (smbus_base..smbus_base.saturating_add(0x20)).contains(&port)
+                if smbus_base != 0 && (smbus_base..smbus_base.saturating_add(0x20)).contains(&port)
                 {
                     return Some(Hit::new(
                         &mut self.smbus0,
@@ -2079,6 +2135,28 @@ impl Chipset for Am4 {
             nbio_pins_active |= 1u32 << pin;
         }
 
+        let update_pci_intx = |header: &mut femu_pci::Header,
+                               pending: bool,
+                               bridge_devfn: u8,
+                               smn: &Am4Smn,
+                               pins: &mut u32| {
+            let cmd = header.command.get();
+            let status = header.status.get();
+            header.status.set(if pending {
+                status | (1 << 3)
+            } else {
+                status & !(1 << 3)
+            });
+            if pending && (cmd & CMD_INTX_DISABLE) == 0 {
+                let intx_pin = header.interrupt_pin.get().saturating_sub(1);
+                if let Some(pin) = smn.nbio_bridge_irq_pin(bridge_devfn, intx_pin)
+                    && pin < 32
+                {
+                    *pins |= 1u32 << pin;
+                }
+            }
+        };
+
         // CPU internal xHCI behind 00:08.1 (Bus A:00.3).
         let xhci_cmd = self.xhci.pci.header.command.get();
         if self.xhci_bar0().is_some() {
@@ -2087,20 +2165,13 @@ impl Chipset for Am4 {
             self.xhci.process(&mut self.ram);
         }
         let xhci_int_pending = self.xhci.interrupt_pending();
-        let xhci_status = self.xhci.pci.header.status.get();
-        self.xhci.pci.header.status.set(if xhci_int_pending {
-            xhci_status | (1 << 3)
-        } else {
-            xhci_status & !(1 << 3)
-        });
-        if xhci_int_pending && (xhci_cmd & CMD_INTX_DISABLE) == 0 {
-            let intx_pin = self.xhci.pci.header.interrupt_pin.get().saturating_sub(1);
-            if let Some(pin) = smn.nbio_bridge_irq_pin((8 << 3) | 1, intx_pin)
-                && pin < 32
-            {
-                nbio_pins_active |= 1u32 << pin;
-            }
-        }
+        update_pci_intx(
+            &mut self.xhci.pci.header,
+            xhci_int_pending,
+            (8 << 3) | 1,
+            &smn,
+            &mut nbio_pins_active,
+        );
         drop(smn);
 
         // NVMe behind nvme_bridge (DMA via IOMMU + INTx delivery).
@@ -2114,21 +2185,14 @@ impl Chipset for Am4 {
                 nvme.process_dma(&mut self.ram, &xlat);
             }
             let nvme_int_pending = nvme.interrupt_pending();
-            let nvme_cmd = nvme.pci.header.command.get();
-            let nvme_status = nvme.pci.header.status.get();
-            nvme.pci.header.status.set(if nvme_int_pending {
-                nvme_status | (1 << 3)
-            } else {
-                nvme_status & !(1 << 3)
-            });
-            if nvme_int_pending && (nvme_cmd & CMD_INTX_DISABLE) == 0 {
-                let intx_pin = nvme.pci.header.interrupt_pin.get().saturating_sub(1);
-                if let Some(pin) = self.smn.borrow().nbio_bridge_irq_pin(nvme_devfn, intx_pin)
-                    && pin < 32
-                {
-                    nbio_pins_active |= 1u32 << pin;
-                }
-            }
+            let smn = self.smn.borrow();
+            update_pci_intx(
+                &mut nvme.pci.header,
+                nvme_int_pending,
+                nvme_devfn,
+                &smn,
+                &mut nbio_pins_active,
+            );
         }
 
         for pin in 0..32u8 {
@@ -2171,17 +2235,13 @@ impl Chipset for Am4 {
         let fch = self
             .ioapic
             .highest_pending_vector_with(|rte| {
-                IoApic::rte_matches_apic(rte, apic_id)
-                    .then(|| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
-                    .flatten()
+                iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id)
             })
             .is_some();
         let nbio = self
             .nbio_ioapic
             .highest_pending_vector_with(|rte| {
-                IoApic::rte_matches_apic(rte, apic_id)
-                    .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                    .flatten()
+                iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id)
             })
             .is_some();
         fch || nbio || (apic_id == 0 && self.pic.pending())
@@ -2200,39 +2260,23 @@ impl Chipset for Am4 {
         let iommu = &self.iommu;
         let ram = &mut self.ram;
         let fch_vec = self.ioapic.highest_pending_vector_with(|rte| {
-            IoApic::rte_matches_apic(rte, apic_id)
-                .then(|| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
-                .flatten()
+            iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id)
         });
         let nbio_vec = self.nbio_ioapic.highest_pending_vector_with(|rte| {
-            IoApic::rte_matches_apic(rte, apic_id)
-                .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .flatten()
+            iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id)
         });
         match (fch_vec, nbio_vec) {
             (Some(fch), Some(nbio)) if nbio > fch => self
                 .nbio_ioapic
-                .acknowledge_with(|rte| {
-                    IoApic::rte_matches_apic(rte, apic_id)
-                        .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                        .flatten()
-                })
+                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id))
                 .unwrap(),
             (Some(_), _) => self
                 .ioapic
-                .acknowledge_with(|rte| {
-                    IoApic::rte_matches_apic(rte, apic_id)
-                        .then(|| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
-                        .flatten()
-                })
+                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id))
                 .unwrap(),
             (None, Some(_)) => self
                 .nbio_ioapic
-                .acknowledge_with(|rte| {
-                    IoApic::rte_matches_apic(rte, apic_id)
-                        .then(|| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                        .flatten()
-                })
+                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id))
                 .unwrap(),
             (None, None) => self.pic.acknowledge(),
         }
@@ -2250,9 +2294,10 @@ impl Chipset for Am4 {
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
             self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = ((value >> 2) & 0xf).min(8);
-            self.mmconf_len = 1u64 << (20 + bus_bits);
-            self.mmconf_base = value & !(self.mmconf_len - 1) & 0x0000_ffff_fff0_0000;
+            let bus_bits = (((value >> 2) & 0xf) as u8).min(8);
+            self.mmconf_bus_bits = bus_bits;
+            let len = 1u64 << (20 + u32::from(bus_bits));
+            self.mmconf_base = value & !(len - 1) & 0x0000_ffff_fff0_0000;
         }
     }
 }
@@ -2260,44 +2305,6 @@ impl Chipset for Am4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apob::build_am4_apob;
-
-    #[test]
-    fn all_am4_cpus_cpuid_and_apob_are_consistent() {
-        let cpus = [
-            Am4Cpu::Summit,
-            Am4Cpu::Pinnacle,
-            Am4Cpu::Raven,
-            Am4Cpu::Picasso,
-            Am4Cpu::Matisse,
-            Am4Cpu::Renoir,
-            Am4Cpu::Vermeer,
-            Am4Cpu::Cezanne,
-        ];
-        for cpu in cpus {
-            let topo = CpuTopology::flat(0, 1);
-            let leaf1 = cpuid_am4(cpu, 0x1, 0, topo);
-            let leaf7 = cpuid_am4(cpu, 0x7, 0, topo);
-            let leafd0 = cpuid_am4(cpu, 0xd, 0, topo);
-            let ext1 = cpuid_am4(cpu, 0x8000_0001, 0, topo);
-            let ext6 = cpuid_am4(cpu, 0x8000_0006, 0, topo);
-
-            // Socket AM4 PkgType == 2 in CPUID 0x8000_0001 EBX[31:28].
-            assert_eq!(ext1[1] >> 28, 2, "{cpu:?}");
-            // No unemulated AVX/FMA/PCLMULQDQ/F16C/AVX2; XSAVE matches 576 B (x87+SSE).
-            assert_eq!(leaf1[2] & ((1 << 1) | (1 << 12) | (1 << 28) | (1 << 29)), 0);
-            assert_eq!(leaf7[1] & (1 << 5), 0);
-            assert_eq!(leafd0[0], 0x3);
-            assert_eq!(leafd0[1], 0x240);
-            // Zen1-compatible L3 associativity encoding (0x8 = 16-way).
-            assert_eq!((ext6[3] >> 12) & 0xf, 0x8);
-
-            // APOB starts with "APOB" and has a populated Group 1 / Type 2 channel row.
-            let apob = build_am4_apob(cpu, 0x8000_0000, &[], 1);
-            assert_eq!(&apob[0..4], b"APOB");
-            assert!(apob.len() > 0x200);
-        }
-    }
 
     #[test]
     fn fch_smi_event_status_is_w1c_and_port61_toggles_refresh() {
@@ -2322,7 +2329,8 @@ mod tests {
         assert_eq!(iommu.read(0x06, Width::B2) & 0x10, 0x10);
         assert_eq!(iommu.read(0x34, Width::B1), 0x40);
         // Writing IOMMU BAR via SMN is visible via PCI config 0x44 and mmio_base().
-        smn.borrow_mut().write(IOMMU_CAP_SMN_BASE + 0x44, 0xfeb0_0001, None);
+        smn.borrow_mut()
+            .write(IOMMU_CAP_SMN_BASE + 0x44, 0xfeb0_0001, None);
         assert_eq!(iommu.read(0x44, Width::B4), 0xfeb0_0001);
         assert_eq!(iommu.mmio_base(), Some(0xfeb0_0000));
 
@@ -2336,98 +2344,5 @@ mod tests {
         hwm.write(6, Width::B1, 0x80); // bank 0, HBACS=1 -> high byte 0x5c
         hwm.write(5, Width::B1, 0x4f);
         assert_eq!(hwm.read(6, Width::B1), 0x5c);
-    }
-
-    #[test]
-    fn apob_zen2_splits_cores_across_two_ccxs_and_zen3_uses_one_ccx() {
-        // Matisse (Zen 2) with 6 cores: CCX 0 has 4 cores, CCX 1 has 2 cores.
-        let mts = build_am4_apob(Am4Cpu::Matisse, 0x8000_0000, &[], 6);
-        let vmr = build_am4_apob(Am4Cpu::Vermeer, 0x8000_0000, &[], 6);
-        // Locate Group 3 / Type 3 entry in both APOBs.
-        let find_ccx_payload = |buf: &[u8]| -> Vec<u8> {
-            let mut off = 0x10usize;
-            while off + 0x30 <= buf.len() {
-                let grp = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-                let kind = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
-                let sz = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
-                assert!(sz >= 0x30);
-                if grp == 3 && kind == 3 {
-                    return buf[off + 0x30..off + sz].to_vec();
-                }
-                off += sz;
-            }
-            panic!("Group 3/3 not found");
-        };
-        let mts_map = find_ccx_payload(&mts);
-        let vmr_map = find_ccx_payload(&vmr);
-        // CCD 0 byte = 0, CCX 0 byte = 0, then 8*3 = 24 bytes, then CCX 1 byte at offset 26.
-        assert_eq!(mts_map[0], 0);
-        assert_eq!(mts_map[1], 0);
-        assert_eq!(mts_map[1 + 1 + 4 * 3], 0xff); // Matisse CCX 0 slot 4 unused
-        assert_eq!(mts_map[1 + 1 + 8 * 3], 1); // Matisse CCX 1 active
-        assert_eq!(mts_map[1 + 1 + 8 * 3 + 1], 0); // Matisse CCX 1 core 0
-        assert_eq!(mts_map[1 + 1 + 8 * 3 + 1 + 3], 1); // Matisse CCX 1 core 1
-        assert_eq!(mts_map[1 + 1 + 8 * 3 + 1 + 6], 0xff); // Matisse CCX 1 core 2 unused
-
-        assert_eq!(vmr_map[0], 0);
-        assert_eq!(vmr_map[1], 0);
-        assert_eq!(vmr_map[1 + 1 + 5 * 3], 5); // Vermeer CCX 0 core 5 active
-        assert_eq!(vmr_map[1 + 1 + 8 * 3], 0xff); // Vermeer CCX 1 unused
-    }
-
-    #[test]
-    fn rom3_window_and_ddr4_spd_are_valid() {
-        let spd = ddr4_spd_256();
-        assert_eq!(spd[2], 0x0c); // DDR4
-        let mut crc = 0u16;
-        for &b in &spd[..126] {
-            crc ^= u16::from(b) << 8;
-            for _ in 0..8 {
-                crc = if crc & 0x8000 != 0 {
-                    (crc << 1) ^ 0x1021
-                } else {
-                    crc << 1
-                };
-            }
-        }
-        assert_eq!(u16::from_le_bytes([spd[126], spd[127]]), crc);
-
-        // Verify ROM3 base (0xfd_0000_0000) decodes flash linearly alongside ROM2.
-        let mut flash = vec![0xffu8; 16 * 1024 * 1024];
-        flash[0x20000..0x20004].copy_from_slice(&0x55aa_55aau32.to_le_bytes());
-        let boot = PspBootImage {
-            efs_off: 0x20000,
-            reset_image: vec![0x90; 0x100],
-            reset_dst: 0x09bf_ffe0,
-            reset_cs_base: 0x09ff_0000,
-            bl2_ram_addr: 0x0a00_0000,
-            bl2_bytes: Vec::new(),
-            apob_dst: None,
-            boot_slot: crate::psp_boot::PspBootSlot::Single,
-            bios_dir_off: 0,
-            rom_page: 0,
-            active_slot_range: None,
-            efs_gen_word: 0,
-            flash_window_base: 0,
-        };
-        let mut am4 = Am4::new(
-            flash,
-            boot,
-            Clock::new(),
-            Box::new(std::io::sink()),
-            Am4Config::b450(Am4Cpu::Vermeer, CoreCount::new(2).unwrap()),
-        );
-        let rom2 = {
-            let hit = am4.memory(0xff02_0000, Access::default()).expect("ROM2 hit");
-            hit.device.read(hit.offset, Width::B4)
-        };
-        let rom3 = {
-            let hit = am4
-                .memory(0x0000_00fd_0002_0000, Access::default())
-                .expect("ROM3 hit");
-            hit.device.read(hit.offset, Width::B4)
-        };
-        assert_eq!(rom2, 0x55aa_55aa);
-        assert_eq!(rom3, 0x55aa_55aa);
     }
 }

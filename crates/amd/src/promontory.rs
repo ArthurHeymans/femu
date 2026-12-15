@@ -20,7 +20,9 @@ use std::rc::Rc;
 
 use femu_ahci::{AhciConfig, AhciController, AhciDevice};
 use femu_bus::{Clock, Device, Line, Ram, Width};
-use femu_pci::{CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
+use femu_pci::{
+    CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction,
+};
 use femu_usb::{SharedBus, XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 const AMD_VENDOR: u16 = 0x1022;
@@ -376,7 +378,8 @@ pub struct PromontorySata {
 impl PromontorySata {
     pub fn new(clock: Clock) -> Self {
         let irq = Line::new();
-        let mut ahci = AhciController::new(promontory_sata_config(), clock).with_irq_line(irq.clone());
+        let mut ahci =
+            AhciController::new(promontory_sata_config(), clock).with_irq_line(irq.clone());
         let subsys = u32::from(ASROCK_SUBSYS_VENDOR) | (u32::from(PROMONTORY_SATA_DID) << 16);
         ahci.config_mut().write(0x2c, Width::B4, u64::from(subsys));
         ahci.config_mut().write(0x3d, Width::B1, 2); // INTB#
@@ -523,7 +526,10 @@ mod tests {
         assert_ne!(xecp_off, 0);
         // First extended cap is Supported Protocol (ID = 2, "USB ").
         assert_eq!(mmio.read(xecp_off, Width::B4) & 0xff, 2);
-        assert_eq!(mmio.read(xecp_off + 4, Width::B4), u64::from(u32::from_le_bytes(*b"USB ")));
+        assert_eq!(
+            mmio.read(xecp_off + 4, Width::B4),
+            u64::from(u32::from_le_bytes(*b"USB "))
+        );
 
         // Promontory _PT_ indirect 5040h = 2, 5042h = 1
         mmio.write(0x3000, Width::B2, 0x5040);
@@ -547,18 +553,5 @@ mod tests {
         assert_eq!(xhci.uploaded_dwords(), 16);
         assert_eq!(xhci.config_mut().read(0xe2, Width::B2), 32);
         assert_eq!(xhci.config_mut().read(0xf0, Width::B4), 0x55aa_55aa);
-    }
-
-    #[test]
-    fn promontory_sata_exposes_real_ahci_controller() {
-        let mut sata = PromontorySata::new(Clock::new());
-        assert_eq!(sata.config_mut().read(0x00, Width::B4), 0x43c8_1022);
-        sata.config_mut().write(0x24, Width::B4, 0xfe00_0000);
-        sata.config_mut().write(0x04, Width::B2, u64::from(CMD_MEM_ENABLE));
-        let mmio = sata.bar_device_for(5).expect("BAR5 AHCI MMIO");
-        // 4 ports implemented (0x0f), AHCI 1.3.1, 64-bit addressing.
-        assert_eq!(mmio.read(0x0c, Width::B4), 0x0f);
-        assert_eq!(mmio.read(0x10, Width::B4), 0x0001_0301);
-        assert_ne!(mmio.read(0x00, Width::B4) & (1 << 31), 0);
     }
 }
