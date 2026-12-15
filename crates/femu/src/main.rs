@@ -562,8 +562,15 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             if let Some(path) = &options.bmc.load {
                 femu_aspeed::snapshot::load(&mut machine, path)?;
             }
-            let outcome =
-                runner::execute(&mut machine, options, options.max_instructions, |_| false)?;
+            // Console input goes in one byte at a time, as the guest takes it.
+            let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
+                if m.soc.uart5.rx_empty()
+                    && let Some(byte) = options.console.next_input()
+                {
+                    m.soc.uart5.receive(&[byte]);
+                }
+                false
+            })?;
             if let Some(path) = &options.bmc.save {
                 femu_aspeed::snapshot::save(&machine, path)?;
                 eprintln!("[bmc] saved snapshot to {}", path.display());

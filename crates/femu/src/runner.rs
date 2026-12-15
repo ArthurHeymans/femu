@@ -4,7 +4,7 @@ use femu_bus::Clock;
 use femu_core::{Audit, Runnable, StopReason, Trace};
 use femu_pc::{Chipset, CpuModel, Machine};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     error::Error,
     io::{self, Write},
@@ -27,44 +27,95 @@ pub(super) fn read_cmos_file(path: &Path) -> Result<[u8; 256], Box<dyn Error>> {
 pub(super) struct Console {
     expected: Option<String>,
     seen: Rc<Cell<bool>>,
+    script: Rc<RefCell<Script>>,
 }
+
+/// Console input sent in order: each step's bytes go out once its trigger
+/// text has been printed after the previous step. `--expect-serial` only
+/// counts output printed after the last step went out.
+#[derive(Default)]
+struct Script {
+    steps: VecDeque<(Vec<u8>, Vec<u8>)>,
+    input: VecDeque<u8>,
+}
+
 impl Console {
-    pub fn new(expected: Option<String>) -> Result<Self, String> {
+    pub fn new(expected: Option<String>, sends: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
         if expected.as_deref() == Some("") {
             return Err("--expect-serial needs nonempty text".into());
         }
+        if sends.iter().any(|(after, _)| after.is_empty()) {
+            return Err("--serial-send needs nonempty trigger text".into());
+        }
+        let steps = sends
+            .into_iter()
+            .map(|(after, bytes)| (after.into_bytes(), bytes))
+            .collect();
         Ok(Self {
             expected,
             seen: Rc::default(),
+            script: Rc::new(RefCell::new(Script {
+                steps,
+                input: VecDeque::new(),
+            })),
         })
     }
     pub fn writer(&self) -> Box<dyn Write> {
-        match &self.expected {
-            None => Box::new(io::stderr()),
-            Some(text) => Box::new(Matcher {
-                needle: text.as_bytes().to_vec(),
-                seen: self.seen.clone(),
-                tail: VecDeque::new(),
-            }),
+        if self.expected.is_none() && !self.scripted() {
+            return Box::new(io::stderr());
         }
+        Box::new(Matcher {
+            needle: self.expected.clone().unwrap_or_default().into_bytes(),
+            seen: self.seen.clone(),
+            script: self.script.clone(),
+            tail: VecDeque::new(),
+        })
+    }
+    /// Whether `--serial-send` steps were given.
+    pub fn scripted(&self) -> bool {
+        let script = self.script.borrow();
+        !script.steps.is_empty() || !script.input.is_empty()
+    }
+    /// The next byte of console input that is due, if any.
+    pub fn next_input(&self) -> Option<u8> {
+        self.script.borrow_mut().input.pop_front()
     }
 }
 struct Matcher {
     needle: Vec<u8>,
     seen: Rc<Cell<bool>>,
+    script: Rc<RefCell<Script>>,
     tail: VecDeque<u8>,
+}
+impl Matcher {
+    fn observe(&mut self, byte: u8) {
+        let mut script = self.script.borrow_mut();
+        let needle = match script.steps.front() {
+            Some((after, _)) => after.as_slice(),
+            None => self.needle.as_slice(),
+        };
+        if needle.is_empty() {
+            return;
+        }
+        self.tail.push_back(byte);
+        while self.tail.len() > needle.len() {
+            self.tail.pop_front();
+        }
+        if self.tail != needle {
+            return;
+        }
+        self.tail.clear();
+        match script.steps.pop_front() {
+            Some((_, bytes)) => script.input.extend(bytes),
+            None => self.seen.set(true),
+        }
+    }
 }
 impl Write for Matcher {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = io::stderr().write(buf)?;
         for &byte in &buf[..n] {
-            if self.tail.len() == self.needle.len() {
-                self.tail.pop_front();
-            }
-            self.tail.push_back(byte);
-            if self.tail == self.needle {
-                self.seen.set(true);
-            }
+            self.observe(byte);
         }
         Ok(n)
     }
@@ -284,4 +335,59 @@ pub(super) fn rebooting<C: Reboot>(
         return outcome.check(options, &machine.system.trace);
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn console(expected: Option<&str>, sends: &[(&str, &[u8])]) -> Console {
+        let sends = sends
+            .iter()
+            .map(|(after, bytes)| (after.to_string(), bytes.to_vec()))
+            .collect();
+        Console::new(expected.map(str::to_owned), sends).unwrap()
+    }
+
+    fn drain(console: &Console) -> Vec<u8> {
+        std::iter::from_fn(|| console.next_input()).collect()
+    }
+
+    #[test]
+    fn sends_follow_their_triggers_in_order() {
+        let c = console(None, &[("login:", b"root\r"), ("# ", b"ls\r")]);
+        let mut w = c.writer();
+        w.write_all(b"# boot\n").unwrap();
+        assert!(drain(&c).is_empty(), "second trigger before the first");
+        w.write_all(b"host login:").unwrap();
+        assert_eq!(drain(&c), b"root\r");
+        w.write_all(b"# ").unwrap();
+        assert_eq!(drain(&c), b"ls\r");
+        assert!(!c.scripted());
+    }
+
+    #[test]
+    fn expect_counts_only_after_the_last_send() {
+        let c = console(Some("prompt#"), &[("prompt#", b"reboot\r")]);
+        let mut w = c.writer();
+        w.write_all(b"prompt#").unwrap();
+        assert!(!c.seen.get(), "first prompt consumed by the send");
+        assert_eq!(drain(&c), b"reboot\r");
+        w.write_all(b"booting\nprompt#").unwrap();
+        assert!(c.seen.get());
+    }
+
+    #[test]
+    fn trigger_split_across_writes() {
+        let c = console(None, &[("cairn#", b"help\r")]);
+        let mut w = c.writer();
+        w.write_all(b"cai").unwrap();
+        w.write_all(b"rn#").unwrap();
+        assert_eq!(drain(&c), b"help\r");
+    }
+
+    #[test]
+    fn empty_trigger_rejected() {
+        assert!(Console::new(None, vec![(String::new(), b"x".to_vec())]).is_err());
+    }
 }
