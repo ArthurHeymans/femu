@@ -899,6 +899,8 @@ impl Am4Df {
                 funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF3: SystemFabricIdMask0 at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
+                // DF3: CcdEnable0 at F1x300 (CCD 0 enabled, required by Zen3 Vermeer/Cezanne DXE)
+                funcs[1].write(0x300, Width::B4, 0x0000_0001);
                 // DF3: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
                 funcs[0].write(0x104, Width::B4, 0x8000_0001);
                 // DF3: DramBase0/Limit0 (0..2 GiB)
