@@ -185,9 +185,13 @@ impl SataDisk {
         words[60] = lba28 as u16;
         words[61] = (lba28 >> 16) as u16;
         words[80] = 0x01fe;
+        // Both DMA command families implement FLUSH CACHE. The extended
+        // variant is available on disks that support 48-bit LBA commands.
+        words[83] = 0x5000;
+        words[86] = 0x1000;
         if self.lba48 {
-            words[83] = 0x4400;
-            words[86] = 0x0400;
+            words[83] |= 0x2400;
+            words[86] |= 0x2400;
             words[100] = sectors as u16;
             words[101] = (sectors >> 16) as u16;
             words[102] = (sectors >> 32) as u16;
