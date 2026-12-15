@@ -350,6 +350,10 @@ pub struct BmcIdentity {
     pub product: String,
     pub part_number: String,
     pub serial: String,
+    /// Device revision byte returned by Get Device ID (bit 7 = provides SDR).
+    pub device_rev: u8,
+    /// Firmware revision `[major, minor]` returned by Get Device ID.
+    pub fw_rev: [u8; 2],
     /// 3-byte IANA manufacturer ID returned by Get Device ID (little-endian).
     pub manufacturer_id: [u8; 3],
     /// 2-byte product ID returned by Get Device ID (little-endian).
@@ -535,8 +539,9 @@ impl Ast2600Kcs {
             (0x06, 0x01) => {
                 resp_data.extend_from_slice(&[
                     0x20, // Device ID
-                    0x81, // Device Rev 1, provides SDR
-                    0x02, 0x01, // FW rev 2.01
+                    self.identity.device_rev,
+                    self.identity.fw_rev[0],
+                    self.identity.fw_rev[1],
                     0x02, // IPMI v2.0
                     0xbf, // Additional device support
                 ]);
@@ -1271,6 +1276,8 @@ mod tests {
             product: "MS-S378".into(),
             part_number: "S4056X171RAU12".into(),
             serial: "FEMU-S4056-0001".into(),
+            device_rev: 0x81,
+            fw_rev: [0x02, 0x01],
             manufacturer_id: [0x7e, 0x00, 0x00],
             product_id: [0x00, 0x26],
             msi_sku: Some("S4056X171RAU12".into()),

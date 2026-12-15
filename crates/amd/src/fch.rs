@@ -1043,12 +1043,19 @@ impl Device for SharedFchMmio {
         let mut out = 0u64;
         for i in 0..width.bytes() {
             let off = offset + i;
-            let byte = if let Some(&v) = self.regs.get(&off) {
-                v
-            } else if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 1 {
-                0x03 // IsSwPwrOn | IsSwRstB
+            let byte = if (0x1e40..0x1ec0).contains(&off) {
+                // AOAC control/status pairs: even = DEVCTRL (default 0x08 PwrOnDev),
+                // odd = DEVSTS (read-only, derived from control bit 3).
+                let ctrl = self.regs.get(&(off & !1)).copied().unwrap_or(0x08);
+                if (off & 1) == 0 {
+                    ctrl
+                } else if ctrl & 0x08 != 0 {
+                    0x03 // IsSwPwrOn | IsSwRstB
+                } else {
+                    0x00
+                }
             } else {
-                0
+                self.regs.get(&off).copied().unwrap_or(0)
             };
             out |= u64::from(byte) << (i * 8);
         }
@@ -1068,12 +1075,12 @@ impl Device for SharedFchMmio {
                 self.regs.insert(off, cur & !byte);
                 continue;
             }
-            self.regs.insert(off, byte);
-            // Mirror AOAC control byte bit 3 (PwrOnDev) into status byte (+1) bits 1:0.
-            if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 0 {
-                let st = if byte & 0x08 != 0 { 0x03 } else { 0x00 };
-                self.regs.insert(off + 1, st);
+            // AOAC odd bytes are read-only status derived from the even control byte;
+            // ignoring writes prevents 16-bit control writes (e.g. 0x0008) from clobbering status.
+            if (0x1e40..0x1ec0).contains(&off) && (off & 1) == 1 {
+                continue;
             }
+            self.regs.insert(off, byte);
         }
     }
 
@@ -1253,5 +1260,17 @@ mod tests {
         let did_vid = tis.read(0xf00, Width::B4);
         assert_ne!(did_vid, 0);
         assert_ne!(did_vid, 0xffff_ffff);
+    }
+
+    #[test]
+    fn shared_fch_mmio_aoac_16bit_write_derives_status_from_ctrl() {
+        let mut fch = SharedFchMmio::new();
+        assert_eq!(fch.read(0x1e40, Width::B2), 0x0308);
+        // 16-bit write with high byte 0 must not clobber read-only status byte.
+        fch.write(0x1e40, Width::B2, 0x0008);
+        assert_eq!(fch.read(0x1e40, Width::B2), 0x0308);
+        // Clearing PwrOnDev clears status.
+        fch.write(0x1e40, Width::B2, 0x0000);
+        assert_eq!(fch.read(0x1e40, Width::B2), 0x0000);
     }
 }

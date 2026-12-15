@@ -56,6 +56,8 @@ pub fn chipset(
         product: "S8030GM2NE".into(),
         part_number: "S8030GM2NE".into(),
         serial: "FEMU-S8030-0001".into(),
+        device_rev: 0x01,
+        fw_rev: [0x02, 0x00],
         manufacturer_id: [0xfd, 0x19, 0x00], // Tyan 0x0019FD
         product_id: [0x30, 0x80],            // S8030
         msi_sku: None,
