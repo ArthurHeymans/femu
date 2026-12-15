@@ -33,7 +33,6 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{CxlApobRegion, HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
-use crate::bmc::{Ast2700Sio, AstVga, IpmiKcs, KcsUnknownPolicy};
 use crate::fabric::{
     DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
     SocketCount, SocketTopology, decode_ecam,
@@ -47,6 +46,7 @@ use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::phoenix::CXL_CHBCR_BASE;
 use crate::psp_boot::PspBootImage;
 use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
+use femu_aspeed::host::{Ast2700Sio, AstVga, IpmiKcs, KcsUnknownPolicy};
 
 /// AMD IOMMU MMIO window size (512 KiB per root bridge).
 const IOMMU_MMIO_LEN: u64 = 0x8_0000;

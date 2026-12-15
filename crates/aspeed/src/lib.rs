@@ -4,6 +4,7 @@
 
 pub mod fmc;
 pub mod gpio;
+pub mod host;
 pub mod i2c;
 pub mod lpc;
 pub mod scu;

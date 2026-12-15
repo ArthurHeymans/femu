@@ -6,11 +6,11 @@ use std::error::Error;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_amd::bmc::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::phoenix::{Phoenix, PhoenixConfig};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
+use femu_aspeed::host::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_bus::Clock;
 use femu_pci::Bdf;
 
@@ -116,7 +116,20 @@ pub fn tyan_s8040(
         clock,
         console_writer,
         opts,
-        BmcIdentity::tyan_s8040(),
+        BmcIdentity {
+            manufacturer: "TYAN".into(),
+            product: "S8040GM2NE".into(),
+            part_number: "S8040GM2NE".into(),
+            serial: "FEMU-S8040-0001".into(),
+            manufacturer_id: [0x7e, 0x00, 0x00],
+            product_id: [0x00, 0x26],
+            msi_sku: None,
+            oem_netfn_2e: None,
+            guid: [
+                0x53, 0x38, 0x30, 0x34, 0x30, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
+                0x80, 0x40,
+            ],
+        },
         &[(0x0ca8, 4), (0x0ca2, 1)],
     )?;
     // Onboard ASPEED AST1150 -> AST2600 VGA on IOS0 (40:05.3).
@@ -146,7 +159,20 @@ pub fn msi_s4056(
         clock,
         console_writer,
         opts,
-        BmcIdentity::msi_s4056(),
+        BmcIdentity {
+            manufacturer: "MSI".into(),
+            product: "MS-S378".into(),
+            part_number: "S4056X171RAU12".into(),
+            serial: "FEMU-S4056-0001".into(),
+            manufacturer_id: [0x7e, 0x00, 0x00],
+            product_id: [0x00, 0x26],
+            msi_sku: Some("S4056X171RAU12".into()),
+            oem_netfn_2e: None,
+            guid: [
+                0x53, 0x34, 0x30, 0x35, 0x36, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
+                0x40, 0x56,
+            ],
+        },
         &[(0x0ca2, 1)],
     )?;
     // Onboard ASPEED AST1150 -> AST2600 VGA on primary RB0 (00:02.3, VGA/ISA decode).

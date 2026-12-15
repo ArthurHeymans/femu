@@ -7,7 +7,6 @@
 pub mod am4;
 pub mod apob;
 pub mod apob_v2;
-pub mod bmc;
 pub mod fabric;
 pub mod fch;
 pub mod gpio;

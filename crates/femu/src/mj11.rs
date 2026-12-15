@@ -7,6 +7,7 @@ use std::ops::Range;
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::{self, PspBootSlot};
 use femu_amd::zeppelin::{Zeppelin, ZeppelinConfig};
+use femu_aspeed::host::Ast2500SuperIo;
 use femu_bus::Clock;
 use femu_net::{
     IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
@@ -65,6 +66,9 @@ pub fn chipset(
     );
     // MJ11 BMC_READY is GPIO149 (fstart polls pin_state == high): drive high so BMC is ready.
     zp.gpio.set_line(149, true);
+    // AST2500 Super I/O at 0x2e/0x2f (SUART1 + iLPC2AHB).
+    zp.io
+        .map(0x2e, 2, "ast2500_sio", Ast2500SuperIo::default())?;
 
     // Attach onboard Intel GbE NIC behind 00:01.4 (with PxeWire if --pxe was given).
     let (family, dev_id) = opts.nic.unwrap_or((MacFamily::Discrete82574L, None));

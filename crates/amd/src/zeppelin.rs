@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
+use femu_aspeed::host::{IpmiKcs, KcsUnknownPolicy};
 use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Width};
 use femu_core::KcsHostSide;
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
@@ -27,7 +28,6 @@ use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::bmc::IpmiKcs;
 use crate::fabric::{
     CoreCount, DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci,
     IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
@@ -1023,137 +1023,6 @@ impl Device for ZpPspBarProxy {
     }
 }
 
-/// AST2500 SuperIO at `0x2e`/`0x2f` (unlock `0xa5 0xa5`, lock `0xaa`, LDN `0x02` SUART1, LDN `0x0d` iLPC2AHB).
-struct Ast2500SuperIo {
-    unlocked: bool,
-    unlock_stage: u8,
-    index: u8,
-    ldn: u8,
-    regs: BTreeMap<(u8, u8), u8>,
-    ahb: BTreeMap<u32, u32>,
-    trace_events: Vec<String>,
-}
-
-impl Default for Ast2500SuperIo {
-    fn default() -> Self {
-        let mut ahb = BTreeMap::new();
-        // SCU7C / SCU04 / SCU84 / SCU90 defaults for AST2500
-        ahb.insert(0x1e6e_2000, 0x0000_0001); // SCU00 unlocked status
-        ahb.insert(0x1e6e_207c, 0x0401_0303); // AST2500 A1 silicon rev
-        Self {
-            unlocked: false,
-            unlock_stage: 0,
-            index: 0,
-            ldn: 0,
-            regs: BTreeMap::new(),
-            ahb,
-            trace_events: Vec::new(),
-        }
-    }
-}
-
-impl Ast2500SuperIo {
-    fn ilpc2ahb_addr(&self) -> u32 {
-        let b3 = u32::from(*self.regs.get(&(0x0d, 0xf0)).unwrap_or(&0));
-        let b2 = u32::from(*self.regs.get(&(0x0d, 0xf1)).unwrap_or(&0));
-        let b1 = u32::from(*self.regs.get(&(0x0d, 0xf2)).unwrap_or(&0));
-        let b0 = u32::from(*self.regs.get(&(0x0d, 0xf3)).unwrap_or(&0));
-        (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
-    }
-
-    fn ilpc2ahb_data(&self) -> u32 {
-        let b3 = u32::from(*self.regs.get(&(0x0d, 0xf4)).unwrap_or(&0));
-        let b2 = u32::from(*self.regs.get(&(0x0d, 0xf5)).unwrap_or(&0));
-        let b1 = u32::from(*self.regs.get(&(0x0d, 0xf6)).unwrap_or(&0));
-        let b0 = u32::from(*self.regs.get(&(0x0d, 0xf7)).unwrap_or(&0));
-        (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
-    }
-
-    fn set_ilpc2ahb_data(&mut self, val: u32) {
-        self.regs.insert((0x0d, 0xf4), (val >> 24) as u8);
-        self.regs.insert((0x0d, 0xf5), (val >> 16) as u8);
-        self.regs.insert((0x0d, 0xf6), (val >> 8) as u8);
-        self.regs.insert((0x0d, 0xf7), val as u8);
-    }
-
-    fn take_trace_events(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.trace_events)
-    }
-}
-
-impl Device for Ast2500SuperIo {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        if offset == 0 {
-            return u64::from(self.index);
-        }
-        if !self.unlocked {
-            return 0xff;
-        }
-        if self.index == 0x07 {
-            return u64::from(self.ldn);
-        }
-        if self.index == 0x20 {
-            return 0x25; // AST2500 chip ID
-        }
-        if self.ldn == 0x0d && self.index == 0xfe {
-            // iLPC2AHB read trigger: read AHB address into f4..f7.
-            let addr = self.ilpc2ahb_addr();
-            let val = self.ahb.get(&addr).copied().unwrap_or(0);
-            self.set_ilpc2ahb_data(val);
-            return 0;
-        }
-        u64::from(*self.regs.get(&(self.ldn, self.index)).unwrap_or(&0))
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let b = value as u8;
-        if offset == 0 {
-            if !self.unlocked {
-                if b == 0xa5 {
-                    self.unlock_stage += 1;
-                    if self.unlock_stage >= 2 {
-                        self.unlocked = true;
-                        self.unlock_stage = 0;
-                    }
-                } else {
-                    self.unlock_stage = 0;
-                }
-            } else if b == 0xaa {
-                self.unlocked = false;
-                self.unlock_stage = 0;
-            } else {
-                self.index = b;
-            }
-            return;
-        }
-        if !self.unlocked {
-            return;
-        }
-        if self.index == 0x07 {
-            self.ldn = b;
-            return;
-        }
-        self.regs.insert((self.ldn, self.index), b);
-        if self.ldn == 0x0d && self.index == 0xfe && b == 0xcf {
-            // iLPC2AHB write trigger
-            let addr = self.ilpc2ahb_addr();
-            let val = self.ilpc2ahb_data();
-            self.ahb.insert(addr, val);
-            self.trace_events.push(format!(
-                "AST2500 iLPC2AHB write [{addr:#010x}] <= {val:#010x}"
-            ));
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(if offset == 0 {
-            "ast2500_sio_idx".into()
-        } else {
-            format!("ast2500_sio[ldn={:#x},reg={:#x}]", self.ldn, self.index)
-        })
-    }
-}
-
 /// AST2500 PCIe VGA controller (`1a03:2000`) behind `00:01.1`.
 ///
 /// Supports `0x80` SSID unlock (`0xaa1a_03aa`), 16 MiB framebuffer BAR0, and
@@ -1836,7 +1705,6 @@ pub struct Zeppelin {
     fch_mmio: Rc<RefCell<FchAcpiMmio>>,
     fch_mmio_view: FchAcpiMmioView,
     i2c: [DesignWareI2c; 6],
-    ast2500_sio: Ast2500SuperIo,
     ipmi_kcs: KcsPort,
     ast2500_vga: Rc<RefCell<Ast2500Vga>>,
     ast2500_pci_view: Ast2500PciView,
@@ -2045,10 +1913,9 @@ impl Zeppelin {
             fch_mmio,
             fch_mmio_view,
             i2c,
-            ast2500_sio: Ast2500SuperIo::default(),
             ipmi_kcs: KcsPort::Stub(IpmiKcs::with_product_id(
                 0x0001,
-                crate::bmc::KcsUnknownPolicy::RejectInvalid,
+                KcsUnknownPolicy::RejectInvalid,
             )),
             ast2500_vga,
             ast2500_pci_view,
@@ -2528,11 +2395,6 @@ impl Chipset for Zeppelin {
                 "pic",
             )),
             0xa0..=0xa1 => Some(Hit::new(&mut self.pic.slave, u64::from(port - 0xa0), "pic")),
-            0x2e..=0x2f => Some(Hit::new(
-                &mut self.ast2500_sio,
-                u64::from(port - 0x2e),
-                "ast2500_sio",
-            )),
             0x40..=0x43 => Some(Hit::new(&mut self.pit, u64::from(port - 0x40), "pit")),
             0x61 => Some(Hit::new(&mut self.port61, 0, "port61")),
             0x70..=0x73 => Some(Hit::new(&mut self.cmos, u64::from(port - 0x70), "cmos")),
@@ -2662,7 +2524,6 @@ impl Chipset for Zeppelin {
             events.extend(node.smn.borrow_mut().take_trace_events());
         }
         events.extend(self.spi.take_trace_events());
-        events.extend(self.ast2500_sio.take_trace_events());
         events.extend(self.ipmi_kcs.take_trace_events());
         events
     }

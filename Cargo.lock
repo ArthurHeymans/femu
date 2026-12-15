@@ -90,6 +90,7 @@ name = "femu-amd"
 version = "0.1.0"
 dependencies = [
  "femu-ahci",
+ "femu-aspeed",
  "femu-bus",
  "femu-core",
  "femu-derive",
@@ -120,6 +121,7 @@ dependencies = [
  "femu-arm",
  "femu-bus",
  "femu-core",
+ "femu-pci",
  "femu-spi",
  "miniz_oxide",
 ]

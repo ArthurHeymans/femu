@@ -12,5 +12,6 @@ workspace = true
 femu-arm.workspace = true
 femu-bus.workspace = true
 femu-core.workspace = true
+femu-pci.workspace = true
 femu-spi.workspace = true
 miniz_oxide.workspace = true
