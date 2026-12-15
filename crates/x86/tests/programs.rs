@@ -1082,3 +1082,55 @@ fn sse2_double_precision_and_movlpd_movhpd() {
     assert_eq!(cpu.xmm[2] as u64, (4u64) | (2u64 << 32));
     assert_eq!(cpu.xmm[3] as u64, (3u64) | (1u64 << 32));
 }
+
+#[test]
+fn tlb_survives_live_pde_split_until_cr3_reload() {
+    let mut env = Flat {
+        ram: vec![0; 0x20_000],
+        port_writes: Vec::new(),
+    };
+    let put_u64 = |ram: &mut [u8], addr: usize, val: u64| {
+        ram[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // PML4@0x1000 -> PDPT@0x2000 -> PD@0x3000 -> 2 MiB identity page.
+    put_u64(&mut env.ram, 0x1000, 0x2000 | 0x3);
+    put_u64(&mut env.ram, 0x2000, 0x3000 | 0x3);
+    put_u64(&mut env.ram, 0x3000, 0x83);
+    // Replacement 4 KiB PT at 0x6000 mapping only page 0x4000 (code page).
+    put_u64(&mut env.ram, 0x6000 + 4 * 8, 0x4000 | 0x3);
+
+    // Assemble EDK2 CpuDxe Split2MPageTo4K sequence at 0x4000 using iced-x86.
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.and(qword_ptr(rbx), 0x67i32).unwrap();
+    a.or(qword_ptr(rbx), rdx).unwrap();
+    a.mov(rax, cr3).unwrap();
+    a.mov(cr3, rax).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(0x4000).unwrap();
+    env.ram[0x4000..0x4000 + code.len()].copy_from_slice(&code);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8005_0033;
+    cpu.cr3 = 0x1000;
+    cpu.cr4 = 0x20;
+    cpu.efer = (1 << 8) | (1 << 10);
+    cpu.seg[seg::CS] = femu_x86::Segment {
+        selector: 0x08,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: false,
+        long: true,
+    };
+    cpu.gpr[gpr::BX] = 0x3000;
+    cpu.gpr[gpr::DX] = 0x6000;
+    cpu.ip = 0x4000;
+
+    for _ in 0..8 {
+        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+            break;
+        }
+    }
+    assert!(cpu.halted);
+    let pde = u64::from_le_bytes(env.ram[0x3000..0x3008].try_into().unwrap());
+    assert_eq!(pde & !0x60, 0x6003);
+}

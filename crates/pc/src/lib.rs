@@ -14,6 +14,7 @@ pub mod chromeec;
 pub mod cmos;
 pub mod coreboot;
 pub mod ec;
+pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
 pub mod lapic;
@@ -106,6 +107,17 @@ pub trait Chipset {
     /// The interrupt acknowledge cycle: the vector to deliver.
     fn acknowledge_interrupt(&mut self) -> u8 {
         unreachable!("no interrupt controller requested an interrupt")
+    }
+
+    /// Whether an external interrupt is pending for the CPU with `apic_id`.
+    /// Defaults to routing all chipset interrupts to APIC ID 0 (BSP).
+    fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
+        apic_id == 0 && self.interrupt_pending()
+    }
+
+    /// Acknowledges and returns the highest-priority pending vector for `apic_id`.
+    fn acknowledge_interrupt_for(&mut self, _apic_id: u32) -> u8 {
+        self.acknowledge_interrupt()
     }
 
     /// Broadcasts a local APIC EOI for `vector` to chipset I/O APICs.

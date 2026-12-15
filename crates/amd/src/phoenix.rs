@@ -11,6 +11,7 @@ use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::{self as nvme, Nvme};
 use femu_pc::cmos::Cmos;
+use femu_pc::hpet::Hpet;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
@@ -25,12 +26,12 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
-    DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci, IommuSlot,
-    PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, decode_ecam,
+    CoreCount, DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci,
+    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchSmiStatusMmio,
-    FchUarts, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
+    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -280,32 +281,6 @@ fn msrs() -> Vec<MsrSpec> {
     msrs.extend((0x268..=0x26f).map(|index| MsrSpec::rw(index, 0x1e1e_1e1e_1e1e_1e1e)));
     msrs.extend((0x200..0x210).map(|index| MsrSpec::rw(index, 0)));
     msrs
-}
-
-/// Validated Phoenix core count (`1..=8`, 1 thread per core).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreCount(usize);
-
-impl CoreCount {
-    pub const ONE: Self = Self(1);
-
-    pub const fn new(count: usize) -> Option<Self> {
-        if count >= 1 && count <= 8 {
-            Some(Self(count))
-        } else {
-            None
-        }
-    }
-
-    pub const fn get(self) -> usize {
-        self.0
-    }
-}
-
-impl Default for CoreCount {
-    fn default() -> Self {
-        Self::ONE
-    }
 }
 
 /// AMD Ryzen 9 8945HS CPU model (single-core default).
@@ -994,66 +969,6 @@ impl Device for HostBridge {
     }
 }
 
-/// Port 0xcd6/0xcd7 AMD FCH PMIO index/data pair.
-struct FchPmioPort {
-    index: u8,
-    regs: [u8; 256],
-}
-
-impl Default for FchPmioPort {
-    fn default() -> Self {
-        let mut regs = [0u8; 256];
-        // AcpiPm1EvtBlk = 0x0800, AcpiPm1CntBlk = 0x0804, AcpiPmTmrBlk = 0x0808
-        regs[0x60] = 0x00;
-        regs[0x61] = 0x08;
-        regs[0x62] = 0x04;
-        regs[0x63] = 0x08;
-        regs[0x64] = 0x08;
-        regs[0x65] = 0x08;
-        // AcpiMmioEn: 0xfed8_0000 enabled (bit 0 = 1)
-        regs[0x04] = 0x01;
-        Self { index: 0, regs }
-    }
-}
-
-impl Device for FchPmioPort {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => {
-                let mut val = 0u64;
-                for i in 0..width.bytes() {
-                    let idx = self.index.wrapping_add(i as u8) as usize;
-                    val |= u64::from(self.regs[idx]) << (8 * i);
-                }
-                val
-            }
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            1 => {
-                for i in 0..width.bytes() {
-                    let idx = self.index.wrapping_add(i as u8) as usize;
-                    self.regs[idx] = (value >> (8 * i)) as u8;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset {
-            0 => Some("pmio_index".into()),
-            1 => Some(format!("pmio[{:#04x}]", self.index)),
-            _ => None,
-        }
-    }
-}
-
 /// Read-only MMIO view of the shared mutable SPI flash (for ROM2 `0xff00_0000..`).
 struct SharedFlash(NorFlash);
 
@@ -1075,198 +990,6 @@ impl Device for SharedFlash {
 
     fn name(&self, _offset: u64) -> Option<String> {
         Some("flash".into())
-    }
-}
-
-/// HPET timer comparator state.
-#[derive(Default)]
-struct HpetTimer {
-    config: u64,
-    comparator: u64,
-    period: u64,
-    armed: bool,
-    /// Set by `VAL_SET_CNF` (bit 6) in periodic mode: the next comparator write
-    /// loads the accumulator, and the write after sets the period.
-    val_set_next_period: bool,
-}
-
-/// HPET at `0xfed0_0000` (14.31818 MHz main counter, 3 timers with IRQ delivery).
-pub(crate) struct Hpet {
-    clock: Clock,
-    config: u64,
-    int_status: u64,
-    counter_offset: u64,
-    timers: [HpetTimer; 3],
-    regs: Latch<0x400>,
-}
-
-impl Hpet {
-    pub(crate) fn new(clock: Clock) -> Self {
-        Self {
-            clock,
-            config: 0,
-            int_status: 0,
-            counter_offset: 0,
-            timers: [
-                HpetTimer::default(),
-                HpetTimer::default(),
-                HpetTimer::default(),
-            ],
-            regs: Latch::default(),
-        }
-    }
-
-    fn raw_ticks(&self) -> u64 {
-        // 14.31818 MHz ~ ns * 14_318_180 / 1_000_000_000
-        ((u128::from(self.clock.now()) * 14_318_180) / 1_000_000_000) as u64
-    }
-
-    fn counter(&self) -> u64 {
-        self.raw_ticks().wrapping_sub(self.counter_offset)
-    }
-
-    pub(crate) fn next_event_ns(&self) -> Option<u64> {
-        if self.config & 1 == 0 {
-            return None;
-        }
-        let now_ticks = self.counter();
-        let now_ns = self.clock.now();
-        self.timers
-            .iter()
-            .filter(|t| t.armed && (t.config & (1 << 2)) != 0)
-            .map(|t| {
-                let rem_ticks = t.comparator.saturating_sub(now_ticks);
-                // Convert 14.31818 MHz ticks back to nanoseconds (rounding up).
-                let rem_ns = (u128::from(rem_ticks) * 1_000_000_000).div_ceil(14_318_180) as u64;
-                now_ns.saturating_add(rem_ns)
-            })
-            .min()
-    }
-
-    pub(crate) fn tick(&mut self, ioapic: &mut IoApic) {
-        if self.config & 1 == 0 {
-            return;
-        }
-        let now = self.counter();
-        let legacy_rt = self.config & 2 != 0;
-        for (i, t) in self.timers.iter_mut().enumerate() {
-            let level = t.config & (1 << 1) != 0;
-            let irq = if legacy_rt && i == 0 {
-                2
-            } else if legacy_rt && i == 1 {
-                8
-            } else {
-                ((t.config >> 9) & 0x1f) as u8
-            };
-            if t.armed && (t.config & (1 << 2)) != 0 && now >= t.comparator {
-                if level {
-                    self.int_status |= 1 << i;
-                } else {
-                    ioapic.raise(irq);
-                }
-                let periodic = t.config & (1 << 3) != 0;
-                if periodic && t.period > 0 {
-                    let next = t.comparator.wrapping_add(t.period);
-                    t.comparator = if next <= now {
-                        now.wrapping_add(t.period)
-                    } else {
-                        next
-                    };
-                } else {
-                    t.armed = false;
-                }
-            }
-            if level {
-                let asserted = (self.int_status & (1 << i)) != 0 && (t.config & (1 << 2)) != 0;
-                ioapic.set_level(irq, asserted);
-            }
-        }
-    }
-}
-
-impl Device for Hpet {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let aligned = offset & !7;
-        let shift = (offset & 7) * 8;
-        let val = match aligned {
-            // General Capabilities & ID: 69841279 fs period (14.31818 MHz), 64-bit counter, 3 timers, AMD vendor
-            0x00 => {
-                (69_841_279u64 << 32) | (0x1022u64 << 16) | (1 << 15) | (1 << 13) | (2 << 8) | 1
-            }
-            0x10 => self.config,
-            0x20 => self.int_status,
-            0xf0 => self.counter(),
-            // Timer 0/1/2 Config & Capabilities: INT_ROUTE_CAP = IRQs 0..23, 64-bit, periodic capable.
-            0x100 | 0x120 | 0x140 => {
-                let idx = ((aligned - 0x100) / 0x20) as usize;
-                let rw = self.timers[idx].config & 0x0000_0000_0000_7fcf;
-                rw | (0x00ff_ffffu64 << 32) | (1 << 5) | (1 << 4)
-            }
-            0x108 | 0x128 | 0x148 => {
-                let idx = ((aligned - 0x108) / 0x20) as usize;
-                self.timers[idx].comparator
-            }
-            _ => return self.regs.read(offset, width),
-        };
-        (val >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let aligned = offset & !7;
-        let shift = (offset & 7) * 8;
-        let mask = width.mask() << shift;
-        let shifted = (value << shift) & mask;
-        match aligned {
-            0x00 => {}
-            0x10 => self.config = (self.config & !mask) | shifted,
-            0x20 => self.int_status &= !shifted,
-            0xf0 => {
-                let cur = self.counter();
-                let next = (cur & !mask) | shifted;
-                self.counter_offset = self.raw_ticks().wrapping_sub(next);
-            }
-            0x100 | 0x120 | 0x140 => {
-                let idx = ((aligned - 0x100) / 0x20) as usize;
-                let t = &mut self.timers[idx];
-                t.config = (t.config & !mask) | shifted;
-                if t.config & (1 << 6) != 0 {
-                    t.val_set_next_period = true;
-                }
-            }
-            0x108 | 0x128 | 0x148 => {
-                let idx = ((aligned - 0x108) / 0x20) as usize;
-                let t = &mut self.timers[idx];
-                let periodic = t.config & (1 << 3) != 0;
-                if periodic && t.config & (1 << 6) != 0 {
-                    // VAL_SET_CNF is set: write loads the comparator, then auto-clears.
-                    t.comparator = (t.comparator & !mask) | shifted;
-                    t.config &= !(1 << 6);
-                    t.armed = true;
-                } else if periodic && t.val_set_next_period {
-                    // Second write after VAL_SET_CNF loads the period.
-                    t.period = (t.period & !mask) | shifted;
-                    t.val_set_next_period = false;
-                    t.armed = true;
-                } else {
-                    t.comparator = (t.comparator & !mask) | shifted;
-                    if periodic {
-                        t.period = t.comparator;
-                    }
-                    t.armed = true;
-                }
-            }
-            _ => self.regs.write(offset, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !7 {
-            0x00 => Some("hpet_cap".into()),
-            0x10 => Some("hpet_cfg".into()),
-            0x20 => Some("hpet_sts".into()),
-            0xf0 => Some("hpet_cnt".into()),
-            _ => None,
-        }
     }
 }
 

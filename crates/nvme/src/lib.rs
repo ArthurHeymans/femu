@@ -322,6 +322,8 @@ pub struct NvmeConfig {
     pub crto_crwmt: Option<u16>,
     /// Identify Controller `MDTS` (`0` = unlimited, otherwise `2^mdts * 4 KiB`).
     pub mdts: u8,
+    /// Optional PCI legacy interrupt pin (`Some(1)` = `INTA#`, `None` = polled-only).
+    pub interrupt_pin: Option<u8>,
     /// DMA bus addressing policy (`BIT64` or `BIT32`).
     pub dma_config: DmaConfig,
     /// Enforce 32-bit ordered low-then-high writes to `ASQ` and `ACQ`.
@@ -356,6 +358,7 @@ impl Default for NvmeConfig {
             cap_to: 0x14,
             crto_crwmt: None,
             mdts: 5,
+            interrupt_pin: None,
             dma_config: DmaConfig::BIT64,
             strict_32bit_queue_base: false,
             strict_prp: false,
@@ -441,6 +444,7 @@ struct CompQueue {
     head: u16,
     tail: u16,
     phase: bool,
+    irq_vector: Option<u16>,
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -637,6 +641,22 @@ impl Nvme {
         )
     }
 
+    /// Creates an NVMe controller backed by a single 512-byte-sector namespace
+    /// with PCI `INTA#` enabled for interrupt-driven OS drivers.
+    pub fn new_with_intx(mut disk: Vec<u8>) -> Self {
+        if disk.is_empty() {
+            disk.resize(DEFAULT_SECTOR_SIZE * 2048, 0);
+        } else if !disk.len().is_multiple_of(DEFAULT_SECTOR_SIZE) {
+            let rem = DEFAULT_SECTOR_SIZE - (disk.len() % DEFAULT_SECTOR_SIZE);
+            disk.resize(disk.len() + rem, 0);
+        }
+        let cfg = NvmeConfig {
+            interrupt_pin: Some(1),
+            ..NvmeConfig::default()
+        };
+        Self::with_config(cfg, vec![NvmeNamespaceConfig::new_512(1, disk)], None)
+    }
+
     /// Creates an NVMe controller with custom configuration, namespaces, and optional virtual clock.
     pub fn with_config(
         config: NvmeConfig,
@@ -656,6 +676,9 @@ impl Nvme {
         }
         let subsys = u32::from(config.vendor) | (u32::from(config.device) << 16);
         pci.header.write(0x2c, Width::B4, u64::from(subsys));
+        if let Some(pin) = config.interrupt_pin {
+            pci.header.interrupt_pin.set(pin);
+        }
 
         let mut ns_map = BTreeMap::new();
         for ns in namespaces {
@@ -866,6 +889,7 @@ impl Nvme {
                 head: 0,
                 tail: 0,
                 phase: true,
+                irq_vector: Some(0),
             },
         );
         self.state = CtrlState::Ready;
@@ -960,6 +984,17 @@ impl Nvme {
     /// with identity address translation.
     pub fn process(&mut self, ram: &mut Ram) {
         self.process_dma(ram, &IdentityDma);
+    }
+
+    /// Returns whether any interrupt-enabled completion queue has unconsumed
+    /// entries and legacy pin interrupt vector 0 is unmasked in `INTMS`.
+    pub fn interrupt_pending(&self) -> bool {
+        if self.state != CtrlState::Ready || (self.intms & 1) != 0 {
+            return false;
+        }
+        self.cqs
+            .values()
+            .any(|cq| cq.irq_vector.is_some() && cq.head != cq.tail)
     }
 
     /// Processes up to `Self::MAX_COMMANDS_PER_TICK` pending submission queue
@@ -1095,6 +1130,13 @@ impl Nvme {
                         id.sq_entry_size = 0x66; // Required and maximum sizes are 2^6 bytes.
                         id.cq_entry_size = 0x44;
                         id.namespace_count.set(self.max_nsid());
+                        let subnqn = format!(
+                            "nqn.2014-08.org.nvmexpress:femu-{}",
+                            self.config.serial.trim()
+                        );
+                        let nqn_bytes = subnqn.as_bytes();
+                        let len = nqn_bytes.len().min(255);
+                        buf[768..768 + len].copy_from_slice(&nqn_bytes[..len]);
                     }
                     0x00 => {
                         let max_nn = self.max_nsid();
@@ -1176,6 +1218,7 @@ impl Nvme {
                         head: 0,
                         tail: 0,
                         phase: true,
+                        irq_vector: (cdw11 & 0x2 != 0).then_some((cdw11 >> 16) as u16),
                     },
                 );
                 (Some(STATUS_SUCCESS), 0)

@@ -343,47 +343,27 @@ const KCS_CMD_WRITE_START: u8 = 0x61;
 const KCS_CMD_WRITE_END: u8 = 0x62;
 const KCS_CMD_READ: u8 = 0x68;
 
-/// Static identity exposed by an emulated AST2600 BMC.
+/// Static identity exposed by an emulated ASPEED BMC over IPMI KCS.
 #[derive(Debug, Clone)]
 pub struct BmcIdentity {
     pub manufacturer: String,
     pub product: String,
     pub part_number: String,
     pub serial: String,
-    /// Optional MSI OEM SKU reply (NetFn `0x28`, Cmd `0x23`, selector `0x10`).
+    /// Device revision byte returned by Get Device ID (bit 7 = provides SDR).
+    pub device_rev: u8,
+    /// Firmware revision `[major, minor]` returned by Get Device ID.
+    pub fw_rev: [u8; 2],
+    /// 3-byte IANA manufacturer ID returned by Get Device ID (little-endian).
+    pub manufacturer_id: [u8; 3],
+    /// 2-byte product ID returned by Get Device ID (little-endian).
+    pub product_id: [u8; 2],
+    /// Optional OEM SKU reply (NetFn `0x28`, Cmd `0x23`, selector `0x10`).
     pub msi_sku: Option<String>,
+    /// Optional OEM NetFn `0x2e` reply payload (e.g. Tyan OEM queries).
+    pub oem_netfn_2e: Option<Vec<u8>>,
     /// 16-byte system GUID returned by Get System GUID (`NetFn 0x06, Cmd 0x37`).
     pub guid: [u8; 16],
-}
-
-impl BmcIdentity {
-    pub fn msi_s4056() -> Self {
-        Self {
-            manufacturer: "MSI".into(),
-            product: "MS-S378".into(),
-            part_number: "S4056X171RAU12".into(),
-            serial: "FEMU-S4056-0001".into(),
-            msi_sku: Some("S4056X171RAU12".into()),
-            guid: [
-                0x53, 0x34, 0x30, 0x35, 0x36, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
-                0x40, 0x56,
-            ],
-        }
-    }
-
-    pub fn tyan_s8040() -> Self {
-        Self {
-            manufacturer: "TYAN".into(),
-            product: "S8040GM2NE".into(),
-            part_number: "S8040GM2NE".into(),
-            serial: "FEMU-S8040-0001".into(),
-            msi_sku: None,
-            guid: [
-                0x53, 0x38, 0x30, 0x34, 0x30, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
-                0x80, 0x40,
-            ],
-        }
-    }
 }
 
 /// Builds a minimal valid IPMI FRU 1.0 binary (common header + board + product info areas).
@@ -559,13 +539,14 @@ impl Ast2600Kcs {
             (0x06, 0x01) => {
                 resp_data.extend_from_slice(&[
                     0x20, // Device ID
-                    0x81, // Device Rev 1, provides SDR
-                    0x02, 0x01, // FW rev 2.01
+                    self.identity.device_rev,
+                    self.identity.fw_rev[0],
+                    self.identity.fw_rev[1],
                     0x02, // IPMI v2.0
                     0xbf, // Additional device support
-                    0x7e, 0x00, 0x00, // Manufacturer ID
-                    0x00, 0x26, // Product ID (AST2600)
                 ]);
+                resp_data.extend_from_slice(&self.identity.manufacturer_id);
+                resp_data.extend_from_slice(&self.identity.product_id);
                 0x00
             }
             // Get Self Test Results
@@ -691,6 +672,15 @@ impl Ast2600Kcs {
                     0xc1 // invalid command
                 }
             }
+            // OEM NetFn 0x2e (e.g. Tyan M.2 Gen3 query)
+            (0x2e, _) => {
+                if let Some(reply) = &self.identity.oem_netfn_2e {
+                    resp_data.extend_from_slice(reply);
+                    0x00
+                } else {
+                    0xc1
+                }
+            }
             _ => 0xc1, // invalid command
         };
 
@@ -795,6 +785,138 @@ impl Device for Ast2600Kcs {
         } else {
             None
         }
+    }
+}
+
+/// ASPEED AST2500 Super I/O (`0x2e`/`0x2f`) supporting unlock (`0xa5, 0xa5`),
+/// lock (`0xaa`), LDN 2 (SUART1), and LDN `0x0d` (iLPC2AHB).
+pub struct Ast2500SuperIo {
+    unlocked: bool,
+    unlock_stage: u8,
+    index: u8,
+    ldn: u8,
+    regs: BTreeMap<(u8, u8), u8>,
+    ahb: BTreeMap<u32, u32>,
+}
+
+impl Default for Ast2500SuperIo {
+    fn default() -> Self {
+        let mut regs = BTreeMap::new();
+        // Global chip ID (AST2500)
+        regs.insert((0, 0x20), 0x25);
+        regs.insert((0, 0x21), 0x00);
+        // LDN 2 (SUART1): active, base 0x3f8, IRQ 4
+        regs.insert((2, 0x30), 0x01);
+        regs.insert((2, 0x60), 0x03);
+        regs.insert((2, 0x61), 0xf8);
+        regs.insert((2, 0x70), 0x04);
+        let mut ahb = BTreeMap::new();
+        // SCU00 unlocked status & AST2500 A1 silicon rev
+        ahb.insert(0x1e6e_2000, 0x0000_0001);
+        ahb.insert(0x1e6e_207c, 0x0401_0303);
+        Self {
+            unlocked: false,
+            unlock_stage: 0,
+            index: 0,
+            ldn: 0,
+            regs,
+            ahb,
+        }
+    }
+}
+
+impl Ast2500SuperIo {
+    fn ilpc2ahb_addr(&self) -> u32 {
+        let b3 = u32::from(*self.regs.get(&(0x0d, 0xf0)).unwrap_or(&0));
+        let b2 = u32::from(*self.regs.get(&(0x0d, 0xf1)).unwrap_or(&0));
+        let b1 = u32::from(*self.regs.get(&(0x0d, 0xf2)).unwrap_or(&0));
+        let b0 = u32::from(*self.regs.get(&(0x0d, 0xf3)).unwrap_or(&0));
+        (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+    }
+
+    fn ilpc2ahb_data(&self) -> u32 {
+        let b3 = u32::from(*self.regs.get(&(0x0d, 0xf4)).unwrap_or(&0));
+        let b2 = u32::from(*self.regs.get(&(0x0d, 0xf5)).unwrap_or(&0));
+        let b1 = u32::from(*self.regs.get(&(0x0d, 0xf6)).unwrap_or(&0));
+        let b0 = u32::from(*self.regs.get(&(0x0d, 0xf7)).unwrap_or(&0));
+        (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
+    }
+
+    fn set_ilpc2ahb_data(&mut self, val: u32) {
+        self.regs.insert((0x0d, 0xf4), (val >> 24) as u8);
+        self.regs.insert((0x0d, 0xf5), (val >> 16) as u8);
+        self.regs.insert((0x0d, 0xf6), (val >> 8) as u8);
+        self.regs.insert((0x0d, 0xf7), val as u8);
+    }
+}
+
+impl Device for Ast2500SuperIo {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        if offset == 0 {
+            return u64::from(self.index);
+        }
+        if !self.unlocked {
+            return 0xff;
+        }
+        if self.index == 0x07 {
+            return u64::from(self.ldn);
+        }
+        if self.index == 0x20 {
+            return 0x25;
+        }
+        if self.ldn == 0x0d && self.index == 0xfe {
+            let addr = self.ilpc2ahb_addr();
+            let val = self.ahb.get(&addr).copied().unwrap_or(0);
+            self.set_ilpc2ahb_data(val);
+            return 0;
+        }
+        let ldn = if self.index < 0x30 { 0 } else { self.ldn };
+        u64::from(self.regs.get(&(ldn, self.index)).copied().unwrap_or(0))
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let b = value as u8;
+        if offset == 0 {
+            if !self.unlocked {
+                if b == 0xa5 {
+                    self.unlock_stage += 1;
+                    if self.unlock_stage >= 2 {
+                        self.unlocked = true;
+                        self.unlock_stage = 0;
+                    }
+                } else {
+                    self.unlock_stage = 0;
+                }
+            } else if b == 0xaa {
+                self.unlocked = false;
+                self.unlock_stage = 0;
+            } else {
+                self.index = b;
+            }
+            return;
+        }
+        if !self.unlocked {
+            return;
+        }
+        if self.index == 0x07 {
+            self.ldn = b;
+            return;
+        }
+        let ldn = if self.index < 0x30 { 0 } else { self.ldn };
+        self.regs.insert((ldn, self.index), b);
+        if self.ldn == 0x0d && self.index == 0xfe && b == 0xcf {
+            let addr = self.ilpc2ahb_addr();
+            let val = self.ilpc2ahb_data();
+            self.ahb.insert(addr, val);
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(if offset == 0 {
+            "ast2500_sio_idx".into()
+        } else {
+            format!("ast2500_sio[ldn={:#x},reg={:#04x}]", self.ldn, self.index)
+        })
     }
 }
 
@@ -1149,7 +1271,23 @@ mod tests {
     #[test]
     fn kcs_handles_device_id_fru_and_msi_sku() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let mut kcs = Ast2600Kcs::new(0xca2, 1, BmcIdentity::msi_s4056(), Rc::clone(&events));
+        let id = BmcIdentity {
+            manufacturer: "MSI".into(),
+            product: "MS-S378".into(),
+            part_number: "S4056X171RAU12".into(),
+            serial: "FEMU-S4056-0001".into(),
+            device_rev: 0x81,
+            fw_rev: [0x02, 0x01],
+            manufacturer_id: [0x7e, 0x00, 0x00],
+            product_id: [0x00, 0x26],
+            msi_sku: Some("S4056X171RAU12".into()),
+            oem_netfn_2e: None,
+            guid: [
+                0x53, 0x34, 0x30, 0x35, 0x36, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa, 0xce,
+                0x40, 0x56,
+            ],
+        };
+        let mut kcs = Ast2600Kcs::new(0xca2, 1, id, Rc::clone(&events));
 
         // Get Device ID (NetFn 0x06, Cmd 0x01)
         let resp = kcs_roundtrip(&mut kcs, 1, &[0x06 << 2, 0x01]);

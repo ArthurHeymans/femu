@@ -4,14 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod am4;
 pub mod apob;
 pub mod apob_v2;
-pub mod bmc;
 pub mod fabric;
 pub mod fch;
 pub mod gpio;
 pub mod iommu;
 pub mod phoenix;
+pub mod promontory;
 pub mod psp_boot;
 pub mod smn;
 pub mod sp3;

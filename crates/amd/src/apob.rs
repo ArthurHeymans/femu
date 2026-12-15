@@ -441,6 +441,140 @@ pub fn build_zeppelin_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> V
     out
 }
 
+/// Builds a synthetic AM4 APOB image tailored to `cpu`:
+/// - Summit/Pinnacle/Raven/Picasso: Group 9/9 memory map, Group 1/2 memclk,
+///   Group 3/1 complex/core topology map, plus Group 1/7/8 records.
+/// - Matisse/Vermeer: Group 9/9 memory map, Group 1/2 memclk, Group 3/3 CCD
+///   topology map (4 cores/CCX on Matisse, 8 cores/CCX on Vermeer), Group 9/0x13 NPS1.
+/// - Renoir/Cezanne: Group 9/9 memory map, Group 1/2 memclk, Group 3/3 1-CCD
+///   topology map (4 cores/CCX on Renoir, 8 cores/CCX on Cezanne), Group 9/0x13 NPS1.
+pub fn build_am4_apob(
+    cpu: crate::psp_boot::Am4Cpu,
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+) -> Vec<u8> {
+    use crate::psp_boot::Am4Cpu;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(APOB_SIGNATURE);
+    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
+    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
+
+    // Group 9 / Type 9 (Instance 0): System memory map.
+    let mut mem_map = Vec::with_capacity(0x10 + holes.len() * 0x18);
+    mem_map.extend_from_slice(&top_of_system_memory.to_le_bytes());
+    mem_map.extend_from_slice(&(holes.len() as u32).to_le_bytes());
+    mem_map.extend_from_slice(&0u32.to_le_bytes());
+    for hole in holes {
+        mem_map.extend_from_slice(&hole.base.to_le_bytes());
+        mem_map.extend_from_slice(&hole.size.to_le_bytes());
+        mem_map.extend_from_slice(&(hole.kind as u32).to_le_bytes());
+        mem_map.extend_from_slice(&0u32.to_le_bytes());
+    }
+    push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_MEM_MAP, 0, &mem_map);
+
+    // Group 1 / Type 2 (Instance 0): Memory general config (DDR4 memclk +
+    // populated channel row at entry+0xd4 / payload+0xa4 for ApobGetMemGeneralParameterSsp/Rn).
+    let memclk: u16 = match cpu {
+        Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => 1333,
+        Am4Cpu::Matisse | Am4Cpu::Renoir | Am4Cpu::Vermeer | Am4Cpu::Cezanne => 1600,
+    };
+    let mut mem_cfg = vec![0u8; 0x140];
+    mem_cfg[0x04..0x06].copy_from_slice(&memclk.to_le_bytes());
+    mem_cfg[0x06..0x08].copy_from_slice(&memclk.to_le_bytes());
+    mem_cfg[0xa4] = 1; // channel 0 populated (entry+0xd4 != 0)
+    push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
+
+    let core_count = cores.clamp(1, cpu.max_cores());
+    let two_ccx_counts = |n: usize| -> [usize; 2] {
+        if n <= 1 {
+            [n, 0]
+        } else {
+            [n.div_ceil(2), n / 2]
+        }
+    };
+
+    match cpu {
+        Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
+            // Group 3 / Type 1: ZP/RV complex map (2 complexes × 0x0d bytes:
+            // phys_complex + 4 × { phys_core, thread0_en, thread1_en }).
+            // Raven/Picasso have a single 4-core CCX; Summit/Pinnacle split symmetrically
+            // across 2 CCXs (e.g. 6 cores -> 3+3, 4 cores -> 2+2).
+            let per_ccx = match cpu {
+                Am4Cpu::Raven | Am4Cpu::Picasso => [core_count, 0],
+                _ => two_ccx_counts(core_count),
+            };
+            let mut map = Vec::with_capacity(2 * 0x0d);
+            for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
+                if ccx_cores > 0 {
+                    map.push(ccx as u8);
+                    for c in 0..4u8 {
+                        if usize::from(c) < ccx_cores {
+                            map.extend_from_slice(&[c, 1, 0]);
+                        } else {
+                            map.extend_from_slice(&[0xff, 0, 0]);
+                        }
+                    }
+                } else {
+                    map.extend_from_slice(&[0xff; 0x0d]);
+                }
+            }
+            push_entry(&mut out, GROUP_CCX, 1, 0, &map);
+        }
+        Am4Cpu::Matisse | Am4Cpu::Vermeer | Am4Cpu::Renoir | Am4Cpu::Cezanne => {
+            // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 core slots = 0x198 bytes).
+            // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
+            // Zen 2 (Matisse/Renoir) splits symmetrically across 2 CCXs (up to 4 cores/CCX);
+            // Zen 3 (Vermeer/Cezanne) places all cores in CCX 0 (up to 8 cores/CCX).
+            const SLOTS_PER_CCX: usize = 8;
+            let per_ccx = match cpu {
+                Am4Cpu::Matisse | Am4Cpu::Renoir => two_ccx_counts(core_count),
+                Am4Cpu::Vermeer | Am4Cpu::Cezanne => [core_count, 0],
+                _ => unreachable!(),
+            };
+            let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + SLOTS_PER_CCX * 3)));
+            for ccd in 0..8u8 {
+                let on = ccd == 0;
+                map.push(if on { 0 } else { 0xff });
+                for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
+                    let ccx_on = on && ccx_cores > 0;
+                    map.push(if ccx_on { ccx as u8 } else { 0xff });
+                    for slot in 0..SLOTS_PER_CCX {
+                        if ccx_on && slot < ccx_cores {
+                            map.extend_from_slice(&[slot as u8, 1, 0]);
+                        } else {
+                            map.extend_from_slice(&[0xff, 0, 0]);
+                        }
+                    }
+                }
+            }
+            push_entry(&mut out, GROUP_CCX, 3, 0, &map);
+            push_entry(
+                &mut out,
+                GROUP_FABRIC,
+                TYPE_SYS_NPS_INFO,
+                0,
+                &[1, 1, 1, 0, 0, 0, 0, 0],
+            );
+        }
+    }
+
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x0f, 0, 0x138);
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x10, 0, 0x400);
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x11, 0, 0x884);
+    push_zero_entry(&mut out, GROUP_MEMORY, 0x12, 0, 0x100);
+    push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
+    push_zero_entry(&mut out, GROUP_GENERAL, 3, 0, 0x100);
+    push_zero_entry(&mut out, GROUP_GENERAL, 6, 0, 0x100);
+    push_zero_entry(&mut out, GROUP_SMBIOS, 8, 0, 0x200);
+
+    let total_size = out.len() as u32;
+    out[8..12].copy_from_slice(&total_size.to_le_bytes());
+    out
+}
+
 fn push_entry(out: &mut Vec<u8>, group: u32, kind: u32, instance: u32, data: &[u8]) {
     let total_size = (APOB_ENTRY_HEADER_SIZE + data.len()) as u32;
     out.extend_from_slice(&group.to_le_bytes());

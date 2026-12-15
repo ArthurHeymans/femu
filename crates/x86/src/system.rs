@@ -626,6 +626,7 @@ impl Cpu {
     /// SMBASE + 10000h and starts the handler at SMBASE + 8000h in a flat
     /// 16-bit environment. A halted processor is woken for the duration.
     pub fn enter_smm(&mut self, env: &mut impl Env) {
+        self.flush_tlb();
         let base = self.smbase;
         match self.smm_format {
             crate::SmmFormat::Amd64 => {
@@ -812,6 +813,7 @@ impl Cpu {
                 self.efer &= !crate::cpu::EFER_LMA;
             }
             self.smm = false;
+            self.flush_tlb();
             env.cr0_written(self.cr0);
             return Ok(());
         }
@@ -871,6 +873,7 @@ impl Cpu {
         };
         self.halted = env.mem_read(base + save::AUTO_HALT_RESTART, Width::B2) & 1 != 0;
         self.smm = false;
+        self.flush_tlb();
         env.cr0_written(self.cr0);
         Ok(())
     }

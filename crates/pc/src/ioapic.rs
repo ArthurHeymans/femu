@@ -165,6 +165,19 @@ impl IoApic {
         active.then_some(vec)
     }
 
+    /// Returns whether an IOAPIC redirection entry `entry` targets `apic_id`.
+    /// Supports physical destination mode (including broadcast `0xff`) and flat
+    /// logical destination mode (assuming flat logical ID `1 << (apic_id & 7)`).
+    pub fn rte_matches_apic(entry: u64, apic_id: u32) -> bool {
+        let dest = ((entry >> 56) & 0xff) as u32;
+        let logical = (entry & (1 << 11)) != 0;
+        if logical {
+            (dest & (1u32 << (apic_id & 7))) != 0
+        } else {
+            dest == apic_id || dest == 0xff
+        }
+    }
+
     /// Highest-priority pending vector on this I/O APIC, if any.
     pub fn highest_pending_vector(&self) -> Option<u8> {
         self.highest_pending_vector_with(|entry| Some((entry & 0xff) as u8))

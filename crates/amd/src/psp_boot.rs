@@ -56,6 +56,68 @@ impl Sp3Gen {
     }
 }
 
+/// AMD AM4 desktop CPU family / stepping variant supported on 400-series boards
+/// (e.g. ASRock B450 Pro4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Am4Cpu {
+    /// Ryzen 1000 "Summit Ridge" (ZP-B1, Family 17h Model 01h, SMU V9, DF2, Taishan FCH).
+    Summit,
+    /// Ryzen 2000 "Pinnacle Ridge" (PiR-B2, Family 17h Model 08h, SMU V9, DF2, Taishan FCH).
+    Pinnacle,
+    /// Ryzen 2000G "Raven Ridge" (RV1, Family 17h Model 11h, SMU V10, DF2, Sandstone FCH).
+    Raven,
+    /// Ryzen 3000G "Picasso" (PCO-B1, Family 17h Model 18h, SMU V10, DF2, Sandstone FCH).
+    Picasso,
+    /// Ryzen 3000 "Matisse" (MTS, Family 17h Model 71h, SMU V11, DF3, Huashan FCH).
+    Matisse,
+    /// Ryzen 4000G "Renoir" (RN, Family 17h Model 60h, SMU V12, DF3, Shasta FCH).
+    Renoir,
+    /// Ryzen 5000 "Vermeer" (VMR, Family 19h Model 21h, SMU V11, DF3, Huashan FCH).
+    Vermeer,
+    /// Ryzen 5000G "Cezanne" (CZN, Family 19h Model 50h, SMU V12, DF3, Shasta FCH).
+    Cezanne,
+}
+
+impl Am4Cpu {
+    /// Maximum physical core count for this AM4 silicon (4 for Raven/Picasso single-CCX APUs,
+    /// 8 for all other AM4 families modeled here).
+    pub const fn max_cores(self) -> usize {
+        match self {
+            Self::Raven | Self::Picasso => 4,
+            Self::Summit
+            | Self::Pinnacle
+            | Self::Matisse
+            | Self::Renoir
+            | Self::Vermeer
+            | Self::Cezanne => 8,
+        }
+    }
+
+    /// EFS offset of the BIOS directory pointer for this AM4 family:
+    /// `bios0` (`+0x18`) ZP, `bios1` (`+0x1c`) RV/PCO, `bios2` (`+0x20`) MTS/VMR,
+    /// `bios3` (`+0x28` -> `2BHD`) RN/CZN.
+    pub const fn efs_bios_dir_off(self) -> usize {
+        match self {
+            Self::Summit | Self::Pinnacle => 0x18,
+            Self::Raven | Self::Picasso => 0x1c,
+            Self::Matisse | Self::Vermeer => 0x20,
+            Self::Renoir | Self::Cezanne => 0x28,
+        }
+    }
+
+    /// PSP silicon ID used in `2PSP`/`2BHD` combo directory entries.
+    pub const fn psp_chip_id(self) -> u32 {
+        match self {
+            Self::Summit | Self::Pinnacle => 0xbc09_0000,
+            Self::Raven => 0xbc0a_0000,
+            Self::Picasso => 0xbc0a_0100,
+            Self::Matisse | Self::Vermeer => 0xbc0b_0500,
+            Self::Renoir => 0xbc0c_0000,
+            Self::Cezanne => 0xbc0c_0140,
+        }
+    }
+}
+
 const PSP_ENTRY_RECOVERY_A: u8 = 0x48;
 const PSP_ENTRY_BIOS_TABLE: u8 = 0x49;
 const PSP_ENTRY_RECOVERY_B: u8 = 0x4a;
@@ -674,6 +736,47 @@ pub fn load_sp3_boot_image(flash: &[u8], generation: Sp3Gen) -> Result<PspBootIm
     }
 
     load_from_bios_dir(window, bios_dir_off, boot_slot, rom_page, base + efs_rel)
+}
+
+/// Parses an AMD AM4 multi-family flash image (such as ASRock B450 Pro4),
+/// selecting the EFS BIOS directory slot (`bios0`..`bios3`) and resolving any
+/// `2BHD` combo directory by [`Am4Cpu::psp_chip_id`].
+pub fn load_am4_boot_image(flash: &[u8], cpu: Am4Cpu) -> Result<PspBootImage, BootError> {
+    let efs_off = find_efs(flash)?;
+    let raw_bios_ptr = read_u32(flash, efs_off + cpu.efs_bios_dir_off())?;
+    if raw_bios_ptr == 0 || raw_bios_ptr == u32::MAX {
+        return Err(BootError(format!(
+            "AM4 EFS at {efs_off:#x} has no BIOS directory pointer at +{:#x} for {cpu:?}",
+            cpu.efs_bios_dir_off()
+        )));
+    }
+    let mut bios_dir_off = resolve_addr(u64::from(raw_bios_ptr), efs_off, flash.len())?;
+
+    // Resolve `2BHD` combo BIOS directory (used by Renoir/Cezanne at EFS+0x28).
+    if flash.get(bios_dir_off..bios_dir_off + 4) == Some(COMBO_BHD_COOKIE.as_slice()) {
+        let count = read_u32(flash, bios_dir_off + 8)? as usize;
+        let want_id = cpu.psp_chip_id();
+        let mut matched = None;
+        for i in 0..count {
+            let eoff = bios_dir_off + 32 + i * 16;
+            if eoff + 16 > flash.len() {
+                break;
+            }
+            let psp_id = read_u32(flash, eoff + 4)?;
+            let dir_ptr = read_u64(flash, eoff + 8)?;
+            if psp_id == want_id {
+                matched = Some(resolve_addr(dir_ptr, bios_dir_off, flash.len())?);
+                break;
+            }
+        }
+        bios_dir_off = matched.ok_or_else(|| {
+            BootError(format!(
+                "2BHD combo directory at {bios_dir_off:#x} has no entry for {cpu:?} ({want_id:#010x})"
+            ))
+        })?;
+    }
+
+    load_from_bios_dir(flash, bios_dir_off, PspBootSlot::Single, 0, efs_off)
 }
 
 fn load_from_bios_dir(

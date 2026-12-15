@@ -11,6 +11,7 @@ use femu_bus::{AddressMap, Clock, Device, DmaBus, DmaContext, Hit, Latch, Line, 
 use femu_net::IntelGbE;
 use femu_nvme::Nvme;
 use femu_pc::cmos::Cmos;
+use femu_pc::hpet::Hpet;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
@@ -21,13 +22,13 @@ use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
-    DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
-    SmnNode, SocketCount, SocketTopology, decode_ecam,
+    CoreCount, DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
+    ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
-use crate::fch::{AcpiPmTimer, Cf9Reset, FchUarts, PciIntr};
+use crate::fch::{AcpiPmTimer, Cf9Reset, FchPmioPort, FchUarts, PciIntr};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::AmdIommu;
-use crate::phoenix::{CoreCount, DEFAULT_MMCONF_BASE, DEFAULT_TOM, Hpet};
+use crate::phoenix::{DEFAULT_MMCONF_BASE, DEFAULT_TOM};
 use crate::psp_boot::{PspBootImage, Sp3Gen};
 
 /// EPYC 7502P (Rome / SSP, Family 17h Model 31h Stepping 0).
@@ -983,312 +984,6 @@ impl Df3Indirect {
     }
 }
 
-/// Minimal ASPEED AST2500 Super I/O (`0x2e`/`0x2f`) supporting unlock (`0xa5, 0xa5`),
-/// LDN selection (`0x07`), SUART1 (LDN 2), iLPC2AHB (LDN `0x0d`), and Mailbox (LDN `0x0e`).
-pub struct Ast2500Sio {
-    unlocked: bool,
-    unlock_stage: u8,
-    index: u8,
-    ldn: u8,
-    regs: BTreeMap<(u8, u8), u8>,
-}
-
-impl Default for Ast2500Sio {
-    fn default() -> Self {
-        let mut regs = BTreeMap::new();
-        // Global chip ID (AST2500)
-        regs.insert((0, 0x20), 0x25);
-        regs.insert((0, 0x21), 0x00);
-        // LDN 2 (SUART1): active, base 0x3f8, IRQ 4
-        regs.insert((2, 0x30), 0x01);
-        regs.insert((2, 0x60), 0x03);
-        regs.insert((2, 0x61), 0xf8);
-        regs.insert((2, 0x70), 0x04);
-        Self {
-            unlocked: false,
-            unlock_stage: 0,
-            index: 0,
-            ldn: 0,
-            regs,
-        }
-    }
-}
-
-impl Device for Ast2500Sio {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        if offset == 0 {
-            return u64::from(self.index);
-        }
-        if !self.unlocked {
-            return 0xff;
-        }
-        if self.index == 0x07 {
-            return u64::from(self.ldn);
-        }
-        let ldn = if self.index < 0x30 { 0 } else { self.ldn };
-        u64::from(self.regs.get(&(ldn, self.index)).copied().unwrap_or(0))
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let b = value as u8;
-        if offset == 0 {
-            if b == 0xa5 {
-                self.unlock_stage += 1;
-                if self.unlock_stage >= 2 {
-                    self.unlocked = true;
-                }
-            } else if b == 0xaa {
-                self.unlocked = false;
-                self.unlock_stage = 0;
-            } else {
-                self.unlock_stage = 0;
-                self.index = b;
-            }
-            return;
-        }
-        if !self.unlocked {
-            return;
-        }
-        if self.index == 0x07 {
-            self.ldn = b;
-        } else {
-            let ldn = if self.index < 0x30 { 0 } else { self.ldn };
-            self.regs.insert((ldn, self.index), b);
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        if offset == 0 {
-            Some("ast2500_sio_idx".into())
-        } else {
-            Some(format!(
-                "ast2500_sio[ldn={:#x},reg={:#04x}]",
-                self.ldn, self.index
-            ))
-        }
-    }
-}
-
-/// Minimal IPMI KCS BMC channel (`data` at +0, `cmd/status` at +`spacing`).
-///
-/// Implements the IPMI 2.0 KCS state machine (IDLE -> WRITE -> READ -> IDLE)
-/// and answers standard BMC identification + Tyan OEM M.2 queries so neither
-/// vendor AGESA/AMI nor fstart hangs waiting for a BMC.
-pub struct IpmiKcs {
-    spacing: u64,
-    state: u8, // 0=IDLE, 1=READ, 2=WRITE, 3=ERROR
-    obf: bool,
-    out_byte: u8,
-    rx_buf: Vec<u8>,
-    tx_buf: Vec<u8>,
-    tx_idx: usize,
-    trace_events: Vec<String>,
-}
-
-impl IpmiKcs {
-    pub fn new(spacing: u64) -> Self {
-        Self {
-            spacing,
-            state: 0,
-            obf: false,
-            out_byte: 0,
-            rx_buf: Vec::new(),
-            tx_buf: Vec::new(),
-            tx_idx: 0,
-            trace_events: Vec::new(),
-        }
-    }
-
-    pub fn take_trace_events(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.trace_events)
-    }
-
-    fn status(&self) -> u8 {
-        (self.state << 6) | if self.obf { 0x01 } else { 0x00 }
-    }
-
-    fn build_response(&mut self) {
-        if self.rx_buf.len() < 2 {
-            self.tx_buf = vec![0x00, 0x00, 0xc7];
-            return;
-        }
-        let netfn_lun = self.rx_buf[0];
-        let netfn = netfn_lun >> 2;
-        let lun = netfn_lun & 3;
-        let cmd = self.rx_buf[1];
-        let data = &self.rx_buf[2..];
-        let resp_netfn = ((netfn | 1) << 2) | lun;
-
-        self.trace_events.push(format!(
-            "IPMI KCS netfn={netfn:#04x} cmd={cmd:#04x} data={:02x?}",
-            &data[..data.len().min(8)]
-        ));
-
-        self.tx_buf.clear();
-        self.tx_buf.push(resp_netfn);
-        self.tx_buf.push(cmd);
-        match (netfn, cmd) {
-            // App: Get Device ID
-            (0x06, 0x01) => {
-                self.tx_buf.extend_from_slice(&[
-                    0x00, // Completion Code: OK
-                    0x20, // Device ID
-                    0x01, // Device Revision
-                    0x02, // FW Rev 1 (major)
-                    0x00, // FW Rev 2 (minor)
-                    0x02, // IPMI v2.0
-                    0xbf, // Additional Device Support
-                    0xfd, 0x19, 0x00, // Manufacturer ID (Tyan 0x0019FD)
-                    0x30, 0x80, // Product ID (S8030)
-                ]);
-            }
-            // App: Get Self Test Results -> 0x55 0x00 (No error)
-            (0x06, 0x04) => {
-                self.tx_buf.extend_from_slice(&[0x00, 0x55, 0x00]);
-            }
-            // Tyan OEM NetFn 0x2e (M.2 Gen3 query etc.)
-            (0x2e, _) => {
-                self.tx_buf
-                    .extend_from_slice(&[0x00, 0xfd, 0x19, 0x00, 0x00]);
-            }
-            _ => self.tx_buf.push(0xc1), // Invalid command
-        }
-    }
-}
-
-impl Device for IpmiKcs {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        if offset == self.spacing {
-            u64::from(self.status())
-        } else {
-            self.obf = false;
-            u64::from(self.out_byte)
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let b = value as u8;
-        if offset == self.spacing {
-            // Command port
-            match b {
-                0x61 => {
-                    // WRITE_START
-                    self.rx_buf.clear();
-                    self.state = 2; // WRITE
-                    self.obf = false;
-                }
-                0x62 => {
-                    // WRITE_END: next data write is the final byte
-                    self.state = 2; // WRITE (will transition to READ on next data write)
-                    // Mark with a sentinel by setting obf=false; handled via high bit?
-                    // Use state=3? No, keep a simple approach: if rx_buf non-empty, next data write finishes.
-                    // Actually, track WRITE_END cleanly by pushing a marker or adding a bool.
-                    // Wait: let's just handle WRITE_END by transitioning immediately if we store a flag!
-                    // For simplicity in KCS: WRITE_END (0x62) is followed by 1 last data byte.
-                    self.tx_idx = usize::MAX; // sentinel: next data write is last byte
-                    self.obf = false;
-                }
-                0x60 => {
-                    // GET_STATUS / ABORT
-                    self.state = 0; // IDLE
-                    self.obf = true;
-                    self.out_byte = 0x00;
-                }
-                _ => {}
-            }
-        } else {
-            // Data port
-            match self.state {
-                2 => {
-                    self.rx_buf.push(b);
-                    if self.tx_idx == usize::MAX {
-                        self.tx_idx = 0;
-                        self.build_response();
-                        self.state = 1; // READ
-                        if let Some(&first) = self.tx_buf.first() {
-                            self.out_byte = first;
-                            self.tx_idx = 1;
-                            self.obf = true;
-                        } else {
-                            self.state = 0;
-                            self.out_byte = 0;
-                            self.obf = true;
-                        }
-                    } else {
-                        self.obf = false;
-                    }
-                }
-                // READ_NEXT (0x68)
-                1 if b == 0x68 => {
-                    if self.tx_idx < self.tx_buf.len() {
-                        self.out_byte = self.tx_buf[self.tx_idx];
-                        self.tx_idx += 1;
-                        self.obf = true;
-                    } else {
-                        self.state = 0; // IDLE
-                        self.out_byte = 0x00; // dummy byte
-                        self.obf = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        if offset == self.spacing {
-            Some("ipmi_kcs_status".into())
-        } else {
-            Some("ipmi_kcs_data".into())
-        }
-    }
-}
-
-/// FCH PMIO index/data (`0xcd6`/`0xcd7`) backed by ACPI MMIO PM block (`0xfed8_0300`).
-struct FchPmio {
-    index: u8,
-    regs: [u8; 0x100],
-}
-
-impl Default for FchPmio {
-    fn default() -> Self {
-        let mut regs = [0u8; 0x100];
-        regs[0x04] = 0x02; // AcpiMmioDecodeEn
-        regs[0x60] = 0x00;
-        regs[0x61] = 0x08; // PM1a_EVT_BLK = 0x800
-        regs[0x62] = 0x04;
-        regs[0x63] = 0x08; // PM1a_CNT_BLK = 0x804
-        regs[0x64] = 0x08;
-        regs[0x65] = 0x08; // PM_TMR_BLK = 0x808
-        regs[0x6a] = 0xb2; // SMI_CMD = 0xb2
-        Self { index: 0, regs }
-    }
-}
-
-impl Device for FchPmio {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            _ => u64::from(self.regs[usize::from(self.index)]),
-        }
-    }
-
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            _ => self.regs[usize::from(self.index)] = value as u8,
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        if offset == 0 {
-            Some("fch_pmio_idx".into())
-        } else {
-            Some(format!("fch_pmio[{:#04x}]", self.index))
-        }
-    }
-}
-
 /// FCH ACPI MMIO (`0xfed8_0000`, 8 KiB) with SMI status/control and PM registers.
 struct FchAcpiMmio {
     bytes: [u8; 0x2000],
@@ -1495,12 +1190,9 @@ pub struct Sp3 {
     pub com1: Uart,
     pub uarts: FchUarts,
     pub gpio: AmdGpio,
-    pub sio: Ast2500Sio,
-    pub kcs3: IpmiKcs,
-    pub kcs2: IpmiKcs,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio: FchPmio,
+    pmio: FchPmioPort,
     abcfg: Latch<8>,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
@@ -1511,6 +1203,7 @@ pub struct Sp3 {
     fch_mmio: FchAcpiMmio,
     pub mmio: AddressMap,
     pub io: AddressMap,
+    pub extra_events: Rc<RefCell<Vec<String>>>,
     nvme_bridge: Bdf,
     pub nvme: Option<Nvme>,
     nic_bridge: Bdf,
@@ -1723,12 +1416,9 @@ impl Sp3 {
             com1,
             uarts,
             gpio: AmdGpio::new(256),
-            sio: Ast2500Sio::default(),
-            kcs3: IpmiKcs::new(1),
-            kcs2: IpmiKcs::new(4),
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
-            pmio: FchPmio::default(),
+            pmio: FchPmioPort::with_sp3_defaults(),
             abcfg: Latch::default(),
             pm1: Latch::default(),
             pm_tmr: AcpiPmTimer::legacy(clock.clone()),
@@ -1739,6 +1429,7 @@ impl Sp3 {
             fch_mmio: FchAcpiMmio::new(clock),
             mmio: AddressMap::new(),
             io: AddressMap::new(),
+            extra_events: Rc::new(RefCell::new(Vec::new())),
             nvme_bridge: config.nvme_bridge,
             nvme: None,
             nic_bridge: config.nic_bridge,
@@ -2088,11 +1779,6 @@ impl Chipset for Sp3 {
                 u64::from(port - 0xa0),
                 "pic1",
             )),
-            0x2e..=0x2f => Some(Hit::new(
-                &mut self.sio,
-                u64::from(port - 0x2e),
-                "ast2500_sio",
-            )),
             0x40..=0x43 => Some(Hit::new(&mut self.pit, u64::from(port - 0x40), "pit")),
             0x61 => Some(Hit::new(&mut self.port61, 0, "port61")),
             0x70..=0x73 => Some(Hit::new(&mut self.cmos, u64::from(port - 0x70), "cmos")),
@@ -2107,16 +1793,6 @@ impl Chipset for Sp3 {
                 &mut self.pci_intr,
                 u64::from(port - 0xc00),
                 "pci_intr",
-            )),
-            0xca2..=0xca3 => Some(Hit::new(
-                &mut self.kcs3,
-                u64::from(port - 0xca2),
-                "ipmi_kcs3",
-            )),
-            0xca8 | 0xcac => Some(Hit::new(
-                &mut self.kcs2,
-                u64::from(port - 0xca8),
-                "ipmi_kcs2",
             )),
             0xcd6..=0xcd7 => Some(Hit::new(
                 &mut self.pmio,
@@ -2243,8 +1919,7 @@ impl Chipset for Sp3 {
         }
         events.extend(self.spi.take_trace_events());
         events.append(&mut self.post.trace_events);
-        events.extend(self.kcs3.take_trace_events());
-        events.extend(self.kcs2.take_trace_events());
+        events.extend(self.extra_events.borrow_mut().drain(..));
         events
     }
 
