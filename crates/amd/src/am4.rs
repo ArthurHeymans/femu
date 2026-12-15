@@ -1042,7 +1042,7 @@ impl Device for Am4FchMmio {
         // AOAC (`0x1e40..0x1e80`): device power status registers (odd bytes = status).
         // Report powered on (0x03 = IsSwPwrOn | IsSwRstB) so FCH AOAC polling completes.
         let mut out = 0u64;
-        for i in 0..u64::from(width.bytes()) {
+        for i in 0..width.bytes() {
             let off = offset + i;
             let byte = if let Some(&v) = self.regs.get(&off) {
                 v
@@ -1057,7 +1057,7 @@ impl Device for Am4FchMmio {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        for i in 0..u64::from(width.bytes()) {
+        for i in 0..width.bytes() {
             let off = offset + i;
             let byte = ((value >> (i * 8)) & 0xff) as u8;
             // FCH SMI EventStatus (0x200), SmiSciStatus (0x210), and PMxC0 S5_RESET_STATUS (0x3c0) are W1C.
@@ -1879,13 +1879,13 @@ impl Chipset for Am4 {
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
-        let mut events: Vec<String> = self.smn.borrow_mut().pending_events.drain(..).collect();
+        let mut events = std::mem::take(&mut self.smn.borrow_mut().pending_events);
         events.extend(self.spi.take_trace_events());
         events
     }
 
     fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
-        out.extend(self.smn.borrow_mut().pending_aps.drain(..));
+        out.append(&mut self.smn.borrow_mut().pending_aps);
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -1949,5 +1949,64 @@ impl Chipset for Am4 {
             self.mmconf_len = 1u64 << (20 + bus_bits);
             self.mmconf_base = value & !(self.mmconf_len - 1) & 0x0000_ffff_fff0_0000;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apob::build_am4_apob;
+
+    #[test]
+    fn all_am4_cpus_cpuid_and_apob_are_consistent() {
+        let cpus = [
+            Am4Cpu::Summit,
+            Am4Cpu::Pinnacle,
+            Am4Cpu::Raven,
+            Am4Cpu::Picasso,
+            Am4Cpu::Matisse,
+            Am4Cpu::Renoir,
+            Am4Cpu::Vermeer,
+            Am4Cpu::Cezanne,
+        ];
+        for cpu in cpus {
+            let topo = CpuTopology::flat(0, 1);
+            let leaf1 = cpuid_am4(cpu, 0x1, 0, topo);
+            let leaf7 = cpuid_am4(cpu, 0x7, 0, topo);
+            let leafd0 = cpuid_am4(cpu, 0xd, 0, topo);
+            let ext1 = cpuid_am4(cpu, 0x8000_0001, 0, topo);
+            let ext6 = cpuid_am4(cpu, 0x8000_0006, 0, topo);
+
+            // Socket AM4 PkgType == 2 in CPUID 0x8000_0001 EBX[31:28].
+            assert_eq!(ext1[1] >> 28, 2, "{cpu:?}");
+            // No unemulated AVX/FMA/PCLMULQDQ/F16C/AVX2; XSAVE matches 576 B (x87+SSE).
+            assert_eq!(leaf1[2] & ((1 << 1) | (1 << 12) | (1 << 28) | (1 << 29)), 0);
+            assert_eq!(leaf7[1] & (1 << 5), 0);
+            assert_eq!(leafd0[0], 0x3);
+            assert_eq!(leafd0[1], 0x240);
+            // Zen1-compatible L3 associativity encoding (0x8 = 16-way).
+            assert_eq!((ext6[3] >> 12) & 0xf, 0x8);
+
+            // APOB starts with "APOB" and has a populated Group 1 / Type 2 channel row.
+            let apob = build_am4_apob(cpu, 0x8000_0000, &[], 1);
+            assert_eq!(&apob[0..4], b"APOB");
+            assert!(apob.len() > 0x200);
+        }
+    }
+
+    #[test]
+    fn fch_smi_event_status_is_w1c_and_port61_toggles_refresh() {
+        let mut fch = Am4FchMmio::new();
+        fch.write(0x200, Width::B4, 0xffff_ffff);
+        fch.write(0x210, Width::B4, 0xffff_ffff);
+        assert_eq!(fch.read(0x200, Width::B4), 0);
+        assert_eq!(fch.read(0x210, Width::B4), 0);
+
+        let clock = Clock::new();
+        let mut p61 = Port61::new(clock.clone());
+        let first = p61.read(0, Width::B1) & 0x10;
+        clock.advance(16_000);
+        let second = p61.read(0, Width::B1) & 0x10;
+        assert_ne!(first, second);
     }
 }
