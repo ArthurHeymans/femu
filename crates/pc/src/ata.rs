@@ -69,68 +69,14 @@ impl AtaDrive {
     }
 
     /// Builds the 512-byte IDENTIFY DEVICE (0xEC) response block.
-    fn identify_block(&self) -> [u8; SECTOR_SIZE] {
-        let mut buf = [0u8; SECTOR_SIZE];
-        let put = |buf: &mut [u8; SECTOR_SIZE], word: usize, val: u16| {
-            let [lo, hi] = val.to_le_bytes();
-            buf[word * 2] = lo;
-            buf[word * 2 + 1] = hi;
-        };
-        let put_str = |buf: &mut [u8; SECTOR_SIZE], start_word: usize, words: usize, text: &str| {
-            let bytes = text.as_bytes();
-            for i in 0..words {
-                let hi = bytes.get(i * 2).copied().unwrap_or(b' ');
-                let lo = bytes.get(i * 2 + 1).copied().unwrap_or(b' ');
-                put(buf, start_word + i, u16::from_be_bytes([hi, lo]));
-            }
-        };
-
-        let sectors = self.sectors();
-        let lba28 = sectors.min(0x0fff_ffff) as u32;
-
-        put(&mut buf, 0, 0x0040); // fixed non-removable ATA disk
-        put(&mut buf, 1, self.cylinders());
-        put(&mut buf, 3, self.heads);
-        put(&mut buf, 6, self.sectors_per_track);
-        put_str(&mut buf, 10, 10, "FEMU0000000000000001"); // serial
-        put_str(&mut buf, 23, 4, "1.0"); // firmware revision
-        put_str(&mut buf, 27, 20, &self.model);
-        put(&mut buf, 47, 0x8001); // max 1 sector per DRQ in multiple mode
-        put(&mut buf, 48, 0x0001); // 32-bit I/O supported
-        put(&mut buf, 49, 0x0a00); // IORDY and LBA supported (PIO only; no DMA)
-        put(&mut buf, 51, 0x0200); // PIO data transfer cycle timing mode 2
-        put(&mut buf, 53, 0x0003); // words 54-58 and 64-70 valid (no UDMA word 88)
-        put(&mut buf, 54, self.cylinders());
-        put(&mut buf, 55, self.heads);
-        put(&mut buf, 56, self.sectors_per_track);
-        let chs_cap = (u32::from(self.cylinders())
-            * u32::from(self.heads)
-            * u32::from(self.sectors_per_track))
-        .min(lba28);
-        put(&mut buf, 57, chs_cap as u16);
-        put(&mut buf, 58, (chs_cap >> 16) as u16);
-        put(&mut buf, 59, 0x0101); // multiple sector setting valid, 1 sector
-        put(&mut buf, 60, lba28 as u16);
-        put(&mut buf, 61, (lba28 >> 16) as u16);
-        put(&mut buf, 64, 0x0003); // PIO modes 3 & 4
-        put(&mut buf, 67, 120); // min PIO cycle time without IORDY (ns)
-        put(&mut buf, 68, 120); // min PIO cycle time with IORDY (ns)
-        put(&mut buf, 80, 0x007e); // ATA-1 through ATA-6
-        put(&mut buf, 82, 0x0000);
-        put(&mut buf, 83, 0x4400); // LBA48 supported (bit 10) + bit 14 required
-        put(&mut buf, 84, 0x4000);
-        put(&mut buf, 86, 0x0400); // LBA48 enabled
-        put(&mut buf, 87, 0x4000);
-        put(&mut buf, 100, sectors as u16);
-        put(&mut buf, 101, (sectors >> 16) as u16);
-        put(&mut buf, 102, (sectors >> 32) as u16);
-        put(&mut buf, 103, (sectors >> 48) as u16);
-
-        // Word 255: signature 0xA5 in low byte, checksum in high byte so sum == 0.
-        buf[510] = 0xa5;
-        let sum = buf[..511].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-        buf[511] = sum.wrapping_neg();
-        buf
+    fn identify_block(&self) -> Vec<u8> {
+        femu_storage::ata::ide(
+            &self.model,
+            self.sectors(),
+            self.cylinders(),
+            self.heads,
+            self.sectors_per_track,
+        )
     }
 
     fn read_sector(&self, lba: u64) -> Option<&[u8]> {
@@ -350,7 +296,7 @@ impl AtaChannel {
             // IDENTIFY DEVICE
             0xec => {
                 let id = self.selected().expect("checked").identify_block();
-                self.transfer = Transfer::Read(id.into_iter().collect());
+                self.transfer = Transfer::Read(id.into());
                 self.error = 0;
                 self.status = ST_DRDY | ST_DSC | ST_DRQ;
                 self.raise_irq();

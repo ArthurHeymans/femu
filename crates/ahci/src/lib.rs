@@ -6,6 +6,7 @@
 pub mod controller;
 pub mod device;
 pub mod violation;
+mod wire;
 
 pub use controller::{AHCI_MMIO_LEN, AhciConfig, AhciController};
 pub use device::{AhciDevice, AtapiDrive, DriveFaults, LinkProfile, SataDisk};
@@ -285,6 +286,15 @@ mod tests {
         ctrl.process(&mut ram);
         assert_eq!(ctrl.read(0x138, Width::B4), 0);
         assert_eq!(ram.read(0x2020, Width::B1), 0x5f);
+        assert_eq!(ram.read(0x2030, Width::B2), 512); // PIO transfer count
+        // Read as firmware does, independently of the emulator's IDENTIFY layout.
+        assert_eq!(
+            ram.read(0x4000 + 27 * 2, Width::B2),
+            u64::from(u16::from_be_bytes(*b"TE"))
+        );
+        assert_eq!(ram.read(0x4000 + 83 * 2, Width::B2), 0x7400); // LBA48 and both flush commands
+        assert_eq!(ram.read(0x4000 + 86 * 2, Width::B2), 0x3400);
+        assert_eq!(ram.read(0x4000 + 100 * 2, Width::B8), 8);
         assert_ne!(ctrl.read(0x110, Width::B4) & (1 << 1), 0);
         assert!(irq.level());
         assert!(ctrl.take_violations().is_empty());

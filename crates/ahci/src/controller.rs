@@ -11,11 +11,16 @@ use femu_pci::{
     PcieFunction, QuiesceIssue,
 };
 
+use zerocopy::{FromZeros, IntoBytes};
+
 use crate::device::{
     ATA_CMD_IDENTIFY_PACKET, ATA_CMD_PACKET, ATA_STS_BSY, ATA_STS_DRDY, ATA_STS_DRQ, ATA_STS_ERR,
     AhciDevice, CommandOutcome, LinkProfile, TransferKind,
 };
 use crate::violation::AhciViolation;
+use crate::wire::{
+    CommandHeader, HeaderFlags, PhysicalRegion, PioSetup, RegionFlags, RegisterD2h, RegisterH2d,
+};
 
 /// AHCI ABAR (BAR5) MMIO window size (8 KiB: covers HBA regs + up to 32 ports).
 pub const AHCI_MMIO_LEN: u64 = 0x2000;
@@ -936,24 +941,22 @@ impl AhciController {
             return;
         }
 
-        let hdr_addr = clb + u64::from(slot) * 32;
-        let mut hdr = [0u8; 32];
+        let hdr_addr = clb + u64::from(slot) * size_of::<CommandHeader>() as u64;
+        let mut hdr = CommandHeader::new_zeroed();
         if !self
             .dma
-            .read_bytes(ram, "ahci.cmd_hdr", hdr_addr, 32, &mut hdr)
+            .read_bytes(ram, "ahci.cmd_hdr", hdr_addr, 32, hdr.as_mut_bytes())
         {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
         }
-        let dw0 = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let ctba_lo = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-        let ctba_hi = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-        let ctba = u64::from(ctba_lo) | if s64a { u64::from(ctba_hi) << 32 } else { 0 };
-
-        let cfl = dw0 & 0x1f;
-        let atapi_flag = (dw0 & (1 << 5)) != 0;
-        let is_write = (dw0 & (1 << 6)) != 0;
-        let prdtl = (dw0 >> 16) as u16;
+        let address_mask = if s64a { u64::MAX } else { u64::from(u32::MAX) };
+        let ctba = hdr.table_address.get() & address_mask;
+        let flags = hdr.flags.get();
+        let cfl = HeaderFlags::CFL.read(flags);
+        let atapi_flag = HeaderFlags::ATAPI.is_set(flags);
+        let is_write = HeaderFlags::WRITE.is_set(flags);
+        let prdtl = hdr.prdt_length.get();
 
         if !(5..=16).contains(&cfl) {
             self.violations
@@ -967,8 +970,11 @@ impl AhciController {
             return;
         }
 
-        let mut cfis = [0u8; 20];
-        if !self.dma.read_bytes(ram, "ahci.cfis", ctba, 128, &mut cfis) {
+        let mut cfis = RegisterH2d::new_zeroed();
+        if !self
+            .dma
+            .read_bytes(ram, "ahci.cfis", ctba, 128, cfis.as_mut_bytes())
+        {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
         }
@@ -981,7 +987,7 @@ impl AhciController {
             return;
         }
 
-        if cfis[0] != 0x27 {
+        if cfis.kind != 0x27 {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::InvalidCommand {
@@ -994,9 +1000,9 @@ impl AhciController {
         }
 
         // AHCI 1.3.1 §10.4.1 Software Reset: H2D Register FIS with C=0.
-        if (cfis[1] & 0x80) == 0 {
-            let srst = (cfis[15] & 0x04) != 0;
-            let clear_bsy = (dw0 & (1 << 10)) != 0;
+        if (cfis.flags & 0x80) == 0 {
+            let srst = (cfis.control & 0x04) != 0;
+            let clear_bsy = HeaderFlags::CLEAR_BUSY.is_set(flags);
             let p = &mut self.ports[port_idx];
             if srst {
                 p.soft_reset = SoftReset::Asserted;
@@ -1014,17 +1020,14 @@ impl AhciController {
                         p.is |= PXIS_DHRS;
                         let raise_irq = p.is & p.ie != 0;
                         if fre {
-                            let mut d2h = [0u8; 20];
-                            d2h[0] = 0x34;
-                            d2h[1] = 0x40; // I=1
-                            d2h[2] = ATA_STS_DRDY;
-                            d2h[3] = 0x01; // diagnostic passed
-                            // PxSIG = [7:0]=count, [15:8]=LBA low, [23:16]=LBA mid, [31:24]=LBA high.
-                            d2h[12] = (sig & 0xff) as u8;
-                            d2h[4] = ((sig >> 8) & 0xff) as u8;
-                            d2h[5] = ((sig >> 16) & 0xff) as u8;
-                            d2h[6] = ((sig >> 24) & 0xff) as u8;
-                            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
+                            let d2h = RegisterD2h::reset(sig);
+                            let _ = self.dma.write_bytes(
+                                ram,
+                                "ahci.rfis",
+                                fb + 0x40,
+                                4,
+                                d2h.as_bytes(),
+                            );
                         }
                         if raise_irq {
                             self.hba_is |= 1 << port_idx;
@@ -1039,20 +1042,17 @@ impl AhciController {
         let mut prdt_entries = Vec::with_capacity(usize::from(prdtl));
         let mut any_ioc = false;
         for idx in 0..usize::from(prdtl) {
-            let entry_addr = ctba + 0x80 + (idx as u64) * 16;
-            let mut raw = [0u8; 16];
+            let entry_addr = ctba + 0x80 + (idx as u64) * size_of::<PhysicalRegion>() as u64;
+            let mut region = PhysicalRegion::new_zeroed();
             if !self
                 .dma
-                .read_bytes(ram, "ahci.prdt", entry_addr, 16, &mut raw)
+                .read_bytes(ram, "ahci.prdt", entry_addr, 16, region.as_mut_bytes())
             {
                 self.ports[port_idx].activity = PortActivity::ErrorHalted;
                 return;
             }
-            let dba_lo = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            let dba_hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-            let dbc_field = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-            let dba = u64::from(dba_lo) | if s64a { u64::from(dba_hi) << 32 } else { 0 };
-            let dbc_raw = dbc_field & 0x003f_ffff;
+            let dba = region.data_address.get() & address_mask;
+            let dbc_raw = RegionFlags::BYTE_COUNT.read(region.flags.get());
             if dbc_raw & 1 == 0 {
                 self.violations
                     .borrow_mut()
@@ -1063,9 +1063,7 @@ impl AhciController {
                     });
             }
             let byte_count = (dbc_raw + 1) as usize;
-            if dbc_field & (1 << 31) != 0 {
-                any_ioc = true;
-            }
+            any_ioc |= RegionFlags::INTERRUPT.is_set(region.flags.get());
             prdt_entries.push((dba, byte_count));
         }
 
@@ -1099,9 +1097,9 @@ impl AhciController {
                             reason: "ATAPI bit set in CommandHeader for SATA disk",
                         });
                 }
-                disk.execute_ata(&cfis, write_data.as_deref())
+                disk.execute_fis(&cfis, write_data.as_deref())
             }
-            Some(AhciDevice::Atapi(drive)) => match cfis[2] {
+            Some(AhciDevice::Atapi(drive)) => match cfis.command {
                 ATA_CMD_IDENTIFY_PACKET => {
                     if atapi_flag {
                         self.violations
@@ -1170,46 +1168,26 @@ impl AhciController {
                     transferred = write_data.as_ref().map_or(0, Vec::len);
                 }
 
+                let prdbc =
+                    hdr_addr + std::mem::offset_of!(CommandHeader, bytes_transferred) as u64;
                 let _ = self
                     .dma
-                    .write_u32(ram, "ahci.prdbc", hdr_addr + 4, 4, transferred as u32);
+                    .write_u32(ram, "ahci.prdbc", prdbc, 4, transferred as u32);
 
                 if fre {
-                    match transfer {
-                        TransferKind::PioIn => {
-                            let mut pio = [0u8; 20];
-                            pio[0] = 0x5f; // PIO Setup FIS - Device to Host
-                            pio[1] = 0x60; // I=1, D=1 (read)
-                            pio[2] = status;
-                            pio[15] = status; // E_Status
-                            let tc = transferred.min(512) as u16;
-                            pio[16..18].copy_from_slice(&tc.to_le_bytes());
-                            let _ = self.dma.write_bytes(ram, "ahci.psfis", fb + 0x20, 4, &pio);
-                        }
-                        TransferKind::PioOut => {
-                            let mut pio = [0u8; 20];
-                            pio[0] = 0x5f;
-                            pio[1] = 0x00; // I=0, D=0 (write)
-                            pio[2] = status;
-                            pio[15] = status;
-                            let tc = transferred.min(512) as u16;
-                            pio[16..18].copy_from_slice(&tc.to_le_bytes());
-                            let _ = self.dma.write_bytes(ram, "ahci.psfis", fb + 0x20, 4, &pio);
-                            let mut d2h = [0u8; 20];
-                            d2h[0] = 0x34;
-                            d2h[1] = 0x40;
-                            d2h[2] = status;
-                            d2h[12] = sector_count;
-                            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
-                        }
-                        TransferKind::Dma | TransferKind::NonData => {
-                            let mut d2h = [0u8; 20];
-                            d2h[0] = 0x34;
-                            d2h[1] = 0x40;
-                            d2h[2] = status;
-                            d2h[12] = sector_count;
-                            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
-                        }
+                    if matches!(transfer, TransferKind::PioIn | TransferKind::PioOut) {
+                        let pio =
+                            PioSetup::new(status, transferred, transfer == TransferKind::PioIn);
+                        let _ =
+                            self.dma
+                                .write_bytes(ram, "ahci.psfis", fb + 0x20, 4, pio.as_bytes());
+                    }
+                    // PIO reads finish with E_Status in the setup FIS itself.
+                    if transfer != TransferKind::PioIn {
+                        let d2h = RegisterD2h::new(status, 0, sector_count);
+                        let _ =
+                            self.dma
+                                .write_bytes(ram, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
                     }
                 }
 
@@ -1251,12 +1229,10 @@ impl AhciController {
             )
         };
         if fre && fb != 0 {
-            let mut d2h = [0u8; 20];
-            d2h[0] = 0x34;
-            d2h[1] = 0x40;
-            d2h[2] = status;
-            d2h[3] = error;
-            let _ = self.dma.write_bytes(ram, "ahci.rfis", fb + 0x40, 4, &d2h);
+            let d2h = RegisterD2h::new(status, error, 0);
+            let _ = self
+                .dma
+                .write_bytes(ram, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
         }
         let p = &mut self.ports[port_idx];
         p.tfd = u32::from(status) | (u32::from(error) << 8);

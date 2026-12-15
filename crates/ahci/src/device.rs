@@ -3,6 +3,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use femu_storage::{ata, scsi};
+
+use crate::wire::RegisterH2d;
+
 /// SATA device signatures (AHCI 1.3.1 §3.3.9).
 pub const SATA_SIG_ATA: u32 = 0x0000_0101;
 pub const SATA_SIG_ATAPI: u32 = 0xeb14_0101;
@@ -112,16 +116,6 @@ pub enum CommandOutcome {
     HangBusy,
 }
 
-fn encode_ata_string(words: &mut [u16], start: usize, count: usize, s: &str) {
-    let mut bytes = vec![b' '; count * 2];
-    let src = s.as_bytes();
-    let n = src.len().min(bytes.len());
-    bytes[..n].copy_from_slice(&src[..n]);
-    for i in 0..count {
-        words[start + i] = u16::from_be_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
-    }
-}
-
 /// Virtual SATA hard disk / SSD.
 pub struct SataDisk {
     pub model: String,
@@ -169,48 +163,28 @@ impl SataDisk {
     }
 
     fn build_identify(&self) -> Vec<u8> {
-        let mut words = [0u16; 256];
-        words[0] = 0x0040;
-        encode_ata_string(&mut words, 10, 10, "FEMUSATA0001");
-        encode_ata_string(&mut words, 23, 4, "1.0");
-        encode_ata_string(&mut words, 27, 20, &self.model);
-        words[49] = (1 << 8) | (1 << 9);
-        words[53] = 0x06; // valid PIO and UDMA mode fields
-        words[63] = 7;
-        words[64] = 3;
-        words[76] = 6; // SATA Gen1 and Gen2, no NCQ
-        words[88] = 0x7f | self.udma_mode.map_or(0, |mode| 1 << (mode + 8));
-        let sectors = self.sector_count();
-        let lba28 = sectors.min((1u64 << 28) - 1) as u32;
-        words[60] = lba28 as u16;
-        words[61] = (lba28 >> 16) as u16;
-        words[80] = 0x01fe;
-        if self.lba48 {
-            words[83] = 0x4400;
-            words[86] = 0x0400;
-            words[100] = sectors as u16;
-            words[101] = (sectors >> 16) as u16;
-            words[102] = (sectors >> 32) as u16;
-            words[103] = (sectors >> 48) as u16;
-        }
-        if self.sector_size > 512 {
-            words[106] = 0x5000;
-            let words_per_sector = self.sector_size / 2;
-            words[117] = words_per_sector as u16;
-            words[118] = (words_per_sector >> 16) as u16;
-        }
-        let mut out = Vec::with_capacity(512);
-        for w in words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        ata::sata(
+            &self.model,
+            self.sector_count(),
+            self.lba48,
+            self.sector_size,
+            self.udma_mode,
+        )
     }
 
     pub fn execute_ata(&mut self, fis: &[u8; 20], write_data: Option<&[u8]>) -> CommandOutcome {
+        self.execute_fis(zerocopy::transmute_ref!(fis), write_data)
+    }
+
+    pub(crate) fn execute_fis(
+        &mut self,
+        fis: &RegisterH2d,
+        write_data: Option<&[u8]>,
+    ) -> CommandOutcome {
         if self.faults.permanent_hang {
             return CommandOutcome::HangBusy;
         }
-        let cmd = fis[2];
+        let cmd = fis.command;
         match cmd {
             ATA_CMD_IDENTIFY => CommandOutcome::Success {
                 read_data: self.build_identify(),
@@ -233,7 +207,7 @@ impl SataDisk {
                         error: ATA_ERR_UNC,
                     };
                 }
-                let (lba, count) = decode_ata_lba_count(cmd, fis);
+                let (lba, count) = decode_ata_lba_count(fis);
                 let Some((byte_off, byte_len)) = self.byte_range(lba, count) else {
                     return CommandOutcome::TaskFileError {
                         status: ATA_STS_DRDY | ATA_STS_ERR,
@@ -257,7 +231,7 @@ impl SataDisk {
             | ATA_CMD_WRITE_DMA
             | ATA_CMD_WRITE_SECTORS_EXT
             | ATA_CMD_WRITE_SECTORS => {
-                let (lba, count) = decode_ata_lba_count(cmd, fis);
+                let (lba, count) = decode_ata_lba_count(fis);
                 let Some((byte_off, byte_len)) = self.byte_range(lba, count) else {
                     return CommandOutcome::TaskFileError {
                         status: ATA_STS_DRDY | ATA_STS_ERR,
@@ -290,8 +264,10 @@ impl SataDisk {
                 transfer: TransferKind::NonData,
                 sector_count: 0xff, // active/idle mode
             },
-            ATA_CMD_SET_FEATURES if fis[3] == 3 && (0x40..=0x46).contains(&fis[12]) => {
-                self.udma_mode = Some(fis[12] - 0x40);
+            ATA_CMD_SET_FEATURES
+                if fis.features == 3 && (0x40..=0x46).contains(&(fis.count.get() as u8)) =>
+            {
+                self.udma_mode = Some(fis.count.get() as u8 - 0x40);
                 CommandOutcome::Success {
                     read_data: Vec::new(),
                     status: ATA_STS_DRDY,
@@ -332,29 +308,23 @@ impl SataDisk {
     }
 }
 
-fn decode_ata_lba_count(cmd: u8, fis: &[u8; 20]) -> (u64, u32) {
+fn decode_ata_lba_count(fis: &RegisterH2d) -> (u64, u32) {
+    let [a, b, c] = fis.lba;
     if matches!(
-        cmd,
+        fis.command,
         ATA_CMD_READ_DMA_EXT
             | ATA_CMD_WRITE_DMA_EXT
             | ATA_CMD_READ_SECTORS_EXT
             | ATA_CMD_WRITE_SECTORS_EXT
     ) {
-        let lba = u64::from(fis[4])
-            | (u64::from(fis[5]) << 8)
-            | (u64::from(fis[6]) << 16)
-            | (u64::from(fis[8]) << 24)
-            | (u64::from(fis[9]) << 32)
-            | (u64::from(fis[10]) << 40);
-        let raw_count = u32::from(fis[12]) | (u32::from(fis[13]) << 8);
+        let [d, e, f] = fis.lba_exp;
+        let lba = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        let raw_count = u32::from(fis.count.get());
         let count = if raw_count == 0 { 65536 } else { raw_count };
         (lba, count)
     } else {
-        let lba = u64::from(fis[4])
-            | (u64::from(fis[5]) << 8)
-            | (u64::from(fis[6]) << 16)
-            | (u64::from(fis[7] & 0x0f) << 24);
-        let raw_count = u32::from(fis[12]);
+        let lba = u64::from(u32::from_le_bytes([a, b, c, fis.device & 0x0f]));
+        let raw_count = u32::from(fis.count.get() as u8);
         let count = if raw_count == 0 { 256 } else { raw_count };
         (lba, count)
     }
@@ -409,17 +379,7 @@ impl AtapiDrive {
     }
 
     fn build_identify_packet(&self) -> Vec<u8> {
-        let mut words = [0u16; 256];
-        words[0] = 0x8580;
-        encode_ata_string(&mut words, 10, 10, "FEMUATAPI001");
-        encode_ata_string(&mut words, 23, 4, "1.0");
-        encode_ata_string(&mut words, 27, 20, &self.model);
-        words[49] = 1 << 8;
-        let mut out = Vec::with_capacity(512);
-        for w in words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        ata::atapi(&self.model)
     }
 
     fn check_condition(&mut self, sense_key: u8, asc: u8, ascq: u8) -> CommandOutcome {
@@ -475,14 +435,8 @@ impl AtapiDrive {
                     }
                     None => {}
                 }
-                let mut buf = vec![0u8; 18];
-                buf[0] = 0x70;
-                buf[2] = sk & 0x0f;
-                buf[7] = 10;
-                buf[12] = asc;
-                buf[13] = ascq;
                 CommandOutcome::Success {
-                    read_data: buf,
+                    read_data: scsi::request_sense((sk & 0x0f, asc, ascq)),
                     status: ATA_STS_DRDY,
                     transfer: TransferKind::Dma,
                     sector_count: 0,
@@ -499,12 +453,9 @@ impl AtapiDrive {
                 }
                 self.capacity_reads.set(self.capacity_reads.get() + 1);
                 let last_lba = (sectors - 1).min(u64::from(u32::MAX)) as u32;
-                let mut buf = Vec::with_capacity(8);
-                buf.extend_from_slice(&last_lba.to_be_bytes());
-                buf.extend_from_slice(&self.sector_size.to_be_bytes());
                 self.sense = (0, 0, 0);
                 CommandOutcome::Success {
-                    read_data: buf,
+                    read_data: scsi::read_capacity_10(last_lba, self.sector_size),
                     status: ATA_STS_DRDY,
                     transfer: TransferKind::Dma,
                     sector_count: 0,

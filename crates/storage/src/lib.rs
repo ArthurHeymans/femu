@@ -1,0 +1,17 @@
+//! Storage command responses shared by IDE, AHCI and USB mass storage.
+
+#![forbid(unsafe_code)]
+
+use zerocopy::{FromBytes, IntoBytes, KnownLayout, Unaligned};
+
+pub mod ata;
+pub mod scsi;
+
+/// Populate the transport's final buffer in place, leaving unused fields zero.
+fn response<T: FromBytes + IntoBytes + KnownLayout + Unaligned>(
+    fill: impl FnOnce(&mut T),
+) -> Vec<u8> {
+    let mut bytes = vec![0; size_of::<T>()];
+    fill(T::mut_from_bytes(&mut bytes).expect("exact-sized, unaligned wire format"));
+    bytes
+}

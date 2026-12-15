@@ -3,6 +3,43 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, big_endian::U16, little_endian::U32};
+
+/// SD CMD6 status, in card (big-endian) order.
+#[derive(FromBytes, IntoBytes, zerocopy::KnownLayout)]
+#[repr(C)]
+struct SwitchStatus {
+    max_current: U16,
+    groups_6_to_2: [U16; 5],
+    group1_support: U16,
+    selected_groups_6_to_3: U16,
+    selected_groups_2_and_1: u8,
+    _unused: [u8; 47],
+}
+
+/// eMMC SEND_EXT_CSD returns the same register file that SWITCH addresses by byte.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct ExtCsd {
+    _unused0: [u8; 183],
+    bus_width: u8,
+    strobe: u8,
+    hs_timing: u8,
+    _unused186: [u8; 6],
+    revision: u8,
+    _unused193: [u8; 3],
+    device_type: u8,
+    _unused197: [u8; 15],
+    sector_count: U32,
+    _unused216: [u8; 512 - 216],
+}
+
+const _: () = {
+    assert!(size_of::<SwitchStatus>() == 64);
+    assert!(size_of::<ExtCsd>() == 512);
+    assert!(std::mem::offset_of!(ExtCsd, sector_count) == 212);
+};
+
 /// SD/MMC command indices.
 pub mod cmd {
     pub const GO_IDLE_STATE: u8 = 0;
@@ -451,13 +488,16 @@ impl SdCard {
                 }
                 let switch_mode = (arg & (1 << 31)) != 0;
                 let group1_req = (arg & 0x0f) as u8;
-                let mut status = vec![0u8; 64];
-                // Bytes 12..13: Group 1 supported functions bitmask (bit 0 = default, bit 1 = HS)
-                status[13] = 1 | if self.faults.supports_high_speed {
-                    1 << 1
-                } else {
-                    0
-                };
+                let mut data = vec![0; size_of::<SwitchStatus>()];
+                let status = SwitchStatus::mut_from_bytes(&mut data).unwrap();
+                // Group 1: bit 0 = default, bit 1 = high speed.
+                status
+                    .group1_support
+                    .set(if self.faults.supports_high_speed {
+                        3
+                    } else {
+                        1
+                    });
                 let selected = if group1_req == 1
                     && self.faults.supports_high_speed
                     && !self.faults.refuse_high_speed_switch
@@ -474,10 +514,10 @@ impl SdCard {
                 } else {
                     0
                 };
-                status[16] = selected;
+                status.selected_groups_2_and_1 = selected;
                 CardResponse::DataRead {
                     resp0: self.r1(0),
-                    data: status,
+                    data,
                 }
             }
             cmd::READ_SINGLE_BLOCK | cmd::READ_MULTIPLE_BLOCK => {
@@ -644,7 +684,7 @@ pub struct EmmcCard {
     hs_timing: u8,
     cid: [u32; 4],
     csd: [u32; 4],
-    ext_csd: Box<[u8; 512]>,
+    ext_csd: Box<ExtCsd>,
     ocr_poll_count: u32,
     ocr_first_poll_ns: Option<u64>,
     pub faults: CardFaults,
@@ -662,10 +702,10 @@ impl EmmcCard {
         }
         // Legacy CSD reports non-zero capacity; EXT_CSD[212..216] carries exact SEC_COUNT.
         let (csd, _) = build_legacy_csd(num_blocks.min(2_097_152), 3);
-        let mut ext_csd = Box::new([0u8; 512]);
-        ext_csd[192] = 8; // EXT_CSD_REV = 1.8 (eMMC 5.1)
-        ext_csd[196] = 0x57; // DEVICE_TYPE: HS26 + HS52 + DDR52 + HS200
-        ext_csd[212..216].copy_from_slice(&(num_blocks as u32).to_le_bytes());
+        let mut ext_csd = Box::new(ExtCsd::new_zeroed());
+        ext_csd.revision = 8; // eMMC 5.1
+        ext_csd.device_type = 0x57; // HS26 + HS52 + DDR52 + HS200 + HS400
+        ext_csd.sector_count.set(num_blocks as u32);
 
         Self {
             data,
@@ -879,7 +919,7 @@ impl EmmcCard {
                 }
                 CardResponse::DataRead {
                     resp0: self.r1(0),
-                    data: self.ext_csd.to_vec(),
+                    data: self.ext_csd.as_bytes().to_vec(),
                 }
             }
             cmd::SWITCH_FUNC => {
@@ -892,16 +932,17 @@ impl EmmcCard {
                 let access = (arg >> 24) & 0x3;
                 let index = ((arg >> 16) & 0xff) as usize;
                 let value = ((arg >> 8) & 0xff) as u8;
-                if access == 3 && index < 512 {
-                    self.ext_csd[index] = value;
-                    if index == 183 {
+                if access == 3 {
+                    // The eight-bit index always fits in the 512-byte register.
+                    self.ext_csd.as_mut_bytes()[index] = value;
+                    if index == std::mem::offset_of!(ExtCsd, bus_width) {
                         self.bus_width = match value & 0x0f {
                             0 => 1,
                             1 | 5 => 4,
                             2 | 6 => 8,
                             _ => self.bus_width,
                         };
-                    } else if index == 185 {
+                    } else if index == std::mem::offset_of!(ExtCsd, hs_timing) {
                         self.hs_timing = value;
                     }
                 }
@@ -1032,10 +1073,17 @@ impl Card {
         }
     }
 
-    pub fn finish_auto_cmd12(&mut self) {
+    /// Finish the data phase and return the stop response for SDHCI RESP3.
+    pub fn finish_auto_cmd12(&mut self) -> u32 {
         match self {
-            Self::Sd(c) => c.finish_auto_cmd12(),
-            Self::Emmc(c) => c.finish_auto_cmd12(),
+            Self::Sd(c) => {
+                c.finish_auto_cmd12();
+                c.r1(0)
+            }
+            Self::Emmc(c) => {
+                c.finish_auto_cmd12();
+                c.r1(0)
+            }
         }
     }
 
