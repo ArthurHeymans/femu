@@ -237,22 +237,22 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         0x1 => [
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
-            // Clear unemulated AVX/OSXSAVE/AES-NI/SSE4.2; keep x2APIC clear on AM4 xAPIC mode.
-            0x64c8_320b,
+            // Clear unemulated AVX/FMA/F16C/PCLMULQDQ/OSXSAVE/AES-NI/SSE4.2; keep x2APIC clear on AM4 xAPIC mode.
+            0x44c8_2209,
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
         0x6 => [0x0000_0004, 0, 0, 0],
-        0x7 if subleaf == 0 => [0, 0x2094_01a9, if is_zen3 { 0x0040_0004 } else { 0 }, 0],
+        0x7 if subleaf == 0 => [0, 0x2094_0189, if is_zen3 { 0x0040_0004 } else { 0 }, 0],
         0xb => match subleaf {
             0 => [0, 1, 0x0100, apic_id],
             1 => [pkg_shift, per_socket, 0x0201, apic_id],
             _ => [0, 0, subleaf & 0xff, apic_id],
         },
         0xd => match subleaf {
-            0 => [0x0000_0007, 0x0000_0340, 0x0000_0340, 0],
-            1 => [0x0000_0001, 0x0000_0340, 0, 0],
-            2 => [0x0000_0100, 0x0000_0240, 0, 0],
+            // Only x87 + SSE (0x3, 576 bytes) since AVX is not advertised in leaf 1 ECX.
+            0 => [0x0000_0003, 0x0000_0240, 0x0000_0240, 0],
+            1 => [0x0000_0001, 0x0000_0240, 0, 0],
             _ => [0; 4],
         },
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
@@ -604,6 +604,21 @@ impl Am4Smn {
                         self.pending_aps.push(core);
                     }
                 }
+            }
+            // SGPIO initiator bit 8 clears automatically once transmitted.
+            0x0310_1020 | 0x0320_1020 | 0x0330_1020 | 0x0340_1020 => {
+                self.regs.insert(addr, val & !(1 << 8));
+            }
+            // IOHC SMI status registers across the 4 NBIO quadrants (W1C).
+            0x13b1_0120 | 0x13c1_0120 | 0x13d1_0120 | 0x13e1_0120 | 0x13b2_0020 | 0x13c2_0020
+            | 0x13d2_0020 | 0x13e2_0020 => {
+                let cur = self.regs.get(&addr).copied().unwrap_or(0);
+                self.regs.insert(addr, cur & !val);
+            }
+            // IOHC NBIO command/status handshake: AmdNbioPcieSspDxe writes command
+            // and polls bit 31 (ready/done).
+            0x13b2_0004 | 0x13c2_0004 | 0x13d2_0004 | 0x13e2_0004 => {
+                self.regs.insert(addr, (val & !(1 << 30)) | (1 << 31));
             }
             _ => {
                 self.regs.insert(addr, val);
@@ -1555,7 +1570,9 @@ impl Am4 {
         {
             self.ram.write(buf_addr + 4, Width::B4, 0);
             if cmd == 0x27 && buf_addr + 12 <= self.ram.len() as u64 {
-                self.ram.write(buf_addr + 8, Width::B4, 0);
+                // MBOX_BIOS_CMD_CHECK_FTPM_CAPS: bit 0 = fTPM supported/healthy (clears
+                // PcdAmdPspFtpmNvCorrupted so BDS does not pause on "New CPU / Press Y").
+                self.ram.write(buf_addr + 8, Width::B4, 0x3);
             }
         }
     }
