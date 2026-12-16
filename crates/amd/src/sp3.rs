@@ -1924,18 +1924,26 @@ impl Chipset for Sp3 {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.pic.pending() || self.ioapic.pending() || self.fabric.interrupt_pending(&mut self.ram)
+        let (fabric, ram) = (&self.fabric, &mut self.ram);
+        let fch = self
+            .ioapic
+            .highest_pending_vector_with(|rte| fabric.resolve_fch_ioapic_vector(ram, rte))
+            .is_some();
+        self.pic.pending() || fch || self.fabric.interrupt_pending(&mut self.ram)
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
+        let (fabric, ram) = (&self.fabric, &mut self.ram);
         self.ioapic
-            .acknowledge()
+            .acknowledge_with(|rte| fabric.resolve_fch_ioapic_vector(ram, rte))
             .or_else(|| self.fabric.acknowledge_interrupt(&mut self.ram))
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
-        self.ioapic.eoi(vector);
+        let (fabric, ram) = (&self.fabric, &mut self.ram);
+        self.ioapic
+            .eoi_with(vector, |rte| fabric.resolve_fch_ioapic_vector(ram, rte));
         self.fabric.eoi(vector, &mut self.ram);
     }
 
