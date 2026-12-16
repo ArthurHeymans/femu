@@ -266,8 +266,9 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         0x1 => [
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
-            // Clear unemulated AVX/FMA/F16C/PCLMULQDQ/OSXSAVE/AES-NI/SSE4.2; keep x2APIC clear on AM4 xAPIC mode.
-            0x44c8_2209,
+            // Clear AVX/FMA/F16C, which the interpreter does not implement, and
+            // OSXSAVE/SSE4.2; keep x2APIC clear on AM4 xAPIC mode.
+            0x46c8_220b,
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
@@ -285,8 +286,8 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
             _ => [0; 4],
         },
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
-        // EBX[31:28] = 2 (Socket AM4)!
-        0x8000_0001 => [sig, 0x2000_0000, 0x35c2_33ff, 0x2fd3_fbff],
+        // EBX[31:28] = 2 (Socket AM4)! SVM and SKINIT (ECX bits 2, 12) clear.
+        0x8000_0001 => [sig, 0x2000_0000, 0x35c2_23fb, 0x2fd3_fbff],
         0x8000_0002 => [
             brand_word(brand, 0),
             brand_word(brand, 1),

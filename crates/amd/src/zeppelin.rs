@@ -111,8 +111,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_000d, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
-    // Leaf 1: signature 00800f12 (ZP-B2)
-    ((0x1, 0), [SIGNATURE, 0x0004_0800, 0x7ed8_320b, 0x178b_fbff]),
+    // Leaf 1: signature 00800f12 (ZP-B2). FMA, AVX and F16C (ECX bits 12, 28,
+    // 29) clear: the interpreter has no AVX.
+    ((0x1, 0), [SIGNATURE, 0x0004_0800, 0x4ed8_220b, 0x178b_fbff]),
     // Leaf 5: MONITOR/MWAIT
     (
         (0x5, 0),
@@ -120,23 +121,20 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     // Leaf 6: ARAT
     ((0x6, 0), [0x0000_0004, 0, 0, 0]),
-    // Leaf 7.0: Zen1 features
+    // Leaf 7.0: Zen1 features, AVX2 (EBX bit 5) clear
     (
         (0x7, 0),
-        [0x0000_0000, 0x209c_01a9, 0x0000_0000, 0x0000_0000],
+        [0x0000_0000, 0x209c_0189, 0x0000_0000, 0x0000_0000],
     ),
-    // Leaf 0xd.0..2: XSAVE (x87 + SSE + AVX)
+    // Leaf 0xd.0..1: XSAVE of x87 and SSE state, 576 bytes. The interpreter has
+    // no AVX, so there is no YMM component.
     (
         (0xd, 0),
-        [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000],
+        [0x0000_0003, 0x0000_0240, 0x0000_0240, 0x0000_0000],
     ),
     (
         (0xd, 1),
-        [0x0000_0003, 0x0000_0340, 0x0000_0000, 0x0000_0000],
-    ),
-    (
-        (0xd, 2),
-        [0x0000_0100, 0x0000_0240, 0x0000_0000, 0x0000_0000],
+        [0x0000_0003, 0x0000_0240, 0x0000_0000, 0x0000_0000],
     ),
     // Extended leaf 0x8000_0000: "AuthenticAMD", max extended leaf 0x8000_001f
     (
@@ -144,9 +142,10 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         [0x8000_001f, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
     // Leaf 0x8000_0001: ZP-B2 signature + PkgType=3 (SP4r2) in EBX[31:28]!
+    // SVM and SKINIT (ECX bits 2, 12) clear: no VMRUN or SKINIT.
     (
         (0x8000_0001, 0),
-        [SIGNATURE, 0x3000_0000, 0x35c2_33ff, 0x2fd3_fbff],
+        [SIGNATURE, 0x3000_0000, 0x35c2_23fb, 0x2fd3_fbff],
     ),
     // Brand string generated from BRAND_STRING so CPUID and SMU GetNameString match.
     (
