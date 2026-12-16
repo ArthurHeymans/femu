@@ -523,6 +523,46 @@ pub(crate) fn packed_cmp_64(a: u64, b: u64, lane_bytes: usize, greater: bool) ->
     packed_cmp_128(u128::from(a), u128::from(b), lane_bytes, greater) as u64
 }
 
+/// Lane `i` of `v`, `size` bytes wide, zero-extended.
+fn lane(v: u128, size: usize, i: usize) -> u64 {
+    (v >> (i * size * 8)) as u64 & (u64::MAX >> (64 - size * 8))
+}
+
+/// Packs `lanes` of `size` bytes into a vector, lane 0 lowest.
+fn from_lanes(size: usize, lanes: impl IntoIterator<Item = u64>) -> u128 {
+    let mask = u128::from(u64::MAX >> (64 - size * 8));
+    lanes
+        .into_iter()
+        .enumerate()
+        .fold(0, |v, (i, x)| v | (u128::from(x) & mask) << (i * size * 8))
+}
+
+/// Applies `f` to each pair of `size`-byte lanes of the `bytes`-wide operands.
+fn map2(a: u128, b: u128, size: usize, bytes: usize, f: impl Fn(u128, u128, usize) -> u64) -> u128 {
+    from_lanes(size, (0..bytes / size).map(|i| f(a, b, i)))
+}
+
+/// `PSHUFB` on `bytes`-wide operands: an index wraps at the operand width.
+pub(crate) fn pshufb_n(a: u128, ctrl: u128, bytes: usize) -> u128 {
+    map2(a, ctrl, 1, bytes, |a, ctrl, i| {
+        let c = lane(ctrl, 1, i);
+        if c & 0x80 != 0 {
+            0
+        } else {
+            lane(a, 1, c as usize & (bytes - 1))
+        }
+    })
+}
+
+/// `PUNPCKL*`/`PUNPCKH*` on `bytes`-wide operands: lanes of the low or high
+/// half of `a` and `b`, interleaved.
+pub(crate) fn punpck(a: u128, b: u128, size: usize, bytes: usize, high: bool) -> u128 {
+    let first = if high { bytes / size / 2 } else { 0 };
+    map2(a, b, size, bytes, |a, b, i| {
+        lane(if i % 2 == 0 { a } else { b }, size, first + i / 2)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

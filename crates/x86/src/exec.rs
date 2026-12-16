@@ -1,5 +1,7 @@
 //! Instruction semantics.
 
+mod vector;
+
 use femu_bus::Width;
 use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
@@ -580,19 +582,6 @@ impl Cpu {
                 }
                 self.write_xmm(env, instr, 0, res)?;
             }
-            M::Pshufb => {
-                let dst = self.read_xmm(env, instr, 0)?.to_le_bytes();
-                let mask = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let mut out = [0u8; 16];
-                for i in 0..16 {
-                    out[i] = if mask[i] & 0x80 != 0 {
-                        0
-                    } else {
-                        dst[usize::from(mask[i] & 0x0f)]
-                    };
-                }
-                self.write_xmm(env, instr, 0, u128::from_le_bytes(out))?;
-            }
             M::Palignr => {
                 let dst_reg = instr.op_register(0);
                 let imm = instr.immediate8();
@@ -931,26 +920,6 @@ impl Cpu {
                 }
                 self.write(env, instr, 0, mask)?;
             }
-            M::Punpcklbw | M::Punpcklwd | M::Punpckldq | M::Punpcklqdq => {
-                let dst_reg = instr.op_register(0);
-                let a = self.xmm[dst_reg.number()].to_le_bytes();
-                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let elem = match instr.mnemonic() {
-                    M::Punpcklbw => 1,
-                    M::Punpcklwd => 2,
-                    M::Punpckldq => 4,
-                    M::Punpcklqdq => 8,
-                    _ => unreachable!(),
-                };
-                let mut out = [0u8; 16];
-                for i in 0..(8 / elem) {
-                    out[i * 2 * elem..i * 2 * elem + elem]
-                        .copy_from_slice(&a[i * elem..(i + 1) * elem]);
-                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
-                        .copy_from_slice(&b[i * elem..(i + 1) * elem]);
-                }
-                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
-            }
             M::Paddb
             | M::Paddw
             | M::Paddd
@@ -1135,27 +1104,6 @@ impl Cpu {
                 let src = self.xmm[instr.op_register(1).number()];
                 self.xmm[instr.op_register(0).number()] =
                     (dst & !0xffff_ffff_ffff_ffff) | (src >> 64);
-            }
-            M::Punpckhbw | M::Punpckhwd | M::Punpckhdq | M::Punpckhqdq => {
-                let dst_reg = instr.op_register(0);
-                let a = self.xmm[dst_reg.number()].to_le_bytes();
-                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let elem = match instr.mnemonic() {
-                    M::Punpckhbw => 1,
-                    M::Punpckhwd => 2,
-                    M::Punpckhdq => 4,
-                    M::Punpckhqdq => 8,
-                    _ => unreachable!(),
-                };
-                let mut out = [0u8; 16];
-                for i in 0..(8 / elem) {
-                    let src_off = 8 + i * elem;
-                    out[i * 2 * elem..i * 2 * elem + elem]
-                        .copy_from_slice(&a[src_off..src_off + elem]);
-                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
-                        .copy_from_slice(&b[src_off..src_off + elem]);
-                }
-                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
             }
             M::Pslldq => {
                 let reg = instr.op_register(0);
@@ -2836,7 +2784,7 @@ impl Cpu {
                 }
                 self.xmm[dst] = out;
             }
-            _ => return unimplemented("no semantics"),
+            _ => return self.execute_vector(env, instr),
         }
         Ok(())
     }
