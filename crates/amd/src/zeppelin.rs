@@ -1578,6 +1578,8 @@ pub struct Zeppelin {
     pub ioapic: IoApic,
     pub nbio_ioapic: IoApic,
     pub com1: Uart,
+    /// COM1's interrupt, ISA IRQ 4: the PIC sees it directly, FCH IOAPIC pin 4 via [`Chipset::tick`].
+    com1_irq: Line,
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
@@ -1682,11 +1684,12 @@ impl Zeppelin {
 
         let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit = Pit::new(clock.clone(), isa_irqs[0].clone());
+        let com1_irq = isa_irqs[4].clone();
         let pic = Pic::new(isa_irqs);
         let cmos = Cmos::default();
         let ioapic = IoApic::with_8bit_id();
         let nbio_ioapic = IoApic::with_8bit_id();
-        let com1 = Uart::new(console);
+        let com1 = Uart::new(console).with_interrupt(com1_irq.clone());
         let gpio = AmdGpio::new(256);
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
         let i2c = std::array::from_fn(|_| {
@@ -1786,6 +1789,7 @@ impl Zeppelin {
             ioapic,
             nbio_ioapic,
             com1,
+            com1_irq,
             gpio,
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
@@ -2367,6 +2371,7 @@ impl Chipset for Zeppelin {
     fn tick(&mut self) {
         self.pit.tick();
         self.hpet.tick(&mut self.ioapic);
+        self.ioapic.set_level(4, self.com1_irq.level());
         self.spi.tick();
         for ctrl in &mut self.i2c {
             ctrl.process();
