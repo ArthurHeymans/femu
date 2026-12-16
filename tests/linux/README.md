@@ -94,6 +94,25 @@ ST together while stopping the command engine. The emulator records this
 rather than suppressing it. This test does not cover MSI, NCQ or writes to
 the root filesystem.
 
+## x86-64 on UEFI firmware
+
+One disk boots every board whose UEFI firmware has its console on COM1. The
+kernel has its initramfs and command line built in and drives no disk. PID 1
+prints how many processors it may run on. The host needs the Linux build
+dependencies including LZ4, GNU binutils, dosfstools, mtools and `sfdisk`.
+
+```sh
+linux=/path/to/linux  # tested with 7.3
+build=$(mktemp -d)
+bash tests/linux/esp-disk.sh "$linux" "$build" "$build/esp.img"
+cargo build --release
+bash tests/linux/esp-boot.sh msi-s4056-uefi.rom "$build/esp.img" s4056-genoa 4
+bash tests/linux/esp-boot.sh tyan-s8040-uefi.rom "$build/esp.img" s8040 4
+```
+
+CrabEFI finds the kernel through `/loader/entries/femu.conf`. Other firmware
+starts `/EFI/BOOT/BOOTX64.EFI`, which is the same file.
+
 ## Framework 16 lid
 
 Use a Lotus ROM and a local EFI disk with its FAT partition at 1 MiB. The
