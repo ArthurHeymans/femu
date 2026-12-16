@@ -14,6 +14,7 @@
 mod alu;
 mod cpu;
 mod exec;
+pub mod isa;
 mod simd;
 mod system;
 
