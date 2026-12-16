@@ -8,8 +8,10 @@ use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind,
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
     CR0_PG, CR4_PAE, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
-    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, Table, unimplemented,
+    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
+    IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Table, unimplemented,
 };
+use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
 
 /// How many iterations of a repeated string instruction run per step. The
@@ -484,7 +486,8 @@ impl Cpu {
             | M::Prefetcht2
             | M::Prefetchnta
             | M::Prefetchw
-            | M::Clflushopt => {}
+            | M::Clflushopt
+            | M::Clwb => {}
             M::Ud1 | M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // A non-temporal store is a store: there is no cache to bypass.
@@ -2190,6 +2193,40 @@ impl Cpu {
                 self.set_flag(ZF, count == 0);
                 self.write(env, instr, 0, u64::from(count))?;
             }
+            M::Movbe => {
+                let value = self.read(env, instr, 1)?;
+                let swapped = match self.width(instr, 0)? {
+                    Width::B2 => u64::from((value as u16).swap_bytes()),
+                    Width::B4 => u64::from((value as u32).swap_bytes()),
+                    _ => value.swap_bytes(),
+                };
+                self.write(env, instr, 0, swapped)?;
+            }
+            M::Pdep | M::Pext => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let mask = self.read(env, instr, 2)? & w.mask();
+                let deposit = instr.mnemonic() == M::Pdep;
+                // The set bits of the mask, lowest first, pair with the low bits.
+                let result = (0..64).filter(|bit| mask >> bit & 1 != 0).enumerate().fold(
+                    0u64,
+                    |acc, (low, bit)| {
+                        let (from, to) = if deposit { (low, bit) } else { (bit, low) };
+                        acc | (src >> from & 1) << to
+                    },
+                );
+                self.write(env, instr, 0, result)?;
+            }
+            // ADCX carries through CF only, ADOX through OF only.
+            M::Adcx | M::Adox => {
+                let w = self.width(instr, 0)?;
+                let flag = if instr.mnemonic() == M::Adcx { CF } else { OF };
+                let a = self.read(env, instr, 0)? & w.mask();
+                let b = self.read(env, instr, 1)? & w.mask();
+                let sum = u128::from(a) + u128::from(b) + u128::from(self.flags & flag != 0);
+                self.set_flag(flag, sum >> w.bits() != 0);
+                self.write(env, instr, 0, sum as u64 & w.mask())?;
+            }
             M::Popcnt => {
                 let w = self.width(instr, 0)?;
                 let src = self.read(env, instr, 1)? & w.mask();
@@ -2508,6 +2545,64 @@ impl Cpu {
                     long: false,
                 };
             }
+            M::Sysenter => {
+                let cs = (self.sysenter_cs as u16) & !3;
+                if !self.protected() || cs == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let long = self.efer & EFER_LMA != 0;
+                self.flags &= !(IF | VM | RF);
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: !long,
+                    long,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: cs.wrapping_add(8),
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+                if long {
+                    self.gpr[gpr::SP] = self.sysenter_esp;
+                    self.ip = self.sysenter_eip;
+                } else {
+                    self.set_reg(gpr::SP, Width::B4, self.sysenter_esp);
+                    self.ip = self.sysenter_eip & 0xffff_ffff;
+                }
+            }
+            M::Sysexit | M::Sysexitq => {
+                let cs = (self.sysenter_cs as u16) & !3;
+                if !self.protected() || self.cpl() != 0 || cs == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let long = instr.mnemonic() == M::Sysexitq;
+                let (code, stack) = if long { (32, 40) } else { (16, 24) };
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs.wrapping_add(code) | 3,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: !long,
+                    long,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: cs.wrapping_add(stack) | 3,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+                if long {
+                    self.gpr[gpr::SP] = self.gpr[gpr::CX];
+                    self.ip = self.gpr[gpr::DX];
+                } else {
+                    self.set_reg(gpr::SP, Width::B4, self.gpr[gpr::CX]);
+                    self.ip = self.gpr[gpr::DX] & 0xffff_ffff;
+                }
+            }
             M::Sysret | M::Sysretq => {
                 self.ip = self.gpr[gpr::CX];
                 self.flags = ((self.gpr[11] as u32) & 0x003c_7fd7) | 2;
@@ -2673,6 +2768,8 @@ impl Cpu {
             }
             M::Clts => self.cr0 &= !(1 << 3),
             M::Invd | M::Wbinvd => env.cache_invalidated(),
+            // Write-back without invalidation: there is nothing to write back.
+            M::Wbnoinvd => {}
             M::Invlpg | M::Invpcid => self.flush_tlb(),
             M::Clflush | M::Prefetch | M::Serialize | M::Endbr32 | M::Endbr64 => {}
             M::Cpuid => {
@@ -2695,6 +2792,9 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = match index {
                     IA32_EFER => self.efer,
+                    IA32_SYSENTER_CS => self.sysenter_cs,
+                    IA32_SYSENTER_ESP => self.sysenter_esp,
+                    IA32_SYSENTER_EIP => self.sysenter_eip,
                     IA32_STAR => self.star,
                     IA32_LSTAR => self.lstar,
                     IA32_CSTAR => self.cstar,
@@ -2711,6 +2811,9 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
                 match index {
+                    IA32_SYSENTER_CS => self.sysenter_cs = value,
+                    IA32_SYSENTER_ESP => self.sysenter_esp = value,
+                    IA32_SYSENTER_EIP => self.sysenter_eip = value,
                     IA32_STAR => self.star = value,
                     IA32_LSTAR => self.lstar = value,
                     IA32_CSTAR => self.cstar = value,
@@ -2732,6 +2835,41 @@ impl Cpu {
                 let value = env.rdtsc();
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            M::Rdpid => {
+                let aux = env.rdmsr(0xc000_0103).unwrap_or(0);
+                self.write(env, instr, 0, aux)?;
+            }
+            // AMD RDPRU: register 0 is MPERF, 1 is APERF; others read as
+            // zero with CF clear.
+            M::Rdpru => {
+                let msr = match self.gpr[gpr::CX] as u32 {
+                    0 => Some(0xe7),
+                    1 => Some(0xe8),
+                    _ => None,
+                };
+                let value = msr.map_or(0, |index| env.rdmsr(index).unwrap_or(0));
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+                self.flags &= !STATUS;
+                self.set_flag(CF, msr.is_some());
+            }
+            // Zeroes the 64-byte line rAX points into.
+            M::Clzero => {
+                let width = match instr.code() {
+                    Code::Clzerow => Width::B2,
+                    Code::Clzerod => Width::B4,
+                    _ => Width::B8,
+                };
+                let segment = match instr.segment_prefix() {
+                    Register::None => seg::DS,
+                    reg => reg.number(),
+                };
+                let line = self.reg(gpr::AX, width) & !63;
+                for offset in (0..64).step_by(8) {
+                    let at = self.linear(segment, line + offset);
+                    self.write_linear(env, at, Width::B8, 0)?;
+                }
             }
             M::Rdtscp => {
                 let value = env.rdtsc();

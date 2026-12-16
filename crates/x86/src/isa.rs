@@ -101,7 +101,7 @@ extensions! {
     Msr = (0x1, 0, Edx, 5), [MSR], Complete;
     Cx8 = (0x1, 0, Edx, 8), [CX8], Complete;
     /// SYSENTER and SYSEXIT.
-    Sep = (0x1, 0, Edx, 11), [SEP], Incomplete;
+    Sep = (0x1, 0, Edx, 11), [SEP], Complete;
     Cmov = (0x1, 0, Edx, 15), [CMOV], Baseline;
     Clfsh = (0x1, 0, Edx, 19), [CLFSH], Complete;
     Mmx = (0x1, 0, Edx, 23), [MMX], Baseline;
@@ -118,7 +118,7 @@ extensions! {
     Cx16 = (0x1, 0, Ecx, 13), [CMPXCHG16B], Complete;
     Sse41 = (0x1, 0, Ecx, 19), [SSE4_1], Complete;
     Sse42 = (0x1, 0, Ecx, 20), [SSE4_2], Complete;
-    Movbe = (0x1, 0, Ecx, 22), [MOVBE], Incomplete;
+    Movbe = (0x1, 0, Ecx, 22), [MOVBE], Complete;
     Popcnt = (0x1, 0, Ecx, 23), [POPCNT], Complete;
     Aes = (0x1, 0, Ecx, 25), [AES], Complete;
     Xsave = (0x1, 0, Ecx, 26), [XSAVE], Complete;
@@ -129,19 +129,19 @@ extensions! {
     Bmi1 = (0x7, 0, Ebx, 3), [BMI1], Complete;
     Hle = (0x7, 0, Ebx, 4), [HLE], Incomplete;
     Avx2 = (0x7, 0, Ebx, 5), [AVX2], Incomplete;
-    Bmi2 = (0x7, 0, Ebx, 8), [BMI2], Incomplete;
+    Bmi2 = (0x7, 0, Ebx, 8), [BMI2], Complete;
     Invpcid = (0x7, 0, Ebx, 10), [INVPCID], Complete;
     Rtm = (0x7, 0, Ebx, 11), [RTM], Incomplete;
     Mpx = (0x7, 0, Ebx, 14), [MPX], Incomplete;
     Avx512f = (0x7, 0, Ebx, 16), [AVX512F], Incomplete;
     Avx512dq = (0x7, 0, Ebx, 17), [AVX512DQ], Incomplete;
     Rdseed = (0x7, 0, Ebx, 18), [RDSEED], Complete;
-    Adx = (0x7, 0, Ebx, 19), [ADX], Incomplete;
+    Adx = (0x7, 0, Ebx, 19), [ADX], Complete;
     /// CLAC and STAC.
     Smap = (0x7, 0, Ebx, 20), [SMAP], Complete;
     Avx512ifma = (0x7, 0, Ebx, 21), [AVX512_IFMA], Incomplete;
     Clflushopt = (0x7, 0, Ebx, 23), [CLFLUSHOPT], Complete;
-    Clwb = (0x7, 0, Ebx, 24), [CLWB], Incomplete;
+    Clwb = (0x7, 0, Ebx, 24), [CLWB], Complete;
     Avx512pf = (0x7, 0, Ebx, 26), [AVX512PF], Incomplete;
     Avx512er = (0x7, 0, Ebx, 27), [AVX512ER], Incomplete;
     Avx512cd = (0x7, 0, Ebx, 28), [AVX512CD], Incomplete;
@@ -162,7 +162,7 @@ extensions! {
     Avx512vnni = (0x7, 0, Ecx, 11), [AVX512_VNNI], Incomplete;
     Avx512bitalg = (0x7, 0, Ecx, 12), [AVX512_BITALG], Incomplete;
     Avx512vpopcntdq = (0x7, 0, Ecx, 14), [AVX512_VPOPCNTDQ], Incomplete;
-    Rdpid = (0x7, 0, Ecx, 22), [RDPID], Incomplete;
+    Rdpid = (0x7, 0, Ecx, 22), [RDPID], Complete;
     /// Key Locker.
     Kl = (0x7, 0, Ecx, 23), [KL, AESKLE, WIDE_KL], Incomplete;
     Cldemote = (0x7, 0, Ecx, 25), [CLDEMOTE], Incomplete;
@@ -210,12 +210,12 @@ extensions! {
     Rdtscp = (0x8000_0001, 0, Edx, 27), [RDTSCP], Complete;
     D3nowExt = (0x8000_0001, 0, Edx, 30), [D3NOWEXT], Incomplete;
     D3now = (0x8000_0001, 0, Edx, 31), [D3NOW], Incomplete;
-    Clzero = (0x8000_0008, 0, Ebx, 0), [CLZERO], Incomplete;
+    Clzero = (0x8000_0008, 0, Ebx, 0), [CLZERO], Complete;
     /// INVLPGB and TLBSYNC.
     Invlpgb = (0x8000_0008, 0, Ebx, 3), [INVLPGB], Incomplete;
-    Rdpru = (0x8000_0008, 0, Ebx, 4), [RDPRU], Incomplete;
+    Rdpru = (0x8000_0008, 0, Ebx, 4), [RDPRU], Complete;
     Mcommit = (0x8000_0008, 0, Ebx, 8), [MCOMMIT], Incomplete;
-    Wbnoinvd = (0x8000_0008, 0, Ebx, 9), [WBNOINVD], Incomplete;
+    Wbnoinvd = (0x8000_0008, 0, Ebx, 9), [WBNOINVD], Complete;
     /// VMGEXIT.
     SevEs = (0x8000_001f, 0, Eax, 3), [SEV_ES], Incomplete;
     /// PVALIDATE, RMPUPDATE, RMPADJUST and PSMASH.
