@@ -2,7 +2,8 @@
 //! interpreter has semantics for.
 //!
 //! A CPU model may advertise an [`Extension`] only if its [`Support`] is not
-//! [`Support::Incomplete`]: software that tests a flag before using an
+//! [`Support::Incomplete`] and its prerequisites are advertised too
+//! ([`mismatches`]): software that tests a flag before using an
 //! instruction (the Go runtime's AES hash, glibc's string functions, kernel
 //! crypto) would otherwise stop the machine on an instruction it was told
 //! exists. `tests/isa.rs` decodes the 0F, 0F38 and 0F3A opcode maps in
@@ -243,12 +244,152 @@ impl Extension {
     }
 }
 
-/// The extensions `cpuid` advertises that the interpreter does not fully
-/// implement. A CPU model must return none.
-pub fn unimplemented(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Vec<Extension> {
-    Extension::ALL
+/// Flags that need another flag: the instructions or the state they use
+/// belong to the other extension (VEX encoding to AVX, YMM state to XSAVE).
+const PREREQUISITES: &[(Extension, Extension)] = {
+    use Extension::*;
+    &[
+        (Fxsr, Fpu),
+        (Sse, Fxsr),
+        (Sse2, Sse),
+        (Sse3, Sse2),
+        (Ssse3, Sse2),
+        (Sse41, Sse2),
+        (Sse42, Sse2),
+        (Pclmulqdq, Sse2),
+        (Aes, Sse2),
+        (Sha, Sse2),
+        (Gfni, Sse2),
+        (Xsave, Fxsr),
+        (Xsaveopt, Xsave),
+        (Xsavec, Xsave),
+        (Xsaves, Xsave),
+        (Avx, Xsave),
+        (Mpx, Xsave),
+        (Pku, Xsave),
+        (Fma, Avx),
+        (F16c, Avx),
+        (Avx2, Avx),
+        (Vaes, Avx),
+        (Vpclmulqdq, Avx),
+        (AvxVnni, Avx),
+        (AvxIfma, Avx),
+        (AvxVnniInt8, Avx),
+        (AvxNeConvert, Avx),
+        (Avx512f, Avx),
+        (Avx512dq, Avx512f),
+        (Avx512ifma, Avx512f),
+        (Avx512pf, Avx512f),
+        (Avx512er, Avx512f),
+        (Avx512cd, Avx512f),
+        (Avx512bw, Avx512f),
+        (Avx512vl, Avx512f),
+        (Avx512vbmi, Avx512f),
+        (Avx5124vnniw, Avx512f),
+        (Avx5124fmaps, Avx512f),
+        (Avx512vpopcntdq, Avx512f),
+        (Avx512vbmi2, Avx512vl),
+        (Avx512vnni, Avx512vl),
+        (Avx512bitalg, Avx512vl),
+        (Avx512vp2intersect, Avx512vl),
+        (Avx512bf16, Avx512vl),
+        (Avx512fp16, Avx512bw),
+        (Enqcmd, Xsaves),
+        (AmxBf16, AmxTile),
+        (AmxInt8, AmxTile),
+    ]
+};
+
+/// The user state components above SSE and the extension that owns each.
+const XSAVE_COMPONENTS: [(u8, Extension); 7] = [
+    (2, Extension::Avx),
+    (3, Extension::Mpx),
+    (4, Extension::Mpx),
+    (5, Extension::Avx512f),
+    (6, Extension::Avx512f),
+    (7, Extension::Avx512f),
+    (9, Extension::Pku),
+];
+
+/// The XCR0 bits the interpreter keeps state for: x87, SSE and YMM.
+pub const XCR0_IMPLEMENTED: u64 = 0b111;
+
+/// Where a CPU model's CPUID disagrees with the interpreter or with itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mismatch {
+    /// An advertised extension has instructions without semantics.
+    Unimplemented(Extension),
+    /// An advertised extension needs one that is not advertised.
+    Prerequisite {
+        extension: Extension,
+        requires: Extension,
+    },
+    /// User state component `component` is listed in leaf 0xd.0 EAX without
+    /// the extension that owns it, or the extension is advertised without it.
+    /// Linux enables only components whose extension it sees.
+    XsaveComponent {
+        component: u8,
+        extension: Extension,
+        listed: bool,
+    },
+    /// Leaf 0xd.0 ECX is not the size of the listed components. (The
+    /// interpreter computes EBX, the size for the components XCR0 enables.)
+    XsaveSize { reported: u32, expected: u32 },
+}
+
+/// Everything wrong with `cpuid`. A CPU model must return nothing.
+pub fn mismatches(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Vec<Mismatch> {
+    let advertised: Vec<Extension> = Extension::ALL
         .iter()
         .copied()
-        .filter(|ext| ext.support() == Support::Incomplete && ext.advertised(&mut cpuid))
-        .collect()
+        .filter(|ext| ext.advertised(&mut cpuid))
+        .collect();
+    let mut found: Vec<Mismatch> = advertised
+        .iter()
+        .filter(|ext| ext.support() == Support::Incomplete)
+        .map(|&ext| Mismatch::Unimplemented(ext))
+        .collect();
+    found.extend(
+        PREREQUISITES
+            .iter()
+            .filter(|(ext, requires)| advertised.contains(ext) && !advertised.contains(requires))
+            .map(|&(extension, requires)| Mismatch::Prerequisite {
+                extension,
+                requires,
+            }),
+    );
+    if advertised.contains(&Extension::Xsave) && cpuid(0, 0)[0] >= 0xd {
+        let [listed, _, max, _] = cpuid(0xd, 0);
+        found.extend(
+            XSAVE_COMPONENTS
+                .iter()
+                .filter_map(|&(component, extension)| {
+                    let listed = listed >> component & 1 != 0;
+                    (listed != advertised.contains(&extension)).then_some(
+                        Mismatch::XsaveComponent {
+                            component,
+                            extension,
+                            listed,
+                        },
+                    )
+                }),
+        );
+        // The legacy region and header hold x87 and SSE; each other
+        // component reports its size and offset in 0xd.i EAX and EBX.
+        let expected = XSAVE_COMPONENTS
+            .iter()
+            .filter(|&&(component, _)| listed >> component & 1 != 0)
+            .map(|&(component, _)| {
+                let [size, offset, ..] = cpuid(0xd, u32::from(component));
+                offset + size
+            })
+            .fold(576, u32::max);
+        if max != expected {
+            found.push(Mismatch::XsaveSize {
+                reported: max,
+                expected,
+            });
+        }
+    }
+    found
 }

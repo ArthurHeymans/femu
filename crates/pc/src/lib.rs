@@ -31,7 +31,7 @@ use femu_bus::{Hit, Width};
 
 pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
 pub use femu_x86::SmmFormat;
-pub use femu_x86::isa::Extension;
+pub use femu_x86::isa::{Extension, Mismatch};
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
 
@@ -260,19 +260,20 @@ impl CpuModel {
         }
     }
 
-    /// The instruction-set extensions some core's CPUID advertises that the
-    /// interpreter does not implement. [`Machine::new`] refuses a model with any.
-    pub fn unimplemented_extensions(&self) -> Vec<Extension> {
-        let mut missing = Vec::new();
+    /// What is wrong with some core's CPUID: extensions the interpreter
+    /// does not implement, missing prerequisites, or a leaf 0xd that
+    /// disagrees with the rest. [`Machine::new`] refuses a model with any.
+    pub fn cpuid_mismatches(&self) -> Vec<Mismatch> {
+        let mut found = Vec::new();
         for topology in self.topologies() {
-            for ext in
-                femu_x86::isa::unimplemented(|leaf, subleaf| (self.cpuid)(leaf, subleaf, topology))
+            for m in
+                femu_x86::isa::mismatches(|leaf, subleaf| (self.cpuid)(leaf, subleaf, topology))
             {
-                if !missing.contains(&ext) {
-                    missing.push(ext);
+                if !found.contains(&m) {
+                    found.push(m);
                 }
             }
         }
-        missing
+        found
     }
 }

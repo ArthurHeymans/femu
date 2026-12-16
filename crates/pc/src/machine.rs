@@ -127,10 +127,10 @@ impl<C: Chipset> Machine<C> {
                 "CpuModel::topology length must match CpuModel::cores"
             );
         }
-        let missing = model.unimplemented_extensions();
+        let mismatches = model.cpuid_mismatches();
         assert!(
-            missing.is_empty(),
-            "CPUID advertises extensions the interpreter does not implement: {missing:?}"
+            mismatches.is_empty(),
+            "CPUID disagrees with the interpreter or itself: {mismatches:?}"
         );
         let topologies = model.topologies();
         let core_sockets: Vec<u8> = topologies.iter().map(|t| t.socket).collect();

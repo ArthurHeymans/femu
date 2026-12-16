@@ -1,5 +1,6 @@
 //! Every CPU model in the tree advertises only instruction-set extensions the
-//! interpreter implements (`femu_x86::isa`).
+//! interpreter implements, with their prerequisites and a leaf 0xd that
+//! matches them (`femu_x86::isa::mismatches`).
 
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::Am4Cpu;
@@ -63,18 +64,18 @@ fn models() -> Vec<(String, CpuModel)> {
 }
 
 #[test]
-fn advertise_only_implemented_extensions() {
+fn cpuid_matches_the_interpreter() {
     let failures: Vec<String> = models()
         .into_iter()
         .filter_map(|(name, model)| {
-            let missing = model.unimplemented_extensions();
-            (!missing.is_empty()).then(|| format!("{name}: {missing:?}"))
+            let mismatches = model.cpuid_mismatches();
+            (!mismatches.is_empty()).then(|| format!("{name}: {mismatches:?}"))
         })
         .collect();
     assert!(
         failures.is_empty(),
-        "CPUID advertises extensions the interpreter does not implement; \
-         implement them or clear the flags:\n{}",
+        "CPUID disagrees with the interpreter or itself; implement the \
+         extensions or clear the flags:\n{}",
         failures.join("\n")
     );
 }
