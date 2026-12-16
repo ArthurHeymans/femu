@@ -2078,6 +2078,64 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    /// The APOB CCX map and the SMN core-disable fuse must name the same physical
+    /// cores; AGESA hangs in AP bring-up when they disagree (Matisse 4 cores as 2+2).
+    #[test]
+    fn am4_apob_core_map_matches_core_disable_fuse() {
+        const ALL: [Am4Cpu; 8] = [
+            Am4Cpu::Summit,
+            Am4Cpu::Pinnacle,
+            Am4Cpu::Raven,
+            Am4Cpu::Picasso,
+            Am4Cpu::Matisse,
+            Am4Cpu::Renoir,
+            Am4Cpu::Vermeer,
+            Am4Cpu::Cezanne,
+        ];
+        for cpu in ALL {
+            // (fuse SMN address, shift of the 8-bit CoreDis field, physical cores per CCX)
+            let (fuse_addr, fuse_shift, cores_per_ccx) = match cpu {
+                Am4Cpu::Summit | Am4Cpu::Pinnacle => (0x0005_d25c, 0, 4),
+                Am4Cpu::Raven | Am4Cpu::Picasso => (0x0005_d254, 0, 4),
+                Am4Cpu::Matisse => (0x3008_1a38, 0, 4),
+                Am4Cpu::Vermeer => (0x3008_1a38, 0, 8),
+                Am4Cpu::Renoir => (0x0005_d3e8, 11, 4),
+                Am4Cpu::Cezanne => (0x0005_d448, 11, 8),
+            };
+            for cores in 1..=cpu.max_cores() {
+                let disabled = (Am4Smn::new(cpu, cores).read(fuse_addr) >> fuse_shift) & 0xff;
+                let fused_on = !disabled & ((1u32 << cpu.max_cores()) - 1);
+
+                let apob = apob::build_am4_apob(cpu, DEFAULT_TOM, &[], cores);
+                let mut off = 0x10;
+                let map = loop {
+                    let field = |at: usize| {
+                        u32::from_le_bytes(apob[off + at..off + at + 4].try_into().unwrap())
+                    };
+                    let size = field(12) as usize;
+                    if field(0) == apob::GROUP_CCX {
+                        break &apob[off + 0x30..off + size];
+                    }
+                    off += size;
+                };
+                // ZP/RV: 2 × {ccx, 4 × {core, t0, t1}}; SSP/RN: CCD 0 = {ccd, 2 × {ccx, 8 × {..}}}.
+                let (ccxs, slots) = match cpu {
+                    Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
+                        (&map[..2 * 13], 4)
+                    }
+                    _ => (&map[1..1 + 2 * 25], 8),
+                };
+                let mut apob_on = 0u32;
+                for ccx in ccxs.chunks(1 + slots * 3) {
+                    for core in ccx[1..].chunks(3).filter(|c| c[0] != 0xff && c[1] == 1) {
+                        apob_on |= 1 << (u32::from(ccx[0]) * cores_per_ccx + u32::from(core[0]));
+                    }
+                }
+                assert_eq!(apob_on, fused_on, "{cpu:?} with {cores} cores");
+            }
+        }
+    }
+
     #[test]
     fn iommu_pci_aliases_smn() {
         let smn = Rc::new(RefCell::new(Am4Smn::new(Am4Cpu::Vermeer, 4)));
