@@ -35,8 +35,8 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
-    FlashMmapView, PciIntr, Port61, PostPort, SharedFchMmio, SharedFchMmioView, SharedPmioPort,
-    SwSmiState,
+    FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio, SharedFchMmioView,
+    SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -1115,6 +1115,7 @@ pub struct Am4 {
     isa_irqs: [Line; 16],
     irq_pit: Line,
     irq_kbc: Line,
+    /// COM1's interrupt. [`Chipset::tick`] carries it to ISA IRQ 4.
     irq_com1: Line,
     pub kbc: I8042,
     pub gpio: AmdGpio,
@@ -1323,7 +1324,7 @@ impl Am4 {
         nbio_ioapic.set_id(24);
         let irq_pit = isa_irqs[0].clone();
         let irq_kbc = isa_irqs[1].clone();
-        let irq_com1 = isa_irqs[4].clone();
+        let irq_com1 = Line::new();
         let pit = Pit::new(clock.clone(), irq_pit.clone());
         let com1 = Uart::new(console).with_interrupt(irq_com1.clone());
         let fch_uarts = FchUarts::new(Box::new(std::io::sink()));
@@ -1869,7 +1870,7 @@ impl Chipset for Am4 {
         self.pci_intr
             .deliver_uarts(&self.fch_uarts, &mut self.ioapic, &self.isa_irqs);
         self.ioapic.set_level(1, self.irq_kbc.level());
-        self.ioapic.set_level(4, self.irq_com1.level());
+        SerialIrq::Irq4.deliver(&self.irq_com1, &mut self.ioapic, &self.isa_irqs);
         self.hpet
             .tick_with_legacy(&mut self.ioapic, Some(&self.irq_pit));
         self.spi.tick();
