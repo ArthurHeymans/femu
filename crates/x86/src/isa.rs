@@ -314,6 +314,57 @@ const XSAVE_COMPONENTS: [(u8, Extension); 7] = [
 /// The XCR0 bits the interpreter keeps state for: x87, SSE and YMM.
 pub const XCR0_IMPLEMENTED: u64 = 0b111;
 
+/// XCR0 bits up to the highest the interpreter keeps state for.
+const XCR0_BITS: usize = (u64::BITS - XCR0_IMPLEMENTED.leading_zeros()) as usize;
+
+/// The XSAVE state a processor supports, read from its CPUID leaf 0xd once,
+/// when the machine is built. Executing XSETBV or CPUID then needs no CPUID
+/// call of its own, which would show up in the access trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XsaveLayout {
+    /// The XCR0 bits XSETBV accepts: CPUID 0xd.0 EDX:EAX, limited to
+    /// [`XCR0_IMPLEMENTED`].
+    supported: u64,
+    /// Where the area of each component ends (0xd.i EBX + EAX), by XCR0
+    /// bit. The legacy region and header hold x87 and SSE in 576 bytes.
+    ends: [u32; XCR0_BITS],
+}
+
+impl XsaveLayout {
+    /// The layout `cpuid` reports, or `None` if it does not advertise XSAVE
+    /// or has no leaf 0xd.
+    pub fn from_cpuid(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Option<Self> {
+        if !Extension::Xsave.advertised(&mut cpuid) || cpuid(0, 0)[0] < 0xd {
+            return None;
+        }
+        let [eax, _, _, edx] = cpuid(0xd, 0);
+        let supported = (u64::from(edx) << 32 | u64::from(eax)) & XCR0_IMPLEMENTED;
+        let ends = core::array::from_fn(|bit| {
+            if bit >= 2 && supported >> bit & 1 != 0 {
+                let [size, offset, ..] = cpuid(0xd, bit as u32);
+                offset + size
+            } else {
+                576
+            }
+        });
+        Some(Self { supported, ends })
+    }
+
+    /// The XCR0 bits XSETBV accepts.
+    pub fn supported(self) -> u64 {
+        self.supported
+    }
+
+    /// CPUID 0xd.0 EBX: the size of the area for the components `xcr0`
+    /// enables.
+    pub fn size(self, xcr0: u64) -> u32 {
+        (0..XCR0_BITS)
+            .filter(|bit| xcr0 >> bit & 1 != 0)
+            .map(|bit| self.ends[bit])
+            .fold(576, u32::max)
+    }
+}
+
 /// Where a CPU model's CPUID disagrees with the interpreter or with itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mismatch {

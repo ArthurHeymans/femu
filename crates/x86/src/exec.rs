@@ -1623,20 +1623,15 @@ impl Cpu {
                 self.set_reg(gpr::DX, Width::B4, self.xcr0 >> 32);
             }
             M::Xsetbv => {
-                if self.cr4 & (1 << 18) == 0 {
+                let Some(xsave) = self.xsave.filter(|_| self.cr4 & (1 << 18) != 0) else {
                     return Err(Fault::InvalidOpcode.into());
-                }
+                };
                 if self.cpl() != 0 || self.gpr[gpr::CX] as u32 != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 let val = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                // The bits the processor supports are CPUID 0xd.0 EDX:EAX; the
-                // interpreter holds state for x87, SSE and YMM only.
-                let [eax, _, _, edx] = env.cpuid(0xd, 0);
-                let supported =
-                    (u64::from(edx) << 32 | u64::from(eax)) & crate::isa::XCR0_IMPLEMENTED;
                 // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1).
-                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !supported != 0 {
+                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !xsave.supported() != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 self.xcr0 = val;
@@ -2799,17 +2794,12 @@ impl Cpu {
                         regs[2] &= !(1 << 27);
                     }
                 }
-                if leaf == 0xd && subleaf == 0 {
-                    // EBX is the XSAVE area size for the components enabled in
-                    // XCR0: the 576-byte legacy region and header, and each
-                    // other component at the offset 0xd.i reports.
-                    regs[1] = (2..64)
-                        .filter(|bit| self.xcr0 >> bit & 1 != 0)
-                        .map(|bit| {
-                            let [size, offset, ..] = env.cpuid(0xd, bit);
-                            offset + size
-                        })
-                        .fold(576, u32::max);
+                // EBX is the XSAVE area size for the components XCR0 enables.
+                if leaf == 0xd
+                    && subleaf == 0
+                    && let Some(xsave) = self.xsave
+                {
+                    regs[1] = xsave.size(self.xcr0);
                 }
                 for (index, value) in [gpr::AX, gpr::BX, gpr::CX, gpr::DX].into_iter().zip(regs) {
                     self.set_reg(index, Width::B4, value.into());

@@ -4,6 +4,7 @@ use femu_bus::Width;
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter};
 
 use crate::alu::{DF, IF};
+use crate::isa::XsaveLayout;
 use crate::{gpr, seg};
 
 /// Everything outside the processor that an instruction can reach.
@@ -213,6 +214,8 @@ pub struct Cpu {
     pub smm_format: SmmFormat,
     /// Decides the instructions whose behavior differs between vendors.
     pub vendor: CpuVendor,
+    /// The XSAVE state the processor supports; `None` without XSAVE.
+    pub xsave: Option<XsaveLayout>,
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -377,6 +380,7 @@ impl Cpu {
             smbase: 0x3_0000,
             smm_format: SmmFormat::Intel,
             vendor: CpuVendor::Intel,
+            xsave: None,
             halted: false,
             interrupt_shadow: false,
             last_io: None,
