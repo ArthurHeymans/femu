@@ -7,9 +7,9 @@ use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind,
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
-    CR0_PG, CR4_PAE, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
-    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
-    IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Table, unimplemented,
+    CR0_PG, CR4_PAE, Cpu, CpuVendor, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER,
+    IA32_FMASK, IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR,
+    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Table, unimplemented,
 };
 use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
@@ -2553,6 +2553,12 @@ impl Cpu {
                     big: true,
                     long: false,
                 };
+            }
+            // AMD has no SYSENTER or SYSEXIT in long mode (APM vol. 3).
+            M::Sysenter | M::Sysexit | M::Sysexitq
+                if self.vendor == CpuVendor::Amd && self.efer & EFER_LMA != 0 =>
+            {
+                return Err(Fault::InvalidOpcode.into());
             }
             M::Sysenter => {
                 let cs = (self.sysenter_cs as u16) & !3;
