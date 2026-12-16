@@ -31,7 +31,7 @@ use crate::fabric::{
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
-    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SwSmiState,
+    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SerialIrq, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -1123,6 +1123,10 @@ pub struct Phoenix {
     nbio_ioapics_extra: [IoApic; 7],
     /// The PIC's inputs, for FCH interrupts routed to it.
     isa_irqs: [Line; 16],
+    /// Serial IRQs that LPC or eSPI peripherals raise, such as a BMC's
+    /// Super I/O UART. Each reaches the FCH IOAPIC pin and the PIC input
+    /// of its number.
+    serial_irqs: Vec<(SerialIrq, Line)>,
     pub uarts: FchUarts,
     /// FCH GPIO controller (`AMD0030`) at `0xfed8_1500..0xfed8_1900` (256 pins).
     pub gpio: AmdGpio,
@@ -1764,6 +1768,7 @@ impl Phoenix {
                 }
             }),
             isa_irqs,
+            serial_irqs: Vec::new(),
             uarts,
             gpio: AmdGpio::new(256),
             pci_intr: PciIntr::default(),
@@ -1847,6 +1852,13 @@ impl Phoenix {
             upstream_bridge,
             endpoint,
         });
+    }
+
+    /// The line an LPC or eSPI peripheral raises serial IRQ `irq` on.
+    pub fn serial_irq_line(&mut self, irq: SerialIrq) -> Line {
+        let line = Line::new();
+        self.serial_irqs.push((irq, line.clone()));
+        line
     }
 
     /// Attaches a PCIe NIC endpoint behind `nic_bridge` (`00:02.1`), ensuring the
@@ -2779,6 +2791,9 @@ impl Chipset for Phoenix {
         self.hpet.tick(&mut self.ioapic);
         self.pci_intr
             .deliver_uarts(&self.uarts, &mut self.ioapic, &self.isa_irqs);
+        for (irq, line) in &self.serial_irqs {
+            irq.deliver(line, &mut self.ioapic, &self.isa_irqs);
+        }
         if let Some(buses) = &mut self.i2c {
             let amba = self.fch_mmio.powered(17);
             for (bus, (controller, line)) in buses.iter_mut().enumerate() {
