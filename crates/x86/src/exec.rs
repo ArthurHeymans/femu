@@ -3,7 +3,9 @@
 mod vector;
 
 use femu_bus::Width;
-use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, ConditionCode, CpuidFeature, EncodingKind, Instruction, Mnemonic, OpKind, Register,
+};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
@@ -303,6 +305,17 @@ impl Cpu {
         }
     }
 
+    /// Whether a VEX instruction may run. One that uses vector state needs
+    /// CR4.OSXSAVE and XCR0 bits 1 and 2 (SDM Vol. 1 14.3); the VEX-encoded
+    /// general-register instructions of BMI1 and BMI2 do not.
+    fn vex_enabled(&self, instr: &Instruction) -> bool {
+        let gpr_only = instr
+            .cpuid_features()
+            .iter()
+            .all(|f| matches!(f, CpuidFeature::BMI1 | CpuidFeature::BMI2));
+        gpr_only || self.cr4 & (1 << 18) != 0 && self.xcr0 & 0b110 == 0b110
+    }
+
     fn ensure_vex(instr: &Instruction) -> Exec {
         if instr.encoding() != EncodingKind::VEX {
             return unimplemented(format!(
@@ -476,7 +489,7 @@ impl Cpu {
     pub(crate) fn execute(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
         use Mnemonic as M;
 
-        if instr.is_invalid() {
+        if instr.is_invalid() || instr.encoding() == EncodingKind::VEX && !self.vex_enabled(instr) {
             return Err(Fault::InvalidOpcode.into());
         }
         if let Some((op, width)) = string_op(instr) {
