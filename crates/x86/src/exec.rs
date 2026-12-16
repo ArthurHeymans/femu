@@ -1,13 +1,17 @@
 //! Instruction semantics.
 
+mod vector;
+
 use femu_bus::Width;
 use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
     CR0_PG, CR4_PAE, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
-    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, Table, unimplemented,
+    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
+    IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Table, unimplemented,
 };
+use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
 
 /// How many iterations of a repeated string instruction run per step. The
@@ -482,7 +486,8 @@ impl Cpu {
             | M::Prefetcht2
             | M::Prefetchnta
             | M::Prefetchw
-            | M::Clflushopt => {}
+            | M::Clflushopt
+            | M::Clwb => {}
             M::Ud1 | M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // A non-temporal store is a store: there is no cache to bypass.
@@ -579,19 +584,6 @@ impl Cpu {
                     res |= lane << (i * 32);
                 }
                 self.write_xmm(env, instr, 0, res)?;
-            }
-            M::Pshufb => {
-                let dst = self.read_xmm(env, instr, 0)?.to_le_bytes();
-                let mask = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let mut out = [0u8; 16];
-                for i in 0..16 {
-                    out[i] = if mask[i] & 0x80 != 0 {
-                        0
-                    } else {
-                        dst[usize::from(mask[i] & 0x0f)]
-                    };
-                }
-                self.write_xmm(env, instr, 0, u128::from_le_bytes(out))?;
             }
             M::Palignr => {
                 let dst_reg = instr.op_register(0);
@@ -931,26 +923,6 @@ impl Cpu {
                 }
                 self.write(env, instr, 0, mask)?;
             }
-            M::Punpcklbw | M::Punpcklwd | M::Punpckldq | M::Punpcklqdq => {
-                let dst_reg = instr.op_register(0);
-                let a = self.xmm[dst_reg.number()].to_le_bytes();
-                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let elem = match instr.mnemonic() {
-                    M::Punpcklbw => 1,
-                    M::Punpcklwd => 2,
-                    M::Punpckldq => 4,
-                    M::Punpcklqdq => 8,
-                    _ => unreachable!(),
-                };
-                let mut out = [0u8; 16];
-                for i in 0..(8 / elem) {
-                    out[i * 2 * elem..i * 2 * elem + elem]
-                        .copy_from_slice(&a[i * elem..(i + 1) * elem]);
-                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
-                        .copy_from_slice(&b[i * elem..(i + 1) * elem]);
-                }
-                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
-            }
             M::Paddb
             | M::Paddw
             | M::Paddd
@@ -1135,27 +1107,6 @@ impl Cpu {
                 let src = self.xmm[instr.op_register(1).number()];
                 self.xmm[instr.op_register(0).number()] =
                     (dst & !0xffff_ffff_ffff_ffff) | (src >> 64);
-            }
-            M::Punpckhbw | M::Punpckhwd | M::Punpckhdq | M::Punpckhqdq => {
-                let dst_reg = instr.op_register(0);
-                let a = self.xmm[dst_reg.number()].to_le_bytes();
-                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let elem = match instr.mnemonic() {
-                    M::Punpckhbw => 1,
-                    M::Punpckhwd => 2,
-                    M::Punpckhdq => 4,
-                    M::Punpckhqdq => 8,
-                    _ => unreachable!(),
-                };
-                let mut out = [0u8; 16];
-                for i in 0..(8 / elem) {
-                    let src_off = 8 + i * elem;
-                    out[i * 2 * elem..i * 2 * elem + elem]
-                        .copy_from_slice(&a[src_off..src_off + elem]);
-                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
-                        .copy_from_slice(&b[src_off..src_off + elem]);
-                }
-                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
             }
             M::Pslldq => {
                 let reg = instr.op_register(0);
@@ -1691,8 +1642,13 @@ impl Cpu {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 let val = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1); no unsupported bits.
-                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !7 != 0 {
+                // The bits the processor supports are CPUID 0xd.0 EDX:EAX; the
+                // interpreter holds state for x87, SSE and YMM only.
+                let [eax, _, _, edx] = env.cpuid(0xd, 0);
+                let supported =
+                    (u64::from(edx) << 32 | u64::from(eax)) & crate::isa::XCR0_IMPLEMENTED;
+                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1).
+                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !supported != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 self.xcr0 = val;
@@ -1709,29 +1665,45 @@ impl Cpu {
             | M::Xsaves64 => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
-                for off in (0..512u64).step_by(8) {
-                    self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
-                }
-                self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
-                self.write_linear(env, base.wrapping_add(2), Width::B2, u64::from(self.fpu_sw))?;
-                self.write_linear(
-                    env,
-                    base.wrapping_add(0x18),
-                    Width::B4,
-                    u64::from(self.mxcsr),
-                )?;
-                self.write_linear(env, base.wrapping_add(0x1c), Width::B4, 0x0000_ffff)?;
-                for (i, &m) in self.mm.iter().enumerate() {
-                    self.write_linear(env, base.wrapping_add(0x20 + i as u64 * 16), Width::B8, m)?;
-                }
-                for (i, &x) in self.xmm.iter().enumerate() {
-                    let at = base.wrapping_add(0xa0 + i as u64 * 16);
-                    self.write_linear(env, at, Width::B8, x as u64)?;
-                    self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
-                }
-                if !matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64) {
+                let fxsave = matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64);
+                // The requested-feature bitmap: XSAVE stores only the
+                // components in XCR0 and EDX:EAX; FXSAVE stores x87 and SSE.
+                let bv = if fxsave {
+                    0b11
+                } else {
                     let mask = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                    let bv = self.xcr0 & mask;
+                    self.xcr0 & mask
+                };
+                if bv & 1 != 0 {
+                    for off in (0..0x18u64).chain(0x20..0xa0).step_by(8) {
+                        self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                    }
+                    self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
+                    self.write_linear(
+                        env,
+                        base.wrapping_add(2),
+                        Width::B2,
+                        u64::from(self.fpu_sw),
+                    )?;
+                    for (i, &m) in self.mm.iter().enumerate() {
+                        let at = base.wrapping_add(0x20 + i as u64 * 16);
+                        self.write_linear(env, at, Width::B8, m)?;
+                    }
+                }
+                // MXCSR belongs to both SSE and AVX state.
+                if bv & 0b110 != 0 {
+                    let at = base.wrapping_add(0x18);
+                    self.write_linear(env, at, Width::B4, u64::from(self.mxcsr))?;
+                    self.write_linear(env, at.wrapping_add(4), Width::B4, 0x0000_ffff)?;
+                }
+                if bv & 0b10 != 0 {
+                    for (i, &x) in self.xmm.iter().enumerate() {
+                        let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                        self.write_linear(env, at, Width::B8, x as u64)?;
+                        self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
+                    }
+                }
+                if !fxsave {
                     let compact = matches!(
                         instr.mnemonic(),
                         M::Xsavec | M::Xsavec64 | M::Xsaves | M::Xsaves64
@@ -2242,6 +2214,40 @@ impl Cpu {
                 self.set_flag(ZF, count == 0);
                 self.write(env, instr, 0, u64::from(count))?;
             }
+            M::Movbe => {
+                let value = self.read(env, instr, 1)?;
+                let swapped = match self.width(instr, 0)? {
+                    Width::B2 => u64::from((value as u16).swap_bytes()),
+                    Width::B4 => u64::from((value as u32).swap_bytes()),
+                    _ => value.swap_bytes(),
+                };
+                self.write(env, instr, 0, swapped)?;
+            }
+            M::Pdep | M::Pext => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let mask = self.read(env, instr, 2)? & w.mask();
+                let deposit = instr.mnemonic() == M::Pdep;
+                // The set bits of the mask, lowest first, pair with the low bits.
+                let result = (0..64).filter(|bit| mask >> bit & 1 != 0).enumerate().fold(
+                    0u64,
+                    |acc, (low, bit)| {
+                        let (from, to) = if deposit { (low, bit) } else { (bit, low) };
+                        acc | (src >> from & 1) << to
+                    },
+                );
+                self.write(env, instr, 0, result)?;
+            }
+            // ADCX carries through CF only, ADOX through OF only.
+            M::Adcx | M::Adox => {
+                let w = self.width(instr, 0)?;
+                let flag = if instr.mnemonic() == M::Adcx { CF } else { OF };
+                let a = self.read(env, instr, 0)? & w.mask();
+                let b = self.read(env, instr, 1)? & w.mask();
+                let sum = u128::from(a) + u128::from(b) + u128::from(self.flags & flag != 0);
+                self.set_flag(flag, sum >> w.bits() != 0);
+                self.write(env, instr, 0, sum as u64 & w.mask())?;
+            }
             M::Popcnt => {
                 let w = self.width(instr, 0)?;
                 let src = self.read(env, instr, 1)? & w.mask();
@@ -2560,6 +2566,64 @@ impl Cpu {
                     long: false,
                 };
             }
+            M::Sysenter => {
+                let cs = (self.sysenter_cs as u16) & !3;
+                if !self.protected() || cs == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let long = self.efer & EFER_LMA != 0;
+                self.flags &= !(IF | VM | RF);
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: !long,
+                    long,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: cs.wrapping_add(8),
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+                if long {
+                    self.gpr[gpr::SP] = self.sysenter_esp;
+                    self.ip = self.sysenter_eip;
+                } else {
+                    self.set_reg(gpr::SP, Width::B4, self.sysenter_esp);
+                    self.ip = self.sysenter_eip & 0xffff_ffff;
+                }
+            }
+            M::Sysexit | M::Sysexitq => {
+                let cs = (self.sysenter_cs as u16) & !3;
+                if !self.protected() || self.cpl() != 0 || cs == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let long = instr.mnemonic() == M::Sysexitq;
+                let (code, stack) = if long { (32, 40) } else { (16, 24) };
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs.wrapping_add(code) | 3,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: !long,
+                    long,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: cs.wrapping_add(stack) | 3,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+                if long {
+                    self.gpr[gpr::SP] = self.gpr[gpr::CX];
+                    self.ip = self.gpr[gpr::DX];
+                } else {
+                    self.set_reg(gpr::SP, Width::B4, self.gpr[gpr::CX]);
+                    self.ip = self.gpr[gpr::DX] & 0xffff_ffff;
+                }
+            }
             M::Sysret | M::Sysretq => {
                 self.ip = self.gpr[gpr::CX];
                 self.flags = ((self.gpr[11] as u32) & 0x003c_7fd7) | 2;
@@ -2725,6 +2789,8 @@ impl Cpu {
             }
             M::Clts => self.cr0 &= !(1 << 3),
             M::Invd | M::Wbinvd => env.cache_invalidated(),
+            // Write-back without invalidation: there is nothing to write back.
+            M::Wbnoinvd => {}
             M::Invlpg | M::Invpcid => self.flush_tlb(),
             M::Clflush | M::Prefetch | M::Serialize | M::Endbr32 | M::Endbr64 => {}
             M::Cpuid => {
@@ -2739,6 +2805,18 @@ impl Cpu {
                         regs[2] &= !(1 << 27);
                     }
                 }
+                if leaf == 0xd && subleaf == 0 {
+                    // EBX is the XSAVE area size for the components enabled in
+                    // XCR0: the 576-byte legacy region and header, and each
+                    // other component at the offset 0xd.i reports.
+                    regs[1] = (2..64)
+                        .filter(|bit| self.xcr0 >> bit & 1 != 0)
+                        .map(|bit| {
+                            let [size, offset, ..] = env.cpuid(0xd, bit);
+                            offset + size
+                        })
+                        .fold(576, u32::max);
+                }
                 for (index, value) in [gpr::AX, gpr::BX, gpr::CX, gpr::DX].into_iter().zip(regs) {
                     self.set_reg(index, Width::B4, value.into());
                 }
@@ -2747,6 +2825,9 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = match index {
                     IA32_EFER => self.efer,
+                    IA32_SYSENTER_CS => self.sysenter_cs,
+                    IA32_SYSENTER_ESP => self.sysenter_esp,
+                    IA32_SYSENTER_EIP => self.sysenter_eip,
                     IA32_STAR => self.star,
                     IA32_LSTAR => self.lstar,
                     IA32_CSTAR => self.cstar,
@@ -2763,6 +2844,9 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
                 match index {
+                    IA32_SYSENTER_CS => self.sysenter_cs = value,
+                    IA32_SYSENTER_ESP => self.sysenter_esp = value,
+                    IA32_SYSENTER_EIP => self.sysenter_eip = value,
                     IA32_STAR => self.star = value,
                     IA32_LSTAR => self.lstar = value,
                     IA32_CSTAR => self.cstar = value,
@@ -2784,6 +2868,41 @@ impl Cpu {
                 let value = env.rdtsc();
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            M::Rdpid => {
+                let aux = env.rdmsr(0xc000_0103).unwrap_or(0);
+                self.write(env, instr, 0, aux)?;
+            }
+            // AMD RDPRU: register 0 is MPERF, 1 is APERF; others read as
+            // zero with CF clear.
+            M::Rdpru => {
+                let msr = match self.gpr[gpr::CX] as u32 {
+                    0 => Some(0xe7),
+                    1 => Some(0xe8),
+                    _ => None,
+                };
+                let value = msr.map_or(0, |index| env.rdmsr(index).unwrap_or(0));
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+                self.flags &= !STATUS;
+                self.set_flag(CF, msr.is_some());
+            }
+            // Zeroes the 64-byte line rAX points into.
+            M::Clzero => {
+                let width = match instr.code() {
+                    Code::Clzerow => Width::B2,
+                    Code::Clzerod => Width::B4,
+                    _ => Width::B8,
+                };
+                let segment = match instr.segment_prefix() {
+                    Register::None => seg::DS,
+                    reg => reg.number(),
+                };
+                let line = self.reg(gpr::AX, width) & !63;
+                for offset in (0..64).step_by(8) {
+                    let at = self.linear(segment, line + offset);
+                    self.write_linear(env, at, Width::B8, 0)?;
+                }
             }
             M::Rdtscp => {
                 let value = env.rdtsc();
@@ -2836,7 +2955,7 @@ impl Cpu {
                 }
                 self.xmm[dst] = out;
             }
-            _ => return unimplemented("no semantics"),
+            _ => return self.execute_vector(env, instr),
         }
         Ok(())
     }

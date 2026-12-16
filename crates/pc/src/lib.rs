@@ -31,6 +31,7 @@ use femu_bus::{Hit, Width};
 
 pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
 pub use femu_x86::SmmFormat;
+pub use femu_x86::isa::{Extension, Mismatch};
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
 
@@ -245,4 +246,34 @@ pub struct CpuModel {
     pub tsc_mhz: u64,
     /// SMM state-save layout for every core of this processor.
     pub smm_format: SmmFormat,
+}
+
+impl CpuModel {
+    /// The topology of every core: [`CpuModel::topology`], or flat when it is empty.
+    pub fn topologies(&self) -> Vec<CpuTopology> {
+        if self.topology.is_empty() {
+            (0..self.cores)
+                .map(|id| CpuTopology::flat(id as u32, self.cores))
+                .collect()
+        } else {
+            self.topology.clone()
+        }
+    }
+
+    /// What is wrong with some core's CPUID: extensions the interpreter
+    /// does not implement, missing prerequisites, or a leaf 0xd that
+    /// disagrees with the rest. [`Machine::new`] refuses a model with any.
+    pub fn cpuid_mismatches(&self) -> Vec<Mismatch> {
+        let mut found = Vec::new();
+        for topology in self.topologies() {
+            for m in
+                femu_x86::isa::mismatches(|leaf, subleaf| (self.cpuid)(leaf, subleaf, topology))
+            {
+                if !found.contains(&m) {
+                    found.push(m);
+                }
+            }
+        }
+        found
+    }
 }
