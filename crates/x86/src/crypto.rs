@@ -1,5 +1,5 @@
-//! AES-NI rounds and carry-less multiplication (FIPS 197, Intel SDM Vol. 2
-//! AESENC through AESKEYGENASSIST and PCLMULQDQ).
+//! AES-NI rounds, carry-less multiplication and CRC32C (FIPS 197, Intel SDM
+//! Vol. 2 AESENC through AESKEYGENASSIST, PCLMULQDQ and CRC32).
 //!
 //! The AES state is the 16 bytes of an XMM register in FIPS 197 column-major
 //! order: byte `4 * column + row`.
@@ -134,4 +134,16 @@ pub(crate) fn pclmulqdq(a: u128, b: u128, imm8: u8) -> u128 {
     (0..64)
         .filter(|bit| x >> bit & 1 != 0)
         .fold(0, |acc, bit| acc ^ y << bit)
+}
+
+/// `CRC32`: CRC-32C (Castagnoli, reflected polynomial 0x82f63b78) of
+/// `bytes`, continuing from `crc` without pre- or post-inversion.
+pub(crate) fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 != 0 { 0x82f6_3b78 } else { 0 };
+        }
+    }
+    crc
 }

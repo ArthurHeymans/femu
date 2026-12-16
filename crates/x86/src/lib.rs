@@ -16,6 +16,7 @@ mod cpu;
 mod crypto;
 mod exec;
 pub mod isa;
+mod pcmpstr;
 mod simd;
 mod system;
 
