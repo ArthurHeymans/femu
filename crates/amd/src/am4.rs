@@ -266,9 +266,9 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         0x1 => [
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
-            // Clear AVX/FMA/F16C, which the interpreter does not implement, and
-            // OSXSAVE/SSE4.2; keep x2APIC clear on AM4 xAPIC mode.
-            0x46c8_220b,
+            // Clear AVX/FMA/F16C, which the interpreter does not implement;
+            // keep x2APIC clear on AM4 xAPIC mode.
+            0x46d8_220b,
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
