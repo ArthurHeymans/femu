@@ -120,18 +120,19 @@ pub struct System<C: Chipset> {
 impl<C: Chipset> Machine<C> {
     /// `clock` is the one the chipset's devices were built with.
     pub fn new(chipset: C, model: CpuModel, clock: Clock, trace: Trace) -> Self {
-        let topologies: Vec<CpuTopology> = if model.topology.is_empty() {
-            (0..model.cores)
-                .map(|id| CpuTopology::flat(id as u32, model.cores))
-                .collect()
-        } else {
+        if !model.topology.is_empty() {
             assert_eq!(
                 model.topology.len(),
                 model.cores,
                 "CpuModel::topology length must match CpuModel::cores"
             );
-            model.topology
-        };
+        }
+        let missing = model.unimplemented_extensions();
+        assert!(
+            missing.is_empty(),
+            "CPUID advertises extensions the interpreter does not implement: {missing:?}"
+        );
+        let topologies = model.topologies();
         let core_sockets: Vec<u8> = topologies.iter().map(|t| t.socket).collect();
         let mut msrs = MsrBank::new_with_sockets(&model.msrs, &core_sockets);
         // Only the boot processor has the BSP flag (bit 8) in IA32_APIC_BASE.

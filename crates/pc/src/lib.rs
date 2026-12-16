@@ -31,6 +31,7 @@ use femu_bus::{Hit, Width};
 
 pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
 pub use femu_x86::SmmFormat;
+pub use femu_x86::isa::Extension;
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
 
@@ -245,4 +246,33 @@ pub struct CpuModel {
     pub tsc_mhz: u64,
     /// SMM state-save layout for every core of this processor.
     pub smm_format: SmmFormat,
+}
+
+impl CpuModel {
+    /// The topology of every core: [`CpuModel::topology`], or flat when it is empty.
+    pub fn topologies(&self) -> Vec<CpuTopology> {
+        if self.topology.is_empty() {
+            (0..self.cores)
+                .map(|id| CpuTopology::flat(id as u32, self.cores))
+                .collect()
+        } else {
+            self.topology.clone()
+        }
+    }
+
+    /// The instruction-set extensions some core's CPUID advertises that the
+    /// interpreter does not implement. [`Machine::new`] refuses a model with any.
+    pub fn unimplemented_extensions(&self) -> Vec<Extension> {
+        let mut missing = Vec::new();
+        for topology in self.topologies() {
+            for ext in
+                femu_x86::isa::unimplemented(|leaf, subleaf| (self.cpuid)(leaf, subleaf, topology))
+            {
+                if !missing.contains(&ext) {
+                    missing.push(ext);
+                }
+            }
+        }
+        missing
+    }
 }
