@@ -139,11 +139,12 @@ extensions! {
     Rdrand = (0x1, 0, Ecx, 30), [RDRAND], Complete;
     Fsgsbase = (0x7, 0, Ebx, 0), [FSGSBASE], Complete;
     Bmi1 = (0x7, 0, Ebx, 3), [BMI1], Complete;
-    Hle = (0x7, 0, Ebx, 4), [HLE], Incomplete;
+    /// XTEST, which iced files under HLE or RTM.
+    Hle = (0x7, 0, Ebx, 4), [HLE_or_RTM], Incomplete;
     Avx2 = (0x7, 0, Ebx, 5), [AVX2], Incomplete;
     Bmi2 = (0x7, 0, Ebx, 8), [BMI2], Complete;
     Invpcid = (0x7, 0, Ebx, 10), [INVPCID], Complete;
-    Rtm = (0x7, 0, Ebx, 11), [RTM], Incomplete;
+    Rtm = (0x7, 0, Ebx, 11), [RTM, HLE_or_RTM], Incomplete;
     Mpx = (0x7, 0, Ebx, 14), [MPX], Incomplete;
     Avx512f = (0x7, 0, Ebx, 16), [AVX512F], Incomplete;
     Avx512dq = (0x7, 0, Ebx, 17), [AVX512DQ], Incomplete;
@@ -206,15 +207,17 @@ extensions! {
     /// XSAVES and XRSTORS run as XSAVEC and XRSTOR: no CPL check, and
     /// IA32_XSS is ignored.
     Xsaves = (0xd, 1, Eax, 3), [XSAVES], Inexact;
-    /// VMRUN, VMLOAD, VMSAVE, CLGI, STGI, INVLPGA and VMMCALL.
-    Svm = (0x8000_0001, 0, Ecx, 2), [SVM], Incomplete;
+    /// VMRUN, VMLOAD, VMSAVE, CLGI, INVLPGA and VMMCALL, and STGI, which
+    /// SKINIT also provides.
+    Svm = (0x8000_0001, 0, Ecx, 2), [SVM, SKINIT_or_SVM], Incomplete;
     /// LZCNT (AMD's ABM flag; POPCNT has its own).
     Lzcnt = (0x8000_0001, 0, Ecx, 5), [LZCNT], Complete;
     Sse4a = (0x8000_0001, 0, Ecx, 6), [SSE4A], Complete;
     /// PREFETCH and PREFETCHW (AMD's 3DNowPrefetch flag).
     Prefetchw = (0x8000_0001, 0, Ecx, 8), [PREFETCHW], Complete;
     Xop = (0x8000_0001, 0, Ecx, 11), [XOP], Incomplete;
-    Skinit = (0x8000_0001, 0, Ecx, 12), [SKINIT], Incomplete;
+    /// SKINIT and STGI, which iced files under SKINIT or SVM.
+    Skinit = (0x8000_0001, 0, Ecx, 12), [SKINIT_or_SVM], Incomplete;
     Lwp = (0x8000_0001, 0, Ecx, 15), [LWP], Incomplete;
     Fma4 = (0x8000_0001, 0, Ecx, 16), [FMA4], Incomplete;
     Tbm = (0x8000_0001, 0, Ecx, 21), [TBM], Incomplete;

@@ -4,7 +4,7 @@
 //! The instructions come from decoding the legacy and VEX opcode space with
 //! `iced-x86`, the decoder the interpreter uses, in 64-bit mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use femu_x86::isa::{Extension, Support};
 use femu_x86::{Cpu, Env, Trap, Width, seg};
@@ -230,6 +230,111 @@ fn support_matches_the_interpreter() {
         println!("{ext}: {missing:?}");
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// iced instruction classes that no [`Extension`] row covers: the base
+/// architecture, which has no CPUID flag, and instructions of other vendors,
+/// other eras or other modes that no CPU model in femu advertises.
+const NO_ROW: &[CpuidFeature] = {
+    use CpuidFeature::*;
+    &[
+        // The base architecture.
+        INTEL8086,
+        INTEL8086_ONLY,
+        INTEL186,
+        INTEL286,
+        INTEL286_ONLY,
+        INTEL386,
+        INTEL386_ONLY,
+        INTEL386_A0_ONLY,
+        INTEL486,
+        INTEL486_A_ONLY,
+        X64,
+        CPUID,
+        PAUSE,
+        MULTIBYTENOP,
+        SMM,
+        RDPMC,
+        FPU287XL_ONLY,
+        FPU387SL_ONLY,
+        UMOV,
+        MOV_TR,
+        // Other vendors, eras and modes.
+        IA64,
+        KNC,
+        UDBG,
+        OSS,
+        CENTAUR_AIS,
+        CL1INVMB,
+        PCOMMIT,
+        CYRIX_D3NOW,
+        CYRIX_DDI,
+        CYRIX_DMI,
+        CYRIX_EMMI,
+        CYRIX_FPU,
+        CYRIX_SHR,
+        CYRIX_SMINT,
+        CYRIX_SMINT_0F7E,
+        CYRIX_SMM,
+        PADLOCK_ACE,
+        PADLOCK_GMI,
+        PADLOCK_PHE,
+        PADLOCK_PMM,
+        PADLOCK_RNG,
+        PADLOCK_UNDOC,
+        SGX1,
+        TDX,
+        TSE,
+        // Recent Intel extensions no femu CPU model has.
+        AMX_COMPLEX,
+        AMX_FP16,
+        AVX_VNNI_INT16,
+        FRED,
+        LKGS,
+        MSRLIST,
+        PREFETCHITI,
+        PTWRITE,
+        RAO_INT,
+        SHA512,
+        SM3,
+        SM4,
+        WRMSRNS,
+    ]
+};
+
+/// Every instruction class iced knows has an [`Extension`] row or is in
+/// [`NO_ROW`], and every class a row names has instructions, so a row
+/// cannot promise nothing and a model cannot advertise an unlisted class.
+#[test]
+fn every_instruction_class_has_one_place() {
+    let rows: Vec<CpuidFeature> = Extension::ALL
+        .iter()
+        .flat_map(|ext| ext.instructions().iter().copied())
+        .collect();
+    let used: Vec<CpuidFeature> = Code::values()
+        .flat_map(|code| code.cpuid_features().iter().copied())
+        .collect();
+    let unplaced: BTreeSet<String> = used
+        .iter()
+        .filter(|f| !rows.contains(f) && !NO_ROW.contains(f))
+        .map(|f| format!("{f:?}"))
+        .collect();
+    let vacuous: BTreeSet<String> = rows
+        .iter()
+        .chain(NO_ROW)
+        .filter(|f| !used.contains(f))
+        .map(|f| format!("{f:?}"))
+        .collect();
+    let both: BTreeSet<String> = NO_ROW
+        .iter()
+        .filter(|f| rows.contains(f))
+        .map(|f| format!("{f:?}"))
+        .collect();
+    assert!(
+        unplaced.is_empty() && vacuous.is_empty() && both.is_empty(),
+        "classes with no row: {unplaced:?}; classes no instruction has: {vacuous:?}; \
+         classes in a row and in NO_ROW: {both:?}"
+    );
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
