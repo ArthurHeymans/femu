@@ -12,6 +12,7 @@ use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
 use femu_aspeed::host::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_bus::Clock;
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
 use femu_pci::Bdf;
 
 /// Options for building an SP5/SP6 server board.
@@ -139,6 +140,18 @@ pub fn tyan_s8040(
         Bdf::new(0x40, 0x05, 3),
         Some(AstVga::ast1150_bridge()),
         Box::new(AstVga::ast2600()),
+    );
+    // Onboard I210 LAN1 (lane 132, 40:05.1, the Siena NIC slot that --nic
+    // and --pxe replace) and LAN2 (lane 133, 40:05.2).
+    let i210 = |mac| {
+        let cfg = IntelGbEConfig::new(MacFamily::DiscreteI210).with_mac(mac);
+        Box::new(IntelGbE::new(cfg, Box::new(LoopbackWire::new())))
+    };
+    soc.attach_nic(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]));
+    soc.attach_pcie_endpoint(
+        Bdf::new(0x40, 0x05, 2),
+        None,
+        i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02]),
     );
     Ok(soc)
 }
