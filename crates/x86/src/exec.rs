@@ -1642,8 +1642,13 @@ impl Cpu {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 let val = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1); no unsupported bits.
-                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !7 != 0 {
+                // The bits the processor supports are CPUID 0xd.0 EDX:EAX; the
+                // interpreter holds state for x87, SSE and YMM only.
+                let [eax, _, _, edx] = env.cpuid(0xd, 0);
+                let supported =
+                    (u64::from(edx) << 32 | u64::from(eax)) & crate::isa::XCR0_IMPLEMENTED;
+                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1).
+                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !supported != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 self.xcr0 = val;
@@ -1660,29 +1665,45 @@ impl Cpu {
             | M::Xsaves64 => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
-                for off in (0..512u64).step_by(8) {
-                    self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
-                }
-                self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
-                self.write_linear(env, base.wrapping_add(2), Width::B2, u64::from(self.fpu_sw))?;
-                self.write_linear(
-                    env,
-                    base.wrapping_add(0x18),
-                    Width::B4,
-                    u64::from(self.mxcsr),
-                )?;
-                self.write_linear(env, base.wrapping_add(0x1c), Width::B4, 0x0000_ffff)?;
-                for (i, &m) in self.mm.iter().enumerate() {
-                    self.write_linear(env, base.wrapping_add(0x20 + i as u64 * 16), Width::B8, m)?;
-                }
-                for (i, &x) in self.xmm.iter().enumerate() {
-                    let at = base.wrapping_add(0xa0 + i as u64 * 16);
-                    self.write_linear(env, at, Width::B8, x as u64)?;
-                    self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
-                }
-                if !matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64) {
+                let fxsave = matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64);
+                // The requested-feature bitmap: XSAVE stores only the
+                // components in XCR0 and EDX:EAX; FXSAVE stores x87 and SSE.
+                let bv = if fxsave {
+                    0b11
+                } else {
                     let mask = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                    let bv = self.xcr0 & mask;
+                    self.xcr0 & mask
+                };
+                if bv & 1 != 0 {
+                    for off in (0..0x18u64).chain(0x20..0xa0).step_by(8) {
+                        self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                    }
+                    self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
+                    self.write_linear(
+                        env,
+                        base.wrapping_add(2),
+                        Width::B2,
+                        u64::from(self.fpu_sw),
+                    )?;
+                    for (i, &m) in self.mm.iter().enumerate() {
+                        let at = base.wrapping_add(0x20 + i as u64 * 16);
+                        self.write_linear(env, at, Width::B8, m)?;
+                    }
+                }
+                // MXCSR belongs to both SSE and AVX state.
+                if bv & 0b110 != 0 {
+                    let at = base.wrapping_add(0x18);
+                    self.write_linear(env, at, Width::B4, u64::from(self.mxcsr))?;
+                    self.write_linear(env, at.wrapping_add(4), Width::B4, 0x0000_ffff)?;
+                }
+                if bv & 0b10 != 0 {
+                    for (i, &x) in self.xmm.iter().enumerate() {
+                        let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                        self.write_linear(env, at, Width::B8, x as u64)?;
+                        self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
+                    }
+                }
+                if !fxsave {
                     let compact = matches!(
                         instr.mnemonic(),
                         M::Xsavec | M::Xsavec64 | M::Xsaves | M::Xsaves64
@@ -2783,6 +2804,18 @@ impl Cpu {
                     } else {
                         regs[2] &= !(1 << 27);
                     }
+                }
+                if leaf == 0xd && subleaf == 0 {
+                    // EBX is the XSAVE area size for the components enabled in
+                    // XCR0: the 576-byte legacy region and header, and each
+                    // other component at the offset 0xd.i reports.
+                    regs[1] = (2..64)
+                        .filter(|bit| self.xcr0 >> bit & 1 != 0)
+                        .map(|bit| {
+                            let [size, offset, ..] = env.cpuid(0xd, bit);
+                            offset + size
+                        })
+                        .fold(576, u32::max);
                 }
                 for (index, value) in [gpr::AX, gpr::BX, gpr::CX, gpr::DX].into_iter().zip(regs) {
                     self.set_reg(index, Width::B4, value.into());
