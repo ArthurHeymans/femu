@@ -1,11 +1,13 @@
-//! Packed-integer instructions with both MMX and SSE forms. An MMX form
-//! works on the low 8 bytes.
+//! AES-NI and PCLMULQDQ, and the MMX forms of PSHUFB and PUNPCK.
+//!
+//! The legacy forms write their first operand. The VEX forms exist here only
+//! at 128 bits; they zero the upper half of the YMM register.
 
 use femu_bus::Width;
-use iced_x86::{Instruction, Mnemonic, OpKind};
+use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind};
 
 use crate::cpu::{Cpu, Env, Exec, unimplemented};
-use crate::simd;
+use crate::{crypto, simd};
 
 /// The register a two-operand MMX or SSE packed-integer instruction writes.
 #[derive(Clone, Copy)]
@@ -71,10 +73,62 @@ impl Cpu {
         Ok(value)
     }
 
+    /// Rejects the 256-bit VEX forms, which belong to AVX2 and VAES.
+    fn vex128(instr: &Instruction) -> Exec {
+        let ymm = (0..instr.op_count()).any(|op| match instr.op_kind(op) {
+            OpKind::Register => instr.op_register(op).is_ymm(),
+            OpKind::Memory => instr.memory_size().size() == 32,
+            _ => false,
+        });
+        if ymm {
+            return unimplemented(format!("{:?} on YMM registers", instr.mnemonic()));
+        }
+        Ok(())
+    }
+
+    /// The two sources of `dst, src` (legacy) or `dst, src1, src2` (VEX).
+    fn sources(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec<(u128, u128)> {
+        if instr.encoding() == EncodingKind::VEX {
+            Self::vex128(instr)?;
+            Ok((
+                self.read_vector(env, instr, 1)?,
+                self.read_vector(env, instr, 2)?,
+            ))
+        } else {
+            Ok((
+                self.read_vector(env, instr, 0)?,
+                self.read_vector(env, instr, 1)?,
+            ))
+        }
+    }
+
+    /// Writes the destination XMM register; a VEX form clears bits 255:128.
+    fn set_result(&mut self, instr: &Instruction, value: u128) {
+        let n = instr.op_register(0).number();
+        self.xmm[n] = value;
+        if instr.encoding() == EncodingKind::VEX {
+            self.ymm_hi[n] = 0;
+        }
+    }
+
     /// Runs `instr` if it belongs to this module's extensions.
     pub(super) fn execute_vector(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
         use Mnemonic as M;
+        let imm = instr.immediate8();
         match instr.mnemonic() {
+            // AES-NI and PCLMULQDQ.
+            M::Aesenc | M::Vaesenc => self.binary(env, instr, crypto::aesenc)?,
+            M::Aesenclast | M::Vaesenclast => self.binary(env, instr, crypto::aesenclast)?,
+            M::Aesdec | M::Vaesdec => self.binary(env, instr, crypto::aesdec)?,
+            M::Aesdeclast | M::Vaesdeclast => self.binary(env, instr, crypto::aesdeclast)?,
+            M::Aesimc | M::Vaesimc => self.unary(env, instr, crypto::aesimc)?,
+            M::Aeskeygenassist | M::Vaeskeygenassist => {
+                self.unary(env, instr, |v| crypto::aeskeygenassist(v, imm))?;
+            }
+            M::Pclmulqdq | M::Vpclmulqdq => {
+                self.binary(env, instr, |a, b| crypto::pclmulqdq(a, b, imm))?;
+            }
+
             M::Pshufb => {
                 let (dst, a, b) = self.packed(env, instr)?;
                 self.set_packed(dst, simd::pshufb_n(a, b, dst.bytes()));
@@ -102,6 +156,28 @@ impl Cpu {
 
             _ => return unimplemented("no semantics"),
         }
+        Ok(())
+    }
+
+    /// `dst = f(src1, src2)` for a two-source SSE instruction.
+    fn binary(
+        &mut self,
+        env: &mut impl Env,
+        instr: &Instruction,
+        f: impl Fn(u128, u128) -> u128,
+    ) -> Exec {
+        let (a, b) = self.sources(env, instr)?;
+        self.set_result(instr, f(a, b));
+        Ok(())
+    }
+
+    /// `dst = f(src)` for a one-source SSE instruction.
+    fn unary(&mut self, env: &mut impl Env, instr: &Instruction, f: impl Fn(u128) -> u128) -> Exec {
+        if instr.encoding() == EncodingKind::VEX {
+            Self::vex128(instr)?;
+        }
+        let src = self.read_vector(env, instr, 1)?;
+        self.set_result(instr, f(src));
         Ok(())
     }
 }

@@ -109,7 +109,7 @@ extensions! {
     Sse = (0x1, 0, Edx, 25), [SSE], Baseline;
     Sse2 = (0x1, 0, Edx, 26), [SSE2], Baseline;
     Sse3 = (0x1, 0, Ecx, 0), [SSE3], Incomplete;
-    Pclmulqdq = (0x1, 0, Ecx, 1), [PCLMULQDQ], Incomplete;
+    Pclmulqdq = (0x1, 0, Ecx, 1), [PCLMULQDQ], Complete;
     Monitor = (0x1, 0, Ecx, 3), [MONITOR], Complete;
     Vmx = (0x1, 0, Ecx, 5), [VMX, INVEPT, INVVPID], Incomplete;
     Smx = (0x1, 0, Ecx, 6), [SMX], Incomplete;
@@ -120,7 +120,7 @@ extensions! {
     Sse42 = (0x1, 0, Ecx, 20), [SSE4_2], Incomplete;
     Movbe = (0x1, 0, Ecx, 22), [MOVBE], Incomplete;
     Popcnt = (0x1, 0, Ecx, 23), [POPCNT], Complete;
-    Aes = (0x1, 0, Ecx, 25), [AES], Incomplete;
+    Aes = (0x1, 0, Ecx, 25), [AES], Complete;
     Xsave = (0x1, 0, Ecx, 26), [XSAVE], Complete;
     Avx = (0x1, 0, Ecx, 28), [AVX], Incomplete;
     F16c = (0x1, 0, Ecx, 29), [F16C], Incomplete;

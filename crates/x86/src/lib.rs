@@ -13,6 +13,7 @@
 
 mod alu;
 mod cpu;
+mod crypto;
 mod exec;
 pub mod isa;
 mod simd;
