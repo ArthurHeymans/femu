@@ -25,6 +25,28 @@ fn width_of(bytes: usize) -> Exec<Width> {
     }
 }
 
+/// The arithmetic of ADD, SUB, MUL and DIV in their PS and SS forms.
+fn sse_op_f32(mnemonic: Mnemonic) -> fn(f32, f32) -> f32 {
+    use Mnemonic as M;
+    match mnemonic {
+        M::Addps | M::Addss => |x, y| x + y,
+        M::Subps | M::Subss => |x, y| x - y,
+        M::Mulps | M::Mulss => |x, y| x * y,
+        _ => |x, y| x / y,
+    }
+}
+
+/// The arithmetic of ADD, SUB, MUL and DIV in their PD and SD forms.
+fn sse_op_f64(mnemonic: Mnemonic) -> fn(f64, f64) -> f64 {
+    use Mnemonic as M;
+    match mnemonic {
+        M::Addpd | M::Addsd => |x, y| x + y,
+        M::Subpd | M::Subsd => |x, y| x - y,
+        M::Mulpd | M::Mulsd => |x, y| x * y,
+        _ => |x, y| x / y,
+    }
+}
+
 fn gpr_index(reg: Register) -> usize {
     reg.full_register().number()
 }
@@ -526,22 +548,14 @@ impl Cpu {
                 self.write_xmm(env, instr, 0, value)?;
             }
             M::Addpd | M::Subpd | M::Mulpd | M::Divpd => {
-                let dst_reg = instr.op_register(0).number();
-                let a = self.xmm[dst_reg];
-                let b = self.read_xmm(env, instr, 1)?;
-                let op = |x: f64, y: f64| match instr.mnemonic() {
-                    M::Addpd => x + y,
-                    M::Subpd => x - y,
-                    M::Mulpd => x * y,
-                    M::Divpd => x / y,
-                    _ => unreachable!(),
-                };
-                let lo = op(f64::from_bits(a as u64), f64::from_bits(b as u64));
-                let hi = op(
-                    f64::from_bits((a >> 64) as u64),
-                    f64::from_bits((b >> 64) as u64),
-                );
-                self.xmm[dst_reg] = u128::from(lo.to_bits()) | (u128::from(hi.to_bits()) << 64);
+                let dst = instr.op_register(0).number();
+                let op = sse_op_f64(instr.mnemonic());
+                let (a, b) = (self.xmm[dst], self.read_xmm(env, instr, 1)?);
+                let (x, y) = (simd::f64_lanes(a), simd::f64_lanes(b));
+                self.xmm[dst] = simd::from_f64_lanes([
+                    simd::sse_f64(x[0], y[0], op),
+                    simd::sse_f64(x[1], y[1], op),
+                ]);
             }
             M::Movsd | M::Movss => {
                 let is_64 = instr.mnemonic() == M::Movsd;
@@ -703,31 +717,24 @@ impl Cpu {
                     self.write_linear(env, self.linear(seg, off), Width::B8, v)?;
                 }
             }
-            M::Addss | M::Subss | M::Mulss | M::Divss | M::Minss | M::Maxss => {
+            M::Addss | M::Subss | M::Mulss | M::Divss => {
+                let dst = instr.op_register(0).number();
+                let b = self.read_xmm_lo32(env, instr, 1)?;
+                let res = simd::sse_f32(self.xmm[dst] as u32, b, sse_op_f32(instr.mnemonic()));
+                self.xmm[dst] = (self.xmm[dst] & !0xffff_ffffu128) | u128::from(res);
+            }
+            // MINSS and MAXSS return the second operand when either is a NaN
+            // or both are zero, which is what the comparison gives.
+            M::Minss | M::Maxss => {
                 let dst_idx = instr.op_register(0).number();
                 let a = f32::from_bits(self.xmm[dst_idx] as u32);
                 let b = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
-                let res = match instr.mnemonic() {
-                    M::Addss => a + b,
-                    M::Subss => a - b,
-                    M::Mulss => a * b,
-                    M::Divss => a / b,
-                    M::Minss => {
-                        if a < b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    M::Maxss => {
-                        if a > b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    _ => unreachable!(),
+                let first = if instr.mnemonic() == M::Minss {
+                    a < b
+                } else {
+                    a > b
                 };
+                let res = if first { a } else { b };
                 self.xmm[dst_idx] =
                     (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(res.to_bits());
             }
@@ -737,31 +744,22 @@ impl Cpu {
                 self.xmm[dst_idx] =
                     (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(b.sqrt().to_bits());
             }
-            M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd => {
+            M::Addsd | M::Subsd | M::Mulsd | M::Divsd => {
+                let dst = instr.op_register(0).number();
+                let b = self.read_xmm_lo64(env, instr, 1)?;
+                let res = simd::sse_f64(self.xmm[dst] as u64, b, sse_op_f64(instr.mnemonic()));
+                self.xmm[dst] = (self.xmm[dst] & !0xffff_ffff_ffff_ffffu128) | u128::from(res);
+            }
+            M::Minsd | M::Maxsd => {
                 let dst_idx = instr.op_register(0).number();
                 let a = f64::from_bits(self.xmm[dst_idx] as u64);
                 let b = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
-                let res = match instr.mnemonic() {
-                    M::Addsd => a + b,
-                    M::Subsd => a - b,
-                    M::Mulsd => a * b,
-                    M::Divsd => a / b,
-                    M::Minsd => {
-                        if a < b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    M::Maxsd => {
-                        if a > b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    _ => unreachable!(),
+                let first = if instr.mnemonic() == M::Minsd {
+                    a < b
+                } else {
+                    a > b
                 };
+                let res = if first { a } else { b };
                 self.xmm[dst_idx] =
                     (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(res.to_bits());
             }
@@ -877,31 +875,21 @@ impl Cpu {
                 }
                 self.xmm[dst_idx] = res;
             }
-            M::Roundss => {
-                let dst_idx = instr.op_register(0).number();
-                let v = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
+            M::Roundss | M::Roundsd => {
+                let dst = instr.op_register(0).number();
                 let imm = instr.immediate8();
-                let rc = if (imm & 4) != 0 {
+                let rc = if imm & 4 != 0 {
                     self.mxcsr_rc()
                 } else {
                     imm & 3
                 };
-                let r = simd::round_f32_mode(v, rc);
-                self.xmm[dst_idx] =
-                    (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(r.to_bits());
-            }
-            M::Roundsd => {
-                let dst_idx = instr.op_register(0).number();
-                let v = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
-                let imm = instr.immediate8();
-                let rc = if (imm & 4) != 0 {
-                    self.mxcsr_rc()
+                self.xmm[dst] = if instr.mnemonic() == M::Roundss {
+                    let v = simd::round_f32_bits(self.read_xmm_lo32(env, instr, 1)?, rc);
+                    (self.xmm[dst] & !0xffff_ffffu128) | u128::from(v)
                 } else {
-                    imm & 3
+                    let v = simd::round_f64_bits(self.read_xmm_lo64(env, instr, 1)?, rc);
+                    (self.xmm[dst] & !0xffff_ffff_ffff_ffffu128) | u128::from(v)
                 };
-                let r = simd::round_f64_mode(v, rc);
-                self.xmm[dst_idx] =
-                    (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(r.to_bits());
             }
             M::Pmovmskb => {
                 let src_reg = instr.op_register(1);
@@ -2938,22 +2926,13 @@ impl Cpu {
             }
             M::Addps | M::Subps | M::Mulps | M::Divps => {
                 let dst = instr.op0_register().number();
-                let a = self.xmm[dst];
-                let b = self.read_xmm(env, instr, 1)?;
-                let mut out = 0u128;
-                for i in 0..4 {
-                    let x = f32::from_bits((a >> (i * 32)) as u32);
-                    let y = f32::from_bits((b >> (i * 32)) as u32);
-                    let res = match instr.mnemonic() {
-                        M::Addps => x + y,
-                        M::Subps => x - y,
-                        M::Mulps => x * y,
-                        M::Divps => x / y,
-                        _ => unreachable!(),
-                    };
-                    out |= u128::from(res.to_bits()) << (i * 32);
-                }
-                self.xmm[dst] = out;
+                let op = sse_op_f32(instr.mnemonic());
+                let (x, y) = (
+                    simd::f32_lanes(self.xmm[dst]),
+                    simd::f32_lanes(self.read_xmm(env, instr, 1)?),
+                );
+                self.xmm[dst] =
+                    simd::from_f32_lanes(core::array::from_fn(|i| simd::sse_f32(x[i], y[i], op)));
             }
             _ => return self.execute_vector(env, instr),
         }
