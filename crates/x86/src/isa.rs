@@ -1,8 +1,8 @@
 //! The CPUID feature flags that promise instructions, and which of them the
 //! interpreter has semantics for.
 //!
-//! A CPU model may advertise an [`Extension`] only if its [`Support`] is not
-//! [`Support::Incomplete`] and its prerequisites are advertised too
+//! A CPU model may advertise an [`Extension`] only if its [`Support`] is
+//! [`Support::advertisable`] and its prerequisites are advertised too
 //! ([`mismatches`]): software that tests a flag before using an
 //! instruction (the Go runtime's AES hash, glibc's string functions, kernel
 //! crypto) would otherwise stop the machine on an instruction it was told
@@ -48,6 +48,17 @@ pub enum Support {
     Baseline,
     /// Some instructions have no semantics. No CPU model may advertise it.
     Incomplete,
+    /// Every instruction has semantics, but not all of the behavior the
+    /// extension promises (a privilege check or an MSR). No CPU model may
+    /// advertise it.
+    Inexact,
+}
+
+impl Support {
+    /// Whether a CPU model may advertise an extension with this support.
+    pub const fn advertisable(self) -> bool {
+        matches!(self, Self::Complete | Self::Baseline)
+    }
 }
 
 macro_rules! extensions {
@@ -192,7 +203,9 @@ extensions! {
     AvxNeConvert = (0x7, 1, Edx, 5), [AVX_NE_CONVERT], Incomplete;
     Xsaveopt = (0xd, 1, Eax, 0), [XSAVEOPT], Complete;
     Xsavec = (0xd, 1, Eax, 1), [XSAVEC], Complete;
-    Xsaves = (0xd, 1, Eax, 3), [XSAVES], Complete;
+    /// XSAVES and XRSTORS run as XSAVEC and XRSTOR: no CPL check, and
+    /// IA32_XSS is ignored.
+    Xsaves = (0xd, 1, Eax, 3), [XSAVES], Inexact;
     /// VMRUN, VMLOAD, VMSAVE, CLGI, STGI, INVLPGA and VMMCALL.
     Svm = (0x8000_0001, 0, Ecx, 2), [SVM], Incomplete;
     /// LZCNT (AMD's ABM flag; POPCNT has its own).
@@ -397,7 +410,7 @@ pub fn mismatches(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Vec<Mismatch> 
         .collect();
     let mut found: Vec<Mismatch> = advertised
         .iter()
-        .filter(|ext| ext.support() == Support::Incomplete)
+        .filter(|ext| !ext.support().advertisable())
         .map(|&ext| Mismatch::Unimplemented(ext))
         .collect();
     found.extend(

@@ -201,7 +201,7 @@ fn support_matches_the_interpreter() {
             }
             // Instructions that also need an incomplete extension are never promised.
             let other_incomplete = features.iter().any(|&f| {
-                extensions_of(f).any(|other| other != ext && other.support() == Support::Incomplete)
+                extensions_of(f).any(|other| other != ext && !other.support().advertisable())
             });
             if other_incomplete
                 || !matches!(instr.encoding(), EncodingKind::Legacy | EncodingKind::VEX)
