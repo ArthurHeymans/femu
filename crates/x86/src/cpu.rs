@@ -4,6 +4,7 @@ use femu_bus::Width;
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter};
 
 use crate::alu::{DF, IF};
+use crate::isa::XsaveLayout;
 use crate::{gpr, seg};
 
 /// Everything outside the processor that an instruction can reach.
@@ -148,6 +149,14 @@ pub(crate) const IA32_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const IA32_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
+/// Whose architecture the processor follows where Intel and AMD differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CpuVendor {
+    #[default]
+    Intel,
+    Amd,
+}
+
 /// SMM state-save area layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SmmFormat {
@@ -203,6 +212,10 @@ pub struct Cpu {
     pub smbase: u64,
     /// Layout of the SMM state-save area (Intel vs AMD64).
     pub smm_format: SmmFormat,
+    /// Decides the instructions whose behavior differs between vendors.
+    pub vendor: CpuVendor,
+    /// The XSAVE state the processor supports; `None` without XSAVE.
+    pub xsave: Option<XsaveLayout>,
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -366,6 +379,8 @@ impl Cpu {
             smm: false,
             smbase: 0x3_0000,
             smm_format: SmmFormat::Intel,
+            vendor: CpuVendor::Intel,
+            xsave: None,
             halted: false,
             interrupt_shadow: false,
             last_io: None,

@@ -176,8 +176,8 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
             // Advertise x2APIC (bit 21) and AES-NI. AVX is hidden, and with it
-            // FMA and F16C, which need the YMM state. SSE4.2 is clear too.
-            0x46c8_220b | (1 << 21),
+            // FMA and F16C, which need the YMM state.
+            0x46d8_220b | (1 << 21),
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],

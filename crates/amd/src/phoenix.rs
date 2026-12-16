@@ -73,10 +73,10 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     // 29) clear: the interpreter has no AVX. EBX[31:24] APIC ID and EBX[23:16]
     // logical processor count patched dynamically.
     ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x4ed8_220b, 0x178b_fbff]),
-    // Leaf 7.0: FSGSBASE, BMI1, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT (SHA and AVX2 cleared)
+    // Leaf 7.0: FSGSBASE, BMI1, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA (AVX2 cleared)
     (
         (0x7, 0),
-        [0x0000_0000, 0x019c_9189, 0x0040_0004, 0x0000_0000],
+        [0x0000_0000, 0x219c_9189, 0x0040_0004, 0x0000_0000],
     ),
     // Leaf 5: MONITOR/MWAIT, 64-byte lines, one C0 and one C1 sub-state
     // (the 8945HS's values).

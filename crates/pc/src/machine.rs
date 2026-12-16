@@ -58,9 +58,9 @@ pub struct Machine<C: Chipset> {
     waiting: Vec<bool>,
     /// Processors with a system management interrupt to take.
     smi: Vec<bool>,
-    signature: u32,
-    /// SMM state-save format shared by all cores of this machine.
-    smm_format: femu_x86::SmmFormat,
+    /// The state RESET# and INIT leave a processor in, with the model's
+    /// signature, vendor, SMM format and XSAVE layout.
+    reset_state: Cpu,
     /// Initial `CS.base` for cores released at the reset vector (default `0xffff_0000`,
     /// overridden on AMD PSP platforms where the reset image is loaded in RAM).
     reset_cs_base: u64,
@@ -143,17 +143,20 @@ impl<C: Chipset> Machine<C> {
             }
         }
         let is_amd = model.vendor == CpuVendor::Amd;
-        let mut cpus = vec![Cpu::reset(model.signature); model.cores];
-        for cpu in &mut cpus {
-            cpu.smm_format = model.smm_format;
-        }
+        let mut reset_state = Cpu::reset(model.signature);
+        reset_state.smm_format = model.smm_format;
+        reset_state.vendor = model.vendor;
+        let boot = model.topologies()[0];
+        reset_state.xsave = femu_x86::isa::XsaveLayout::from_cpuid(|leaf, subleaf| {
+            (model.cpuid)(leaf, subleaf, boot)
+        });
+        let cpus = vec![reset_state.clone(); model.cores];
         Self {
             cpus,
             // Only the boot processor runs from the reset vector.
             waiting: (0..model.cores).map(|index| index != 0).collect(),
             smi: vec![false; model.cores],
-            signature: model.signature,
-            smm_format: model.smm_format,
+            reset_state,
             reset_cs_base: 0xffff_0000,
             decode_cache: DecodeCache::new(),
             system: System {
@@ -270,8 +273,7 @@ impl<C: Chipset> Machine<C> {
         self.system.chipset.drain_released_cores(&mut released);
         for target in released {
             if target > 0 && target < self.cpus.len() && self.waiting[target] {
-                self.cpus[target] = Cpu::reset(self.signature);
-                self.cpus[target].smm_format = self.smm_format;
+                self.cpus[target] = self.reset_state.clone();
                 self.cpus[target].seg[seg::CS].base = self.reset_cs_base;
                 self.waiting[target] = false;
                 let apic_id = self.system.cores[target].topology.apic_id;
@@ -288,8 +290,7 @@ impl<C: Chipset> Machine<C> {
             self.system.chipset.warm_reset();
         }
         for (index, cpu) in self.cpus.iter_mut().enumerate() {
-            *cpu = Cpu::reset(self.signature);
-            cpu.smm_format = self.smm_format;
+            *cpu = self.reset_state.clone();
             if index == 0 {
                 cpu.seg[seg::CS].base = self.reset_cs_base;
             }
@@ -417,9 +418,8 @@ impl<C: Chipset> Machine<C> {
                 Some(Mode::Init) if !deassert => {
                     // INIT keeps SMBASE and SMM format.
                     let smbase = self.cpus[target].smbase;
-                    self.cpus[target] = Cpu::reset(self.signature);
+                    self.cpus[target] = self.reset_state.clone();
                     self.cpus[target].smbase = smbase;
-                    self.cpus[target].smm_format = self.smm_format;
                     self.system.cores[target].cr0 = 0x6000_0010;
                     self.waiting[target] = true;
                 }

@@ -33,7 +33,7 @@ use crate::fabric::{
     IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
 };
 use crate::fch::{
-    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort,
+    AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
     SharedFchMmio, SharedFchMmioView, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
@@ -1578,8 +1578,10 @@ pub struct Zeppelin {
     pub ioapic: IoApic,
     pub nbio_ioapic: IoApic,
     pub com1: Uart,
-    /// COM1's interrupt, ISA IRQ 4: the PIC sees it directly, FCH IOAPIC pin 4 via [`Chipset::tick`].
+    /// COM1's interrupt. [`Chipset::tick`] carries it to ISA IRQ 4.
     com1_irq: Line,
+    /// The PIC's inputs.
+    isa_irqs: [Line; 16],
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
@@ -1684,8 +1686,8 @@ impl Zeppelin {
 
         let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit = Pit::new(clock.clone(), isa_irqs[0].clone());
-        let com1_irq = isa_irqs[4].clone();
-        let pic = Pic::new(isa_irqs);
+        let com1_irq = Line::new();
+        let pic = Pic::new(isa_irqs.clone());
         let cmos = Cmos::default();
         let ioapic = IoApic::with_8bit_id();
         let nbio_ioapic = IoApic::with_8bit_id();
@@ -1790,6 +1792,7 @@ impl Zeppelin {
             nbio_ioapic,
             com1,
             com1_irq,
+            isa_irqs,
             gpio,
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
@@ -2371,7 +2374,7 @@ impl Chipset for Zeppelin {
     fn tick(&mut self) {
         self.pit.tick();
         self.hpet.tick(&mut self.ioapic);
-        self.ioapic.set_level(4, self.com1_irq.level());
+        SerialIrq::Irq4.deliver(&self.com1_irq, &mut self.ioapic, &self.isa_irqs);
         self.spi.tick();
         for ctrl in &mut self.i2c {
             ctrl.process();

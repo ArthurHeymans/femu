@@ -1,8 +1,8 @@
 //! The CPUID feature flags that promise instructions, and which of them the
 //! interpreter has semantics for.
 //!
-//! A CPU model may advertise an [`Extension`] only if its [`Support`] is not
-//! [`Support::Incomplete`] and its prerequisites are advertised too
+//! A CPU model may advertise an [`Extension`] only if its [`Support`] is
+//! [`Support::advertisable`] and its prerequisites are advertised too
 //! ([`mismatches`]): software that tests a flag before using an
 //! instruction (the Go runtime's AES hash, glibc's string functions, kernel
 //! crypto) would otherwise stop the machine on an instruction it was told
@@ -48,6 +48,17 @@ pub enum Support {
     Baseline,
     /// Some instructions have no semantics. No CPU model may advertise it.
     Incomplete,
+    /// Every instruction has semantics, but not all of the behavior the
+    /// extension promises (a privilege check or an MSR). No CPU model may
+    /// advertise it.
+    Inexact,
+}
+
+impl Support {
+    /// Whether a CPU model may advertise an extension with this support.
+    pub const fn advertisable(self) -> bool {
+        matches!(self, Self::Complete | Self::Baseline)
+    }
 }
 
 macro_rules! extensions {
@@ -128,11 +139,12 @@ extensions! {
     Rdrand = (0x1, 0, Ecx, 30), [RDRAND], Complete;
     Fsgsbase = (0x7, 0, Ebx, 0), [FSGSBASE], Complete;
     Bmi1 = (0x7, 0, Ebx, 3), [BMI1], Complete;
-    Hle = (0x7, 0, Ebx, 4), [HLE], Incomplete;
+    /// XTEST, which iced files under HLE or RTM.
+    Hle = (0x7, 0, Ebx, 4), [HLE_or_RTM], Incomplete;
     Avx2 = (0x7, 0, Ebx, 5), [AVX2], Incomplete;
     Bmi2 = (0x7, 0, Ebx, 8), [BMI2], Complete;
     Invpcid = (0x7, 0, Ebx, 10), [INVPCID], Complete;
-    Rtm = (0x7, 0, Ebx, 11), [RTM], Incomplete;
+    Rtm = (0x7, 0, Ebx, 11), [RTM, HLE_or_RTM], Incomplete;
     Mpx = (0x7, 0, Ebx, 14), [MPX], Incomplete;
     Avx512f = (0x7, 0, Ebx, 16), [AVX512F], Incomplete;
     Avx512dq = (0x7, 0, Ebx, 17), [AVX512DQ], Incomplete;
@@ -192,16 +204,20 @@ extensions! {
     AvxNeConvert = (0x7, 1, Edx, 5), [AVX_NE_CONVERT], Incomplete;
     Xsaveopt = (0xd, 1, Eax, 0), [XSAVEOPT], Complete;
     Xsavec = (0xd, 1, Eax, 1), [XSAVEC], Complete;
-    Xsaves = (0xd, 1, Eax, 3), [XSAVES], Complete;
-    /// VMRUN, VMLOAD, VMSAVE, CLGI, STGI, INVLPGA and VMMCALL.
-    Svm = (0x8000_0001, 0, Ecx, 2), [SVM], Incomplete;
+    /// XSAVES and XRSTORS run as XSAVEC and XRSTOR: no CPL check, and
+    /// IA32_XSS is ignored.
+    Xsaves = (0xd, 1, Eax, 3), [XSAVES], Inexact;
+    /// VMRUN, VMLOAD, VMSAVE, CLGI, INVLPGA and VMMCALL, and STGI, which
+    /// SKINIT also provides.
+    Svm = (0x8000_0001, 0, Ecx, 2), [SVM, SKINIT_or_SVM], Incomplete;
     /// LZCNT (AMD's ABM flag; POPCNT has its own).
     Lzcnt = (0x8000_0001, 0, Ecx, 5), [LZCNT], Complete;
     Sse4a = (0x8000_0001, 0, Ecx, 6), [SSE4A], Complete;
     /// PREFETCH and PREFETCHW (AMD's 3DNowPrefetch flag).
     Prefetchw = (0x8000_0001, 0, Ecx, 8), [PREFETCHW], Complete;
     Xop = (0x8000_0001, 0, Ecx, 11), [XOP], Incomplete;
-    Skinit = (0x8000_0001, 0, Ecx, 12), [SKINIT], Incomplete;
+    /// SKINIT and STGI, which iced files under SKINIT or SVM.
+    Skinit = (0x8000_0001, 0, Ecx, 12), [SKINIT_or_SVM], Incomplete;
     Lwp = (0x8000_0001, 0, Ecx, 15), [LWP], Incomplete;
     Fma4 = (0x8000_0001, 0, Ecx, 16), [FMA4], Incomplete;
     Tbm = (0x8000_0001, 0, Ecx, 21), [TBM], Incomplete;
@@ -314,6 +330,57 @@ const XSAVE_COMPONENTS: [(u8, Extension); 7] = [
 /// The XCR0 bits the interpreter keeps state for: x87, SSE and YMM.
 pub const XCR0_IMPLEMENTED: u64 = 0b111;
 
+/// XCR0 bits up to the highest the interpreter keeps state for.
+const XCR0_BITS: usize = (u64::BITS - XCR0_IMPLEMENTED.leading_zeros()) as usize;
+
+/// The XSAVE state a processor supports, read from its CPUID leaf 0xd once,
+/// when the machine is built. Executing XSETBV or CPUID then needs no CPUID
+/// call of its own, which would show up in the access trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XsaveLayout {
+    /// The XCR0 bits XSETBV accepts: CPUID 0xd.0 EDX:EAX, limited to
+    /// [`XCR0_IMPLEMENTED`].
+    supported: u64,
+    /// Where the area of each component ends (0xd.i EBX + EAX), by XCR0
+    /// bit. The legacy region and header hold x87 and SSE in 576 bytes.
+    ends: [u32; XCR0_BITS],
+}
+
+impl XsaveLayout {
+    /// The layout `cpuid` reports, or `None` if it does not advertise XSAVE
+    /// or has no leaf 0xd.
+    pub fn from_cpuid(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Option<Self> {
+        if !Extension::Xsave.advertised(&mut cpuid) || cpuid(0, 0)[0] < 0xd {
+            return None;
+        }
+        let [eax, _, _, edx] = cpuid(0xd, 0);
+        let supported = (u64::from(edx) << 32 | u64::from(eax)) & XCR0_IMPLEMENTED;
+        let ends = core::array::from_fn(|bit| {
+            if bit >= 2 && supported >> bit & 1 != 0 {
+                let [size, offset, ..] = cpuid(0xd, bit as u32);
+                offset + size
+            } else {
+                576
+            }
+        });
+        Some(Self { supported, ends })
+    }
+
+    /// The XCR0 bits XSETBV accepts.
+    pub fn supported(self) -> u64 {
+        self.supported
+    }
+
+    /// CPUID 0xd.0 EBX: the size of the area for the components `xcr0`
+    /// enables.
+    pub fn size(self, xcr0: u64) -> u32 {
+        (0..XCR0_BITS)
+            .filter(|bit| xcr0 >> bit & 1 != 0)
+            .map(|bit| self.ends[bit])
+            .fold(576, u32::max)
+    }
+}
+
 /// Where a CPU model's CPUID disagrees with the interpreter or with itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mismatch {
@@ -346,7 +413,7 @@ pub fn mismatches(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Vec<Mismatch> 
         .collect();
     let mut found: Vec<Mismatch> = advertised
         .iter()
-        .filter(|ext| ext.support() == Support::Incomplete)
+        .filter(|ext| !ext.support().advertisable())
         .map(|&ext| Mismatch::Unimplemented(ext))
         .collect();
     found.extend(

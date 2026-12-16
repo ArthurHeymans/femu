@@ -30,8 +30,8 @@ pub mod uart;
 use femu_bus::{Hit, Width};
 
 pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
-pub use femu_x86::SmmFormat;
 pub use femu_x86::isa::{Extension, Mismatch};
+pub use femu_x86::{CpuVendor, SmmFormat};
 pub use machine::{Machine, Stop, System};
 pub use msr::{MsrBank, MsrScope, MsrSpec, MsrWrite};
 
@@ -139,13 +139,6 @@ pub trait Chipset {
     /// Appends logical CPU indices released from reset by the platform
     /// (e.g. AMD SMU `THREAD_ENABLE` at SMN `0x0005_a818`) since the last call.
     fn drain_released_cores(&mut self, _out: &mut Vec<usize>) {}
-}
-
-/// CPU vendor architecture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CpuVendor {
-    Intel,
-    Amd,
 }
 
 /// Per-core topology passed to [`CpuModel::cpuid`] and stored per logical CPU.

@@ -4,7 +4,7 @@
 //! The instructions come from decoding the legacy and VEX opcode space with
 //! `iced-x86`, the decoder the interpreter uses, in 64-bit mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use femu_x86::isa::{Extension, Support};
 use femu_x86::{Cpu, Env, Trap, Width, seg};
@@ -201,7 +201,7 @@ fn support_matches_the_interpreter() {
             }
             // Instructions that also need an incomplete extension are never promised.
             let other_incomplete = features.iter().any(|&f| {
-                extensions_of(f).any(|other| other != ext && other.support() == Support::Incomplete)
+                extensions_of(f).any(|other| other != ext && !other.support().advertisable())
             });
             if other_incomplete
                 || !matches!(instr.encoding(), EncodingKind::Legacy | EncodingKind::VEX)
@@ -230,6 +230,111 @@ fn support_matches_the_interpreter() {
         println!("{ext}: {missing:?}");
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// iced instruction classes that no [`Extension`] row covers: the base
+/// architecture, which has no CPUID flag, and instructions of other vendors,
+/// other eras or other modes that no CPU model in femu advertises.
+const NO_ROW: &[CpuidFeature] = {
+    use CpuidFeature::*;
+    &[
+        // The base architecture.
+        INTEL8086,
+        INTEL8086_ONLY,
+        INTEL186,
+        INTEL286,
+        INTEL286_ONLY,
+        INTEL386,
+        INTEL386_ONLY,
+        INTEL386_A0_ONLY,
+        INTEL486,
+        INTEL486_A_ONLY,
+        X64,
+        CPUID,
+        PAUSE,
+        MULTIBYTENOP,
+        SMM,
+        RDPMC,
+        FPU287XL_ONLY,
+        FPU387SL_ONLY,
+        UMOV,
+        MOV_TR,
+        // Other vendors, eras and modes.
+        IA64,
+        KNC,
+        UDBG,
+        OSS,
+        CENTAUR_AIS,
+        CL1INVMB,
+        PCOMMIT,
+        CYRIX_D3NOW,
+        CYRIX_DDI,
+        CYRIX_DMI,
+        CYRIX_EMMI,
+        CYRIX_FPU,
+        CYRIX_SHR,
+        CYRIX_SMINT,
+        CYRIX_SMINT_0F7E,
+        CYRIX_SMM,
+        PADLOCK_ACE,
+        PADLOCK_GMI,
+        PADLOCK_PHE,
+        PADLOCK_PMM,
+        PADLOCK_RNG,
+        PADLOCK_UNDOC,
+        SGX1,
+        TDX,
+        TSE,
+        // Recent Intel extensions no femu CPU model has.
+        AMX_COMPLEX,
+        AMX_FP16,
+        AVX_VNNI_INT16,
+        FRED,
+        LKGS,
+        MSRLIST,
+        PREFETCHITI,
+        PTWRITE,
+        RAO_INT,
+        SHA512,
+        SM3,
+        SM4,
+        WRMSRNS,
+    ]
+};
+
+/// Every instruction class iced knows has an [`Extension`] row or is in
+/// [`NO_ROW`], and every class a row names has instructions, so a row
+/// cannot promise nothing and a model cannot advertise an unlisted class.
+#[test]
+fn every_instruction_class_has_one_place() {
+    let rows: Vec<CpuidFeature> = Extension::ALL
+        .iter()
+        .flat_map(|ext| ext.instructions().iter().copied())
+        .collect();
+    let used: Vec<CpuidFeature> = Code::values()
+        .flat_map(|code| code.cpuid_features().iter().copied())
+        .collect();
+    let unplaced: BTreeSet<String> = used
+        .iter()
+        .filter(|f| !rows.contains(f) && !NO_ROW.contains(f))
+        .map(|f| format!("{f:?}"))
+        .collect();
+    let vacuous: BTreeSet<String> = rows
+        .iter()
+        .chain(NO_ROW)
+        .filter(|f| !used.contains(f))
+        .map(|f| format!("{f:?}"))
+        .collect();
+    let both: BTreeSet<String> = NO_ROW
+        .iter()
+        .filter(|f| rows.contains(f))
+        .map(|f| format!("{f:?}"))
+        .collect();
+    assert!(
+        unplaced.is_empty() && vacuous.is_empty() && both.is_empty(),
+        "classes with no row: {unplaced:?}; classes no instruction has: {vacuous:?}; \
+         classes in a row and in NO_ROW: {both:?}"
+    );
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -449,9 +554,10 @@ mod host {
             self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
         }
 
-        /// Random bits, small integers, characters from a tiny alphabet or
-        /// ordinary floating-point numbers, so that comparisons, string
-        /// matches and arithmetic hit their interesting cases.
+        /// Random bits, small integers, characters from a tiny alphabet,
+        /// ordinary floating-point numbers or IEEE special values, so that
+        /// comparisons, string matches, arithmetic and NaN handling hit their
+        /// interesting cases.
         fn value(&mut self, style: u64) -> u64 {
             let r = self.next();
             match style {
@@ -461,14 +567,49 @@ mod host {
                     let lane = |x: u64| f32::from((x % 16) as u8) - 4.0;
                     u64::from(lane(r).to_bits()) | u64::from(lane(r >> 8).to_bits()) << 32
                 }
-                _ => ((r % 64) as f64 - 16.0).to_bits(),
+                3 => ((r % 64) as f64 - 16.0).to_bits(),
+                4 => self.special(Float::F32) | self.special(Float::F32) << 32,
+                _ => self.special(Float::F64),
             }
         }
+
+        /// A value of a random IEEE class in `format`, with a random sign
+        /// and random significand bits where the class has any.
+        fn special(&mut self, format: Float) -> u64 {
+            let (exponent_bits, fraction_bits) = match format {
+                Float::F32 => (8, 23),
+                Float::F64 => (11, 52),
+            };
+            let r = self.next();
+            let sign = (r & 1) << (exponent_bits + fraction_bits);
+            let max_exponent = (1u64 << exponent_bits) - 1;
+            let quiet = 1u64 << (fraction_bits - 1);
+            let fraction = (r >> 8) & (quiet - 1);
+            let (exponent, fraction) = match (r >> 1) % 8 {
+                0 => (0, 0),                                // zero
+                1 => (max_exponent, 0),                     // infinity
+                2 => (max_exponent, quiet | fraction),      // quiet NaN
+                3 => (max_exponent, fraction.max(1)),       // signalling NaN
+                4 => (0, fraction.max(1)),                  // denormal
+                5 => (max_exponent - 1, quiet - 1 + quiet), // largest finite
+                // The integer indefinite, 0x8000_0000 or its 64-bit form.
+                6 => return 1 << (exponent_bits + fraction_bits),
+                _ => ((r >> 4) % 8 + (max_exponent >> 1) - 2, fraction), // ordinary
+            };
+            sign | exponent << fraction_bits | fraction
+        }
+    }
+
+    /// A floating-point format.
+    #[derive(Clone, Copy)]
+    enum Float {
+        F32,
+        F64,
     }
 
     /// Fills `state` with random values; RCX and RDI point into its memory.
     fn randomize(rng: &mut Rng, state: &mut State) {
-        let style = rng.next() % 4;
+        let style = rng.next() % 6;
         for chunk in state.mem.iter_mut() {
             for word in chunk.chunks_mut(8) {
                 word.copy_from_slice(&rng.value(style).to_le_bytes());
@@ -643,7 +784,7 @@ mod host {
             }
             let imm8 = (0..instr.op_count()).any(|op| instr.op_kind(op) == OpKind::Immediate8);
             let mut implemented = true;
-            for _ in 0..64 {
+            for _ in 0..256 {
                 let mut instr = instr;
                 if imm8 {
                     instr.set_immediate8(rng.next() as u8);
