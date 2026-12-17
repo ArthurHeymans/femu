@@ -3262,7 +3262,10 @@ mod tests {
     fn apob_encodes_configured_core_count() {
         let bytes = apob::build_apob_with_cores(DEFAULT_TOM, &[], 4);
         // Header (0x10) + Group 9 Type 9 (0x40 with 0 holes) + Group 3 Type 3 header (0x30).
-        let ccx_data = &bytes[0x10 + 0x40 + 0x30..];
+        let ccx = &bytes[0x10 + 0x40..];
+        let size = u32::from_le_bytes(ccx[12..16].try_into().unwrap()) as usize;
+        let ccx_data = &ccx[0x30..size];
+        assert_eq!(ccx_data.len(), 26, "Phoenix APOB 3/3 has one CCD");
         assert_eq!(ccx_data[0], 0); // CCD 0
         assert_eq!(ccx_data[1], 0); // Complex 0
         for core in 0..4 {
