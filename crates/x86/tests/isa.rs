@@ -745,6 +745,33 @@ mod host {
     }
 
     #[test]
+    fn dpps_compares_quiet_nan_results_only_in_enabled_lanes() {
+        // DPPS xmm0,xmm1,95h on two hosts: different NaNs in lane 2.
+        let host = 0x00000000_7ff0f640_00000000_ffffffff;
+        let emulated = 0x00000000_ffffffff_00000000_ffffffff;
+        let compare = |x| dpps_result(x, 0x95);
+        assert_eq!(compare(host), compare(emulated));
+        assert_ne!(compare(host), compare(0x7f80_0001 << 64 | 0xffff_ffff));
+        assert_ne!(compare(host), compare(0xffff_ffff));
+        assert_ne!(compare(host), compare(host | (0xffff_ffff << 32)));
+    }
+
+    /// Intel SDM, DPPS: horizontal NaN priority is implementation dependent.
+    /// Only canonicalize quiet NaNs where the sum is broadcast. Masked
+    /// lanes, infinities, signaling NaNs and signed zeros stay bit-exact.
+    fn dpps_result(mut value: u128, imm: u8) -> u128 {
+        const QUIET_NAN: u32 = 0x7fc0_0000;
+        for lane in 0..4 {
+            let shift = 32 * lane;
+            if imm & (1 << lane) != 0 && (value >> shift) as u32 & QUIET_NAN == QUIET_NAN {
+                value &= !(u128::from(u32::MAX) << shift);
+                value |= u128::from(QUIET_NAN) << shift;
+            }
+        }
+        value
+    }
+
+    #[test]
     fn instructions_match_the_host() {
         let avx = is_x86_feature_detected!("avx");
         let thunk = Thunk::new();
@@ -817,6 +844,12 @@ mod host {
                 native.mxcsr = 0;
                 emulated.mxcsr = 0;
                 emulated.gpr[R15] = native.gpr[R15];
+                if instr.mnemonic() == Mnemonic::Dpps {
+                    let dst = instr.op0_register().number();
+                    for state in [&mut native, &mut emulated] {
+                        state.ymm[dst][0] = dpps_result(state.ymm[dst][0], instr.immediate8());
+                    }
+                }
                 if !avx {
                     for (n, e) in native.ymm.iter_mut().zip(emulated.ymm.iter_mut()) {
                         n[1] = 0;
