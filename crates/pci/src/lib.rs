@@ -328,12 +328,56 @@ struct PcieRootPortState {
     root_ctl: u16,
 }
 
+/// PCI MSI, 64-bit address, no per-vector masking. The device decides
+/// when to issue a message. The interrupt remapper sees the original data.
+#[derive(Default, Device)]
+pub struct Msi64 {
+    #[reg(0, ro)]
+    header: Reg<u16>,
+    #[reg(2, mask = 0x71)]
+    control: Reg<u16>,
+    #[reg(4, mask = 0xffff_fffc)]
+    addr_lo: Reg<u32>,
+    #[reg(8)]
+    addr_hi: Reg<u32>,
+    #[reg(12)]
+    data: Reg<u16>,
+}
+
+impl Msi64 {
+    pub fn new(next: u8, log2_messages: u8) -> Self {
+        let mut msi = Self::default();
+        msi.header.set(5 | u16::from(next) << 8);
+        msi.control.set(0x80 | u16::from(log2_messages) << 1);
+        msi
+    }
+
+    pub fn message(&self) -> Option<(u64, u16)> {
+        let address = u64::from(self.addr_lo.get()) | u64::from(self.addr_hi.get()) << 32;
+        (self.control.get() & 1 != 0).then_some((address, self.data.get()))
+    }
+}
+
+/// PCI PM 1.2. The Lotus root port and SSD both advertise PME from D0,
+/// D3hot and D3cold (PMC 0xc803). The platform removes power, not PMCSR.
+#[derive(Default, Device)]
+struct PowerManagement {
+    #[reg(0, ro)]
+    header: Reg<u16>,
+    #[reg(2, ro)]
+    capabilities: Reg<u16>,
+    #[reg(4, mask = 0x0103, w1c = 0x8000)]
+    control: Reg<u16>,
+}
+
 /// A PCIe function with 4 KiB extended configuration space (`0x000..0xfff`).
 pub struct PcieFunction {
     pub header: Header,
     pub specific: Latch<0xfc0>,
     /// Optional PCIe Root Port capability state (`cap_id = 0x10`, `cap_offset >= 0x40`).
     pcie_root_port: Option<PcieRootPortState>,
+    pm: Option<(u64, PowerManagement)>,
+    msi: Option<(u64, Msi64)>,
 }
 
 impl PcieFunction {
@@ -342,7 +386,40 @@ impl PcieFunction {
             header: Header::new(identity),
             specific: Latch::default(),
             pcie_root_port: None,
+            pm: None,
+            msi: None,
         }
+    }
+
+    /// Prepend a single-vector MSI capability to the existing list.
+    pub fn configure_msi(&mut self, offset: u8) {
+        let msi = Msi64::new(self.header.capabilities_ptr.get(), 0);
+        self.header.capabilities_ptr.set(offset);
+        let status = self.header.status.get() | 0x10;
+        self.header.status.set(status);
+        self.msi = Some((offset.into(), msi));
+    }
+
+    pub fn msi_message(&self) -> Option<(u64, u16)> {
+        self.msi.as_ref()?.1.message()
+    }
+
+    /// Prepend a PM capability to the existing capability list.
+    pub fn configure_pm(&mut self, offset: u8, capabilities: u16) {
+        let mut pm = PowerManagement::default();
+        pm.header
+            .set(1 | u16::from(self.header.capabilities_ptr.get()) << 8);
+        pm.capabilities.set(capabilities);
+        self.header.capabilities_ptr.set(offset);
+        let status = self.header.status.get() | 0x10;
+        self.header.status.set(status);
+        self.pm = Some((offset.into(), pm));
+    }
+
+    pub fn in_d0(&self) -> bool {
+        self.pm
+            .as_ref()
+            .is_none_or(|(_, pm)| pm.control.get() & 3 == 0)
     }
 
     /// Configures a PCIe Root Port capability (`cap_id = 0x10`) at `cap_offset`
@@ -415,6 +492,16 @@ impl PcieFunction {
 
 impl Device for PcieFunction {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if let Some((base, msi)) = &mut self.msi
+            && (*base..*base + 16).contains(&offset)
+        {
+            return msi.read(offset - *base, width);
+        }
+        if let Some((base, pm)) = &mut self.pm
+            && (*base..*base + 8).contains(&offset)
+        {
+            return pm.read(offset - *base, width);
+        }
         if offset < 0x40 {
             self.header.read(offset, width)
         } else {
@@ -423,6 +510,18 @@ impl Device for PcieFunction {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if let Some((base, msi)) = &mut self.msi
+            && (*base..*base + 16).contains(&offset)
+        {
+            msi.write(offset - *base, width, value);
+            return;
+        }
+        if let Some((base, pm)) = &mut self.pm
+            && (*base..*base + 8).contains(&offset)
+        {
+            pm.write(offset - *base, width, value);
+            return;
+        }
         if offset < 0x40 {
             self.header.write(offset, width, value);
         } else {
