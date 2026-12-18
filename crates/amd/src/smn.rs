@@ -496,6 +496,11 @@ impl Smn {
         regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
         let route = if soc == AmdSoc::Phoenix { 17 } else { 16 };
         regs.insert(NBIO_BR_INT_ROUTING_BASE + route * 4, 0x0000_0023);
+        if soc == AmdSoc::Phoenix {
+            // Internal Bus C (`00:08.3`, devfn 0x43, USB4): bridge index 18, route 19 (group 7).
+            regs.insert(IOHC_DEV_REMAP_BASE + 18 * 4, (8 << 3) | 3);
+            regs.insert(NBIO_BR_INT_ROUTING_BASE + 19 * 4, 0x0000_0007);
+        }
         // Primary IOMMU capability block (D00F2x040..050 aliased at SMN 0x13f0_0040..050).
         let next = if soc == AmdSoc::Phoenix { 0x64 } else { 0 };
         regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT | next << 8);

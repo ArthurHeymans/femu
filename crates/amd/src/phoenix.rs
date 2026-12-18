@@ -1160,6 +1160,43 @@ fn espi_open_drain_capability_survives_configuration_and_reset() {
 }
 
 /// AMD Zen SoC chipset (Phoenix / Siena / Genoa / Turin).
+struct InternalBusC {
+    dummy: PcieFunction,
+    xhci3: XhciController,
+    xhci4: XhciController,
+}
+
+impl InternalBusC {
+    fn new(clock: &Clock) -> Self {
+        let dummy = PcieFunction::new(Identity::amd(0x14ec, 0x00, 0x13_00_00, 0x80));
+        let xhci_cfg = |device: u16| {
+            let mut cfg = XhciConfig::amd_fch(1, 1);
+            cfg.pci_identity.device = device;
+            cfg.pci_identity.header_type = 0x80;
+            cfg
+        };
+        let mut xhci3 = XhciController::new(xhci_cfg(0x15c0), clock.clone());
+        xhci3.pci.header.interrupt_pin.set(1); // INTA#
+        let mut xhci4 = XhciController::new(xhci_cfg(0x15c1), clock.clone());
+        xhci4.pci.header.interrupt_pin.set(2); // INTB#
+        Self {
+            dummy,
+            xhci3,
+            xhci4,
+        }
+    }
+}
+
+fn xhci_bar0(xhci: &XhciController) -> Option<u64> {
+    if xhci.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
+        return None;
+    }
+    let lo = u64::from(xhci.pci.header.bar[0].get() & !0xf);
+    let hi = u64::from(xhci.pci.header.bar[1].get());
+    let base = lo | (hi << 32);
+    (base != 0).then_some(base)
+}
+
 pub struct Phoenix {
     pub ram: Ram,
     flash: SharedFlash,
@@ -1241,6 +1278,8 @@ pub struct Phoenix {
     pcie_slots: Vec<PcieSlot>,
     /// Internal Phoenix USB 3.x xHCI0 controller (`1022:15b9`) at `bus_a:00.3`.
     pub xhci: XhciController,
+    /// Internal Phoenix USB4 Bus C (`00:08.3`): dummy, xHCI3/4, NHI0/1.
+    bus_c: Option<InternalBusC>,
     /// Per-root-bridge AMD IOMMU MMIO controllers (keyed by RB bus, e.g. `00:00.2`, `20:00.2`).
     iommus: BTreeMap<u8, AmdIommu>,
     /// Primary IOMMU PCI function (`00:00.2`) aliasing capability offsets `0x40..0x54` to SMN.
@@ -1617,6 +1656,15 @@ impl Phoenix {
         if let Some(bus_a_br) = pci_functions.get_mut(&Bdf::new(0, 0x08, 1)) {
             bus_a_br.configure_pcie_root_port(0x58, 0x0010_0104, 0x2104, 0x0000);
         }
+        // Internal PCIe GPP Bridge 0 to Bus C (00:08.3, USB4): Phoenix client only.
+        let bus_c = if config.soc == AmdSoc::Phoenix {
+            let mut br = PcieFunction::new(Identity::amd(0x14eb, 0x00, 0x06_04_00, 0x81));
+            br.configure_pcie_root_port(0x58, 0x0010_0104, 0x2104, 0x0000);
+            pci_functions.insert(Bdf::new(0, 0x08, 3), br);
+            Some(InternalBusC::new(&clock))
+        } else {
+            None
+        };
         // Minimal Display Controller on Internal Bus A (bus_a:00.0):
         // BAR0 = 16 MiB 64-bit prefetchable, BAR2 = 2 MiB 64-bit prefetchable,
         // BAR5 = 512 KiB 32-bit MMIO. Exposes TypePMem64 BARs (as the Phoenix iGPU
@@ -1899,6 +1947,7 @@ impl Phoenix {
             igpu,
             pcie_slots: Vec::new(),
             xhci,
+            bus_c,
             iommus,
             iommu0_pci,
             pmc: SmnWindow {
@@ -2147,6 +2196,12 @@ impl Phoenix {
         (sec != 0).then_some(sec)
     }
 
+    fn internal_bus_c(&mut self) -> Option<u8> {
+        let br = self.pci_functions.get_mut(&Bdf::new(0, 0x08, 3))?;
+        let sec = br.read(0x19, Width::B1) as u8;
+        (sec != 0).then_some(sec)
+    }
+
     fn iommu_mmio_base_for(&mut self, addr: u64) -> Option<(u8, u64)> {
         if let Some(base) = self.host_bridge.smn.borrow().iommu_bar_base()
             && (base..base + IOMMU_MMIO_LEN).contains(&addr)
@@ -2171,13 +2226,7 @@ impl Phoenix {
     }
 
     fn xhci_bar0(&self) -> Option<u64> {
-        if self.xhci.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let lo = u64::from(self.xhci.pci.header.bar[0].get() & !0xf);
-        let hi = u64::from(self.xhci.pci.header.bar[1].get());
-        let base = lo | (hi << 32);
-        (base != 0).then_some(base)
+        xhci_bar0(&self.xhci)
     }
 
     /// PMFW copies the table on transfer. The BIOS can reuse this buffer
@@ -2533,7 +2582,8 @@ impl Phoenix {
                 && !self.m2.iter_mut().any(|p| p.bus() == Some(bdf.bus))
                 && self.nic_bus() != Some(bdf.bus)
                 && self.cxl_bus() != Some(bdf.bus)
-                && self.internal_bus_a() != Some(bdf.bus));
+                && self.internal_bus_a() != Some(bdf.bus)
+                && self.internal_bus_c() != Some(bdf.bus));
         if is_root_host_bridge {
             let rb = match soc {
                 AmdSoc::Turin => bdf.bus >> 5,
@@ -2662,6 +2712,16 @@ impl Phoenix {
                 match bdf.function {
                     0 => return Some(Hit::new(&mut self.igpu, offset, "igpu_pci")),
                     3 => return Some(Hit::new(&mut self.xhci.pci, offset, "xhci_pci")),
+                    _ => {}
+                }
+            }
+            if self.internal_bus_c() == Some(bdf.bus)
+                && let Some(bus_c) = &mut self.bus_c
+            {
+                match bdf.function {
+                    0 => return Some(Hit::new(&mut bus_c.dummy, offset, "bus_c_dummy")),
+                    3 => return Some(Hit::new(&mut bus_c.xhci3.pci, offset, "xhci3_pci")),
+                    4 => return Some(Hit::new(&mut bus_c.xhci4.pci, offset, "xhci4_pci")),
                     _ => {}
                 }
             }
@@ -2983,6 +3043,21 @@ impl Chipset for Phoenix {
             && addr < bar0 + XHCI_MMIO_LEN
         {
             return Some(Hit::new(&mut self.xhci, addr - bar0, "xhci"));
+        }
+        // Internal Phoenix USB4 xHCI3 / xHCI4 BAR0 MMIO (64 KiB each)
+        if let Some(bar0) = self.bus_c.as_ref().and_then(|c| xhci_bar0(&c.xhci3))
+            && addr >= bar0
+            && addr < bar0 + XHCI_MMIO_LEN
+        {
+            let xhci3 = &mut self.bus_c.as_mut().unwrap().xhci3;
+            return Some(Hit::new(xhci3, addr - bar0, "xhci3"));
+        }
+        if let Some(bar0) = self.bus_c.as_ref().and_then(|c| xhci_bar0(&c.xhci4))
+            && addr >= bar0
+            && addr < bar0 + XHCI_MMIO_LEN
+        {
+            let xhci4 = &mut self.bus_c.as_mut().unwrap().xhci4;
+            return Some(Hit::new(xhci4, addr - bar0, "xhci4"));
         }
         // Top-16 MiB SPI ROM2 window
         if let Some(off) = self.flash_offset(addr) {
@@ -3314,6 +3389,15 @@ impl Chipset for Phoenix {
                 .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
             self.xhci.process(&mut self.ram);
         }
+        if let Some(bus_c) = &mut self.bus_c {
+            for xhci in [&mut bus_c.xhci3, &mut bus_c.xhci4] {
+                if xhci_bar0(xhci).is_some() {
+                    let cmd = xhci.pci.header.command.get();
+                    xhci.set_dma_bme_enabled(cmd & CMD_BUS_MASTER != 0);
+                    xhci.process(&mut self.ram);
+                }
+            }
+        }
         // INTx lines are shared. One idle function must not deassert a pin
         // that another function still drives through its root port.
         let mut active = 0u32;
@@ -3333,6 +3417,12 @@ impl Chipset for Phoenix {
         };
         let pending = self.xhci.interrupt_pending();
         intx(Bdf::new(0, 8, 1), &mut self.xhci.pci.header, pending);
+        if let Some(bus_c) = &mut self.bus_c {
+            for xhci in [&mut bus_c.xhci3, &mut bus_c.xhci4] {
+                let pending = xhci.interrupt_pending();
+                intx(Bdf::new(0, 8, 3), &mut xhci.pci.header, pending);
+            }
+        }
         for port in &mut self.m2 {
             if let Some(drive) = &mut port.drive {
                 let pending = port.root.link_active()
@@ -3360,6 +3450,8 @@ impl Chipset for Phoenix {
                 .as_ref()
                 .and_then(|input| input.source.next_event_ns()),
             self.xhci.next_event_ns(),
+            self.bus_c.as_ref().and_then(|c| c.xhci3.next_event_ns()),
+            self.bus_c.as_ref().and_then(|c| c.xhci4.next_event_ns()),
             self.tpm.as_ref().and_then(AmdTpm::next_event_ns),
         ]
         .into_iter()
@@ -4464,5 +4556,27 @@ mod tests {
             };
             assert_eq!(iommu, 0x14e9_1022);
         }
+    }
+
+    #[test]
+    fn phoenix_exposes_internal_bus_c_usb4_devices() {
+        let mut phx = test_phoenix();
+        let ecam = 0xe000_0000u64;
+        phx.msr_written(0xc001_0058, ecam | 1);
+        let id = |cs: &mut Phoenix, bus: u64, dev: u64, func: u64| {
+            let addr = ecam + (bus << 20) + (dev << 15) + (func << 12);
+            cs.memory(addr, Access::default())
+                .map(|hit| hit.device.read(hit.offset, Width::B4))
+        };
+        assert_eq!(id(&mut phx, 0, 8, 3), Some(0x14eb_1022));
+        // Program secondary/subordinate bus = 6 on 00:08.3.
+        let br_bus = ecam + (8 << 15) + (3 << 12) + 0x18;
+        let hit = phx.memory(br_bus, Access::default()).unwrap();
+        hit.device.write(hit.offset, Width::B4, 0x0006_0600);
+        assert_eq!(id(&mut phx, 6, 0, 0), Some(0x14ec_1022));
+        assert_eq!(id(&mut phx, 6, 0, 3), Some(0x15c0_1022));
+        assert_eq!(id(&mut phx, 6, 0, 4), Some(0x15c1_1022));
+        assert_eq!(id(&mut phx, 6, 0, 5), None);
+        assert_eq!(id(&mut phx, 6, 0, 6), None);
     }
 }
