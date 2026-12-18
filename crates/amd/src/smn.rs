@@ -119,6 +119,12 @@ const MPIO_READY_OK: u32 = 0x8000_0001;
 const SMU_THREAD_ENABLE: u32 = 0x0005_a818;
 const SMU_THREAD_CONFIG: u32 = 0x0005_a81c;
 
+// Zen4 PMREG_INITPKG7 (openSIL CcxReg.h and Zen4Reg.h). The fields
+// encode the highest logical indices, not counts. Phoenix has one CCX.
+const INITPKG7: u32 = 0x2000_2fec;
+const CORE_STRIDE: u32 = 0x2_0000;
+tock_registers::register_bitfields![u32, InitPkg7 [CORES OFFSET(16) NUMBITS(4) []]];
+
 /// NBIO IOAPIC ID register (`IOHUB0NBIO0::IOAPIC_ID_REGISTER`).
 const NBIO_IOAPIC_ID_REG: u32 = 0x0280_1000;
 /// IOHC programmable bridge device remap table (`0x13b1_00b8 + 4 * bridge`, 20 entries).
@@ -421,6 +427,14 @@ impl Smn {
         //   bits 3:0 = cores_per_complex - 1, bits 7:4 = complexes - 1 (0), bit 8 = NOT_SMT (1).
         let core_count = (cores.clamp(1, 8) - 1) as u32;
         regs.insert(SMU_THREAD_CONFIG, core_count | (1 << 8));
+        if soc == AmdSoc::Phoenix {
+            for core in 0..=core_count {
+                regs.insert(
+                    INITPKG7 + core * CORE_STRIDE,
+                    InitPkg7::CORES.val(core_count).value,
+                );
+            }
+        }
         // Default NBIO bridge interrupt routing for Internal Bus A (`00:08.1`, devfn 0x41,
         // bridge index 16): group 3, swizzle 2 (`0x0000_0023`), matching K11 hardware
         // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
@@ -1046,6 +1060,18 @@ mod tests {
         assert_eq!(smn.read(SMU_THREAD_ENABLE), 0x0007);
         assert_eq!(smn.take_released_cores(), 0x0006);
         assert_eq!(smn.take_released_cores(), 0);
+    }
+
+    #[test]
+    fn phoenix_dxe_sees_the_same_core_limit_as_thread_config() {
+        let flash = NorFlash::from_bytes(Vec::new(), femu_spi::NorFlashConfig::w25q128jv());
+        for cores in [1, 2, 4, 8] {
+            let mut smn = Smn::with_cores(flash.clone(), cores);
+            for index in 0..cores as u32 {
+                let pkg = smn.read(INITPKG7 + index * CORE_STRIDE);
+                assert_eq!((pkg >> 16) & 15, smn.read(SMU_THREAD_CONFIG) & 15);
+            }
+        }
     }
 
     #[test]
