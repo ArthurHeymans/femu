@@ -126,7 +126,7 @@ power-good signal, not a graphics device. In `dual-x4` the bay's two groups
 of package lanes map to reversed PHY lanes 7..4 and 3..0. Firmware must
 submit a matching MPIO plan, map and configure it, release reset and train.
 The model checks the board's known GPIO and reference clock connections at
-training time. It does not simulate analog signal quality or a sleep cycle.
+training time and on release of PERST#. It does not simulate analog signal quality.
 
 Use `--nvme-fault slot=no-power`, `reset` or `training` to keep a populated
 socket down. `x1` and `x2` limit negotiated width. Inspect `MPIO NVMe` and
@@ -181,6 +181,24 @@ banner other than `VENICE LINUX USERSPACE UP`.
 
 The test requires Linux to register the EC on GPE 0x0b and rejects unmapped
 GPE0 ports or unhandled events. It checks register access only.
+
+`bash tests/linux/fw16-s0i3.sh LOTUS.rom LINUX.img [CMOS]` goes past the
+handoff checks. It requires the Linux AMD PMC and NVMe drivers. See the
+[resume regression instructions](tests/linux/README.md#framework-16-s0i3).
+
+Linux arms the Phoenix OS mailbox through the programmed SMU BAR. Once the
+cores park, the model can enter S0i3. On wake Lotus restores the console
+window at COM1 and the SMU restores the I2C3 pins from the transferred
+power table. These writes change the live decoders. The EC's own standby
+flag does not trigger a chipset restore.
+
+The SSD loses its PCI configuration and queues when the firmware's ACPI
+power resource asserts PERST#. Its namespace survives. The OS must release
+training hold and reset before it can access the SSD. If firmware left
+MPIO retraining enabled, the model adds 1.28 s to virtual resume time
+while reset is asserted. This estimates the difference measured on unit
+00516, not the total resume latency. The guest checks the same disk data
+with direct reads before and after each cycle.
 
 ### Framework 16 EC inputs
 

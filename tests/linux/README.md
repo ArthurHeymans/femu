@@ -157,3 +157,56 @@ It requires the EC GPE counter to advance on each change. The final check
 reads the ACPI die temperature again after the next EC sampling interval.
 The kernel boots from an initramfs. This test does not check SSD power
 loss, PCIe retraining, touchpad or USB recovery, or AMD S0i3 residency.
+
+## Framework 16 S0i3
+
+This test needs a GPT disk with the same bootloader and UART setup as the
+lid test. Enable storage, the AMD PMC and the I2C controller in its kernel.
+The commands below assume Linux 7.3 and the tools listed above.
+
+```sh
+linux=/path/to/linux-7.3
+build=$(mktemp -d)
+cp tests/linux/fw16_defconfig "$build/.config"
+"$linux/scripts/config" --file "$build/.config" -e BLOCK -e BLK_DEV_NVME \
+    -e X86_PLATFORM_DEVICES -e AMD_PMC -d AMD_MP2_STB -e I2C_CHARDEV \
+    -e I2C_DESIGNWARE_CORE -e I2C_DESIGNWARE_PLATFORM -e PINCTRL_AMD \
+    -e HID_MULTITOUCH -e I2C_HID_ACPI -e DEBUG_FS
+make -C "$linux" ARCH=x86_64 O="$build" olddefconfig
+make -C "$linux" ARCH=x86_64 O="$build" -j8 bzImage
+cp LINUX.img "$build/pm.img"
+mcopy -o -i "$build/pm.img@@1M" "$build/arch/x86/boot/bzImage" ::/vmlinuz
+cargo build --release
+bash tests/linux/fw16-s0i3.sh framework-lotus.rom "$build/pm.img"
+```
+
+PID 1 reads the GPT header with `O_DIRECT` before suspend and after each
+wake. It also reads IOMUX 19 and 20 through the host bridge's SMN index
+and data ports. These are the touchpad's clock and data wires. This tests
+pin routing, not a PixArt HID report or physical finger input.
+
+To check the archived images from unit 00516, run the same test with the
+corresponding expected failure. `EXPECT` changes the test assertions only.
+
+```sh
+EXPECT=ec bash tests/linux/fw16-s0i3.sh cleanup.rom "$build/pm.img"
+EXPECT=mux bash tests/linux/fw16-s0i3.sh exp1.rom "$build/pm.img"
+EXPECT=retrain bash tests/linux/fw16-s0i3.sh iomux-fix.rom "$build/pm.img"
+bash tests/linux/fw16-s0i3.sh per_port.rom "$build/pm.img"
+```
+
+The first ROM loses both ACPI EC ports when eSPI window 0 moves and Linux
+cannot complete the wake query. The second keeps the EC but restores both
+I2C pins to function zero. The third fixes the pins but tries to retrain
+an SSD still in reset. Disk reads must succeed in that case, just as on the
+board. The final image uses MPIO action 3 for this link and skips the wait.
+
+The default check requires an actual reset on both cycles. In a separate
+run with vendor 4.05 and this kernel, Linux entered D3hot and read the
+disk after both wakes, but GPIO78 stayed high. That run does not qualify
+as a D3cold pass. The virtual drive supports single-vector MSI and legacy
+INTA. With MSI disabled the vendor AML selected NBIO input 18 while the
+bridge routed INTA to 14. The legacy mismatch remains open.
+
+The timing model covers the retrain penalty only. An idle interval in
+femu is not a measurement of silicon residency or power consumption.
