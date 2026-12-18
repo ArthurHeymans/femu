@@ -2146,12 +2146,14 @@ impl Phoenix {
             self.handoff_gaps
                 .insert("IRQ0: PciIntr Misc0 not set for IOAPIC pin 2".into());
         }
+        let assume = || self.host_bridge.smn.borrow_mut().assume_psp(cmd);
         let detail = if status != 0 {
             "bad_buf".into()
         } else {
             match cmd {
                 // MBOX_BIOS_CMD_SMM_INFO: log SMM/PSP region configuration from DRAM buffer.
                 0x02 => {
+                    assume();
                     if valid_buf && buf + 0x20 <= ram_len {
                         let smm_base = self.ram.read(buf + 8, Width::B8);
                         let smm_mask = self.ram.read(buf + 16, Width::B8);
@@ -2176,7 +2178,10 @@ impl Phoenix {
                         String::new()
                     }
                 }
-                0x05 | 0x06 | 0x1b | 0x6c => String::new(),
+                0x05 | 0x06 | 0x1b | 0x6c => {
+                    assume();
+                    String::new()
+                }
                 // MBOX_BIOS_CMD_HSTI_QUERY
                 0x14 => {
                     if valid_buf && buf + 12 <= ram_len {
@@ -2206,6 +2211,7 @@ impl Phoenix {
                 }
                 // MBOX_BIOS_CMD_PSB_DISABLE (S8040/S4056: magic 0x50534244 at buf+0x0c)
                 0x4a => {
+                    assume();
                     if valid_buf && buf + 16 <= ram_len {
                         let magic = self.ram.read(buf + 12, Width::B4) as u32;
                         self.ram.write(buf + 8, Width::B4, 0);
@@ -2284,6 +2290,7 @@ impl Phoenix {
                     }
                 }
                 _ => {
+                    assume();
                     if valid_buf && total_size >= 12 {
                         let words = ((total_size.saturating_sub(8) / 4).min(4)) as u64;
                         let mut preview = Vec::with_capacity(words as usize);
@@ -3023,14 +3030,16 @@ impl Chipset for Phoenix {
         }
         self.process_psp_cmd();
         for node in &self.peer_fabric.nodes {
-            if let Some((cmd, _buf)) = node.smn.borrow().pending_psp_cmd {
+            let mut smn = node.smn.borrow_mut();
+            if let Some((cmd, _buf)) = smn.pending_psp_cmd {
                 // Only Socket 0 master PSP owns SPI/ROM-Armor; peer PSP rejects SPI writes.
                 let status: u16 = if matches!(cmd, 0x16 | 0x50..=0x53) {
                     1
                 } else {
+                    smn.assume_psp(cmd);
                     0
                 };
-                node.smn.borrow_mut().complete_psp_cmd(status);
+                smn.complete_psp_cmd(status);
             }
         }
         for iommu in self.iommus.values_mut() {
@@ -3103,6 +3112,9 @@ impl Chipset for Phoenix {
 
     fn report_gaps(&self, audit: &mut femu_pc::Audit) {
         self.host_bridge.smn.borrow().report_gaps(audit);
+        for node in &self.peer_fabric.nodes {
+            node.smn.borrow().report_gaps(audit);
+        }
         for gap in &self.handoff_gaps {
             *audit.gaps.entry(format!("FirmwareGap {gap}")).or_default() += 1;
         }
@@ -3469,6 +3481,10 @@ mod tests {
     }
 
     fn test_phoenix() -> Phoenix {
+        test_chipset(PhoenixConfig::default())
+    }
+
+    fn test_chipset(config: PhoenixConfig) -> Phoenix {
         let boot = PspBootImage {
             reset_image: Vec::new(),
             reset_dst: 0x0100_0000,
@@ -3484,12 +3500,48 @@ mod tests {
             efs_gen_word: 0,
             active_slot_range: None,
         };
-        Phoenix::new(
+        Phoenix::with_config(
             vec![0xff; 0x1000],
             boot,
             Clock::new(),
             Box::new(std::io::sink()),
+            config,
         )
+    }
+
+    #[test]
+    fn server_audit_counts_only_assumed_replies_on_both_sockets() {
+        let mut genoa = test_chipset(PhoenixConfig {
+            soc: AmdSoc::Genoa,
+            sockets: SocketCount::Two,
+            ..PhoenixConfig::default()
+        });
+        let peer = &genoa.peer_fabric.nodes[0].smn;
+        for smn in [&genoa.host_bridge.smn, peer] {
+            let mut smn = smn.borrow_mut();
+            smn.write(0x03b1_0530, 0x02); // GetSmuVersion
+            smn.write(0x03b1_0530, 0x60); // rejected by Genoa
+            smn.write(0x03b1_0530, 0x03); // EnableSmuFeatures
+            smn.write(0x0381_0570, 0x02 << 16); // SMM_INFO
+        }
+        peer.borrow_mut().write(0x0c91_09c8, 0x02 << 8); // SET_GLOBAL_CONFIG
+        genoa.tick();
+        // Only the primary PSP owns SPI. A rejected request isn't a success.
+        genoa.peer_fabric.nodes[0]
+            .smn
+            .borrow_mut()
+            .write(0x0381_0570, 0x51 << 16);
+        genoa.tick();
+        let mut audit = femu_pc::Audit::default();
+        genoa.report_gaps(&mut audit);
+        assert_eq!(
+            audit.gaps,
+            std::collections::BTreeMap::from([
+                ("AssumedSuccess SMU(RS) 0x03".into(), 2),
+                ("AssumedSuccess PSP 0x02".into(), 2),
+                ("AssumedSuccess MPIO 0x02".into(), 1),
+            ])
+        );
     }
 
     #[test]

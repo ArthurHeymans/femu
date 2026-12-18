@@ -75,9 +75,15 @@ Reports stop accepting new data at 65,536 combined entries and fail if truncated
 | --- | --- |
 | `x60` | Yonah reset vector. Single-density DDR2 at `50` and `51`. The synthetic receive window moves with `--x60-preamble`. RAM is capped by installed capacity, not proof of JEDEC initialization. HPET timer 0 supports legacy IRQ0 replacement. Use `--x60-ahci` with `--disk` for native SATA. |
 | `x61`, `x220` | Merom or Sandy Bridge reset vector. Legacy TIS. The X220 uses calibrated DDR3 training. |
-| `k11`, `fw16`, `s8040`, `s4056-genoa`, `s4056-turin` | PSP handoff with preinitialized memory and synthetic platform data. |
+| `k11`, `fw16`, `s8040`, `s4056-genoa`, `s4056-turin` | PSP handoff with preinitialized memory and synthetic platform data. Coverage counts assumed SMU, MPIO and PSP replies across both sockets. |
 | `mj11`, `s8030-rome`, `s8030-milan` | PSP handoff. Selected SMU and PSP acknowledgements appear as `AssumedSuccess` in coverage. |
 | `md25-cg0` | Venice model with a separate mailbox log. |
+
+For example, `AssumedSuccess SMU(RS) 0x03` means femu acknowledged
+`EnableSmuFeatures` on Siena or Genoa without applying the feature mask.
+Use `--event-log` to see the arguments. For SMU writes outside the SoC's
+primary mailbox, `SMU.nonprimary` groups assumed replies by register address
+rather than message ID.
 
 [ThinkWiki lists the X60 under Atmel 97SC3203](https://www.thinkwiki.org/wiki/Embedded_Security_Subsystem).
 A probe at `fed40000` does not identify a particular machine's configuration.

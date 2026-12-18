@@ -54,37 +54,13 @@ impl AmdSoc {
         }
     }
 
-    /// Primary SMU MP1 BIOS mailbox `(msg, resp, arg_base, msg_limit, version)`.
-    const fn smu_mailbox(self) -> (u32, u32, u32, u32, u32) {
+    /// Primary MP1 message register, exclusive message limit and SMU version.
+    const fn smu_mailbox(self) -> (u32, u32, u32) {
         match self {
-            Self::Phoenix => (
-                MP1_C2P_MSG,
-                MP1_C2P_RESP,
-                MP1_C2P_ARG_BASE,
-                SMU_PHX_MSG_COUNT,
-                SMU_PHX_VERSION,
-            ),
-            Self::Siena => (
-                MP1_C2P_MSG_RS,
-                MP1_C2P_RESP_RS,
-                MP1_C2P_ARG_BASE_SERVER,
-                0x51, // Siena SMU rejects IDs >= 0x51
-                0x0047_6400,
-            ),
-            Self::Genoa => (
-                MP1_C2P_MSG_RS,
-                MP1_C2P_RESP_RS,
-                MP1_C2P_ARG_BASE_SERVER,
-                0x60,
-                0x0047_6400,
-            ),
-            Self::Turin => (
-                MP1_C2P_MSG_BRH,
-                MP1_C2P_RESP_BRH,
-                MP1_C2P_ARG_BASE_SERVER,
-                0x60,
-                0x0058_3200,
-            ),
+            Self::Phoenix => (MP1_C2P_MSG, SMU_PHX_MSG_COUNT, SMU_PHX_VERSION),
+            Self::Siena => (MP1_C2P_MSG_RS, 0x51, 0x0047_6400),
+            Self::Genoa => (MP1_C2P_MSG_RS, 0x60, 0x0047_6400),
+            Self::Turin => (MP1_C2P_MSG_BRH, 0x60, 0x0058_3200),
         }
     }
 }
@@ -508,6 +484,10 @@ impl Smn {
         self.assumptions.record(field, 0x10);
     }
 
+    pub(crate) fn assume_psp(&mut self, cmd: u8) {
+        self.assumptions.record("PSP", cmd.into());
+    }
+
     pub(crate) fn report_gaps(&self, audit: &mut femu_pc::Audit) {
         self.assumptions.report(audit);
     }
@@ -547,31 +527,20 @@ impl Smn {
         })
     }
 
-    fn handle_smu_msg(&mut self, msg: u32, channel: u8) {
-        // channel: 0 = Phoenix primary (0x03b1_0528), 1 = RS/server (0x03b1_0530), 2 = BRH/Turin (0x03b1_0930)
-        let (_, _, _, msg_limit, version) = self.soc.smu_mailbox();
-        let arg_base = match channel {
-            0 => MP1_C2P_ARG_BASE,
-            1 => {
-                if self.soc == AmdSoc::Phoenix {
-                    MP1_C2P_ARG_BASE
-                } else {
-                    MP1_C2P_ARG_BASE_SERVER
-                }
+    fn handle_smu_msg(&mut self, addr: u32, msg: u32) {
+        let (primary, msg_limit, version) = self.soc.smu_mailbox();
+        let (chan, arg_base, response) = match addr {
+            MP1_C2P_MSG => ("SMU", MP1_C2P_ARG_BASE, MP1_C2P_RESP),
+            MP1_C2P_MSG_RS if self.soc == AmdSoc::Phoenix => {
+                ("SMU(alt)", MP1_C2P_ARG_BASE, MP1_C2P_RESP_RS)
             }
-            _ => MP1_C2P_ARG_BASE_SERVER,
+            MP1_C2P_MSG_RS => ("SMU(RS)", MP1_C2P_ARG_BASE_SERVER, MP1_C2P_RESP_RS),
+            MP1_C2P_MSG_BRH => ("SMU(BRH)", MP1_C2P_ARG_BASE_SERVER, MP1_C2P_RESP_BRH),
+            _ => unreachable!(),
         };
-        let prev_resp = match channel {
-            0 => self.smu_resp,
-            1 => self.smu_resp_alt,
-            _ => self.smu_resp_brh,
-        };
+        let prev_resp = self.read(response);
         let args = self.smu_args_at(arg_base);
-        let enforce_limit = matches!(
-            (self.soc, channel),
-            (AmdSoc::Phoenix, 0) | (AmdSoc::Siena | AmdSoc::Genoa, 1) | (AmdSoc::Turin, 2)
-        );
-        let (resp, out0) = if enforce_limit && msg >= msg_limit {
+        let (resp, out0) = if addr == primary && msg >= msg_limit {
             (SMU_RESP_UNKNOWN_CMD, args[0])
         } else {
             match msg {
@@ -586,7 +555,7 @@ impl Smn {
                     self.set_smu_arg_at(arg_base, 0, version);
                     (SMU_RESP_OK, version)
                 }
-                0x0d if enforce_limit && self.soc != AmdSoc::Phoenix => {
+                0x0d if addr == primary && self.soc != AmdSoc::Phoenix => {
                     let brand = crate::phoenix::epyc_brand(self.soc);
                     match brand.as_flattened().get(args[0] as usize) {
                         Some(&word) => {
@@ -596,7 +565,13 @@ impl Smn {
                         None => (SMU_RESP_UNKNOWN_CMD, args[0]),
                     }
                 }
-                _ if self.soc == AmdSoc::Phoenix && channel == 0 => {
+                _ if addr != primary => {
+                    // Alternate registers accept arbitrary u32s. Count by register
+                    // rather than growing the audit map for every value written.
+                    self.assumptions.record("SMU.nonprimary", addr);
+                    (SMU_RESP_OK, args[0])
+                }
+                _ if self.soc == AmdSoc::Phoenix => {
                     let pair = u64::from(args[0]) | (u64::from(args[1]) << 32);
                     match msg {
                         // Feature requests are additive. A later request for
@@ -616,29 +591,21 @@ impl Smn {
                             return;
                         }
                         0x4e => self.power.mmhub_save = true,
-                        _ => self.assumptions.record("SMU", msg),
+                        _ => self.assumptions.record(chan, msg),
                     }
                     (SMU_RESP_OK, args[0])
                 }
-                _ => (SMU_RESP_OK, args[0]),
+                _ => {
+                    self.assumptions.record(chan, msg);
+                    (SMU_RESP_OK, args[0])
+                }
             }
         };
-        match channel {
-            0 => self.smu_resp = resp,
-            1 => self.smu_resp_alt = resp,
-            _ => self.smu_resp_brh = resp,
-        }
+        self.write(response, resp);
         let warn = if prev_resp != 0 {
             " [warn: resp not cleared]"
         } else {
             ""
-        };
-        let chan = match (self.soc, channel) {
-            (AmdSoc::Phoenix, 0) => "SMU",
-            (AmdSoc::Phoenix, 1) => "SMU(alt)",
-            (_, 1) => "SMU(RS)",
-            (_, 2) => "SMU(BRH)",
-            _ => "SMU",
         };
         let name = smu_msg_name_for(self.soc, msg);
         self.trace_events.push(format!(
@@ -738,20 +705,12 @@ impl Smn {
             a if (a & 0xff0f_ffff) == 0x0300_1020 => {
                 self.regs.insert(aligned, value & !(1 << 8));
             }
-            MP1_C2P_MSG => {
+            MP1_C2P_MSG | MP1_C2P_MSG_RS | MP1_C2P_MSG_BRH => {
                 self.regs.insert(aligned, value);
-                self.handle_smu_msg(value, 0);
+                self.handle_smu_msg(aligned, value);
             }
             MP1_C2P_RESP => self.smu_resp = value,
-            MP1_C2P_MSG_RS => {
-                self.regs.insert(aligned, value);
-                self.handle_smu_msg(value, 1);
-            }
             MP1_C2P_RESP_RS => self.smu_resp_alt = value,
-            MP1_C2P_MSG_BRH => {
-                self.regs.insert(aligned, value);
-                self.handle_smu_msg(value, 2);
-            }
             MP1_C2P_RESP_BRH => self.smu_resp_brh = value,
             MPIO_C2P_CMD => {
                 let cmd = (value >> 8) & 0xff;
@@ -829,14 +788,13 @@ impl Smn {
                         ));
                     }
                     _ => {
-                        if self.soc == AmdSoc::Phoenix {
-                            if let (0x24, 3, Ok(lane)) = (cmd, args[1], u16::try_from(args[0]))
-                                && let Some((_, policy)) = self.mpio_links.get_mut(&lane)
-                            {
-                                *policy = Retrain::Os;
-                            } else {
-                                self.assumptions.record("MPIO", cmd);
-                            }
+                        if self.soc == AmdSoc::Phoenix
+                            && let (0x24, 3, Ok(lane)) = (cmd, args[1], u16::try_from(args[0]))
+                            && let Some((_, policy)) = self.mpio_links.get_mut(&lane)
+                        {
+                            *policy = Retrain::Os;
+                        } else {
+                            self.assumptions.record("MPIO", cmd);
                         }
                         self.trace_events.push(format!(
                             "MPIO cmd={cmd:#04x}({name}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
