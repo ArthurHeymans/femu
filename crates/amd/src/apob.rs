@@ -100,6 +100,42 @@ pub fn build_apob_for_soc(
     build_apob_for_soc_with_sockets(soc, top_of_system_memory, holes, cores, 1)
 }
 
+/// The populated Phoenix topology is always one CCD and one CCX. The
+/// dimensions reserved by the ABL in record 3/3 vary independently.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PhoenixMap {
+    #[default]
+    Compact,
+    Lotus,
+}
+
+impl PhoenixMap {
+    fn encode(self, cores: usize) -> Vec<u8> {
+        // Unit 516's saved APOB v24, entry 3/3: 0x1c8 bytes including
+        // the 0x30-byte header. Inactive IDs are ff, thread enables zero.
+        let (ccds, complexes) = match self {
+            Self::Compact => (1, 1),
+            Self::Lotus => (8, 2),
+        };
+        let mut map = Vec::new();
+        for ccd in 0..ccds {
+            map.push(if ccd == 0 { 0 } else { 0xff });
+            for ccx in 0..complexes {
+                let active = ccd == 0 && ccx == 0;
+                map.push(if active { 0 } else { 0xff });
+                for core in 0..8 {
+                    if active && core < cores {
+                        map.extend_from_slice(&[core as u8, 1, 0]);
+                    } else {
+                        map.extend_from_slice(&[0xff, 0, 0]);
+                    }
+                }
+            }
+        }
+        map
+    }
+}
+
 /// Multi-socket variant of [`build_apob_for_soc`] emitting per-socket CCX
 /// core maps (`instance = socket << 8`) and Turin RB order entries.
 pub fn build_apob_for_soc_with_sockets(
@@ -108,6 +144,24 @@ pub fn build_apob_for_soc_with_sockets(
     holes: &[MemoryHole],
     cores: usize,
     sockets: u8,
+) -> Vec<u8> {
+    build_for_board(
+        soc,
+        top_of_system_memory,
+        holes,
+        cores,
+        sockets,
+        PhoenixMap::Compact,
+    )
+}
+
+pub(crate) fn build_for_board(
+    soc: AmdSoc,
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+    sockets: u8,
+    phoenix_map: PhoenixMap,
 ) -> Vec<u8> {
     let sockets = sockets.max(1);
     let mut out = Vec::new();
@@ -143,20 +197,7 @@ pub fn build_apob_for_soc_with_sockets(
     // Entry: Group 3 (CCX), Type 3, Instance 0: CCD logical-to-physical map.
     let core_count = cores.clamp(1, 8);
     let map = match soc {
-        // Phoenix ABL emits one CCD, not a server-sized array padded with
-        // absent CCDs. The next record immediately follows the 26-byte map.
-        AmdSoc::Phoenix => {
-            let mut map = vec![0xffu8; 1 + 1 + 8 * 3];
-            map[0] = 0; // CCD 0
-            map[1] = 0; // Complex 0
-            for core in 0..core_count {
-                let off = 2 + core * 3;
-                map[off] = core as u8;
-                map[off + 1] = 1; // Thread 0 present
-                map[off + 2] = 0; // Thread 1 absent (no SMT)
-            }
-            map
-        }
+        AmdSoc::Phoenix => phoenix_map.encode(core_count),
         // RS (Siena/Genoa): 12 CCD slots × 0x33 bytes (1 CCD id + 2 complexes × (1 id + 8 cores × 3)).
         AmdSoc::Siena | AmdSoc::Genoa => {
             let mut map = vec![0xffu8; 12 * 0x33];

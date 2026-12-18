@@ -1358,6 +1358,7 @@ const K11_M2: &[M2Slot] = &[M2Slot::new("primary", Bdf::new(0, 2, 5), 7, 4)];
 pub struct PhoenixConfig {
     /// Board sockets, primary first. Attaching media does not train a link.
     pub m2: &'static [M2Slot],
+    pub phoenix_map: apob::PhoenixMap,
     /// Number of logical CPU cores per socket (`1..=8`).
     pub cores: CoreCount,
     /// Number of sockets (1P or 2P, supported on Genoa and Turin).
@@ -1376,6 +1377,7 @@ impl Default for PhoenixConfig {
     fn default() -> Self {
         Self {
             m2: K11_M2,
+            phoenix_map: apob::PhoenixMap::Compact,
             cores: CoreCount::ONE,
             sockets: SocketCount::One,
             soc: AmdSoc::Phoenix,
@@ -1437,12 +1439,13 @@ impl Phoenix {
                 // Supported error types (Memory Correctable) at Buffer+0x00.
                 write_ram(&mut ram, EINJ_BUF_BASE, &0x0000_0008u32.to_le_bytes());
             }
-            let apob_bytes = apob::build_apob_for_soc_with_sockets(
+            let apob_bytes = apob::build_for_board(
                 config.soc,
                 DEFAULT_TOM,
                 &holes,
                 cores,
                 config.sockets.get(),
+                config.phoenix_map,
             );
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
@@ -3414,6 +3417,32 @@ mod tests {
             );
         }
         assert_eq!(ccx_data[2 + 4 * 3], 0xff); // Core 4 absent
+
+        let lotus = apob::build_for_board(
+            AmdSoc::Phoenix,
+            DEFAULT_TOM,
+            &[],
+            4,
+            1,
+            apob::PhoenixMap::Lotus,
+        );
+        let record = &lotus[0x10 + 0x40..];
+        assert_eq!(
+            u32::from_le_bytes(record[12..16].try_into().unwrap()),
+            0x1c8
+        );
+        let map = &record[0x30..0x1c8];
+        assert_eq!(&map[..26], ccx_data);
+        // AGESA probes the following complex and each unused CCD. A zero
+        // here looks like another live complex and triggers 0x308a0131.
+        assert_eq!(map[26], 0xff);
+        assert!(
+            map.as_chunks::<51>()
+                .0
+                .iter()
+                .skip(1)
+                .all(|ccd| ccd[0] == 0xff && ccd[1] == 0xff && ccd[26] == 0xff)
+        );
     }
 
     fn test_phoenix() -> Phoenix {

@@ -49,6 +49,7 @@ pub fn chipset(
     console: Box<dyn Write>,
     cores: CoreCount,
     bay: Bay,
+    phoenix_map: femu_amd::apob::PhoenixMap,
 ) -> Result<Phoenix, Box<dyn Error>> {
     let boot = psp_boot::load_psp_boot_image(&flash)?;
     eprintln!(
@@ -67,6 +68,7 @@ pub fn chipset(
         console,
         PhoenixConfig {
             m2: bay.slots(),
+            phoenix_map,
             cores,
             ..Default::default()
         },

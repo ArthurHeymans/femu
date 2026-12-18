@@ -152,8 +152,12 @@ The check stops at `starting the payload`. It requires a successful PSP
 BootDone and checks the firmware settings that broke on unit 00516. It does
 not run Linux or put the machine to sleep.
 
-* The Phoenix APOB has one CCD. A firmware parser expecting eight fails
-  before it can start the other CPUs.
+* Lotus has one populated CCD. The saved v24 APOB on unit 516 reserves
+  eight CCD slots and two complexes per CCD in record 3/3. The default
+  `fw16` model uses that layout with unused IDs set to `ff` and threads
+  disabled. `tests/fw16.sh` uses `--fw16-compact-apob` to retain the
+  26-byte single-CCD parser regression check. Both layouts describe the
+  same cores; the emulator does not model SMT on Phoenix.
 * `--coverage` reports `FirmwareGap` for inconsistent AMD CPU routing,
   C-state ports that overlap a device, missing FCH legacy timer setup,
   and unsafe fingerprint SPI access. The timer check compares the programmed

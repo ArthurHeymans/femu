@@ -404,6 +404,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             options.console.writer(),
                             phoenix_cores,
                             options.bay,
+                            options.phoenix_map,
                         )?,
                         Board::S8040 => sp5::tyan_s8040(
                             current_flash,

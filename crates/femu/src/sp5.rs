@@ -83,6 +83,7 @@ fn build_sp5_chipset(
         clock,
         console_writer(),
         PhoenixConfig {
+            phoenix_map: Default::default(),
             m2: match opts.soc {
                 AmdSoc::Genoa => GENOA,
                 AmdSoc::Turin => TURIN,

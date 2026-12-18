@@ -46,6 +46,7 @@ options:
                            port 0 on X220, NVMe on AMD boards); writes stay in memory
   --save-disk <file>       save the (possibly modified) primary disk after the run
   --fw16-bay <mode>        empty (default), dual-x4, gpu, gpu-timeout
+  --fw16-compact-apob      exercise the 26-byte Phoenix core map instead of Lotus v24
   --nvme <slot>=<file>     repeat for fw16 2280/2230/bay1/bay2, SP5/SP6 m2-1/m2-2,
                            or K11 primary; --disk selects the first socket
   --save-nvme <slot>=<file> save one socket's disk image
@@ -511,6 +512,7 @@ pub struct Options {
     /// Optional raw disk image attached as primary ATA master / AHCI / NVMe.
     pub disk: Option<PathBuf>,
     pub bay: crate::fw16::Bay,
+    pub phoenix_map: femu_amd::apob::PhoenixMap,
     pub drives: Vec<crate::drives::Drive>,
     /// Optional path to save the disk image after the run.
     pub save_disk: Option<PathBuf>,
@@ -673,6 +675,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut spd = Vec::new();
     let mut disk = None;
     let mut bay = None;
+    let mut phoenix_map = femu_amd::apob::PhoenixMap::Lotus;
     let mut placement = crate::drives::Placement::default();
     let mut save_disk = None;
     let mut usb_disk = None;
@@ -809,6 +812,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     return Err("duplicate --disk".into());
                 }
             }
+            "--fw16-compact-apob" => phoenix_map = femu_amd::apob::PhoenixMap::Compact,
             "--fw16-bay" => {
                 use crate::fw16::Bay;
                 if bay.is_some() {
@@ -899,10 +903,14 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     if bay.is_some() && board != Board::Fw16 {
         return Err("--fw16-bay requires --machine fw16".into());
     }
+    if matches!(phoenix_map, femu_amd::apob::PhoenixMap::Compact) && board != Board::Fw16 {
+        return Err("--fw16-compact-apob requires --machine fw16".into());
+    }
     let bay = bay.unwrap_or_default();
     let drives = placement.resolve(board, bay, disk.clone(), save_disk.clone())?;
     let options = Options {
         bay,
+        phoenix_map,
         drives,
         report,
         console: runner::Console::new(expect)?,
