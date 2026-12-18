@@ -93,3 +93,41 @@ SeaBIOS can report an AHCI sequencing violation in FEMU: it clears FRE and
 ST together while stopping the command engine. The emulator records this
 rather than suppressing it. This test does not cover MSI, NCQ or writes to
 the root filesystem.
+
+## Framework 16 lid
+
+Use a Lotus ROM and a local EFI disk with its FAT partition at 1 MiB. The
+bootloader must load `/vmlinuz` and `/initramfs.cpio` and send kernel
+messages to the Lotus UART. The tested GRUB entry uses:
+
+```text
+linux /vmlinuz earlycon=uart8250,mmio32,0xfedc9000,115200n8 console=uart8250,mmio32,0xfedc9000,115200n8 rdinit=/init nokaslr
+initrd /initramfs.cpio
+```
+
+The boot test disk used for PCIe checks may lack evdev. The configuration
+below builds ACPI button, evdev, devtmpfs, sysfs and AMD interrupt remapping
+into Linux 7.3. It is for emulation only. Use a clean kernel source tree,
+the kernel build dependencies, LZ4, musl-gcc with Linux UAPI headers, cpio
+and mtools. Set `CC` to override musl-gcc.
+
+```sh
+linux=/path/to/linux-7.3
+build=$(mktemp -d)
+cp tests/linux/fw16_defconfig "$build/.config"
+make -C "$linux" ARCH=x86_64 O="$build" olddefconfig
+make -C "$linux" ARCH=x86_64 O="$build" -j8 bzImage
+cp LINUX.img "$build/lid.img"
+mcopy -o -i "$build/lid.img@@1M" "$build/arch/x86/boot/bzImage" ::/vmlinuz
+cargo build --release
+bash tests/linux/fw16-lid.sh framework-lotus.rom "$build/lid.img"
+```
+
+For vendor 4.05, pass the flash saved at the first reset instead of the
+fstart ROM and the matching CMOS file as argument three. `FEMU` selects
+another binary. The script replaces the initramfs on a temporary disk copy.
+
+PID 1 opens the evdev device that advertises `SW_LID` before it prints the
+first marker. It requires close and open reports, then masks GPE 0x0b via
+sysfs. The last close must set the chipset status bit without delivering a
+switch event during the next 500 ms of guest time.

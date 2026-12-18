@@ -180,8 +180,26 @@ kernel messages on the Lotus UART. Set `INIT_MARKER` if PID 1 prints a
 banner other than `VENICE LINUX USERSPACE UP`.
 
 The test requires Linux to register the EC on GPE 0x0b and rejects unmapped
-GPE0 ports or unhandled events. It checks register access, not delivery of
-an EC interrupt or wake from sleep.
+GPE0 ports or unhandled events. It checks register access only.
+
+### Framework 16 lid events
+
+The lid starts open. `--fw16-lid 'close@lid listener ready'` moves the
+switch when the UART prints `lid listener ready`. Repeat with
+`--fw16-lid 'open@SW_LID=1'` to reopen it after Linux reports the close.
+Each marker matches only output after the previous one, in argument order.
+
+The EC updates its memory map and pending host events. If the SCI mask
+allows it, the EC pulses GPIO7. Firmware must route GEVENT11 to a GPE,
+enable SCI and route it to the interrupt controller. Linux queries the EC
+at ports 0x66 and 0x62, runs the firmware's ACPI method and reports the
+switch through evdev. The model implements the host interface, not the
+NPCX CPU or a sleep cycle.
+
+`bash tests/linux/fw16-lid.sh LOTUS.rom LINUX.img [CMOS]` checks that path
+on two cores. The test masks the GPE in Linux and closes the lid again.
+It requires the chipset to latch the event without a third input report.
+See [the Linux test instructions](tests/linux/README.md#framework-16-lid).
 
 ## Writing a device
 
