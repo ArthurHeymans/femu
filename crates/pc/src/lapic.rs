@@ -332,18 +332,20 @@ impl LocalApic {
     /// Takes the highest-priority pending vector if its priority exceeds both
     /// TPR and the highest in-service vector, moving it from IRR to ISR.
     pub fn next_vector(&mut self) -> Option<u8> {
-        let vector = Self::highest(&self.irr)?;
-        let priority = vector >> 4;
-        let tpr = (self.task_priority.get() as u8) >> 4;
-        let in_service = Self::highest(&self.isr).map_or(0, |v| v >> 4);
-        if priority <= tpr || priority <= in_service {
-            return None;
-        }
+        let vector = self.pending_vector()?;
         let word = usize::from(vector / 32);
         let bit = 1 << (vector % 32);
         self.irr[word] &= !bit;
         self.isr[word] |= bit;
         Some(vector)
+    }
+
+    pub(crate) fn pending_vector(&self) -> Option<u8> {
+        let vector = Self::highest(&self.irr)?;
+        let priority = vector >> 4;
+        let tpr = (self.task_priority.get() as u8) >> 4;
+        let in_service = Self::highest(&self.isr).map_or(0, |v| v >> 4);
+        (priority > tpr && priority > in_service).then_some(vector)
     }
 
     fn highest(bits: &[u32; 8]) -> Option<u8> {

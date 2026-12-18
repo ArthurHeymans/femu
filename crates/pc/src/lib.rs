@@ -85,9 +85,26 @@ pub trait Chipset {
     /// Lets devices catch up with the clock. Called every few instructions.
     fn tick(&mut self) {}
 
+    /// Whether a deep AMD C-state request should park its issuing CPU.
+    fn cc6_requested(&self) -> bool {
+        false
+    }
+
+    /// All released processors have halted with at least one wakeable core.
+    /// Devices may see repeated calls before the first interrupt.
+    fn package_idle(&mut self, _now_ns: u64) {}
+
+    /// Restore package state before a halted processor takes an interrupt.
+    fn wake_cpu(&mut self, _clock: &femu_bus::Clock) {}
+
     /// Earliest machine timestamp in nanoseconds at which a device has a
     /// scheduled event. Used when clock fast-forwarding is enabled.
     fn next_event_ns(&self) -> Option<u64> {
+        None
+    }
+
+    /// Consume a message-signalled interrupt targeting this local APIC.
+    fn take_msi(&mut self, _apic_id: u32) -> Option<u8> {
         None
     }
 
