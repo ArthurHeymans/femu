@@ -24,3 +24,11 @@ if ! "${FEMU:-target/release/femu}" "$rom" --machine fw16 --cores 2 "${cmos[@]}"
     exit 1
 fi
 grep -E 'ucsi|port1 device ready|port0 unplugged|ucsi test passed' "$tmp/log"
+if grep -qE 'ACPI BIOS Error|AE_NOT_FOUND' "$tmp/log"; then
+    grep -E 'ACPI BIOS Error|AE_NOT_FOUND' "$tmp/log" >&2
+    exit 1
+fi
+if ! grep -q 'pci 0000:00:08.3: \[1022:14eb\]' "$tmp/log"; then
+    echo 'Expected Internal Bus C USB4 bridge 0000:00:08.3' >&2
+    exit 1
+fi
