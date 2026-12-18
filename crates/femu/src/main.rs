@@ -41,7 +41,10 @@ use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, model_306fx, yonah};
-use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, UserWire, WireBackend};
+use femu_net::{
+    IntelGbE, IntelGbEConfig, LoopbackWire, NcsiConfig, NcsiNic, PxeConfig, PxeWire, UserWire,
+    WireBackend,
+};
 use femu_pc::ata::AtaDrive;
 use femu_pc::uart::Uart;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
@@ -77,7 +80,20 @@ fn bmc_wire(net: &cli::BmcNet, clock: Clock) -> Result<Box<dyn WireBackend>, Str
     })
 }
 
-/// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default).
+/// The NC-SI sideband of the host NIC for `--bmc-ncsi dhcp`.
+///
+/// Its LAN port is cabled to a DHCP server on a network of its own (10.0.3.0/24), so that the
+/// lease differs from the one MAC2 gets.
+fn bmc_ncsi_nic() -> NcsiNic {
+    let mut lan = PxeConfig::new("", Vec::new());
+    lan.server_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x03];
+    lan.server_ip = [10, 0, 3, 2];
+    lan.client_ip = [10, 0, 3, 15];
+    NcsiNic::new(NcsiConfig::default(), vec![Box::new(PxeWire::new(lan))])
+}
+
+/// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default) and its
+/// MAC1 as `--bmc-ncsi` asks (nothing by default).
 fn attach_bmc_net(
     soc: &mut femu_aspeed::Ast2500,
     options: &Options,
@@ -86,6 +102,9 @@ fn attach_bmc_net(
     let default = cli::BmcNet::default();
     let net = options.bmc.net.as_ref().unwrap_or(&default);
     soc.mac2.attach_wire(bmc_wire(net, clock)?);
+    if options.bmc.ncsi == cli::BmcNcsi::Dhcp {
+        soc.mac1.attach_wire(Box::new(bmc_ncsi_nic()));
+    }
     Ok(())
 }
 

@@ -110,6 +110,9 @@ options:
   --bmc-hostfwd tcp:[<host-addr>]:<host-port>-:<guest-port>
                            forward connections to a host port to a TCP port of the BMC
                            (10.0.2.15); the host address defaults to 127.0.0.1; repeatable
+  --bmc-ncsi <dhcp|none>   what AST2500 MAC1 (RMII, NC-SI) is cabled to: a host NIC's NC-SI
+                           sideband bridging to an in-process DHCP server (10.0.3.0/24), or
+                           nothing (default)
   --bmc-flash-cut <n>[:<percent>]  cut the AST2500 BMC's power during its <n>th flash program or
                            erase, <percent> (default 50) of which is done, and stop there
   --instructions           also log every instruction executed
@@ -458,6 +461,16 @@ pub enum BmcNet {
     None,
 }
 
+/// What the AST2500 BMC's MAC1 is cabled to (`--bmc-ncsi`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BmcNcsi {
+    /// Nothing: MAC1 has no wire.
+    #[default]
+    None,
+    /// An NC-SI network controller whose port is cabled to an in-process DHCP server.
+    Dhcp,
+}
+
 /// AST2500 BMC configuration for `--machine ast2500` or `--machine mj11 --bmc-flash`.
 #[derive(Debug, Default)]
 pub struct BmcOptions {
@@ -480,6 +493,8 @@ pub struct BmcOptions {
     pub eeproms: Vec<(femu_aspeed::i2c::I2cBusId, femu_aspeed::i2c::Addr7, PathBuf)>,
     /// What MAC2 is cabled to; `None` when neither `--bmc-net` nor `--bmc-hostfwd` was given.
     pub net: Option<BmcNet>,
+    /// What MAC1 is cabled to.
+    pub ncsi: BmcNcsi,
 }
 
 impl BmcOptions {
@@ -493,6 +508,7 @@ impl BmcOptions {
             || self.flash_cut.is_some()
             || !self.eeproms.is_empty()
             || self.net.is_some()
+            || self.ncsi != BmcNcsi::None
     }
 }
 
@@ -943,6 +959,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             }
             "--bmc-flash-cut" => bmc.flash_cut = Some(parse_flash_cut(&value()?)?),
             "--bmc-hostfwd" => hostfwd.push(parse_hostfwd(&value()?)?),
+            "--bmc-ncsi" => {
+                bmc.ncsi = match value()?.as_str() {
+                    "dhcp" => BmcNcsi::Dhcp,
+                    "none" => BmcNcsi::None,
+                    other => {
+                        return Err(format!(
+                            "unknown --bmc-ncsi {other} (expected dhcp or none)"
+                        ));
+                    }
+                };
+            }
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -1512,6 +1539,20 @@ mod tests {
         assert!(
             parse_err(&["--machine", "x60", "--serial-send", "#=x", "f.bin"])
                 .contains("--serial-send")
+        );
+    }
+
+    #[test]
+    fn bmc_ncsi_is_off_by_default_and_needs_a_bmc() {
+        let opts = parse_ok(&["--machine", "ast2500", "bmc.bin"]);
+        assert_eq!(opts.bmc.ncsi, BmcNcsi::None);
+        let opts = parse_ok(&["--machine", "ast2500", "--bmc-ncsi", "dhcp", "bmc.bin"]);
+        assert_eq!(opts.bmc.ncsi, BmcNcsi::Dhcp);
+        assert!(
+            parse_err(&["--machine", "ast2500", "--bmc-ncsi", "rbt", "bmc.bin"]).contains("rbt")
+        );
+        assert!(
+            parse_err(&["--machine", "x220", "--bmc-ncsi", "dhcp", "rom.bin"]).contains("--bmc")
         );
     }
 
