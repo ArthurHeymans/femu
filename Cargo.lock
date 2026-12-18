@@ -94,7 +94,6 @@ dependencies = [
  "femu-aspeed",
  "femu-bus",
  "femu-core",
- "femu-derive",
  "femu-i2c",
  "femu-net",
  "femu-nvme",
@@ -258,7 +257,6 @@ dependencies = [
  "femu-pc",
  "femu-pci",
  "femu-storage",
- "tock-registers",
  "zerocopy",
 ]
 
