@@ -182,24 +182,51 @@ banner other than `VENICE LINUX USERSPACE UP`.
 The test requires Linux to register the EC on GPE 0x0b and rejects unmapped
 GPE0 ports or unhandled events. It checks register access only.
 
-### Framework 16 lid events
+### Framework 16 EC inputs
 
 The lid starts open. `--fw16-lid 'close@lid listener ready'` moves the
 switch when the UART prints `lid listener ready`. Repeat with
 `--fw16-lid 'open@SW_LID=1'` to reopen it after Linux reports the close.
-Each marker matches only output after the previous one, in argument order.
+All EC inputs use the same ordered list of markers. A value without `@`
+sets the initial state, even if it follows a marker on the command line.
+`open+250ms@PM: suspend-to-idle` schedules the change 250 ms of guest time
+after the message. Matching the next marker does not wait for that delay.
+
+For example, start with a charging battery and remove external power when
+the guest prints `unplug now`:
+
+```sh
+target/release/femu framework-lotus.rom --machine fw16 --cores 2 \
+    --disk linux.img --fw16-battery 60:1500 --fw16-temp die=58 \
+    --fw16-charger 'disconnected@unplug now' --no-trace --max-instructions 850000000
+```
+
+* `--fw16-charger connected` is the default. Use `disconnected` for battery power.
+* `--fw16-battery absent` is the default. A sample is `percent[:mA]` for an
+  unworn 85 Wh NVT pack at nominal voltage. The current is a magnitude and
+  defaults to zero. The cable and charge level determine its direction.
+  Charge stays fixed between samples. There is no battery chemistry or
+  USB-C negotiation model.
+* `--fw16-temp die=58` sets the AMD die temperature in whole degrees C.
+  `ambient`, `charger` and `apu` select the three F75303 channels. The EC
+  samples on whole virtual seconds. Unspecified channels retain the EC's
+  296 K initialization value. A temperature sample alone does not raise an SCI.
 
 The EC updates its memory map and pending host events. If the SCI mask
 allows it, the EC pulses GPIO7. Firmware must route GEVENT11 to a GPE,
 enable SCI and route it to the interrupt controller. Linux queries the EC
 at ports 0x66 and 0x62, runs the firmware's ACPI method and reports the
 switch through evdev. The model implements the host interface, not the
-NPCX CPU or a sleep cycle.
+NPCX CPU. During Linux suspend-to-idle the EC checks the host's S0ix flags
+on its 200 ms tick and selects the wake mask until resume. `--event-log`
+records the EC's view of those transitions, not physical SoC residency.
 
 `bash tests/linux/fw16-lid.sh LOTUS.rom LINUX.img [CMOS]` checks that path
 on two cores. The test masks the GPE in Linux and closes the lid again.
 It requires the chipset to latch the event without a third input report.
-See [the Linux test instructions](tests/linux/README.md#framework-16-lid).
+`bash tests/linux/fw16-power.sh LOTUS.rom LINUX.img [CMOS]` runs two
+suspend and lid wake cycles, then checks the power supplies and thermal
+zones. See [the Linux test instructions](tests/linux/README.md#framework-16-lid).
 
 ## Writing a device
 

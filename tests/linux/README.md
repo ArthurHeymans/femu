@@ -131,3 +131,29 @@ PID 1 opens the evdev device that advertises `SW_LID` before it prints the
 first marker. It requires close and open reports, then masks GPE 0x0b via
 sysfs. The last close must set the chipset status bit without delivering a
 switch event during the next 500 ms of guest time.
+
+## Framework 16 power and suspend
+
+Use the disk prepared above. If you built it before the suspend test was
+added, rebuild the kernel with the current `fw16_defconfig`. The guest
+needs `CONFIG_SUSPEND` and `CONFIG_PM_SLEEP_DEBUG` as well as ACPI battery,
+AC adapter and thermal support. The test turns on PM debug messages and
+keeps the console active while devices are suspended.
+
+```sh
+bash tests/linux/fw16-power.sh framework-lotus.rom "$build/lid.img"
+```
+
+The vendor flash and CMOS arguments work as in the lid test. PID 1 opens
+the lid input device before suspend. Otherwise the Linux button driver
+ignores the wake notification. On each of two cycles it waits for a close,
+writes `freeze` to `/sys/power/state` and checks for the open on return.
+The script opens the lid 250 ms after Linux reports `PM: suspend-to-idle`.
+It checks for two IRQ 9 wakeups and two suspend exits.
+
+After resume the guest checks the charger and battery via `power_supply`,
+including a discharge below the low threshold and a return to charging.
+It requires the EC GPE counter to advance on each change. The final check
+reads the ACPI die temperature again after the next EC sampling interval.
+The kernel boots from an initramfs. This test does not check SSD power
+loss, PCIe retraining, touchpad or USB recovery, or AMD S0i3 residency.
