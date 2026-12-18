@@ -40,7 +40,7 @@ use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
     AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
-    PowerTable, Retrain, Sleep, Smn, psp_cmd_name,
+    PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -2083,9 +2083,28 @@ impl Phoenix {
         self.resume_console = Some(port);
     }
 
+    /// Start with the FCH peripheral interconnect powered. Individual
+    /// controllers still require their own AOAC power requests.
+    pub fn power_amba(&mut self) {
+        self.fch_mmio
+            .write(FchAcpiMmio::AOAC_BASE + 2 * 17, Width::B1, 0x09);
+    }
+
     /// The board's eSPI slave supports open-drain ALERT# signaling.
     pub fn enable_espi_open_drain_support(&mut self) {
         self.espi_mmio.slave_cfg.capabilities |= EspiSlaveCfg::OPEN_DRAIN_SUPPORTED;
+    }
+
+    /// Attach an I2C peripheral and wire its interrupt to the FCH GPIO bank.
+    pub fn attach_i2c(&mut self, bus: usize, slave: Box<dyn femu_i2c::I2cSlave>) {
+        let controller = &self.i2c.as_ref().expect("Phoenix I2C")[bus].0;
+        let mut wire = controller.bus.borrow_mut();
+        let addr = slave.address();
+        let pin = slave.irq_pin();
+        wire.attach(slave);
+        if let Some(pin) = pin {
+            wire.attach_irq_line(addr, self.gpio.irq_input(pin));
+        }
     }
 
     /// On Phoenix, GPIO7 is wired to GEVENT11. Firmware chooses the GPE.
@@ -2198,6 +2217,34 @@ impl Phoenix {
         smn.push_trace(format!(
             "SMU PPTable v{version} IOMUX[19:20]={mux:?} DF_CSTATE={df:?}"
         ));
+    }
+
+    fn transfer_gpio_table(&mut self, address: u64) {
+        let mut smn = self.host_bridge.smn.borrow_mut();
+        let Some(pairs) = usize::try_from(address)
+            .ok()
+            .filter(|&start| start != 0)
+            .and_then(|start| self.ram.as_mut_slice().get(start..))
+            .and_then(|tail| tail.get(..32 * 8))
+        else {
+            smn.smu_resp = 0xff;
+            self.handoff_gaps
+                .insert("SMU GPIO table outside DRAM".into());
+            return;
+        };
+        smn.power.gpio.clear();
+        for pair in pairs.as_chunks::<8>().0 {
+            let addr = u32::from_le_bytes(pair[..4].try_into().unwrap());
+            let value = u32::from_le_bytes(pair[4..].try_into().unwrap());
+            // The vendor buffer has unused slots and unrelated trailing
+            // data. Only local, aligned FCH pad-control records apply.
+            if (0x02d0_2500..0x02d0_2900).contains(&addr) && addr.is_multiple_of(4) {
+                let pin = ((addr - 0x02d0_2500) / 4) as u16;
+                smn.power.gpio.insert(pin, value);
+                smn.push_trace(format!("SMU GPIO{pin} policy={value:#010x}"));
+            }
+        }
+        smn.smu_resp = 1;
     }
 
     /// Check what PMFW would consume on the first S0i3 cycle. Do not
@@ -2796,6 +2843,17 @@ impl Chipset for Phoenix {
                 "fch_smi",
             ));
         }
+        // The FCH extended CMOS window and the alternate RTC index/data
+        // pair access the same bank. ACPI reads the FCH table pointer via
+        // ports 72h/73h even when firmware filled it through MMIO.
+        if (0xfed8_0600..0xfed8_0700).contains(&addr) {
+            let reg = 0x80 | (addr & 0x7f);
+            return Some(Hit::new(
+                &mut self.cmos,
+                Cmos::MMIO_OFFSET + reg,
+                "fch_cmosram",
+            ));
+        }
         // FCH ACPI MMIO PM Timer at 0xfed8_0808
         if (0xfed8_0808..0xfed8_080c).contains(&addr) {
             return Some(Hit::new(&mut self.pm_tmr, addr - 0xfed8_0808, "fch_pm_tmr"));
@@ -3071,6 +3129,9 @@ impl Chipset for Phoenix {
             && smn.power.mmhub_save
             && smn.read(0x0141_0040) & 1 == 0
         {
+            for port in &mut self.m2 {
+                port.enter_s0i3(&mut smn, &mut self.gpio, &mut self.fch_mmio);
+            }
             smn.power.sleep = Sleep::Idle { since: now_ns };
             smn.push_trace(format!("S0i3 package idle at {now_ns} ns"));
         }
@@ -3155,6 +3216,9 @@ impl Chipset for Phoenix {
                     &self.isa_irqs,
                 );
             }
+            self.gpio.update_irq();
+            self.pci_intr
+                .deliver_level(0x62, &self.gpio.irq, &mut self.ioapic, &self.isa_irqs);
         }
         {
             let mut smn = self.host_bridge.smn.borrow_mut();
@@ -3211,8 +3275,10 @@ impl Chipset for Phoenix {
             );
         }
         let table = self.host_bridge.smn.borrow_mut().power.pending_table.take();
-        if let Some(address) = table {
-            self.transfer_power_table(address);
+        match table {
+            Some(Transfer::Power(address)) => self.transfer_power_table(address),
+            Some(Transfer::Gpio(address)) => self.transfer_gpio_table(address),
+            None => {}
         }
         self.process_psp_cmd();
         for node in &self.peer_fabric.nodes {
@@ -3865,6 +3931,21 @@ mod tests {
         let slot = phx.pci_device(phx.m2[0].slot.root, 0x70).unwrap();
         slot.device.write(slot.offset, Width::B4, 0);
         assert_eq!(status(&mut phx), (0, 0x40));
+    }
+
+    #[test]
+    fn fch_runtime_table_pointer_is_shared_with_the_acpi_index_field() {
+        let mut phx = test_phoenix();
+        // 4.05 publishes FRTB one byte at a time. AML reads the same
+        // four bytes through the extended CMOS ports to find IC3E.
+        for (reg, byte) in (8..12).zip(0x7ef3_e018u32.to_le_bytes()) {
+            let hit = phx.memory(0xfed8_0600 + reg, Access::default()).unwrap();
+            hit.device.write(hit.offset, Width::B1, byte.into());
+            let index = phx.port(0x72, Width::B1).unwrap();
+            index.device.write(index.offset, Width::B1, reg);
+            let data = phx.port(0x73, Width::B1).unwrap();
+            assert_eq!(data.device.read(data.offset, Width::B1), u64::from(byte));
+        }
     }
 
     #[test]

@@ -14,7 +14,13 @@ use std::fmt;
 use femu_bus::{Device, DeviceViolation, DmaContext, Line, MmioPeripheral, Width};
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 
-register_bitfields![u32, Pad [HIGH OFFSET(22) NUMBITS(1) [], OUTPUT OFFSET(23) NUMBITS(1) []]];
+register_bitfields![u32, Pad [
+    LEVEL OFFSET(8) NUMBITS(1) [],
+    IRQ_ENABLE OFFSET(11) NUMBITS(1) [],
+    UNMASK OFFSET(12) NUMBITS(1) [],
+    HIGH OFFSET(22) NUMBITS(1) [],
+    OUTPUT OFFSET(23) NUMBITS(1) []
+]];
 
 /// Default AMD FCH GPIO MMIO window size (256 pins * 4 bytes = 0x400).
 pub const AMD_GPIO_MMIO_LEN: u64 = 0x400;
@@ -134,6 +140,8 @@ impl PinState {
 pub struct AmdGpio {
     pins: Vec<PinState>,
     power_good: Vec<(u16, u16)>,
+    irq_inputs: Vec<usize>,
+    pub(crate) irq: Line,
     violations: Vec<AmdGpioViolation>,
 }
 
@@ -150,6 +158,8 @@ impl AmdGpio {
         Self {
             pins,
             power_good: Vec::new(),
+            irq_inputs: Vec::new(),
+            irq: Line::new(),
             violations: Vec::new(),
         }
     }
@@ -160,6 +170,14 @@ impl AmdGpio {
             let pad = LocalRegisterCopy::<u32, Pad::Register>::new(p.config.config_bits);
             pad.is_set(Pad::OUTPUT) && pad.is_set(Pad::HIGH)
         })
+    }
+
+    /// Power firmware can pull down a driven reset without changing the
+    /// mux, interrupt configuration or the write-one-to-clear status bits.
+    pub(crate) fn assert_reset(&mut self, pin: u16) {
+        let pad = &mut self.pins[usize::from(pin)];
+        pad.config.config_bits = Pad::HIGH::CLEAR.modify(pad.config.config_bits);
+        self.update_power_good(pin);
     }
 
     /// A populated, working power rail asserts its good signal when enabled.
@@ -189,6 +207,40 @@ impl AmdGpio {
     /// assert or deassert its logical IRQ level directly.
     pub fn pin_line(&self, pin: u16) -> Option<Line> {
         self.pins.get(usize::from(pin)).map(|p| p.line.clone())
+    }
+
+    /// Peripheral IRQ inputs share the GPIO controller's interrupt, unlike
+    /// GEVENT inputs which the FCH routes directly to ACPI.
+    pub fn irq_input(&mut self, pin: u16) -> Line {
+        let index = usize::from(pin);
+        if !self.irq_inputs.contains(&index) {
+            self.irq_inputs.push(index);
+        }
+        self.pins[index].line.clone()
+    }
+
+    pub(crate) fn update_irq(&mut self) {
+        let mut asserted = false;
+        for &index in &self.irq_inputs {
+            let pin = &mut self.pins[index];
+            pin.sync_from_line();
+            let cfg = pin.config.config_bits;
+            asserted |= pin.interrupt_sts && Pad::IRQ_ENABLE.is_set(cfg) && Pad::UNMASK.is_set(cfg);
+        }
+        self.irq.set(asserted);
+    }
+
+    fn summary(&mut self) -> u64 {
+        let mut groups = 0;
+        // WAKE_INT_STATUS[0:1]: each bit summarizes four GPIOs.
+        for (index, pin) in self.pins.iter_mut().take(184).enumerate() {
+            pin.sync_from_line();
+            if pin.wake_sts || (pin.interrupt_sts && Pad::IRQ_ENABLE.is_set(pin.config.config_bits))
+            {
+                groups |= 1u64 << (index / 4);
+            }
+        }
+        groups
     }
 
     /// Set a pin's `WakeSts` bit (bit 29) to verify that interrupt acknowledgement
@@ -226,6 +278,9 @@ impl AmdGpio {
 
 impl Device for AmdGpio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if (0x2f8..0x300).contains(&offset) {
+            return (self.summary() >> ((offset - 0x2f8) * 8)) & width.mask();
+        }
         let pin_idx = (offset / 4) as usize;
         let Some(pin) = self.pins.get_mut(pin_idx) else {
             self.violations
@@ -238,6 +293,9 @@ impl Device for AmdGpio {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (0x2f8..0x300).contains(&offset) {
+            return;
+        }
         let pin_idx = (offset / 4) as usize;
         let Some(pin) = self.pins.get_mut(pin_idx) else {
             self.violations
@@ -263,6 +321,9 @@ impl Device for AmdGpio {
 
         // Update RW config bits (ignoring RO PinSts and W1C status bits).
         pin.config.config_bits = val & !(BIT_PIN_STS | STATUS_MASK);
+        if self.irq_inputs.contains(&pin_idx) {
+            pin.config.edge_triggered = !Pad::LEVEL.is_set(val);
+        }
 
         // W1C status bits.
         if (val & BIT_INT_STS) != 0 {

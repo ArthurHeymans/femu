@@ -422,6 +422,20 @@ impl PcieFunction {
             .is_none_or(|(_, pm)| pm.control.get() & 3 == 0)
     }
 
+    pub fn in_d3hot(&self) -> bool {
+        self.pm
+            .as_ref()
+            .is_some_and(|(_, pm)| pm.control.get() & 3 == 3)
+    }
+
+    /// Check the exact PMCSR address registered by platform firmware.
+    pub fn d3hot_at(&self, offset: u8) -> bool {
+        self.pm
+            .as_ref()
+            .is_some_and(|(base, _)| *base + 4 == u64::from(offset))
+            && self.in_d3hot()
+    }
+
     /// Configures a PCIe Root Port capability (`cap_id = 0x10`) at `cap_offset`
     /// (`>= 0x40`) with read-only Link Status (`cap_offset + 0x12`), static
     /// Slot Status (`cap_offset + 0x1a`, no hotplug events) and Root Capabilities

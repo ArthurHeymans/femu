@@ -88,17 +88,20 @@ pub enum LinkFault {
 /// not the PCI function. The BIOS can transfer a new ASK after training.
 #[derive(Clone, Copy)]
 struct TrainingHold {
-    register: u32,
-    bit: u32,
+    wrapper: u32,
+    local: u32,
 }
 
 impl TrainingHold {
     fn for_request(row: &Request) -> Option<Self> {
-        let wrapper = u32::from(row.start >= 20);
-        Some(Self {
-            register: 0x1118_0428 + wrapper * 0x10_0000,
-            bit: 1u32.checked_shl(row.local)?,
+        (row.local < 32).then_some(Self {
+            wrapper: u32::from(row.start >= 20),
+            local: row.local,
         })
+    }
+
+    fn held(self, smn: &mut Smn) -> bool {
+        smn.read(0x1118_0428 + self.wrapper * 0x10_0000) & (1 << self.local) != 0
     }
 }
 
@@ -185,6 +188,36 @@ impl Port {
         Ok(width)
     }
 
+    pub(super) fn enter_s0i3(&mut self, smn: &mut Smn, gpio: &mut AmdGpio, fch: &mut FchAcpiMmio) {
+        let (Some((pin, mux)), Some(port), Some(drive)) =
+            (self.slot.reset, self.training_hold, &self.drive)
+        else {
+            return;
+        };
+        if !self.root.link_active() {
+            return;
+        } // _OFF may already have asserted PERST#.
+        let key = (port.wrapper, port.local, 0); // single-function NVMe endpoint
+        // Lotus 4.05 PWDI only saves the link. PWEN expects PRST low
+        // on wake. Infer PMFW ownership only for the observed reset-pad
+        // policy and a registered endpoint that actually entered D3hot.
+        const RESET_ON_S0I3: u32 = 0x0002_0200;
+        if smn.power.gpio.get(&pin) == Some(&RESET_ON_S0I3)
+            && let Some(&offset) = smn.power.endpoints.get(&key)
+            && drive.pci.d3hot_at(offset)
+            && self.root.in_d3hot()
+            && gpio.drives_high(pin)
+            && fch.read(0xd00 + u64::from(pin), Width::B1) == u64::from(mux)
+        {
+            smn.push_trace(format!(
+                "S0i3 PMFW {} port={key:?} PMCSR={offset:#x} GPIO{pin} reset",
+                self.slot.name
+            ));
+            gpio.assert_reset(pin);
+            self.sample_reset(smn, gpio, fch);
+        }
+    }
+
     pub(super) fn sample_reset(
         &mut self,
         smn: &mut Smn,
@@ -210,7 +243,7 @@ impl Port {
             ));
         } else if released
             && !self.root.link_active()
-            && smn.read(hold.register) & hold.bit == 0
+            && !hold.held(smn)
             && let Ok(width) = self.train(gpio, fch)
         {
             smn.push_trace(format!(
@@ -490,6 +523,7 @@ fn train(
     fch: &mut FchAcpiMmio,
 ) {
     smn.mpio_links.clear();
+    smn.power.endpoints.clear();
     for port in ports.iter_mut() {
         port.down();
     }
@@ -544,6 +578,40 @@ fn train(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmfw_only_resets_the_registered_d3_endpoint() {
+        let mut smn = Smn::default();
+        let mut gpio = AmdGpio::new(256);
+        let mut fch = FchAcpiMmio::default();
+        let slot =
+            M2Slot::new("2280", Bdf::new(0, 2, 4), 24, 27).signals(ClockPin::Clk4, Some((78, 1)));
+        let mut port = Port::new(slot);
+        port.populate(Vec::new(), LinkFault::None, 0);
+        gpio.write(78 * 4, Width::B4, 0x00d1_1000);
+        fch.write(0xd00 + 78, Width::B1, 1);
+        fch.write(0xe00, Width::B4, 0x1055);
+        port.train(&mut gpio, &mut fch).unwrap();
+        port.training_hold = Some(TrainingHold {
+            wrapper: 1,
+            local: 0,
+        });
+        port.root.write(0x54, Width::B2, 3);
+        port.drive.as_mut().unwrap().pci.write(0x44, Width::B2, 3);
+        smn.power.gpio.insert(78, 0x0002_0200);
+
+        // The two ROMs use different local port numbers for the same socket.
+        smn.write(0x0c91_09cc, 1);
+        smn.write(0x0c91_09d0, 0x4100_4401);
+        smn.write(0x0c91_09c8, 0x25 << 8);
+        port.enter_s0i3(&mut smn, &mut gpio, &mut fch);
+        assert!(port.root.link_active());
+        smn.write(0x0c91_09d0, 0x4000_4401);
+        smn.write(0x0c91_09c8, 0x25 << 8);
+        port.enter_s0i3(&mut smn, &mut gpio, &mut fch);
+        assert!(!gpio.drives_high(78));
+        assert!(!port.root.link_active());
+    }
 
     #[test]
     fn live_bridge_and_board_signals_gate_the_drive() {

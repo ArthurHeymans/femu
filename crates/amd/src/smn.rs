@@ -354,12 +354,27 @@ pub(crate) enum Sleep {
     Resumed,
 }
 
+pub(crate) enum Transfer {
+    Power(u64),
+    Gpio(u64),
+}
+
+tock_registers::register_bitfields![u32, Endpoint [
+    VALID OFFSET(0) NUMBITS(1) [], PMCSR OFFSET(8) NUMBITS(8) [],
+    FUNCTION OFFSET(16) NUMBITS(3) [], PORT OFFSET(24) NUMBITS(6) [],
+    WRAPPER OFFSET(30) NUMBITS(2) []
+]];
+
 /// State retained by Phoenix power firmware, not the live mailbox arguments.
 #[derive(Default)]
 pub(crate) struct PhoenixPower {
     features: u64,
     bios_dram: u64,
-    pub pending_table: Option<u64>,
+    pub pending_table: Option<Transfer>,
+    /// Local Table 3 entries indexed by FCH GPIO number.
+    pub gpio: BTreeMap<u16, u32>,
+    /// PCIE_S0I3_EP batches name a wrapper, local port and endpoint function.
+    pub endpoints: BTreeMap<(u32, u32, u32), u8>,
     pub table: PowerTable,
     pub mmhub_save: bool,
     pub sleep: Sleep,
@@ -698,12 +713,15 @@ impl Smn {
                         0x0d => self.power.bios_dram = pair,
                         0x0e => self.power.tools_dram = Some(pair),
                         0x53 => self.power.trace_dram = Some((pair, args[2])),
-                        // Table 3 is GPIO data, not another power table.
-                        0x10 if args[0] == 0 => {
-                            self.power.pending_table = Some(self.power.bios_dram);
+                        0x10 if matches!(args[0], 0 | 3) => {
+                            let (name, transfer) = match args[0] {
+                                0 => ("PP", Transfer::Power(self.power.bios_dram)),
+                                _ => ("GPIO", Transfer::Gpio(self.power.bios_dram)),
+                            };
+                            self.power.pending_table = Some(transfer);
                             self.smu_resp = 0;
                             self.push_trace(format!(
-                                "SMU msg=0x10(TransferTableDramToSmu) table=PP addr={:#x} pending",
+                                "SMU msg=0x10(TransferTableDramToSmu) table={name} addr={:#x} pending",
                                 self.power.bios_dram
                             ));
                             return;
@@ -929,6 +947,22 @@ impl Smn {
                             && let Some((_, policy)) = self.mpio_links.get_mut(&lane)
                         {
                             *policy = Retrain::Os;
+                        } else if self.soc == AmdSoc::Phoenix
+                            && cmd == 0x25
+                            && (1..=5).contains(&args[0])
+                        {
+                            for &entry in &args[1..=args[0] as usize] {
+                                if Endpoint::VALID.is_set(entry) {
+                                    let key = (
+                                        Endpoint::WRAPPER.read(entry),
+                                        Endpoint::PORT.read(entry),
+                                        Endpoint::FUNCTION.read(entry),
+                                    );
+                                    self.power
+                                        .endpoints
+                                        .insert(key, Endpoint::PMCSR.read(entry) as u8);
+                                }
+                            }
                         } else {
                             self.assumptions.record("MPIO", cmd);
                         }
