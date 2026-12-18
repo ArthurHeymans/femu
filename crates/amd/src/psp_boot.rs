@@ -792,6 +792,51 @@ pub fn load_am4_boot_image(flash: &[u8], cpu: Am4Cpu) -> Result<PspBootImage, Bo
     load_from_bios_dir(flash, bios_dir_off, PspBootSlot::Single, 0, efs_off)
 }
 
+/// The ABL programs the eSPI windows before releasing x86. Read the FCH
+/// EspiInit entry from the active BIOS directory's board APCB (type 68h,
+/// instance 0), not another slot's copy or a signature found in a payload.
+impl PspBootImage {
+    pub(crate) fn espi_init<'a>(&self, flash: &'a [u8]) -> Option<&'a [u8; 112]> {
+        let entry = self
+            .bl2_bytes
+            .get(16..)?
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .find(|e| e[0] == 0x68 && e[2] >> 4 == 0)?;
+        let src = resolve_addr(read_u64(entry, 8).ok()?, self.bios_dir_off, flash.len()).ok()?;
+        let apcb = flash.get(src..)?.get(..read_u32(entry, 4).ok()? as usize)?;
+        if !apcb.starts_with(b"APCB") || apcb.get(6..8)? != 0x30u16.to_le_bytes() {
+            return None;
+        }
+        let header = usize::from(u16::from_le_bytes(apcb[4..6].try_into().ok()?));
+        let size = read_u32(apcb, 8).ok()? as usize;
+        let data = apcb.get(..size)?;
+        if header < 32 || data.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+            return None;
+        }
+        let mut groups = data.get(header..)?;
+        while !groups.is_empty() {
+            let len = read_u32(groups, 12).ok()? as usize;
+            let group = groups.get(16..len)?;
+            if groups.starts_with(b"FCHG") && groups[6..8] == 16u16.to_le_bytes() {
+                let mut entries = group;
+                while !entries.is_empty() {
+                    let len = u16::from_le_bytes(entries.get(4..6)?.try_into().ok()?) as usize;
+                    let body = entries.get(16..len)?;
+                    // FCH group 0x1706, EspiInit type 0x2001, instance 0.
+                    if entries.starts_with(&[0x06, 0x17, 0x01, 0x20]) && entries[6..8] == [0, 0] {
+                        return body.first_chunk();
+                    }
+                    entries = &entries[len..];
+                }
+            }
+            groups = &groups[len..];
+        }
+        None
+    }
+}
+
 fn load_from_bios_dir(
     flash: &[u8],
     mut bios_dir_off: usize,

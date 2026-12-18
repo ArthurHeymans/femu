@@ -1411,6 +1411,12 @@ impl Phoenix {
         let cores = config.cores.get();
         let nvme_bridge = config.nvme_bridge;
         let mut ram = Ram::new(DEFAULT_TOM as usize);
+        let mut espi_mmio = FchEspiMmio::default();
+        if config.soc == AmdSoc::Phoenix
+            && let Some(init) = boot.espi_init(&flash_bytes)
+        {
+            espi_mmio.apply_espi_init(init);
+        }
 
         // 1. Copy decompressed BIOS entry 0x62 into RAM at reset_dst.
         write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
@@ -1800,7 +1806,7 @@ impl Phoenix {
             cf9: Cf9Reset::default(),
             fch_mmio,
             spi,
-            espi_mmio: FchEspiMmio::default(),
+            espi_mmio,
             smbus: AmdSmbus::default(),
             tpm: None,
             mmio: AddressMap::default(),
