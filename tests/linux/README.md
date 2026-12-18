@@ -234,6 +234,7 @@ The vendor flash and CMOS arguments work as in the lid test. The test
 boots with a 20 V / 5 A USB-PD charger on connector 1 and verifies all
 four Type-C ports, the negotiated `ucsi-source-psy` voltage and current,
 and AC online state. It then hotplugs a reverse-oriented USB-C device on
-connector 2, unplugs connector 1 (requiring AC offline), and plugs a
-15 V / 3 A charger into connector 4, requiring an EC GPE 0x0b interrupt
-for each change.
+connector 2, completes one suspend-to-idle and lid-wake cycle (verifying
+`ucsi_resume_work` re-enables notifications without error), unplugs
+connector 1 (requiring AC offline), and plugs a 15 V / 3 A charger into
+connector 4, requiring an EC GPE 0x0b interrupt for each change.

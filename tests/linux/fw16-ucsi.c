@@ -1,11 +1,10 @@
-// PID 1 on a disposable Lotus disk. Exercises Linux ucsi_acpi + typec + PD psy.
-#include <fcntl.h>
-#include <stdio.h>
+// PID 1 on a disposable Lotus disk. Exercises Linux ucsi_acpi + typec + PD psy
+// across an S0i3 suspend/resume cycle.
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-#include <unistd.h>
+#include "fw16-lid.h"
 
 static int logfd;
 
@@ -102,6 +101,11 @@ int main(void)
     if (mount("sysfs", "/sys", "sysfs", 0, NULL) || mount("proc", "/proc", "proc", 0, NULL))
         return 1;
     put("/proc/sys/kernel/printk", "8\n");
+    put("/sys/module/printk/parameters/console_suspend", "N\n");
+    put("/sys/power/pm_debug_messages", "1\n");
+    int lid = open_lid();
+    if (lid < 0)
+        return 1;
 
     // Wait for all 4 UCSI ports to finish probing.
     for (int p = 0; p < 4; p++) {
@@ -131,7 +135,17 @@ int main(void)
     wait_attr("/sys/class/typec/port1/power_operation_mode", "1.5A");
     wait_attr("/sys/class/power_supply/ucsi-source-psy-USBC000:002/status", "Discharging");
 
-    // Step 2: Unplug charger from port 0 (connector 1).
+    // Step 2: Suspend to idle and wake on lid open; verify UCSI survives S0i3.
+    dprintf(logfd, "close for suspend\n");
+    if (wait_lid(lid) != 1)
+        return 1;
+    put("/sys/power/state", "freeze\n");
+    if (wait_lid(lid) != 0)
+        return 1;
+    // Allow one EC tick for RESUME_S0IX and ucsi_resume_work to re-enable notifications.
+    usleep(250000);
+
+    // Step 3: Unplug charger from port 0 (connector 1) after wake.
     gpe = number("/sys/firmware/acpi/interrupts/gpe0B");
     dprintf(logfd, "port1 device ready\n");
     wait_gpe_advance(gpe);
