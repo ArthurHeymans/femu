@@ -3,12 +3,45 @@
 
 mod strict;
 
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
+
 pub use femu_core::uart::{DesignWare, Uart};
 pub use strict::{
     CHAR_TIME_115200_NS, FloatingUart, LSR_BI, LSR_DR, LSR_ERFIFO, LSR_FE, LSR_OE, LSR_PE,
-    LSR_TEMT, LSR_THRE, PreconfiguredState, RxEvent, SerialCapture, StrictUart, StrictUartConfig,
-    UartBusKind, UartQuirks, UartStats, UartViolation,
+    LSR_TEMT, LSR_THRE, PreconfiguredState, RxEvent, StrictUart, StrictUartConfig, UartBusKind,
+    UartQuirks, UartStats, UartViolation,
 };
+
+/// Shared in-memory UART sink so callers and tests can inspect serial output live.
+#[derive(Clone, Default)]
+pub struct SerialCapture(Rc<RefCell<Vec<u8>>>);
+
+impl SerialCapture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.borrow()).into_owned()
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.0.borrow().clone()
+    }
+}
+
+impl Write for SerialCapture {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {

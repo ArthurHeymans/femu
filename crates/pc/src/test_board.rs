@@ -5,47 +5,16 @@
 //! PIO peripherals, [`Line`] interrupt wiring, a typed violation sink, and a
 //! bounded post-handoff virtual-time DMA audit.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Write};
 use std::ops::Range;
-use std::rc::Rc;
 
 use femu_bus::{Clock, Device, DmaBus, DmaViolation, Hit, Line, Ram, Width};
 use femu_pci::{DeviceViolation, EndpointViolation, PciDma, PciFabric, QuiesceIssue};
 
+pub use crate::uart::SerialCapture;
 use crate::uart::Uart;
 use crate::{Access, Chipset};
-
-/// Shared in-memory UART sink so tests can inspect serial output live.
-#[derive(Clone, Default)]
-pub struct SerialCapture(Rc<RefCell<Vec<u8>>>);
-
-impl SerialCapture {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.borrow()).into_owned()
-    }
-
-    pub fn bytes(&self) -> Vec<u8> {
-        self.0.borrow().clone()
-    }
-}
-
-impl Write for SerialCapture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 /// QEMU-compatible `isa-debug-exit` sink on I/O port `0xf4`.
 #[derive(Default)]

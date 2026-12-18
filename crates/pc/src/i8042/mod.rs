@@ -9,13 +9,11 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 
-use femu_bus::{Clock, Device, Line, Width};
+use femu_bus::{Clock, Device, IoPeripheral, Line, Width};
 use femu_pci::{DeviceViolation, PciDma};
 
 pub use aux::{AuxDevice, AuxDeviceKind, AuxFaults, SynapticsConfig};
 pub use scancode::{ScancodeTranslator, set2};
-
-use crate::test_board::IoPeripheral;
 
 /// Status register bits (port 64h read).
 const OBF: u8 = 1 << 0;
