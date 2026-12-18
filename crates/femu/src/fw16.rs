@@ -13,7 +13,8 @@ use femu_amd::phoenix::{
 use femu_amd::psp_boot;
 use femu_bus::{Clock, Device, Width};
 use femu_pc::chromeec::{
-    ChromeEcCmdPort, ChromeEcExtended, ChromeEcMemmap, ChromeEcPacket, ChromeEcState, Lid,
+    Battery, Charger, ChromeEcCmdPort, ChromeEcExtended, ChromeEcMemmap, ChromeEcPacket,
+    ChromeEcState, Input, Lid, Sensor, Temperature,
 };
 use femu_pci::Bdf;
 
@@ -45,15 +46,98 @@ impl Bay {
     }
 }
 
-struct LotusEc(Rc<RefCell<ChromeEcState>>);
+#[derive(Default)]
+pub struct EcScript {
+    initial: Vec<Input>,
+    actions: Vec<((Input, u32), String)>,
+}
+
+impl EcScript {
+    pub fn is_empty(&self) -> bool {
+        self.initial.is_empty() && self.actions.is_empty()
+    }
+
+    pub fn parse(&mut self, option: &str, spec: &str) -> Result<(), String> {
+        let (value, marker) = match spec.split_once('@') {
+            Some((_, "")) => return Err(format!("empty serial marker for {option}")),
+            Some((value, marker)) => (value, Some(marker)),
+            None => (spec, None),
+        };
+        let (value, delay_ms) = match value.split_once('+') {
+            Some((value, delay)) if marker.is_some() => {
+                let ms = delay
+                    .strip_suffix("ms")
+                    .and_then(|n| n.parse().ok())
+                    .ok_or("expected +<milliseconds>ms@text")?;
+                (value, ms)
+            }
+            Some(_) => return Err("a delayed EC input needs a serial marker".into()),
+            None => (value, 0),
+        };
+        let input = match (option, value) {
+            ("--fw16-lid", "open") => Input::Lid(Lid::Open),
+            ("--fw16-lid", "close") => Input::Lid(Lid::Closed),
+            ("--fw16-charger", "connected") => Input::Charger(Charger::Connected),
+            ("--fw16-charger", "disconnected") => Input::Charger(Charger::Disconnected),
+            ("--fw16-battery", "absent") => Input::Battery(None),
+            ("--fw16-battery", value) => {
+                let (charge, rate) = value.split_once(':').unwrap_or((value, "0"));
+                let rate = rate
+                    .parse()
+                    .map_err(|_| "battery rate must be in mA (0..65535)")?;
+                let pack = charge
+                    .parse()
+                    .ok()
+                    .and_then(|p| Battery::new(p, rate))
+                    .ok_or("battery charge must be a percentage (0..100) or absent")?;
+                Input::Battery(Some(pack))
+            }
+            ("--fw16-temp", value) => {
+                let (sensor, temp) = value.split_once('=').ok_or("expected sensor=celsius")?;
+                let sensor = match sensor {
+                    "ambient" => Sensor::Ambient,
+                    "charger" => Sensor::Charger,
+                    "apu" => Sensor::Apu,
+                    "die" => Sensor::Die,
+                    _ => return Err(format!("unknown Lotus sensor {sensor}")),
+                };
+                let temp = temp
+                    .parse()
+                    .ok()
+                    .and_then(Temperature::celsius)
+                    .ok_or("EC temperature must be in -73..178 C")?;
+                Input::Temperature(sensor, temp)
+            }
+            _ => return Err(format!("invalid {option} setting: {value}")),
+        };
+        match marker {
+            Some(text) => self.actions.push(((input, delay_ms), text.to_owned())),
+            None => self.initial.push(input),
+        }
+        Ok(())
+    }
+}
+
+struct LotusEc {
+    state: Rc<RefCell<ChromeEcState>>,
+    events: Rc<RefCell<Vec<String>>>,
+}
 
 impl GeventSource for LotusEc {
     fn tick(&mut self) -> bool {
-        self.0.borrow_mut().tick()
+        let mut ec = self.state.borrow_mut();
+        let before = ec.host_power();
+        let asserted = ec.tick();
+        if ec.host_power() != before {
+            self.events
+                .borrow_mut()
+                .push(format!("Lotus EC host power {:?}", ec.host_power()));
+        }
+        asserted
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.0.borrow().next_event_ns()
+        self.state.borrow().next_event_ns()
     }
 }
 
@@ -62,7 +146,7 @@ pub fn chipset(
     clock: Clock,
     console: Box<dyn Write>,
     cores: CoreCount,
-    lid_events: &[(Lid, String)],
+    script: &EcScript,
     bay: Bay,
     phoenix_map: femu_amd::apob::PhoenixMap,
 ) -> Result<Phoenix, Box<dyn Error>> {
@@ -76,11 +160,18 @@ pub fn chipset(
         boot.apob_dst.map(|a| format!("{a:#010x}")),
         cores.get(),
     );
-    let ec = Rc::new(RefCell::new(ChromeEcState::new(clock.clone())));
-    let switches = Rc::clone(&ec);
-    let console = crate::runner::on_serial(console, lid_events.iter().cloned(), move |lid| {
-        switches.borrow_mut().set_lid(lid);
-    });
+    let ec = Rc::new(RefCell::new(ChromeEcState::with_inputs(
+        clock.clone(),
+        &script.initial,
+    )));
+    let inputs = Rc::clone(&ec);
+    let console = crate::runner::on_serial(
+        console,
+        script.actions.iter().cloned(),
+        move |(input, delay_ms)| {
+            inputs.borrow_mut().schedule(input, delay_ms);
+        },
+    );
     let mut phoenix = Phoenix::with_config(
         flash,
         boot,
@@ -143,7 +234,10 @@ pub fn chipset(
     phoenix
         .io
         .map(0xf00, 256, "chromeec_ext", ChromeEcExtended(ec.clone()))?;
-    phoenix.connect_gpio7(LotusEc(ec));
+    phoenix.connect_gpio7(LotusEc {
+        state: ec,
+        events: phoenix.extra_events.clone(),
+    });
 
     Ok(phoenix)
 }
