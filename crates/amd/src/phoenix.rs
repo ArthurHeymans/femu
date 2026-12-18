@@ -1523,7 +1523,7 @@ impl Phoenix {
                 iommu.write(0x44, Width::B4, default_bar);
             }
         }
-        // M.2 NVMe GPP Bridge: expose PCIe capability at 0x58 with Link Active (Gen4 x4).
+        // The M.2 root port exists even when the slot is empty.
         if nvme_bridge != DEFAULT_NVME_BRIDGE {
             pci_functions.remove(&DEFAULT_NVME_BRIDGE);
         }
@@ -1532,9 +1532,7 @@ impl Phoenix {
             func.header.configure_type1_bridge();
             func
         });
-        // PCIe Cap at 0x58: Gen4 x4, DLLLA=1 (0x2044), Slot Presence Detect=1 (0x0040).
-        // Link Status (0x6a..0x6b) stays read-only across 32-bit writes to Link Control (0x68).
-        rp.configure_pcie_root_port(0x58, 0x0010_0044, 0x2044, 0x0040);
+        rp.configure_pcie_root_port(0x58, 0x0010_0044, 0, 0);
 
         // Internal PCIe GPP Bridge 0 to Bus A (00:08.1): PCIe capability + Link Active.
         if let Some(bus_a_br) = pci_functions.get_mut(&Bdf::new(0, 0x08, 1)) {
@@ -1834,6 +1832,11 @@ impl Phoenix {
 
     /// Attaches a PCIe NVMe SSD controller behind `nvme_bridge`, backed by `disk`.
     pub fn attach_nvme(&mut self, disk: Vec<u8>) {
+        // Gen4 x4, Data Link Layer Link Active and Presence Detect State.
+        self.pci_functions
+            .get_mut(&self.nvme_bridge)
+            .expect("M.2 root port")
+            .configure_pcie_root_port(0x58, 0x0010_0044, 0x2044, 0x0040);
         self.nvme = Some(Nvme::new(disk));
     }
 
@@ -2586,7 +2589,7 @@ fn mpio_get_ask(
             }
             present
         } else {
-            device == (2 << 3 | 5)
+            Some(port) == nvme
                 || (nic.is_some() && device == (2 << 3 | 1))
                 || (soc == AmdSoc::Siena && start_lane >= 128)
         };
@@ -3542,6 +3545,26 @@ mod tests {
                 ("AssumedSuccess MPIO 0x02".into(), 1),
             ])
         );
+    }
+
+    #[test]
+    fn nvme_root_port_reports_only_an_attached_drive() {
+        let mut phx = test_phoenix();
+        let status = |phx: &mut Phoenix| {
+            let port = phx.nvme_bridge;
+            let read = |phx: &mut Phoenix, offset| {
+                let hit = phx.pci_device(port, offset).unwrap();
+                hit.device.read(hit.offset, Width::B2)
+            };
+            (read(phx, 0x6a), read(phx, 0x72) & 0x40)
+        };
+        assert_eq!(status(&mut phx), (0, 0));
+        phx.attach_nvme(vec![0; 4096]);
+        assert_eq!(status(&mut phx), (0x2044, 0x40));
+        // A combined Slot Control/Status write can't remove the drive.
+        let slot = phx.pci_device(phx.nvme_bridge, 0x70).unwrap();
+        slot.device.write(slot.offset, Width::B4, 0);
+        assert_eq!(status(&mut phx), (0x2044, 0x40));
     }
 
     #[test]

@@ -323,6 +323,7 @@ impl Function {
 struct PcieRootPortState {
     cap_offset: u64,
     link_status: u16,
+    slot_status: u16,
     root_cap: u16,
     root_ctl: u16,
 }
@@ -345,8 +346,9 @@ impl PcieFunction {
     }
 
     /// Configures a PCIe Root Port capability (`cap_id = 0x10`) at `cap_offset`
-    /// (`>= 0x40`) with a read-only Link Status (`cap_offset + 0x12`) and
-    /// Root Capabilities (`cap_offset + 0x1e`, bit 0 = CRS Software Visibility).
+    /// (`>= 0x40`) with read-only Link Status (`cap_offset + 0x12`), static
+    /// Slot Status (`cap_offset + 0x1a`, no hotplug events) and Root Capabilities
+    /// (`cap_offset + 0x1e`, bit 0 = CRS Software Visibility).
     pub fn configure_pcie_root_port(
         &mut self,
         cap_offset: u64,
@@ -370,6 +372,7 @@ impl PcieFunction {
         self.pcie_root_port = Some(PcieRootPortState {
             cap_offset,
             link_status,
+            slot_status,
             root_cap,
             root_ctl: 0,
         });
@@ -411,6 +414,11 @@ impl Device for PcieFunction {
                     rp.cap_offset + 0x12 - 0x40,
                     Width::B2,
                     u64::from(rp.link_status),
+                );
+                self.specific.write(
+                    rp.cap_offset + 0x1a - 0x40,
+                    Width::B2,
+                    u64::from(rp.slot_status),
                 );
                 self.specific.write(
                     rp.cap_offset + 0x1e - 0x40,
