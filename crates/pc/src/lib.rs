@@ -26,6 +26,7 @@ pub mod superio;
 pub mod test_board;
 pub mod tpm;
 pub mod uart;
+pub mod ucsi;
 
 use femu_bus::{Hit, Width};
 

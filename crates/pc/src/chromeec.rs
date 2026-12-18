@@ -11,6 +11,8 @@ use std::rc::Rc;
 
 use femu_bus::{Clock, Device, Latch, Width};
 
+use crate::ucsi::{SYSTEM_FLAG_UCSI_EVENT, UcsiPpm, UsbCEvent};
+
 const EC_LPC_STATUS_FROM_HOST: u8 = 0x02;
 const EC_CMD_V3_TRIGGER: u8 = 0xda;
 
@@ -112,6 +114,7 @@ pub enum Input {
     Charger(Charger),
     Battery(Option<Battery>),
     Temperature(Sensor, Temperature),
+    UsbC(UsbCEvent),
 }
 
 #[derive(Default)]
@@ -228,6 +231,7 @@ pub struct ChromeEcState {
     clock: Clock,
     lid: Lid,
     power: Power,
+    ucsi: UcsiPpm,
     sensors: [Temperature; 4],
     sample_at: Option<u64>,
     scheduled: BTreeMap<u64, Vec<Input>>,
@@ -264,8 +268,10 @@ impl ChromeEcState {
         memmap[0x25] = 1; // EC_MEMMAP_SWITCHES_VERSION
         memmap[0x27] = 0x03;
         let power = Power::default();
+        let ucsi = UcsiPpm::new();
         let mut extended = Latch::default();
         power.publish(&mut memmap, &mut extended);
+        ucsi.publish(&mut extended);
         Self {
             packet: [0u8; 256],
             memmap,
@@ -273,6 +279,7 @@ impl ChromeEcState {
             clock,
             lid: Lid::Open,
             power,
+            ucsi,
             sensors: [RESET; 4],
             sample_at: None,
             scheduled: BTreeMap::new(),
@@ -296,7 +303,7 @@ impl ChromeEcState {
     pub fn with_inputs(clock: Clock, initial: &[Input]) -> Self {
         let mut ec = Self::new(clock);
         for &input in initial {
-            ec.update(input);
+            ec.update(input, false);
         }
         ec
     }
@@ -316,14 +323,14 @@ impl ChromeEcState {
     }
 
     fn apply(&mut self, input: Input) {
-        let events = self.update(input);
+        let events = self.update(input, true);
         if events & !self.pending != 0 {
             self.pending |= events;
             self.signal_pending();
         }
     }
 
-    fn update(&mut self, input: Input) -> u64 {
+    fn update(&mut self, input: Input, notify: bool) -> u64 {
         let events = match input {
             Input::Lid(lid) if self.lid != lid => {
                 self.lid = lid;
@@ -346,6 +353,27 @@ impl ChromeEcState {
                 // coalesce, and a temperature change alone is not an SCI.
                 self.sample_at = Some(next_period(self.clock.now(), 1_000_000_000));
                 return 0;
+            }
+            Input::UsbC(event) => {
+                let had_charger = self.ucsi.any_charger();
+                let ucsi_notify = self.ucsi.set_port(event, notify, &mut self.extended);
+                let has_charger = self.ucsi.any_charger();
+                let mut events = if ucsi_notify { event_mask(59) } else { 0 };
+                if had_charger != has_charger {
+                    let next = if has_charger {
+                        Charger::Connected
+                    } else {
+                        Charger::Disconnected
+                    };
+                    if self.power.charger != next {
+                        self.power.charger = next;
+                        events |= event_mask(match next {
+                            Charger::Connected => 4,
+                            Charger::Disconnected => 5,
+                        });
+                    }
+                }
+                events
             }
             _ => return 0,
         };
@@ -638,13 +666,25 @@ impl Device for ChromeEcExtended {
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         let mut ec = self.0.borrow_mut();
         ec.extended.write(offset, width, value);
+        if offset == 0 && (value as u8) & SYSTEM_FLAG_UCSI_EVENT != 0 {
+            let cleared = (ec.extended.read(0, Width::B1) as u8) & !SYSTEM_FLAG_UCSI_EVENT;
+            ec.extended.write(0, Width::B1, u64::from(cleared));
+            let ChromeEcState { ucsi, extended, .. } = &mut *ec;
+            if ucsi.handle_doorbell(extended) {
+                let ev = event_mask(59);
+                if ev & !ec.pending != 0 {
+                    ec.pending |= ev;
+                    ec.signal_pending();
+                }
+            }
+        }
         if offset <= 1 && offset + width.bytes() > 1 {
             ec.power_at = Some(next_period(ec.clock.now(), 200_000_000));
         }
     }
 
     fn storage_only(&self, offset: u64) -> bool {
-        !matches!(offset, 0 | 1 | 6..=9)
+        !matches!(offset, 0 | 1 | 6..=9 | 0x12..=0x3f | 0x71..=0x92)
     }
 }
 
