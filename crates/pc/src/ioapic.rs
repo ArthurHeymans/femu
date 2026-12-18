@@ -152,17 +152,17 @@ impl IoApic {
         if (entry & MASKED) != 0 {
             return None;
         }
-        let vec = resolve(entry)?;
-        if vec < 0x20 {
-            return None;
-        }
         let bit = 1u32 << pin;
         let active = if (entry & LEVEL_TRIGGERED) != 0 {
             (self.line_level & bit) != 0 && (self.remote_irr & bit) == 0
         } else {
             (self.pending & bit) != 0
         };
-        active.then_some(vec)
+        // Only walk the IOMMU interrupt table for an input requesting service.
+        if !active {
+            return None;
+        }
+        resolve(entry).filter(|&vector| vector >= 0x20)
     }
 
     /// Returns whether an IOAPIC redirection entry `entry` targets `apic_id`.

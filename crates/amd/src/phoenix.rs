@@ -1025,7 +1025,42 @@ struct Gpe0 {
     enable: Reg<u32>,
 }
 
-tock_registers::register_bitfields![u8, AcpiConfig [DECODE_STD OFFSET(0) NUMBITS(1) []]];
+tock_registers::register_bitfields![u8,
+    AcpiConfig [DECODE_STD OFFSET(0) NUMBITS(1) []],
+    Pm1Control [SCI_EN OFFSET(0) NUMBITS(1) []],
+    SciMap [GPE OFFSET(0) NUMBITS(5) []]
+];
+
+/// A peripheral driving an active-low FCH event input. The device owns
+/// pulse timing, not the chipset's mapping to ACPI events or interrupts.
+pub trait GeventSource {
+    fn tick(&mut self) -> bool;
+    fn next_event_ns(&self) -> Option<u64>;
+}
+
+struct Gevent {
+    line: Line,
+    index: u8,
+    source: Box<dyn GeventSource>,
+}
+
+impl Gevent {
+    fn sample(&mut self, fch: &mut FchAcpiMmio, gpe: &mut Gpe0) {
+        let previous = self.line.level();
+        let asserted = self.source.tick();
+        self.line.set(asserted);
+        // SMIx40+n selects the GPE. SMIx08/0c select polarity and
+        // edge versus level. Clearing a still-active level reasserts it.
+        let map = fch.read(0x240 + u64::from(self.index), Width::B1) as u8;
+        let bit = 1u32 << SciMap::GPE.read(map);
+        let high = fch.read(0x208, Width::B4) as u32 & bit != 0;
+        let level = fch.read(0x20c, Width::B4) as u32 & bit != 0;
+        if asserted != high && (level || asserted != previous) {
+            let status = gpe.status.get() | bit;
+            gpe.status.set(status);
+        }
+    }
+}
 
 /// FCH ACPI MMIO block at `0xfed8_0000` (8 KiB) with AOAC `DEVCTRL`/`DEVSTS` handshake.
 #[derive(Default)]
@@ -1151,6 +1186,8 @@ pub struct Phoenix {
     pmio_port: FchPmioPort,
     pm1: Latch<8>,
     gpe0: Gpe0,
+    gpio7: Option<Gevent>,
+    sci: Line,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
     sw_smi: Rc<RefCell<SwSmiState>>,
@@ -1794,6 +1831,8 @@ impl Phoenix {
             pmio_port: FchPmioPort::default(),
             pm1: Latch::default(),
             gpe0: Gpe0::default(),
+            gpio7: None,
+            sci: Line::new(),
             pm_tmr: AcpiPmTimer::new(clock.clone()),
             i2c: (config.soc == AmdSoc::Phoenix).then(|| {
                 std::array::from_fn(|_| {
@@ -2007,6 +2046,15 @@ impl Phoenix {
     /// The board's eSPI slave supports open-drain ALERT# signaling.
     pub fn enable_espi_open_drain_support(&mut self) {
         self.espi_mmio.slave_cfg.capabilities |= EspiSlaveCfg::OPEN_DRAIN_SUPPORTED;
+    }
+
+    /// On Phoenix, GPIO7 is wired to GEVENT11. Firmware chooses the GPE.
+    pub fn connect_gpio7(&mut self, source: impl GeventSource + 'static) {
+        self.gpio7 = Some(Gevent {
+            line: self.gpio.pin_line(7).expect("Phoenix has GPIO7"),
+            index: 11,
+            source: Box::new(source),
+        });
     }
 
     /// Sets the default FCH ACPI PM1/PM_TMR I/O base (`PMIO +0x360/+0x362/+0x364`).
@@ -2570,6 +2618,21 @@ fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
     }
 }
 
+// A vector number alone is ambiguous: Linux can assign the same vector to
+// different IRQs on different cores. Both arbitration and ack need the target.
+fn local_vector(
+    iommu: Option<&AmdIommu>,
+    ram: &mut Ram,
+    device: u16,
+    rte: u64,
+    apic_id: u32,
+) -> Option<u8> {
+    match iommu {
+        Some(iommu) => iommu.resolve_ioapic_vector_for(ram, device, rte, apic_id),
+        None => IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8),
+    }
+}
+
 impl Chipset for Phoenix {
     fn is_ecam_vendor_id(&self, addr: u64) -> bool {
         self.mmconf_enabled
@@ -2947,6 +3010,25 @@ impl Chipset for Phoenix {
     fn tick(&mut self) {
         self.pit.tick();
         self.hpet.tick(&mut self.ioapic);
+        if let Some(input) = &mut self.gpio7 {
+            let old = self.gpe0.status.get();
+            input.sample(&mut self.fch_mmio, &mut self.gpe0);
+            if self.gpe0.status.get() != old {
+                self.extra_events.borrow_mut().push(format!(
+                    "GEVENT{} GPE0_STS={:#010x} GPE0_EN={:#010x}",
+                    input.index,
+                    self.gpe0.status.get(),
+                    self.gpe0.enable.get()
+                ));
+            }
+        }
+        let pending = self.gpe0.status.get() & self.gpe0.enable.get() != 0;
+        if pending || self.sci.level() {
+            self.sci
+                .set(pending && Pm1Control::SCI_EN.is_set(self.pm1.read(4, Width::B1) as u8));
+            self.pci_intr
+                .deliver_level(0x10, &self.sci, &mut self.ioapic, &self.isa_irqs);
+        }
         self.pci_intr
             .deliver_uarts(&self.uarts, &mut self.ioapic, &self.isa_irqs);
         for (irq, line) in &self.serial_irqs {
@@ -3063,6 +3145,9 @@ impl Chipset for Phoenix {
     fn next_event_ns(&self) -> Option<u64> {
         [
             self.hpet.next_event_ns(),
+            self.gpio7
+                .as_ref()
+                .and_then(|input| input.source.next_event_ns()),
             self.xhci.next_event_ns(),
             self.tpm.as_ref().and_then(AmdTpm::next_event_ns),
         ]
@@ -3110,27 +3195,21 @@ impl Chipset for Phoenix {
     }
 
     fn interrupt_pending(&mut self) -> bool {
+        self.interrupt_pending_for(0)
+    }
+
+    fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
         let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
-        let fch = self
-            .ioapic
-            .highest_pending_vector_with(|rte| {
-                iommu.map_or_else(
-                    || Some((rte & 0xff) as u8),
-                    |i| i.resolve_ioapic_vector(ram, 0x00a0, rte),
-                )
-            })
-            .is_some();
-        let nbio = self
-            .nbio_ioapic
-            .highest_pending_vector_with(|rte| {
-                iommu.map_or_else(
-                    || Some((rte & 0xff) as u8),
-                    |i| i.resolve_ioapic_vector(ram, 0x0001, rte),
-                )
-            })
-            .is_some();
-        fch || nbio || self.peer_fabric.interrupt_pending(&mut self.ram) || self.pic.pending()
+        let mut resolve = |device, rte| local_vector(iommu, ram, device, rte, apic_id);
+        self.ioapic
+            .highest_pending_vector_with(|rte| resolve(0x00a0, rte))
+            .is_some()
+            || self
+                .nbio_ioapic
+                .highest_pending_vector_with(|rte| resolve(0x0001, rte))
+                .is_some()
+            || (apic_id == 0 && (self.peer_fabric.interrupt_pending(ram) || self.pic.pending()))
     }
 
     fn take_smi(&mut self) -> bool {
@@ -3139,14 +3218,13 @@ impl Chipset for Phoenix {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
+        self.acknowledge_interrupt_for(0)
+    }
+
+    fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
         let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
-        let resolve = |dev_id: u16, rte: u64, ram: &mut Ram| {
-            iommu.map_or_else(
-                || Some((rte & 0xff) as u8),
-                |i| i.resolve_ioapic_vector(ram, dev_id, rte),
-            )
-        };
+        let resolve = |device, rte, ram: &mut Ram| local_vector(iommu, ram, device, rte, apic_id);
         let fch_vec = self
             .ioapic
             .highest_pending_vector_with(|rte| resolve(0x00a0, rte, ram));
@@ -3500,6 +3578,22 @@ mod tests {
             Box::new(std::io::sink()),
             config,
         )
+    }
+
+    #[test]
+    fn bsp_cannot_consume_another_cores_sci() {
+        let mut phx = test_phoenix();
+        let apic = &mut phx.ioapic;
+        // SCI on pin 9, level-triggered, vector 0x31 on APIC 1.
+        apic.write(0, Width::B1, 0x10 + 2 * 9 + 1);
+        apic.write(0x10, Width::B4, 1 << 24);
+        apic.write(0, Width::B1, 0x10 + 2 * 9);
+        apic.write(0x10, Width::B4, 0xa031);
+        apic.set_level(9, true);
+        assert!(!phx.interrupt_pending_for(0));
+        assert!(phx.interrupt_pending_for(1));
+        assert_eq!(phx.acknowledge_interrupt_for(1), 0x31);
+        assert!(!phx.interrupt_pending_for(1));
     }
 
     #[test]
