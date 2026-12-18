@@ -27,11 +27,15 @@ rc=0
 "${FEMU:-target/release/femu}" "$rom" --machine fw16 --cores 2 "${cmos[@]}" \
     --disk "$tmp/linux.img" --max-instructions "$limit" --no-trace --coverage \
     --event-log "$tmp/events" --expect-serial "$marker" \
+    --fw16-touch '1200,800@touchpad mux 1,1' \
     --fw16-lid 'close@close for suspend 1' --fw16-lid 'open+650ms@PM: suspend-to-idle' \
+    --fw16-touch '1500,1000@touchpad mux 1,1' \
     --fw16-lid 'close@close for suspend 2' --fw16-lid 'open+650ms@PM: suspend-to-idle' \
+    --fw16-touch '1800,1200@touchpad mux 1,1' \
     2>"$tmp/log" || rc=$?
-grep -E 'touchpad |NVMe direct|PM: (suspend entry|suspend exit|Triggering)|amd_pmc .*failed|stopped:|nvme:|femu:' "$tmp/log" || :
-grep -E 'S0i3 (package|restore)|PERST#|MPIO wait=' "$tmp/events"
+grep -E 'PIXA3854|touchpad |PixArt|NVMe direct|PM: (suspend entry|suspend exit|Triggering)|amd_pmc .*failed|stopped:|nvme:|femu:' "$tmp/log" || :
+grep -E 'S0i3 (package|restore|PMFW)|PERST#|MPIO wait=' "$tmp/events"
+grep -Fq 'hid-multitouch 0018:093A:0274' "$tmp/log"
 grep -Fq 'touchpad mux 1,1' "$tmp/log"
 grep -Fq 'S0i3 package wake' "$tmp/events"
 if [[ $expect == ec ]]; then
@@ -47,6 +51,7 @@ grep -Fq '(0 dma violations) slot=2280' "$tmp/log"
 if [[ $expect == mux ]]; then
     grep -Fq 'NVMe direct read OK after wake 1' "$tmp/log"
     grep -Fq 'touchpad mux 0,0' "$tmp/log"
+    grep -Eq 'i2c-PIXA3854:.*failed to resume.*-121' "$tmp/log"
     exit 0
 fi
 wait=0

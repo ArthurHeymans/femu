@@ -37,6 +37,49 @@ static int touchpad_mux(void)
     return scl == 1 && sda == 1;
 }
 
+static int open_pad(void)
+{
+    for (int i = 0; i < 32; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0)
+            continue;
+        struct input_id id;
+        struct input_absinfo x, y;
+        if (!ioctl(fd, EVIOCGID, &id) && id.bustype == BUS_I2C &&
+            id.vendor == 0x093a && id.product == 0x0274 &&
+            !ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &x) && x.maximum == 3841 &&
+            !ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &y) && y.maximum == 2392)
+            return fd;
+        close(fd);
+    }
+    dprintf(logfd, "no PixArt multitouch input\n");
+    exit(1);
+}
+
+static void check_tap(int fd, int cycle)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int x = -1, y = -1, down = 0;
+    while (poll(&pfd, 1, 500) > 0) {
+        struct input_event ev;
+        if (read(fd, &ev, sizeof(ev)) != sizeof(ev))
+            break;
+        if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_X)
+            x = ev.value;
+        if (ev.type == EV_ABS && ev.code == ABS_MT_POSITION_Y)
+            y = ev.value;
+        if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
+            if (down && !ev.value && x == 1200 + 300 * cycle && y == 800 + 200 * cycle)
+                return;
+            down = ev.value;
+        }
+    }
+    dprintf(logfd, "touchpad tap %d failed at %d,%d down=%d\n", cycle, x, y, down);
+    exit(1);
+}
+
 static void read_disk(void *buf)
 {
     int disk = open("/dev/nvme0n1", O_RDONLY | O_DIRECT);
@@ -62,10 +105,12 @@ int main(void)
     put("/sys/module/printk/parameters/console_suspend", "N\n");
     put("/sys/power/pm_debug_messages", "1\n");
     int lid = open_lid();
+    int pad = open_pad();
     static _Alignas(4096) unsigned char before[4096], after[4096];
     read_disk(before);
     if (lid < 0 || !touchpad_mux())
         return 1;
+    check_tap(pad, 0);
     for (int cycle = 1; cycle <= 2; cycle++) {
         dprintf(logfd, "close for suspend %d\n", cycle);
         if (wait_lid(lid) != 1)
@@ -81,6 +126,7 @@ int main(void)
             dprintf(logfd, "touchpad pins lost\n");
             for (;;) pause();
         }
+        check_tap(pad, cycle);
         usleep(210000);
     }
     dprintf(logfd, "Lotus resume passed\n");

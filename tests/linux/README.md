@@ -181,9 +181,12 @@ bash tests/linux/fw16-s0i3.sh framework-lotus.rom "$build/pm.img"
 ```
 
 PID 1 reads the GPT header with `O_DIRECT` before suspend and after each
-wake. It also reads IOMUX 19 and 20 through the host bridge's SMN index
-and data ports. These are the touchpad's clock and data wires. This tests
-pin routing, not a PixArt HID report or physical finger input.
+wake. It reads IOMUX 19 and 20 through the host bridge's SMN index and
+data ports, then waits for a tap on the same evdev file descriptor. It
+checks the PixArt I2C ID, both axis ranges, three distinct coordinate pairs
+and contact press and release. Reporting the old coordinates or leaving a
+stale input device registered cannot pass. The script requires the kernel's
+`hid-multitouch` driver and the I2C and GPIO options above.
 
 To check the archived images from unit 00516, run the same test with the
 corresponding expected failure. `EXPECT` changes the test assertions only.
@@ -197,16 +200,22 @@ bash tests/linux/fw16-s0i3.sh per_port.rom "$build/pm.img"
 
 The first ROM loses both ACPI EC ports when eSPI window 0 moves and Linux
 cannot complete the wake query. The second keeps the EC but restores both
-I2C pins to function zero. The third fixes the pins but tries to retrain
+I2C pins to function zero. Linux must report `-121` on the PixArt resume,
+as it did on unit 00516. The third fixes the pins but tries to retrain
 an SSD still in reset. Disk reads must succeed in that case, just as on the
 board. The final image uses MPIO action 3 for this link and skips the wait.
 
-The default check requires an actual reset on both cycles. In a separate
-run with vendor 4.05 and this kernel, Linux entered D3hot and read the
-disk after both wakes, but GPIO78 stayed high. That run does not qualify
-as a D3cold pass. The virtual drive supports single-vector MSI and legacy
-INTA. With MSI disabled the vendor AML selected NBIO input 18 while the
-bridge routed INTA to 14. The legacy mismatch remains open.
+The default check requires an actual reset on both cycles. Vendor 4.05's
+`PWDI` saves link settings without asserting GPIO78. `PWEN` only restores
+the link when it sees that pin low. The model infers that power firmware
+asserts reset on entry from the uploaded GPIO policy, MPIO command 0x25
+and the endpoint and root port PMCSR values. The event log distinguishes
+this case with `S0i3 PMFW`. A wrong wrapper, local port, function or PMCSR
+offset does not qualify. fstart asserts reset directly in `_OFF`.
+
+The virtual drive supports single-vector MSI and legacy INTA. With MSI
+disabled the vendor AML selected NBIO input 18 while the bridge routed
+INTA to 14. The legacy mismatch remains open.
 
 The timing model covers the retrain penalty only. An idle interval in
 femu is not a measurement of silicon residency or power consumption.
