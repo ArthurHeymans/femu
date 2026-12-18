@@ -5,8 +5,11 @@
 //! written values in a backing map so firmware read-modify-write sequences
 //! behave consistently.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use femu_bus::{Device, Latch, Width};
 use femu_spi::NorFlash;
 
 /// AMD Zen SoC generation, selecting SMU/PSP/MPIO mailbox SMN addresses,
@@ -88,6 +91,14 @@ pub const C2P_READY: u32 = 1 << 31;
 
 /// Phoenix MP1 (SMU v13 client) BIOS mailbox registers (`openSIL SmuPhx`).
 const MP1_C2P_MSG: u32 = 0x03b1_0528;
+// The OS-facing MP1 mailbox is independent of the BIOS mailbox. It is
+// also mapped one page at SMU BAR + 0x10000.
+pub(crate) const PMC_BASE: u32 = 0x03b1_0000;
+const PMC_MSG: u32 = PMC_BASE + 0x538;
+const PMC_RESP: u32 = PMC_BASE + 0x980;
+const PMC_ARG: u32 = PMC_BASE + 0x9bc;
+const SMU_BAR_LO: u32 = 0x13b1_02e8;
+const SMU_BAR_HI: u32 = 0x13b1_02ec;
 const MP1_C2P_RESP: u32 = 0x03b1_0578;
 const MP1_C2P_ARG_BASE: u32 = 0x03b1_0998;
 /// Genoa / Siena MP1 (SMU v13 server / RS) BIOS mailbox registers.
@@ -330,6 +341,19 @@ pub(crate) enum PowerTable {
     },
 }
 
+/// OS_HINT arms a transition. A boot-time command, a lid change or an
+/// idle CPU on its own is not evidence that the package entered S0i3.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sleep {
+    #[default]
+    Active,
+    Requested,
+    Idle {
+        since: u64,
+    },
+    Resumed,
+}
+
 /// State retained by Phoenix power firmware, not the live mailbox arguments.
 #[derive(Default)]
 pub(crate) struct PhoenixPower {
@@ -338,11 +362,25 @@ pub(crate) struct PhoenixPower {
     pub pending_table: Option<u64>,
     pub table: PowerTable,
     pub mmhub_save: bool,
+    pub sleep: Sleep,
+    pub logging: bool,
+    pub dump: bool,
+    pub idle_us: u64,
+    pub resume_us: u64,
+    pub hints: u32,
     pub tools_dram: Option<u64>,
     pub trace_dram: Option<(u64, u32)>,
 }
 
 impl PhoenixPower {
+    pub fn metrics(&self) -> Option<u64> {
+        // On unit 00516 the OS got 0943bc40 after the BIOS registered
+        // 0943b000. The vendor tools allocation has the same offset.
+        self.tools_dram
+            .filter(|&base| base != 0)?
+            .checked_add(0xc40)
+    }
+
     pub fn s0i3_enabled(&self) -> bool {
         self.features & (1 << 40) != 0
     }
@@ -361,6 +399,7 @@ pub struct Smn {
     soc: AmdSoc,
     regs: BTreeMap<u32, u32>,
     pub(crate) power: PhoenixPower,
+    pub(crate) iomux: Rc<RefCell<Latch<256>>>,
     assumptions: crate::Assumptions,
     /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
     flash: NorFlash,
@@ -413,6 +452,7 @@ impl Smn {
         let mut regs = BTreeMap::new();
         if soc == AmdSoc::Phoenix {
             regs.insert(HFP_SPI, HFP_ROM_ENABLES);
+            regs.insert(PMC_RESP, SMU_RESP_OK);
         }
         // MP0_C2PMSG_37 / PSP feature flags: report normal boot (not recovery).
         regs.insert(0x0381_0594, 0);
@@ -439,15 +479,18 @@ impl Smn {
         // bridge index 16): group 3, swizzle 2 (`0x0000_0023`), matching K11 hardware
         // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
         regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
-        regs.insert(NBIO_BR_INT_ROUTING_BASE + 16 * 4, 0x0000_0023);
+        let route = if soc == AmdSoc::Phoenix { 17 } else { 16 };
+        regs.insert(NBIO_BR_INT_ROUTING_BASE + route * 4, 0x0000_0023);
         // Primary IOMMU capability block (D00F2x040..050 aliased at SMN 0x13f0_0040..050).
-        regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT);
+        let next = if soc == AmdSoc::Phoenix { 0x64 } else { 0 };
+        regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT | next << 8);
         regs.insert(IOMMU_CAP_RANGE, 0);
         regs.insert(IOMMU_CAP_MISC, IOMMU_CAP_MISC_DEFAULT);
         Self {
             soc,
             regs,
             power: PhoenixPower::default(),
+            iomux: Rc::default(),
             assumptions: crate::Assumptions::default(),
             flash,
             psp_cmd: C2P_READY,
@@ -537,6 +580,69 @@ impl Smn {
                 .copied()
                 .unwrap_or(0)
         })
+    }
+
+    pub(crate) fn pmc_offset(&self, addr: u64) -> Option<u64> {
+        let lo = *self.regs.get(&SMU_BAR_LO)?;
+        if self.soc != AmdSoc::Phoenix || lo & 1 == 0 {
+            return None;
+        }
+        let hi = self.regs.get(&SMU_BAR_HI).copied().unwrap_or(0);
+        let bar = u64::from(hi & 0xffff) << 32 | u64::from(lo & 0xfff0_0000);
+        let off = addr.checked_sub(bar + 0x10000)?;
+        matches!(off, 0x538..=0x53b | 0x980..=0x983 | 0x9bc..=0x9bf).then_some(off)
+    }
+
+    fn pmc_command(&mut self, msg: u32) {
+        let arg = self.read(PMC_ARG);
+        self.regs.insert(PMC_MSG, msg);
+        let mut reply = SMU_RESP_OK;
+        let mut data = arg;
+        match msg {
+            1 => data = arg.wrapping_add(1),
+            2 => data = SMU_PHX_VERSION,
+            3 if arg == 1 => {
+                self.power.hints = self.power.hints.saturating_add(1);
+                self.power.sleep = Sleep::Requested;
+            }
+            3 if arg == 0 => self.power.sleep = Sleep::Active,
+            4 | 5 => match self.power.metrics() {
+                Some(addr) => {
+                    data = if msg == 4 {
+                        (addr >> 32) as u32
+                    } else {
+                        addr as u32
+                    }
+                }
+                None => reply = 0xff,
+            },
+            6 => self.power.logging = true,
+            7 => {
+                self.power.logging = false;
+                self.power.hints = 0;
+                self.power.idle_us = 0;
+                self.power.resume_us = 0;
+            }
+            8 if self.power.logging => {
+                self.power.dump = true;
+                reply = 0; // completed after the metrics DMA
+            }
+            // Supported constraints, as reported by both Phoenix PMFW
+            // images on unit 00516. This is not a live idle mask.
+            9 => data = 0x001f_e779,
+            _ => reply = SMU_RESP_UNKNOWN_CMD,
+        }
+        self.regs.insert(PMC_ARG, data);
+        self.regs.insert(PMC_RESP, reply);
+        self.push_trace(format!(
+            "PMC msg={msg:#x} arg={arg:#x} data={data:#x} response={reply:#x}"
+        ));
+    }
+
+    pub(crate) fn finish_metrics(&mut self, ok: bool) {
+        self.power.dump = false;
+        self.regs
+            .insert(PMC_RESP, if ok { SMU_RESP_OK } else { 0xff });
     }
 
     fn handle_smu_msg(&mut self, addr: u32, msg: u32) {
@@ -653,6 +759,11 @@ impl Smn {
             }
         }
         match aligned {
+            0x02d0_1d00..=0x02d0_1dff if self.soc == AmdSoc::Phoenix => {
+                self.iomux
+                    .borrow_mut()
+                    .read(u64::from(aligned - 0x02d0_1d00), Width::B4) as u32
+            }
             MP0_C2P_CMD | MP0_C2P_CMD_BRH => self.psp_cmd,
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi,
@@ -669,6 +780,13 @@ impl Smn {
     pub fn write(&mut self, addr: u32, value: u32) {
         let aligned = addr & !3;
         match aligned {
+            0x02d0_1d00..=0x02d0_1dff if self.soc == AmdSoc::Phoenix => {
+                self.iomux.borrow_mut().write(
+                    u64::from(aligned - 0x02d0_1d00),
+                    Width::B4,
+                    value.into(),
+                );
+            }
             HFP_SPI if self.soc == AmdSoc::Phoenix => {
                 let writable = self.regs[&HFP_SPI] | !HFP_ROM_ENABLES;
                 self.regs.insert(aligned, value & writable);
@@ -717,6 +835,7 @@ impl Smn {
             a if (a & 0xff0f_ffff) == 0x0300_1020 => {
                 self.regs.insert(aligned, value & !(1 << 8));
             }
+            PMC_MSG if self.soc == AmdSoc::Phoenix => self.pmc_command(value),
             MP1_C2P_MSG | MP1_C2P_MSG_RS | MP1_C2P_MSG_BRH => {
                 self.regs.insert(aligned, value);
                 self.handle_smu_msg(aligned, value);
@@ -933,9 +1052,25 @@ impl Smn {
                 .copied()
                 .unwrap_or(0);
             if (remap & 0xff) as u8 == devfn {
+                // Phoenix's IOHC remap slots are physical, but its IOAPIC
+                // routing registers are indexed by logical bridge devfn.
+                // The programmed group and swizzle still come from firmware.
+                let route = if self.soc == AmdSoc::Phoenix {
+                    match devfn {
+                        0x09..=0x0e => devfn - 0x09,
+                        0x11..=0x16 => 6 + devfn - 0x11,
+                        0x19..=0x1c => 12 + devfn - 0x19,
+                        0x21 => 16,
+                        0x41..=0x43 => 17 + devfn - 0x41,
+                        _ => return None,
+                    }
+                    .into()
+                } else {
+                    idx
+                };
                 let routing = self
                     .regs
-                    .get(&(NBIO_BR_INT_ROUTING_BASE + idx * 4))
+                    .get(&(NBIO_BR_INT_ROUTING_BASE + route * 4))
                     .copied()
                     .unwrap_or(0);
                 let group = (routing & 0x7) as u8;

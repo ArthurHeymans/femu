@@ -84,11 +84,30 @@ pub enum LinkFault {
     X2,
 }
 
+/// SWRST_CONTROL_6 is per wrapper. The bit follows the physical ASK order,
+/// not the PCI function. The BIOS can transfer a new ASK after training.
+#[derive(Clone, Copy)]
+struct TrainingHold {
+    register: u32,
+    bit: u32,
+}
+
+impl TrainingHold {
+    fn for_request(row: &Request) -> Option<Self> {
+        let wrapper = u32::from(row.start >= 20);
+        Some(Self {
+            register: 0x1118_0428 + wrapper * 0x10_0000,
+            bit: 1u32.checked_shl(row.local)?,
+        })
+    }
+}
+
 pub(super) struct Port {
     pub slot: M2Slot,
     pub root: PcieFunction,
     pub drive: Option<Nvme>,
     fault: LinkFault,
+    training_hold: Option<TrainingHold>,
 }
 
 impl Port {
@@ -96,21 +115,32 @@ impl Port {
         let mut root = PcieFunction::new(Identity::amd(0x14ed, 0, 0x06_04_00, 0x01));
         root.header.configure_type1_bridge();
         root.configure_pcie_root_port(0x58, 0x0010_0004 | u32::from(slot.width()) << 4, 0, 0);
+        if slot.reset.is_some() {
+            root.configure_pm(0x50, 0xc803);
+        }
         Self {
             slot,
             root,
             drive: None,
             fault: LinkFault::None,
+            training_hold: None,
         }
     }
 
     pub fn populate(&mut self, disk: Vec<u8>, fault: LinkFault, index: usize) {
-        self.drive = Some(Nvme::new(disk).with_serial(format!("FEMU-NVME-{:04}", index + 1)));
+        let mut drive =
+            Nvme::new_with_intx(disk).with_serial(format!("FEMU-NVME-{:04}", index + 1));
+        if self.slot.reset.is_some() {
+            drive.pci.configure_msi(0x50);
+            drive.pci.configure_pm(0x40, 0xc803);
+        }
+        self.drive = Some(drive);
         self.fault = fault;
         self.down();
     }
 
     pub fn down(&mut self) {
+        self.training_hold = None;
         self.root
             .set_link_status(0, if self.drive.is_some() { 0x40 } else { 0 });
     }
@@ -155,6 +185,64 @@ impl Port {
         Ok(width)
     }
 
+    pub(super) fn sample_reset(
+        &mut self,
+        smn: &mut Smn,
+        gpio: &mut AmdGpio,
+        fch: &mut FchAcpiMmio,
+    ) {
+        let Some((pin, _)) = self.slot.reset else {
+            return;
+        };
+        let Some(hold) = self.training_hold else {
+            return;
+        };
+        let released = gpio.drives_high(pin);
+        if !released && self.root.link_active() {
+            self.root.set_link_status(0, 0x40);
+            let drive = self.drive.as_mut().expect("only a populated socket trains");
+            drive.reset();
+            drive.pci.configure_msi(0x50);
+            drive.pci.configure_pm(0x40, 0xc803);
+            smn.push_trace(format!(
+                "NVMe {} PERST# asserted, link down",
+                self.slot.name
+            ));
+        } else if released
+            && !self.root.link_active()
+            && smn.read(hold.register) & hold.bit == 0
+            && let Ok(width) = self.train(gpio, fch)
+        {
+            smn.push_trace(format!(
+                "NVMe {} PERST# released, link up x{width}",
+                self.slot.name
+            ));
+        }
+    }
+
+    pub(super) fn resume_wait_us(&self, smn: &mut Smn) -> u64 {
+        if self.training_hold.is_none() || self.root.link_active() {
+            return 0;
+        }
+        let lane = self.slot.first.min(self.slot.last);
+        let Some(&(root, policy)) = smn.mpio_links.get(&lane) else {
+            return 0;
+        };
+        if root != self.slot.root {
+            return 0;
+        }
+        // Unit 00516 took 1.388 s to resume with training enabled versus
+        // 0.111 s with MPIO 0x24 action 3. PERST# stays asserted until _ON.
+        let wait = match policy {
+            Retrain::Firmware => 1_280_000,
+            Retrain::Os => 0,
+        };
+        smn.push_trace(format!(
+            "S0i3 NVMe {root} lane={lane} held in reset, MPIO wait={wait} us"
+        ));
+        wait
+    }
+
     pub fn bus(&mut self) -> Option<u8> {
         if self.drive.is_none() || !self.root.link_active() {
             return None;
@@ -165,7 +253,11 @@ impl Port {
     }
 
     pub fn mmio_offset(&mut self, addr: u64) -> Option<u64> {
-        let base = self.drive.as_ref()?.bar0()?;
+        let drive = self.drive.as_ref()?;
+        let base = drive.bar0()?;
+        if !self.root.in_d0() || !drive.pci.in_d0() {
+            return None;
+        }
         let offset = addr.checked_sub(base)?;
         if offset >= u64::from(BAR0_SIZE)
             || self.bus().is_none()
@@ -176,12 +268,48 @@ impl Port {
         Some(offset)
     }
 
+    pub(super) fn take_msi(
+        &mut self,
+        ram: &mut Ram,
+        iommu: &crate::iommu::AmdIommu,
+        apic_id: u32,
+    ) -> Option<u8> {
+        if !self.drive.as_ref()?.msi_pending
+            || !self.root.in_d0()
+            || self.root.header.command.get() & CMD_BUS_MASTER == 0
+        {
+            return None;
+        }
+        let bus = self.bus()?;
+        let drive = self.drive.as_mut()?;
+        if !drive.pci.in_d0()
+            || drive.pci.header.command.get() & CMD_BUS_MASTER == 0
+            || !drive.interrupt_pending()
+        {
+            return None;
+        }
+        let (addr, data) = drive.pci.msi_message()?;
+        if addr >> 20 != 0xfee {
+            return None;
+        }
+        // AMD uses the same interrupt table index in MSI data and an
+        // IOAPIC redirection entry. Keep the destination for pass-through.
+        let rte = ((addr >> 12) & 0xff) << 56 | (addr & 4) << 9 | u64::from(data & 0x7ff);
+        let vector = iommu.resolve_ioapic_vector_for(ram, u16::from(bus) << 8, rte, apic_id)?;
+        drive.msi_pending = false;
+        Some(vector)
+    }
+
     pub fn tick(
         &mut self,
         ram: &mut Ram,
         iommus: &std::collections::BTreeMap<u8, crate::iommu::AmdIommu>,
     ) {
-        if self.drive.as_ref().is_some_and(Nvme::has_pending)
+        if self
+            .drive
+            .as_ref()
+            .is_some_and(|drive| drive.has_pending() && drive.pci.in_d0())
+            && self.root.in_d0()
             && self.root.header.command.get() & CMD_BUS_MASTER != 0
             && let Some(bus) = self.bus()
             && let Some(iommu) = iommus.get(&self.slot.root.bus)
@@ -371,7 +499,12 @@ fn train(
         let root = if let Some(port) = ports.iter_mut().find(|p| p.slot.matches(request)) {
             let result = port.train(gpio, fch);
             let state = match result {
-                Ok(width) => format!("up x{width} Gen4"),
+                Ok(width) => {
+                    if port.slot.reset.is_some() {
+                        port.training_hold = TrainingHold::for_request(request);
+                    }
+                    format!("up x{width} Gen4")
+                }
                 Err(reason) => format!("down {reason}"),
             };
             messages.push(format!(

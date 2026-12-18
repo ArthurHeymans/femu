@@ -188,6 +188,9 @@ pub fn chipset(
     phoenix.set_acpi_pm_base(0x400);
     // Lotus negotiates open-drain ALERT# with the NPCX EC.
     phoenix.enable_espi_open_drain_support();
+    // Unit 00516 returns from S0i3 with window zero at COM1, even
+    // when the OS console is the memory-mapped FCH UART.
+    phoenix.set_resume_console(0x3f8);
 
     // The donor leaves CLKREQ0,1,2,4,6 enabled (unit 516 MISCx00
     // reads 0x11d3d055). Preserve only the clock modes, not other fields.

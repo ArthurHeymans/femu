@@ -610,6 +610,13 @@ impl FchEspiMmio {
         matches
     }
 
+    /// On Lotus the resume console rewrites only the base and inclusive
+    /// limit of window 0. Unit 00516 retained the enable bits and siblings.
+    pub(crate) fn restore_console(&mut self, port: u16) {
+        self.regs.write(0x44, Width::B2, port.into());
+        self.regs.write(0x4c, Width::B1, 7);
+    }
+
     /// FCH EspiInit has sixteen inclusive limits at byte 10 followed by
     /// sixteen little-endian port bases. Preserve the APCB window numbers.
     pub(crate) fn apply_espi_init(&mut self, init: &[u8; 112]) {

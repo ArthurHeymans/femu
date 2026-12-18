@@ -100,6 +100,12 @@ impl PinState {
     }
 
     fn pin_level_high(&self) -> bool {
+        // The pad sense input follows a driven output. P0NV._STA and
+        // _ON sample PERST# here, not the output latch.
+        let pad = LocalRegisterCopy::<u32, Pad::Register>::new(self.config.config_bits);
+        if pad.is_set(Pad::OUTPUT) {
+            return pad.is_set(Pad::HIGH);
+        }
         let asserted = self.line.level();
         if self.config.active_low {
             !asserted

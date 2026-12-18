@@ -39,8 +39,8 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
-    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PowerTable,
-    Retrain, Smn, psp_cmd_name,
+    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
+    PowerTable, Retrain, Sleep, Smn, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -1064,7 +1064,11 @@ impl Gevent {
 
 /// FCH ACPI MMIO block at `0xfed8_0000` (8 KiB) with AOAC `DEVCTRL`/`DEVSTS` handshake.
 #[derive(Default)]
-struct FchAcpiMmio(Latch<0x2000>);
+struct FchAcpiMmio {
+    regs: Latch<0x2000>,
+    // Shared with the SMN view at 0x02d0_1d00 used by board diagnostics.
+    iomux: Rc<RefCell<Latch<256>>>,
+}
 
 impl FchAcpiMmio {
     const AOAC_BASE: u64 = 0x1e40;
@@ -1078,19 +1082,26 @@ impl FchAcpiMmio {
 
 impl Device for FchAcpiMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.read(offset, width)
+        if (0xd00..0xe00).contains(&offset) {
+            return self.iomux.borrow_mut().read(offset - 0xd00, width);
+        }
+        self.regs.read(offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (0xd00..0xe00).contains(&offset) {
+            self.iomux.borrow_mut().write(offset - 0xd00, width, value);
+            return;
+        }
         // PMxC0 S5_RESET_STATUS is write-1-to-clear. A normal power-on leaves
         // no reason (Linux on the vendor firmware prints none).
         const S5_RESET_STATUS: std::ops::Range<u64> = 0x3c0..0x3c4;
         if S5_RESET_STATUS.contains(&offset) {
-            let current = self.0.read(offset, width);
-            self.0.write(offset, width, current & !value);
+            let current = self.regs.read(offset, width);
+            self.regs.write(offset, width, current & !value);
             return;
         }
-        self.0.write(offset, width, value);
+        self.regs.write(offset, width, value);
         // AOAC device control/status pairs live at 0x1e40..0x1e80:
         // even byte = DEVCTRL (bit 3 = PWR_ON_DEV), odd byte = DEVSTS (0x07 = powered on).
         let bytes = width.bytes();
@@ -1099,7 +1110,7 @@ impl Device for FchAcpiMmio {
             if (Self::AOAC_BASE..0x1e80).contains(&off) && (off & 1) == 0 {
                 let ctrl = ((value >> (i * 8)) & 0xff) as u8;
                 let sts = if ctrl & 0x08 != 0 { Self::READY } else { 0 };
-                self.0.write(off + 1, Width::B1, sts);
+                self.regs.write(off + 1, Width::B1, sts);
             }
         }
     }
@@ -1171,6 +1182,7 @@ pub struct Phoenix {
     /// The NBIO IOAPIC, where IOHC's IOAPIC BAR puts it. Nothing interrupts
     /// through it yet (it serves PCIe INTx).
     pub nbio_ioapic: IoApic,
+    nbio_intx: u32,
     nbio_ioapics_extra: [IoApic; 7],
     /// The PIC's inputs, for FCH interrupts routed to it.
     isa_irqs: [Line; 16],
@@ -1203,6 +1215,7 @@ pub struct Phoenix {
     pub spi: AmdSpi100Controller,
     /// FCH eSPI/LPC MMIO at `0xfec2_0000` (4 KiB).
     espi_mmio: FchEspiMmio,
+    resume_console: Option<u16>,
     /// FCH SMBus host controller (`0xfed8_0a00` / I/O `0x0b00`).
     pub smbus: AmdSmbus,
     /// Optional TPM 2.0 (CRB or TIS) at `0xfed4_0000`.
@@ -1233,6 +1246,7 @@ pub struct Phoenix {
     /// Primary IOMMU PCI function (`00:00.2`) aliasing capability offsets `0x40..0x54` to SMN.
     iommu0_pci: IommuPci,
     psp_mmio_proxy: SmnWindow,
+    pmc: SmnWindow,
     hfp_spi: SmnWindow,
     /// Firmware defects seen at handoff, before the OS can change the registers.
     handoff_gaps: std::collections::BTreeSet<String>,
@@ -1251,6 +1265,7 @@ struct PcieSlot {
 /// block (`0x40..0x54`) directly to SMN (`0x13f0_0040..0x13f0_0054`).
 struct IommuPci {
     func: PcieFunction,
+    msi: Option<femu_pci::Msi64>,
     smn: Rc<RefCell<Smn>>,
 }
 
@@ -1262,7 +1277,9 @@ impl IommuPci {
         }
         func.header.status.set(0x0010); // Capabilities List
         func.header.capabilities_ptr.set(0x40);
-        Self { func, smn }
+        // Both Lotus captures have MSI control 0x0085 after Linux enables it.
+        let msi = (smn.borrow().soc() == AmdSoc::Phoenix).then(|| femu_pci::Msi64::new(0, 2));
+        Self { func, smn, msi }
     }
 }
 
@@ -1274,10 +1291,21 @@ impl Device for IommuPci {
             let val = self.smn.borrow_mut().read(IOMMU_CAP_SMN_BASE + aligned);
             return (u64::from(val) >> shift) & width.mask();
         }
+        if (0x64..0x74).contains(&offset)
+            && let Some(msi) = &mut self.msi
+        {
+            return msi.read(offset - 0x64, width);
+        }
         self.func.read(offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if (0x64..0x74).contains(&offset)
+            && let Some(msi) = &mut self.msi
+        {
+            msi.write(offset - 0x64, width, value);
+            return;
+        }
         if (0x40..0x54).contains(&offset) {
             let aligned = (offset as u32) & !3;
             let shift = (offset & 3) * 8;
@@ -1670,6 +1698,7 @@ impl Phoenix {
             cores,
             config.soc,
         )));
+        fch_mmio.iomux = smn.borrow().iomux.clone();
         let mut protected = config.spi_protected_ranges;
         if config.spi_lock
             && let Some(range) = boot.active_slot_range.clone()
@@ -1810,6 +1839,7 @@ impl Phoenix {
             pit,
             cmos,
             ioapic,
+            nbio_intx: 0,
             nbio_ioapic: if config.soc == AmdSoc::Turin {
                 IoApic::with_8bit_id_and_pins(32)
             } else {
@@ -1855,6 +1885,7 @@ impl Phoenix {
             fch_mmio,
             spi,
             espi_mmio,
+            resume_console: None,
             smbus: AmdSmbus::default(),
             tpm: None,
             mmio: AddressMap::default(),
@@ -1870,6 +1901,10 @@ impl Phoenix {
             xhci,
             iommus,
             iommu0_pci,
+            pmc: SmnWindow {
+                smn: smn.clone(),
+                base: PMC_BASE,
+            },
             psp_mmio_proxy: SmnWindow {
                 smn: Rc::clone(&smn),
                 base: 0x0380_0000,
@@ -2041,6 +2076,11 @@ impl Phoenix {
 
     fn cxl_bus(&mut self) -> Option<u8> {
         self.bridge_sec_bus(self.cxl_bridge)
+    }
+
+    /// A board whose resume firmware takes over the first eSPI I/O window.
+    pub fn set_resume_console(&mut self, port: u16) {
+        self.resume_console = Some(port);
     }
 
     /// The board's eSPI slave supports open-drain ALERT# signaling.
@@ -2783,8 +2823,15 @@ impl Chipset for Phoenix {
             let offset = addr - 0xfedc_2000;
             let bus = offset / DESIGNWARE_MMIO_LEN;
             if self.fch_mmio.powered(17) && self.fch_mmio.powered(5 + bus) {
+                let controller = &mut self.i2c.as_mut()?.get_mut(bus as usize)?.0;
+                if bus == 3 {
+                    controller
+                        .bus
+                        .borrow_mut()
+                        .set_isolated(self.fch_mmio.read(0xd13, Width::B2) != 0x0101);
+                }
                 return Some(Hit::new(
-                    &mut self.i2c.as_mut()?.get_mut(bus as usize)?.0,
+                    controller,
                     offset % DESIGNWARE_MMIO_LEN,
                     "fch_i2c",
                 ));
@@ -2794,6 +2841,9 @@ impl Chipset for Phoenix {
         if FchUarts::decodes(addr) {
             let (uart, offset) = self.uarts.memory(addr)?;
             return Some(Hit::new(uart, offset, "fch_uart"));
+        }
+        if let Some(off) = self.host_bridge.smn.borrow().pmc_offset(addr) {
+            return Some(Hit::new(&mut self.pmc, off, "pmc"));
         }
         // PSP BAR MMIO (1 MiB window configured via SMN 0x13b1_02e0)
         if let Some(psp_base) = self.host_bridge.smn.borrow().psp_bar_base()
@@ -3007,6 +3057,58 @@ impl Chipset for Phoenix {
         0
     }
 
+    fn cc6_requested(&self) -> bool {
+        matches!(
+            self.host_bridge.smn.borrow().power.sleep,
+            Sleep::Requested | Sleep::Idle { .. }
+        )
+    }
+
+    fn package_idle(&mut self, now_ns: u64) {
+        let mut smn = self.host_bridge.smn.borrow_mut();
+        if smn.power.sleep == Sleep::Requested
+            && smn.power.s0i3_enabled()
+            && smn.power.mmhub_save
+            && smn.read(0x0141_0040) & 1 == 0
+        {
+            smn.power.sleep = Sleep::Idle { since: now_ns };
+            smn.push_trace(format!("S0i3 package idle at {now_ns} ns"));
+        }
+    }
+
+    fn wake_cpu(&mut self, clock: &Clock) {
+        let mut smn = self.host_bridge.smn.borrow_mut();
+        let Sleep::Idle { since } = smn.power.sleep else {
+            return;
+        };
+        smn.power.sleep = Sleep::Resumed;
+        let elapsed = clock.now().saturating_sub(since) / 1000;
+        smn.power.idle_us = elapsed;
+        smn.push_trace(format!("S0i3 package wake after {elapsed} us"));
+        // Training attempts run in parallel while the CPUs are still asleep.
+        let wait_us = self
+            .m2
+            .iter()
+            .map(|port| port.resume_wait_us(&mut smn))
+            .max()
+            .unwrap_or(0);
+        smn.power.resume_us = wait_us;
+        clock.advance(wait_us * 1000);
+        if let Some(port) = self.resume_console {
+            self.espi_mmio.restore_console(port);
+            let data = self.espi_mmio.io_windows(0x62, Width::B1);
+            let status = self.espi_mmio.io_windows(0x66, Width::B1);
+            smn.push_trace(format!(
+                "S0i3 restore eSPI window0={port:#x} EC data={data:#x} status={status:#x}"
+            ));
+        }
+        if let PowerTable::Loaded { resume_mux } = smn.power.table {
+            self.fch_mmio
+                .write(0xd13, Width::B2, u16::from_le_bytes(resume_mux).into());
+            smn.push_trace(format!("S0i3 restore IOMUX[19:20]={resume_mux:?}"));
+        }
+    }
+
     fn tick(&mut self) {
         self.pit.tick();
         self.hpet.tick(&mut self.ioapic);
@@ -3038,6 +3140,12 @@ impl Chipset for Phoenix {
             let amba = self.fch_mmio.powered(17);
             for (bus, (controller, line)) in buses.iter_mut().enumerate() {
                 let powered = amba && self.fch_mmio.powered(5 + bus as u64);
+                if bus == 3 {
+                    controller
+                        .bus
+                        .borrow_mut()
+                        .set_isolated(self.fch_mmio.read(0xd13, Width::B2) != 0x0101);
+                }
                 controller.process();
                 line.set(powered && controller.interrupt_pending());
                 self.pci_intr.deliver_edge(
@@ -3050,6 +3158,24 @@ impl Chipset for Phoenix {
         }
         {
             let mut smn = self.host_bridge.smn.borrow_mut();
+            if smn.power.dump {
+                // Phoenix smu_metrics in the registered tools allocation. Only
+                // publish durations measured on this machine's virtual clock.
+                let valid = smn.power.metrics().filter(|&base| {
+                    base.checked_add(0x250)
+                        .is_some_and(|end| end <= self.ram.len() as u64)
+                });
+                if let Some(base) = valid {
+                    self.ram.write(base + 4, Width::B4, smn.power.hints.into());
+                    self.ram
+                        .write(base + 8, Width::B4, u64::from(smn.power.idle_us != 0));
+                    for (off, us) in [(0x20, smn.power.resume_us), (0x30, smn.power.idle_us)] {
+                        self.ram.write(base + off, Width::B8, us);
+                        self.ram.write(base + off + 8, Width::B8, us);
+                    }
+                }
+                smn.finish_metrics(valid.is_some());
+            }
             let setup = matches!(smn.mpio_work, Some(crate::smn::MpioWork::Setup(_)));
             pcie::service(
                 &mut smn,
@@ -3059,6 +3185,9 @@ impl Chipset for Phoenix {
                 &mut self.gpio,
                 &mut self.fch_mmio,
             );
+            for port in &mut self.m2 {
+                port.sample_reset(&mut smn, &mut self.gpio, &mut self.fch_mmio);
+            }
             if setup {
                 for &(lane, root) in &smn.plan.onboard {
                     let up = smn
@@ -3119,24 +3248,40 @@ impl Chipset for Phoenix {
                 .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
             self.xhci.process(&mut self.ram);
         }
-        let xhci_int_pending = self.xhci.interrupt_pending();
-        // Mirror controller interrupt status into PCI Status.IS (bit 3).
-        let status = self.xhci.pci.header.status.get();
-        self.xhci.pci.header.status.set(if xhci_int_pending {
-            status | (1 << 3)
-        } else {
-            status & !(1 << 3)
-        });
-        let irq_active = xhci_int_pending && (xhci_cmd & CMD_INTX_DISABLE) == 0;
-        let intx_pin = self.xhci.pci.header.interrupt_pin.get().saturating_sub(1);
-        if let Some(nbio_pin) = self
-            .host_bridge
-            .smn
-            .borrow()
-            .nbio_bridge_irq_pin((8 << 3) | 1, intx_pin)
-        {
-            self.nbio_ioapic.set_level(nbio_pin, irq_active);
+        // INTx lines are shared. One idle function must not deassert a pin
+        // that another function still drives through its root port.
+        let mut active = 0u32;
+        let smn = self.host_bridge.smn.borrow();
+        let mut intx = |root: Bdf, header: &mut Header, pending: bool| {
+            let status = header.status.get();
+            header
+                .status
+                .set(if pending { status | 8 } else { status & !8 });
+            if pending
+                && header.command.get() & CMD_INTX_DISABLE == 0
+                && let Some(input) = header.interrupt_pin.get().checked_sub(1)
+                && let Some(pin) = smn.nbio_bridge_irq_pin(root.device << 3 | root.function, input)
+            {
+                active |= 1 << pin;
+            }
+        };
+        let pending = self.xhci.interrupt_pending();
+        intx(Bdf::new(0, 8, 1), &mut self.xhci.pci.header, pending);
+        for port in &mut self.m2 {
+            if let Some(drive) = &mut port.drive {
+                let pending = port.root.link_active()
+                    && drive.pci.msi_message().is_none()
+                    && drive.interrupt_pending();
+                intx(port.slot.root, &mut drive.pci.header, pending);
+            }
         }
+        let mut changed = self.nbio_intx ^ active;
+        while changed != 0 {
+            let pin = changed.trailing_zeros() as u8;
+            self.nbio_ioapic.set_level(pin, active & (1 << pin) != 0);
+            changed &= changed - 1;
+        }
+        self.nbio_intx = active;
         if let Some(tpm) = &mut self.tpm {
             tpm.tick(&mut self.ram);
         }
@@ -3192,6 +3337,17 @@ impl Chipset for Phoenix {
             }
         }
         self.peer_fabric.drain_released_cores(out);
+    }
+
+    fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
+        for port in &mut self.m2 {
+            if let Some(iommu) = self.iommus.get(&port.slot.root.bus)
+                && let Some(vector) = port.take_msi(&mut self.ram, iommu, apic_id)
+            {
+                return Some(vector);
+            }
+        }
+        None
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -3734,6 +3890,35 @@ mod tests {
     }
 
     #[test]
+    fn losing_either_i2c3_pad_isolates_the_target_not_the_controller() {
+        use femu_i2c::{HidI2cConfig, HidI2cDevice, I2cAbort};
+        let mut phx = test_phoenix();
+        phx.fch_mmio.write(0x1e62, Width::B1, 8);
+        phx.fch_mmio.write(0x1e50, Width::B1, 8);
+        let bus = phx.i2c.as_ref().unwrap()[3].0.bus.clone();
+        // Exercise the existing virtual HID endpoint, not a PIXA firmware model.
+        bus.borrow_mut()
+            .attach(Box::new(HidI2cDevice::new(HidI2cConfig::quirky_abs_mouse(
+                0x2c, 8, 0x20,
+            ))));
+        for mux in [0x0101, 0x0100, 0x0001, 0, 0x0101] {
+            phx.fch_mmio.write(0xd13, Width::B2, mux);
+            let id = phx.memory(0xfedc_50fc, Access::default()).unwrap();
+            assert_eq!(id.device.read(id.offset, Width::B4), 0x4457_0140);
+            let result = bus.borrow_mut().start(0x2c, false, 0);
+            assert_eq!(
+                result,
+                if mux == 0x0101 {
+                    Ok(0)
+                } else {
+                    Err(I2cAbort::AddressNack)
+                }
+            );
+            bus.borrow_mut().stop(0x2c, 0);
+        }
+    }
+
+    #[test]
     fn i2c_tx_empty_reaches_the_programmed_apic_input_once() {
         let mut phx = test_phoenix();
         phx.fch_mmio.write(0x1e62, Width::B1, 8);
@@ -4008,13 +4193,12 @@ mod tests {
             let hit = phx.pci_device(d0f2, off).unwrap();
             hit.device.read(hit.offset, Width::B4) as u32
         };
-        assert_eq!(read_pci(&mut phx, 0x40), IOMMU_CAP_HEADER_DEFAULT);
+        let header = IOMMU_CAP_HEADER_DEFAULT | 0x6400;
+        assert_eq!(read_pci(&mut phx, 0x40), header);
+        assert_eq!(read_pci(&mut phx, 0x64), 0x0084_0005);
         assert_eq!(read_pci(&mut phx, 0x4c), 0);
         assert_eq!(read_pci(&mut phx, 0x50), IOMMU_CAP_MISC_DEFAULT);
-        assert_eq!(
-            phx.host_bridge.smn.borrow_mut().read(0x13f0_0040),
-            IOMMU_CAP_HEADER_DEFAULT
-        );
+        assert_eq!(phx.host_bridge.smn.borrow_mut().read(0x13f0_0040), header);
         assert_eq!(
             phx.host_bridge.smn.borrow_mut().read(0x13f0_0050),
             IOMMU_CAP_MISC_DEFAULT
