@@ -1592,6 +1592,10 @@ impl Am4 {
 }
 
 impl Chipset for Am4 {
+    fn is_ecam_vendor_id(&self, addr: u64) -> bool {
+        matches!(self.decode_ecam(addr), Some((_, 0)))
+    }
+
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // 1. Low RAM (below DEFAULT_TOM = 2 GiB)
         if addr < self.ram.len() as u64 {

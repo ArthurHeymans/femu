@@ -102,6 +102,7 @@ dependencies = [
  "femu-smbus",
  "femu-spi",
  "femu-usb",
+ "femu-x86",
  "miniz_oxide",
  "tock-registers",
 ]

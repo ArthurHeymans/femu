@@ -39,6 +39,9 @@ impl Report {
         }
         let mut unexpected = 0;
         if self.coverage || self.strict {
+            if audit.absent_pci_probes != 0 {
+                eprintln!("absent PCI function probes: {}", audit.absent_pci_probes);
+            }
             let allowed = self
                 .allow
                 .as_ref()

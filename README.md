@@ -67,7 +67,14 @@ replies. `--strict` rejects any reported gap. `--allow-gaps path` implies
 strict mode and accepts exact keys, one per line without the count, for example
 `Unmapped write IO+00000080/1`. It does not check every device's internal
 violations. A decoded access alone does not establish hardware fidelity.
-Reports stop accepting new data at 65,536 combined entries and fail if truncated.
+On AMD, an unanswered 16- or 32-bit read of the vendor ID in an enabled
+ECAM window is a PCI enumeration probe. It still returns all ones. The
+trace labels it `(absent PCI function)` and coverage counts probes separately
+from gaps. Writes and reads of other registers still count as unmapped.
+
+Only `--snapshot` and `--compare` retain the last write at each address.
+`--expect-write` matches the live access even without a snapshot. Reports
+stop accepting new data at 65,536 combined entries and fail if truncated.
 
 ### Board assumptions
 

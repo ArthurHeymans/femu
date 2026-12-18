@@ -70,6 +70,12 @@ pub trait Chipset {
     /// processor mode, which matter for shadowed ROM and SMRAM windows.
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>>;
 
+    /// Is this address the vendor ID register in an enabled PCIe configuration
+    /// window? Only consulted for unanswered word and dword memory reads.
+    fn is_ecam_vendor_id(&self, _addr: u64) -> bool {
+        false
+    }
+
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>>;
 
     /// Copies plain memory at `addr` for an instruction fetch or cache fill

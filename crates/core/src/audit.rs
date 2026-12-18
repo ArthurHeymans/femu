@@ -29,6 +29,8 @@ pub struct AccessEvent<'a> {
 #[derive(Default)]
 pub struct Audit {
     pub gaps: BTreeMap<String, u64>,
+    /// Vendor ID reads that found no PCI function, not gaps in MMIO decode.
+    pub absent_pci_probes: u64,
     /// Last attempted writes, not register contents. Width is part of the key.
     pub writes: BTreeMap<String, u64>,
     pub truncated: bool,

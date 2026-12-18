@@ -40,6 +40,12 @@ enum Space {
     Io,
 }
 
+enum Target<'a> {
+    Device(Hit<'a>),
+    AbsentPciFunction,
+    Unmapped,
+}
+
 /// Why a machine cannot go on.
 #[derive(Debug)]
 pub enum Stop {
@@ -539,7 +545,7 @@ impl<C: Chipset> System<C> {
             .filter(|offset| *offset < LocalApic::LEN);
         let cache_covers =
             matches!(space, Space::Memory) && self.cores[self.current].cache.holds(addr);
-        let mut hit = match (space, apic_page) {
+        let hit = match (space, apic_page) {
             (Space::Memory, Some(offset)) => {
                 let apic = &mut self.cores[self.current].lapic;
                 Some(Hit::new(apic, offset, "lapic"))
@@ -562,7 +568,7 @@ impl<C: Chipset> System<C> {
             Space::Memory => ("MEM", 8),
             Space::Io => ("IO ", 4),
         };
-        let value = match &mut hit {
+        let (value, target) = match hit {
             Some(hit) => {
                 let value = match write {
                     Some(value) => {
@@ -577,13 +583,25 @@ impl<C: Chipset> System<C> {
                 if write.is_some() {
                     self.idle_time_reads = 0;
                 }
-                value
+                (value, Target::Device(hit))
             }
-            None => write.unwrap_or(width.mask()),
-        } & width.mask();
+            None => {
+                let target = if matches!(space, Space::Memory)
+                    && write.is_none()
+                    && matches!(width, Width::B2 | Width::B4)
+                    && self.chipset.is_ecam_vendor_id(addr)
+                {
+                    Target::AbsentPciFunction
+                } else {
+                    Target::Unmapped
+                };
+                (write.unwrap_or(width.mask()), target)
+            }
+        };
+        let value = value & width.mask();
         if let Some(audit) = &mut self.trace.audit {
-            let (target, offset, coverage) = match &hit {
-                Some(h) => (
+            let (target, offset, coverage) = match &target {
+                Target::Device(h) => (
                     h.label.as_ref(),
                     h.offset,
                     if h.device.storage_only(h.offset) {
@@ -592,7 +610,11 @@ impl<C: Chipset> System<C> {
                         Coverage::Decoded
                     },
                 ),
-                None => (name.trim(), addr, Coverage::Unmapped),
+                Target::AbsentPciFunction => {
+                    audit.absent_pci_probes += 1;
+                    (name.trim(), addr, Coverage::Decoded)
+                }
+                Target::Unmapped => (name.trim(), addr, Coverage::Unmapped),
             };
             audit.record(AccessEvent {
                 target,
@@ -607,12 +629,13 @@ impl<C: Chipset> System<C> {
             self.trace.events += 1;
             return value;
         }
-        let target = match hit {
-            Some(hit) => match hit.device.name(hit.offset) {
+        let target = match target {
+            Target::Device(hit) => match hit.device.name(hit.offset) {
                 Some(register) => format!("{} {register}", hit.label),
                 None => format!("{} +{:x}", hit.label, hit.offset),
             },
-            None => "(unmapped)".to_owned(),
+            Target::AbsentPciFunction => "(absent PCI function)".to_owned(),
+            Target::Unmapped => "(unmapped)".to_owned(),
         };
         let (op, arrow) = if write.is_some() {
             ("write", "<=")

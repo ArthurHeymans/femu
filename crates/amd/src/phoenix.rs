@@ -2617,6 +2617,12 @@ fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
 }
 
 impl Chipset for Phoenix {
+    fn is_ecam_vendor_id(&self, addr: u64) -> bool {
+        self.mmconf_enabled
+            && decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
+                .is_some_and(|ecam| ecam.reg == 0)
+    }
+
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
         if addr < self.ram.len() as u64 {
@@ -3484,10 +3490,10 @@ mod tests {
     }
 
     fn test_phoenix() -> Phoenix {
-        test_chipset(PhoenixConfig::default())
+        test_chipset(PhoenixConfig::default(), Clock::new())
     }
 
-    fn test_chipset(config: PhoenixConfig) -> Phoenix {
+    fn test_chipset(config: PhoenixConfig, clock: Clock) -> Phoenix {
         let boot = PspBootImage {
             reset_image: Vec::new(),
             reset_dst: 0x0100_0000,
@@ -3506,19 +3512,56 @@ mod tests {
         Phoenix::with_config(
             vec![0xff; 0x1000],
             boot,
-            Clock::new(),
+            clock,
             Box::new(std::io::sink()),
             config,
         )
     }
 
     #[test]
+    fn only_vendor_probes_in_the_live_ecam_window_are_expected_misses() {
+        use femu_x86::Env;
+
+        let clock = Clock::new();
+        let chipset = test_chipset(PhoenixConfig::default(), clock.clone());
+        let mut trace = femu_pc::Trace::discard();
+        trace.audit = Some(femu_pc::Audit::without_snapshot(None));
+        let cpu = cpu_model_for(AmdSoc::Phoenix, CoreCount::ONE);
+        let mut machine = femu_pc::Machine::new(chipset, cpu, clock, trace);
+        let bus = &mut machine.system;
+        let absent = DEFAULT_MMCONF_BASE + 0x1000;
+        assert_eq!(bus.mem_read(absent, Width::B2), 0xffff);
+        assert_eq!(bus.mem_read(absent, Width::B4), 0xffff_ffff);
+        let audit = bus.trace.audit.as_ref().unwrap();
+        assert!(audit.gaps.is_empty());
+        assert_eq!(audit.absent_pci_probes, 2);
+
+        bus.mem_read(absent + 4, Width::B4);
+        bus.mem_read(absent, Width::B1);
+        bus.mem_write(absent, Width::B4, 0);
+        bus.chipset.msr_written(MSR_MMIO_CONF_BASE, 0);
+        bus.mem_read(absent, Width::B4);
+        let audit = bus.trace.audit.as_ref().unwrap();
+        for key in [
+            "Unmapped read MEM+e0001004/4",
+            "Unmapped read MEM+e0001000/1",
+            "Unmapped write MEM+e0001000/4",
+            "Unmapped read MEM+e0001000/4",
+        ] {
+            assert_eq!(audit.gaps.get(key), Some(&1), "{key}");
+        }
+    }
+
+    #[test]
     fn server_audit_counts_only_assumed_replies_on_both_sockets() {
-        let mut genoa = test_chipset(PhoenixConfig {
-            soc: AmdSoc::Genoa,
-            sockets: SocketCount::Two,
-            ..PhoenixConfig::default()
-        });
+        let mut genoa = test_chipset(
+            PhoenixConfig {
+                soc: AmdSoc::Genoa,
+                sockets: SocketCount::Two,
+                ..PhoenixConfig::default()
+            },
+            Clock::new(),
+        );
         let peer = &genoa.peer_fabric.nodes[0].smn;
         for smn in [&genoa.host_bridge.smn, peer] {
             let mut smn = smn.borrow_mut();
