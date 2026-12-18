@@ -301,9 +301,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         trace.set_event_log(Box::new(File::create(path)?));
     }
     let clock = Clock::new();
-    if options.report.enabled() {
-        trace.audit = Some(femu_pc::Audit::new(options.report.checkpoint.clone()));
-    }
+    trace.audit = options.report.audit();
     let spds = read_spds(&options.spd)?;
 
     match options.board {

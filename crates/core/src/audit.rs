@@ -34,6 +34,7 @@ pub struct Audit {
     pub truncated: bool,
     checkpoint: Option<(String, u64)>,
     reached: bool,
+    omit_snapshot: bool,
 }
 
 impl Audit {
@@ -44,12 +45,21 @@ impl Audit {
         }
     }
 
+    /// Count gaps and match the checkpoint without retaining attempted writes.
+    pub fn without_snapshot(checkpoint: Option<(String, u64)>) -> Self {
+        Self {
+            omit_snapshot: true,
+            ..Self::new(checkpoint)
+        }
+    }
+
     pub fn reached(&self) -> bool {
         self.reached
     }
 
     pub fn record(&mut self, e: AccessEvent<'_>) {
-        if e.coverage == Coverage::Decoded && !e.write {
+        let track_write = e.write && (!self.omit_snapshot || self.checkpoint.is_some());
+        if e.coverage == Coverage::Decoded && !track_write {
             return;
         }
         // Bound memory if a guest scans an unmapped range. Never let a
@@ -70,7 +80,9 @@ impl Audit {
             if let Some((target, value)) = &self.checkpoint {
                 self.reached |= target == &key && *value == e.value;
             }
-            self.writes.insert(key, e.value);
+            if !self.omit_snapshot {
+                self.writes.insert(key, e.value);
+            }
         }
     }
 
