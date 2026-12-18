@@ -625,6 +625,12 @@ pub struct Nvme {
 }
 
 impl Nvme {
+    /// Distinguish drives attached to different sockets across resets.
+    pub fn with_serial(mut self, serial: String) -> Self {
+        self.config.serial = serial;
+        self
+    }
+
     /// Creates a new default NVMe controller backed by a single 512-byte-sector
     /// namespace (NSID 1), padded to a 512-byte multiple.
     pub fn new(mut disk: Vec<u8>) -> Self {

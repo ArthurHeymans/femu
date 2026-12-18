@@ -378,6 +378,24 @@ impl PcieFunction {
         });
     }
 
+    /// Data Link Layer Link Active, as reported in the PCIe capability.
+    pub fn link_active(&self) -> bool {
+        self.pcie_root_port
+            .is_some_and(|rp| rp.link_status & 0x2000 != 0)
+    }
+
+    /// Change the device-side PCIe status without reinitializing any of the
+    /// root port controls, bus numbers or apertures programmed by firmware.
+    pub fn set_link_status(&mut self, link_status: u16, slot_status: u16) {
+        let rp = self.pcie_root_port.as_mut().expect("PCIe root port");
+        rp.link_status = link_status;
+        rp.slot_status = slot_status;
+        self.specific
+            .write(rp.cap_offset + 0x12 - 0x40, Width::B2, link_status.into());
+        self.specific
+            .write(rp.cap_offset + 0x1a - 0x40, Width::B2, slot_status.into());
+    }
+
     /// Overrides the read-only PCIe Root Capabilities register (`cap + 0x1e`).
     pub fn set_root_capabilities(&mut self, root_cap: u16) {
         if let Some(rp) = &mut self.pcie_root_port {

@@ -12,6 +12,9 @@ use std::any::Any;
 use std::fmt;
 
 use femu_bus::{Device, DeviceViolation, DmaContext, Line, MmioPeripheral, Width};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u32, Pad [HIGH OFFSET(22) NUMBITS(1) [], OUTPUT OFFSET(23) NUMBITS(1) []]];
 
 /// Default AMD FCH GPIO MMIO window size (256 pins * 4 bytes = 0x400).
 pub const AMD_GPIO_MMIO_LEN: u64 = 0x400;
@@ -124,6 +127,7 @@ impl PinState {
 /// AMD FCH GPIO bank (`AMD0030`) signalling over [`Line`] and implementing [`MmioPeripheral`].
 pub struct AmdGpio {
     pins: Vec<PinState>,
+    power_good: Vec<(u16, u16)>,
     violations: Vec<AmdGpioViolation>,
 }
 
@@ -139,7 +143,32 @@ impl AmdGpio {
             .collect();
         Self {
             pins,
+            power_good: Vec::new(),
             violations: Vec::new(),
+        }
+    }
+
+    /// A floating input reading high is not a driven reset release.
+    pub(crate) fn drives_high(&self, pin: u16) -> bool {
+        self.pins.get(usize::from(pin)).is_some_and(|p| {
+            let pad = LocalRegisterCopy::<u32, Pad::Register>::new(p.config.config_bits);
+            pad.is_set(Pad::OUTPUT) && pad.is_set(Pad::HIGH)
+        })
+    }
+
+    /// A populated, working power rail asserts its good signal when enabled.
+    pub fn connect_power_good(&mut self, enable: u16, good: u16) {
+        self.power_good.push((enable, good));
+        self.update_power_good(enable);
+    }
+
+    fn update_power_good(&mut self, pin: u16) {
+        for &(_, good) in self.power_good.iter().filter(|(enable, _)| *enable == pin) {
+            let high = self.drives_high(pin);
+            if let Some(input) = self.pins.get_mut(usize::from(good)) {
+                input.line.set(high != input.config.active_low);
+                input.sync_from_line();
+            }
         }
     }
 
@@ -238,6 +267,7 @@ impl Device for AmdGpio {
         if (val & BIT_WAKE_STS) != 0 {
             pin.wake_sts = false;
         }
+        self.update_power_good(pin_idx as u16);
     }
 }
 

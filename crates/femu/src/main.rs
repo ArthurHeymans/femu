@@ -3,6 +3,7 @@
 
 mod b450;
 mod cli;
+mod drives;
 mod dual;
 mod fw16;
 mod k11;
@@ -402,6 +403,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             clock.clone(),
                             options.console.writer(),
                             phoenix_cores,
+                            options.bay,
                         )?,
                         Board::S8040 => sp5::tyan_s8040(
                             current_flash,
@@ -512,9 +514,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             eprintln!("nic violation: {v}");
                         }
                     }
-                    if let Some(nvme) = &cs.nvme {
+                    for (slot, nvme) in cs.drives() {
                         eprintln!(
-                            "nvme: {} reads, {} writes ({} dma violations)",
+                            "nvme: {} reads, {} writes ({} dma violations) slot={slot}",
                             nvme.reads,
                             nvme.writes,
                             nvme.dma_violations().len()

@@ -1,5 +1,5 @@
 //! Execution policy is independent of board construction and diagnostics.
-use crate::cli::Options;
+use crate::{cli::Options, drives::Drive};
 use femu_bus::Clock;
 use femu_core::{Audit, Runnable, StopReason, Trace};
 use femu_pc::{Chipset, CpuModel, Machine};
@@ -168,14 +168,47 @@ pub(super) fn execute<M: Runnable>(
     Ok(stop)
 }
 
+pub(super) trait Storage {
+    fn attach(&mut self, drive: &Drive, data: Vec<u8>) -> Result<(), String>;
+    fn image(&self, drive: &Drive) -> Option<Vec<u8>>;
+}
+
+impl Storage for femu_amd::phoenix::Phoenix {
+    fn attach(&mut self, drive: &Drive, data: Vec<u8>) -> Result<(), String> {
+        self.populate_m2(drive.name, data, drive.fault)
+    }
+    fn image(&self, drive: &Drive) -> Option<Vec<u8>> {
+        self.drives()
+            .find(|(name, _)| *name == drive.name)
+            .map(|(_, disk)| disk.disk_bytes())
+    }
+}
+
+macro_rules! single_disk {
+    ($($ty:ty),+) => {$(
+        impl Storage for $ty {
+            fn attach(&mut self, _: &Drive, data: Vec<u8>) -> Result<(), String> {
+                self.attach_nvme(data);
+                Ok(())
+            }
+            fn image(&self, _: &Drive) -> Option<Vec<u8>> { self.nvme_disk_bytes() }
+        }
+    )+};
+}
+single_disk!(
+    femu_amd::zeppelin::Zeppelin,
+    femu_amd::sp3::Sp3,
+    femu_amd::venice::Venice,
+    femu_amd::am4::Am4
+);
+
 /// These boards restart via the PSP boot path. Only flash, battery-backed CMOS
 /// and NVMe survive. CPU-only resets remain inside Machine.
-pub(super) trait Reboot: Chipset {
+pub(super) trait Reboot: Chipset + Storage {
     fn pending(&self) -> bool;
     fn reset_base(&self) -> u64;
-    fn restore(&mut self, cmos: Option<&[u8; 256]>, disk: Option<Vec<u8>>);
+    fn restore_cmos(&mut self, cmos: &[u8; 256]);
     fn cmos_image(&self) -> [u8; 256];
-    fn disk_image(&self) -> Option<Vec<u8>>;
     fn flash_image(&self) -> Vec<u8>;
     fn inject_usb_key(&mut self, _usage: u8) {}
 }
@@ -188,19 +221,11 @@ macro_rules! reboot {
             fn reset_base(&self) -> u64 {
                 self.boot.reset_cs_base
             }
-            fn restore(&mut self, cmos: Option<&[u8; 256]>, disk: Option<Vec<u8>>) {
-                if let Some(data) = cmos {
-                    self.cmos.load(data);
-                }
-                if let Some(data) = disk {
-                    self.attach_nvme(data);
-                }
+            fn restore_cmos(&mut self, cmos: &[u8; 256]) {
+                self.cmos.load(cmos);
             }
             fn cmos_image(&self) -> [u8; 256] {
                 *self.cmos.dump()
-            }
-            fn disk_image(&self) -> Option<Vec<u8>> {
-                self.nvme_disk_bytes()
             }
             fn flash_image(&self) -> Vec<u8> {
                 self.flash_bytes()
@@ -229,10 +254,12 @@ pub(super) fn rebooting<C: Reboot>(
     mut create: impl FnMut(Vec<u8>, Clock) -> Result<(C, CpuModel), Box<dyn Error>>,
     mut report: impl FnMut(&mut Machine<C>),
 ) -> Result<(), Box<dyn Error>> {
-    let mut disk_data = match &options.disk {
-        Some(path) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
-        None => None,
-    };
+    let mut disks = Vec::new();
+    for drive in &options.drives {
+        let data =
+            std::fs::read(&drive.image).map_err(|e| format!("{}: {e}", drive.image.display()))?;
+        disks.push((drive, data));
+    }
     let mut current_cmos: Option<[u8; 256]> =
         options.cmos.as_deref().map(read_cmos_file).transpose()?;
     const MAX_RESETS: u32 = 4;
@@ -240,7 +267,12 @@ pub(super) fn rebooting<C: Reboot>(
     for boot in 0..=MAX_RESETS {
         let clock = Clock::new();
         let (mut chipset, cpu) = create(flash, clock.clone())?;
-        chipset.restore(current_cmos.as_ref(), disk_data.take());
+        if let Some(cmos) = &current_cmos {
+            chipset.restore_cmos(cmos);
+        }
+        for (drive, data) in disks.drain(..) {
+            chipset.attach(drive, data)?;
+        }
         let base = chipset.reset_base();
         let mut machine = Machine::new(chipset, cpu, clock, trace);
         machine.set_reset_cs_base(base);
@@ -262,7 +294,14 @@ pub(super) fn rebooting<C: Reboot>(
         current_cmos = Some(board.cmos_image());
         if matches!(outcome, Outcome::Reset) && boot < MAX_RESETS && remaining > 0 {
             flash = board.flash_image();
-            disk_data = board.disk_image();
+            for drive in &options.drives {
+                disks.push((
+                    drive,
+                    board
+                        .image(drive)
+                        .ok_or_else(|| format!("lost NVMe drive {} at reset", drive.name))?,
+                ));
+            }
             trace = machine.system.trace;
             eprintln!("[reset] 0xcf9 system reset (boot #{})", boot + 1);
             continue;
@@ -273,10 +312,13 @@ pub(super) fn rebooting<C: Reboot>(
         if let Some(path) = &options.save_cmos {
             std::fs::write(path, board.cmos_image())?;
         }
-        if let Some(path) = &options.save_disk
-            && let Some(bytes) = board.disk_image()
-        {
-            std::fs::write(path, bytes)?;
+        for drive in &options.drives {
+            if let Some(path) = &drive.save {
+                let bytes = board
+                    .image(drive)
+                    .ok_or_else(|| format!("lost NVMe drive {}", drive.name))?;
+                std::fs::write(path, bytes)?;
+            }
         }
         if matches!(outcome, Outcome::Reset) && remaining == 0 {
             return Err("instruction budget exhausted at reset".into());

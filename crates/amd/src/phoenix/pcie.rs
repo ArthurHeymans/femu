@@ -1,0 +1,443 @@
+//! Physical M.2 sockets on the MPIO fabric. A populated socket is not a
+//! trained link. PCI configuration, BAR access and DMA all use the same port.
+
+use femu_bus::{Device, Ram, Width};
+use femu_nvme::{BAR0_SIZE, Nvme};
+use femu_pci::{Bdf, CMD_BUS_MASTER, Identity, PcieFunction, fabric::bridge_forwards_mmio};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+use super::{AmdGpio, AmdSoc, FchAcpiMmio, IommuTranslator, Retrain, Smn};
+use crate::smn::{MpioTransferAsk, MpioWork};
+
+register_bitfields![u32,
+    Link [START OFFSET(0) NUMBITS(16) [], WIDTH OFFSET(16) NUMBITS(6) [],
+          REVERSED OFFSET(22) NUMBITS(1) [], KIND OFFSET(28) NUMBITS(4) []],
+    Clocks [CLK0 OFFSET(0) NUMBITS(2) [], CLK1 OFFSET(2) NUMBITS(2) [],
+            CLK4 OFFSET(4) NUMBITS(2) [], CLK2 OFFSET(6) NUMBITS(2) []]
+];
+
+/// The verified CLKREQ pins on Lotus. CLK4 precedes CLK2 in MISCx00.
+#[derive(Clone, Copy, Debug)]
+pub enum ClockPin {
+    Clk0,
+    Clk1,
+    Clk2,
+    Clk4,
+}
+
+/// `first` and `last` are ordered PHY lanes, not package lanes. The root
+/// port is the board's routing for the corresponding logical bridge.
+#[derive(Clone, Copy, Debug)]
+pub struct M2Slot {
+    pub name: &'static str,
+    pub root: Bdf,
+    first: u16,
+    last: u16,
+    clock: Option<ClockPin>,
+    reset: Option<(u16, u8)>,
+}
+
+impl M2Slot {
+    pub const fn new(name: &'static str, root: Bdf, first: u16, last: u16) -> Self {
+        assert!(matches!(first.abs_diff(last), 1 | 3));
+        Self {
+            name,
+            root,
+            first,
+            last,
+            clock: None,
+            reset: None,
+        }
+    }
+
+    /// An independent PERST# pad, when present, must also select its GPIO mux.
+    pub const fn signals(mut self, clock: ClockPin, reset: Option<(u16, u8)>) -> Self {
+        self.clock = Some(clock);
+        self.reset = reset;
+        self
+    }
+
+    fn width(self) -> u16 {
+        self.first.abs_diff(self.last) + 1
+    }
+
+    fn matches(self, request: &Request) -> bool {
+        request.start == self.first.min(self.last)
+            && request.width == self.width()
+            && request.reversed == (self.first > self.last)
+            && request.kind == 0
+            && request.enabled
+            && request
+                .port
+                .is_none_or(|(dev, fun)| (dev, fun) == (self.root.device, self.root.function))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkFault {
+    #[default]
+    None,
+    NoPower,
+    HeldReset,
+    Training,
+    X1,
+    X2,
+}
+
+pub(super) struct Port {
+    pub slot: M2Slot,
+    pub root: PcieFunction,
+    pub drive: Option<Nvme>,
+    fault: LinkFault,
+}
+
+impl Port {
+    pub fn new(slot: M2Slot) -> Self {
+        let mut root = PcieFunction::new(Identity::amd(0x14ed, 0, 0x06_04_00, 0x01));
+        root.header.configure_type1_bridge();
+        root.configure_pcie_root_port(0x58, 0x0010_0004 | u32::from(slot.width()) << 4, 0, 0);
+        Self {
+            slot,
+            root,
+            drive: None,
+            fault: LinkFault::None,
+        }
+    }
+
+    pub fn populate(&mut self, disk: Vec<u8>, fault: LinkFault, index: usize) {
+        self.drive = Some(Nvme::new(disk).with_serial(format!("FEMU-NVME-{:04}", index + 1)));
+        self.fault = fault;
+        self.down();
+    }
+
+    pub fn down(&mut self) {
+        self.root
+            .set_link_status(0, if self.drive.is_some() { 0x40 } else { 0 });
+    }
+
+    fn train(&mut self, gpio: &mut AmdGpio, fch: &mut FchAcpiMmio) -> Result<u16, &'static str> {
+        if self.drive.is_none() {
+            return Err("empty");
+        }
+        if self.fault == LinkFault::NoPower {
+            return Err("power");
+        }
+        if self.fault == LinkFault::HeldReset
+            || self.slot.reset.is_some_and(|(pin, mux)| {
+                !gpio.drives_high(pin)
+                    || fch.read(0xd00 + u64::from(pin), Width::B1) != u64::from(mux)
+            })
+        {
+            return Err("reset");
+        }
+        if let Some(clock) = self.slot.clock {
+            let clocks =
+                LocalRegisterCopy::<u32, Clocks::Register>::new(fch.read(0xe00, Width::B4) as u32);
+            let field = match clock {
+                ClockPin::Clk0 => Clocks::CLK0,
+                ClockPin::Clk1 => Clocks::CLK1,
+                ClockPin::Clk2 => Clocks::CLK2,
+                ClockPin::Clk4 => Clocks::CLK4,
+            };
+            if !matches!(clocks.read(field), 1 | 3) {
+                return Err("clock");
+            }
+        }
+        if self.fault == LinkFault::Training {
+            return Err("training");
+        }
+        let width = match self.fault {
+            LinkFault::X1 => 1,
+            LinkFault::X2 => 2,
+            _ => self.slot.width(),
+        };
+        self.root.set_link_status(0x2004 | (width << 4), 0x40);
+        Ok(width)
+    }
+
+    pub fn bus(&mut self) -> Option<u8> {
+        if self.drive.is_none() || !self.root.link_active() {
+            return None;
+        }
+        let sec = self.root.read(0x19, Width::B1) as u8;
+        let sub = self.root.read(0x1a, Width::B1) as u8;
+        (sec != 0 && sec <= sub).then_some(sec)
+    }
+
+    pub fn mmio_offset(&mut self, addr: u64) -> Option<u64> {
+        let base = self.drive.as_ref()?.bar0()?;
+        let offset = addr.checked_sub(base)?;
+        if offset >= u64::from(BAR0_SIZE)
+            || self.bus().is_none()
+            || !bridge_forwards_mmio(&self.root.header, addr)
+        {
+            return None;
+        }
+        Some(offset)
+    }
+
+    pub fn tick(
+        &mut self,
+        ram: &mut Ram,
+        iommus: &std::collections::BTreeMap<u8, crate::iommu::AmdIommu>,
+    ) {
+        if self.drive.as_ref().is_some_and(Nvme::has_pending)
+            && self.root.header.command.get() & CMD_BUS_MASTER != 0
+            && let Some(bus) = self.bus()
+            && let Some(iommu) = iommus.get(&self.slot.root.bus)
+            && let Some(drive) = self.drive.as_mut()
+        {
+            drive.process_dma(
+                ram,
+                &IommuTranslator {
+                    iommu,
+                    dev_id: u16::from(bus) << 8,
+                },
+            );
+        }
+    }
+}
+
+/// The FW3 link descriptor is 13 dwords. Capture its inputs at TRANSFER_ASK;
+/// GET_ASK's output address need not contain the original descriptors.
+#[derive(Clone, Copy, Debug)]
+struct Request {
+    start: u16,
+    width: u16,
+    reversed: bool,
+    kind: u32,
+    enabled: bool,
+    port: Option<(u8, u8)>,
+    local: u32,
+    trained: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Idle,
+    Mapped,
+    Configured,
+    Reset,
+    Trained,
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    phase: Phase,
+    rows: Vec<Request>,
+    // Board-attached x1 ports, not a property of the CPU generation.
+    pub(super) onboard: Vec<(u16, Bdf)>,
+}
+
+const ASK: u64 = 0x34;
+
+impl Plan {
+    pub fn transfer(&mut self, ram: &mut Ram, xfer: MpioTransferAsk, soc: AmdSoc) -> Vec<String> {
+        self.phase = Phase::Idle;
+        self.rows.clear();
+        let mut lines = Vec::new();
+        let mut local = [0; 16];
+        if xfer.count > 128
+            || xfer.buffer.saturating_add(u64::from(xfer.count) * ASK) > ram.len() as u64
+        {
+            lines.push(format!(
+                "MPIO invalid ASK table at {:#x} count={}",
+                xfer.buffer, xfer.count
+            ));
+            return lines;
+        }
+        for i in 0..u64::from(xfer.count) {
+            let addr = xfer.buffer + i * ASK;
+            let word =
+                LocalRegisterCopy::<u32, Link::Register>::new(ram.read(addr, Width::B4) as u32);
+            let start = word.read(Link::START) as u16;
+            let width = word.read(Link::WIDTH) as u16;
+            let reversed = word.is_set(Link::REVERSED);
+            let kind = word.read(Link::KIND);
+            let devfn = ram.read(addr + 8, Width::B1) as u8;
+            let (dev, fun) = (devfn >> 3, devfn & 7);
+            let attr = ram.read(addr + 12, Width::B4);
+            let wrapper = match (soc, start) {
+                (AmdSoc::Phoenix, _) => usize::from(start >= 20),
+                (_, 0..128) => usize::from(start / 16),
+                (_, 128..132) => 8,
+                (_, 132..136) => 9,
+                _ => 10 + usize::from((start - 136) / 16).min(5),
+            };
+            self.rows.push(Request {
+                start,
+                width,
+                reversed,
+                kind,
+                enabled: attr & 1 != 0,
+                port: (devfn != 0).then_some((dev, fun)),
+                local: local[wrapper],
+                trained: false,
+            });
+            local[wrapper] += 1;
+            lines.push(format!("MPIO ASK[{i}] start={start} width={width} reversed={reversed} type={kind:#x} requested={dev:02x}.{fun} attr={attr:#x}"));
+        }
+        lines
+    }
+
+    fn reply(&self, ram: &mut Ram, buffer: u64) -> bool {
+        let available = (ram.len() as u64).saturating_sub(buffer) / ASK;
+        if self.rows.is_empty() || self.rows.len() as u64 > available {
+            return false;
+        }
+        for (i, request) in self.rows.iter().enumerate() {
+            let state = match self.phase {
+                Phase::Mapped => 1,
+                Phase::Configured => 2,
+                Phase::Reset => 4,
+                Phase::Trained if request.trained => 6,
+                Phase::Trained => 8,
+                Phase::Idle => return false,
+            };
+            ram.write(
+                buffer + i as u64 * ASK + 0x20,
+                Width::B4,
+                u64::from(state | request.local << 16),
+            );
+        }
+        true
+    }
+}
+
+pub(super) fn service(
+    smn: &mut Smn,
+    ram: &mut Ram,
+    ports: &mut [Port],
+    nic: Option<Bdf>,
+    gpio: &mut AmdGpio,
+    fch: &mut FchAcpiMmio,
+) {
+    let Some(work) = smn.mpio_work.take() else {
+        return;
+    };
+    let accepted = match work {
+        MpioWork::Transfer(xfer) => {
+            let soc = smn.soc();
+            for message in smn.plan.transfer(ram, xfer, soc) {
+                smn.push_trace(message);
+            }
+            !smn.plan.rows.is_empty()
+        }
+        MpioWork::Get(buffer) => smn.plan.reply(ram, buffer),
+        MpioWork::Setup(phase) => {
+            let plan = &mut smn.plan;
+            plan.phase = match (&plan.phase, phase) {
+                (_, 1) if !plan.rows.is_empty() => Phase::Mapped,
+                (Phase::Mapped, 6) => Phase::Configured,
+                (Phase::Configured, 8) => Phase::Reset,
+                (Phase::Reset, 0x30) => Phase::Trained,
+                _ => Phase::Idle,
+            };
+            if plan.phase == Phase::Trained {
+                train(smn, ports, nic, gpio, fch);
+            } else {
+                for port in ports {
+                    port.down();
+                }
+                for row in &mut plan.rows {
+                    row.trained = false;
+                }
+                smn.mpio_links.clear();
+            }
+            smn.plan.phase != Phase::Idle
+        }
+    };
+    if !accepted {
+        smn.push_trace(format!("MPIO rejected {work:?}"));
+    }
+    smn.complete_mpio(work, accepted);
+}
+
+fn train(
+    smn: &mut Smn,
+    ports: &mut [Port],
+    nic: Option<Bdf>,
+    gpio: &mut AmdGpio,
+    fch: &mut FchAcpiMmio,
+) {
+    smn.mpio_links.clear();
+    for port in ports.iter_mut() {
+        port.down();
+    }
+    let mut messages = Vec::new();
+    for request in &mut smn.plan.rows {
+        let lane = request.start;
+        let root = if let Some(port) = ports.iter_mut().find(|p| p.slot.matches(request)) {
+            let result = port.train(gpio, fch);
+            let state = match result {
+                Ok(width) => format!("up x{width} Gen4"),
+                Err(reason) => format!("down {reason}"),
+            };
+            messages.push(format!(
+                "MPIO NVMe {} {} lane={lane} {state}",
+                port.slot.name, port.slot.root
+            ));
+            result.ok().map(|_| port.slot.root)
+        } else if request.enabled && request.kind == 0 {
+            smn.plan
+                .onboard
+                .iter()
+                .find_map(|&(pin, bdf)| {
+                    (pin == lane
+                        && request.width == 1
+                        && request.port.is_none_or(|p| p == (bdf.device, bdf.function)))
+                    .then_some(bdf)
+                })
+                .or_else(|| {
+                    nic.filter(|n| {
+                        request.port == Some((n.device, n.function))
+                            && !smn.plan.onboard.iter().any(|(_, root)| root == n)
+                    })
+                })
+        } else {
+            None
+        };
+        request.trained = root.is_some();
+        if let Some(bdf) = root {
+            smn.mpio_links.insert(lane, (bdf, Retrain::Firmware));
+        }
+    }
+    for message in messages {
+        smn.push_trace(message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_bridge_and_board_signals_gate_the_drive() {
+        let slot =
+            M2Slot::new("bay2", Bdf::new(0, 1, 4), 3, 0).signals(ClockPin::Clk2, Some((156, 0)));
+        let mut port = Port::new(slot);
+        port.populate(Vec::new(), LinkFault::None, 0);
+        let mut fch = FchAcpiMmio::default();
+        let mut gpio = AmdGpio::new(256);
+        let bar = 0x9000_0000;
+        let drive = port.drive.as_mut().unwrap();
+        drive.pci.write(0x10, Width::B4, bar);
+        drive.pci.write(4, Width::B2, 2);
+        port.root.write(4, Width::B2, 6);
+        port.root.write(0x18, Width::B4, 0x0001_0100);
+        assert_eq!(port.train(&mut gpio, &mut fch), Err("reset"));
+        gpio.write(156 * 4, Width::B4, 0x00c0_0000);
+        assert_eq!(port.train(&mut gpio, &mut fch), Err("clock"));
+        fch.write(0xe00, Width::B4, 0x40);
+        assert_eq!(port.bus(), None);
+        assert_eq!(port.train(&mut gpio, &mut fch), Ok(4));
+        assert_eq!(port.bus(), Some(1));
+        assert_eq!(port.mmio_offset(bar), None, "no bridge window");
+        port.root.write(0x20, Width::B4, 0x9000_9000);
+        assert_eq!(port.mmio_offset(bar + 4), Some(4));
+        port.down();
+        assert_eq!(port.bus(), None);
+        assert_eq!(port.mmio_offset(bar + 4), None, "stale BAR after link loss");
+    }
+}

@@ -8,13 +8,28 @@ use std::rc::Rc;
 
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::fch::SerialIrq;
-use femu_amd::phoenix::{Phoenix, PhoenixConfig};
+use femu_amd::phoenix::{Phoenix, PhoenixConfig, pcie::M2Slot};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
 use femu_aspeed::host::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_bus::Clock;
 use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
 use femu_pci::Bdf;
+
+// Both S4056 processors wire M.2 to 128..131, but the root complex
+// assignments differ. The S8040 routes M.2 to IOS 3.
+pub const GENOA: &[M2Slot] = &[
+    M2Slot::new("m2-1", Bdf::new(0, 5, 1), 128, 129),
+    M2Slot::new("m2-2", Bdf::new(0, 5, 2), 130, 131),
+];
+pub const TURIN: &[M2Slot] = &[
+    M2Slot::new("m2-1", Bdf::new(0x20, 3, 1), 128, 129),
+    M2Slot::new("m2-2", Bdf::new(0x20, 3, 2), 130, 131),
+];
+pub const SIENA: &[M2Slot] = &[
+    M2Slot::new("m2-1", Bdf::new(0xc0, 3, 3), 88, 89),
+    M2Slot::new("m2-2", Bdf::new(0xc0, 3, 4), 90, 91),
+];
 
 /// Options for building an SP5/SP6 server board.
 #[derive(Debug, Clone)]
@@ -68,7 +83,12 @@ fn build_sp5_chipset(
         clock,
         console_writer(),
         PhoenixConfig {
-            nvme_bridge: Bdf::new(0, 0x02, 5),
+            m2: match opts.soc {
+                AmdSoc::Genoa => GENOA,
+                AmdSoc::Turin => TURIN,
+                AmdSoc::Siena => SIENA,
+                AmdSoc::Phoenix => return Err("client CPU on a server board".into()),
+            },
             cores: opts.cores,
             sockets: opts.sockets,
             soc: opts.soc,
@@ -157,6 +177,9 @@ pub fn tyan_s8040(
         None,
         i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02]),
     );
+    soc.wire_mpio_x1(132, soc.nic_bridge());
+    soc.wire_mpio_x1(133, Bdf::new(0x40, 5, 2));
+    soc.wire_mpio_x1(134, Bdf::new(0x40, 5, 3));
     Ok(soc)
 }
 

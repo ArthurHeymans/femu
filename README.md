@@ -102,6 +102,44 @@ an absent TPM. The direct kernel boot path bypasses firmware raminit.
 and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
 postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
 
+### M.2 sockets and the Framework 16 expansion bay
+
+`--disk` still populates the primary socket. Use `--nvme slot=file` for a
+specific drive. Slot names are `2280` and `2230` on Lotus, `m2-1` and
+`m2-2` on S8040 and S4056, and `primary` on K11. The first is primary.
+`--fw16-bay dual-x4` adds `bay1` and `bay2`. For example:
+
+```sh
+target/release/femu framework-lotus.rom --machine fw16 --cores 2 \
+    --fw16-bay dual-x4 --disk system.img --nvme 2230=secondary.img \
+    --nvme bay1=data.img --nvme bay2=recovery.img --nvme-fault bay2=x2 \
+    --event-log links.log --no-trace --max-instructions 750000000
+```
+
+A socket has its own controller, serial number and disk contents. Writes
+survive emulated resets but do not modify input files. `--save-disk out.img`
+saves the primary disk. `--save-nvme bay2=out.img` saves a named drive.
+
+The EC reports the module to firmware. `empty` is the default. `gpu` and
+`gpu-timeout` exercise the x8 power sequence with a working or missing
+power-good signal, not a graphics device. In `dual-x4` the bay's two groups
+of package lanes map to reversed PHY lanes 7..4 and 3..0. Firmware must
+submit a matching MPIO plan, map and configure it, release reset and train.
+The model checks the board's known GPIO and reference clock connections at
+training time. It does not simulate analog signal quality or a sleep cycle.
+
+Use `--nvme-fault slot=no-power`, `reset` or `training` to keep a populated
+socket down. `x1` and `x2` limit negotiated width. Inspect `MPIO NVMe` and
+`S0i3 NVMe` in the event log for each slot. A drive behind a down link is
+not reachable through configuration space, MMIO or DMA.
+
+`bash tests/fw16-pcie.sh FSTART.rom LINUX.img VENDOR-4.05.rom` checks a
+local vendor 4.05 image through MPIO and fstart through PID 1's serial
+banner. It needs `mkfs.vfat` and an EFI disk with Linux serial output on
+the Lotus UART. The optional fourth and fifth arguments select the femu
+binary and the text printed by init, by default `VENICE LINUX USERSPACE UP`.
+The script also checks failed links and GPU power timeout.
+
 ### Framework 16 hardware regressions
 
 ```sh

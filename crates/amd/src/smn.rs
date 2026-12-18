@@ -144,13 +144,13 @@ pub const IOMMU_CAP_HEADER_DEFAULT: u32 = 0x080b_000f;
 /// PA_SIZE=0x30 (48-bit), VA_SIZE=0x40 (64-bit).
 pub const IOMMU_CAP_MISC_DEFAULT: u32 = 0x0020_3040;
 
-/// A GET_ASK the chipset completes against RAM: the ASKs at `buffer`, the
-/// SETUP_LINK `phase` they come back from.
+/// One in-flight mailbox operation. Firmware owns the buffer again only
+/// after the chipset has consumed the request and published its response.
 #[derive(Debug, Clone, Copy)]
-pub struct MpioGetAsk {
-    pub buffer: u64,
-    pub count: u32,
-    pub phase: u32,
+pub(crate) enum MpioWork {
+    Transfer(MpioTransferAsk),
+    Setup(u32),
+    Get(u64),
 }
 
 /// A TRANSFER_ASK the chipset inspects in RAM to trace the submitted ASK table.
@@ -374,14 +374,12 @@ pub struct Smn {
     /// of the last TRANSFER_ASK and the phase of the last SETUP_LINK.
     mpio_asks: u32,
     mpio_phase: u32,
+    pub(crate) plan: crate::phoenix::pcie::Plan,
+    pub(crate) mpio_work: Option<MpioWork>,
     pub(crate) mpio_links: BTreeMap<u16, (femu_pci::Bdf, Retrain)>,
     /// Firmware-programmed strap values by (core instance, strap index).
     /// PCI capability exposure is not yet derived from these values.
     mpio_straps: BTreeMap<(u16, u16), u32>,
-    /// A TRANSFER_ASK waiting for the chipset to inspect and trace the ASK buffer.
-    mpio_transfer_ask: Option<MpioTransferAsk>,
-    /// A GET_ASK waiting for [`Smn::take_mpio_get_ask`]: the ASK buffer.
-    mpio_get_ask: Option<u64>,
     /// Pending write to `IOAPIC_ID_REGISTER` (`0x0280_1000`) to sync into `nbio_ioapic`.
     pending_nbio_ioapic_id: Option<u32>,
     /// Number of logical cores present on this socket (for clamping `THREAD_ENABLE`).
@@ -448,10 +446,10 @@ impl Smn {
             mpio_resp: MPIO_READY_OK,
             mpio_asks: 0,
             mpio_phase: 0,
+            plan: Default::default(),
+            mpio_work: None,
             mpio_links: BTreeMap::new(),
             mpio_straps: BTreeMap::new(),
-            mpio_transfer_ask: None,
-            mpio_get_ask: None,
             pending_nbio_ioapic_id: None,
             cores,
             is_peer: false,
@@ -712,6 +710,9 @@ impl Smn {
             MP1_C2P_RESP => self.smu_resp = value,
             MP1_C2P_RESP_RS => self.smu_resp_alt = value,
             MP1_C2P_RESP_BRH => self.smu_resp_brh = value,
+            MPIO_C2P_CMD if self.mpio_work.is_some() => {
+                self.push_trace("MPIO command while busy".into());
+            }
             MPIO_C2P_CMD => {
                 let cmd = (value >> 8) & 0xff;
                 let args = self.mpio_args();
@@ -726,7 +727,8 @@ impl Smn {
                         let buffer = u64::from(args[1]) | (u64::from(args[0]) << 32);
                         let count = args[4];
                         self.mpio_asks = count;
-                        self.mpio_transfer_ask = Some(MpioTransferAsk { buffer, count });
+                        self.mpio_work =
+                            Some(MpioWork::Transfer(MpioTransferAsk { buffer, count }));
                         self.trace_events.push(format!(
                             "MPIO cmd={cmd:#04x}({name}) buf={buffer:#x} type={:#x} count={count}",
                             args[2]
@@ -734,6 +736,7 @@ impl Smn {
                     }
                     // SETUP_LINK: phase in arg0.
                     0x04 => {
+                        self.mpio_work = Some(MpioWork::Setup(args[0]));
                         self.mpio_phase = args[0];
                         let phase_name = mpio_phase_name(args[0]);
                         self.trace_events.push(format!(
@@ -741,10 +744,10 @@ impl Smn {
                             args[0], args[1], args[2], args[3]
                         ));
                     }
-                    // GET_ASK: buffer in arg1, filled by the chipset in tick().
+                    // GET_ASK uses the same high/low address pair as TRANSFER_ASK.
                     0x03 => {
-                        let buffer = u64::from(args[1]);
-                        self.mpio_get_ask = Some(buffer);
+                        let buffer = u64::from(args[1]) | (u64::from(args[0]) << 32);
+                        self.mpio_work = Some(MpioWork::Get(buffer));
                         self.trace_events.push(format!(
                             "MPIO cmd={cmd:#04x}({name}) buf={buffer:#x} count={} phase={:#x}({})",
                             self.mpio_asks,
@@ -802,22 +805,15 @@ impl Smn {
                         ));
                     }
                 }
-                self.mpio_resp = if self.mpio_get_ask.is_some() {
+                self.mpio_resp = if self.mpio_work.is_some() {
                     0
                 } else {
                     MPIO_READY_OK
                 };
-                // MPIO cmd 0x07 returns status=1 in arg0 (0x0c91_09cc).
-                if cmd == 0x07 {
-                    self.regs.insert(MPIO_ARG, 1);
-                }
                 self.regs.insert(aligned, value);
             }
-            MPIO_C2P_DOORBELL | MPIO_C2P_DOORBELL_BRH => {
-                if self.mpio_get_ask.is_none() {
-                    self.mpio_resp = MPIO_READY_OK;
-                }
-            }
+            // A doorbell cannot complete a pending DMA operation.
+            MPIO_C2P_DOORBELL | MPIO_C2P_DOORBELL_BRH => {}
             addr if addr == self.soc.thread_enable() => {
                 // Clamp to the node's present core mask so out-of-range bits cannot
                 // alias into another socket's CPU range.
@@ -847,25 +843,11 @@ impl Smn {
         }
     }
 
-    /// Consumes a pending `TRANSFER_ASK` so the chipset can trace the ASK buffer in RAM.
-    pub fn take_mpio_transfer_ask(&mut self) -> Option<MpioTransferAsk> {
-        self.mpio_transfer_ask.take()
-    }
-
-    /// The GET_ASK MPIO is busy with, for the chipset to complete against
-    /// RAM; [`Smn::mpio_done`] then reports it.
-    pub fn take_mpio_get_ask(&mut self) -> Option<MpioGetAsk> {
-        let buffer = self.mpio_get_ask.take()?;
-        Some(MpioGetAsk {
-            buffer,
-            count: self.mpio_asks,
-            phase: self.mpio_phase,
-        })
-    }
-
-    /// MPIO finished its request.
-    pub fn mpio_done(&mut self) {
-        self.mpio_resp = MPIO_READY_OK;
+    pub(crate) fn complete_mpio(&mut self, work: MpioWork, accepted: bool) {
+        if matches!(work, MpioWork::Transfer(_)) {
+            self.regs.insert(MPIO_ARG, u32::from(accepted));
+        }
+        self.mpio_resp = C2P_READY | u32::from(accepted);
     }
 
     pub fn set(&mut self, addr: u32, value: u32) {
@@ -1049,9 +1031,13 @@ mod tests {
         smn.write(MPIO_ARG + 16, 3);
         smn.write(MPIO_C2P_CMD, 0x07 << 8);
         smn.write(MPIO_C2P_DOORBELL, 1);
+        assert_eq!(smn.read(MPIO_C2P_CMD), 0);
+        let Some(work @ MpioWork::Transfer(xfer)) = smn.mpio_work.take() else {
+            panic!("missing TRANSFER_ASK")
+        };
+        smn.complete_mpio(work, true);
         assert_eq!(smn.read(MPIO_C2P_CMD), MPIO_READY_OK);
         assert_eq!(smn.read(MPIO_ARG), 1);
-        let xfer = smn.take_mpio_transfer_ask().expect("pending transfer_ask");
         assert_eq!(xfer.buffer, 0x2000);
         assert_eq!(xfer.count, 3);
 
