@@ -51,6 +51,7 @@ options:
   --fw16-charger <state>   connected (default) or disconnected
   --fw16-battery <sample>  absent (default) or percent[:rate-in-mA]
   --fw16-temp <sensor>=<C> ambient, charger, apu or die, in whole degrees C
+  --fw16-touch <x>,<y>@text tap the touchpad on a UART marker (0..3841, 0..2392)
   --fw16-compact-apob      exercise the 26-byte Phoenix core map instead of Lotus v24
   --nvme <slot>=<file>     repeat for fw16 2280/2230/bay1/bay2, SP5/SP6 m2-1/m2-2,
                            or K11 primary; --disk selects the first socket
@@ -820,7 +821,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 }
             }
             "--fw16-compact-apob" => phoenix_map = femu_amd::apob::PhoenixMap::Compact,
-            "--fw16-lid" | "--fw16-battery" | "--fw16-charger" | "--fw16-temp" => {
+            "--fw16-lid" | "--fw16-battery" | "--fw16-charger" | "--fw16-temp" | "--fw16-touch" => {
                 ec_script.parse(&arg, &value()?)?;
             }
             "--fw16-bay" => {

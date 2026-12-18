@@ -62,6 +62,7 @@ dependencies = [
  "femu-aspeed",
  "femu-bus",
  "femu-core",
+ "femu-i2c",
  "femu-i40e",
  "femu-intel",
  "femu-net",

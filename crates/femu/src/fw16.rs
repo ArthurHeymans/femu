@@ -12,6 +12,7 @@ use femu_amd::phoenix::{
 };
 use femu_amd::psp_boot;
 use femu_bus::{Clock, Device, Width};
+use femu_i2c::{HidI2cConfig, HidI2cDevice, SharedSlave, hid_i2c::Feature};
 use femu_pc::chromeec::{
     Battery, Charger, ChromeEcCmdPort, ChromeEcExtended, ChromeEcMemmap, ChromeEcPacket,
     ChromeEcState, Input, Lid, Sensor, Temperature,
@@ -46,10 +47,16 @@ impl Bay {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Action {
+    Ec(Input, u32),
+    Tap { x: u16, y: u16 },
+}
+
 #[derive(Default)]
 pub struct EcScript {
     initial: Vec<Input>,
-    actions: Vec<((Input, u32), String)>,
+    actions: Vec<(Action, String)>,
 }
 
 impl EcScript {
@@ -63,6 +70,24 @@ impl EcScript {
             Some((value, marker)) => (value, Some(marker)),
             None => (spec, None),
         };
+        if option == "--fw16-touch" {
+            let marker = marker.ok_or("expected x,y@text for --fw16-touch")?;
+            let (x, y) = value
+                .split_once(',')
+                .ok_or("expected x,y@text for --fw16-touch")?;
+            let x = x
+                .parse()
+                .ok()
+                .filter(|&x| x <= 3841)
+                .ok_or("touchpad X outside 0..3841")?;
+            let y = y
+                .parse()
+                .ok()
+                .filter(|&y| y <= 2392)
+                .ok_or("touchpad Y outside 0..2392")?;
+            self.actions.push((Action::Tap { x, y }, marker.to_owned()));
+            return Ok(());
+        }
         let (value, delay_ms) = match value.split_once('+') {
             Some((value, delay)) if marker.is_some() => {
                 let ms = delay
@@ -111,11 +136,59 @@ impl EcScript {
             _ => return Err(format!("invalid {option} setting: {value}")),
         };
         match marker {
-            Some(text) => self.actions.push(((input, delay_ms), text.to_owned())),
+            Some(text) => self
+                .actions
+                .push((Action::Ec(input, delay_ms), text.to_owned())),
             None => self.initial.push(input),
         }
         Ok(())
     }
+}
+
+// Framework 16 AMD 7040, libinput recording #1029, device 0, `hid`.
+// Report 4: ID, buttons/contact count, scan time and five 5-byte contacts.
+// HID-over-I2C prefixes the 29 bytes with a two-byte length.
+fn pixa3854() -> HidI2cDevice {
+    let mut pad = HidI2cDevice::new(HidI2cConfig {
+        address: 0x2c,
+        irq_pin: Some(8),
+        hid_desc_reg: 0x20,
+        vendor_id: 0x093a,
+        product_id: 0x0274,
+        version_id: 0x0100,
+        max_input_length: 31,
+        report_descriptor: include_bytes!("lotus-pixa3854.hid").to_vec(),
+        reset_delay_ns: 5_000_000,
+        clock_stretch_ns: 0,
+        faults: Default::default(),
+    });
+    pad.add_feature(2, Feature::Constant(&[5])); // contact count maximum
+    pad.add_feature(3, Feature::Writable(vec![0])); // input mode
+    pad.add_feature(5, Feature::Writable(vec![3])); // surface and button switches
+    pad.add_feature(6, Feature::Constant(&[0])); // clickpad
+    pad.add_feature(7, Feature::Writable(vec![0, 0])); // latency mode
+    pad
+}
+
+fn tap(pad: &mut HidI2cDevice, now_ns: u64, x: u16, y: u16) {
+    if !pad.powered_on()
+        || pad.feature(3) != Some(&[3])
+        || !matches!(pad.feature(5), Some([switches]) if switches & 1 != 0)
+    {
+        return;
+    }
+    let mut report = vec![0; 29];
+    report[0] = 4;
+    report[1] = 1 << 4; // one contact
+    let scan = (now_ns / 100_000) as u16;
+    report[2..4].copy_from_slice(&scan.to_le_bytes());
+    report[4] = 3; // confidence and tip, contact ID 0
+    report[5..7].copy_from_slice(&x.to_le_bytes());
+    report[7..9].copy_from_slice(&y.to_le_bytes());
+    pad.push_report(report.clone());
+    report[4] = 1; // release the same contact
+    report[2..4].copy_from_slice(&scan.wrapping_add(1).to_le_bytes());
+    pad.push_report(report);
 }
 
 struct LotusEc {
@@ -165,11 +238,15 @@ pub fn chipset(
         &script.initial,
     )));
     let inputs = Rc::clone(&ec);
+    let touchpad = Rc::new(RefCell::new(pixa3854()));
+    let pad = touchpad.clone();
+    let time = clock.clone();
     let console = crate::runner::on_serial(
         console,
         script.actions.iter().cloned(),
-        move |(input, delay_ms)| {
-            inputs.borrow_mut().schedule(input, delay_ms);
+        move |action| match action {
+            Action::Ec(input, delay_ms) => inputs.borrow_mut().schedule(input, delay_ms),
+            Action::Tap { x, y } => tap(&mut pad.borrow_mut(), time.now(), x, y),
         },
     );
     let mut phoenix = Phoenix::with_config(
@@ -186,6 +263,9 @@ pub fn chipset(
     );
     // Keep FCH ACPI PM1/PM_TMR at 0x400..0x40c so it does not shadow ChromeOS EC 0x800..0x900.
     phoenix.set_acpi_pm_base(0x400);
+    // 4.05 enables the I2C masters individually but never requests AMBA
+    // power before using them. Unit 00516 has AOAC device 17 powered.
+    phoenix.power_amba();
     // Lotus negotiates open-drain ALERT# with the NPCX EC.
     phoenix.enable_espi_open_drain_support();
     // Unit 00516 returns from S0i3 with window zero at COM1, even
@@ -202,6 +282,8 @@ pub fn chipset(
     } else {
         phoenix.gpio.set_line(154, true);
     }
+
+    phoenix.attach_i2c(3, Box::new(SharedSlave(touchpad)));
 
     // ChromeOS EC (NPCX/Zephyr) on eSPI:
     //   0x62, 0x66: ACPI data / command

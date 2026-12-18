@@ -192,13 +192,37 @@ window at COM1 and the SMU restores the I2C3 pins from the transferred
 power table. These writes change the live decoders. The EC's own standby
 flag does not trigger a chipset restore.
 
-The SSD loses its PCI configuration and queues when the firmware's ACPI
-power resource asserts PERST#. Its namespace survives. The OS must release
+The SSD loses its PCI configuration and queues when PERST# is asserted.
+fstart does this in ACPI. The vendor path uses the uploaded SMU GPIO
+policy and MPIO endpoint registration at S0i3 entry, and requires D3hot
+on both sides of the link. Its namespace survives. The OS must release
 training hold and reset before it can access the SSD. If firmware left
 MPIO retraining enabled, the model adds 1.28 s to virtual resume time
 while reset is asserted. This estimates the difference measured on unit
 00516, not the total resume latency. The guest checks the same disk data
 with direct reads before and after each cycle.
+
+### Framework 16 touchpad
+
+`--fw16-touch '1200,800@touchpad ready'` sends one contact and release
+when the UART prints `touchpad ready`. Use X in 0..3841 and Y in 0..2392.
+The pad must be powered on with the touch surface and precision touchpad
+mode enabled. The reports reach the guest over I2C3 at 0x2c, with GPIO8
+as the active-low interrupt. Losing the pad mux cuts off I2C transactions.
+
+Lotus starts with the AMBA bridge powered. Firmware still has to power the
+I2C controller. BIOS 4.05 writes the location of its FCH runtime table at
+`0xfed80608`. The ACPI `I2CD._STA` method finds that pointer through the
+alternate CMOS ports and checks the I2C3 enable bit.
+
+`crates/femu/src/lotus-pixa3854.hid` contains the 658-byte `hid` field
+from device 0 of [touchpad.yml](https://gitlab.freedesktop.org/api/v4/projects/147/uploads/ae87788d20b14fe826733ce584125988/touchpad.yml).
+The [libinput report](https://gitlab.freedesktop.org/libinput/libinput/-/issues/1029)
+identifies the machine as a Framework 16 AMD 7040 and the pad as `093a:0274`.
+Descriptor SHA-256: `619bd7eb884753e3ac08c9e7fdfe27669873d895ec65d024ae69e7ccbed01546`.
+No recorded input events are included. The model implements the Precision
+Touchpad controls, not vendor commands or the certification blob. Linux may
+warn about a feature report mismatch when it requests the latter.
 
 ### Framework 16 EC inputs
 
