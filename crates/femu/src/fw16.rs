@@ -17,6 +17,7 @@ use femu_pc::chromeec::{
     Battery, Charger, ChromeEcCmdPort, ChromeEcExtended, ChromeEcMemmap, ChromeEcPacket,
     ChromeEcState, Input, Lid, Sensor, Temperature,
 };
+use femu_pc::ucsi::{Orientation, UsbCEvent, UsbCPartner};
 use femu_pci::Bdf;
 
 /// Lotus package lanes 16..19 and 8..11 map to PHY 24..27 and 16..19.
@@ -133,6 +134,7 @@ impl EcScript {
                     .ok_or("EC temperature must be in -73..178 C")?;
                 Input::Temperature(sensor, temp)
             }
+            ("--fw16-usbc", value) => Input::UsbC(parse_usbc(value)?),
             _ => return Err(format!("invalid {option} setting: {value}")),
         };
         match marker {
@@ -143,6 +145,76 @@ impl EcScript {
         }
         Ok(())
     }
+}
+
+fn parse_usbc(value: &str) -> Result<UsbCEvent, String> {
+    let (port, spec) = value
+        .split_once('=')
+        .ok_or("expected <port>=<unplug|charger|device> for --fw16-usbc")?;
+    let port: u8 = port
+        .parse()
+        .map_err(|_| format!("invalid USB-C port {port} (expected 1..4)"))?;
+    let mut parts = spec.split(':');
+    let kind = parts.next().unwrap_or("");
+    let partner = match kind {
+        "unplug" | "none" => {
+            if parts.next().is_some() {
+                return Err(format!("unexpected trailing fields in --fw16-usbc {value}"));
+            }
+            None
+        }
+        "charger" => {
+            let mut voltage_mv = 20_000u16;
+            let mut current_ma = 5_000u16;
+            let mut orientation = Orientation::Normal;
+            let mut nums = Vec::new();
+            for part in parts {
+                match part {
+                    "rev" | "reverse" => orientation = Orientation::Reverse,
+                    "norm" | "normal" => orientation = Orientation::Normal,
+                    _ => nums.push(
+                        part.parse::<u16>()
+                            .map_err(|_| format!("invalid charger parameter {part}"))?,
+                    ),
+                }
+            }
+            match nums.as_slice() {
+                [] => {}
+                [mv, ma] if (5000..=28_000).contains(mv) && (500..=5000).contains(ma) => {
+                    voltage_mv = *mv;
+                    current_ma = *ma;
+                }
+                _ => {
+                    return Err(
+                        "charger expects optional mV:mA (5000..28000 mV, 500..5000 mA)".into(),
+                    );
+                }
+            }
+            Some(UsbCPartner::Charger {
+                voltage_mv,
+                current_ma,
+                orientation,
+            })
+        }
+        "device" => {
+            let mut alt_mode = false;
+            let mut orientation = Orientation::Normal;
+            for part in parts {
+                match part {
+                    "alt" | "dp" => alt_mode = true,
+                    "rev" | "reverse" => orientation = Orientation::Reverse,
+                    "norm" | "normal" => orientation = Orientation::Normal,
+                    _ => return Err(format!("unknown device option {part}")),
+                }
+            }
+            Some(UsbCPartner::Device {
+                alt_mode,
+                orientation,
+            })
+        }
+        _ => return Err(format!("unknown USB-C partner {kind}")),
+    };
+    UsbCEvent::new(port, partner).ok_or_else(|| format!("USB-C port {port} outside 1..4"))
 }
 
 // Framework 16 AMD 7040, libinput recording #1029, device 0, `hid`.
@@ -313,8 +385,6 @@ pub fn chipset(
         let ext = &mut ec.borrow_mut().extended;
         ext.write(0x50, Width::B1, control);
         ext.write(0x57, Width::B1, module);
-        // Framework EC UCSI 2.0 version at memmap 0x112..0x113 (I/O 0xf12..0xf13).
-        ext.write(0x12, Width::B2, 0x0200);
     }
     phoenix
         .io
