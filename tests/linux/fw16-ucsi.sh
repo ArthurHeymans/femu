@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Exercise Linux ucsi_acpi + Type-C PD negotiation and hotplug on Lotus.
+set -euo pipefail
+rom=${1:?usage: bash tests/linux/fw16-ucsi.sh LOTUS.rom LINUX.img [CMOS]}
+disk=${2:?missing EFI Linux disk}
+cmos=()
+if [[ -n ${3:-} ]]; then cmos=(--cmos "$3"); fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/root/dev"
+"${CC:-musl-gcc}" -Os -static -s "$(dirname "$0")/fw16-ucsi.c" -o "$tmp/root/init"
+(cd "$tmp/root"; printf 'dev\ninit\n' | cpio -o -H newc >../initramfs.cpio)
+cp --reflink=auto "$disk" "$tmp/linux.img"
+mcopy -o -i "$tmp/linux.img@@1M" "$tmp/initramfs.cpio" ::/initramfs.cpio
+
+if ! "${FEMU:-target/release/femu}" "$rom" --machine fw16 --cores 2 "${cmos[@]}" \
+    --disk "$tmp/linux.img" --max-instructions 4200000000 --no-trace --event-log "$tmp/events" \
+    --fw16-usbc '1=charger:20000:5000' \
+    --fw16-usbc '2=device:alt:rev@ucsi ready' \
+    --fw16-usbc '1=unplug@port1 device ready' \
+    --fw16-usbc '4=charger:15000:3000@port0 unplugged' \
+    --expect-serial 'ucsi test passed' 2>"$tmp/log"; then
+    grep -E 'ucsi|USBC|typec|port[0-3]|timeout|unexpected|cannot|panic|stopped:|femu:' "$tmp/log" >&2 || tail -40 "$tmp/log" >&2
+    exit 1
+fi
+grep -E 'ucsi|port1 device ready|port0 unplugged|ucsi test passed' "$tmp/log"

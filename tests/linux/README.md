@@ -219,3 +219,21 @@ INTA to 14. The legacy mismatch remains open.
 
 The timing model covers the retrain penalty only. An idle interval in
 femu is not a measurement of silicon residency or power consumption.
+
+## Framework 16 USB-C PD and UCSI
+
+Use the disk prepared above with `CONFIG_USB_SUPPORT`, `CONFIG_TYPEC`,
+`CONFIG_TYPEC_UCSI`, `CONFIG_UCSI_ACPI` and `CONFIG_USB_ROLE_SWITCH`
+enabled in Linux 7.3.
+
+```sh
+bash tests/linux/fw16-ucsi.sh framework-lotus.rom "$build/ucsi.img"
+```
+
+The vendor flash and CMOS arguments work as in the lid test. The test
+boots with a 20 V / 5 A USB-PD charger on connector 1 and verifies all
+four Type-C ports, the negotiated `ucsi-source-psy` voltage and current,
+and AC online state. It then hotplugs a reverse-oriented USB-C device on
+connector 2, unplugs connector 1 (requiring AC offline), and plugs a
+15 V / 3 A charger into connector 4, requiring an EC GPE 0x0b interrupt
+for each change.
