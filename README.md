@@ -173,6 +173,16 @@ not run Linux or put the machine to sleep.
 `AssumedSuccess` marks mailbox acknowledgements without a model of the
 operation. The script does not reject these. Use `--strict` for that.
 
+`bash tests/linux/fw16-gpe.sh LOTUS.rom LINUX.img` checks Linux's ACPI
+event setup. For vendor 4.05, use the flash saved at the first reset and
+pass its matching CMOS file as the third argument. The EFI disk must print
+kernel messages on the Lotus UART. Set `INIT_MARKER` if PID 1 prints a
+banner other than `VENICE LINUX USERSPACE UP`.
+
+The test requires Linux to register the EC on GPE 0x0b and rejects unmapped
+GPE0 ports or unhandled events. It checks register access, not delivery of
+an EC interrupt or wake from sleep.
+
 ## Writing a device
 
 A device is a struct whose registers are fields; `#[derive(Device)]` supplies

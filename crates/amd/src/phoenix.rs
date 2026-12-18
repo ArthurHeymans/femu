@@ -7,7 +7,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::Nvme;
 pub mod pcie;
@@ -1015,6 +1015,18 @@ impl Device for SharedFlash {
     }
 }
 
+/// FCH GPE0: firmware uses dword accesses, ACPICA clears and enables one
+/// byte at a time. Both the fixed MMIO window and PMx68 select this block.
+#[derive(Device, Default)]
+struct Gpe0 {
+    #[reg(0, w1c = 0xffff_ffff)]
+    status: Reg<u32>,
+    #[reg(4)]
+    enable: Reg<u32>,
+}
+
+tock_registers::register_bitfields![u8, AcpiConfig [DECODE_STD OFFSET(0) NUMBITS(1) []]];
+
 /// FCH ACPI MMIO block at `0xfed8_0000` (8 KiB) with AOAC `DEVCTRL`/`DEVSTS` handshake.
 #[derive(Default)]
 struct FchAcpiMmio(Latch<0x2000>);
@@ -1064,7 +1076,9 @@ impl Device for FchAcpiMmio {
             0x360..0x362 => "fch_pmio[pm1_evt_blk]".into(),
             0x362..0x364 => "fch_pmio[pm1_cnt_blk]".into(),
             0x364..0x366 => "fch_pmio[pm_tmr_blk]".into(),
+            0x368..0x36a => "fch_pmio[gpe0_blk]".into(),
             0x36a..0x36c => "fch_pmio[smi_cmd]".into(),
+            0x374 => "fch_pmio[acpi_config]".into(),
             0x3c0..0x3c4 => "fch_pmio[s5_reset_status]".into(),
             0x300..0x400 => format!("fch_pmio[{:#x}]", offset - 0x300),
             0xd00..0xe00 => format!("fch_iomux[{}]", offset - 0xd00),
@@ -1136,6 +1150,7 @@ pub struct Phoenix {
     post: PostPort,
     pmio_port: FchPmioPort,
     pm1: Latch<8>,
+    gpe0: Gpe0,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
     sw_smi: Rc<RefCell<SwSmiState>>,
@@ -1778,6 +1793,7 @@ impl Phoenix {
             post: PostPort::default(),
             pmio_port: FchPmioPort::default(),
             pm1: Latch::default(),
+            gpe0: Gpe0::default(),
             pm_tmr: AcpiPmTimer::new(clock.clone()),
             i2c: (config.soc == AmdSoc::Phoenix).then(|| {
                 std::array::from_fn(|_| {
@@ -2681,6 +2697,9 @@ impl Chipset for Phoenix {
         if (0xfed8_0808..0xfed8_080c).contains(&addr) {
             return Some(Hit::new(&mut self.pm_tmr, addr - 0xfed8_0808, "fch_pm_tmr"));
         }
+        if (0xfed8_0814..0xfed8_081c).contains(&addr) {
+            return Some(Hit::new(&mut self.gpe0, addr - 0xfed8_0814, "gpe0"));
+        }
         // FCH SMBus host controller at 0xfed8_0a00..0xfed8_0a20
         if (AmdSmbus::MMIO_BASE..AmdSmbus::MMIO_BASE + AmdSmbus::LEN).contains(&addr) {
             return Some(Hit::new(
@@ -2876,6 +2895,15 @@ impl Chipset for Phoenix {
                 let pm1_base = self.fch_mmio.read(0x360, Width::B2) as u16;
                 if pm1_base != 0 && (pm1_base..pm1_base.saturating_add(8)).contains(&port) {
                     return Some(Hit::new(&mut self.pm1, u64::from(port - pm1_base), "pm1"));
+                }
+                let gpe_base = self.fch_mmio.read(0x368, Width::B2) as u16;
+                if gpe_base != 0
+                    && let Some(off) = port.checked_sub(gpe_base).filter(|&off| off < 8)
+                {
+                    let config = self.fch_mmio.read(0x374, Width::B1) as u8;
+                    if AcpiConfig::DECODE_STD.is_set(config) {
+                        return Some(Hit::new(&mut self.gpe0, u64::from(off), "gpe0"));
+                    }
                 }
                 if let Some((dev, off, name)) = self.io.lookup(u64::from(port)) {
                     // Client board peripherals are downstream of eSPI. A
@@ -3472,6 +3500,29 @@ mod tests {
             Box::new(std::io::sink()),
             config,
         )
+    }
+
+    #[test]
+    fn gpe0_follows_pmio_decode_and_shares_status_with_mmio() {
+        let mut phx = test_phoenix();
+        phx.fch_mmio.write(0x368, Width::B2, 0x420);
+        assert!(phx.port(0x420, Width::B4).is_none());
+        phx.fch_mmio.write(0x374, Width::B1, 0x17);
+
+        // The EC (GPE 11) and USB wake (GPE 25) arrive together. Clearing
+        // the EC byte must not acknowledge USB or create pending events.
+        phx.gpe0.status.set((1 << 11) | (1 << 25));
+        let hit = phx.port(0x421, Width::B1).unwrap();
+        hit.device.write(hit.offset, Width::B1, 0xff);
+        let hit = phx.memory(0xfed8_0814, Access::default()).unwrap();
+        assert_eq!(hit.device.read(hit.offset, Width::B4), 1 << 25);
+
+        let hit = phx.memory(0xfed8_0818, Access::default()).unwrap();
+        hit.device.write(hit.offset, Width::B4, 1 << 11);
+        phx.fch_mmio.write(0x368, Width::B2, 0x820);
+        assert!(phx.port(0x425, Width::B1).is_none());
+        let hit = phx.port(0x825, Width::B1).unwrap();
+        assert_eq!(hit.device.read(hit.offset, Width::B1), 0x08);
     }
 
     #[test]
