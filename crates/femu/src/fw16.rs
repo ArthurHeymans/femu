@@ -7,12 +7,14 @@ use std::rc::Rc;
 
 use femu_amd::fabric::CoreCount;
 use femu_amd::phoenix::{
-    Phoenix, PhoenixConfig,
+    GeventSource, Phoenix, PhoenixConfig,
     pcie::{ClockPin, M2Slot},
 };
 use femu_amd::psp_boot;
-use femu_bus::{Clock, Device, Latch, Width};
-use femu_pc::chromeec::{ChromeEcCmdPort, ChromeEcMemmap, ChromeEcPacket, ChromeEcState};
+use femu_bus::{Clock, Device, Width};
+use femu_pc::chromeec::{
+    ChromeEcCmdPort, ChromeEcExtended, ChromeEcMemmap, ChromeEcPacket, ChromeEcState, Lid,
+};
 use femu_pci::Bdf;
 
 /// Lotus package lanes 16..19 and 8..11 map to PHY 24..27 and 16..19.
@@ -43,11 +45,24 @@ impl Bay {
     }
 }
 
+struct LotusEc(Rc<RefCell<ChromeEcState>>);
+
+impl GeventSource for LotusEc {
+    fn tick(&mut self) -> bool {
+        self.0.borrow_mut().tick()
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        self.0.borrow().next_event_ns()
+    }
+}
+
 pub fn chipset(
     flash: Vec<u8>,
     clock: Clock,
     console: Box<dyn Write>,
     cores: CoreCount,
+    lid_events: &[(Lid, String)],
     bay: Bay,
     phoenix_map: femu_amd::apob::PhoenixMap,
 ) -> Result<Phoenix, Box<dyn Error>> {
@@ -61,6 +76,11 @@ pub fn chipset(
         boot.apob_dst.map(|a| format!("{a:#010x}")),
         cores.get(),
     );
+    let ec = Rc::new(RefCell::new(ChromeEcState::new(clock.clone())));
+    let switches = Rc::clone(&ec);
+    let console = crate::runner::on_serial(console, lid_events.iter().cloned(), move |lid| {
+        switches.borrow_mut().set_lid(lid);
+    });
     let mut phoenix = Phoenix::with_config(
         flash,
         boot,
@@ -97,8 +117,7 @@ pub fn chipset(
     //   0xf00..0x1000: Framework extended memmap
     phoenix
         .io
-        .map(0x62, 5, "ec_acpi", femu_pc::ec::AcpiEc::default())?;
-    let ec = Rc::new(RefCell::new(ChromeEcState::default()));
+        .map(0x62, 5, "ec_acpi", femu_pc::ec::AcpiEc::chrome(ec.clone()))?;
     phoenix
         .io
         .map(0x200, 8, "chromeec_cmd", ChromeEcCmdPort(Rc::clone(&ec)))?;
@@ -107,19 +126,24 @@ pub fn chipset(
         .map(0x800, 256, "chromeec_pkt", ChromeEcPacket(Rc::clone(&ec)))?;
     phoenix
         .io
-        .map(0xe00, 256, "chromeec_mem", ChromeEcMemmap(ec))?;
-    let mut ec_ext = Latch::<256>::default();
+        .map(0xe00, 256, "chromeec_mem", ChromeEcMemmap(ec.clone()))?;
     // GPU_CONTROL[7:6] selects bifurcation, bit 3 indicates a GPU.
     let (control, module) = match bay {
         Bay::Empty => (0, 0),
         Bay::DualX4 => (0x40, 0),
         Bay::Gpu | Bay::GpuTimeout => (0x08, 5),
     };
-    ec_ext.write(0x50, Width::B1, control);
-    ec_ext.write(0x57, Width::B1, module);
-    // Framework EC UCSI 2.0 version at memmap 0x112..0x113 (I/O 0xf12..0xf13).
-    ec_ext.write(0x12, Width::B2, 0x0200);
-    phoenix.io.map(0xf00, 256, "chromeec_ext", ec_ext)?;
+    {
+        let ext = &mut ec.borrow_mut().extended;
+        ext.write(0x50, Width::B1, control);
+        ext.write(0x57, Width::B1, module);
+        // Framework EC UCSI 2.0 version at memmap 0x112..0x113 (I/O 0xf12..0xf13).
+        ext.write(0x12, Width::B2, 0x0200);
+    }
+    phoenix
+        .io
+        .map(0xf00, 256, "chromeec_ext", ChromeEcExtended(ec.clone()))?;
+    phoenix.connect_gpio7(LotusEc(ec));
 
     Ok(phoenix)
 }

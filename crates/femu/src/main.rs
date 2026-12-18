@@ -403,6 +403,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             clock.clone(),
                             options.console.writer(),
                             phoenix_cores,
+                            &options.lid_events,
                             options.bay,
                             options.phoenix_map,
                         )?,

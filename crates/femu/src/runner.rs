@@ -41,35 +41,62 @@ impl Console {
     pub fn writer(&self) -> Box<dyn Write> {
         match &self.expected {
             None => Box::new(io::stderr()),
-            Some(text) => Box::new(Matcher {
-                needle: text.as_bytes().to_vec(),
-                seen: self.seen.clone(),
-                tail: VecDeque::new(),
-            }),
+            Some(text) => {
+                let seen = self.seen.clone();
+                on_serial(Box::new(io::stderr()), [((), text.clone())], move |()| {
+                    seen.set(true)
+                })
+            }
         }
     }
 }
-struct Matcher {
-    needle: Vec<u8>,
-    seen: Rc<Cell<bool>>,
+
+/// Match markers in script order. A later action cannot consume earlier
+/// output, even when two actions wait for the same text.
+pub(super) fn on_serial<T: 'static>(
+    inner: Box<dyn Write>,
+    actions: impl IntoIterator<Item = (T, String)>,
+    apply: impl FnMut(T) + 'static,
+) -> Box<dyn Write> {
+    let pending: VecDeque<_> = actions.into_iter().collect();
+    if pending.is_empty() {
+        return inner;
+    }
+    Box::new(Matcher {
+        inner,
+        pending,
+        apply,
+        tail: VecDeque::new(),
+    })
+}
+
+struct Matcher<T, F> {
+    inner: Box<dyn Write>,
+    pending: VecDeque<(T, String)>,
+    apply: F,
     tail: VecDeque<u8>,
 }
-impl Write for Matcher {
+impl<T, F: FnMut(T)> Write for Matcher<T, F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = io::stderr().write(buf)?;
+        let n = self.inner.write(buf)?;
         for &byte in &buf[..n] {
-            if self.tail.len() == self.needle.len() {
+            let Some((_, needle)) = self.pending.front() else {
+                break;
+            };
+            if self.tail.len() == needle.len() {
                 self.tail.pop_front();
             }
             self.tail.push_back(byte);
-            if self.tail == self.needle {
-                self.seen.set(true);
+            if self.tail == needle.as_bytes() {
+                let (action, _) = self.pending.pop_front().unwrap();
+                self.tail.clear();
+                (self.apply)(action);
             }
         }
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
+        self.inner.flush()
     }
 }
 
