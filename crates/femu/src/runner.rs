@@ -32,7 +32,6 @@ pub(super) struct SerialStep {
 pub(super) struct Console {
     expected: Option<String>,
     seen: Rc<Cell<bool>>,
-    scripted: bool,
     steps: Vec<SerialStep>,
     input: Rc<RefCell<VecDeque<u8>>>,
 }
@@ -44,11 +43,9 @@ impl Console {
         if steps.iter().any(|s| s.after.is_empty()) {
             return Err("--serial-send needs nonempty trigger text".into());
         }
-        let scripted = !steps.is_empty();
         Ok(Self {
             expected,
             seen: Rc::default(),
-            scripted,
             steps,
             input: Rc::default(),
         })
@@ -84,7 +81,7 @@ impl Console {
     }
     /// Whether `--serial-send` steps were given.
     pub fn scripted(&self) -> bool {
-        self.scripted
+        !self.steps.is_empty()
     }
     /// The next byte of console input that is due, if any.
     pub fn next_input(&self) -> Option<u8> {

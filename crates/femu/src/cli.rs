@@ -1376,4 +1376,25 @@ mod tests {
         );
         assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
     }
+
+    #[test]
+    fn serial_send_unescapes_and_validates_board() {
+        let step = parse_serial_send(r"cairn#=help\r\x03\\").unwrap();
+        assert_eq!(step.after, b"cairn#");
+        assert_eq!(step.send, b"help\r\x03\\");
+        let eq = parse_serial_send("a=b=c").unwrap();
+        assert_eq!(eq.after, b"a");
+        assert_eq!(eq.send, b"b=c");
+        let raw = parse_serial_send(r"\xff=ok").unwrap();
+        assert_eq!(raw.after, [0xff]);
+        assert_eq!(raw.send, b"ok");
+        assert!(parse_serial_send("no-equals").is_err());
+        assert!(parse_serial_send(r"a=\q").is_err());
+        assert!(parse_serial_send(r"a=\x4").is_err());
+        parse_ok(&["--machine", "ast2500", "--serial-send", "#=x", "f.bin"]);
+        assert!(
+            parse_err(&["--machine", "x60", "--serial-send", "#=x", "f.bin"])
+                .contains("--serial-send")
+        );
+    }
 }
