@@ -98,7 +98,7 @@ impl Tlb {
         }
 
         let is_write = kind == AccessKind::Write;
-        let (pfn, perms, domain, is_page) = walk(cp15, env, mva, is_write)?;
+        let (pfn, perms, domain, is_page, cacheable) = walk(cp15, env, mva, is_write)?;
         let dom_ctrl = (cp15.dacr >> (domain * 2)) & 0x3;
         if dom_ctrl != 3 && !check_perms(perms, kind, privileged) {
             let status = if is_page {
@@ -111,12 +111,14 @@ impl Tlb {
                 far: mva,
             });
         }
-        self.entries[idx] = TlbEntry {
-            vpn,
-            pfn,
-            perms,
-            domain: domain as u8,
-        };
+        if cacheable {
+            self.entries[idx] = TlbEntry {
+                vpn,
+                pfn,
+                perms,
+                domain: domain as u8,
+            };
+        }
         Ok(pfn | (mva & 0xfff))
     }
 }
@@ -170,24 +172,32 @@ fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
     p
 }
 
-/// Walks the ARMv6 1st/2nd-level short-descriptor tables and returns `(pfn, perms, domain, is_page)`.
+/// Walks the ARMv6 1st/2nd-level short-descriptor tables and returns
+/// `(pfn, perms, domain, is_page, cacheable)`.
+///
+/// Small-page entries under `XP=0` with differing 1 KiB subpage AP fields
+/// are marked uncacheable because the TLB stores one permission byte per
+/// 4 KiB page. Large pages (16 KiB subpages) and uniform small pages are
+/// always cached.
 fn walk(
     cp15: &Cp15,
     env: &mut impl Env,
     mva: u32,
     write: bool,
-) -> Result<(u32, u8, u32, bool), MmuFault> {
+) -> Result<(u32, u8, u32, bool, bool), MmuFault> {
     let n = cp15.ttbcr & 0x7;
     let use_ttbr0 = n == 0 || (mva >> (32 - n)) == 0;
     let l1_base = if use_ttbr0 {
-        cp15.ttbr0 & (0xffff_c000u32 << n)
+        cp15.ttbr0 & (0xffff_ffffu32 << (14 - n))
     } else {
         cp15.ttbr1 & 0xffff_c000
     };
     let l1_index = (mva >> 20) & 0xfff;
     let l1_addr = l1_base | (l1_index << 2);
     let l1 = env.read_phys(l1_addr, Width::B4);
-    let domain = (l1 >> 5) & 0xf;
+    let is_super = (l1 & 0x3) == 0x2 && (l1 & (1 << 18)) != 0;
+    // On ARMv6 supersections, bits [8:5] carry extended PA bits; domain is 0.
+    let domain = if is_super { 0 } else { (l1 >> 5) & 0xf };
     let dom_ctrl = (cp15.dacr >> (domain * 2)) & 0x3;
 
     match l1 & 0x3 {
@@ -199,7 +209,6 @@ fn walk(
                     far: mva,
                 });
             }
-            let is_super = (l1 & (1 << 18)) != 0;
             let pa = if is_super {
                 (l1 & 0xff00_0000) | (mva & 0x00ff_ffff)
             } else {
@@ -209,7 +218,7 @@ fn walk(
             let apx = if cp15.xp_enabled() { (l1 >> 15) & 1 } else { 0 };
             let xn = cp15.xp_enabled() && (l1 & (1 << 4) != 0);
             let perms = ap_to_perms(ap, apx, xn);
-            Ok((pa & !0xfff, perms, domain, false))
+            Ok((pa & !0xfff, perms, domain, false, true))
         }
         // Coarse page table
         0x1 => {
@@ -223,6 +232,7 @@ fn walk(
             let l2_index = (mva >> 12) & 0xff;
             let l2_addr = l2_base | (l2_index << 2);
             let l2 = env.read_phys(l2_addr, Width::B4);
+            let xp = cp15.xp_enabled();
             match l2 & 0x3 {
                 // Fault
                 0x0 => Err(MmuFault {
@@ -232,7 +242,7 @@ fn walk(
                 // Large page (64 KiB)
                 0x1 => {
                     let pa = (l2 & 0xffff_0000) | (mva & 0xffff);
-                    let perms = if cp15.xp_enabled() {
+                    let perms = if xp {
                         let ap = (l2 >> 4) & 0x3;
                         let apx = (l2 >> 9) & 1;
                         let xn = l2 & (1 << 15) != 0;
@@ -242,22 +252,24 @@ fn walk(
                         let ap = (l2 >> (4 + sub * 2)) & 0x3;
                         ap_to_perms(ap, 0, false)
                     };
-                    Ok((pa & !0xfff, perms, domain, true))
+                    Ok((pa & !0xfff, perms, domain, true, true))
                 }
                 // Small page (4 KiB): 0x2 or 0x3 (XN bit in bit 0 when XP=1)
                 0x2 | 0x3 => {
                     let pa = (l2 & 0xffff_f000) | (mva & 0xfff);
-                    let perms = if cp15.xp_enabled() {
+                    let (perms, cacheable) = if xp {
                         let ap = (l2 >> 4) & 0x3;
                         let apx = (l2 >> 9) & 1;
                         let xn = l2 & 1 != 0;
-                        ap_to_perms(ap, apx, xn)
+                        (ap_to_perms(ap, apx, xn), true)
                     } else {
+                        let aps = (l2 >> 4) & 0xff;
+                        let uniform = aps == (aps & 3) * 0x55;
                         let sub = (mva >> 10) & 0x3;
-                        let ap = (l2 >> (4 + sub * 2)) & 0x3;
-                        ap_to_perms(ap, 0, false)
+                        let ap = (aps >> (sub * 2)) & 0x3;
+                        (ap_to_perms(ap, 0, false), uniform)
                     };
-                    Ok((pa & !0xfff, perms, domain, true))
+                    Ok((pa & !0xfff, perms, domain, true, cacheable))
                 }
                 _ => unreachable!(),
             }

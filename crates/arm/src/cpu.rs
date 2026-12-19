@@ -452,7 +452,8 @@ impl Cpu {
     }
 
     pub fn prefetch_abort(&mut self, fault: MmuFault) {
-        self.cp15.ifsr = fault.fsr;
+        // Domain field [7:4] is SBZ/UNK on ARMv6 IFSR.
+        self.cp15.ifsr = fault.fsr & !0xf0;
         self.cp15.ifar = fault.far;
         self.take_exception(Exception::PrefetchAbort);
     }

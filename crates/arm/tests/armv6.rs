@@ -219,3 +219,70 @@ fn armv6_mmu_section_translation_and_fault() {
     );
     assert_eq!(cpu.cp15.dfsr & 0x0f, 0x05, "section translation fault");
 }
+
+#[test]
+fn armv6_mmu_ttbcr_subpage_supersection_and_ifsr() {
+    let code = assemble(
+        "armv6-none-eabi",
+        r#"
+        ldr r1, [r0]
+        ldr r2, [r3]
+        ldr r4, [r5]
+        "#,
+    );
+    let mut mem = FlatMem::new(0x20_0000);
+    mem.load(0, &code);
+    mem.write_u32(0x0010_0000, 0x1122_3344);
+    mem.write_u32(0x0010_0400, 0x5566_7788);
+
+    // TTBCR.N = 1 -> TTBR0 base is 8 KiB-aligned (0x0001_2000).
+    let l1_base = 0x0001_2000;
+    let l2_base = 0x0002_0000;
+    // VA 0x0000_0000 -> identity section (domain 0, AP=0b11).
+    mem.write_u32(l1_base, (3 << 10) | 0x2);
+    // VA 0x0010_0000 -> coarse page table at l2_base (domain 0).
+    mem.write_u32(l1_base + 4, l2_base | 0x1);
+    // Small page (XP=0): subpage 0 AP=0b11 (RW), subpage 1 AP=0b00 (no access).
+    mem.write_u32(l2_base, 0x0010_0000 | (0b11 << 4) | 0x2);
+    // Supersection at VA 0x0100_0000 with bits [8:5] = 0b1010 (domain 10, unconfigured in DACR);
+    // on ARMv6 supersections domain is implicitly 0 so this must succeed.
+    mem.write_u32(
+        l1_base + 0x10 * 4,
+        (1 << 18) | (3 << 10) | (0b1010 << 5) | 0x2,
+    );
+    // Section at VA 0x0200_0000 in domain 10 (no-access in DACR) for IFSR domain-bit check.
+    mem.write_u32(l1_base + 0x20 * 4, (3 << 10) | (10 << 5) | 0x2);
+
+    let mut cpu = Cpu::reset();
+    cpu.cp15.ttbr0 = l1_base;
+    cpu.cp15.ttbcr = 1;
+    cpu.cp15.dacr = 0x1; // only domain 0 = Client; all other domains fault
+    cpu.cp15.sctlr |= SCTLR_M; // XP = 0
+    cpu.r[0] = 0x0010_0000; // subpage 0 (allowed)
+    cpu.r[3] = 0x0010_0400; // subpage 1 (permission fault; must not alias subpage 0 in TLB)
+    cpu.r[5] = 0x0100_0000; // supersection (domain implicitly 0)
+
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[1], 0x1122_3344);
+
+    // Subpage 1 must take a permission fault (not hit subpage 0 in TLB).
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x0000_0010);
+    assert_eq!(cpu.cp15.dfsr & 0x0f, 0x0f, "page permission fault");
+
+    // Supersection read must not domain-fault on bits [8:5].
+    const CPSR_F: u32 = 1 << 6;
+    const CPSR_I: u32 = 1 << 7;
+    cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_I | CPSR_F);
+    cpu.r[15] = 8;
+    cpu.step(&mut mem).unwrap();
+    assert_ne!(cpu.r[15], 0x0000_0010, "supersection must use domain 0");
+
+    // Fetch from a domain-10 section raises a section domain fault (0x09)
+    // and IFSR domain bits [7:4] must remain zero.
+    cpu.r[15] = 0x0200_0000;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x0000_000c);
+    assert_eq!(cpu.cp15.ifsr & 0x0f, 0x09, "section domain fault");
+    assert_eq!(cpu.cp15.ifsr & 0xf0, 0, "IFSR domain bits must be zero");
+}
