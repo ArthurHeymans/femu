@@ -583,6 +583,11 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // STREXD (ARMv6K)
             0x1a => {
+                // Pair register must be even and < 14 (r14 pairs with PC, r15 overflows r[16]).
+                if rm & 1 != 0 || rm >= 14 {
+                    cpu.take_exception(Exception::Undef);
+                    return Ok(());
+                }
                 if cpu.exclusive_monitor_ok(env, addr) {
                     if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false) {
                         cpu.data_abort(f);
@@ -603,6 +608,10 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // LDREXD (ARMv6K)
             0x1b => {
+                if rd & 1 != 0 || rd >= 14 {
+                    cpu.take_exception(Exception::Undef);
+                    return Ok(());
+                }
                 let lo = match cpu.read_mem(env, addr, Width::B4, false) {
                     Ok(v) => v,
                     Err(f) => {
@@ -805,6 +814,10 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
         }
         // LDRD
         (false, 2) => {
+            if rd_idx & 1 != 0 || rd_idx >= 14 {
+                cpu.take_exception(Exception::Undef);
+                return Ok(());
+            }
             let lo = match cpu.read_mem(env, addr, Width::B4, false) {
                 Ok(v) => v,
                 Err(f) => {
@@ -827,6 +840,10 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
         }
         // STRD
         (false, 3) => {
+            if rd_idx & 1 != 0 || rd_idx >= 14 {
+                cpu.take_exception(Exception::Undef);
+                return Ok(());
+            }
             if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rd_idx), false) {
                 cpu.data_abort(f);
                 return Ok(());
