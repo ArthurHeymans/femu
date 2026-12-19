@@ -1,6 +1,9 @@
-//! Shared Ethernet / IPv4 framing, checksum, and CRC-32 helpers.
+//! Shared Ethernet / IPv4 / UDP wire headers (via `zerocopy`) and checksum helpers.
 
-pub const ETH_HEADER: usize = 14;
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::network_endian::U16,
+};
+
 pub const MIN_FRAME: usize = 60;
 
 pub const ETH_TYPE_IPV4: u16 = 0x0800;
@@ -12,56 +15,82 @@ pub const IP_PROTO_ICMP: u8 = 1;
 pub const IP_PROTO_TCP: u8 = 6;
 pub const IP_PROTO_UDP: u8 = 17;
 
-pub fn be16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
+/// IEEE 802.3 Ethernet header (without optional 802.1Q tag or FCS).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct EthHdr {
+    pub dst: [u8; 6],
+    pub src: [u8; 6],
+    pub ethertype: U16,
 }
 
-pub fn be32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+/// IEEE 802.1Q VLAN tag following an `ETH_TYPE_VLAN` ethertype.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct VlanTag {
+    pub tci: U16,
+    pub ethertype: U16,
 }
 
-const fn make_crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xedb8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
+/// RFC 791 IPv4 header (fixed 20 bytes without options).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct Ipv4Hdr {
+    pub ver_ihl: u8,
+    pub dscp_ecn: u8,
+    pub total_len: U16,
+    pub id: U16,
+    pub flags_frag: U16,
+    pub ttl: u8,
+    pub proto: u8,
+    pub checksum: U16,
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+}
+
+impl Ipv4Hdr {
+    pub const fn version(self) -> u8 {
+        self.ver_ihl >> 4
     }
-    t
+
+    pub const fn ihl_bytes(self) -> usize {
+        (self.ver_ihl & 0x0f) as usize * 4
+    }
+
+    pub fn fragmented(self) -> bool {
+        self.flags_frag.get() & 0x3fff != 0
+    }
 }
 
-static CRC_TABLE: [u32; 256] = make_crc_table();
-
-/// IEEE 802.3 CRC-32 (frame check sequence).
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in data {
-        c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
-    }
-    !c
+/// RFC 768 UDP header.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct UdpHdr {
+    pub src_port: U16,
+    pub dst_port: U16,
+    pub len: U16,
+    pub checksum: U16,
 }
 
 /// Accumulates big-endian 16-bit words into a one's-complement sum, including
 /// a trailing odd byte as the high byte of the final word (RFC 1071).
-pub fn ones_sum(data: &[u8], mut sum: u32) -> u32 {
+pub fn ones_sum(data: &[u8], sum: u32) -> u32 {
     let (pairs, rest) = data.as_chunks::<2>();
-    for c in pairs {
-        sum += u32::from(u16::from_be_bytes(*c));
+    let sum = pairs
+        .iter()
+        .fold(sum, |acc, c| acc + u32::from(u16::from_be_bytes(*c)));
+    match rest {
+        [last] => sum + (u32::from(*last) << 8),
+        _ => sum,
     }
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
-    }
-    sum
 }
 
 /// Folds carries of a one's-complement sum into 16 bits.
@@ -80,37 +109,39 @@ pub fn ipv4_checksum(data: &[u8]) -> u16 {
 /// Parsed offsets of an IPv4 packet inside an Ethernet frame (with optional 802.1Q tag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ipv4Layout {
+    pub header: Ipv4Hdr,
     pub ip_start: usize,
     pub ihl: usize,
     pub end: usize,
-    pub proto: u8,
-    pub fragmented: bool,
 }
 
 pub fn ipv4_layout(frame: &[u8]) -> Option<Ipv4Layout> {
-    let mut ip_start = ETH_HEADER;
-    if frame.len() >= ETH_HEADER + 4 && be16(frame, 12) == ETH_TYPE_VLAN {
-        ip_start = ETH_HEADER + 4;
+    let (eth, mut rest) = EthHdr::ref_from_prefix(frame).ok()?;
+    let mut ethertype = eth.ethertype.get();
+    let mut ip_start = size_of::<EthHdr>();
+    if ethertype == ETH_TYPE_VLAN {
+        let (vlan, after_vlan) = VlanTag::ref_from_prefix(rest).ok()?;
+        ethertype = vlan.ethertype.get();
+        ip_start += size_of::<VlanTag>();
+        rest = after_vlan;
     }
-    if frame.len() < ip_start + 20 || be16(frame, ip_start - 2) != ETH_TYPE_IPV4 {
+    if ethertype != ETH_TYPE_IPV4 {
         return None;
     }
-    let ihl = usize::from(frame[ip_start] & 0x0f) * 4;
-    if frame[ip_start] >> 4 != 4 || ihl < 20 || frame.len() < ip_start + ihl {
+    let (header, _) = Ipv4Hdr::read_from_prefix(rest).ok()?;
+    let ihl = header.ihl_bytes();
+    if header.version() != 4 || ihl < size_of::<Ipv4Hdr>() || rest.len() < ihl {
         return None;
     }
-    let total = usize::from(be16(frame, ip_start + 2));
-    let end = (ip_start + total).min(frame.len());
+    let end = (ip_start + usize::from(header.total_len.get())).min(frame.len());
     if end < ip_start + ihl {
         return None;
     }
-    let fragmented = be16(frame, ip_start + 6) & 0x3fff != 0;
     Some(Ipv4Layout {
+        header,
         ip_start,
         ihl,
         end,
-        proto: frame[ip_start + 9],
-        fragmented,
     })
 }
 
@@ -124,41 +155,37 @@ pub fn build_eth_ipv4(
     proto: u8,
     payload: &[u8],
 ) -> Vec<u8> {
-    let ip_len = (20 + payload.len()) as u16;
-    let mut frame = Vec::with_capacity((ETH_HEADER + ip_len as usize).max(MIN_FRAME));
-    frame.extend_from_slice(&dst_mac);
-    frame.extend_from_slice(&src_mac);
-    frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+    let eth = EthHdr {
+        dst: dst_mac,
+        src: src_mac,
+        ethertype: U16::new(ETH_TYPE_IPV4),
+    };
+    let mut ip = Ipv4Hdr {
+        ver_ihl: 0x45,
+        dscp_ecn: 0,
+        total_len: U16::new((size_of::<Ipv4Hdr>() + payload.len()) as u16),
+        id: U16::new(ip_id),
+        flags_frag: U16::new(0x4000), // DF
+        ttl: 64,
+        proto,
+        checksum: U16::new(0),
+        src: src_ip,
+        dst: dst_ip,
+    };
+    ip.checksum = U16::new(ipv4_checksum(ip.as_bytes()));
 
-    let ip_start = frame.len();
-    frame.push(0x45); // version 4, IHL 5
-    frame.push(0x00); // DSCP/ECN
-    frame.extend_from_slice(&ip_len.to_be_bytes());
-    frame.extend_from_slice(&ip_id.to_be_bytes());
-    frame.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
-    frame.push(64); // TTL
-    frame.push(proto);
-    frame.extend_from_slice(&0u16.to_be_bytes());
-    frame.extend_from_slice(&src_ip);
-    frame.extend_from_slice(&dst_ip);
-    let csum = ipv4_checksum(&frame[ip_start..ip_start + 20]);
-    frame[ip_start + 10..ip_start + 12].copy_from_slice(&csum.to_be_bytes());
-
+    let len = (size_of::<EthHdr>() + size_of::<Ipv4Hdr>() + payload.len()).max(MIN_FRAME);
+    let mut frame = Vec::with_capacity(len);
+    frame.extend_from_slice(eth.as_bytes());
+    frame.extend_from_slice(ip.as_bytes());
     frame.extend_from_slice(payload);
-    if frame.len() < MIN_FRAME {
-        frame.resize(MIN_FRAME, 0);
-    }
+    frame.resize(len, 0);
     frame
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn crc32_matches_ieee_check_value() {
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-    }
 
     #[test]
     fn ipv4_checksum_handles_odd_trailing_byte() {

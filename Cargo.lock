@@ -187,6 +187,7 @@ dependencies = [
  "femu-bus",
  "femu-pci",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]

@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 
-use crate::frame::{ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP, build_eth_ipv4};
+use zerocopy::{IntoBytes, byteorder::network_endian::U16};
+
+use crate::frame::{ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP, UdpHdr, build_eth_ipv4};
 use crate::wire::WireBackend;
 
 const DHCP_SERVER_PORT: u16 = 67;
@@ -88,13 +90,14 @@ impl PxeWire {
         dst_port: u16,
         udp_payload: &[u8],
     ) {
-        let udp_len = (8 + udp_payload.len()) as u16;
-        let mut udp = Vec::with_capacity(udp_len as usize);
-        // UDP header (checksum 0 = optional in IPv4)
-        udp.extend_from_slice(&src_port.to_be_bytes());
-        udp.extend_from_slice(&dst_port.to_be_bytes());
-        udp.extend_from_slice(&udp_len.to_be_bytes());
-        udp.extend_from_slice(&0u16.to_be_bytes());
+        let udp_hdr = UdpHdr {
+            src_port: U16::new(src_port),
+            dst_port: U16::new(dst_port),
+            len: U16::new((size_of::<UdpHdr>() + udp_payload.len()) as u16),
+            checksum: U16::new(0), // optional in IPv4
+        };
+        let mut udp = Vec::with_capacity(size_of::<UdpHdr>() + udp_payload.len());
+        udp.extend_from_slice(udp_hdr.as_bytes());
         udp.extend_from_slice(udp_payload);
         let ip_id = self.next_ip_id();
         let frame = build_eth_ipv4(
