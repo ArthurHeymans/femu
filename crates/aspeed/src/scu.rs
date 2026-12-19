@@ -9,6 +9,8 @@ const SCU_KEY: u32 = 0x1688_a8a8;
 const SDMC_KEY: u32 = 0xfc60_0309;
 /// AHBC unlock magic key (`AHBC00`).
 const AHBC_KEY: u32 = 0xaeed_1a03;
+/// `SCU74` bit 0: RNG disable control (AST2500 v1.6 p.372; 0 = enable, 1 = disable).
+const SCU74_RNG_DISABLE: u32 = 1 << 0;
 
 /// ASPEED AST2500 System Control Unit (`0x1e6e_2000`, 0x200 bytes).
 pub struct Scu {
@@ -41,6 +43,11 @@ impl Device for Scu {
             return u64::from(u32::from(self.unlocked));
         }
         if off == 0x78 {
+            // AST2500 v1.6 p.372 leaves disabled SCU78 readback unspecified; return 0
+            // so firmware health checks see a stalled generator.
+            if self.regs[0x74 / 4] & SCU74_RNG_DISABLE != 0 {
+                return 0;
+            }
             // Hardware RNG data register
             self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             return u64::from(self.rng);
@@ -84,6 +91,7 @@ impl Device for Scu {
             0x3c => "sys_reset_status",
             0x48 => "mac_clk_delay",
             0x70 => "hwstrap",
+            0x74 => "rng_ctrl",
             0x78 => "rng_data",
             0x7c => "silicon_rev",
             0x80..=0x94 => "pinctrl_80",
@@ -104,6 +112,7 @@ impl Device for Scu {
         self.set_raw(0x24, 0x9300_0400); // h_pll (792 MHz)
         self.set_raw(0x3c, 0x0000_0001); // power-on reset flag
         self.set_raw(0x70, 0xf100_d28a); // MJ11 HWSTRAP
+        self.set_raw(0x74, 0x0000_000e); // RNG enabled, mode 7
         self.set_raw(0x7c, 0x0403_0303); // AST2500 A2 silicon rev
     }
 }
