@@ -16,6 +16,10 @@ use std::collections::VecDeque;
 
 use femu_bus::{Clock, Device, Line, Width};
 use femu_net::WireBackend;
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    byteorder::{big_endian::U16 as BeU16, little_endian::U32 as LeU32},
+};
 
 use crate::rtl8211e::Rtl8211e;
 
@@ -176,7 +180,84 @@ impl<'a> DmaMem<'a> {
             sram,
         }
     }
+}
 
+/// Hardware TX/RX ring descriptor (first four 32-bit LE words).
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct RingDesc {
+    d0: LeU32,
+    d1: LeU32,
+    d2: LeU32,
+    d3: LeU32,
+}
+
+const _: () = assert!(size_of::<RingDesc>() == 16);
+
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct EthHdr {
+    dst: [u8; 6],
+    src: [u8; 6],
+    ethertype: BeU16,
+}
+
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct VlanTag {
+    tpid: BeU16,
+    tci: BeU16,
+}
+
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct VlanTail {
+    _tci: BeU16,
+    ethertype: BeU16,
+}
+
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct Ipv4Hdr {
+    ver_ihl: u8,
+    dscp_ecn: u8,
+    total_len: BeU16,
+    id: BeU16,
+    flags_frag: BeU16,
+    ttl: u8,
+    proto: u8,
+    checksum: BeU16,
+    src: [u8; 4],
+    dst: [u8; 4],
+}
+
+#[derive(Clone, Copy)]
+enum Dir {
+    Tx,
+    Rx,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TxRing {
+    High,
+    Normal,
+}
+
+#[derive(Default, Clone, Copy)]
+struct TxFirst {
+    d0: u32,
+    d1: u32,
+}
+
+struct Ipv4Layout {
+    ip: usize,
+    ihl: usize,
+    end: usize,
+    proto: u8,
+    fragmented: bool,
+}
+
+impl DmaMem<'_> {
     fn region(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
         let in_range = |base: u32, mem: &[u8]| {
             addr.checked_sub(base)
@@ -194,17 +275,22 @@ impl<'a> DmaMem<'a> {
 
     fn read_u32(&mut self, addr: u32) -> Option<u32> {
         let b = self.region(addr, 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Some(LeU32::read_from_bytes(b).ok()?.get())
     }
 
     fn write_u32(&mut self, addr: u32, value: u32) -> bool {
         match self.region(addr, 4) {
             Some(b) => {
-                b.copy_from_slice(&value.to_le_bytes());
+                b.copy_from_slice(LeU32::new(value).as_bytes());
                 true
             }
             None => false,
         }
+    }
+
+    fn read_desc(&mut self, addr: u32) -> Option<RingDesc> {
+        let b = self.region(addr, size_of::<RingDesc>())?;
+        RingDesc::read_from_bytes(b).ok()
     }
 }
 
@@ -253,12 +339,12 @@ pub struct Ftgmac100 {
     fifo: VecDeque<RxFrame>,
     fifo_bytes: usize,
     tx_frame: Vec<u8>,
-    tx_first: (u32, u32),
+    tx_first: TxFirst,
     tx_mit: Mitigation,
     rx_mit: Mitigation,
     next_wire_poll: u64,
-    next_tx_poll: u64,
-    next_rx_poll: u64,
+    next_tx_poll: Option<u64>,
+    next_rx_poll: Option<u64>,
 }
 
 impl Ftgmac100 {
@@ -282,12 +368,12 @@ impl Ftgmac100 {
             fifo: VecDeque::new(),
             fifo_bytes: 0,
             tx_frame: Vec::new(),
-            tx_first: (0, 0),
+            tx_first: TxFirst::default(),
             tx_mit: Mitigation::default(),
             rx_mit: Mitigation::default(),
             next_wire_poll: 0,
-            next_tx_poll: u64::MAX,
-            next_rx_poll: u64::MAX,
+            next_tx_poll: None,
+            next_rx_poll: None,
         };
         mac.reset_regs();
         mac
@@ -369,8 +455,8 @@ impl Ftgmac100 {
         self.tx_frame.clear();
         self.tx_mit = Mitigation::default();
         self.rx_mit = Mitigation::default();
-        self.next_tx_poll = u64::MAX;
-        self.next_rx_poll = u64::MAX;
+        self.next_tx_poll = None;
+        self.next_rx_poll = None;
     }
 
     /// `MACCR` software reset: registers return to reset values except the speed mode
@@ -412,7 +498,12 @@ impl Ftgmac100 {
         }
         let mut next = self.tx_mit.deadline.unwrap_or(u64::MAX);
         next = next.min(self.rx_mit.deadline.unwrap_or(u64::MAX));
-        next = next.min(self.next_tx_poll).min(self.next_rx_poll);
+        if let Some(t) = self.next_tx_poll {
+            next = next.min(t);
+        }
+        if let Some(t) = self.next_rx_poll {
+            next = next.min(t);
+        }
         if self.wire.is_some() && self.maccr() & MACCR_RXMAC_EN != 0 {
             next = next.min(self.next_wire_poll);
         }
@@ -429,14 +520,14 @@ impl Ftgmac100 {
             self.next_wire_poll = now + WIRE_POLL_NS;
             self.poll_wire();
         }
-        if now >= self.next_tx_poll {
+        if self.next_tx_poll.is_some_and(|t| now >= t) {
             self.tx_demand |= self.maccr() & MACCR_TXDMA_EN != 0;
-            self.schedule_tx_poll(now);
+            self.schedule_poll(Dir::Tx, now);
         }
-        if now >= self.next_rx_poll {
+        if self.next_rx_poll.is_some_and(|t| now >= t) {
             self.rx_try = true;
             self.rx_stalled = false;
-            self.schedule_rx_poll(now);
+            self.schedule_poll(Dir::Rx, now);
         }
         if self.tx_demand || self.htx_demand {
             self.run_tx(mem);
@@ -459,26 +550,15 @@ impl Ftgmac100 {
         self.update_irq();
     }
 
-    fn schedule_tx_poll(&mut self, now: u64) {
+    fn schedule_poll(&mut self, dir: Dir, now: u64) {
         let aptc = self.regs[APTC / 4];
-        let cnt = u64::from((aptc >> 8) & 0xf);
-        let unit = if aptc & (1 << 12) != 0 { 4096 } else { 256 };
-        self.next_tx_poll = if cnt == 0 {
-            u64::MAX
-        } else {
-            now + cycles_to_ns(cnt * unit)
+        let (cnt_shift, sel_bit, slot) = match dir {
+            Dir::Tx => (8, 1 << 12, &mut self.next_tx_poll),
+            Dir::Rx => (0, 1 << 4, &mut self.next_rx_poll),
         };
-    }
-
-    fn schedule_rx_poll(&mut self, now: u64) {
-        let aptc = self.regs[APTC / 4];
-        let cnt = u64::from(aptc & 0xf);
-        let unit = if aptc & (1 << 4) != 0 { 4096 } else { 256 };
-        self.next_rx_poll = if cnt == 0 {
-            u64::MAX
-        } else {
-            now + cycles_to_ns(cnt * unit)
-        };
+        let cnt = u64::from((aptc >> cnt_shift) & 0xf);
+        let unit = if aptc & sel_bit != 0 { 4096 } else { 256 };
+        *slot = (cnt != 0).then(|| now + cycles_to_ns(cnt * unit));
     }
 
     fn poll_wire(&mut self) {
@@ -552,7 +632,8 @@ impl Ftgmac100 {
         let Some((broadcast, multicast)) = self.filter(&frame[..6]) else {
             return;
         };
-        let tagged = frame.len() >= 14 && be16(&frame, 12) == ETH_P_8021Q;
+        let tagged = EthHdr::ref_from_prefix(&frame)
+            .is_ok_and(|(eth, _)| eth.ethertype.get() == ETH_P_8021Q);
         let with_fcs = frame.len() + 4;
         let runt = with_fcs < if tagged { 68 } else { 64 };
         if runt && maccr & MACCR_RX_RUNT == 0 {
@@ -588,11 +669,15 @@ impl Ftgmac100 {
     fn build_rx(&self, f: &RxFrame) -> RxBuilt {
         let mut data = f.data.clone();
         let mut d1 = 0u32;
-        if self.maccr() & MACCR_RM_VLAN != 0 && data.len() >= 18 && be16(&data, 12) == ETH_P_8021Q {
-            d1 |= RXDES1_VLAN_AVA | u32::from(be16(&data, 14));
+        if self.maccr() & MACCR_RM_VLAN != 0
+            && data.len() >= 18
+            && let Ok((tag, _)) = VlanTag::ref_from_prefix(&data[12..])
+            && tag.tpid.get() == ETH_P_8021Q
+        {
+            d1 |= RXDES1_VLAN_AVA | u32::from(tag.tci.get());
             data.drain(12..16);
         }
-        let ethertype = if data.len() >= 14 { be16(&data, 12) } else { 0 };
+        let ethertype = EthHdr::ref_from_prefix(&data).map_or(0, |(eth, _)| eth.ethertype.get());
         let mut d0 = 0u32;
         if f.broadcast {
             d0 |= RXDES0_BROADCAST;
@@ -648,7 +733,8 @@ impl Ftgmac100 {
             let raw_len = self.fifo[0].data.len();
             let stripped = self.maccr() & MACCR_RM_VLAN != 0
                 && raw_len >= 18
-                && be16(&self.fifo[0].data, 12) == ETH_P_8021Q;
+                && EthHdr::ref_from_prefix(&self.fifo[0].data)
+                    .is_ok_and(|(eth, _)| eth.ethertype.get() == ETH_P_8021Q);
             let on_ring_len = raw_len - if stripped { 4 } else { 0 } + 4;
             let needed = on_ring_len.div_ceil(rbsr);
 
@@ -687,8 +773,9 @@ impl Ftgmac100 {
             let total = built.data.len();
             for (i, chunk) in built.data.chunks(rbsr).enumerate() {
                 let ptr = self.rx_ptr;
-                let d0 = mem.read_u32(ptr).unwrap_or(0);
-                let buf = mem.read_u32(ptr.wrapping_add(12)).unwrap_or(0);
+                let (d0, buf) = mem
+                    .read_desc(ptr)
+                    .map_or((0, 0), |d| (d.d0.get(), d.d3.get()));
                 match mem.region(buf, chunk.len()) {
                     Some(dst) => dst.copy_from_slice(chunk),
                     None => {
@@ -730,25 +817,31 @@ impl Ftgmac100 {
             if f.too_long {
                 r[MACSR / 4] |= MACSR_FTL;
             }
-            self.mitigate(false, true);
+            self.mitigate(Dir::Rx, true);
         }
         self.rx_try = false;
     }
 
     /// ITC interrupt mitigation. `gate` is TXIC for transmit and true for receive.
-    fn mitigate(&mut self, tx: bool, gate: bool) {
+    fn mitigate(&mut self, dir: Dir, gate: bool) {
         let itc = self.regs[ITC / 4];
-        let (sel, thr, cnt, bit) = if tx {
-            (itc >> 15 & 1, itc >> 12 & 7, itc >> 8 & 0xf, INT_XPKT_ETH)
-        } else {
-            (itc >> 7 & 1, itc >> 4 & 7, itc & 0xf, INT_RPKT_BUF)
+        let (sel, thr, cnt, bit, m) = match dir {
+            Dir::Tx => (
+                itc >> 15 & 1,
+                itc >> 12 & 7,
+                itc >> 8 & 0xf,
+                INT_XPKT_ETH,
+                &mut self.tx_mit,
+            ),
+            Dir::Rx => (
+                itc >> 7 & 1,
+                itc >> 4 & 7,
+                itc & 0xf,
+                INT_RPKT_BUF,
+                &mut self.rx_mit,
+            ),
         };
         let now = self.clock.now();
-        let m = if tx {
-            &mut self.tx_mit
-        } else {
-            &mut self.rx_mit
-        };
         m.pkts += 1;
         let fire = if thr != 0 {
             m.pkts >= thr
@@ -773,13 +866,17 @@ impl Ftgmac100 {
         let engines = MACCR_TXDMA_EN | MACCR_TXMAC_EN;
         let mut budget = TX_FRAMES_PER_TICK;
         // High-priority ring goes first so normal traffic cannot starve it.
-        for hp in [true, false] {
-            let demand = if hp { self.htx_demand } else { self.tx_demand };
+        for ring in [TxRing::High, TxRing::Normal] {
+            let hp = ring == TxRing::High;
+            let demand = match ring {
+                TxRing::High => self.htx_demand,
+                TxRing::Normal => self.tx_demand,
+            };
             if !demand {
                 continue;
             }
             if maccr & engines != engines || (hp && maccr & MACCR_HPTXR_EN == 0) {
-                self.set_tx_demand(hp, false);
+                self.set_tx_demand(ring, false);
                 continue;
             }
             let base = self.regs[if hp { HPTXR_BADR } else { NPTXR_BADR } / 4];
@@ -788,29 +885,33 @@ impl Ftgmac100 {
                 if budget == 0 {
                     return;
                 }
-                let ptr = if hp { self.htx_ptr } else { self.tx_ptr };
-                let Some(d0) = mem.read_u32(ptr) else {
+                let ptr = match ring {
+                    TxRing::High => self.htx_ptr,
+                    TxRing::Normal => self.tx_ptr,
+                };
+                let Some(desc) = mem.read_desc(ptr) else {
                     self.raise(INT_AHB_ERR);
-                    self.set_tx_demand(hp, false);
+                    self.set_tx_demand(ring, false);
                     break;
                 };
+                let d0 = desc.d0.get();
                 if d0 & TXDES0_OWN == 0 {
                     self.raise(if hp { INT_NO_HPTXBUF } else { INT_NO_NPTXBUF });
-                    self.set_tx_demand(hp, false);
+                    self.set_tx_demand(ring, false);
                     break;
                 }
-                let d1 = mem.read_u32(ptr.wrapping_add(4)).unwrap_or(0);
-                let buf = mem.read_u32(ptr.wrapping_add(12)).unwrap_or(0);
+                let d1 = desc.d1.get();
+                let buf = desc.d3.get();
                 if d0 & TXDES0_FTS != 0 {
                     self.tx_frame.clear();
-                    self.tx_first = (d0, d1);
+                    self.tx_first = TxFirst { d0, d1 };
                 }
                 let len = (d0 & TXDES0_SIZE) as usize;
                 match mem.region(buf, len) {
                     Some(src) => self.tx_frame.extend_from_slice(src),
                     None => {
                         self.raise(INT_AHB_ERR);
-                        self.set_tx_demand(hp, false);
+                        self.set_tx_demand(ring, false);
                         break;
                     }
                 }
@@ -820,10 +921,9 @@ impl Ftgmac100 {
                 } else {
                     ptr.wrapping_add(stride)
                 };
-                if hp {
-                    self.htx_ptr = next;
-                } else {
-                    self.tx_ptr = next;
+                match ring {
+                    TxRing::High => self.htx_ptr = next,
+                    TxRing::Normal => self.tx_ptr = next,
                 }
                 if d0 & TXDES0_LTS != 0 {
                     self.finish_tx();
@@ -833,21 +933,23 @@ impl Ftgmac100 {
         }
     }
 
-    fn set_tx_demand(&mut self, hp: bool, on: bool) {
-        if hp {
-            self.htx_demand = on;
-        } else {
-            self.tx_demand = on;
+    fn set_tx_demand(&mut self, ring: TxRing, on: bool) {
+        match ring {
+            TxRing::High => self.htx_demand = on,
+            TxRing::Normal => self.tx_demand = on,
         }
     }
 
     fn finish_tx(&mut self) {
-        let (d0, d1) = self.tx_first;
+        let TxFirst { d0, d1 } = self.tx_first;
         let mut frame = std::mem::take(&mut self.tx_frame);
         let maccr = self.maccr();
         if d1 & TXDES1_INS_VLAN != 0 && frame.len() >= 12 {
-            let tag = [0x81, 0x00, (d1 >> 8) as u8, d1 as u8];
-            frame.splice(12..12, tag);
+            let tag = VlanTag {
+                tpid: BeU16::new(ETH_P_8021Q),
+                tci: BeU16::new(d1 as u16),
+            };
+            frame.splice(12..12, tag.as_bytes().iter().copied());
         }
         if d1 & (TXDES1_IPCS | TXDES1_UDPCS | TXDES1_TCPCS) != 0 {
             tx_checksum_offload(
@@ -881,7 +983,7 @@ impl Ftgmac100 {
         if d1 & TXDES1_TX2FIC != 0 {
             self.raise(INT_XPKT_FIFO);
         }
-        self.mitigate(true, d1 & TXDES1_TXIC != 0);
+        self.mitigate(Dir::Tx, d1 & TXDES1_TXIC != 0);
     }
 
     // ---- MDIO ----------------------------------------------------------------------
@@ -1005,8 +1107,8 @@ impl Ftgmac100 {
             ITC => self.regs[ITC / 4] = v & 0xffff,
             APTC => {
                 self.regs[APTC / 4] = v & 0x1f1f;
-                self.schedule_tx_poll(now);
-                self.schedule_rx_poll(now);
+                self.schedule_poll(Dir::Tx, now);
+                self.schedule_poll(Dir::Rx, now);
             }
             DBLAC => self.regs[DBLAC / 4] = v & 0x00ff_ff00,
             // AST2500 v1.6 marks MAC40[31:30] read-only; keep them writable here so
@@ -1059,8 +1161,8 @@ impl Ftgmac100 {
         out.push(u8::from(self.htx_demand));
         out.push(u8::from(self.rx_try));
         out.push(u8::from(self.rx_stalled));
-        out.extend_from_slice(&self.tx_first.0.to_le_bytes());
-        out.extend_from_slice(&self.tx_first.1.to_le_bytes());
+        out.extend_from_slice(&self.tx_first.d0.to_le_bytes());
+        out.extend_from_slice(&self.tx_first.d1.to_le_bytes());
         out.extend_from_slice(&(self.tx_frame.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.tx_frame);
         for m in [&self.tx_mit, &self.rx_mit] {
@@ -1112,7 +1214,10 @@ impl Ftgmac100 {
             *d = &d[4..];
             Ok(v)
         };
-        self.tx_first = (r32(d)?, r32(d)?);
+        self.tx_first = TxFirst {
+            d0: r32(d)?,
+            d1: r32(d)?,
+        };
         let tx_len = r32(d)? as usize;
         if d.len() < tx_len {
             return Err("truncated MAC tx_frame in snapshot".into());
@@ -1151,8 +1256,8 @@ impl Ftgmac100 {
         self.fifo.clear();
         self.fifo_bytes = 0;
         let now = self.clock.now();
-        self.schedule_tx_poll(now);
-        self.schedule_rx_poll(now);
+        self.schedule_poll(Dir::Tx, now);
+        self.schedule_poll(Dir::Rx, now);
         self.sync_phy_link();
         self.last_link = self.link_now();
         self.update_irq();
@@ -1236,10 +1341,6 @@ impl Device for Ftgmac100 {
 
 // ---- helpers ---------------------------------------------------------------------
 
-fn be16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
-}
-
 const fn crc_table() -> [u32; 256] {
     let mut t = [0u32; 256];
     let mut i = 0;
@@ -1296,26 +1397,36 @@ fn fold(mut sum: u32) -> u16 {
     sum as u16
 }
 
-/// Frame offsets of an IPv4 packet: `(ip, ihl, end of IP payload, protocol, fragmented)`.
-fn ipv4_layout(frame: &[u8]) -> Option<(usize, usize, usize, u8, bool)> {
-    let mut l2 = 14;
-    if frame.len() >= 18 && be16(frame, 12) == ETH_P_8021Q {
-        l2 = 18;
+/// Frame offsets of an IPv4 packet inside an Ethernet frame (with optional 802.1Q tag).
+fn ipv4_layout(frame: &[u8]) -> Option<Ipv4Layout> {
+    let (eth, mut rest) = EthHdr::ref_from_prefix(frame).ok()?;
+    let mut ethertype = eth.ethertype.get();
+    let mut ip = size_of::<EthHdr>();
+    if ethertype == ETH_P_8021Q {
+        let (vlan, after_vlan) = VlanTail::read_from_prefix(rest).ok()?;
+        ethertype = vlan.ethertype.get();
+        ip += size_of::<VlanTail>();
+        rest = after_vlan;
     }
-    if frame.len() < l2 + 20 || be16(frame, l2 - 2) != ETH_P_IP {
+    if ethertype != ETH_P_IP {
         return None;
     }
-    let ihl = usize::from(frame[l2] & 0xf) * 4;
-    if frame[l2] >> 4 != 4 || ihl < 20 || frame.len() < l2 + ihl {
+    let (hdr, _) = Ipv4Hdr::read_from_prefix(rest).ok()?;
+    let ihl = usize::from(hdr.ver_ihl & 0xf) * 4;
+    if hdr.ver_ihl >> 4 != 4 || ihl < size_of::<Ipv4Hdr>() || rest.len() < ihl {
         return None;
     }
-    let total = usize::from(be16(frame, l2 + 2));
-    let end = (l2 + total).min(frame.len());
-    if end < l2 + ihl {
+    let end = (ip + usize::from(hdr.total_len.get())).min(frame.len());
+    if end < ip + ihl {
         return None;
     }
-    let fragmented = be16(frame, l2 + 6) & 0x3fff != 0;
-    Some((l2, ihl, end, frame[l2 + 9], fragmented))
+    Some(Ipv4Layout {
+        ip,
+        ihl,
+        end,
+        proto: hdr.proto,
+        fragmented: hdr.flags_frag.get() & 0x3fff != 0,
+    })
 }
 
 fn l4_pseudo_sum(frame: &[u8], ip: usize, proto: u8, l4_len: usize) -> u32 {
@@ -1325,7 +1436,14 @@ fn l4_pseudo_sum(frame: &[u8], ip: usize, proto: u8, l4_len: usize) -> u32 {
 
 /// IP header, TCP and UDP checksums for the frames the descriptor flags.
 fn tx_checksum_offload(frame: &mut [u8], ip_cs: bool, udp_cs: bool, tcp_cs: bool) {
-    let Some((ip, ihl, end, proto, fragmented)) = ipv4_layout(frame) else {
+    let Some(Ipv4Layout {
+        ip,
+        ihl,
+        end,
+        proto,
+        fragmented,
+    }) = ipv4_layout(frame)
+    else {
         return;
     };
     if ip_cs {
@@ -1353,7 +1471,14 @@ fn tx_checksum_offload(frame: &mut [u8], ip_cs: bool, udp_cs: bool, tcp_cs: bool
 
 /// Descriptor bits for a received IPv4 frame: protocol class and checksum failures.
 fn rx_ip_status(frame: &[u8]) -> (u32, u32) {
-    let Some((ip, ihl, end, proto, fragmented)) = ipv4_layout(frame) else {
+    let Some(Ipv4Layout {
+        ip,
+        ihl,
+        end,
+        proto,
+        fragmented,
+    }) = ipv4_layout(frame)
+    else {
         return (0, 0);
     };
     let mut d0 = 0;
@@ -1379,7 +1504,7 @@ fn rx_ip_status(frame: &[u8]) -> (u32, u32) {
         }
         17 if end >= l4 + 8 => {
             d1 = (d1 & !(3 << 20)) | RXDES1_PROT_UDP;
-            if be16(frame, l4 + 6) == 0 {
+            if BeU16::read_from_prefix(&frame[l4 + 6..]).is_ok_and(|(cs, _)| cs.get() == 0) {
                 d0 |= RXDES0_UDP_OPT_CSUM;
             } else if !verify() {
                 d1 |= RXDES1_UDPCS_FAIL;

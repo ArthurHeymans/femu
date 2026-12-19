@@ -127,6 +127,7 @@ dependencies = [
  "femu-pci",
  "femu-spi",
  "miniz_oxide",
+ "zerocopy",
 ]
 
 [[package]]
