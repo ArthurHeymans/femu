@@ -198,13 +198,26 @@ pub struct Wdt {
     pub reset_requested: bool,
 }
 
+/// WDTx1C reset mask at reset (AST2500 v1.6 p.647): every block except the
+/// SDRAM controller, AHB bridges, MCTP, X-DMA, and SPI controller; bit 0 resets the ARM.
+const WDT_RESET_MASK_INIT: u32 = 0x023f_fff3;
+
 impl Wdt {
     pub fn new(clock: femu_bus::Clock) -> Self {
-        Self {
+        let mut wdt = Self {
             clock,
             regs: [0; 0x20],
             last_ns: [0; 3],
             reset_requested: false,
+        };
+        wdt.reset_registers();
+        wdt
+    }
+
+    fn reset_registers(&mut self) {
+        self.regs.fill(0);
+        for ch in 0..3 {
+            self.regs[ch * 8 + 7] = WDT_RESET_MASK_INIT;
         }
     }
 
@@ -296,7 +309,7 @@ impl Device for Wdt {
     }
 
     fn reset(&mut self) {
-        self.regs.fill(0);
+        self.reset_registers();
         self.reset_requested = false;
     }
 }
@@ -348,5 +361,24 @@ impl Device for Ahbc {
     fn reset(&mut self) {
         self.unlocked = false;
         self.regs.fill(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wdt_soc_reset_uses_default_reset_mask() {
+        let clock = femu_bus::Clock::new();
+        let mut wdt = Wdt::new(clock.clone());
+        wdt.write(0x04, Width::B4, 1000);
+        wdt.write(0x08, Width::B4, 0x4755);
+        wdt.write(0x0c, Width::B4, 1 << 0 | 1 << 1 | 1 << 4);
+        clock.advance(2_000_000);
+        wdt.tick();
+        assert!(wdt.reset_requested);
+        Device::reset(&mut wdt);
+        assert_eq!(wdt.read(0x1c, Width::B4), u64::from(WDT_RESET_MASK_INIT));
     }
 }
