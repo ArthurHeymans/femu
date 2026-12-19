@@ -13,6 +13,7 @@ const MAGIC_V2: &[u8; 8] = b"FEMUBMC2";
 const MAGIC_V3: &[u8; 8] = b"FEMUBMC3";
 const MAGIC_V4: &[u8; 8] = b"FEMUBMC4";
 const MAGIC_V5: &[u8; 8] = b"FEMUBMC5";
+const MAGIC_V6: &[u8; 8] = b"FEMUBMC6";
 const PAGE: usize = 4096;
 
 fn w32(out: &mut Vec<u8>, v: u32) {
@@ -154,9 +155,12 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     soc.mac1.save_state(&mut raw);
     soc.mac2.save_state(&mut raw);
 
+    // V6: extended FMC registers (seg12, write filters, lock, flag status).
+    soc.fmc.save_ext_regs(&mut raw);
+
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-    let mut file_bytes = Vec::with_capacity(MAGIC_V5.len() + compressed.len());
-    file_bytes.extend_from_slice(MAGIC_V5);
+    let mut file_bytes = Vec::with_capacity(MAGIC_V6.len() + compressed.len());
+    file_bytes.extend_from_slice(MAGIC_V6);
     file_bytes.extend_from_slice(&compressed);
     fs::write(path, file_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -164,10 +168,11 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
 /// Restores a previously saved ARM1176 + AST2500 BMC machine state from `path`.
 pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < MAGIC_V5.len() {
+    if bytes.len() < MAGIC_V6.len() {
         return Err(format!("{}: invalid BMC snapshot magic", path.display()));
     }
     let version: u8 = match &bytes[..8] {
+        m if m == MAGIC_V6 => 6,
         m if m == MAGIC_V5 => 5,
         m if m == MAGIC_V4 => 4,
         m if m == MAGIC_V3 => 3,
@@ -293,6 +298,9 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     if version >= 5 {
         soc.mac1.load_state(&mut d)?;
         soc.mac2.load_state(&mut d)?;
+    }
+    if version >= 6 {
+        soc.fmc.load_ext_regs(&mut d)?;
     }
     if !d.is_empty() {
         return Err(format!(

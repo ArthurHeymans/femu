@@ -598,7 +598,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 }
                 fmc.cut_happened()
             })?;
-            if let Some(path) = &options.bmc.save {
+            let cut = fmc.cut_happened();
+            if cut {
+                fmc.power_off();
+            }
+            if let Some(path) = &options.bmc.save
+                && !cut
+            {
                 femu_aspeed::snapshot::save(&machine, path)?;
                 eprintln!("[bmc] saved snapshot to {}", path.display());
             }
@@ -613,9 +619,11 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 eprintln!("[bmc] flash violation: {v}");
             }
             if !violations.is_empty() {
+                options.report.finish(&machine.trace)?;
                 return Err("flash violations".into());
             }
-            if fmc.cut_happened() {
+            if cut {
+                options.report.finish(&machine.trace)?;
                 eprintln!("[bmc] power cut during the planned flash write");
                 return Ok(());
             }

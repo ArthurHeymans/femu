@@ -1181,6 +1181,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
         return Err("option --bmc-flash is only supported on --machine mj11".into());
     }
     let has_bmc = matches!(options.board, Board::Ast2500) || options.bmc.flash.is_some();
+    if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
+        return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
+    }
     if !has_bmc && options.bmc.has_any_flag() {
         return Err(
             "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),

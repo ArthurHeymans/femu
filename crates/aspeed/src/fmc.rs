@@ -26,27 +26,43 @@ const PAGE: usize = 256;
 /// Flag status register (opcode 0x70) bits of Micron chips.
 const FLAG_READY: u8 = 1 << 7;
 
+/// Controller variant: generic SPI NOR controller or AST2500 FMC with
+/// `FMC00` bit 16 write gate and `FMCA8` register lock enforcement.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Work {
-    Program,
-    Erase,
+enum FmcKind {
+    Generic,
+    Ast2500,
+}
+
+/// Power cut state for the Nth program or erase, `fraction` of which is done.
+#[derive(Clone, Copy)]
+enum CutState {
+    None,
+    Armed { remaining: u32, fraction: f64 },
+    Fired,
 }
 
 /// A program or erase the chip is busy with. Its effect on the array is
 /// applied at once; the old bytes are kept to undo what a power cut stops.
-struct InFlight {
-    work: Work,
-    addr: usize,
-    old: Vec<u8>,
-    start: u64,
-    end: u64,
-}
-
-/// Power cut after the Nth program or erase, `fraction` of which is done.
-#[derive(Clone, Copy)]
-struct CutPlan {
-    remaining: u32,
-    fraction: f64,
+enum InFlight {
+    Program {
+        /// Page start offset (aligned to [`PAGE`]).
+        page: usize,
+        /// Start offset within the page.
+        first_off: usize,
+        /// Number of bytes written in this program (capped at [`PAGE`]).
+        len: usize,
+        /// Snapshot of the full page before the program.
+        old: Vec<u8>,
+        start: u64,
+        end: u64,
+    },
+    Erase {
+        addr: usize,
+        old: Vec<u8>,
+        start: u64,
+        end: u64,
+    },
 }
 
 /// SPI NOR User Mode transaction phase (prevents impossible flag combinations).
@@ -117,14 +133,13 @@ struct FmcInner {
     /// Page program data collected while CS# is low.
     program: Vec<u8>,
     clock: Option<Clock>,
-    /// The CE write enable of FMC00 gates user mode (the AST2500 FMC).
-    write_gate: bool,
+    /// Controller variant (`Ast2500` enforces `FMC00` bit 16 and `FMCA8` locks).
+    kind: FmcKind,
     busy_until: u64,
     inflight: Option<InFlight>,
     flag: u8,
-    cut: Option<CutPlan>,
-    /// Set when a planned power cut happened: the chip ignores commands.
-    cut_done: bool,
+    /// Power cut plan/status; once `Fired`, the chip ignores further programs and erases.
+    cut: CutState,
     /// `0x34`, `0x38`: CE1 and CE2 address decoding ranges.
     seg12: [u32; 2],
     /// `0xa0`: write command filter control; `0xa4`: write address filter
@@ -157,7 +172,7 @@ impl FmcInner {
     /// executes them with the CE write enable set (the loader's flash log
     /// sets it before each command).
     fn commands_enabled(&self) -> bool {
-        !self.write_gate || self.ce_type & CE0_WRITE_ENABLE != 0
+        self.kind == FmcKind::Generic || self.ce_type & CE0_WRITE_ENABLE != 0
     }
 
     /// CS# rose: a page program starts now, and write enable is spent.
@@ -170,15 +185,14 @@ impl FmcInner {
         self.phase = SpiPhase::Idle;
     }
 
-    fn begin(&mut self, work: Work, addr: usize, len: usize, duration: u64) {
+    fn begin_erase(&mut self, addr: usize, len: usize, duration: u64) {
         let flash_len = self.flash.len();
         let start = addr % flash_len;
         let end = (start + len).min(flash_len);
         // Without a clock the chip is as fast as the bus.
         let duration = if self.clock.is_some() { duration } else { 0 };
         let now = self.now();
-        self.inflight = Some(InFlight {
-            work,
+        self.inflight = Some(InFlight::Erase {
             addr: start,
             old: self.flash.snapshot(start, end - start),
             start: now,
@@ -190,16 +204,36 @@ impl FmcInner {
         }
     }
 
+    fn begin_program(&mut self, first: usize, len: usize, duration: u64) {
+        let flash_len = self.flash.len();
+        let page = first & !(PAGE - 1);
+        let page_len = PAGE.min(flash_len - page);
+        let duration = if self.clock.is_some() { duration } else { 0 };
+        let now = self.now();
+        self.inflight = Some(InFlight::Program {
+            page,
+            first_off: first - page,
+            len: len.min(page_len),
+            old: self.flash.snapshot(page, page_len),
+            start: now,
+            end: now + duration,
+        });
+        self.busy_until = now + duration;
+        self.dirty_pages.insert(page / 4096);
+    }
+
     /// Cut the power if this was the planned program or erase, after its
     /// effect on the array is in place.
     fn maybe_cut(&mut self) {
-        if let Some(plan) = &mut self.cut {
-            plan.remaining -= 1;
-            if plan.remaining == 0 {
-                let fraction = plan.fraction;
-                self.cut = None;
+        if let CutState::Armed {
+            ref mut remaining,
+            fraction,
+        } = self.cut
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.cut = CutState::Fired;
                 self.tear(fraction);
-                self.cut_done = true;
             }
         }
     }
@@ -211,15 +245,28 @@ impl FmcInner {
         let Some(cur) = self.inflight.take() else {
             return;
         };
-        let done = (cur.old.len() as f64 * fraction.clamp(0.0, 1.0)) as usize;
-        let rest: Vec<u8> = cur.old[done..]
-            .iter()
-            .map(|&b| match cur.work {
-                Work::Erase => b | 0xa5,
-                Work::Program => b,
-            })
-            .collect();
-        self.flash.load_slice(cur.addr + done, &rest);
+        let fraction = fraction.clamp(0.0, 1.0);
+        match cur {
+            InFlight::Program {
+                page,
+                first_off,
+                len,
+                old,
+                ..
+            } => {
+                let done = (len as f64 * fraction) as usize;
+                let page_len = old.len();
+                for i in done..len {
+                    let off = (first_off + i) % page_len;
+                    self.flash.load_slice(page + off, &[old[off]]);
+                }
+            }
+            InFlight::Erase { addr, old, .. } => {
+                let done = (old.len() as f64 * fraction) as usize;
+                let rest: Vec<u8> = old[done..].iter().map(|&b| b | 0xa5).collect();
+                self.flash.load_slice(addr + done, &rest);
+            }
+        }
         self.busy_until = 0;
     }
 
@@ -229,11 +276,16 @@ impl FmcInner {
         let Some(cur) = &self.inflight else {
             return;
         };
-        if now >= cur.end {
+        let (start, end) = match *cur {
+            InFlight::Program { start, end, .. } | InFlight::Erase { start, end, .. } => {
+                (start, end)
+            }
+        };
+        if now >= end {
             self.inflight = None;
             return;
         }
-        let fraction = (now - cur.start) as f64 / (cur.end - cur.start) as f64;
+        let fraction = (now - start) as f64 / (end - start) as f64;
         self.tear(fraction);
     }
 
@@ -244,7 +296,12 @@ impl FmcInner {
     }
 
     fn start_program(&mut self, addr: usize, data: &[u8]) {
-        if data.is_empty() || !self.wel || self.cut_done || self.busy() || self.flash.is_empty() {
+        if data.is_empty()
+            || !self.wel
+            || matches!(self.cut, CutState::Fired)
+            || self.busy()
+            || self.flash.is_empty()
+        {
             self.wel = false;
             return;
         }
@@ -252,15 +309,11 @@ impl FmcInner {
         let len = self.flash.len();
         let first = addr % len;
         let page = first & !(PAGE - 1);
+        let page_len = PAGE.min(len - page);
         // The address wraps inside the page.
-        self.begin(
-            Work::Program,
-            first,
-            data.len().min(PAGE - (first - page)),
-            PAGE_PROGRAM_NS,
-        );
+        self.begin_program(first, data.len(), PAGE_PROGRAM_NS);
         for (i, &b) in data.iter().enumerate() {
-            let at = page + (first - page + i) % PAGE;
+            let at = page + (first - page + i) % page_len;
             self.flash.program_raw(at as u32, &[b]);
         }
         self.maybe_cut();
@@ -268,7 +321,8 @@ impl FmcInner {
 
     fn start_erase(&mut self, opcode: u8, addr: usize) {
         self.settle();
-        if !self.wel || self.cut_done || self.busy() || self.flash.is_empty() {
+        if !self.wel || matches!(self.cut, CutState::Fired) || self.busy() || self.flash.is_empty()
+        {
             return;
         }
         self.wel = false;
@@ -278,7 +332,7 @@ impl FmcInner {
             _ => (65536, ERASE_64K_NS),
         };
         let base = (addr & !(size - 1)) % self.flash.len();
-        self.begin(Work::Erase, base, size, ns);
+        self.begin_erase(base, size, ns);
         self.flash.erase_raw(base as u32, size);
         self.maybe_cut();
     }
@@ -290,20 +344,20 @@ impl FmcInner {
         self.settle();
         match self.phase {
             SpiPhase::Idle => {
+                // A busy chip ignores everything except status / flag status reads.
+                if self.busy() && !matches!(byte, 0x05 | 0x15 | 0x35 | 0x70) {
+                    self.phase = SpiPhase::Done;
+                    return;
+                }
                 let addr_len =
                     |explicit_4b: bool| if self.four_byte || explicit_4b { 4 } else { 3 };
                 self.phase = match byte {
                     0x06 => {
-                        // A busy chip ignores everything but the status reads.
-                        if !self.busy() {
-                            self.wel = true;
-                        }
+                        self.wel = true;
                         SpiPhase::Done
                     }
                     0x04 => {
-                        if !self.busy() {
-                            self.wel = false;
-                        }
+                        self.wel = false;
                         SpiPhase::Done
                     }
                     0xb7 => {
@@ -319,8 +373,11 @@ impl FmcInner {
                         SpiPhase::Done
                     }
                     0x60 | 0xc7 => {
-                        if self.wel && !self.busy() && !self.cut_done && !self.flash.is_empty() {
-                            self.begin(Work::Erase, 0, self.flash.len(), CHIP_ERASE_NS);
+                        if self.wel
+                            && !matches!(self.cut, CutState::Fired)
+                            && !self.flash.is_empty()
+                        {
+                            self.begin_erase(0, self.flash.len(), CHIP_ERASE_NS);
                             self.flash.erase_chip();
                             self.wel = false;
                             self.maybe_cut();
@@ -499,12 +556,11 @@ impl Fmc {
                 phase: SpiPhase::Idle,
                 program: Vec::new(),
                 clock: None,
-                write_gate: false,
+                kind: FmcKind::Generic,
                 busy_until: 0,
                 inflight: None,
                 flag: 0,
-                cut: None,
-                cut_done: false,
+                cut: CutState::None,
                 seg12: [0; 2],
                 cmd_filter: 0,
                 addr_filter: 0,
@@ -523,7 +579,7 @@ impl Fmc {
         {
             let mut s = fmc.inner.borrow_mut();
             s.clock = Some(clock);
-            s.write_gate = true;
+            s.kind = FmcKind::Ast2500;
             s.ce_type = 0x8000_002a;
             s.ce0_seg = 0x5040_0000;
             s.seg12 = [0x5450_0000, 0x5854_0000];
@@ -532,18 +588,22 @@ impl Fmc {
     }
 
     /// Lose power after the `n`th program or erase from now, `fraction` of
-    /// which is done; the chip then ignores commands, and the caller stops
-    /// the machine when [`Fmc::cut_happened`] says so.
+    /// which is done; the chip then ignores further programs and erases, and
+    /// the caller stops the machine when [`Fmc::cut_happened`] says so.
     pub fn plan_power_cut(&self, n: u32, fraction: f64) {
-        self.inner.borrow_mut().cut = (n > 0).then_some(CutPlan {
-            remaining: n,
-            fraction,
-        });
+        self.inner.borrow_mut().cut = if n > 0 {
+            CutState::Armed {
+                remaining: n,
+                fraction,
+            }
+        } else {
+            CutState::None
+        };
     }
 
     /// Whether the planned power cut happened.
     pub fn cut_happened(&self) -> bool {
-        self.inner.borrow().cut_done
+        matches!(self.inner.borrow().cut, CutState::Fired)
     }
 
     /// Power off: a program or erase in progress stops where it is. Call it
@@ -619,6 +679,37 @@ impl Fmc {
         s.four_byte = data[0] != 0;
         *data = &data[1..];
         s.reset_tx();
+        Ok(())
+    }
+
+    pub(crate) fn save_ext_regs(&self, out: &mut Vec<u8>) {
+        let s = self.inner.borrow();
+        for v in [s.seg12[0], s.seg12[1], s.cmd_filter, s.addr_filter, s.locks] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(s.flag);
+    }
+
+    pub(crate) fn load_ext_regs(&self, data: &mut &[u8]) -> Result<(), String> {
+        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
+            if d.len() < 4 {
+                return Err("truncated fmc ext snapshot".into());
+            }
+            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
+            *d = &d[4..];
+            Ok(v)
+        };
+        let mut s = self.inner.borrow_mut();
+        s.seg12[0] = r32(data)?;
+        s.seg12[1] = r32(data)?;
+        s.cmd_filter = r32(data)?;
+        s.addr_filter = r32(data)?;
+        s.locks = r32(data)?;
+        if data.is_empty() {
+            return Err("truncated fmc flag register".into());
+        }
+        s.flag = data[0];
+        *data = &data[1..];
         Ok(())
     }
 
@@ -722,7 +813,8 @@ impl Device for FmcCtrl {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let mut s = self.inner.borrow_mut();
         let v = value as u32;
-        if s.write_gate && lock_bit(offset).is_some_and(|bit| s.locks >> bit & 1 != 0) {
+        if s.kind == FmcKind::Ast2500 && lock_bit(offset).is_some_and(|bit| s.locks >> bit & 1 != 0)
+        {
             return;
         }
         match offset {
@@ -795,13 +887,22 @@ impl Device for FmcCtrl {
     /// registers until SRST#, which a reset of the ARM does not pull.
     fn reset(&mut self) {
         let mut s = self.inner.borrow_mut();
-        s.ce_type = if s.write_gate {
-            0x8000_002a
-        } else {
-            0x0000_0002
-        };
+        match s.kind {
+            FmcKind::Ast2500 => {
+                s.ce_type = 0x8000_002a;
+                s.ce0_seg = 0x5040_0000;
+                s.seg12 = [0x5450_0000, 0x5854_0000];
+            }
+            FmcKind::Generic => {
+                s.ce_type = 0x0000_0002;
+                s.seg12 = [0; 2];
+            }
+        }
         s.ce_ctrl = 0;
         s.ce0_ctrl = 0x0000_0004;
+        s.intr_status = 0;
+        s.cmd_filter = 0;
+        s.addr_filter = 0;
         s.four_byte = false;
         s.reset_tx();
     }
@@ -856,7 +957,7 @@ impl Device for FmcFlashWindow {
                     s.spi_write_byte((value >> (i * 8)) as u8);
                 }
             }
-        } else if s.write_gate && s.ce_type & CE0_WRITE_ENABLE != 0 {
+        } else if s.kind == FmcKind::Ast2500 && s.ce_type & CE0_WRITE_ENABLE != 0 {
             // The controller turns a write to the window into a page
             // program while the write enable is set, and the chip cannot
             // tell it from a real one.
@@ -1031,7 +1132,7 @@ mod tests {
     fn a_power_cut_in_an_erase_leaves_half_erased_cells() {
         let (fmc, mut ctrl, mut win, clock) = ast2500();
         {
-            let mut s = fmc.inner.borrow_mut();
+            let s = fmc.inner.borrow();
             s.flash.load_slice(0x3e0_0000, &vec![0x00; 65536]);
         }
         ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
@@ -1102,6 +1203,27 @@ mod tests {
         assert_ne!(ctrl.read(0x08, Width::B4) & u64::from(INTR_ABORT), 0);
         ctrl.write(0x08, Width::B4, u64::from(INTR_ABORT));
         assert_eq!(ctrl.read(0x08, Width::B4), 0);
+    }
+
+    #[test]
+    fn a_power_cut_undoes_wrapped_page_program_bytes() {
+        let (fmc, mut ctrl, mut win, _) = ast2500();
+        fmc.plan_power_cut(1, 0.0);
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        // Write 8 bytes starting at page offset 0xfc (wraps 4 bytes to 0x00..0x04).
+        command(
+            &mut ctrl,
+            &mut win,
+            &[
+                0x12, 0x03, 0xe0, 0x00, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            &mut [],
+        );
+        let image = fmc.image();
+        assert!(fmc.cut_happened());
+        assert_eq!(image[0x3e0_00fc..0x3e0_0100], [0xff; 4]);
+        assert_eq!(image[0x3e0_0000..0x3e0_0004], [0xff; 4]);
     }
 
     #[test]
