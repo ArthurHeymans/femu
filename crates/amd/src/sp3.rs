@@ -22,8 +22,8 @@ use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
-    CoreCount, DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
-    ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus,
+    RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
@@ -878,9 +878,9 @@ impl DfNode for Df3Node {
         self.funcs[usize::from(func)].name(offset)
     }
 
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
         if seg != 0 {
-            return Some(None);
+            return DfRoute::MasterAbort;
         }
         for i in 0..8u64 {
             let val = self.funcs[0].read(0x0a0 + i * 4, Width::B4) as u32;
@@ -891,13 +891,13 @@ impl DfNode for Df3Node {
             let limit = ((val >> 24) & 0xff) as u8;
             if bus >= base && bus <= limit {
                 let dst = ((val >> 4) & 0x3ff) as u16;
-                return Some(Some((dst, base)));
+                return DfRoute::Target((dst, base));
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 
-    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
         for i in 0..16u64 {
             let ctrl = self.funcs[0].read(0x208 + i * 16, Width::B4) as u32;
             if (ctrl & 3) == 0 {
@@ -911,10 +911,10 @@ impl DfNode for Df3Node {
                 | (u64::from((ext >> 16) & 0xff) << 48);
             if addr >= base && addr <= limit {
                 let dst = ((ctrl >> 4) & 0x3ff) as u16;
-                return Some(Some(dst));
+                return DfRoute::Target(dst);
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 }
 

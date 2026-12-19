@@ -28,8 +28,9 @@ use pcie::{LinkFault, M2Slot, Port};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
-    CoreCount, DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci,
-    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, decode_ecam,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
+    IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount,
+    SocketTopology, decode_ecam,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -777,7 +778,7 @@ impl DfNode for Df4Node {
         self.funcs.borrow()[usize::from(func)].name(offset)
     }
 
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
         let mut funcs = self.funcs.borrow_mut();
         let pairs: u64 = if self.soc == AmdSoc::Turin { 16 } else { 8 };
         for i in 0..pairs {
@@ -791,13 +792,13 @@ impl DfNode for Df4Node {
             let r_limit = ((limit_reg >> 16) & 0xff) as u8;
             if r_seg == seg && bus >= r_base && bus <= r_limit {
                 let dst = (limit_reg & 0xfff) as u16;
-                return Some(Some((dst, r_base)));
+                return DfRoute::Target((dst, r_base));
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 
-    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
         let mut funcs = self.funcs.borrow_mut();
         let pairs: u64 = if self.soc == AmdSoc::Turin { 32 } else { 16 };
         for i in 0..pairs {
@@ -813,10 +814,10 @@ impl DfNode for Df4Node {
                 | (u64::from((ext >> 16) & 0xff) << 48);
             if addr >= base && addr <= limit {
                 let dst = ((ctrl >> 16) & 0xfff) as u16;
-                return Some(Some(dst));
+                return DfRoute::Target(dst);
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 }
 

@@ -236,6 +236,17 @@ pub trait SmnNode {
     fn drain_released_cores(&mut self, _base_cpu: usize, _out: &mut Vec<usize>) {}
 }
 
+/// Outcome of live Data Fabric address/config routing lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DfRoute<T> {
+    /// Live routing is inactive; use the static map.
+    Static,
+    /// Live routing is active and no enabled rule matched (master-abort).
+    MasterAbort,
+    /// Matched an enabled rule targeting `T`.
+    Target(T),
+}
+
 /// Generation-specific Data Fabric PCI node (`00:(0x18 + node).0..7`).
 pub trait DfNode {
     fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64;
@@ -245,17 +256,14 @@ pub trait DfNode {
     }
 
     /// Resolves `(segment, bus)` through live `CfgAddressMap` registers to
-    /// `(fabric_id, base_bus)`. Returns `Some(None)` when live routing is
-    /// active and no enabled rule matches (master-abort); `None` uses static map.
-    fn route_cfg(&mut self, _seg: u16, _bus: u8) -> Option<Option<(u16, u8)>> {
-        None
+    /// `(fabric_id, base_bus)`.
+    fn route_cfg(&mut self, _seg: u16, _bus: u8) -> DfRoute<(u16, u8)> {
+        DfRoute::Static
     }
 
     /// Resolves `addr` through live DF MMIO rules to a destination fabric ID.
-    /// Returns `Some(None)` when live routing is active and no enabled rule
-    /// matches (master-abort); `None` uses static BAR matching.
-    fn route_mmio(&mut self, _addr: u64) -> Option<Option<u16>> {
-        None
+    fn route_mmio(&mut self, _addr: u64) -> DfRoute<u16> {
+        DfRoute::Static
     }
 }
 
@@ -695,15 +703,18 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
 
     fn resolve_rb_key(&self, seg: u16, bus: u8) -> Option<PciSegBus> {
         if !self.fabric_ids.is_empty()
-            && let Some(route) = self
-                .routing_df()
-                .and_then(|df| df.borrow_mut().route_cfg(seg, bus))
+            && let Some(df) = self.routing_df()
         {
-            let (fid, base_bus) = route?;
-            if bus != base_bus {
-                return None;
+            match df.borrow_mut().route_cfg(seg, bus) {
+                DfRoute::Static => {}
+                DfRoute::MasterAbort => return None,
+                DfRoute::Target((fid, base_bus)) => {
+                    if bus != base_bus {
+                        return None;
+                    }
+                    return self.fabric_ids.get(&fid).copied();
+                }
             }
-            return self.fabric_ids.get(&fid).copied();
         }
         let key = PciSegBus::new(seg, bus);
         self.rbs.contains_key(&key).then_some(key)
@@ -828,12 +839,13 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
 
     fn find_mmio(&self, addr: u64) -> Option<MmioHit> {
         let routed_key = if !self.fabric_ids.is_empty()
-            && let Some(route) = self
-                .routing_df()
-                .and_then(|df| df.borrow_mut().route_mmio(addr))
+            && let Some(df) = self.routing_df()
         {
-            let fid = route?;
-            Some(self.fabric_ids.get(&fid).copied())
+            match df.borrow_mut().route_mmio(addr) {
+                DfRoute::Static => None,
+                DfRoute::MasterAbort => return None,
+                DfRoute::Target(fid) => Some(*self.fabric_ids.get(&fid)?),
+            }
         } else {
             None
         };
@@ -843,11 +855,8 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
                 && addr >= base
                 && addr < base.saturating_add(size)
             {
-                let allowed = match routed_key {
-                    None => true,
-                    Some(Some(k)) => self.rbs.get(&k).is_some_and(|s| s.node == idx),
-                    Some(None) => false,
-                };
+                let allowed =
+                    routed_key.is_none_or(|k| self.rbs.get(&k).is_some_and(|s| s.node == idx));
                 if allowed {
                     return Some(MmioHit::Psp(idx, addr - base));
                 }
@@ -856,11 +865,8 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
                 && addr >= base
                 && addr < base.saturating_add(0x2000)
             {
-                let allowed = match routed_key {
-                    None => true,
-                    Some(Some(k)) => self.rbs.get(&k).is_some_and(|s| s.node == idx),
-                    Some(None) => false,
-                };
+                let allowed =
+                    routed_key.is_none_or(|k| self.rbs.get(&k).is_some_and(|s| s.node == idx));
                 if allowed {
                     return Some(MmioHit::SecondaryFch(idx, addr - base));
                 }
@@ -868,7 +874,7 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         }
         for (&key, slot) in &self.rbs {
             if let Some(expected) = routed_key
-                && expected != Some(key)
+                && expected != key
             {
                 continue;
             }
