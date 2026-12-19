@@ -3,11 +3,11 @@
 
 use std::collections::VecDeque;
 
+use zerocopy::{IntoBytes, byteorder::network_endian::U16};
+
+use crate::frame::{ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP, UdpHdr, build_eth_ipv4};
 use crate::wire::WireBackend;
 
-const ETH_TYPE_IPV4: u16 = 0x0800;
-const ETH_TYPE_ARP: u16 = 0x0806;
-const IP_PROTO_UDP: u8 = 17;
 const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
 const TFTP_PORT: u16 = 69;
@@ -90,40 +90,25 @@ impl PxeWire {
         dst_port: u16,
         udp_payload: &[u8],
     ) {
-        let udp_len = (8 + udp_payload.len()) as u16;
-        let ip_len = 20 + udp_len;
-        let mut frame = Vec::with_capacity(14 + ip_len as usize);
-
-        // Ethernet header
-        frame.extend_from_slice(&dst_mac);
-        frame.extend_from_slice(&self.cfg.server_mac);
-        frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
-
-        // IPv4 header
-        let ip_start = frame.len();
-        frame.push(0x45); // version 4, IHL 5
-        frame.push(0x00); // DSCP/ECN
-        frame.extend_from_slice(&ip_len.to_be_bytes());
-        frame.extend_from_slice(&self.next_ip_id().to_be_bytes());
-        frame.extend_from_slice(&0x4000u16.to_be_bytes()); // DF
-        frame.push(64); // TTL
-        frame.push(IP_PROTO_UDP);
-        frame.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
-        frame.extend_from_slice(&self.cfg.server_ip);
-        frame.extend_from_slice(&dst_ip);
-        let ip_csum = ipv4_checksum(&frame[ip_start..ip_start + 20]);
-        frame[ip_start + 10..ip_start + 12].copy_from_slice(&ip_csum.to_be_bytes());
-
-        // UDP header (checksum 0 = optional in IPv4)
-        frame.extend_from_slice(&src_port.to_be_bytes());
-        frame.extend_from_slice(&dst_port.to_be_bytes());
-        frame.extend_from_slice(&udp_len.to_be_bytes());
-        frame.extend_from_slice(&0u16.to_be_bytes());
-        frame.extend_from_slice(udp_payload);
-
-        if frame.len() < 60 {
-            frame.resize(60, 0);
-        }
+        let udp_hdr = UdpHdr {
+            src_port: U16::new(src_port),
+            dst_port: U16::new(dst_port),
+            len: U16::new((size_of::<UdpHdr>() + udp_payload.len()) as u16),
+            checksum: U16::new(0), // optional in IPv4
+        };
+        let mut udp = Vec::with_capacity(size_of::<UdpHdr>() + udp_payload.len());
+        udp.extend_from_slice(udp_hdr.as_bytes());
+        udp.extend_from_slice(udp_payload);
+        let ip_id = self.next_ip_id();
+        let frame = build_eth_ipv4(
+            dst_mac,
+            self.cfg.server_mac,
+            self.cfg.server_ip,
+            dst_ip,
+            ip_id,
+            IP_PROTO_UDP,
+            &udp,
+        );
         self.rx.push_back(frame);
     }
 
@@ -433,17 +418,6 @@ impl WireBackend for PxeWire {
     fn poll_rx(&mut self) -> Option<Vec<u8>> {
         self.rx.pop_front()
     }
-}
-
-fn ipv4_checksum(header: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for &chunk in header.as_chunks::<2>().0 {
-        sum += u32::from(u16::from_be_bytes(chunk));
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 #[cfg(test)]
