@@ -503,8 +503,8 @@ pub struct BmcOptions {
     /// Power cut during the nth flash program or erase of the BMC, and how much
     /// of it is done: `(n, fraction)`.
     pub flash_cut: Option<(u32, f64)>,
-    /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr_7bit, path)`.
-    pub eeproms: Vec<(usize, u8, PathBuf)>,
+    /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr, path)`.
+    pub eeproms: Vec<(femu_aspeed::i2c::I2cBusId, femu_aspeed::i2c::Addr7, PathBuf)>,
     /// What MAC2 is cabled to; `None` when `--bmc-net` was not given.
     pub net: Option<BmcNet>,
 }
@@ -989,11 +989,15 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 let (bus_s, addr_s) = loc
                     .split_once(':')
                     .ok_or("--bmc-eeprom takes <bus>:<hex_addr>=<file>")?;
-                let bus: usize = bus_s
+                let bus_raw: usize = bus_s
                     .parse()
                     .map_err(|_| format!("invalid I2C bus in --bmc-eeprom {raw}"))?;
-                let addr = u8::from_str_radix(strip_hex(addr_s), 16)
+                let bus = femu_aspeed::i2c::I2cBusId::try_from(bus_raw)
+                    .map_err(|e| format!("--bmc-eeprom {raw}: {e}"))?;
+                let addr_raw = u8::from_str_radix(strip_hex(addr_s), 16)
                     .map_err(|_| format!("invalid hex addr in --bmc-eeprom {raw}"))?;
+                let addr = femu_aspeed::i2c::Addr7::try_from(addr_raw)
+                    .map_err(|e| format!("--bmc-eeprom {raw}: {e}"))?;
                 bmc.eeproms.push((bus, addr, PathBuf::from(path)));
             }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
@@ -1439,6 +1443,26 @@ mod tests {
             Some(PathBuf::from("card.img"))
         );
         assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
+        assert!(
+            parse_err(&[
+                "--machine",
+                "ast2500",
+                "--bmc-eeprom",
+                "0:a0=f.bin",
+                "rom.bin"
+            ])
+            .contains("7-bit")
+        );
+        assert!(
+            parse_err(&[
+                "--machine",
+                "ast2500",
+                "--bmc-eeprom",
+                "14:50=f.bin",
+                "rom.bin"
+            ])
+            .contains("out of range")
+        );
     }
 
     #[test]
