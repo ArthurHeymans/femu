@@ -327,14 +327,29 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     });
     Ok(quote! {
         const _: () = {
-            #[allow(clippy::identity_op)]
+            #[allow(
+                clippy::identity_op,
+                reason = "generated register offsets include base + 0 terms"
+            )]
+            #[expect(
+                clippy::allow_attributes,
+                reason = "proc-macro output may not trigger identity_op on every caller"
+            )]
             impl #impl_generics #ty #ty_generics #where_clause {
                 #(#constants)*
                 const OVERLAP_CHECK: () = { #(#overlaps)* };
             }
             #eager_check
 
-            #[allow(clippy::identity_op, unused_variables)]
+            #[allow(
+                clippy::identity_op,
+                unused_variables,
+                reason = "generated Device methods may have zero offsets or empty field lists"
+            )]
+            #[expect(
+                clippy::allow_attributes,
+                reason = "proc-macro output varies per caller struct"
+            )]
             impl #impl_generics ::femu_bus::Device for #ty #ty_generics #where_clause {
                 fn read(&mut self, offset: u64, width: ::femu_bus::Width) -> u64 {
                     let () = Self::OVERLAP_CHECK;

@@ -5,3 +5,4 @@ femu exists to validate firmware. A clean log must mean the firmware did the rig
 - Model hardware from the datasheet, the PPR, or what vendor firmware does on the real board. Never hardcode tables, routes, or responses to quiet a warning.
 - When the log complains, decide first whether the firmware or the model is wrong. Fix that one.
 - A machine is done when its firmware boots Linux. New infrastructure is not a milestone.
+- Shared crates: `femu-bus`, `femu-pci`, `femu-core`, `femu-pc`, shared silicon modules (e.g. `femu-amd`), `zerocopy`, and `tock-registers`.
