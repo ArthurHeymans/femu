@@ -286,3 +286,100 @@ fn armv6_mmu_ttbcr_subpage_supersection_and_ifsr() {
     assert_eq!(cpu.cp15.ifsr & 0x0f, 0x09, "section domain fault");
     assert_eq!(cpu.cp15.ifsr & 0xf0, 0, "IFSR domain bits must be zero");
 }
+
+#[test]
+fn armv6_smc_ssat_and_umaal() {
+    let code = assemble(
+        "armv6kz-none-eabi",
+        r#"
+        ssat r1, #8, r0, lsl #24
+        bkpt #0
+        smc #0
+        .inst 0xe0521390
+        "#,
+    );
+    let mut mem = FlatMem::new(0x1000);
+    mem.load(0, &code);
+
+    let mut cpu = Cpu::reset();
+    // Shift is 32-bit: 0x100 << 24 wraps to 0 before saturation (verified on QEMU arm1176).
+    cpu.r[0] = 0x100;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[1], 0);
+    const CPSR_Q: u32 = 1 << 27;
+    const CPSR_F: u32 = 1 << 6;
+    const CPSR_I: u32 = 1 << 7;
+    assert_eq!(cpu.cpsr & CPSR_Q, 0);
+
+    // BKPT -> PrefetchAbort (0x0c).
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x0c);
+
+    // Privileged SMC -> Trap::Unimplemented (Monitor mode not modelled).
+    cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_I | CPSR_F);
+    cpu.r[15] = 8;
+    assert!(matches!(
+        cpu.step(&mut mem),
+        Err(femu_arm::Trap::Unimplemented(_))
+    ));
+
+    // User-mode SMC -> Undef (0x04).
+    cpu.write_cpsr(femu_arm::Mode::User as u32 | CPSR_I | CPSR_F);
+    cpu.r[15] = 8;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x04);
+
+    // UMAAL S=1 -> Undef (0x04).
+    cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_I | CPSR_F);
+    cpu.r[15] = 12;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x04);
+}
+
+#[test]
+fn thumb_ldmia_and_pop_abort_leave_regs_intact() {
+    const CPSR_T: u32 = 1 << 5;
+    const CPSR_F: u32 = 1 << 6;
+    const CPSR_I: u32 = 1 << 7;
+    let code = assemble(
+        "armv6-none-eabi",
+        r#"
+        .thumb
+        ldmia r0!, {r1, r2}
+        pop {r3, r4}
+        "#,
+    );
+    let mut mem = FlatMem::new(0x20_0000);
+    mem.load(0x100, &code);
+    // Identity-map 0x0..0x000f_ffff, leave 0x0010_0000 unmapped so the 2nd word faults!
+    let l1_base = 0x0001_0000;
+    mem.write_u32(l1_base, (3 << 10) | 0x2);
+    mem.write_u32(0x000f_fffc, 0xaaaa_bbbb);
+
+    let mut cpu = Cpu::reset();
+    cpu.cp15.ttbr0 = l1_base;
+    cpu.cp15.dacr = 0x1;
+    cpu.cp15.sctlr |= SCTLR_M | SCTLR_XP;
+    cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_T | CPSR_I | CPSR_F);
+    cpu.r[15] = 0x100;
+    cpu.r[0] = 0x000f_fffc;
+    cpu.r[1] = 0x1111_1111;
+    cpu.r[2] = 0x2222_2222;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x10, "second word must data-abort");
+    assert_eq!(cpu.r[0], 0x000f_fffc, "base reg unchanged on abort");
+    assert_eq!(cpu.r[1], 0x1111_1111, "r1 must not be clobbered on abort");
+
+    // Same for POP
+    cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_T | CPSR_I | CPSR_F);
+    cpu.r[15] = 0x102;
+    cpu.r[13] = 0x000f_fffc;
+    cpu.r[3] = 0x3333_3333;
+    cpu.r[4] = 0x4444_4444;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(cpu.r[15], 0x10, "POP second word must data-abort");
+    // Switch back to Svc mode to inspect the Svc-banked SP.
+    cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_I | CPSR_F);
+    assert_eq!(cpu.r[13], 0x000f_fffc, "SP unchanged on abort");
+    assert_eq!(cpu.r[3], 0x3333_3333, "r3 must not be clobbered on abort");
+}

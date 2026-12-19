@@ -348,11 +348,26 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             cpu.set_reg(rd, res as u32);
             Ok(())
         }
-        7 => {
-            // BKPT -> PrefetchAbort
-            cpu.take_exception(Exception::PrefetchAbort);
-            Ok(())
-        }
+        7 => match op1 {
+            1 => {
+                // BKPT -> PrefetchAbort
+                cpu.take_exception(Exception::PrefetchAbort);
+                Ok(())
+            }
+            3 => {
+                // SMC is UNDEFINED in User mode; privileged SMC needs Monitor mode.
+                if cpu.privileged() {
+                    Err(Trap::Unimplemented("SMC: Monitor mode not modelled".into()))
+                } else {
+                    cpu.take_exception(Exception::Undef);
+                    Ok(())
+                }
+            }
+            _ => {
+                cpu.take_exception(Exception::Undef);
+                Ok(())
+            }
+        },
         8 | 10 | 12 | 14 => {
             // Signed halfword multiply (SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy)
             exec_signed_halfword_mul(cpu, instr)
@@ -713,14 +728,15 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
                 cpu.set_nz(res);
             }
         }
-        2 => {
-            // UMAAL (s == 0)
+        2 if !s => {
+            // UMAAL (s == 0 only; op == 5 / s == 1 is undefined on ARMv6)
             let res = u64::from(cpu.reg(rm)) * u64::from(cpu.reg(rs))
                 + u64::from(cpu.reg(rn))
                 + u64::from(cpu.reg(rd));
             cpu.set_reg(rn, res as u32);
             cpu.set_reg(rd, (res >> 32) as u32);
         }
+        2 => cpu.take_exception(Exception::Undef),
         4 => {
             // UMULL
             let res = u64::from(cpu.reg(rm)) * u64::from(cpu.reg(rs));
@@ -1180,13 +1196,15 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         let shift = (instr >> 7) & 0x1f;
         let raw = cpu.reg(rm) as i32;
         let val = if sh {
-            if shift == 0 { raw >> 31 } else { raw >> shift }
+            i64::from(if shift == 0 { raw >> 31 } else { raw >> shift })
         } else {
-            raw.wrapping_shl(shift)
+            // Shift is 32-bit (ARMv6/v7 Shift(R[n], SRType_LSL, shift_n, ...));
+            // bits shifted past bit 31 are discarded before saturating.
+            i64::from(raw.wrapping_shl(shift))
         };
         let res = if unsigned {
             let max = (1i64 << sat_imm) - 1;
-            if i64::from(val) > max {
+            if val > max {
                 cpu.cpsr |= CPSR_Q;
                 max as u32
             } else if val < 0 {
@@ -1198,10 +1216,10 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         } else {
             let max = (1i64 << sat_imm) - 1;
             let min = -(1i64 << sat_imm);
-            if i64::from(val) > max {
+            if val > max {
                 cpu.cpsr |= CPSR_Q;
                 max as u32
-            } else if i64::from(val) < min {
+            } else if val < min {
                 cpu.cpsr |= CPSR_Q;
                 min as u32
             } else {
