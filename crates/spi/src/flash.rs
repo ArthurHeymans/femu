@@ -10,11 +10,76 @@ use crate::violation::SpiViolation;
 /// Maximum x86 legacy top-of-4GiB memory-mapped SPI window size (16 MiB).
 pub const MAX_SPI_MMAP_WINDOW: usize = 16 * 1024 * 1024;
 
+/// Flag status register (opcode `0x70`) ready bit on Micron NOR flash parts.
+pub const FLAG_READY: u8 = 1 << 7;
+
+/// Busy durations for program and erase commands (in nanoseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NorTiming {
+    pub page_program_ns: u64,
+    pub erase_4k_ns: u64,
+    pub erase_32k_ns: u64,
+    pub erase_64k_ns: u64,
+    pub chip_erase_ns: u64,
+}
+
+impl NorTiming {
+    /// Typical values from the Micron MT25QL512ABB datasheet.
+    pub const fn mt25ql512abb() -> Self {
+        Self {
+            page_program_ns: 120_000,
+            erase_4k_ns: 50_000_000,
+            erase_32k_ns: 100_000_000,
+            erase_64k_ns: 150_000_000,
+            chip_erase_ns: 153_000_000_000,
+        }
+    }
+
+    pub fn erase_duration(&self, block_size: usize) -> u64 {
+        match block_size {
+            0..=4096 => self.erase_4k_ns,
+            4097..=32768 => self.erase_32k_ns,
+            _ => self.erase_64k_ns,
+        }
+    }
+}
+
+/// Planned or fired power cut during the Nth program or erase.
+#[derive(Debug, Clone, Copy)]
+pub enum CutState {
+    None,
+    Armed { remaining: u32, fraction: f64 },
+    Fired,
+}
+
+/// Active program or erase operation whose pre-write bytes are retained to
+/// simulate partial completion on power loss.
+enum InFlight {
+    Program {
+        page: usize,
+        first_off: usize,
+        len: usize,
+        old: Vec<u8>,
+        start: u64,
+        end: u64,
+    },
+    Erase {
+        addr: usize,
+        old: Vec<u8>,
+        start: u64,
+        end: u64,
+    },
+}
+
 /// Configuration for the backing SPI NOR flash chip.
 #[derive(Debug, Clone)]
 pub struct NorFlashConfig {
     /// 3-byte JEDEC ID (`[manufacturer, memory_type, capacity]`).
     pub jedec_id: [u8; 3],
+    /// Program page size in bytes (writes wrap within this page boundary).
+    pub page_size: usize,
+    /// Optional busy durations for timed program/erase modeling.
+    pub timing: Option<NorTiming>,
     /// Whether attempting to program a 0-bit back to 1 records a violation.
     pub strict_program_without_erase: bool,
     /// Whether writes to the CPU-visible MMIO window record an `AliasedMmapWrite` violation.
@@ -26,6 +91,8 @@ impl NorFlashConfig {
     pub fn w25q128jv() -> Self {
         Self {
             jedec_id: [0xef, 0x40, 0x18],
+            page_size: 256,
+            timing: None,
             strict_program_without_erase: false,
             strict_mmap_writes: false,
         }
@@ -35,6 +102,8 @@ impl NorFlashConfig {
     pub fn w25q256jv() -> Self {
         Self {
             jedec_id: [0xef, 0x40, 0x19],
+            page_size: 256,
+            timing: None,
             strict_program_without_erase: false,
             strict_mmap_writes: false,
         }
@@ -44,6 +113,19 @@ impl NorFlashConfig {
     pub fn w25q512jv() -> Self {
         Self {
             jedec_id: [0xef, 0x40, 0x20],
+            page_size: 256,
+            timing: None,
+            strict_program_without_erase: false,
+            strict_mmap_writes: false,
+        }
+    }
+
+    /// Micron MT25QL512ABB (64 MiB, 4-byte addressing capable) defaults with datasheet timing.
+    pub fn mt25ql512abb() -> Self {
+        Self {
+            jedec_id: [0x20, 0xba, 0x20],
+            page_size: 256,
+            timing: Some(NorTiming::mt25ql512abb()),
             strict_program_without_erase: false,
             strict_mmap_writes: false,
         }
@@ -53,6 +135,8 @@ impl NorFlashConfig {
     pub fn mx25l256() -> Self {
         Self {
             jedec_id: [0xc2, 0x20, 0x19],
+            page_size: 256,
+            timing: None,
             strict_program_without_erase: false,
             strict_mmap_writes: false,
         }
@@ -64,8 +148,12 @@ struct NorFlashInner {
     data: Vec<u8>,
     config: NorFlashConfig,
     status: u8,
+    flag_status: u8,
     four_byte_mode: bool,
     ext_addr: u8,
+    busy_until: u64,
+    inflight: Option<InFlight>,
+    cut: CutState,
     sfdp: [u8; 96],
     reads: u64,
     programs: u64,
@@ -93,8 +181,12 @@ impl NorFlash {
                 data,
                 config,
                 status: 0,
+                flag_status: 0,
                 four_byte_mode: false,
                 ext_addr: 0,
+                busy_until: 0,
+                inflight: None,
+                cut: CutState::None,
                 sfdp,
                 reads: 0,
                 programs: 0,
@@ -163,6 +255,143 @@ impl NorFlash {
 
     pub fn erase_count(&self) -> u64 {
         self.inner.borrow().erases
+    }
+
+    /// Whether a timed program or erase is still running at `now_ns`.
+    pub fn busy(&self, now_ns: u64) -> bool {
+        now_ns < self.inner.borrow().busy_until
+    }
+
+    /// Micron flag status register (opcode `0x70`) at `now_ns`.
+    pub fn flag_status(&self, now_ns: u64) -> u8 {
+        let inner = self.inner.borrow();
+        inner.flag_status
+            | if now_ns < inner.busy_until {
+                0
+            } else {
+                FLAG_READY
+            }
+    }
+
+    pub fn clear_flag_status(&self) {
+        self.inner.borrow_mut().flag_status = 0;
+    }
+
+    /// Arms a power cut during the `n`th subsequent timed program or erase,
+    /// leaving `fraction` (`0.0..=1.0`) completed.
+    pub fn plan_power_cut(&self, n: u32, fraction: f64) {
+        self.inner.borrow_mut().cut = if n > 0 {
+            CutState::Armed {
+                remaining: n,
+                fraction,
+            }
+        } else {
+            CutState::None
+        };
+    }
+
+    pub fn cut_happened(&self) -> bool {
+        matches!(self.inner.borrow().cut, CutState::Fired)
+    }
+
+    /// Ends any in-flight timed program or erase at `now_ns`, tearing
+    /// bytes that had not yet completed.
+    pub fn power_off(&self, now_ns: u64) {
+        let mut inner = self.inner.borrow_mut();
+        let Some(cur) = &inner.inflight else {
+            return;
+        };
+        let (start, end) = match *cur {
+            InFlight::Program { start, end, .. } | InFlight::Erase { start, end, .. } => {
+                (start, end)
+            }
+        };
+        if now_ns >= end {
+            inner.inflight = None;
+            return;
+        }
+        let fraction = (now_ns - start) as f64 / (end - start) as f64;
+        tear_inner(&mut inner, fraction);
+    }
+
+    /// Starts a page program wrapping within `config.page_size`, recording
+    /// full-page undo data and busy duration when `config.timing` is set.
+    /// Returns `false` if ignored (empty, busy, or after a fired power cut).
+    pub fn start_program(&self, addr: u32, data: &[u8], now_ns: u64) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let len = inner.data.len();
+        if data.is_empty()
+            || len == 0
+            || now_ns < inner.busy_until
+            || matches!(inner.cut, CutState::Fired)
+        {
+            return false;
+        }
+        let page_size = inner.config.page_size.max(1);
+        let first = addr as usize % len;
+        let page = first & !(page_size - 1);
+        let page_len = page_size.min(len - page);
+        let duration = inner.config.timing.map_or(0, |t| t.page_program_ns);
+        inner.inflight = Some(InFlight::Program {
+            page,
+            first_off: first - page,
+            len: data.len().min(page_len),
+            old: inner.data[page..page + page_len].to_vec(),
+            start: now_ns,
+            end: now_ns + duration,
+        });
+        inner.busy_until = now_ns + duration;
+        inner.programs += 1;
+        let strict = inner.config.strict_program_without_erase;
+        let mut new_violations = Vec::new();
+        // Per SPI NOR semantics, if more than one page is clocked in, keep the
+        // last `page_len` bytes wrapping within the page rather than ANDing repeats.
+        let skip = data.len().saturating_sub(page_len);
+        for (i, &b) in data.iter().enumerate().skip(skip) {
+            let idx = page + (first - page + i) % page_len;
+            let old = inner.data[idx];
+            if strict && (b & !old) != 0 {
+                new_violations.push(SpiViolation::ProgramWithoutErase {
+                    addr: idx as u32,
+                    old,
+                    new: b,
+                });
+            }
+            inner.data[idx] = old & b;
+        }
+        inner.violations.extend(new_violations);
+        maybe_cut_inner(&mut inner);
+        true
+    }
+
+    /// Starts an aligned block erase with optional busy duration and power-cut undo.
+    pub fn start_erase(&self, addr: u32, block_size: usize, now_ns: u64) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let len = inner.data.len();
+        if len == 0
+            || block_size == 0
+            || now_ns < inner.busy_until
+            || matches!(inner.cut, CutState::Fired)
+        {
+            return false;
+        }
+        let base = ((addr as usize) & !(block_size - 1)) % len;
+        let end = (base + block_size).min(len);
+        let duration = inner
+            .config
+            .timing
+            .map_or(0, |t| t.erase_duration(block_size));
+        inner.inflight = Some(InFlight::Erase {
+            addr: base,
+            old: inner.data[base..end].to_vec(),
+            start: now_ns,
+            end: now_ns + duration,
+        });
+        inner.busy_until = now_ns + duration;
+        inner.erases += 1;
+        inner.data[base..end].fill(0xff);
+        maybe_cut_inner(&mut inner);
+        true
     }
 
     /// Direct host-side image load (bypasses NOR 1->0 semantics, for fixture setup).
@@ -378,4 +607,81 @@ fn build_basic_sfdp(flash_size: usize) -> [u8; 96] {
         sfdp[off..off + 4].copy_from_slice(&dw.to_le_bytes());
     }
     sfdp
+}
+
+fn maybe_cut_inner(inner: &mut NorFlashInner) {
+    if let CutState::Armed {
+        ref mut remaining,
+        fraction,
+    } = inner.cut
+    {
+        *remaining -= 1;
+        if *remaining == 0 {
+            inner.cut = CutState::Fired;
+            tear_inner(inner, fraction);
+        }
+    }
+}
+
+fn tear_inner(inner: &mut NorFlashInner, fraction: f64) {
+    let Some(cur) = inner.inflight.take() else {
+        return;
+    };
+    let fraction = fraction.clamp(0.0, 1.0);
+    match cur {
+        InFlight::Program {
+            page,
+            first_off,
+            len,
+            old,
+            ..
+        } => {
+            let done = (len as f64 * fraction) as usize;
+            let page_len = old.len();
+            for i in done..len {
+                let off = (first_off + i) % page_len;
+                inner.data[page + off] = old[off];
+            }
+        }
+        InFlight::Erase { addr, old, .. } => {
+            let done = (old.len() as f64 * fraction) as usize;
+            for (i, &b) in old[done..].iter().enumerate() {
+                inner.data[addr + done + i] = b | 0xa5;
+            }
+        }
+    }
+    inner.busy_until = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt25ql512_timing_and_wrapped_program_power_cut() {
+        let flash = NorFlash::new_erased(4096, NorFlashConfig::mt25ql512abb());
+        assert_eq!(flash.flag_status(0), FLAG_READY);
+        assert!(flash.start_program(0x10, &[0xaa, 0x55], 0));
+        assert!(flash.busy(1));
+        assert_eq!(flash.flag_status(1), 0);
+        assert!(!flash.start_program(0x20, &[0x00], 1));
+        let done_at = NorTiming::mt25ql512abb().page_program_ns;
+        assert!(!flash.busy(done_at));
+        assert_eq!(flash.flag_status(done_at), FLAG_READY);
+
+        flash.plan_power_cut(1, 0.0);
+        assert!(flash.start_program(0xfc, &[0x00; 8], done_at));
+        assert!(flash.cut_happened());
+        assert_eq!(flash.snapshot(0xfc, 4), [0xff; 4]);
+        assert_eq!(flash.snapshot(0x00, 4), [0xff; 4]);
+    }
+
+    #[test]
+    fn erase_power_off_tears_unfinished_tail() {
+        let flash = NorFlash::from_bytes(vec![0x00; 4096], NorFlashConfig::mt25ql512abb());
+        assert!(flash.start_erase(0, 4096, 0));
+        flash.power_off(NorTiming::mt25ql512abb().erase_4k_ns / 2);
+        assert!(flash.snapshot(0, 2048).iter().all(|&b| b == 0xff));
+        assert!(flash.snapshot(2048, 2048).iter().all(|&b| b == 0xa5));
+    }
 }

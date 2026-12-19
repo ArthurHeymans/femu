@@ -115,6 +115,8 @@ impl SpiFlash {
             data,
             NorFlashConfig {
                 jedec_id,
+                page_size: 256,
+                timing: None,
                 strict_program_without_erase: false,
                 strict_mmap_writes: false,
             },
