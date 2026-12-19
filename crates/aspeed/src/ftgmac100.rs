@@ -178,15 +178,18 @@ impl<'a> DmaMem<'a> {
     }
 
     fn region(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
-        let (base, mem): (u32, &mut [u8]) = if addr >= self.sdram_base {
-            (self.sdram_base, &mut *self.sdram)
-        } else if addr >= self.sram_base {
-            (self.sram_base, &mut *self.sram)
-        } else {
-            return None;
+        let in_range = |base: u32, mem: &[u8]| {
+            addr.checked_sub(base)
+                .map(|off| off as usize)
+                .filter(|&off| off.checked_add(len).is_some_and(|end| end <= mem.len()))
         };
-        let off = (addr - base) as usize;
-        mem.get_mut(off..off.checked_add(len)?)
+        if let Some(off) = in_range(self.sdram_base, self.sdram) {
+            Some(&mut self.sdram[off..off + len])
+        } else if let Some(off) = in_range(self.sram_base, self.sram) {
+            Some(&mut self.sram[off..off + len])
+        } else {
+            None
+        }
     }
 
     fn read_u32(&mut self, addr: u32) -> Option<u32> {
@@ -546,12 +549,7 @@ impl Ftgmac100 {
         if maccr & MACCR_RXMAC_EN == 0 || frame.len() < 10 {
             return;
         }
-        let (broadcast, multicast) = if frame.len() >= 6 {
-            match self.filter(&frame[..6]) {
-                Some(f) => f,
-                None => return,
-            }
-        } else {
+        let Some((broadcast, multicast)) = self.filter(&frame[..6]) else {
             return;
         };
         let tagged = frame.len() >= 14 && be16(&frame, 12) == ETH_P_8021Q;
@@ -645,13 +643,24 @@ impl Ftgmac100 {
         }
         let rbsr = ((self.regs[RBSR / 4] & 0x3fff) as usize).max(1);
         while !self.fifo.is_empty() {
-            let built = self.build_rx(&self.fifo[0]);
-            let needed = built.data.len().div_ceil(rbsr);
+            // Compute the on-ring frame size (accounting for optional VLAN strip + FCS)
+            // before cloning and running CRC-32 so stalled rings do not pay that cost.
+            let raw_len = self.fifo[0].data.len();
+            let stripped = self.maccr() & MACCR_RM_VLAN != 0
+                && raw_len >= 18
+                && be16(&self.fifo[0].data, 12) == ETH_P_8021Q;
+            let on_ring_len = raw_len - if stripped { 4 } else { 0 } + 4;
+            let needed = on_ring_len.div_ceil(rbsr);
 
-            // All descriptors the frame needs must belong to the MAC.
+            // All descriptors the frame needs must belong to the MAC and be distinct
+            // (a ring shorter than `needed` cannot hold the frame without overwriting).
             let mut ptr = self.rx_ptr;
             let mut free = true;
-            for _ in 0..needed {
+            for step in 0..needed {
+                if step > 0 && ptr == self.rx_ptr {
+                    free = false;
+                    break;
+                }
                 match mem.read_u32(ptr) {
                     None => {
                         self.raise(INT_AHB_ERR);
@@ -674,6 +683,7 @@ impl Ftgmac100 {
                 return;
             }
 
+            let built = self.build_rx(&self.fifo[0]);
             let total = built.data.len();
             for (i, chunk) in built.data.chunks(rbsr).enumerate() {
                 let ptr = self.rx_ptr;
@@ -762,7 +772,8 @@ impl Ftgmac100 {
         let maccr = self.maccr();
         let engines = MACCR_TXDMA_EN | MACCR_TXMAC_EN;
         let mut budget = TX_FRAMES_PER_TICK;
-        for hp in [false, true] {
+        // High-priority ring goes first so normal traffic cannot starve it.
+        for hp in [true, false] {
             let demand = if hp { self.htx_demand } else { self.tx_demand };
             if !demand {
                 continue;
@@ -958,7 +969,9 @@ impl Ftgmac100 {
             ISR => self.regs[ISR / 4] &= !(v & INT_MASK),
             IER => self.regs[IER / 4] = v & INT_MASK,
             MADR0 => self.regs[MADR0 / 4] = v & 0x8000_ffff,
-            0x78 | 0x80 | 0x88 | 0xd8 | 0xe0 | 0xe8 => self.regs[off / 4] = v & 0x8000_ffff,
+            _ if EXTRA_ADDRS.iter().any(|&(m, _)| m == off) => {
+                self.regs[off / 4] = v & 0x8000_ffff;
+            }
             NPTXPD => {
                 if self.maccr() & MACCR_TXDMA_EN != 0 {
                     self.tx_demand = true;
@@ -996,6 +1009,8 @@ impl Ftgmac100 {
                 self.schedule_rx_poll(now);
             }
             DBLAC => self.regs[DBLAC / 4] = v & 0x00ff_ff00,
+            // AST2500 v1.6 marks MAC40[31:30] read-only; keep them writable here so
+            // software/tests can select the new MDIO layout and internal loopback.
             FEAR => self.regs[FEAR / 4] = 0x100 | (v & (FEAR_NEW_MDIO | FEAR_LOOPBACK)),
             RBSR => self.regs[RBSR / 4] = v & 0x3fff,
             MACCR => {
@@ -1044,6 +1059,20 @@ impl Ftgmac100 {
         out.push(u8::from(self.htx_demand));
         out.push(u8::from(self.rx_try));
         out.push(u8::from(self.rx_stalled));
+        out.extend_from_slice(&self.tx_first.0.to_le_bytes());
+        out.extend_from_slice(&self.tx_first.1.to_le_bytes());
+        out.extend_from_slice(&(self.tx_frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.tx_frame);
+        for m in [&self.tx_mit, &self.rx_mit] {
+            out.extend_from_slice(&m.pkts.to_le_bytes());
+            match m.deadline {
+                Some(d) => {
+                    out.push(1);
+                    out.extend_from_slice(&d.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
         match &self.phy {
             Some(p) => {
                 out.push(1);
@@ -1054,7 +1083,7 @@ impl Ftgmac100 {
     }
 
     pub(crate) fn load_state(&mut self, d: &mut &[u8]) -> Result<(), String> {
-        const FIXED: usize = REG_WORDS * 4 + 12 + 4 + 1;
+        const FIXED: usize = REG_WORDS * 4 + 12 + 4;
         if d.len() < FIXED {
             return Err("truncated MAC state in snapshot".into());
         }
@@ -1074,12 +1103,49 @@ impl Ftgmac100 {
         self.htx_demand = d[o + 1] != 0;
         self.rx_try = d[o + 2] != 0;
         self.rx_stalled = d[o + 3] != 0;
-        let has_phy = d[o + 4] != 0;
-        *d = &d[o + 5..];
+        *d = &d[o + 4..];
+        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
+            if d.len() < 4 {
+                return Err("truncated MAC state in snapshot".into());
+            }
+            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
+            *d = &d[4..];
+            Ok(v)
+        };
+        self.tx_first = (r32(d)?, r32(d)?);
+        let tx_len = r32(d)? as usize;
+        if d.len() < tx_len {
+            return Err("truncated MAC tx_frame in snapshot".into());
+        }
+        self.tx_frame = d[..tx_len].to_vec();
+        *d = &d[tx_len..];
+        for m in [&mut self.tx_mit, &mut self.rx_mit] {
+            m.pkts = r32(d)?;
+            if d.is_empty() {
+                return Err("truncated MAC mitigation state in snapshot".into());
+            }
+            let has_deadline = d[0] != 0;
+            *d = &d[1..];
+            m.deadline = if has_deadline {
+                if d.len() < 8 {
+                    return Err("truncated MAC mitigation deadline in snapshot".into());
+                }
+                let val = u64::from_le_bytes(d[..8].try_into().unwrap());
+                *d = &d[8..];
+                Some(val)
+            } else {
+                None
+            };
+        }
+        if d.is_empty() {
+            return Err("truncated MAC PHY flag in snapshot".into());
+        }
+        let has_phy = d[0] != 0;
+        *d = &d[1..];
         if has_phy {
             match &mut self.phy {
                 Some(p) => p.load_state(d)?,
-                None => Rtl8211e::new(0).load_state(d)?,
+                None => return Err("snapshot contains PHY state for MAC without a PHY".into()),
             }
         }
         self.fifo.clear();
@@ -1110,8 +1176,10 @@ impl Device for Ftgmac100 {
         let mut v = ((value & width.mask()) << shift) as u32;
         if width != Width::B4 {
             // Write-1-to-clear and trigger registers take the written bytes alone;
-            // plain registers keep the bytes the access did not touch.
-            let trigger = matches!(off, ISR | MACSR | WOLSR | NPTXPD | RXPD | HPTXPD | MACCR);
+            // MACCR only acts as a trigger when SW_RST is set, otherwise untouched
+            // bytes must be preserved.
+            let trigger = matches!(off, ISR | MACSR | WOLSR | NPTXPD | RXPD | HPTXPD)
+                || (off == MACCR && v & MACCR_SW_RST != 0);
             if !trigger {
                 let keep = !((width.mask() as u32) << shift);
                 v |= self.read_reg(off) & keep;
@@ -1203,8 +1271,8 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// Multicast hash table slot, as Linux's `ftgmac100_set_rx_mode` computes it:
-/// `ether_crc_le` (the CRC without its final inversion), bits 7:2 inverted.
+/// Multicast hash table slot: IEEE 802.3 CRC-32 without final inversion,
+/// bits 7:2 inverted (AST2500/FTGMAC100 multicast hash filter).
 fn hash_index(addr: &[u8]) -> u32 {
     let crc_le = !crc32(addr);
     !(crc_le >> 2) & 0x3f
@@ -2095,8 +2163,8 @@ mod tests {
     }
 
     #[test]
-    fn hash_index_matches_the_linux_driver() {
-        // ether_crc_le over 01:00:5e:00:00:01, bits 7:2 inverted (ftgmac100_set_rx_mode).
+    fn hash_index_matches_crc_bits_7_to_2_inverted() {
+        // CRC-32 without final inversion over 01:00:5e:00:00:01, bits 7:2 inverted.
         let addr = [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
         let mut crc = !0u32;
         for b in addr {
@@ -2121,7 +2189,6 @@ mod tests {
     fn state_round_trips_through_a_snapshot() {
         let mut rig = Rig::new();
         rig.setup(4, 4);
-        rig.w(PHYCR, (4 << 21) | (1 << 27));
         rig.w(PHYDATA, 0x0141);
         rig.w(PHYCR, (4 << 21) | (1 << 27));
         rig.queue_tx(
@@ -2143,5 +2210,28 @@ mod tests {
         assert_eq!(other.r(MADR0), 0x200);
         other.w(PHYCR, (4 << 21) | (1 << 26));
         assert_eq!(other.r(PHYDATA) >> 16, 0x0141);
+    }
+
+    #[test]
+    fn narrow_maccr_write_preserves_other_bytes() {
+        let mut rig = Rig::new();
+        rig.w(MACCR, MACCR_GMAC_MODE | MACCR_RX_BROADPKT | MACCR_TXMAC_EN);
+        rig.mac
+            .write(MACCR as u64, Width::B1, u64::from(MACCR_RXMAC_EN));
+        assert_eq!(
+            rig.r(MACCR),
+            MACCR_GMAC_MODE | MACCR_RX_BROADPKT | MACCR_RXMAC_EN
+        );
+    }
+
+    #[test]
+    fn rx_ring_shorter_than_frame_stalls_without_overwriting() {
+        let mut rig = Rig::new();
+        rig.setup(2, 1);
+        rig.w(RBSR, 64);
+        rig.wire.push_rx(eth(MAC_ADDR, PEER, 0x0800, &[0xaa; 200]));
+        rig.tick();
+        assert_eq!(rig.get32(RX_RING) & RXDES0_RDY, 0);
+        assert_eq!(rig.r(ISR) & INT_NO_RXBUF, INT_NO_RXBUF);
     }
 }

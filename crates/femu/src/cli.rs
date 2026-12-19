@@ -1429,9 +1429,10 @@ mod tests {
     }
 
     #[test]
-    fn bmc_net_defaults_to_dhcp_and_needs_a_bmc() {
+    fn bmc_net_unset_uses_default_dhcp_and_needs_a_bmc() {
         let opts = parse_ok(&["--machine", "ast2500", "bmc.bin"]);
         assert_eq!(opts.bmc.net, None);
+        assert_eq!(opts.bmc.net.unwrap_or_default(), BmcNet::Dhcp);
         let opts = parse_ok(&["--machine", "ast2500", "--bmc-net", "loopback", "bmc.bin"]);
         assert_eq!(opts.bmc.net, Some(BmcNet::Loopback));
         assert!(

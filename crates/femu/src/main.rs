@@ -40,10 +40,25 @@ use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 
+/// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
+///
+/// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
+fn bmc_wire(net: cli::BmcNet) -> Box<dyn WireBackend> {
+    match net {
+        cli::BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
+        cli::BmcNet::Loopback => Box::new(LoopbackWire::new()),
+        cli::BmcNet::None => {
+            let mut wire = LoopbackWire::new();
+            wire.set_link_up(false);
+            Box::new(wire)
+        }
+    }
+}
+
 /// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default).
 fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
     soc.mac2
-        .attach_wire(mj11::bmc_wire(options.bmc.net.unwrap_or_default()));
+        .attach_wire(bmc_wire(options.bmc.net.unwrap_or_default()));
 }
 
 fn read_pxe_file(path: &Path, default_name: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
