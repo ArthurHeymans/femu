@@ -1466,6 +1466,110 @@ fn write_ascii(dst: &mut [u8], s: &[u8]) {
     dst[..n].copy_from_slice(&s[..n]);
 }
 
+enum PrpBuf<'a> {
+    ToHost(&'a [u8]),
+    FromHost(&'a mut [u8]),
+}
+
+impl PrpBuf<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::ToHost(b) => b.len(),
+            Self::FromHost(b) => b.len(),
+        }
+    }
+
+    fn labels(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::ToHost(_) => ("nvme_prp1_write", "nvme_prp2_write", "nvme_prp_write"),
+            Self::FromHost(_) => ("nvme_prp1_read", "nvme_prp2_read", "nvme_prp_read"),
+        }
+    }
+
+    fn transfer<T: DmaTranslator>(
+        &mut self,
+        dma: &mut DmaView<'_, T>,
+        label: &'static str,
+        addr: u64,
+        range: std::ops::Range<usize>,
+    ) -> bool {
+        match self {
+            Self::ToHost(data) => dma.write_bytes(label, addr, 1, &data[range]),
+            Self::FromHost(data) => dma.read_bytes(label, addr, 1, &mut data[range]),
+        }
+    }
+}
+
+fn check_prp(
+    addr: u64,
+    align_mask: u64,
+    label: &'static str,
+    violations: &mut Vec<NvmeViolation>,
+) -> bool {
+    if addr == 0 {
+        violations.push(NvmeViolation::PrpZeroAddress { label });
+        return false;
+    }
+    if addr & align_mask != 0 {
+        violations.push(NvmeViolation::PrpUnaligned { label, addr });
+        return false;
+    }
+    true
+}
+
+/// Transfers `buf` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
+fn dma_prp<T: DmaTranslator>(
+    dma: &mut DmaView<'_, T>,
+    prp1: u64,
+    prp2: u64,
+    mut buf: PrpBuf<'_>,
+    strict_prp: bool,
+    violations: &mut Vec<NvmeViolation>,
+) -> bool {
+    if strict_prp && !check_prp(prp1, 3, "prp1", violations) {
+        return false;
+    }
+    let (prp1_label, prp2_label, list_label) = buf.labels();
+    let total = buf.len();
+    let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(total);
+    if !buf.transfer(dma, prp1_label, prp1, 0..first_chunk) {
+        return false;
+    }
+    let mut done = first_chunk;
+    if done >= total {
+        return true;
+    }
+    let remaining = total - done;
+    if remaining <= 0x1000 {
+        if strict_prp && !check_prp(prp2, 0xfff, "prp2", violations) {
+            return false;
+        }
+        return buf.transfer(dma, prp2_label, prp2, done..total);
+    }
+    if strict_prp && !check_prp(prp2, 0x7, "prp2_list", violations) {
+        return false;
+    }
+    let mut list_addr = prp2;
+    while done < total {
+        let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
+            return false;
+        };
+        if strict_prp && !check_prp(entry, 0xfff, "prp_list_entry", violations) {
+            return false;
+        }
+        let Some(next_list) = list_addr.checked_add(8) else {
+            return false;
+        };
+        list_addr = next_list;
+        let chunk = 0x1000.min(total - done);
+        if !buf.transfer(dma, list_label, entry, done..done + chunk) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
 /// Transfers `data` into guest `ram` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
 fn dma_write_prp<T: DmaTranslator>(
     dma: &mut DmaView<'_, T>,
@@ -1475,89 +1579,14 @@ fn dma_write_prp<T: DmaTranslator>(
     strict_prp: bool,
     violations: &mut Vec<NvmeViolation>,
 ) -> bool {
-    if strict_prp {
-        if prp1 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp1" });
-            return false;
-        }
-        if prp1 & 3 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp1",
-                addr: prp1,
-            });
-            return false;
-        }
-    }
-    let mut done = 0usize;
-    let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(data.len());
-    if !dma.write_bytes("nvme_prp1_write", prp1, 1, &data[..first_chunk]) {
-        return false;
-    }
-    done += first_chunk;
-    if done >= data.len() {
-        return true;
-    }
-    let remaining = data.len() - done;
-    if remaining <= 0x1000 {
-        if strict_prp {
-            if prp2 == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress { label: "prp2" });
-                return false;
-            }
-            if prp2 & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp2",
-                    addr: prp2,
-                });
-                return false;
-            }
-        }
-        return dma.write_bytes("nvme_prp2_write", prp2, 1, &data[done..]);
-    }
-    if strict_prp {
-        if prp2 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp2_list" });
-            return false;
-        }
-        if prp2 & 0x7 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp2_list",
-                addr: prp2,
-            });
-            return false;
-        }
-    }
-    let mut list_addr = prp2;
-    while done < data.len() {
-        let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
-            return false;
-        };
-        if strict_prp {
-            if entry == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress {
-                    label: "prp_list_entry",
-                });
-                return false;
-            }
-            if entry & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp_list_entry",
-                    addr: entry,
-                });
-                return false;
-            }
-        }
-        let Some(next_list) = list_addr.checked_add(8) else {
-            return false;
-        };
-        list_addr = next_list;
-        let chunk = 0x1000.min(data.len() - done);
-        if !dma.write_bytes("nvme_prp_write", entry, 1, &data[done..done + chunk]) {
-            return false;
-        }
-        done += chunk;
-    }
-    true
+    dma_prp(
+        dma,
+        prp1,
+        prp2,
+        PrpBuf::ToHost(data),
+        strict_prp,
+        violations,
+    )
 }
 
 /// Transfers `data.len()` bytes from guest `ram` following NVMe PRP1 / PRP2 / PRP list rules.
@@ -1569,89 +1598,14 @@ fn dma_read_prp<T: DmaTranslator>(
     strict_prp: bool,
     violations: &mut Vec<NvmeViolation>,
 ) -> bool {
-    if strict_prp {
-        if prp1 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp1" });
-            return false;
-        }
-        if prp1 & 3 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp1",
-                addr: prp1,
-            });
-            return false;
-        }
-    }
-    let mut done = 0usize;
-    let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(data.len());
-    if !dma.read_bytes("nvme_prp1_read", prp1, 1, &mut data[..first_chunk]) {
-        return false;
-    }
-    done += first_chunk;
-    if done >= data.len() {
-        return true;
-    }
-    let remaining = data.len() - done;
-    if remaining <= 0x1000 {
-        if strict_prp {
-            if prp2 == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress { label: "prp2" });
-                return false;
-            }
-            if prp2 & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp2",
-                    addr: prp2,
-                });
-                return false;
-            }
-        }
-        return dma.read_bytes("nvme_prp2_read", prp2, 1, &mut data[done..]);
-    }
-    if strict_prp {
-        if prp2 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp2_list" });
-            return false;
-        }
-        if prp2 & 0x7 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp2_list",
-                addr: prp2,
-            });
-            return false;
-        }
-    }
-    let mut list_addr = prp2;
-    while done < data.len() {
-        let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
-            return false;
-        };
-        if strict_prp {
-            if entry == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress {
-                    label: "prp_list_entry",
-                });
-                return false;
-            }
-            if entry & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp_list_entry",
-                    addr: entry,
-                });
-                return false;
-            }
-        }
-        let Some(next_list) = list_addr.checked_add(8) else {
-            return false;
-        };
-        list_addr = next_list;
-        let chunk = 0x1000.min(data.len() - done);
-        if !dma.read_bytes("nvme_prp_read", entry, 1, &mut data[done..done + chunk]) {
-            return false;
-        }
-        done += chunk;
-    }
-    true
+    dma_prp(
+        dma,
+        prp1,
+        prp2,
+        PrpBuf::FromHost(data),
+        strict_prp,
+        violations,
+    )
 }
 
 impl Device for Nvme {
