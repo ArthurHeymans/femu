@@ -166,6 +166,7 @@ dependencies = [
  "femu-bus",
  "femu-net",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ license.workspace = true
 femu-bus.workspace = true
 femu-net.workspace = true
 femu-pci.workspace = true
+zerocopy.workspace = true
 
 [lints]
 workspace = true
