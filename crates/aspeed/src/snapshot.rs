@@ -24,7 +24,7 @@ fn w64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn r32(d: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn r32(d: &mut &[u8]) -> Result<u32, String> {
     if d.len() < 4 {
         return Err("truncated snapshot (u32)".into());
     }

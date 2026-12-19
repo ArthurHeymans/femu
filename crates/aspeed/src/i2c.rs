@@ -169,14 +169,7 @@ impl AspeedI2c {
     }
 
     pub(crate) fn load_state(&mut self, data: &mut &[u8]) -> Result<(), String> {
-        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
-            if d.len() < 4 {
-                return Err("truncated I2C state in snapshot".into());
-            }
-            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
-            *d = &d[4..];
-            Ok(v)
-        };
+        let r32 = crate::snapshot::r32;
         for b in &mut self.buses {
             b.fun_ctrl = r32(data)?;
             b.ac_timing1 = r32(data)?;

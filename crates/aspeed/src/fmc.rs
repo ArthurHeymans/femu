@@ -22,6 +22,9 @@ const CHIP_ERASE_NS: u64 = 153_000_000_000;
 
 /// Program page of the chip: a program wraps inside it.
 const PAGE: usize = 256;
+/// Deterministic OR mask applied to unfinished erase bytes on power loss.
+/// Because it only sets bits, a torn byte can still equal the old byte or `0xff`.
+const TEAR_ERASE_MASK: u8 = 0xa5;
 
 /// Flag status register (opcode 0x70) bits of Micron chips.
 const FLAG_READY: u8 = 1 << 7;
@@ -263,7 +266,7 @@ impl FmcInner {
             }
             InFlight::Erase { addr, old, .. } => {
                 let done = (old.len() as f64 * fraction) as usize;
-                let rest: Vec<u8> = old[done..].iter().map(|&b| b | 0xa5).collect();
+                let rest: Vec<u8> = old[done..].iter().map(|&b| b | TEAR_ERASE_MASK).collect();
                 self.flash.load_slice(addr + done, &rest);
             }
         }
@@ -660,19 +663,11 @@ impl Fmc {
     }
 
     pub(crate) fn load_regs(&self, data: &mut &[u8]) -> Result<(), String> {
-        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
-            if d.len() < 4 {
-                return Err("truncated fmc snapshot".into());
-            }
-            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
-            *d = &d[4..];
-            Ok(v)
-        };
         let mut s = self.inner.borrow_mut();
-        s.ce_type = r32(data)?;
-        s.ce_ctrl = r32(data)?;
-        s.ce0_ctrl = r32(data)?;
-        s.ce0_seg = r32(data)?;
+        s.ce_type = crate::snapshot::r32(data)?;
+        s.ce_ctrl = crate::snapshot::r32(data)?;
+        s.ce0_ctrl = crate::snapshot::r32(data)?;
+        s.ce0_seg = crate::snapshot::r32(data)?;
         if data.is_empty() {
             return Err("truncated fmc four_byte".into());
         }
@@ -691,20 +686,12 @@ impl Fmc {
     }
 
     pub(crate) fn load_ext_regs(&self, data: &mut &[u8]) -> Result<(), String> {
-        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
-            if d.len() < 4 {
-                return Err("truncated fmc ext snapshot".into());
-            }
-            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
-            *d = &d[4..];
-            Ok(v)
-        };
         let mut s = self.inner.borrow_mut();
-        s.seg12[0] = r32(data)?;
-        s.seg12[1] = r32(data)?;
-        s.cmd_filter = r32(data)?;
-        s.addr_filter = r32(data)?;
-        s.locks = r32(data)?;
+        s.seg12[0] = crate::snapshot::r32(data)?;
+        s.seg12[1] = crate::snapshot::r32(data)?;
+        s.cmd_filter = crate::snapshot::r32(data)?;
+        s.addr_filter = crate::snapshot::r32(data)?;
+        s.locks = crate::snapshot::r32(data)?;
         if data.is_empty() {
             return Err("truncated fmc flag register".into());
         }
@@ -1147,7 +1134,11 @@ mod tests {
         fmc.power_off();
         let image = fmc.image();
         assert!(image[0x3e0_0000..0x3e0_8000].iter().all(|&b| b == 0xff));
-        assert!(image[0x3e0_8000..0x3e1_0000].iter().all(|&b| b == 0xa5));
+        assert!(
+            image[0x3e0_8000..0x3e1_0000]
+                .iter()
+                .all(|&b| b == TEAR_ERASE_MASK)
+        );
     }
 
     #[test]
