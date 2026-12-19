@@ -5,8 +5,12 @@ use std::collections::VecDeque;
 
 use zerocopy::{IntoBytes, byteorder::network_endian::U16};
 
-use crate::frame::{ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP, UdpHdr, build_eth_ipv4};
+use crate::frame::{
+    ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_UDP, UdpHdr, build_eth_ipv4, ipv4_checksum,
+};
 use crate::wire::WireBackend;
+
+const IP_PROTO_ICMP: u8 = 1;
 
 const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
@@ -139,6 +143,40 @@ impl PxeWire {
         reply.extend_from_slice(&sender_ip);
         reply.resize(60, 0);
         self.rx.push_back(reply);
+    }
+
+    /// Answers an ICMP echo request to the server address with the reply a
+    /// host would send: same identifier, sequence and data. Requests with a
+    /// bad checksum are dropped, as a host drops them.
+    fn handle_icmp_echo(&mut self, src_mac: [u8; 6], ip: &[u8], ihl: usize) {
+        let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        if total < ihl + 8 || total > ip.len() || ip[16..20] != self.cfg.server_ip {
+            return;
+        }
+        if ipv4_checksum(&ip[..ihl]) != 0 {
+            return;
+        }
+        let icmp = &ip[ihl..total];
+        if icmp[0] != 8 || icmp[1] != 0 || ipv4_checksum(icmp) != 0 {
+            return;
+        }
+        let mut reply = icmp.to_vec();
+        reply[0] = 0;
+        reply[2..4].fill(0);
+        let icmp_csum = ipv4_checksum(&reply);
+        reply[2..4].copy_from_slice(&icmp_csum.to_be_bytes());
+        let dst_ip: [u8; 4] = ip[12..16].try_into().unwrap();
+        let ip_id = self.next_ip_id();
+        let frame = build_eth_ipv4(
+            src_mac,
+            self.cfg.server_mac,
+            self.cfg.server_ip,
+            dst_ip,
+            ip_id,
+            IP_PROTO_ICMP,
+            &reply,
+        );
+        self.rx.push_back(frame);
     }
 
     fn handle_dhcp(&mut self, src_mac: [u8; 6], payload: &[u8]) {
@@ -393,7 +431,14 @@ impl WireBackend for PxeWire {
                     return;
                 }
                 let ihl = usize::from(ip[0] & 0x0f) * 4;
-                if ihl < 20 || ip.len() < ihl + 8 || ip[9] != IP_PROTO_UDP {
+                if ihl < 20 || ip.len() < ihl + 8 {
+                    return;
+                }
+                if ip[9] == IP_PROTO_ICMP {
+                    self.handle_icmp_echo(src_mac, ip, ihl);
+                    return;
+                }
+                if ip[9] != IP_PROTO_UDP {
                     return;
                 }
                 let src_ip: [u8; 4] = ip[12..16].try_into().unwrap();
@@ -574,5 +619,47 @@ mod tests {
         }
         assert_eq!(received, payload);
         assert_eq!(wire.tftp_downloads_completed, 1);
+    }
+
+    #[test]
+    fn pxe_wire_answers_icmp_echo_to_the_server_address() {
+        let mut wire = PxeWire::new(PxeConfig::new("x", vec![]));
+        let client_mac = [0x02, 0, 0, 0, 0, 2];
+        let client_ip = [10, 0, 2, 15];
+        let server_ip = wire.cfg.server_ip;
+        let server_mac = wire.cfg.server_mac;
+
+        let echo = |dst_ip: [u8; 4], corrupt: bool| {
+            let mut icmp = vec![8u8, 0, 0, 0, 0x4a, 0x43, 0, 7];
+            icmp.extend(0..56u8);
+            let c = ipv4_checksum(&icmp);
+            icmp[2..4].copy_from_slice(&c.to_be_bytes());
+            if corrupt {
+                icmp[10] ^= 0xff;
+            }
+            build_eth_ipv4(
+                server_mac,
+                client_mac,
+                client_ip,
+                dst_ip,
+                1,
+                IP_PROTO_ICMP,
+                &icmp,
+            )
+        };
+
+        wire.on_tx(&echo(server_ip, false));
+        let reply = wire.poll_rx().expect("echo reply");
+        assert_eq!(&reply[0..6], &client_mac);
+        assert_eq!(&reply[6..12], &server_mac);
+        assert_eq!(reply[14 + 9], IP_PROTO_ICMP);
+        assert_eq!(reply[34], 0); // echo reply
+        assert_eq!(ipv4_checksum(&reply[34..34 + 64]), 0);
+
+        wire.on_tx(&echo(server_ip, true));
+        assert!(wire.poll_rx().is_none(), "corrupt echo ignored");
+
+        wire.on_tx(&echo([10, 0, 2, 99], false));
+        assert!(wire.poll_rx().is_none(), "echo to other IP ignored");
     }
 }
