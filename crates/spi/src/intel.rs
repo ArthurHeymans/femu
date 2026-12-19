@@ -242,22 +242,37 @@ struct IntelSpiState {
     violations: Vec<SpiViolation>,
 }
 
+struct IfdMaps {
+    flmap0: u32,
+    flmap1: u32,
+}
+
+fn read_flash_u32(flash: &NorFlash, offset: usize) -> Option<u32> {
+    let bytes: [u8; 4] = flash.snapshot(offset, 4).try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_ifd_maps(flash: &NorFlash) -> Option<IfdMaps> {
+    if read_flash_u32(flash, 0x10)? != IFD_SIGNATURE {
+        return None;
+    }
+    Some(IfdMaps {
+        flmap0: read_flash_u32(flash, 0x14)?,
+        flmap1: read_flash_u32(flash, 0x18)?,
+    })
+}
+
 impl IntelSpiState {
     fn new(config: IntelSpiConfig, flash: NorFlash, clock: Clock) -> Self {
         let mut freg = [0x0000_7fffu32; 5];
         let mut fdv = false;
         // Parse IFD if present at 0x10
-        let sig_bytes = flash.snapshot(0x10, 4);
-        if sig_bytes.len() == 4
-            && u32::from_le_bytes(sig_bytes.try_into().unwrap()) == IFD_SIGNATURE
-        {
+        if let Some(maps) = read_ifd_maps(&flash) {
             fdv = true;
-            let flmap0 = u32::from_le_bytes(flash.snapshot(0x14, 4).try_into().unwrap());
-            let frba = (((flmap0 >> 16) & 0xff) as usize) << 4;
+            let frba = (((maps.flmap0 >> 16) & 0xff) as usize) << 4;
             for (i, slot) in freg.iter_mut().enumerate() {
-                let bytes = flash.snapshot(frba + i * 4, 4);
-                if bytes.len() == 4 {
-                    *slot = u32::from_le_bytes(bytes.try_into().unwrap());
+                if let Some(val) = read_flash_u32(&flash, frba + i * 4) {
+                    *slot = val;
                 }
             }
         } else {
@@ -448,30 +463,20 @@ impl IntelSpiState {
     }
 
     fn read_fdod(&self) -> u32 {
-        let sig_bytes = self.flash.snapshot(0x10, 4);
-        if sig_bytes.len() != 4
-            || u32::from_le_bytes(sig_bytes.try_into().unwrap()) != IFD_SIGNATURE
-        {
+        let Some(maps) = read_ifd_maps(&self.flash) else {
             return 0xffff_ffff;
-        }
-        let flmap0 = u32::from_le_bytes(self.flash.snapshot(0x14, 4).try_into().unwrap());
-        let flmap1 = u32::from_le_bytes(self.flash.snapshot(0x18, 4).try_into().unwrap());
+        };
         let section = (self.fdoc >> 12) & 0x7;
         let index = ((self.fdoc >> 2) & 0x3ff) as usize;
         let base = match section {
             0 => 0x10usize,
-            1 => ((flmap0 & 0xff) as usize) << 4,
-            2 => (((flmap0 >> 16) & 0xff) as usize) << 4,
-            3 => ((flmap1 & 0xff) as usize) << 4,
-            4 => (((flmap1 >> 16) & 0xff) as usize) << 4,
+            1 => ((maps.flmap0 & 0xff) as usize) << 4,
+            2 => (((maps.flmap0 >> 16) & 0xff) as usize) << 4,
+            3 => ((maps.flmap1 & 0xff) as usize) << 4,
+            4 => (((maps.flmap1 >> 16) & 0xff) as usize) << 4,
             _ => return 0xffff_ffff,
         };
-        let bytes = self.flash.snapshot(base + index * 4, 4);
-        if bytes.len() == 4 {
-            u32::from_le_bytes(bytes.try_into().unwrap())
-        } else {
-            0xffff_ffff
-        }
+        read_flash_u32(&self.flash, base + index * 4).unwrap_or(0xffff_ffff)
     }
 
     fn schedule_cycle(
