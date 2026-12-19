@@ -5,168 +5,15 @@ use std::collections::BTreeMap;
 use crate::model::{LinkMode, MeMode, PhyGen, UlpBoot};
 
 /// Standard IEEE 802.3 Clause 22 register numbers.
-pub const MII_BMCR: u8 = 0;
-pub const MII_BMSR: u8 = 1;
-pub const MII_PHYSID1: u8 = 2;
-pub const MII_PHYSID2: u8 = 3;
-pub const MII_ADVERTISE: u8 = 4;
-pub const MII_LPA: u8 = 5;
-pub const MII_EXPANSION: u8 = 6;
-pub const MII_CTRL1000: u8 = 9;
-pub const MII_STAT1000: u8 = 10;
-pub const MII_ESTATUS: u8 = 15;
-
-pub const BMCR_RESET: u16 = 1 << 15;
-pub const BMCR_SPEED100: u16 = 1 << 13;
-pub const BMCR_ANENABLE: u16 = 1 << 12;
-pub const BMCR_PDOWN: u16 = 1 << 11;
-pub const BMCR_ANRESTART: u16 = 1 << 9;
-pub const BMCR_FULLDPLX: u16 = 1 << 8;
-pub const BMCR_SPEED1000: u16 = 1 << 6;
-
-pub const BMSR_LSTATUS: u16 = 1 << 2;
-pub const BMSR_ANEGCOMPLETE: u16 = 1 << 5;
-/// 100/10 full+half, extended status, preamble suppression, autoneg capable, extended cap.
-pub const BMSR_BASE: u16 = 0x7949;
-
-/// Shared IEEE 802.3 Clause 22 basic register state for emulated Ethernet PHYs.
-#[derive(Debug, Clone)]
-pub struct Clause22 {
-    pub bmcr: u16,
-    pub advertise: u16,
-    pub ctrl1000: u16,
-    link: bool,
-    link_latched_low: bool,
-}
-
-impl Clause22 {
-    pub const fn new() -> Self {
-        Self {
-            bmcr: BMCR_ANENABLE | BMCR_SPEED1000 | BMCR_FULLDPLX,
-            advertise: 0x01e1,
-            ctrl1000: 0x0300,
-            link: false,
-            link_latched_low: false,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        let link = self.link;
-        let latched = self.link_latched_low;
-        *self = Self::new();
-        self.link = link;
-        self.link_latched_low = latched;
-    }
-
-    pub fn set_link(&mut self, up: bool) {
-        if self.link && !up {
-            self.link_latched_low = true;
-        }
-        self.link = up;
-    }
-
-    pub fn link_up(&self) -> bool {
-        self.link && self.bmcr & BMCR_PDOWN == 0
-    }
-
-    pub fn autoneg(&self) -> bool {
-        self.bmcr & BMCR_ANENABLE != 0
-    }
-
-    pub fn read_bmsr(&mut self) -> u16 {
-        let up = self.link_up();
-        let mut v = BMSR_BASE;
-        if up && !self.link_latched_low {
-            v |= BMSR_LSTATUS;
-        }
-        if up && self.autoneg() {
-            v |= BMSR_ANEGCOMPLETE;
-        }
-        self.link_latched_low = false;
-        v
-    }
-
-    /// Resolves speed and duplex against a link partner advertising all modes.
-    pub fn resolved_link(&self) -> Option<(u16, bool)> {
-        if !self.link_up() {
-            return None;
-        }
-        if !self.autoneg() {
-            let mbps = match (
-                self.bmcr & BMCR_SPEED1000 != 0,
-                self.bmcr & BMCR_SPEED100 != 0,
-            ) {
-                (true, _) => 1000,
-                (false, true) => 100,
-                (false, false) => 10,
-            };
-            return Some((mbps, self.bmcr & BMCR_FULLDPLX != 0));
-        }
-        let speed = if self.ctrl1000 & (1 << 9) != 0 {
-            (1000, true)
-        } else if self.ctrl1000 & (1 << 8) != 0 {
-            (1000, false)
-        } else if self.advertise & (1 << 8) != 0 {
-            (100, true)
-        } else if self.advertise & (1 << 7) != 0 {
-            (100, false)
-        } else if self.advertise & (1 << 6) != 0 {
-            (10, true)
-        } else {
-            (10, false)
-        };
-        Some(speed)
-    }
-
-    pub fn read_std(&mut self, reg: u8, phy_id: (u16, u16)) -> Option<u16> {
-        let up = self.link_up();
-        Some(match reg {
-            MII_BMCR => self.bmcr & !(BMCR_RESET | BMCR_ANRESTART),
-            MII_BMSR => self.read_bmsr(),
-            MII_PHYSID1 => phy_id.0,
-            MII_PHYSID2 => phy_id.1,
-            MII_ADVERTISE => self.advertise,
-            MII_LPA if up && self.autoneg() => 0xcde1,
-            MII_LPA => 0,
-            MII_EXPANSION if up && self.autoneg() => 0x000f,
-            MII_EXPANSION => 0x0004,
-            MII_CTRL1000 => self.ctrl1000,
-            MII_STAT1000 if up && self.autoneg() => 0x3c00,
-            MII_STAT1000 => 0,
-            MII_ESTATUS => 0x3000,
-            _ => return None,
-        })
-    }
-
-    pub fn write_std(&mut self, reg: u8, value: u16) -> bool {
-        match reg {
-            MII_BMCR => {
-                if value & BMCR_RESET != 0 {
-                    self.reset();
-                } else {
-                    self.bmcr = value & !BMCR_ANRESTART;
-                }
-                true
-            }
-            MII_BMSR | MII_PHYSID1 | MII_PHYSID2 | MII_LPA | MII_STAT1000 | MII_ESTATUS => true,
-            MII_ADVERTISE => {
-                self.advertise = value;
-                true
-            }
-            MII_CTRL1000 => {
-                self.ctrl1000 = value;
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-impl Default for Clause22 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+const MII_BMCR: u8 = 0;
+const MII_BMSR: u8 = 1;
+const MII_PHYSID1: u8 = 2;
+const MII_PHYSID2: u8 = 3;
+const MII_ADVERTISE: u8 = 4;
+const MII_LPA: u8 = 5;
+const MII_CTRL1000: u8 = 9;
+const MII_STAT1000: u8 = 10;
+const MII_ESTATUS: u8 = 15;
 
 const M88_PHY_SPEC_STATUS: u8 = 17;
 const IGP3_PHY_PORT_STATUS: u8 = 17;
@@ -633,11 +480,11 @@ impl IntelPhy {
             MII_BMCR => self.bmcr,
             MII_BMSR => {
                 // 100BASE-TX FD/HD, 10BASE-T FD/HD, extended status, autoneg capable.
-                let mut v = BMSR_BASE;
+                let mut v = 0x7949;
                 if self.link.is_up() {
-                    v |= BMSR_LSTATUS;
-                    if self.bmcr & BMCR_ANENABLE != 0 {
-                        v |= BMSR_ANEGCOMPLETE;
+                    v |= 1 << 2;
+                    if self.bmcr & (1 << 12) != 0 {
+                        v |= 1 << 5;
                     }
                 }
                 self.poll_link();

@@ -8,11 +8,7 @@ pub const MIN_FRAME: usize = 60;
 
 pub const ETH_TYPE_IPV4: u16 = 0x0800;
 pub const ETH_TYPE_ARP: u16 = 0x0806;
-pub const ETH_TYPE_VLAN: u16 = 0x8100;
-pub const ETH_TYPE_IPV6: u16 = 0x86dd;
 
-pub const IP_PROTO_ICMP: u8 = 1;
-pub const IP_PROTO_TCP: u8 = 6;
 pub const IP_PROTO_UDP: u8 = 17;
 
 /// IEEE 802.3 Ethernet header (without optional 802.1Q tag or FCS).
@@ -23,16 +19,6 @@ pub const IP_PROTO_UDP: u8 = 17;
 pub struct EthHdr {
     pub dst: [u8; 6],
     pub src: [u8; 6],
-    pub ethertype: U16,
-}
-
-/// IEEE 802.1Q VLAN tag following an `ETH_TYPE_VLAN` ethertype.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-#[repr(C)]
-pub struct VlanTag {
-    pub tci: U16,
     pub ethertype: U16,
 }
 
@@ -52,20 +38,6 @@ pub struct Ipv4Hdr {
     pub checksum: U16,
     pub src: [u8; 4],
     pub dst: [u8; 4],
-}
-
-impl Ipv4Hdr {
-    pub const fn version(self) -> u8 {
-        self.ver_ihl >> 4
-    }
-
-    pub const fn ihl_bytes(self) -> usize {
-        (self.ver_ihl & 0x0f) as usize * 4
-    }
-
-    pub fn fragmented(self) -> bool {
-        self.flags_frag.get() & 0x3fff != 0
-    }
 }
 
 /// RFC 768 UDP header.
@@ -104,45 +76,6 @@ pub fn fold(mut sum: u32) -> u16 {
 /// RFC 1071 one's-complement checksum (returns `0` when verifying a valid packet).
 pub fn ipv4_checksum(data: &[u8]) -> u16 {
     !fold(ones_sum(data, 0))
-}
-
-/// Parsed offsets of an IPv4 packet inside an Ethernet frame (with optional 802.1Q tag).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Ipv4Layout {
-    pub header: Ipv4Hdr,
-    pub ip_start: usize,
-    pub ihl: usize,
-    pub end: usize,
-}
-
-pub fn ipv4_layout(frame: &[u8]) -> Option<Ipv4Layout> {
-    let (eth, mut rest) = EthHdr::ref_from_prefix(frame).ok()?;
-    let mut ethertype = eth.ethertype.get();
-    let mut ip_start = size_of::<EthHdr>();
-    if ethertype == ETH_TYPE_VLAN {
-        let (vlan, after_vlan) = VlanTag::ref_from_prefix(rest).ok()?;
-        ethertype = vlan.ethertype.get();
-        ip_start += size_of::<VlanTag>();
-        rest = after_vlan;
-    }
-    if ethertype != ETH_TYPE_IPV4 {
-        return None;
-    }
-    let (header, _) = Ipv4Hdr::read_from_prefix(rest).ok()?;
-    let ihl = header.ihl_bytes();
-    if header.version() != 4 || ihl < size_of::<Ipv4Hdr>() || rest.len() < ihl {
-        return None;
-    }
-    let end = (ip_start + usize::from(header.total_len.get())).min(frame.len());
-    if end < ip_start + ihl {
-        return None;
-    }
-    Some(Ipv4Layout {
-        header,
-        ip_start,
-        ihl,
-        end,
-    })
 }
 
 /// Builds an Ethernet + IPv4 frame (padded to [`MIN_FRAME`]).
