@@ -65,6 +65,7 @@ dependencies = [
  "femu-i2c",
  "femu-i40e",
  "femu-intel",
+ "femu-mec1653",
  "femu-net",
  "femu-pc",
  "femu-pci",
@@ -185,6 +186,18 @@ dependencies = [
  "femu-smbus",
  "femu-spi",
  "tock-registers",
+]
+
+[[package]]
+name = "femu-mec1653"
+version = "0.1.0"
+dependencies = [
+ "femu-arc600",
+ "femu-bus",
+ "femu-core",
+ "femu-pc",
+ "femu-x86",
+ "sha2",
 ]
 
 [[package]]
