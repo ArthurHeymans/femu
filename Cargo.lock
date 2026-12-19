@@ -109,6 +109,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-arc600"
+version = "0.1.0"
+
+[[package]]
 name = "femu-arm"
 version = "0.1.0"
 dependencies = [
