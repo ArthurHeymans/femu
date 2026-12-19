@@ -12,6 +12,7 @@ use std::ops::Range;
 use femu_bus::{Clock, Device, DmaBus, DmaViolation, Hit, Line, Ram, Width};
 use femu_pci::{DeviceViolation, EndpointViolation, PciDma, PciFabric, QuiesceIssue};
 
+use crate::pic::Pic;
 pub use crate::uart::SerialCapture;
 use crate::uart::Uart;
 use crate::{Access, Chipset};
@@ -119,6 +120,7 @@ pub struct TestBoard {
     dma: DmaBus,
     violations: Vec<BoardViolation>,
     handoff_armed: bool,
+    pic: Option<Pic>,
 }
 
 impl TestBoard {
@@ -137,6 +139,7 @@ impl TestBoard {
             irqs: BTreeMap::new(),
             dma: DmaBus::default(),
             violations: Vec::new(),
+            pic: None,
             handoff_armed: false,
         }
     }
@@ -185,6 +188,13 @@ impl TestBoard {
     /// Returns (or creates) a shared [`Line`] for the given IRQ / GSI number.
     pub fn irq_line(&mut self, gsi: u8) -> Line {
         self.irqs.entry(gsi).or_default().clone()
+    }
+
+    /// Adds the cascaded 8259 pair and its ELCR, driven by IRQ lines 0..15,
+    /// and delivers its requests to the CPU.
+    pub fn install_pic(&mut self) {
+        let lines = std::array::from_fn(|irq| self.irq_line(irq as u8));
+        self.pic = Some(Pic::new(lines));
     }
 
     /// Lists all IRQ / GSI numbers whose [`Line`] is currently asserted high.
@@ -329,6 +339,11 @@ impl Chipset for TestBoard {
         if port == 0xf4 {
             return Some(Hit::new(&mut self.debug_exit, 0, "debug_exit").quiet());
         }
+        if let Some(pic) = &mut self.pic
+            && matches!(port, 0x20 | 0x21 | 0xa0 | 0xa1 | 0x4d0 | 0x4d1)
+        {
+            return Some(Hit::new(pic, port.into(), "pic"));
+        }
         for entry in &mut self.pio {
             if entry.range.contains(&port) {
                 let off = u64::from(port - entry.range.start);
@@ -379,6 +394,17 @@ impl Chipset for TestBoard {
                     .push(BoardViolation::PeripheralDma { label, violation });
             }
         }
+    }
+
+    fn interrupt_pending(&mut self) -> bool {
+        self.pic.as_mut().is_some_and(Pic::pending)
+    }
+
+    fn acknowledge_interrupt(&mut self) -> u8 {
+        self.pic
+            .as_mut()
+            .expect("only an installed PIC requests interrupts")
+            .acknowledge()
     }
 
     fn next_event_ns(&self) -> Option<u64> {
