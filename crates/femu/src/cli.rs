@@ -607,13 +607,11 @@ pub(crate) fn parse_nic_link(arg: &str) -> Result<LinkMode, String> {
 /// Parses `<after>=<text>` for `--serial-send`. Both sides take the escapes
 /// \\r \\n \\t \\\\ and \\xNN, so a trigger can pin the start of a line and an
 /// `=` in it is written \\x3d.
-pub(crate) fn parse_serial_send(arg: &str) -> Result<(String, Vec<u8>), String> {
+pub(crate) fn parse_serial_send(arg: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     let (after, text) = arg
         .split_once('=')
         .ok_or("--serial-send takes <after>=<text>")?;
-    let after = String::from_utf8(unescape(after)?)
-        .map_err(|_| "--serial-send: trigger is not UTF-8".to_string())?;
-    Ok((after, unescape(text)?))
+    Ok((unescape(after)?, unescape(text)?))
 }
 
 fn unescape(text: &str) -> Result<Vec<u8>, String> {
@@ -1105,15 +1103,19 @@ mod tests {
     fn serial_send_unescapes() {
         assert_eq!(
             parse_serial_send(r"cairn#=help\r\x03\\").unwrap(),
-            ("cairn#".into(), b"help\r\x03\\".to_vec())
+            (b"cairn#".to_vec(), b"help\r\x03\\".to_vec())
         );
         assert_eq!(
             parse_serial_send("a=b=c").unwrap(),
-            ("a".into(), b"b=c".to_vec())
+            (b"a".to_vec(), b"b=c".to_vec())
         );
         assert_eq!(
             parse_serial_send(r"\ncairn#=reboot\r").unwrap(),
-            ("\ncairn#".into(), b"reboot\r".to_vec())
+            (b"\ncairn#".to_vec(), b"reboot\r".to_vec())
+        );
+        assert_eq!(
+            parse_serial_send(r"\xff=ok").unwrap(),
+            (vec![0xff], b"ok".to_vec())
         );
         assert!(parse_serial_send("no-equals").is_err());
         assert!(parse_serial_send(r"a=\q").is_err());

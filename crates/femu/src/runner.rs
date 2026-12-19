@@ -27,33 +27,41 @@ pub(super) fn read_cmos_file(path: &Path) -> Result<[u8; 256], Box<dyn Error>> {
 pub(super) struct Console {
     expected: Option<String>,
     seen: Rc<Cell<bool>>,
+    scripted: bool,
     script: Rc<RefCell<Script>>,
 }
 
+struct ScriptStep {
+    after: Vec<u8>,
+    send: Vec<u8>,
+}
+
 /// Console input sent in order: each step's bytes go out once its trigger
-/// text has been printed after the previous step. `--expect-serial` only
-/// counts output printed after the last step went out.
+/// text has been printed after the previous step finished draining.
+/// `--expect-serial` only counts output printed after the last step went out.
 #[derive(Default)]
 struct Script {
-    steps: VecDeque<(Vec<u8>, Vec<u8>)>,
+    steps: VecDeque<ScriptStep>,
     input: VecDeque<u8>,
 }
 
 impl Console {
-    pub fn new(expected: Option<String>, sends: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
+    pub fn new(expected: Option<String>, sends: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Self, String> {
         if expected.as_deref() == Some("") {
             return Err("--expect-serial needs nonempty text".into());
         }
         if sends.iter().any(|(after, _)| after.is_empty()) {
             return Err("--serial-send needs nonempty trigger text".into());
         }
+        let scripted = !sends.is_empty();
         let steps = sends
             .into_iter()
-            .map(|(after, bytes)| (after.into_bytes(), bytes))
+            .map(|(after, send)| ScriptStep { after, send })
             .collect();
         Ok(Self {
             expected,
             seen: Rc::default(),
+            scripted,
             script: Rc::new(RefCell::new(Script {
                 steps,
                 input: VecDeque::new(),
@@ -61,7 +69,7 @@ impl Console {
         })
     }
     pub fn writer(&self) -> Box<dyn Write> {
-        if self.expected.is_none() && !self.scripted() {
+        if self.expected.is_none() && !self.scripted {
             return Box::new(io::stderr());
         }
         Box::new(Matcher {
@@ -73,8 +81,7 @@ impl Console {
     }
     /// Whether `--serial-send` steps were given.
     pub fn scripted(&self) -> bool {
-        let script = self.script.borrow();
-        !script.steps.is_empty() || !script.input.is_empty()
+        self.scripted
     }
     /// The next byte of console input that is due, if any.
     pub fn next_input(&self) -> Option<u8> {
@@ -90,8 +97,13 @@ struct Matcher {
 impl Matcher {
     fn observe(&mut self, byte: u8) {
         let mut script = self.script.borrow_mut();
+        // Wait until the previous step's bytes have drained before arming the
+        // next trigger or `--expect-serial`.
+        if !script.input.is_empty() {
+            return;
+        }
         let needle = match script.steps.front() {
-            Some((after, _)) => after.as_slice(),
+            Some(step) => step.after.as_slice(),
             None => self.needle.as_slice(),
         };
         if needle.is_empty() {
@@ -106,7 +118,7 @@ impl Matcher {
         }
         self.tail.clear();
         match script.steps.pop_front() {
-            Some((_, bytes)) => script.input.extend(bytes),
+            Some(step) => script.input.extend(step.send),
             None => self.seen.set(true),
         }
     }
@@ -344,7 +356,7 @@ mod tests {
     fn console(expected: Option<&str>, sends: &[(&str, &[u8])]) -> Console {
         let sends = sends
             .iter()
-            .map(|(after, bytes)| (after.to_string(), bytes.to_vec()))
+            .map(|(after, bytes)| (after.as_bytes().to_vec(), bytes.to_vec()))
             .collect();
         Console::new(expected.map(str::to_owned), sends).unwrap()
     }
@@ -360,10 +372,12 @@ mod tests {
         w.write_all(b"# boot\n").unwrap();
         assert!(drain(&c).is_empty(), "second trigger before the first");
         w.write_all(b"host login:").unwrap();
+        // Trigger does not advance until queued input drains.
+        w.write_all(b"# ").unwrap();
         assert_eq!(drain(&c), b"root\r");
         w.write_all(b"# ").unwrap();
         assert_eq!(drain(&c), b"ls\r");
-        assert!(!c.scripted());
+        assert!(c.scripted());
     }
 
     #[test]
@@ -372,6 +386,8 @@ mod tests {
         let mut w = c.writer();
         w.write_all(b"prompt#").unwrap();
         assert!(!c.seen.get(), "first prompt consumed by the send");
+        w.write_all(b"prompt#").unwrap();
+        assert!(!c.seen.get(), "not armed until reboot\\r drains");
         assert_eq!(drain(&c), b"reboot\r");
         w.write_all(b"booting\nprompt#").unwrap();
         assert!(c.seen.get());
@@ -388,6 +404,6 @@ mod tests {
 
     #[test]
     fn empty_trigger_rejected() {
-        assert!(Console::new(None, vec![(String::new(), b"x".to_vec())]).is_err());
+        assert!(Console::new(None, vec![(Vec::new(), b"x".to_vec())]).is_err());
     }
 }
