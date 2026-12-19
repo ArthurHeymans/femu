@@ -3,10 +3,14 @@
 //! Supports RD_EC (0x80), WR_EC (0x81), BE_EC (0x82), BD_EC (0x83) and QR_EC
 //! (0x84) backed by a 256-byte EC address space.
 
+use std::{cell::RefCell, rc::Rc};
+
+use crate::chromeec::ChromeEcState;
 use femu_bus::{Device, Width};
 
 const OBF: u8 = 1 << 0;
 const BURST: u8 = 1 << 4;
+const SCI_EVT: u8 = 1 << 5;
 
 enum State {
     Idle,
@@ -21,6 +25,7 @@ pub struct AcpiEc {
     state: State,
     pub ram: [u8; 256],
     self_clearing: [bool; 256],
+    chrome: Option<Rc<RefCell<ChromeEcState>>>,
 }
 
 impl Default for AcpiEc {
@@ -31,11 +36,19 @@ impl Default for AcpiEc {
             state: State::Idle,
             ram: [0; 256],
             self_clearing: [false; 256],
+            chrome: None,
         }
     }
 }
 
 impl AcpiEc {
+    pub fn chrome(ec: Rc<RefCell<ChromeEcState>>) -> Self {
+        Self {
+            chrome: Some(ec),
+            ..Self::default()
+        }
+    }
+
     /// Pre-loads the output buffer (e.g. ThinkPad H8 EC power-on `0x55` handshake).
     pub fn set_output(&mut self, byte: u8) {
         self.reply(byte);
@@ -60,7 +73,13 @@ impl Device for AcpiEc {
                 self.status &= !OBF;
                 u64::from(self.output)
             }
-            4 => u64::from(self.status),
+            4 => {
+                let pending = self
+                    .chrome
+                    .as_ref()
+                    .is_some_and(|ec| ec.borrow().sci_pending());
+                u64::from(self.status | if pending { SCI_EVT } else { 0 })
+            }
             _ => 0xff,
         }
     }
@@ -70,7 +89,11 @@ impl Device for AcpiEc {
         match offset {
             0 => match self.state {
                 State::ReadAddr => {
-                    self.reply(self.ram[usize::from(byte)]);
+                    let data = match (&self.chrome, byte) {
+                        (Some(ec), 0x20..) => ec.borrow().mapped_byte(byte - 0x20),
+                        _ => self.ram[usize::from(byte)],
+                    };
+                    self.reply(data);
                     self.state = State::Idle;
                 }
                 State::WriteAddr => {
@@ -96,7 +119,8 @@ impl Device for AcpiEc {
                     self.state = State::Idle;
                 }
                 0x84 => {
-                    self.reply(0x00); // No pending event
+                    let event = self.chrome.as_ref().map_or(0, |ec| ec.borrow_mut().query());
+                    self.reply(event);
                     self.state = State::Idle;
                 }
                 _ => self.state = State::Idle,

@@ -3,6 +3,7 @@
 
 mod b450;
 mod cli;
+mod drives;
 mod dual;
 mod fw16;
 mod k11;
@@ -301,9 +302,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         trace.set_event_log(Box::new(File::create(path)?));
     }
     let clock = Clock::new();
-    if options.report.enabled() {
-        trace.audit = Some(femu_pc::Audit::new(options.report.checkpoint.clone()));
-    }
+    trace.audit = options.report.audit();
     let spds = read_spds(&options.spd)?;
 
     match options.board {
@@ -404,6 +403,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             clock.clone(),
                             options.console.writer(),
                             phoenix_cores,
+                            &options.ec_script,
+                            options.bay,
+                            options.phoenix_map,
                         )?,
                         Board::S8040 => sp5::tyan_s8040(
                             current_flash,
@@ -514,9 +516,9 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             eprintln!("nic violation: {v}");
                         }
                     }
-                    if let Some(nvme) = &cs.nvme {
+                    for (slot, nvme) in cs.drives() {
                         eprintln!(
-                            "nvme: {} reads, {} writes ({} dma violations)",
+                            "nvme: {} reads, {} writes ({} dma violations) slot={slot}",
                             nvme.reads,
                             nvme.writes,
                             nvme.dma_violations().len()

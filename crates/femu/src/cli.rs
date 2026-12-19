@@ -44,7 +44,20 @@ options:
                            example 0x50=dimm.bin; without one the slots are empty
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
                            port 0 on X220, NVMe on AMD boards); writes stay in memory
-  --save-disk <file>       save the (possibly modified) disk image after the run
+  --save-disk <file>       save the (possibly modified) primary disk after the run
+  --fw16-bay <mode>        empty (default), dual-x4, gpu, gpu-timeout
+  --fw16-lid <state>       open or close; append @text or +<ms>ms@text to any EC
+                           input to trigger it on a serial marker (repeatable)
+  --fw16-charger <state>   connected (default) or disconnected
+  --fw16-battery <sample>  absent (default) or percent[:rate-in-mA]
+  --fw16-temp <sensor>=<C> ambient, charger, apu or die, in whole degrees C
+  --fw16-usbc <port>=<spec> port 1..4: unplug, charger[:mV:mA][:rev], device[:alt][:rev]
+  --fw16-touch <x>,<y>@text tap the touchpad on a UART marker (0..3841, 0..2392)
+  --fw16-compact-apob      exercise the 26-byte Phoenix core map instead of Lotus v24
+  --nvme <slot>=<file>     repeat for fw16 2280/2230/bay1/bay2, SP5/SP6 m2-1/m2-2,
+                           or K11 primary; --disk selects the first socket
+  --save-nvme <slot>=<file> save one socket's disk image
+  --nvme-fault <slot>=<fault> no-power, reset, training, x1 or x2
   --usb-disk <file>        attach a raw USB mass-storage image on port 1 (X60/Phoenix/SP5/Venice)
   --sd <file>              attach a raw SDHC image to the ThinkPad SDHCI reader (x60/x61/x220)
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
@@ -505,6 +518,10 @@ pub struct Options {
     pub spd: Vec<(u8, PathBuf)>,
     /// Optional raw disk image attached as primary ATA master / AHCI / NVMe.
     pub disk: Option<PathBuf>,
+    pub bay: crate::fw16::Bay,
+    pub ec_script: crate::fw16::EcScript,
+    pub phoenix_map: femu_amd::apob::PhoenixMap,
+    pub drives: Vec<crate::drives::Drive>,
     /// Optional path to save the disk image after the run.
     pub save_disk: Option<PathBuf>,
     /// Optional raw USB mass-storage image attached to root port 1.
@@ -665,6 +682,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
+    let mut bay = None;
+    let mut ec_script = crate::fw16::EcScript::default();
+    let mut phoenix_map = femu_amd::apob::PhoenixMap::Lotus;
+    let mut placement = crate::drives::Placement::default();
     let mut save_disk = None;
     let mut usb_disk = None;
     let mut sd = None;
@@ -795,7 +816,30 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
-            "--disk" => disk = Some(PathBuf::from(value()?)),
+            "--disk" => {
+                if disk.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("duplicate --disk".into());
+                }
+            }
+            "--fw16-compact-apob" => phoenix_map = femu_amd::apob::PhoenixMap::Compact,
+            "--fw16-lid" | "--fw16-battery" | "--fw16-charger" | "--fw16-temp" | "--fw16-usbc"
+            | "--fw16-touch" => {
+                ec_script.parse(&arg, &value()?)?;
+            }
+            "--fw16-bay" => {
+                use crate::fw16::Bay;
+                if bay.is_some() {
+                    return Err("duplicate --fw16-bay".into());
+                }
+                bay = Some(match value()?.as_str() {
+                    "empty" => Bay::Empty,
+                    "dual-x4" => Bay::DualX4,
+                    "gpu" => Bay::Gpu,
+                    "gpu-timeout" => Bay::GpuTimeout,
+                    other => return Err(format!("unknown --fw16-bay {other}")),
+                });
+            }
+            "--nvme" | "--save-nvme" | "--nvme-fault" => placement.parse(&arg, &value()?)?,
             "--save-disk" => save_disk = Some(PathBuf::from(value()?)),
             "--usb-disk" => usb_disk = Some(PathBuf::from(value()?)),
             "--sd" => sd = Some(PathBuf::from(value()?)),
@@ -869,7 +913,22 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         None => None,
     };
 
+    if !ec_script.is_empty() && board != Board::Fw16 {
+        return Err("Lotus EC inputs require --machine fw16".into());
+    }
+    if bay.is_some() && board != Board::Fw16 {
+        return Err("--fw16-bay requires --machine fw16".into());
+    }
+    if matches!(phoenix_map, femu_amd::apob::PhoenixMap::Compact) && board != Board::Fw16 {
+        return Err("--fw16-compact-apob requires --machine fw16".into());
+    }
+    let bay = bay.unwrap_or_default();
+    let drives = placement.resolve(board, bay, disk.clone(), save_disk.clone())?;
     let options = Options {
+        bay,
+        ec_script,
+        phoenix_map,
+        drives,
         report,
         console: runner::Console::new(expect)?,
         board,
@@ -1008,7 +1067,7 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     {
         return Err("X60 options require --machine x60".into());
     }
-    if options.save_disk.is_some() && options.disk.is_none() {
+    if options.save_disk.is_some() && options.disk.is_none() && options.drives.is_empty() {
         return Err("option --save-disk requires --disk".into());
     }
     if options.bmc.flash.is_some() && !matches!(options.board, Board::Mj11) {
@@ -1043,6 +1102,46 @@ mod tests {
             Ok(_) => panic!("expected parse error for {list:?}"),
             Err(e) => e,
         }
+    }
+
+    #[test]
+    fn lotus_disk_aliases_and_bay_selection_are_order_independent() {
+        let opts = parse_ok(&[
+            "--nvme",
+            "bay2=boot.img",
+            "--disk",
+            "main.img",
+            "--save-nvme",
+            "2280=main.out",
+            "--nvme-fault",
+            "bay2=x2",
+            "--fw16-bay",
+            "dual-x4",
+            "--machine",
+            "fw16",
+            "rom",
+        ]);
+        assert_eq!(opts.drives[0].name, "2280");
+        assert_eq!(opts.drives[0].save, Some("main.out".into()));
+        assert_eq!(opts.drives[1].name, "bay2");
+        assert_eq!(opts.drives[1].fault, femu_amd::phoenix::pcie::LinkFault::X2);
+        for extra in [
+            ["--nvme", "bay1=orphan.img"],
+            ["--nvme", "2280=duplicate.img"],
+            ["--nvme-fault", "2230=reset"],
+            ["--save-nvme", "2230=missing.img"],
+        ] {
+            parse_err(&[
+                "--machine",
+                "fw16",
+                "--disk",
+                "drive.img",
+                extra[0],
+                extra[1],
+                "rom",
+            ]);
+        }
+        parse_err(&["--machine", "s8040", "--fw16-bay", "dual-x4", "rom"]);
     }
 
     #[test]

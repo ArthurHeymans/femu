@@ -616,6 +616,8 @@ pub struct Nvme {
     sqs: BTreeMap<u16, SubQueue>,
     cqs: BTreeMap<u16, CompQueue>,
     pending: bool,
+    /// Interrupt-enabled completion posted since the last MSI.
+    pub msi_pending: bool,
     pub reads: u64,
     pub writes: u64,
     pub retries_injected: u64,
@@ -625,6 +627,12 @@ pub struct Nvme {
 }
 
 impl Nvme {
+    /// Distinguish drives attached to different sockets across resets.
+    pub fn with_serial(mut self, serial: String) -> Self {
+        self.config.serial = serial;
+        self
+    }
+
     /// Creates a new default NVMe controller backed by a single 512-byte-sector
     /// namespace (NSID 1), padded to a 512-byte multiple.
     pub fn new(mut disk: Vec<u8>) -> Self {
@@ -663,6 +671,38 @@ impl Nvme {
         namespaces: Vec<NvmeNamespaceConfig>,
         clock: Option<Clock>,
     ) -> Self {
+        let pci = Self::endpoint(&config);
+        let mut ns_map = BTreeMap::new();
+        for ns in namespaces {
+            ns_map.insert(ns.nsid, NamespaceState::from_config(ns));
+        }
+        let dma = DmaBus::new(config.dma_config);
+        Self {
+            pci,
+            config,
+            clock,
+            namespaces: ns_map,
+            intms: 0,
+            cc: 0,
+            csts: 0,
+            aqa: 0,
+            asq: QBase::Unset,
+            acq: QBase::Unset,
+            state: CtrlState::Reset,
+            sqs: BTreeMap::new(),
+            cqs: BTreeMap::new(),
+            pending: false,
+            msi_pending: false,
+            reads: 0,
+            writes: 0,
+            retries_injected: 0,
+            dnr_errors_injected: 0,
+            dma,
+            violations: Vec::new(),
+        }
+    }
+
+    fn endpoint(config: &NvmeConfig) -> PcieFunction {
         let mut pci = PcieFunction::new(Identity {
             vendor: config.vendor,
             device: config.device,
@@ -680,34 +720,7 @@ impl Nvme {
             pci.header.interrupt_pin.set(pin);
         }
 
-        let mut ns_map = BTreeMap::new();
-        for ns in namespaces {
-            ns_map.insert(ns.nsid, NamespaceState::from_config(ns));
-        }
-
-        let dma = DmaBus::new(config.dma_config);
-        Self {
-            pci,
-            config,
-            clock,
-            namespaces: ns_map,
-            intms: 0,
-            cc: 0,
-            csts: 0,
-            aqa: 0,
-            asq: QBase::Unset,
-            acq: QBase::Unset,
-            state: CtrlState::Reset,
-            sqs: BTreeMap::new(),
-            cqs: BTreeMap::new(),
-            pending: false,
-            reads: 0,
-            writes: 0,
-            retries_injected: 0,
-            dnr_errors_injected: 0,
-            dma,
-            violations: Vec::new(),
-        }
+        pci
     }
 
     /// Returns the enabled BAR0 MMIO base address, if Memory Space Enable (bit 1) is set.
@@ -865,6 +878,7 @@ impl Nvme {
         self.sqs.clear();
         self.cqs.clear();
         self.pending = false;
+        self.msi_pending = false;
         // NVMe Controller Reset (CC.EN 1->0) preserves AQA, ASQ, and ACQ.
     }
 
@@ -1089,6 +1103,9 @@ impl Nvme {
         cqe.status_and_phase |= u16::from(cq.phase);
         if !dma.write_bytes("nvme_cqe", cqe_addr, 4, cqe.as_bytes()) {
             return;
+        }
+        if cq.irq_vector == Some(0) && self.pci.msi_message().is_some() {
+            self.msi_pending = true;
         }
         cq.tail += 1;
         if cq.tail >= cq.size {
@@ -1638,6 +1655,20 @@ fn dma_read_prp<T: DmaTranslator>(
 }
 
 impl Device for Nvme {
+    // PCIe fundamental reset (PERST#), not just CC.EN. Namespace contents,
+    // device identity and host-side diagnostics survive removal of power.
+    fn reset(&mut self) {
+        self.pci = Self::endpoint(&self.config);
+        self.reset_queues();
+        self.state = CtrlState::Reset;
+        self.intms = 0;
+        self.cc = 0;
+        self.csts = 0;
+        self.aqa = 0;
+        self.asq = QBase::Unset;
+        self.acq = QBase::Unset;
+    }
+
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         self.tick_clock();
         if width == Width::B8 && offset == REG_CAP_LO {

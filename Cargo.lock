@@ -62,6 +62,7 @@ dependencies = [
  "femu-aspeed",
  "femu-bus",
  "femu-core",
+ "femu-i2c",
  "femu-i40e",
  "femu-intel",
  "femu-net",
@@ -102,6 +103,7 @@ dependencies = [
  "femu-smbus",
  "femu-spi",
  "femu-usb",
+ "femu-x86",
  "miniz_oxide",
  "tock-registers",
 ]

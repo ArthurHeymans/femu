@@ -135,6 +135,7 @@ pub type SharedI2cBus = Rc<RefCell<I2cBus>>;
 /// Virtual I2C bus hosting 7-bit addressed slaves.
 #[derive(Default)]
 pub struct I2cBus {
+    isolated: bool,
     slaves: BTreeMap<u8, Box<dyn I2cSlave>>,
     irq_lines: BTreeMap<u8, Line>,
     /// Optional forced arbitration loss on the next `start()` call.
@@ -182,7 +183,15 @@ impl I2cBus {
         }
     }
 
+    /// An unselected pad mux isolates the wires, not the controller registers.
+    pub fn set_isolated(&mut self, isolated: bool) {
+        self.isolated = isolated;
+    }
+
     pub fn start(&mut self, addr: u8, is_read: bool, now_ns: u64) -> Result<u64, I2cAbort> {
+        if self.isolated {
+            return Err(I2cAbort::AddressNack);
+        }
         if self.inject_arb_lost_count > 0 {
             self.inject_arb_lost_count -= 1;
             return Err(I2cAbort::ArbitrationLost);

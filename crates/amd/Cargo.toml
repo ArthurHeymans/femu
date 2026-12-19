@@ -24,3 +24,6 @@ femu-spi = { workspace = true }
 femu-usb = { workspace = true }
 miniz_oxide = { workspace = true }
 tock-registers = { workspace = true }
+
+[dev-dependencies]
+femu-x86.workspace = true

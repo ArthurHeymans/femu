@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 femu-ahci.workspace = true
 femu-amd.workspace = true
+femu-i2c.workspace = true
 femu-arm.workspace = true
 femu-aspeed.workspace = true
 femu-bus.workspace = true

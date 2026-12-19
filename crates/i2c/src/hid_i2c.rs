@@ -2,12 +2,14 @@
 //! HID-over-I2C 1.0 and Linux `drivers/hid/i2c-hid/i2c-hid-core.c` quirks.
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use crate::bus::{I2cAbort, I2cSlave};
 
 const OPCODE_RESET: u8 = 0x01;
+const OPCODE_GET_REPORT: u8 = 0x02;
+const OPCODE_SET_REPORT: u8 = 0x03;
 const OPCODE_SET_POWER: u8 = 0x08;
 const POWER_ON: u8 = 0x00;
 const POWER_SLEEP: u8 = 0x01;
@@ -116,6 +118,12 @@ impl HidI2cConfig {
     }
 }
 
+/// Feature payloads exclude both the transport length and the report ID.
+pub enum Feature {
+    Constant(&'static [u8]),
+    Writable(Vec<u8>),
+}
+
 /// Virtual HID-over-I2C slave device.
 pub struct HidI2cDevice {
     pub config: HidI2cConfig,
@@ -124,6 +132,7 @@ pub struct HidI2cDevice {
     reset_complete_at_ns: Option<u64>,
     reset_sentinel_pending: bool,
     input_queue: VecDeque<Vec<u8>>,
+    features: BTreeMap<u8, Feature>,
 
     // Per-transaction state
     write_buf: Vec<u8>,
@@ -145,6 +154,7 @@ impl HidI2cDevice {
             reset_complete_at_ns: None,
             reset_sentinel_pending: false,
             input_queue: VecDeque::new(),
+            features: BTreeMap::new(),
             write_buf: Vec::new(),
             read_buf: Vec::new(),
             read_pos: 0,
@@ -164,6 +174,21 @@ impl HidI2cDevice {
 
     pub fn sleep_count_counter(&self) -> Rc<Cell<u64>> {
         self.sleep_count.clone()
+    }
+
+    pub fn add_feature(&mut self, id: u8, value: Feature) {
+        self.features.insert(id, value);
+    }
+
+    pub fn feature(&self, id: u8) -> Option<&[u8]> {
+        match self.features.get(&id)? {
+            Feature::Constant(bytes) => Some(bytes),
+            Feature::Writable(bytes) => Some(bytes),
+        }
+    }
+
+    pub fn powered_on(&self) -> bool {
+        self.powered_on
     }
 
     /// Queue a raw HID input report payload (excluding the 2-byte I2C-HID length header).
@@ -254,9 +279,38 @@ impl HidI2cDevice {
         }
     }
 
+    fn feature_command(buf: &[u8], opcode: u8) -> Option<(u8, &[u8])> {
+        let &[lo, hi, arg, op, ref rest @ ..] = buf else {
+            return None;
+        };
+        if u16::from_le_bytes([lo, hi]) != COMMAND_REG || op != opcode || arg >> 4 != 3 {
+            return None;
+        }
+        let (id, rest) = match arg & 0x0f {
+            15 => {
+                let (&id, tail) = rest.split_first()?;
+                (id, tail)
+            }
+            id => (id, rest),
+        };
+        let (&[lo, hi], data) = rest.split_first_chunk()?;
+        (u16::from_le_bytes([lo, hi]) == DATA_REG).then_some((id, data))
+    }
+
     fn prepare_read_buffer(&mut self) {
         self.read_pos = 0;
         self.read_buf.clear();
+
+        if let Some((id, [])) = Self::feature_command(&self.write_buf, OPCODE_GET_REPORT) {
+            if let Some(payload) = self.feature(id) {
+                let mut reply = Vec::with_capacity(payload.len() + 3);
+                reply.extend_from_slice(&((payload.len() + 3) as u16).to_le_bytes());
+                reply.push(id);
+                reply.extend_from_slice(payload);
+                self.read_buf = reply;
+            }
+            return;
+        }
 
         if self.write_buf.len() == 2 {
             let reg = u16::from_le_bytes([self.write_buf[0], self.write_buf[1]]);
@@ -343,6 +397,15 @@ impl I2cSlave for HidI2cDevice {
     }
 
     fn stop(&mut self, _now_ns: u64) {
+        if let Some((id, [lo, hi, report, data @ ..])) =
+            Self::feature_command(&self.write_buf, OPCODE_SET_REPORT)
+            && id == *report
+            && usize::from(u16::from_le_bytes([*lo, *hi])) == data.len() + 3
+            && let Some(Feature::Writable(value)) = self.features.get_mut(&id)
+            && value.len() == data.len()
+        {
+            value.copy_from_slice(data);
+        }
         self.write_buf.clear();
         self.read_buf.clear();
         self.read_pos = 0;

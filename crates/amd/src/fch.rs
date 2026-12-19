@@ -610,6 +610,35 @@ impl FchEspiMmio {
         matches
     }
 
+    /// On Lotus the resume console rewrites only the base and inclusive
+    /// limit of window 0. Unit 00516 retained the enable bits and siblings.
+    pub(crate) fn restore_console(&mut self, port: u16) {
+        self.regs.write(0x44, Width::B2, port.into());
+        self.regs.write(0x4c, Width::B1, 7);
+    }
+
+    /// FCH EspiInit has sixteen inclusive limits at byte 10 followed by
+    /// sixteen little-endian port bases. Preserve the APCB window numbers.
+    pub(crate) fn apply_espi_init(&mut self, init: &[u8; 112]) {
+        if init[0] != 1 {
+            return;
+        }
+        let mut enable = (u64::from(init[8] == 1) << 2) | (u64::from(init[9] == 1) << 1);
+        for (i, pair) in init[26..58].as_chunks::<2>().0.iter().enumerate() {
+            let port = u16::from_le_bytes(*pair);
+            if port == 0 {
+                continue;
+            }
+            let (base, bit) = Self::IO_BANKS[i / 4];
+            let slot = (i % 4) as u64;
+            enable |= 1 << (u64::from(bit) + slot);
+            self.regs.write(base + 2 * slot, Width::B2, port.into());
+            self.regs
+                .write(base + 8 + slot, Width::B1, init[10 + i].into());
+        }
+        self.regs.write(0x40, Width::B4, enable);
+    }
+
     /// Pre-programs up to 3 slave0 I/O decode ranges `(base, size)` as ABL does.
     pub(crate) fn program_io_ranges(&mut self, ranges: &[(u16, u8)]) {
         if ranges.is_empty() {

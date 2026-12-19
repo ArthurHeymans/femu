@@ -1884,6 +1884,11 @@ impl Zeppelin {
         }
     }
 
+    fn ecam_offset(&self, addr: u64) -> Option<u64> {
+        let offset = addr.checked_sub(self.mmconf_base)?;
+        (self.mmconf_enabled && offset < self.mmconf_len).then_some(offset)
+    }
+
     fn pci_device(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
         // Peer dies (00:19..1F.0..7 -> peer_fabric nodes 0..7; <die_bus>:00.0/.2 -> peer RBs).
         // Never forward Die 0's own 00:18.x DF node to peer_fabric.
@@ -2135,17 +2140,17 @@ fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
 }
 
 impl Chipset for Zeppelin {
+    fn is_ecam_vendor_id(&self, addr: u64) -> bool {
+        self.ecam_offset(addr).is_some_and(|off| off & 0xfff == 0)
+    }
+
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
         if addr < self.ram.len() as u64 {
             return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
         }
         // ECAM / MMCONF
-        if self.mmconf_enabled
-            && addr >= self.mmconf_base
-            && addr < self.mmconf_base + self.mmconf_len
-        {
-            let rel = addr - self.mmconf_base;
+        if let Some(rel) = self.ecam_offset(addr) {
             let bus = ((rel >> 20) & 0xff) as u8;
             let dev = ((rel >> 15) & 0x1f) as u8;
             let fun = ((rel >> 12) & 0x07) as u8;

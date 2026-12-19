@@ -40,6 +40,12 @@ enum Space {
     Io,
 }
 
+enum Target<'a> {
+    Device(Hit<'a>),
+    AbsentPciFunction,
+    Unmapped,
+}
+
 /// Why a machine cannot go on.
 #[derive(Debug)]
 pub enum Stop {
@@ -76,6 +82,8 @@ struct CoreState {
     cache: CacheAsRam,
     /// Revision of the microcode update loaded on this core; zero for none.
     microcode_revision: u64,
+    /// A C-state I/O read waits for a wake signal, even with IF clear.
+    cc6: bool,
     /// A parked AP can be back in wait-for-SIPI after firmware ran on it.
     /// Like the routing MSRs, this survives an INIT IPI.
     started: bool,
@@ -91,6 +99,7 @@ impl CoreState {
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
             microcode_revision: 0,
+            cc6: false,
             started: false,
             tsc_offset: 0,
         }
@@ -205,11 +214,14 @@ impl<C: Chipset> Machine<C> {
             .iter()
             .enumerate()
             .filter(|(i, _)| !self.waiting[*i])
-            .all(|(_, cpu)| cpu.halted);
+            .all(|(i, cpu)| cpu.halted || self.system.cores[i].cc6);
         if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
             self.system.chipset.tick();
             self.drain_chipset_events();
             for core in &mut self.system.cores {
+                if let Some(vector) = self.system.chipset.take_msi(core.topology.apic_id) {
+                    core.lapic.raise(vector);
+                }
                 core.lapic.tick();
             }
         }
@@ -222,7 +234,9 @@ impl<C: Chipset> Machine<C> {
             }
             match self.step_cpu(index)? {
                 Outcome::Retired => any_retired = true,
-                Outcome::Halted if self.cpus[index].interruptible() => {
+                Outcome::Halted
+                    if self.cpus[index].interruptible() || self.system.cores[index].cc6 =>
+                {
                     any_interruptible_halt = true;
                 }
                 Outcome::Halted => {}
@@ -238,6 +252,7 @@ impl<C: Chipset> Machine<C> {
         let elapsed = if any_retired {
             1
         } else if any_interruptible_halt {
+            self.system.chipset.package_idle(self.system.clock.now());
             if self.system.fast_forward {
                 let now = self.system.clock.now();
                 if let Some(next) = self.system.next_event_ns()
@@ -324,8 +339,21 @@ impl<C: Chipset> Machine<C> {
             cpu.enter_smm(system);
             system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
         }
+        let apic_id = system.cores[index].topology.apic_id;
+        if system.cores[index].cc6 {
+            // Wake does not acknowledge the interrupt. The normal delivery
+            // path below takes it once the guest enables interrupts.
+            if system.chipset.cc6_requested()
+                && !system.smm
+                && system.cores[index].lapic.pending_vector().is_none()
+                && !system.chipset.interrupt_pending_for(apic_id)
+            {
+                return Ok(Outcome::Halted);
+            }
+            system.cores[index].cc6 = false;
+            system.chipset.wake_cpu(&system.clock);
+        }
         if cpu.interruptible() {
-            let apic_id = system.cores[index].topology.apic_id;
             let vector = system.cores[index].lapic.next_vector().or_else(|| {
                 system.chipset.interrupt_pending_for(apic_id).then(|| {
                     let vec = system.chipset.acknowledge_interrupt_for(apic_id);
@@ -334,6 +362,9 @@ impl<C: Chipset> Machine<C> {
                 })
             });
             if let Some(vector) = vector {
+                if cpu.halted {
+                    system.chipset.wake_cpu(&system.clock);
+                }
                 system.idle_time_reads = 0;
                 system.log(format_args!("INT {vector:02x}"));
                 cpu.interrupt(system, vector).map_err(Stop::Trap)?;
@@ -539,7 +570,7 @@ impl<C: Chipset> System<C> {
             .filter(|offset| *offset < LocalApic::LEN);
         let cache_covers =
             matches!(space, Space::Memory) && self.cores[self.current].cache.holds(addr);
-        let mut hit = match (space, apic_page) {
+        let hit = match (space, apic_page) {
             (Space::Memory, Some(offset)) => {
                 let apic = &mut self.cores[self.current].lapic;
                 Some(Hit::new(apic, offset, "lapic"))
@@ -562,7 +593,7 @@ impl<C: Chipset> System<C> {
             Space::Memory => ("MEM", 8),
             Space::Io => ("IO ", 4),
         };
-        let value = match &mut hit {
+        let (value, target) = match hit {
             Some(hit) => {
                 let value = match write {
                     Some(value) => {
@@ -577,13 +608,25 @@ impl<C: Chipset> System<C> {
                 if write.is_some() {
                     self.idle_time_reads = 0;
                 }
-                value
+                (value, Target::Device(hit))
             }
-            None => write.unwrap_or(width.mask()),
-        } & width.mask();
+            None => {
+                let target = if matches!(space, Space::Memory)
+                    && write.is_none()
+                    && matches!(width, Width::B2 | Width::B4)
+                    && self.chipset.is_ecam_vendor_id(addr)
+                {
+                    Target::AbsentPciFunction
+                } else {
+                    Target::Unmapped
+                };
+                (write.unwrap_or(width.mask()), target)
+            }
+        };
+        let value = value & width.mask();
         if let Some(audit) = &mut self.trace.audit {
-            let (target, offset, coverage) = match &hit {
-                Some(h) => (
+            let (target, offset, coverage) = match &target {
+                Target::Device(h) => (
                     h.label.as_ref(),
                     h.offset,
                     if h.device.storage_only(h.offset) {
@@ -592,7 +635,11 @@ impl<C: Chipset> System<C> {
                         Coverage::Decoded
                     },
                 ),
-                None => (name.trim(), addr, Coverage::Unmapped),
+                Target::AbsentPciFunction => {
+                    audit.absent_pci_probes += 1;
+                    (name.trim(), addr, Coverage::Decoded)
+                }
+                Target::Unmapped => (name.trim(), addr, Coverage::Unmapped),
             };
             audit.record(AccessEvent {
                 target,
@@ -607,12 +654,13 @@ impl<C: Chipset> System<C> {
             self.trace.events += 1;
             return value;
         }
-        let target = match hit {
-            Some(hit) => match hit.device.name(hit.offset) {
+        let target = match target {
+            Target::Device(hit) => match hit.device.name(hit.offset) {
                 Some(register) => format!("{} {register}", hit.label),
                 None => format!("{} +{:x}", hit.label, hit.offset),
             },
-            None => "(unmapped)".to_owned(),
+            Target::AbsentPciFunction => "(absent PCI function)".to_owned(),
+            Target::Unmapped => "(unmapped)".to_owned(),
         };
         let (op, arrow) = if write.is_some() {
             ("write", "<=")
@@ -661,6 +709,16 @@ impl<C: Chipset> Env for System<C> {
 
     fn io_read(&mut self, port: u16, width: Width) -> u64 {
         self.clock.advance(NANOSECONDS_PER_IO);
+        if self.vendor == CpuVendor::Amd
+            && width == Width::B1
+            && let Some(base) = self.msrs.read(self.current, 0xc001_0073)
+            && base != 0
+            && u64::from(port) == base + 2
+            && self.chipset.cc6_requested()
+        {
+            self.cores[self.current].cc6 = true;
+            return 0;
+        }
         self.access(Space::Io, port.into(), width, None)
     }
 
