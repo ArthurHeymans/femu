@@ -618,11 +618,12 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     .map(|_| std::rc::Rc::new(std::cell::Cell::new(false)));
                 let bmc_writer: Box<dyn std::io::Write> =
                     match (&options.bmc.wait_serial, &bmc_ready_flag) {
-                        (Some(needle), Some(flag)) => Box::new(dual::ReadyWatcher::new(
-                            bmc_out,
-                            needle.clone(),
-                            flag.clone(),
-                        )),
+                        (Some(needle), Some(flag)) if !needle.is_empty() => {
+                            let ready = flag.clone();
+                            runner::on_serial(bmc_out, [((), needle.clone())], move |()| {
+                                ready.set(true);
+                            })
+                        }
                         _ => bmc_out,
                     };
                 let mut bmc_soc = femu_aspeed::Ast2500::mj11(
