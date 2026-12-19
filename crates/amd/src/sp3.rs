@@ -25,7 +25,9 @@ use crate::fabric::{
     CoreCount, DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
     ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
-use crate::fch::{AcpiPmTimer, Cf9Reset, FchPmioPort, FchUarts, PciIntr};
+use crate::fch::{
+    AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
+};
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::AmdIommu;
 use crate::phoenix::{DEFAULT_MMCONF_BASE, DEFAULT_TOM};
@@ -1061,69 +1063,6 @@ impl Device for FchAcpiMmio {
     }
 }
 
-/// APM SW SMI port (`0xb2` cmd, `0xb3` data).
-#[derive(Default)]
-struct ApmPort {
-    cmd: u8,
-    data: u8,
-    smi_pending: bool,
-}
-
-impl Device for ApmPort {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.cmd),
-            _ => u64::from(self.data),
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset {
-            0 => {
-                self.cmd = value as u8;
-                if width == Width::B2 {
-                    self.data = (value >> 8) as u8;
-                }
-                self.smi_pending = true;
-            }
-            _ => self.data = value as u8,
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        if offset == 0 {
-            Some("apm_cnt".into())
-        } else {
-            Some("apm_sts".into())
-        }
-    }
-}
-
-/// POST code port (`0x80`) that logs 4-byte or 1-byte POST codes.
-#[derive(Default)]
-struct PostPort {
-    last: u32,
-    trace_events: Vec<String>,
-}
-
-impl Device for PostPort {
-    fn read(&mut self, _offset: u64, width: Width) -> u64 {
-        u64::from(self.last) & width.mask()
-    }
-
-    fn write(&mut self, _offset: u64, _width: Width, value: u64) {
-        let v = value as u32;
-        if v != self.last {
-            self.last = v;
-            self.trace_events.push(format!("POST {v:#010x}"));
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("post_80".into())
-    }
-}
-
 /// Banked ROM2 / Linear ROM3 read-only MMIO window backed by [`NorFlash`].
 struct FlashWindow {
     flash: NorFlash,
@@ -1200,6 +1139,7 @@ pub struct Sp3 {
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
+    sw_smi: Rc<RefCell<SwSmiState>>,
     apm_port: ApmPort,
     port61: Latch<1>,
     cf9: Cf9Reset,
@@ -1397,6 +1337,7 @@ impl Sp3 {
             lpc.write(0x6c, Width::B4, 0xffff_ff00);
         }
 
+        let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
         Self {
             generation: config.generation,
             ram,
@@ -1426,7 +1367,8 @@ impl Sp3 {
             pm1: Latch::default(),
             pm_tmr: AcpiPmTimer::legacy(clock.clone()),
             hpet: Hpet::new(clock.clone()),
-            apm_port: ApmPort::default(),
+            sw_smi: Rc::clone(&sw_smi),
+            apm_port: ApmPort(sw_smi),
             port61: Latch::default(),
             cf9: Cf9Reset::default(),
             fch_mmio: FchAcpiMmio::new(clock),
@@ -1927,7 +1869,7 @@ impl Chipset for Sp3 {
             events.extend(node.smn.borrow_mut().take_trace_events());
         }
         events.extend(self.spi.take_trace_events());
-        events.append(&mut self.post.trace_events);
+        events.extend(self.post.take_trace_events());
         events.extend(self.extra_events.borrow_mut().drain(..));
         events
     }
@@ -1957,7 +1899,7 @@ impl Chipset for Sp3 {
     }
 
     fn take_smi(&mut self) -> bool {
-        if std::mem::take(&mut self.apm_port.smi_pending) {
+        if std::mem::take(&mut self.sw_smi.borrow_mut().pending) {
             self.fch_mmio.set_sw_smi_status();
             true
         } else {

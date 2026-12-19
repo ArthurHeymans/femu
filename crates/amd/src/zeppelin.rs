@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_aspeed::host::{IpmiKcs, KcsUnknownPolicy};
+use femu_aspeed::host::{AstVga, IpmiKcs, KcsUnknownPolicy};
 use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Width};
 use femu_core::KcsHostSide;
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
@@ -21,8 +21,7 @@ use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::{
-    Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PciDma, PciEndpoint,
-    PcieFunction,
+    Bdf, CMD_BUS_MASTER, ConfigAddress, Header, Identity, PciDma, PciEndpoint, PcieFunction,
 };
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
@@ -1023,167 +1022,6 @@ impl Device for ZpPspBarProxy {
     }
 }
 
-/// AST2500 PCIe VGA controller (`1a03:2000`) behind `00:01.1`.
-///
-/// Supports `0x80` SSID unlock (`0xaa1a_03aa`), 16 MiB framebuffer BAR0, and
-/// 128 KiB MMIO BAR1 with VGA CRTC/Sequencer/RAMDAC registers so `fstart`'s
-/// native ASPEED display driver (`gfx::initialize`) and vendor VGA init work.
-pub struct Ast2500Vga {
-    pub pci: PcieFunction,
-    ssid_unlocked: bool,
-    mmio: Latch<0x2_0000>,
-    crtc_idx: u8,
-    crtc: [u8; 256],
-    seq_idx: u8,
-    seq: [u8; 256],
-    fb: Vec<u8>,
-}
-
-impl Ast2500Vga {
-    pub fn new() -> Self {
-        let mut pci = PcieFunction::new(Identity {
-            vendor: 0x1a03,
-            device: 0x2000,
-            revision: 0x41, // AST2500 A1
-            class: 0x03_00_00,
-            header_type: 0x00,
-        });
-        pci.header.set_mmio_bar(0, 16 * 1024 * 1024); // 16 MiB framebuffer
-        pci.header.set_mmio_bar(1, 128 * 1024); // 128 KiB MMIO
-        pci.header.interrupt_pin.set(1);
-
-        let mut crtc = [0u8; 256];
-        // Scratchpad registers indicating BMC initialized DRAM (16 MiB VGA window).
-        crtc[0x80] = 0xa8; // unlocked
-        crtc[0xaa] = 0x01; // VRAM size = 8 MiB << 1 = 16 MiB
-        crtc[0xab] = 0x00;
-        crtc[0xd0] = 0xc0; // BMC (bit 7) + READY (bit 6)
-        crtc[0xd1] = 0x01; // DRAM init done
-
-        Self {
-            pci,
-            ssid_unlocked: false,
-            mmio: Latch::default(),
-            crtc_idx: 0,
-            crtc,
-            seq_idx: 0,
-            seq: [0; 256],
-            fb: vec![0; 4 * 1024 * 1024], // 4 MiB backing for 1024x768x4 (3 MiB)
-        }
-    }
-
-    pub fn bar0(&self) -> Option<u64> {
-        if self.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let base = u64::from(self.pci.header.bar[0].get() & !0xf);
-        (base != 0).then_some(base)
-    }
-
-    pub fn bar1(&self) -> Option<u64> {
-        if self.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let base = u64::from(self.pci.header.bar[1].get() & !0xf);
-        (base != 0).then_some(base)
-    }
-}
-
-impl Default for Ast2500Vga {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-struct Ast2500PciView(Rc<RefCell<Ast2500Vga>>);
-
-impl Device for Ast2500PciView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.borrow_mut().pci.read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut vga = self.0.borrow_mut();
-        if offset == 0x80 {
-            vga.ssid_unlocked = value as u32 == 0xaa1a_03aa;
-        }
-        if offset == 0x2c && vga.ssid_unlocked {
-            vga.pci.header.subsystem.set(value as u32);
-            return;
-        }
-        vga.pci.write(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("ast2500_vga_cfg[{offset:#x}]"))
-    }
-}
-
-struct Ast2500MmioView(Rc<RefCell<Ast2500Vga>>);
-
-impl Device for Ast2500MmioView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let mut vga = self.0.borrow_mut();
-        match offset {
-            0x44 | 0x3c4 => u64::from(vga.seq_idx),
-            0x45 | 0x3c5 => u64::from(vga.seq[vga.seq_idx as usize]),
-            0x54 | 0x3d4 => u64::from(vga.crtc_idx),
-            0x55 | 0x3d5 => u64::from(vga.crtc[vga.crtc_idx as usize]),
-            0x5a | 0x3da => 0x08,
-            0xf004 => 0x0401_0303,
-            _ => vga.mmio.read(offset, width),
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut vga = self.0.borrow_mut();
-        match offset {
-            0x44 | 0x3c4 => vga.seq_idx = value as u8,
-            0x45 | 0x3c5 => {
-                let idx = vga.seq_idx as usize;
-                vga.seq[idx] = value as u8;
-            }
-            0x54 | 0x3d4 => vga.crtc_idx = value as u8,
-            0x55 | 0x3d5 => {
-                let idx = vga.crtc_idx as usize;
-                vga.crtc[idx] = value as u8;
-            }
-            _ => vga.mmio.write(offset, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("ast2500_mmio[{offset:#x}]"))
-    }
-}
-
-struct Ast2500FbView(Rc<RefCell<Ast2500Vga>>);
-
-impl Device for Ast2500FbView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let vga = self.0.borrow();
-        let mut out = 0u64;
-        for i in 0..width.bytes() {
-            let b = vga.fb.get((offset + i) as usize).copied().unwrap_or(0);
-            out |= u64::from(b) << (8 * i);
-        }
-        out
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut vga = self.0.borrow_mut();
-        for i in 0..width.bytes() {
-            if let Some(slot) = vga.fb.get_mut((offset + i) as usize) {
-                *slot = (value >> (8 * i)) as u8;
-            }
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("ast2500_fb".into())
-    }
-}
-
 /// Zeppelin / Naples Data Fabric (`00:18..1F.0..7`) with FICAA (`F4x5C`) / FICAD (`F4x98`).
 pub struct DataFabric {
     funcs: [PcieFunction; 8],
@@ -1599,10 +1437,7 @@ pub struct Zeppelin {
     fch_mmio_view: SharedFchMmioView,
     i2c: [DesignWareI2c; 6],
     ipmi_kcs: KcsPort,
-    ast2500_vga: Rc<RefCell<Ast2500Vga>>,
-    ast2500_pci_view: Ast2500PciView,
-    ast2500_mmio_view: Ast2500MmioView,
-    ast2500_fb_view: Ast2500FbView,
+    ast2500_vga: AstVga,
     vga_bridge: Bdf,
     nvme_bridge: Bdf,
     nic1_bridge: Bdf,
@@ -1761,10 +1596,7 @@ impl Zeppelin {
                 );
             }
         }
-        let ast2500_vga = Rc::new(RefCell::new(Ast2500Vga::new()));
-        let ast2500_pci_view = Ast2500PciView(Rc::clone(&ast2500_vga));
-        let ast2500_mmio_view = Ast2500MmioView(Rc::clone(&ast2500_vga));
-        let ast2500_fb_view = Ast2500FbView(Rc::clone(&ast2500_vga));
+        let ast2500_vga = AstVga::new(0x41); // AST2500 A1
 
         let fch_mmio = Rc::new(RefCell::new(SharedFchMmio::new()));
         let fch_mmio_view = SharedFchMmioView(Rc::clone(&fch_mmio));
@@ -1814,9 +1646,6 @@ impl Zeppelin {
                 KcsUnknownPolicy::RejectInvalid,
             )),
             ast2500_vga,
-            ast2500_pci_view,
-            ast2500_mmio_view,
-            ast2500_fb_view,
             vga_bridge: config.vga_bridge,
             nvme_bridge: config.nvme_bridge,
             nic1_bridge: config.nic1_bridge,
@@ -1934,7 +1763,7 @@ impl Zeppelin {
             let nic1_bus = self.bridge_secondary_bus(self.nic1_bridge);
             let nic2_bus = self.bridge_secondary_bus(self.nic2_bridge);
             if vga_bus == Some(bdf.bus) {
-                return Some(Hit::new(&mut self.ast2500_pci_view, reg, "ast2500_vga"));
+                return Some(Hit::new(self.ast2500_vga.config_mut(), reg, "ast2500_vga"));
             }
             if nvme_bus == Some(bdf.bus) {
                 return self
@@ -2231,25 +2060,21 @@ impl Chipset for Zeppelin {
             ));
         }
         // AST2500 VGA BAR0 (framebuffer) & BAR1 (MMIO)
-        let vga_bar0 = self.ast2500_vga.borrow().bar0();
-        if let Some(bar0) = vga_bar0
-            && (bar0..bar0 + 16 * 1024 * 1024).contains(&addr)
-        {
-            return Some(Hit::new(
-                &mut self.ast2500_fb_view,
-                addr - bar0,
-                "ast2500_fb",
-            ));
-        }
-        let vga_bar1 = self.ast2500_vga.borrow().bar1();
-        if let Some(bar1) = vga_bar1
-            && (bar1..bar1 + 0x2_0000).contains(&addr)
-        {
-            return Some(Hit::new(
-                &mut self.ast2500_mmio_view,
-                addr - bar1,
-                "ast2500_mmio",
-            ));
+        let vga_hit = self
+            .ast2500_vga
+            .mmio_windows()
+            .into_iter()
+            .find(|&(_, base, len)| (base..base + len).contains(&addr));
+        if let Some((bar, base, _len)) = vga_hit {
+            let label = if bar == 0 {
+                "ast2500_fb"
+            } else {
+                "ast2500_mmio"
+            };
+            return self
+                .ast2500_vga
+                .bar_device_for(bar)
+                .map(|dev| Hit::new(dev, addr - base, label));
         }
         // PCIe NVMe BAR0 MMIO
         if let Some(bar0) = self.nvme.as_ref().and_then(Nvme::bar0)
