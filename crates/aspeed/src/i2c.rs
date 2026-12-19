@@ -81,8 +81,58 @@ struct BusState {
     active_eeprom: bool,
 }
 
+const BUS_COUNT: usize = 14;
+
+/// Valid AST2500 I2C bus index (`0..14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct I2cBusId(u8);
+
+impl I2cBusId {
+    pub const fn get(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl TryFrom<usize> for I2cBusId {
+    type Error = String;
+
+    fn try_from(bus: usize) -> Result<Self, Self::Error> {
+        if bus < BUS_COUNT {
+            Ok(Self(bus as u8))
+        } else {
+            Err(format!(
+                "I2C bus {bus} out of range (expected 0..{BUS_COUNT})"
+            ))
+        }
+    }
+}
+
+/// Valid 7-bit I2C slave address (`0x00..0x80`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addr7(u8);
+
+impl Addr7 {
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for Addr7 {
+    type Error = String;
+
+    fn try_from(addr: u8) -> Result<Self, Self::Error> {
+        if addr < 0x80 {
+            Ok(Self(addr))
+        } else {
+            Err(format!(
+                "I2C address {addr:#x} is not a 7-bit address (expected < 0x80)"
+            ))
+        }
+    }
+}
+
 pub struct AspeedI2c {
-    buses: [BusState; 14],
+    buses: [BusState; BUS_COUNT],
     irq: Line,
 }
 
@@ -94,11 +144,9 @@ impl AspeedI2c {
         }
     }
 
-    /// Attaches a 16-bit-addressed 24Cxx EEPROM at 7-bit `addr` on `bus` (0..14).
-    pub fn attach_eeprom(&mut self, bus: usize, addr_7bit: u8, data: Vec<u8>) {
-        if bus < self.buses.len() {
-            self.buses[bus].eeprom = Some(Eeprom24c::new(addr_7bit, data));
-        }
+    /// Attaches a 16-bit-addressed 24Cxx EEPROM at 7-bit `addr` on `bus`.
+    pub fn attach_eeprom(&mut self, bus: I2cBusId, addr: Addr7, data: Vec<u8>) {
+        self.buses[bus.get()].eeprom = Some(Eeprom24c::new(addr.get(), data));
     }
 
     /// Services any queued AST2500 I2C DMA transfers against SDRAM.
@@ -366,7 +414,11 @@ mod tests {
         let mut eeprom = vec![0u8; 4096];
         let payload = [0x10u8, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87];
         eeprom[0x0010..0x0018].copy_from_slice(&payload);
-        i2c.attach_eeprom(7, 0x51, eeprom);
+        i2c.attach_eeprom(
+            I2cBusId::try_from(7).unwrap(),
+            Addr7::try_from(0x51).unwrap(),
+            eeprom,
+        );
 
         let base = 0x300u64; // bus 7
         i2c.write(base + 0x0c, Width::B4, 0x1f);
