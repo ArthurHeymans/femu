@@ -105,6 +105,7 @@ dependencies = [
  "femu-x86",
  "miniz_oxide",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
