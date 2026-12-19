@@ -65,7 +65,7 @@ pub struct Machine<C: Chipset> {
     /// Processors with a system management interrupt to take.
     smi: Vec<bool>,
     /// The state RESET# and INIT leave a processor in, with the model's
-    /// signature, vendor, SMM format and XSAVE layout.
+    /// signature, vendor, SMM format, XSAVE layout, and ISA features.
     reset_state: Cpu,
     /// Initial `CS.base` for cores released at the reset vector (default `0xffff_0000`,
     /// overridden on AMD PSP platforms where the reset image is loaded in RAM).
@@ -161,6 +161,9 @@ impl<C: Chipset> Machine<C> {
         reset_state.vendor = model.vendor;
         let boot = model.topologies()[0];
         reset_state.xsave = femu_x86::isa::XsaveLayout::from_cpuid(|leaf, subleaf| {
+            (model.cpuid)(leaf, subleaf, boot)
+        });
+        reset_state.features = femu_x86::isa::FeatureSet::from_cpuid(|leaf, subleaf| {
             (model.cpuid)(leaf, subleaf, boot)
         });
         let cpus = vec![reset_state.clone(); model.cores];

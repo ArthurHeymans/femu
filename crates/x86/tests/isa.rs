@@ -232,75 +232,7 @@ fn support_matches_the_interpreter() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
-/// iced instruction classes that no [`Extension`] row covers: the base
-/// architecture, which has no CPUID flag, and instructions of other vendors,
-/// other eras or other modes that no CPU model in femu advertises.
-const NO_ROW: &[CpuidFeature] = {
-    use CpuidFeature::*;
-    &[
-        // The base architecture.
-        INTEL8086,
-        INTEL8086_ONLY,
-        INTEL186,
-        INTEL286,
-        INTEL286_ONLY,
-        INTEL386,
-        INTEL386_ONLY,
-        INTEL386_A0_ONLY,
-        INTEL486,
-        INTEL486_A_ONLY,
-        X64,
-        CPUID,
-        PAUSE,
-        MULTIBYTENOP,
-        SMM,
-        RDPMC,
-        FPU287XL_ONLY,
-        FPU387SL_ONLY,
-        UMOV,
-        MOV_TR,
-        // Other vendors, eras and modes.
-        IA64,
-        KNC,
-        UDBG,
-        OSS,
-        CENTAUR_AIS,
-        CL1INVMB,
-        PCOMMIT,
-        CYRIX_D3NOW,
-        CYRIX_DDI,
-        CYRIX_DMI,
-        CYRIX_EMMI,
-        CYRIX_FPU,
-        CYRIX_SHR,
-        CYRIX_SMINT,
-        CYRIX_SMINT_0F7E,
-        CYRIX_SMM,
-        PADLOCK_ACE,
-        PADLOCK_GMI,
-        PADLOCK_PHE,
-        PADLOCK_PMM,
-        PADLOCK_RNG,
-        PADLOCK_UNDOC,
-        SGX1,
-        TDX,
-        TSE,
-        // Recent Intel extensions no femu CPU model has.
-        AMX_COMPLEX,
-        AMX_FP16,
-        AVX_VNNI_INT16,
-        FRED,
-        LKGS,
-        MSRLIST,
-        PREFETCHITI,
-        PTWRITE,
-        RAO_INT,
-        SHA512,
-        SM3,
-        SM4,
-        WRMSRNS,
-    ]
-};
+use femu_x86::isa::NO_ROW;
 
 /// Every instruction class iced knows has an [`Extension`] row or is in
 /// [`NO_ROW`], and every class a row names has instructions, so a row

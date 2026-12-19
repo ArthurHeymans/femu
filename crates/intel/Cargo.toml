@@ -12,5 +12,8 @@ femu-smbus.workspace = true
 femu-spi.workspace = true
 tock-registers.workspace = true
 
+[dev-dependencies]
+femu-x86.workspace = true
+
 [lints]
 workspace = true

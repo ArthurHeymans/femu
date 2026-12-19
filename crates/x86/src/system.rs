@@ -344,6 +344,16 @@ impl Cpu {
             let base_hi = self.read_supervisor_linear(env, at + 8, Width::B4)?;
             seg.base |= base_hi << 32;
         }
+        if task {
+            // Mark the loaded TSS descriptor busy (type 1 -> 3, 9 -> 11).
+            let index = u32::from(selector & !7);
+            let at = if self.long_mode() {
+                self.gdtr.base.wrapping_add(u64::from(index))
+            } else {
+                self.gdtr.base.wrapping_add(u64::from(index)) & 0xffff_ffff
+            };
+            self.write_supervisor_linear(env, at + 4, Width::B4, u64::from(d.hi | (1 << 9)))?;
+        }
         Ok(seg)
     }
 
@@ -526,12 +536,14 @@ impl Cpu {
         if self.protected() && flags & VM != 0 {
             return unimplemented("IRET to virtual-8086 mode");
         }
+        let old_cpl = self.cpl();
+        let writable = self.writable_flags(old_cpl);
         if self.long_mode() {
             let new_sp = self.pop(env, width)?;
             let new_ss = self.pop(env, width)? as u16;
             let cs = self.code_segment(env, selector)?;
             self.enter(cs, offset, width);
-            self.set_flags(flags, width, WRITABLE | RF);
+            self.set_flags(flags, width, writable | RF);
             self.gpr[crate::gpr::SP] = new_sp;
             if new_ss & !3 != 0 {
                 self.load_segment(env, seg::SS, new_ss)?;
@@ -566,8 +578,20 @@ impl Cpu {
             self.set_stack_pointer(sp);
         }
         self.enter(cs, offset, width);
-        self.set_flags(flags, width, WRITABLE | RF);
+        self.set_flags(flags, width, writable | RF);
         Ok(())
+    }
+
+    fn writable_flags(&self, cpl: u8) -> u32 {
+        if !self.protected() || cpl == 0 {
+            return WRITABLE;
+        }
+        let iopl = ((self.flags >> 12) & 3) as u8;
+        if cpl <= iopl {
+            WRITABLE & !(3 << 12)
+        } else {
+            WRITABLE & !((3 << 12) | IF)
+        }
     }
 
     /// Replaces the low `width` bits of EFLAGS, limited to `writable`.
@@ -578,7 +602,8 @@ impl Cpu {
 
     pub(crate) fn pop_flags(&mut self, env: &mut impl Env, width: Width) -> Exec {
         let value = self.pop(env, width)? as u32;
-        self.set_flags(value, width, WRITABLE);
+        let writable = self.writable_flags(self.cpl());
+        self.set_flags(value, width, writable);
         self.flags &= !RF;
         Ok(())
     }

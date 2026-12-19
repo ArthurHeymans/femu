@@ -4,7 +4,7 @@ use femu_bus::Width;
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter};
 
 use crate::alu::{DF, IF};
-use crate::isa::XsaveLayout;
+use crate::isa::{FeatureSet, XsaveLayout};
 use crate::{gpr, seg};
 
 /// Everything outside the processor that an instruction can reach.
@@ -132,11 +132,20 @@ pub enum Outcome {
 }
 
 pub(crate) const CR0_PE: u64 = 1 << 0;
+pub(crate) const CR0_EM: u64 = 1 << 2;
 pub(crate) const CR0_WP: u64 = 1 << 16;
 pub(crate) const CR0_PG: u64 = 1 << 31;
+pub(crate) const CR4_PSE: u64 = 1 << 4;
 pub(crate) const CR4_PAE: u64 = 1 << 5;
+pub(crate) const CR4_OSFXSR: u64 = 1 << 9;
+pub(crate) const CR4_FSGSBASE: u64 = 1 << 16;
+pub(crate) const CR4_OSXSAVE: u64 = 1 << 18;
+pub(crate) const CR4_SMEP: u64 = 1 << 20;
+pub(crate) const CR4_SMAP: u64 = 1 << 21;
+pub(crate) const EFER_SCE: u64 = 1 << 0;
 pub(crate) const EFER_LME: u64 = 1 << 8;
 pub(crate) const EFER_LMA: u64 = 1 << 10;
+pub(crate) const EFER_NXE: u64 = 1 << 11;
 pub(crate) const IA32_SYSENTER_CS: u32 = 0x174;
 pub(crate) const IA32_SYSENTER_ESP: u32 = 0x175;
 pub(crate) const IA32_SYSENTER_EIP: u32 = 0x176;
@@ -216,6 +225,8 @@ pub struct Cpu {
     pub vendor: CpuVendor,
     /// The XSAVE state the processor supports; `None` without XSAVE.
     pub xsave: Option<XsaveLayout>,
+    /// CPUID-backed ISA feature mask enforced by [`Cpu::step`].
+    pub features: FeatureSet,
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -236,6 +247,7 @@ struct TlbEntry {
     writable: bool,
     user: bool,
     dirty: bool,
+    nx: bool,
 }
 
 const TLB_SIZE: usize = 16;
@@ -272,7 +284,7 @@ impl Tlb {
         (entry.valid && entry.vpn == vpn).then_some(entry)
     }
 
-    fn insert(&self, vpn: u64, pfn: u64, writable: bool, user: bool, dirty: bool) {
+    fn insert(&self, vpn: u64, pfn: u64, writable: bool, user: bool, dirty: bool, nx: bool) {
         self.0[(vpn as usize) & (TLB_SIZE - 1)].set(TlbEntry {
             vpn,
             pfn: pfn & !0xfff,
@@ -280,6 +292,7 @@ impl Tlb {
             writable,
             user,
             dirty,
+            nx,
         });
     }
 
@@ -381,6 +394,7 @@ impl Cpu {
             smm_format: SmmFormat::Intel,
             vendor: CpuVendor::Intel,
             xsave: None,
+            features: FeatureSet::all(),
             halted: false,
             interrupt_shadow: false,
             last_io: None,
@@ -464,6 +478,12 @@ impl Cpu {
         fetch: bool,
         user: bool,
     ) -> Exec<u64> {
+        if self.efer & EFER_LMA != 0 {
+            let top = (vaddr as i64) >> 47;
+            if top != 0 && top != -1 {
+                return Err(Fault::GeneralProtection(0).into());
+            }
+        }
         if self.cr0 & CR0_PG == 0 {
             return Ok(vaddr);
         }
@@ -474,15 +494,21 @@ impl Cpu {
         const ACCESSED: u64 = 1 << 5;
         const DIRTY: u64 = 1 << 6;
         const PAGE_SIZE: u64 = 1 << 7;
-        const CR4_PAE: u64 = 1 << 5;
+        const NX: u64 = 1 << 63;
+        const AC_FLAG: u32 = 1 << 18;
 
         let check_write = write && (user || self.cr0 & CR0_WP != 0);
+        let check_nx = fetch && self.efer & EFER_NXE != 0;
+        let smep = !user && fetch && self.cr4 & CR4_SMEP != 0;
+        let smap = !user && !fetch && self.cr4 & CR4_SMAP != 0 && self.flags & AC_FLAG == 0;
         let vpn = vaddr >> 12;
         if let Some(entry) = self.tlb.lookup(vpn) {
             let ok_user = !user || entry.user;
             let ok_write = !check_write || entry.writable;
             let ok_dirty = !write || entry.dirty;
-            if ok_user && ok_write && ok_dirty {
+            let ok_nx = !check_nx || !entry.nx;
+            let ok_sup = !entry.user || !(smep || smap);
+            if ok_user && ok_write && ok_dirty && ok_nx && ok_sup {
                 return Ok(entry.pfn | (vaddr & 0xfff));
             }
         }
@@ -499,18 +525,72 @@ impl Cpu {
             if entry & PRESENT == 0 {
                 return pf(false);
             }
-            if (user && entry & USER == 0) || (check_write && entry & WRITABLE == 0) {
+            if (user && entry & USER == 0)
+                || (check_write && entry & WRITABLE == 0)
+                || (check_nx && entry & NX != 0)
+            {
                 return pf(true);
             }
             Ok(())
         };
 
-        // 32-bit PAE paging (CR0.PG=1, CR4.PAE=1, EFER.LMA=0)
-        if self.efer & EFER_LMA == 0 {
-            if self.cr4 & CR4_PAE == 0 {
-                return unimplemented("32-bit non-PAE paging");
+        let check_supervisor_access = |all_user: bool| -> Exec<()> {
+            if all_user && (smep || smap) {
+                return pf(true);
             }
+            Ok(())
+        };
+
+        // 32-bit paging (non-PAE or PAE, EFER.LMA=0)
+        if self.efer & EFER_LMA == 0 {
             let v32 = vaddr & 0xffff_ffff;
+            if self.cr4 & CR4_PAE == 0 {
+                let pd_addr = (self.cr3 & 0xffff_f000) + ((v32 >> 22) & 0x3ff) * 4;
+                let pde = env.mem_read(pd_addr, Width::B4);
+                check(pde & !NX)?;
+                let pde_user = pde & USER != 0;
+                if pde & PAGE_SIZE != 0 && self.cr4 & CR4_PSE != 0 {
+                    check_supervisor_access(pde_user)?;
+                    let bits = ACCESSED | if write { DIRTY } else { 0 };
+                    if pde & bits != bits {
+                        env.mem_write(pd_addr, Width::B4, pde | bits);
+                    }
+                    let base = (pde & 0xffc0_0000) | (((pde >> 13) & 0xff) << 32);
+                    let paddr = base | (v32 & 0x3f_ffff);
+                    self.tlb.insert(
+                        vpn,
+                        paddr,
+                        pde & WRITABLE != 0,
+                        pde_user,
+                        (pde | bits) & DIRTY != 0,
+                        false,
+                    );
+                    return Ok(paddr);
+                }
+                if pde & ACCESSED == 0 {
+                    env.mem_write(pd_addr, Width::B4, pde | ACCESSED);
+                }
+                let pt_addr = (pde & 0xffff_f000) + ((v32 >> 12) & 0x3ff) * 4;
+                let pte = env.mem_read(pt_addr, Width::B4);
+                check(pte & !NX)?;
+                let eff_user = pde_user && pte & USER != 0;
+                check_supervisor_access(eff_user)?;
+                let bits = ACCESSED | if write { DIRTY } else { 0 };
+                let pte_new = pte | bits;
+                if pte_new != pte {
+                    env.mem_write(pt_addr, Width::B4, pte_new);
+                }
+                let paddr = (pte & 0xffff_f000) | (v32 & 0xfff);
+                self.tlb.insert(
+                    vpn,
+                    paddr,
+                    (pde & pte) & WRITABLE != 0,
+                    eff_user,
+                    pte_new & DIRTY != 0,
+                    false,
+                );
+                return Ok(paddr);
+            }
             let pdpt_addr = (self.cr3 & 0xffff_ffe0) + ((v32 >> 30) & 3) * 8;
             let pdpte = env.mem_read(pdpt_addr, Width::B8);
             if pdpte & PRESENT == 0 {
@@ -519,7 +599,9 @@ impl Cpu {
             let pd_addr = (pdpte & ADDR_MASK) + ((v32 >> 21) & 0x1ff) * 8;
             let pde = env.mem_read(pd_addr, Width::B8);
             check(pde)?;
+            let pde_user = pde & USER != 0;
             if pde & PAGE_SIZE != 0 {
+                check_supervisor_access(pde_user)?;
                 let bits = ACCESSED | if write { DIRTY } else { 0 };
                 let pde_new = pde | bits;
                 if pde_new != pde {
@@ -532,6 +614,7 @@ impl Cpu {
                     pde & WRITABLE != 0,
                     pde & USER != 0,
                     pde_new & DIRTY != 0,
+                    pde & NX != 0,
                 );
                 return Ok(paddr);
             }
@@ -541,6 +624,7 @@ impl Cpu {
             let pt_addr = (pde & ADDR_MASK) + ((v32 >> 12) & 0x1ff) * 8;
             let pte = env.mem_read(pt_addr, Width::B8);
             check(pte)?;
+            check_supervisor_access(pde_user && pte & USER != 0)?;
             let bits = ACCESSED | if write { DIRTY } else { 0 };
             let pte_new = pte | bits;
             if pte_new != pte {
@@ -553,6 +637,7 @@ impl Cpu {
                 (pde & pte) & WRITABLE != 0,
                 (pde & pte) & USER != 0,
                 pte_new & DIRTY != 0,
+                (pde | pte) & NX != 0,
             );
             return Ok(paddr);
         }
@@ -560,6 +645,7 @@ impl Cpu {
         let pml4_addr = (self.cr3 & ADDR_MASK) + ((vaddr >> 39) & 0x1ff) * 8;
         let pml4e = env.mem_read(pml4_addr, Width::B8);
         check(pml4e)?;
+        let mut all_user = pml4e & USER != 0;
         if pml4e & ACCESSED == 0 {
             env.mem_write(pml4_addr, Width::B8, pml4e | ACCESSED);
         }
@@ -567,7 +653,9 @@ impl Cpu {
         let pdpt_addr = (pml4e & ADDR_MASK) + ((vaddr >> 30) & 0x1ff) * 8;
         let pdpte = env.mem_read(pdpt_addr, Width::B8);
         check(pdpte)?;
+        all_user &= pdpte & USER != 0;
         if pdpte & PAGE_SIZE != 0 {
+            check_supervisor_access(all_user)?;
             let bits = ACCESSED | if write { DIRTY } else { 0 };
             let pdpte_new = pdpte | bits;
             if pdpte_new != pdpte {
@@ -581,6 +669,7 @@ impl Cpu {
                 eff & WRITABLE != 0,
                 eff & USER != 0,
                 pdpte_new & DIRTY != 0,
+                (pml4e | pdpte) & NX != 0,
             );
             return Ok(paddr);
         }
@@ -591,7 +680,9 @@ impl Cpu {
         let pd_addr = (pdpte & ADDR_MASK) + ((vaddr >> 21) & 0x1ff) * 8;
         let pde = env.mem_read(pd_addr, Width::B8);
         check(pde)?;
+        all_user &= pde & USER != 0;
         if pde & PAGE_SIZE != 0 {
+            check_supervisor_access(all_user)?;
             let bits = ACCESSED | if write { DIRTY } else { 0 };
             let pde_new = pde | bits;
             if pde_new != pde {
@@ -605,6 +696,7 @@ impl Cpu {
                 eff & WRITABLE != 0,
                 eff & USER != 0,
                 pde_new & DIRTY != 0,
+                (pml4e | pdpte | pde) & NX != 0,
             );
             return Ok(paddr);
         }
@@ -615,6 +707,8 @@ impl Cpu {
         let pt_addr = (pde & ADDR_MASK) + ((vaddr >> 12) & 0x1ff) * 8;
         let pte = env.mem_read(pt_addr, Width::B8);
         check(pte)?;
+        all_user &= pte & USER != 0;
+        check_supervisor_access(all_user)?;
         let bits = ACCESSED | if write { DIRTY } else { 0 };
         let pte_new = pte | bits;
         if pte_new != pte {
@@ -628,6 +722,7 @@ impl Cpu {
             eff & WRITABLE != 0,
             eff & USER != 0,
             pte_new & DIRTY != 0,
+            (pml4e | pdpte | pde | pte) & NX != 0,
         );
         Ok(paddr)
     }
@@ -651,6 +746,31 @@ impl Cpu {
             *slot = env.mem_read(paddr, Width::B1) as u8;
         }
         Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Writes linear memory with supervisor privilege (for TSS busy bits).
+    pub(crate) fn write_supervisor_linear(
+        &self,
+        env: &mut impl Env,
+        vaddr: u64,
+        width: Width,
+        value: u64,
+    ) -> Exec {
+        let len = width.bytes();
+        if (vaddr & 0xfff) + len <= 0x1000 {
+            let paddr = self.translate_as(env, vaddr, true, false, false)?;
+            env.mem_write(paddr, width, value);
+            return Ok(());
+        }
+        let mut paddrs = [0u64; 8];
+        for (i, slot) in paddrs[..len as usize].iter_mut().enumerate() {
+            *slot = self.translate_as(env, vaddr.wrapping_add(i as u64), true, false, false)?;
+        }
+        let raw = value.to_le_bytes();
+        for i in 0..len as usize {
+            env.mem_write(paddrs[i], Width::B1, u64::from(raw[i]));
+        }
+        Ok(())
     }
 
     pub(crate) fn read_linear(&self, env: &mut impl Env, vaddr: u64, width: Width) -> Exec<u64> {
@@ -830,7 +950,27 @@ impl Cpu {
                 Ok(Outcome::Retired)
             }
             Err(trap) => {
-                *self = before;
+                // Repeated string instructions commit completed iterations before
+                // faulting so SI/DI/CX/AX and status flags match memory writes.
+                if instr.is_string_instruction()
+                    && (instr.has_rep_prefix() || instr.has_repne_prefix())
+                {
+                    let (si, di, cx, ax) = (
+                        self.gpr[gpr::SI],
+                        self.gpr[gpr::DI],
+                        self.gpr[gpr::CX],
+                        self.gpr[gpr::AX],
+                    );
+                    let status = self.flags & crate::alu::STATUS;
+                    *self = before;
+                    self.gpr[gpr::SI] = si;
+                    self.gpr[gpr::DI] = di;
+                    self.gpr[gpr::CX] = cx;
+                    self.gpr[gpr::AX] = ax;
+                    self.flags = (self.flags & !crate::alu::STATUS) | status;
+                } else {
+                    *self = before;
+                }
                 Err(match trap {
                     Trap::Unimplemented(what) => {
                         let mut text = String::new();

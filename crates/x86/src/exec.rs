@@ -9,10 +9,12 @@ use iced_x86::{
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
-    CR0_PG, CR4_PAE, Cpu, CpuVendor, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER,
-    IA32_FMASK, IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR,
-    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Table, unimplemented,
+    CR0_EM, CR0_PG, CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXSAVE, CR4_SMAP, Cpu, CpuVendor, EFER_LMA,
+    EFER_LME, EFER_SCE, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK, IA32_FS_BASE,
+    IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS, IA32_SYSENTER_EIP,
+    IA32_SYSENTER_ESP, Table, unimplemented,
 };
+use crate::isa::{Extension, FeatureSet};
 use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
 
@@ -316,6 +318,70 @@ impl Cpu {
         gpr_only || self.cr4 & (1 << 18) != 0 && self.xcr0 & 0b110 == 0b110
     }
 
+    fn require_cpl0(&self) -> Exec {
+        if self.protected() && self.cpl() != 0 {
+            return Err(Fault::GeneralProtection(0).into());
+        }
+        Ok(())
+    }
+
+    fn require_io_permission(&self, env: &mut impl Env, port: u16, width: Width) -> Exec {
+        let iopl = ((self.flags >> 12) & 3) as u8;
+        if !self.protected() || self.cpl() <= iopl {
+            return Ok(());
+        }
+        // Check the TSS I/O permission bitmap (SDM Vol. 1 19.5.2).
+        if self.tr.selector == 0 || self.tr.limit < 0x67 {
+            return Err(Fault::GeneralProtection(0).into());
+        }
+        let map_base =
+            self.read_supervisor_linear(env, self.tr.base.wrapping_add(0x66), Width::B2)?;
+        let byte_off = u64::from(port / 8);
+        let bit_off = u32::from(port % 8);
+        let end_off = map_base + u64::from((u32::from(port) + width.bytes() as u32 - 1) / 8);
+        if end_off > u64::from(self.tr.limit) {
+            return Err(Fault::GeneralProtection(0).into());
+        }
+        let read_w = if byte_off == end_off - map_base {
+            Width::B1
+        } else {
+            Width::B2
+        };
+        let bits = self.read_supervisor_linear(
+            env,
+            self.tr.base.wrapping_add(map_base + byte_off),
+            read_w,
+        )?;
+        let mask = ((1u64 << width.bytes()) - 1) << bit_off;
+        if bits & mask != 0 {
+            return Err(Fault::GeneralProtection(0).into());
+        }
+        Ok(())
+    }
+
+    fn require_iopl(&self) -> Exec {
+        let iopl = ((self.flags >> 12) & 3) as u8;
+        if self.protected() && self.cpl() > iopl {
+            return Err(Fault::GeneralProtection(0).into());
+        }
+        Ok(())
+    }
+
+    fn bit_scan(&mut self, env: &mut impl Env, instr: &Instruction, reverse: bool) -> Exec {
+        let w = self.width(instr, 0)?;
+        let src = self.read(env, instr, 1)? & w.mask();
+        self.set_flag(ZF, src == 0);
+        // A zero source leaves the destination as it was.
+        if src != 0 {
+            let index = if reverse {
+                63 - src.leading_zeros()
+            } else {
+                src.trailing_zeros()
+            };
+            self.write(env, instr, 0, u64::from(index))?;
+        }
+        Ok(())
+    }
     fn ensure_vex(instr: &Instruction) -> Exec {
         if instr.encoding() != EncodingKind::VEX {
             return unimplemented(format!(
@@ -490,6 +556,21 @@ impl Cpu {
         use Mnemonic as M;
 
         if instr.is_invalid() || instr.encoding() == EncodingKind::VEX && !self.vex_enabled(instr) {
+            return Err(Fault::InvalidOpcode.into());
+        }
+        // On CPUs without BMI1/LZCNT, F3 0F BC/BD decode as REP BSF/BSR.
+        if instr.mnemonic() == Mnemonic::Tzcnt && !self.features.has(Extension::Bmi1) {
+            return self.bit_scan(env, instr, false);
+        }
+        if instr.mnemonic() == Mnemonic::Lzcnt && !self.features.has(Extension::Lzcnt) {
+            return self.bit_scan(env, instr, true);
+        }
+        if !self.features.supports_instruction(instr) {
+            return Err(Fault::InvalidOpcode.into());
+        }
+        if FeatureSet::requires_sse_state(instr)
+            && (self.cr0 & CR0_EM != 0 || self.cr4 & CR4_OSFXSR == 0)
+        {
             return Err(Fault::InvalidOpcode.into());
         }
         if let Some((op, width)) = string_op(instr) {
@@ -1659,9 +1740,16 @@ impl Cpu {
             | M::Xsavec64
             | M::Xsaves
             | M::Xsaves64 => {
+                let is_xsave = !matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64);
+                if is_xsave && self.cr4 & CR4_OSXSAVE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
                 let fxsave = matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64);
+                if !fxsave && base & 0x3f != 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
                 // The requested-feature bitmap: XSAVE stores only the
                 // components in XCR0 and EDX:EAX; FXSAVE stores x87 and SSE.
                 let bv = if fxsave {
@@ -1731,9 +1819,15 @@ impl Cpu {
                 }
             }
             M::Fxrstor | M::Fxrstor64 | M::Xrstor | M::Xrstor64 | M::Xrstors | M::Xrstors64 => {
+                let is_xrstor = !matches!(instr.mnemonic(), M::Fxrstor | M::Fxrstor64);
+                if is_xrstor && self.cr4 & CR4_OSXSAVE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
-                let is_xrstor = !matches!(instr.mnemonic(), M::Fxrstor | M::Fxrstor64);
+                if is_xrstor && base & 0x3f != 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
                 let req_mask = if is_xrstor {
                     let mask = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
                     self.xcr0 & mask
@@ -1824,16 +1918,34 @@ impl Cpu {
             }
             M::Fist | M::Fistp | M::Fisttp => {
                 let v = self.fpu_get(0);
-                let rounded = if instr.mnemonic() == M::Fisttp {
-                    v.trunc()
+                let rc = if instr.mnemonic() == M::Fisttp {
+                    3
                 } else {
-                    v.round_ties_even()
+                    ((self.fpu_cw >> 10) & 3) as u8
                 };
-                let bits = match instr.memory_size().size() {
-                    2 => (rounded as i16 as u16) as u64,
-                    4 => (rounded as i32 as u32) as u64,
-                    _ => rounded as i64 as u64,
+                let (bits, invalid) = match instr.memory_size().size() {
+                    2 => {
+                        let (iv, inv) = simd::f64_to_i16_x86(v, rc);
+                        (u64::from(iv as u16), inv)
+                    }
+                    4 => {
+                        let iv = simd::f64_to_i32_x86(v, rc);
+                        let r = simd::round_f64_mode(v, rc);
+                        let inv =
+                            !r.is_finite() || r < f64::from(i32::MIN) || r > f64::from(i32::MAX);
+                        (u64::from(iv as u32), inv)
+                    }
+                    _ => {
+                        let iv = simd::f64_to_i64_x86(v, rc);
+                        let r = simd::round_f64_mode(v, rc);
+                        const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+                        let inv = !r.is_finite() || !(-TWO_63..TWO_63).contains(&r);
+                        (iv as u64, inv)
+                    }
                 };
+                if invalid {
+                    self.fpu_sw |= 1; // FSW.IE
+                }
                 self.write(env, instr, 0, bits)?;
                 if matches!(instr.mnemonic(), M::Fistp | M::Fisttp) {
                     self.fpu_pop();
@@ -2174,20 +2286,7 @@ impl Cpu {
                 self.set_reg(gpr::DX, Width::B8, sign);
             }
             M::Bt | M::Bts | M::Btr | M::Btc => return self.bit_test(env, instr),
-            M::Bsf | M::Bsr => {
-                let w = self.width(instr, 0)?;
-                let src = self.read(env, instr, 1)? & w.mask();
-                self.set_flag(ZF, src == 0);
-                // A zero source leaves the destination as it was.
-                if src != 0 {
-                    let index = if instr.mnemonic() == M::Bsf {
-                        src.trailing_zeros()
-                    } else {
-                        63 - src.leading_zeros()
-                    };
-                    self.write(env, instr, 0, u64::from(index))?;
-                }
-            }
+            M::Bsf | M::Bsr => self.bit_scan(env, instr, instr.mnemonic() == M::Bsr)?,
             M::Tzcnt => {
                 let w = self.width(instr, 0)?;
                 let src = self.read(env, instr, 1)? & w.mask();
@@ -2446,7 +2545,7 @@ impl Cpu {
             }
             M::Xlatb => {
                 let (segment, offset) = self.effective_address(instr)?;
-                let value = env.mem_read(self.linear(segment, offset), Width::B1);
+                let value = self.read_linear(env, self.linear(segment, offset), Width::B1)?;
                 self.set_reg(gpr::AX, Width::B1, value);
             }
 
@@ -2538,9 +2637,16 @@ impl Cpu {
                 self.verify_segment(env, selector, instr.mnemonic() == M::Verw)?;
             }
             M::Swapgs => {
+                if !self.long_mode() {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                self.require_cpl0()?;
                 std::mem::swap(&mut self.seg[seg::GS].base, &mut self.kernel_gs_base);
             }
             M::Syscall => {
+                if self.efer & EFER_SCE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 self.gpr[gpr::CX] = self.ip;
                 self.gpr[11] = u64::from(self.flags);
                 self.ip = self.lstar;
@@ -2627,6 +2733,16 @@ impl Cpu {
                 }
             }
             M::Sysret | M::Sysretq => {
+                if self.efer & EFER_SCE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                if !self.long_mode() {
+                    return match self.vendor {
+                        CpuVendor::Intel => Err(Fault::InvalidOpcode.into()),
+                        CpuVendor::Amd => unimplemented("legacy-mode SYSRET"),
+                    };
+                }
+                self.require_cpl0()?;
                 self.ip = self.gpr[gpr::CX];
                 self.flags = ((self.gpr[11] as u32) & 0x003c_7fd7) | 2;
                 let base_sel = (self.star >> 48) as u16;
@@ -2669,12 +2785,14 @@ impl Cpu {
             M::In => {
                 let width = self.width(instr, 0)?;
                 let port = self.read(env, instr, 1)? as u16;
+                self.require_io_permission(env, port, width)?;
                 let value = env.io_read(port, width);
                 self.write(env, instr, 0, value)?;
             }
             M::Out => {
                 let width = self.width(instr, 1)?;
                 let port = self.read(env, instr, 0)? as u16;
+                self.require_io_permission(env, port, width)?;
                 let value = self.read(env, instr, 1)?;
                 env.io_write(port, width, value);
             }
@@ -2684,28 +2802,59 @@ impl Cpu {
             M::Cmc => self.set_flag(CF, !carry),
             M::Cld => self.set_flag(DF, false),
             M::Std => self.set_flag(DF, true),
-            M::Cli => self.set_flag(IF, false),
+            M::Cli => {
+                self.require_iopl()?;
+                self.set_flag(IF, false);
+            }
             M::Sti => {
+                self.require_iopl()?;
                 self.interrupt_shadow = self.flags & IF == 0;
                 self.set_flag(IF, true);
             }
-            M::Clac => self.flags &= !(1 << 18),
-            M::Stac => self.flags |= 1 << 18,
+            M::Clac => {
+                if self.cr4 & CR4_SMAP == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                self.require_cpl0()?;
+                self.flags &= !(1 << 18);
+            }
+            M::Stac => {
+                if self.cr4 & CR4_SMAP == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
+                self.require_cpl0()?;
+                self.flags |= 1 << 18;
+            }
             M::Rdfsbase => {
+                if !self.long_mode() || self.cr4 & CR4_FSGSBASE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 let v = self.seg[seg::FS].base;
                 self.write(env, instr, 0, v)?;
             }
             M::Rdgsbase => {
+                if !self.long_mode() || self.cr4 & CR4_FSGSBASE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 let v = self.seg[seg::GS].base;
                 self.write(env, instr, 0, v)?;
             }
             M::Wrfsbase => {
+                if !self.long_mode() || self.cr4 & CR4_FSGSBASE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 self.seg[seg::FS].base = self.read(env, instr, 0)?;
             }
             M::Wrgsbase => {
+                if !self.long_mode() || self.cr4 & CR4_FSGSBASE == 0 {
+                    return Err(Fault::InvalidOpcode.into());
+                }
                 self.seg[seg::GS].base = self.read(env, instr, 0)?;
             }
-            M::Hlt => self.halted = true,
+            M::Hlt => {
+                self.require_cpl0()?;
+                self.halted = true;
+            }
             M::Rsm => self.resume_from_smm(env)?,
 
             M::Lds | M::Les | M::Lfs | M::Lgs | M::Lss => {
@@ -2722,6 +2871,7 @@ impl Cpu {
                 self.write(env, instr, 0, offset)?;
             }
             M::Lgdt | M::Lidt => {
+                self.require_cpl0()?;
                 let (segment, at) = self.effective_address(instr)?;
                 let limit = self.read_linear(env, self.linear(segment, at), Width::B2)? as u16;
                 let base = if self.long_mode() {
@@ -2764,6 +2914,7 @@ impl Cpu {
                 if !self.protected() {
                     return Err(Fault::InvalidOpcode.into());
                 }
+                self.require_cpl0()?;
                 let selector = self.read(env, instr, 0)? as u16;
                 if instr.mnemonic() == M::Lldt {
                     self.ldtr = self.load_system_segment(env, selector, false)?;
@@ -2784,16 +2935,26 @@ impl Cpu {
             }
             M::Smsw => self.write(env, instr, 0, self.cr0)?,
             M::Lmsw => {
+                self.require_cpl0()?;
                 // LMSW reaches PE, MP, EM and TS, and cannot clear PE.
                 let value = self.read(env, instr, 0)? & 0xf;
                 self.cr0 = self.cr0 & !0xe | value;
                 env.cr0_written(self.cr0);
             }
-            M::Clts => self.cr0 &= !(1 << 3),
-            M::Invd | M::Wbinvd => env.cache_invalidated(),
+            M::Clts => {
+                self.require_cpl0()?;
+                self.cr0 &= !(1 << 3);
+            }
+            M::Invd | M::Wbinvd => {
+                self.require_cpl0()?;
+                env.cache_invalidated();
+            }
             // Write-back without invalidation: there is nothing to write back.
             M::Wbnoinvd => {}
-            M::Invlpg | M::Invpcid => self.flush_tlb(),
+            M::Invlpg | M::Invpcid => {
+                self.require_cpl0()?;
+                self.flush_tlb();
+            }
             M::Clflush | M::Prefetch | M::Serialize | M::Endbr32 | M::Endbr64 => {}
             M::Cpuid => {
                 let leaf = self.gpr[gpr::AX] as u32;
@@ -2819,6 +2980,7 @@ impl Cpu {
                 }
             }
             M::Rdmsr => {
+                self.require_cpl0()?;
                 let index = self.gpr[gpr::CX] as u32;
                 let value = match index {
                     IA32_EFER => self.efer,
@@ -2838,6 +3000,7 @@ impl Cpu {
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
             }
             M::Wrmsr => {
+                self.require_cpl0()?;
                 let index = self.gpr[gpr::CX] as u32;
                 let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
                 match index {
@@ -2991,6 +3154,7 @@ impl Cpu {
             return self.load_data_segment(env, dst, selector);
         }
         if instr.op0_kind() == OpKind::Register && (dst.is_cr() || dst.is_dr()) {
+            self.require_cpl0()?;
             let value = if self.long_mode() {
                 self.read_register(src)?
             } else {
@@ -3003,6 +3167,7 @@ impl Cpu {
             return Ok(());
         }
         if instr.op1_kind() == OpKind::Register && (src.is_cr() || src.is_dr()) {
+            self.require_cpl0()?;
             let value = match (src.is_cr(), src.number()) {
                 (true, 0) => self.cr0,
                 (true, 2) => self.cr2,
@@ -3021,13 +3186,9 @@ impl Cpu {
     fn write_control(&mut self, reg: Register, value: u64) -> Exec {
         match (reg.is_cr(), reg.number()) {
             (true, 0) => {
-                if value & CR0_PG != 0 {
-                    if self.efer & EFER_LME != 0 {
-                        self.efer |= EFER_LMA;
-                    } else if self.cr4 & CR4_PAE == 0 {
-                        return unimplemented("32-bit non-PAE paging");
-                    }
-                } else {
+                if value & CR0_PG != 0 && self.efer & EFER_LME != 0 {
+                    self.efer |= EFER_LMA;
+                } else if value & CR0_PG == 0 {
                     self.efer &= !EFER_LMA;
                 }
                 // ET is hardwired on anything with a built-in FPU.
@@ -3112,6 +3273,9 @@ impl Cpu {
         let repeat = instr.has_rep_prefix() || instr.has_repne_prefix();
         let step = self.direction(w);
         let port = self.gpr[gpr::DX] as u16;
+        if matches!(op, StringOp::Ins | StringOp::Outs) {
+            self.require_io_permission(env, port, w)?;
+        }
 
         for _ in 0..REP_BATCH {
             if repeat && self.reg(gpr::CX, aw) == 0 {
@@ -3265,8 +3429,28 @@ fn f80_to_f64(mant: u64, exp_sign: u16) -> f64 {
             f64::NAN
         };
     }
-    let val = (mant as f64) * 2.0f64.powi(exp - 16383 - 63);
-    sign * val
+    let bias = if exp == 0 { 16382 } else { 16383 };
+    let mut e = exp - bias - 63;
+    if e < -2000 {
+        return sign * 0.0;
+    }
+    if e > 2000 {
+        return sign * f64::INFINITY;
+    }
+    // Scale in steps so values near f64's subnormal range (e.g. 2^-1020)
+    // do not underflow the intermediate power-of-two factor to 0.0.
+    let mut val = mant as f64;
+    while e < -1022 {
+        let step = (e + 1022).max(-1022);
+        val *= 2.0f64.powi(step);
+        e -= step;
+    }
+    while e > 1023 {
+        let step = (e - 1023).min(1023);
+        val *= 2.0f64.powi(step);
+        e -= step;
+    }
+    sign * val * 2.0f64.powi(e)
 }
 
 fn f64_to_f80(val: f64) -> (u64, u16) {

@@ -432,6 +432,16 @@ pub(crate) fn round_f64_mode(v: f64, rc: u8) -> f64 {
     }
 }
 
+/// Convert `f64` to signed `i16` with x86 masked-invalid integer indefinite (`i16::MIN`).
+pub(crate) fn f64_to_i16_x86(v: f64, rc: u8) -> (i16, bool) {
+    let r = round_f64_mode(v, rc);
+    if !r.is_finite() || r < f64::from(i16::MIN) || r > f64::from(i16::MAX) {
+        (i16::MIN, true)
+    } else {
+        (r as i16, false)
+    }
+}
+
 /// Convert `f64` to signed `i32` with x86 masked-invalid integer indefinite (`i32::MIN`).
 pub(crate) fn f64_to_i32_x86(v: f64, rc: u8) -> i32 {
     let r = round_f64_mode(v, rc);
