@@ -111,6 +111,8 @@ impl Cpu {
     /// Whether a store-exclusive to `addr` succeeds. With the MMU off every
     /// access is strongly ordered, shareable memory: its exclusives need a
     /// global monitor, which the AST2500 does not have, so they always fail.
+    /// Note: `mmu.rs` does not yet track TEX/C/B/S shareability attributes, so
+    /// with the MMU enabled all pages are treated as non-shareable normal memory.
     pub fn exclusive_monitor_ok(&self, env: &impl Env, addr: u32) -> bool {
         self.exclusive_addr == Some(addr)
             && (self.cp15.mmu_enabled() || env.global_exclusive_monitor())

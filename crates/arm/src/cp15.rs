@@ -146,8 +146,9 @@ impl Cp15 {
             (6, 0, 0, 2) => self.ifar,
             // Cache/branch/TLB ops (c7) - test & clean returns Z=1 (done)
             (7, 0, 10, 3) | (7, 0, 14, 3) => 1 << 30,
-            // Vector base address (c12)
+            // Vector base address (c12); monitor vector base is not modelled
             (12, 0, 0, 0) => self.vbar,
+            (12, 0, 0, 1) => 0,
             // Process/thread IDs (c13)
             (13, 0, 0, 0) => self.fcseidr,
             (13, 0, 0, 1) => self.contextidr,
