@@ -34,8 +34,8 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::apob::{CxlApobRegion, HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
 use crate::fabric::{
-    DfNode, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
-    SocketCount, SocketTopology, decode_ecam,
+    DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
+    ServerFabric, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchPmioPort, FchSmiStatusMmio,
@@ -558,7 +558,7 @@ impl DfNode for DataFabricIod {
         Some(self.label(func, (offset & !3) as u16))
     }
 
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
         for i in 0..16u16 {
             let base_reg = DataFabricIod::read_func(self, 0, 0xc80 + i * 8);
             if (base_reg & 3) != 3 {
@@ -570,13 +570,13 @@ impl DfNode for DataFabricIod {
             let r_limit = ((limit_reg >> 16) & 0xff) as u8;
             if r_seg == seg && bus >= r_base && bus <= r_limit {
                 let dst = (limit_reg & 0xff) as u16;
-                return Some(Some((dst, r_base)));
+                return DfRoute::Target((dst, r_base));
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 
-    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
         for i in 0..32u16 {
             let ctrl = DataFabricIod::read_func(self, 0, 0xd88 + i * 16);
             if (ctrl & 3) == 0 {
@@ -590,10 +590,10 @@ impl DfNode for DataFabricIod {
                 | (u64::from((ext >> 16) & 0xff) << 48);
             if addr >= base && addr <= limit {
                 let dst = ((ctrl >> 16) & 0xff) as u16;
-                return Some(Some(dst));
+                return DfRoute::Target(dst);
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 }
 

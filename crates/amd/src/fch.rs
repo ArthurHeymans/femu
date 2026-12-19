@@ -136,11 +136,6 @@ impl FchUarts {
         let register = u64::from(port - LEGACY_PORTS[k]);
         Some((&mut self.uarts[n], register << 2))
     }
-
-    /// Bytes for UART `n` to receive.
-    pub fn receive(&mut self, n: usize, bytes: &[u8]) {
-        self.uarts[n].receive(bytes);
-    }
 }
 
 /// The legacy decode register.
