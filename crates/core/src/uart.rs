@@ -189,6 +189,11 @@ impl Uart {
         self.update_interrupt();
     }
 
+    /// Whether the receive FIFO (or holding register) is empty.
+    pub fn rx_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
+
     fn push_rx(&mut self, byte: u8) {
         let depth = if self.fifo_enabled { RX_FIFO } else { 1 };
         if self.rx.len() < depth {
