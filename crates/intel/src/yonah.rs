@@ -124,3 +124,32 @@ pub fn t2400() -> CpuModel {
         smm_format: femu_pc::SmmFormat::Intel,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t2400_rejects_avx2_and_unadvertised_extensions() {
+        let model = t2400();
+        let topo = model.topologies()[0];
+        let features =
+            femu_x86::FeatureSet::from_cpuid(|leaf, subleaf| (model.cpuid)(leaf, subleaf, topo));
+        for ext in [
+            femu_x86::Extension::Avx,
+            femu_x86::Extension::Avx2,
+            femu_x86::Extension::Bmi1,
+            femu_x86::Extension::Bmi2,
+            femu_x86::Extension::Sha,
+            femu_x86::Extension::Sse41,
+            femu_x86::Extension::Sse42,
+            femu_x86::Extension::Popcnt,
+            femu_x86::Extension::Fsgsbase,
+            femu_x86::Extension::Xsave,
+            femu_x86::Extension::Rdrand,
+            femu_x86::Extension::Rdseed,
+        ] {
+            assert!(!features.has(ext), "Yonah T2400 must not advertise {ext:?}");
+        }
+    }
+}

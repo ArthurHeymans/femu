@@ -6,8 +6,8 @@
 //! owns the semantics. Anything it has no semantics for stops execution with
 //! [`Trap::Unimplemented`] instead of guessing.
 //!
-//! Segment limit and privilege checks are incomplete. Virtual-8086 mode,
-//! hardware task switching and legacy non-PAE paging are not implemented.
+//! Segment limit and privilege checks are incomplete. Virtual-8086 mode and
+//! hardware task switching are not implemented.
 
 #![forbid(unsafe_code)]
 
@@ -23,6 +23,7 @@ mod system;
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};
 pub use cpu::{Cpu, CpuVendor, DecodeCache, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
 pub use femu_bus::Width;
+pub use isa::{Extension, FeatureSet};
 
 pub mod arith {
     //! The flag-producing arithmetic, exposed for testing against hardware.

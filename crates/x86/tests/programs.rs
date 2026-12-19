@@ -929,7 +929,7 @@ fn sse_conversions_rounding_and_palignr() {
     let mut cpu = Cpu::reset(0);
     cpu.cr0 = 0x8000_0001;
     cpu.cr3 = 0x2000;
-    cpu.cr4 = 0x0020; // PAE
+    cpu.cr4 = 0x0220; // PAE | OSFXSR
     cpu.efer = 0x500;
     cpu.seg[seg::CS] = femu_x86::Segment {
         selector: 0x08,
@@ -1051,7 +1051,7 @@ fn sse2_double_precision_and_movlpd_movhpd() {
 
     let mut cpu = Cpu::reset(0);
     cpu.cr0 = 0x8000_0001;
-    cpu.cr4 = 1 << 5;
+    cpu.cr4 = (1 << 5) | (1 << 9); // PAE | OSFXSR
     cpu.efer = (1 << 8) | (1 << 10);
     // Identity map 0..1G via PML4@0x2000 -> PDPT@0x3000.
     env.ram[0x2000..0x2008].copy_from_slice(&(0x3000u64 | 3).to_le_bytes());
