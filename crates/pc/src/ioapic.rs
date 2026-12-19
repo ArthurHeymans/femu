@@ -97,14 +97,14 @@ impl IoApic {
         self.id = value & self.id_width.mask();
     }
 
-    /// An edge on interrupt input pin (`0..PINS`).
+    /// An edge on interrupt input pin (`0..self.pins`).
     pub fn raise(&mut self, pin: u8) {
-        if usize::from(pin) < PINS && self.redirection[usize::from(pin)] & MASKED == 0 {
+        if usize::from(pin) < self.pins && self.redirection[usize::from(pin)] & MASKED == 0 {
             self.pending |= 1u32 << pin;
         }
     }
 
-    /// Drives the level of interrupt input pin (`0..PINS`).
+    /// Drives the level of interrupt input pin (`0..self.pins`).
     ///
     /// For edge-triggered pins (trigger mode = 0), a rising edge latches the
     /// interrupt if unmasked. For level-triggered pins (trigger mode = 1), the
@@ -112,7 +112,7 @@ impl IoApic {
     /// EOI if the line is still asserted.
     pub fn set_level(&mut self, pin: u8, asserted: bool) {
         let idx = usize::from(pin);
-        if idx >= PINS {
+        if idx >= self.pins {
             return;
         }
         let bit = 1u32 << pin;
@@ -135,7 +135,7 @@ impl IoApic {
 
     /// Broadcast EOI for `vector` with an RTE-to-vector resolver (e.g. IOMMU IRTE).
     pub fn eoi_with(&mut self, vector: u8, mut resolve: impl FnMut(u64) -> Option<u8>) {
-        for pin in 0..PINS {
+        for pin in 0..self.pins {
             let bit = 1u32 << pin;
             if (self.remote_irr & bit) != 0 && resolve(self.redirection[pin]) == Some(vector) {
                 self.remote_irr &= !bit;
@@ -188,7 +188,7 @@ impl IoApic {
         &self,
         mut resolve: impl FnMut(u64) -> Option<u8>,
     ) -> Option<u8> {
-        (0..PINS)
+        (0..self.pins)
             .filter_map(|pin| self.pin_ready_with(pin, &mut resolve))
             .max()
     }
@@ -206,7 +206,7 @@ impl IoApic {
 
     /// Acknowledges the highest-priority pending unmasked pin using an RTE-to-vector resolver.
     pub fn acknowledge_with(&mut self, mut resolve: impl FnMut(u64) -> Option<u8>) -> Option<u8> {
-        let (pin, vec) = (0..PINS)
+        let (pin, vec) = (0..self.pins)
             .filter_map(|pin| self.pin_ready_with(pin, &mut resolve).map(|vec| (pin, vec)))
             .max_by_key(|&(_, vec)| vec)?;
         let bit = 1u32 << pin;
@@ -321,6 +321,17 @@ mod tests {
         assert!(apic.pending());
         assert_eq!(apic.acknowledge(), Some(0x56));
         assert!(!apic.pending());
+
+        // 32-pin IOAPIC must deliver pins above 23 (e.g. pin 31 on NBIO).
+        let mut wide = IoApic::with_8bit_id_and_pins(32);
+        wide.write(0x00, Width::B1, 0x10 + 31 * 2);
+        wide.write(0x10, Width::B4, 0x67 | LEVEL_TRIGGERED);
+        wide.set_level(31, true);
+        assert!(wide.pending());
+        assert_eq!(wide.acknowledge(), Some(0x67));
+        assert!(!wide.pending(), "Remote IRR blocks re-delivery until EOI");
+        wide.eoi(0x67);
+        assert!(wide.pending(), "EOI clears Remote IRR on pin 31");
     }
 
     #[test]
