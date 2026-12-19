@@ -37,6 +37,12 @@ options:
   --compare <file>         show differences against an earlier snapshot
   --expect-write <key=hex> stop at the first matching snapshot write
   --expect-serial <text>   stop successfully only when the console prints text
+  --serial-send <after>=<text>
+                           type text on the console once it printed after;
+                           repeatable, in order (both sides take \\r \\n \\t
+                           \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
+                           --expect-serial then counts only later output
+                           (--machine ast2500)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
@@ -615,6 +621,52 @@ pub(crate) fn parse_nic_link(arg: &str) -> Result<LinkMode, String> {
     }
 }
 
+/// Parses `<after>=<text>` for `--serial-send`. Both sides take the escapes
+/// \\r \\n \\t \\\\ and \\xNN, so a trigger can pin the start of a line and an
+/// `=` in it is written \\x3d.
+pub(crate) fn parse_serial_send(arg: &str) -> Result<runner::SerialStep, String> {
+    let (after, text) = arg
+        .split_once('=')
+        .ok_or("--serial-send takes <after>=<text>")?;
+    Ok(runner::SerialStep {
+        after: unescape(after)?,
+        send: unescape(text)?,
+    })
+}
+
+fn unescape(text: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('r') => bytes.push(b'\r'),
+            Some('n') => bytes.push(b'\n'),
+            Some('t') => bytes.push(b'\t'),
+            Some('\\') => bytes.push(b'\\'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                let byte = u8::from_str_radix(&hex, 16)
+                    .ok()
+                    .filter(|_| hex.len() == 2)
+                    .ok_or_else(|| format!("--serial-send: bad escape \\x{hex}"))?;
+                bytes.push(byte);
+            }
+            other => {
+                return Err(format!(
+                    "--serial-send: unknown escape \\{}",
+                    other.map(String::from).unwrap_or_default()
+                ));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn parse_key(arg: &str) -> Result<(u64, u8), String> {
     let (code, at) = arg
         .split_once('@')
@@ -676,6 +728,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut no_trace = false;
     let mut report = report::Report::default();
     let mut expect = None;
+    let mut sends = Vec::new();
     let mut x60_tpm = false;
     let mut x60_ahci = false;
     let mut x60_preamble = None;
@@ -802,6 +855,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 report.checkpoint = Some((key.to_owned(), n));
             }
             "--expect-serial" => expect = Some(value()?),
+            "--serial-send" => sends.push(parse_serial_send(&value()?)?),
             "--x60-tpm" => x60_tpm = true,
             "--x60-ahci" => x60_ahci = true,
             "--x60-preamble" => {
@@ -930,7 +984,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         phoenix_map,
         drives,
         report,
-        console: runner::Console::new(expect)?,
+        console: runner::Console::new(expect, sends)?,
         board,
         cores,
         sockets,
@@ -1023,6 +1077,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if matches!(options.nic, Some(NicSpec::I40e)) && !caps.i40e_nic {
         return Err(format!("option --nic i40e is not supported on {name}"));
+    }
+    if options.console.scripted() && !matches!(options.board, Board::Ast2500) {
+        return Err(format!("option --serial-send is not supported on {name}"));
     }
     if options.routes && !caps.routes {
         return Err(format!("option --routes is not supported on {name}"));
@@ -1318,5 +1375,26 @@ mod tests {
             Some(PathBuf::from("card.img"))
         );
         assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
+    }
+
+    #[test]
+    fn serial_send_unescapes_and_validates_board() {
+        let step = parse_serial_send(r"cairn#=help\r\x03\\").unwrap();
+        assert_eq!(step.after, b"cairn#");
+        assert_eq!(step.send, b"help\r\x03\\");
+        let eq = parse_serial_send("a=b=c").unwrap();
+        assert_eq!(eq.after, b"a");
+        assert_eq!(eq.send, b"b=c");
+        let raw = parse_serial_send(r"\xff=ok").unwrap();
+        assert_eq!(raw.after, [0xff]);
+        assert_eq!(raw.send, b"ok");
+        assert!(parse_serial_send("no-equals").is_err());
+        assert!(parse_serial_send(r"a=\q").is_err());
+        assert!(parse_serial_send(r"a=\x4").is_err());
+        parse_ok(&["--machine", "ast2500", "--serial-send", "#=x", "f.bin"]);
+        assert!(
+            parse_err(&["--machine", "x60", "--serial-send", "#=x", "f.bin"])
+                .contains("--serial-send")
+        );
     }
 }

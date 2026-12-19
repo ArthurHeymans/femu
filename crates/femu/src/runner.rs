@@ -4,7 +4,7 @@ use femu_bus::Clock;
 use femu_core::{Audit, Runnable, StopReason, Trace};
 use femu_pc::{Chipset, CpuModel, Machine};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     error::Error,
     io::{self, Write},
@@ -24,30 +24,68 @@ pub(super) fn read_cmos_file(path: &Path) -> Result<[u8; 256], Box<dyn Error>> {
     })
 }
 
+pub(super) struct SerialStep {
+    pub after: Vec<u8>,
+    pub send: Vec<u8>,
+}
+
 pub(super) struct Console {
     expected: Option<String>,
     seen: Rc<Cell<bool>>,
+    steps: Vec<SerialStep>,
+    input: Rc<RefCell<VecDeque<u8>>>,
 }
 impl Console {
-    pub fn new(expected: Option<String>) -> Result<Self, String> {
+    pub fn new(expected: Option<String>, steps: Vec<SerialStep>) -> Result<Self, String> {
         if expected.as_deref() == Some("") {
             return Err("--expect-serial needs nonempty text".into());
+        }
+        if steps.iter().any(|s| s.after.is_empty()) {
+            return Err("--serial-send needs nonempty trigger text".into());
         }
         Ok(Self {
             expected,
             seen: Rc::default(),
+            steps,
+            input: Rc::default(),
         })
     }
     pub fn writer(&self) -> Box<dyn Write> {
-        match &self.expected {
-            None => Box::new(io::stderr()),
-            Some(text) => {
-                let seen = self.seen.clone();
-                on_serial(Box::new(io::stderr()), [((), text.clone())], move |()| {
-                    seen.set(true)
-                })
-            }
+        enum Action {
+            Send(Vec<u8>),
+            Expect,
         }
+        let mut actions: Vec<(Action, Vec<u8>)> = self
+            .steps
+            .iter()
+            .map(|s| (Action::Send(s.send.clone()), s.after.clone()))
+            .collect();
+        if let Some(text) = &self.expected {
+            actions.push((Action::Expect, text.as_bytes().to_vec()));
+        }
+        if actions.is_empty() {
+            return Box::new(io::stderr());
+        }
+        let seen = self.seen.clone();
+        let input = self.input.clone();
+        let ready = self.input.clone();
+        on_serial_bytes(
+            Box::new(io::stderr()),
+            actions,
+            move || ready.borrow().is_empty(),
+            move |action| match action {
+                Action::Send(bytes) => input.borrow_mut().extend(bytes),
+                Action::Expect => seen.set(true),
+            },
+        )
+    }
+    /// Whether `--serial-send` steps were given.
+    pub fn scripted(&self) -> bool {
+        !self.steps.is_empty()
+    }
+    /// The next byte of console input that is due, if any.
+    pub fn next_input(&self) -> Option<u8> {
+        self.input.borrow_mut().pop_front()
     }
 }
 
@@ -58,6 +96,24 @@ pub(super) fn on_serial<T: 'static>(
     actions: impl IntoIterator<Item = (T, String)>,
     apply: impl FnMut(T) + 'static,
 ) -> Box<dyn Write> {
+    on_serial_bytes(
+        inner,
+        actions
+            .into_iter()
+            .map(|(action, needle)| (action, needle.into_bytes())),
+        || true,
+        apply,
+    )
+}
+
+/// Like [`on_serial`], with raw byte needles and a `ready` gate that pauses
+/// matching while queued input from a previous action is still draining.
+pub(super) fn on_serial_bytes<T: 'static>(
+    inner: Box<dyn Write>,
+    actions: impl IntoIterator<Item = (T, Vec<u8>)>,
+    ready: impl Fn() -> bool + 'static,
+    apply: impl FnMut(T) + 'static,
+) -> Box<dyn Write> {
     let pending: VecDeque<_> = actions.into_iter().collect();
     if pending.is_empty() {
         return inner;
@@ -65,29 +121,34 @@ pub(super) fn on_serial<T: 'static>(
     Box::new(Matcher {
         inner,
         pending,
+        ready,
         apply,
         tail: VecDeque::new(),
     })
 }
 
-struct Matcher<T, F> {
+struct Matcher<T, R, F> {
     inner: Box<dyn Write>,
-    pending: VecDeque<(T, String)>,
+    pending: VecDeque<(T, Vec<u8>)>,
+    ready: R,
     apply: F,
     tail: VecDeque<u8>,
 }
-impl<T, F: FnMut(T)> Write for Matcher<T, F> {
+impl<T, R: Fn() -> bool, F: FnMut(T)> Write for Matcher<T, R, F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         for &byte in &buf[..n] {
+            if !(self.ready)() {
+                continue;
+            }
             let Some((_, needle)) = self.pending.front() else {
                 break;
             };
-            if self.tail.len() == needle.len() {
+            self.tail.push_back(byte);
+            while self.tail.len() > needle.len() {
                 self.tail.pop_front();
             }
-            self.tail.push_back(byte);
-            if self.tail == needle.as_bytes() {
+            if self.tail == *needle {
                 let (action, _) = self.pending.pop_front().unwrap();
                 self.tail.clear();
                 (self.apply)(action);
@@ -353,4 +414,39 @@ pub(super) fn rebooting<C: Reboot>(
         return outcome.check(options, &machine.system.trace);
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_send_waits_for_drain_before_arming_next_trigger_or_expect() {
+        let console = Console::new(
+            Some("prompt#".into()),
+            vec![
+                SerialStep {
+                    after: b"login:".to_vec(),
+                    send: b"root\r".to_vec(),
+                },
+                SerialStep {
+                    after: b"prompt#".to_vec(),
+                    send: b"reboot\r".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+        let mut w = console.writer();
+        w.write_all(b"login:prompt#").unwrap();
+        let drained: Vec<u8> = std::iter::from_fn(|| console.next_input()).collect();
+        assert_eq!(drained, b"root\r");
+        assert!(!console.seen.get());
+        w.write_all(b"prompt#prompt#").unwrap();
+        assert!(!console.seen.get(), "expect waits until reboot\\r drains");
+        let drained: Vec<u8> = std::iter::from_fn(|| console.next_input()).collect();
+        assert_eq!(drained, b"reboot\r");
+        w.write_all(b"prompt#").unwrap();
+        assert!(console.seen.get());
+        assert!(console.scripted());
+    }
 }
