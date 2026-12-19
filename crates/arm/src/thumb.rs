@@ -243,16 +243,22 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let list = instr & 0xff;
                 let mut addr = cpu.reg(rn);
                 if l {
-                    for i in 0..8 {
+                    let mut loaded = [0u32; 8];
+                    for (i, slot) in loaded.iter_mut().enumerate() {
                         if list & (1 << i) != 0 {
                             match cpu.read_mem(env, addr, Width::B4, false) {
-                                Ok(v) => cpu.set_reg(i, v),
+                                Ok(v) => *slot = v,
                                 Err(f) => {
                                     cpu.data_abort(f);
                                     return Ok(());
                                 }
                             }
                             addr = addr.wrapping_add(4);
+                        }
+                    }
+                    for (i, &val) in loaded.iter().enumerate() {
+                        if list & (1 << i) != 0 {
+                            cpu.set_reg(i, val);
                         }
                     }
                     if list & (1 << rn) == 0 {
@@ -527,10 +533,11 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
         let list = instr & 0xff;
         if pop {
             let mut sp = cpu.reg(13);
-            for i in 0..8 {
+            let mut loaded = [0u32; 8];
+            for (i, slot) in loaded.iter_mut().enumerate() {
                 if list & (1 << i) != 0 {
                     match cpu.read_mem(env, sp, Width::B4, false) {
-                        Ok(v) => cpu.set_reg(i, v),
+                        Ok(v) => *slot = v,
                         Err(f) => {
                             cpu.data_abort(f);
                             return Ok(());
@@ -539,20 +546,29 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
                     sp = sp.wrapping_add(4);
                 }
             }
-            if pc_lr {
+            let pc_val = if pc_lr {
                 match cpu.read_mem(env, sp, Width::B4, false) {
                     Ok(v) => {
-                        cpu.set_reg(13, sp.wrapping_add(4));
-                        cpu.branch_exchange(v);
-                        return Ok(());
+                        sp = sp.wrapping_add(4);
+                        Some(v)
                     }
                     Err(f) => {
                         cpu.data_abort(f);
                         return Ok(());
                     }
                 }
+            } else {
+                None
+            };
+            for (i, &val) in loaded.iter().enumerate() {
+                if list & (1 << i) != 0 {
+                    cpu.set_reg(i, val);
+                }
             }
             cpu.set_reg(13, sp);
+            if let Some(v) = pc_val {
+                cpu.branch_exchange(v);
+            }
         } else {
             let count = list.count_ones() + u32::from(pc_lr);
             let new_sp = cpu.reg(13).wrapping_sub(count * 4);
