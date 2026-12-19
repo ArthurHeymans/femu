@@ -1,0 +1,460 @@
+//! TI TPS65988 dual-port USB-PD controller (NM-B501 sheet 33, U207).
+//!
+//! Its I2C1 port reaches the EC as SMB05 (GPIO141/142, sheet 56) with one
+//! unique address per USB-C port: `0x23` for the Thunderbolt port and `0x27`
+//! for the USB-C port (sheet 33 address table). `-PD_I2C_INT` (I2C1_IRQ#)
+//! goes to GPIO220, low while an unmasked IntEvent1 bit is set.
+//!
+//! Register protocol, SLVUBH2B §1.3.1: a write is `reg, count, data...`; a
+//! read is `reg`, a repeated start, then `count, data...`. Register lengths
+//! and bit fields follow SLVUBH2B (TPS65988DH). The T480's part predates that
+//! manual, so lengths a stock driver relies on are checked against its reads.
+//!
+//! Modeled: Mode, VID, IntEvent1/IntMask1/IntClear1, Status, Power Status,
+//! Active Contract PDO/RDO, RX Source Capabilities and 4CC commands on Cmd1
+//! (completing at once). Unmodeled registers read back their TRM length of
+//! zeros and are counted.
+
+/// 8-bit SMBus addresses of the two ports on SMB05.
+pub const PD_ADDR8: [u8; 2] = [0x46, 0x4e];
+/// SMBus port of the EC's I2C1 link to the TPS65988.
+pub const PD_SMB_PORT: u8 = 5;
+
+const REG_MODE: u8 = 0x03;
+const REG_CMD1: u8 = 0x08;
+const REG_DATA1: u8 = 0x09;
+const REG_INT_EVENT1: u8 = 0x14;
+const REG_INT_MASK1: u8 = 0x16;
+const REG_INT_CLEAR1: u8 = 0x18;
+const REG_STATUS: u8 = 0x1a;
+const REG_RX_SOURCE_CAPS: u8 = 0x30;
+const REG_ACTIVE_PDO: u8 = 0x34;
+const REG_ACTIVE_RDO: u8 = 0x35;
+const REG_POWER_STATUS: u8 = 0x3f;
+
+/// IntEvent1 bits, SLVUBH2B Table 3-2.
+pub const INT_PLUG: u64 = 1 << 3;
+pub const INT_NEW_CONTRACT_AS_CONS: u64 = 1 << 12;
+pub const INT_SOURCE_CAP_READY: u64 = 1 << 14;
+pub const INT_POWER_STATUS: u64 = 1 << 24;
+pub const INT_STATUS: u64 = 1 << 26;
+pub const INT_CMD1_COMPLETE: u64 = 1 << 30;
+
+/// Register lengths, SLVUBH2B Table 1-1. Zero: not allocated.
+fn reg_len(reg: u8) -> usize {
+    match reg {
+        0x00..=0x04 => 4,
+        0x05 => 16,
+        0x06 => 8,
+        0x08 | 0x10 => 4,
+        0x09 | 0x11 => 64,
+        0x0f => 4,
+        0x14..=0x19 => 11,
+        0x1a => 8,
+        0x20 => 1,
+        0x21 => 49,
+        0x26 => 8,
+        0x27 => 14,
+        0x28 => 8,
+        0x29 => 4,
+        0x2d => 12,
+        0x2e => 49,
+        0x2f => 47,
+        0x30 | 0x31 => 29,
+        0x32 => 64,
+        0x33 => 57,
+        0x34 => 6,
+        0x35..=0x36 => 4,
+        0x37 => 20,
+        0x38 => 16,
+        0x3f => 2,
+        0x40..=0x42 => 4,
+        0x43 => 9,
+        0x47 => 49,
+        0x48 | 0x49 => 28,
+        0x4a => 64,
+        0x4e | 0x4f => 29,
+        0x50 | 0x51 => 6,
+        0x52 => 7,
+        // Reserved in SLVUBH2B; TI VID Configuration in the older SLVUAN1A
+        // (TPS65981/2/6), which stock reads. A guess for this part.
+        0x54 => 8,
+        0x57 => 2,
+        0x58 => 37,
+        0x59 => 9,
+        0x5c => 64,
+        0x5d => 4,
+        0x5f => 5,
+        0x60 | 0x61 => 29,
+        0x62 => 12,
+        0x64 => 16,
+        0x69 => 4,
+        0x6b => 9,
+        0x6c => 60,
+        0x70 => 1,
+        0x71 => 26,
+        0x72 => 8,
+        0x73 => 26,
+        0x74 | 0x75 => 4,
+        0x76 | 0x77 => 24,
+        0x78 | 0x79 => 7,
+        0x7a | 0x7b => 32,
+        0x7c => 9,
+        0x7d => 63,
+        0x7e | 0x7f => 26,
+        _ => 0,
+    }
+}
+
+fn modeled(reg: u8) -> bool {
+    matches!(
+        reg,
+        0x00 | REG_MODE
+            | REG_CMD1
+            | REG_DATA1
+            | REG_INT_EVENT1
+            | REG_INT_MASK1
+            | REG_INT_CLEAR1
+            | REG_STATUS
+            | REG_RX_SOURCE_CAPS
+            | REG_ACTIVE_PDO
+            | REG_ACTIVE_RDO
+            | REG_POWER_STATUS
+    )
+}
+
+/// A USB-PD source on one port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adapter {
+    /// Source PDOs as sent in Source_Capabilities.
+    pub pdos: Vec<u32>,
+    /// Index of the PDO the sink requested.
+    pub selected: usize,
+}
+
+impl Adapter {
+    /// Fixed-supply PDO: 50 mV and 10 mA units (USB PD r3.0 Table 6-9).
+    pub const fn fixed(mv: u32, ma: u32) -> u32 {
+        ((mv / 50) << 10) | (ma / 10)
+    }
+
+    /// A 20 V source with the usual 5/9/15/20 V ladder.
+    pub fn watts(w: u32) -> Self {
+        let ma20 = w * 1000 / 20;
+        Self {
+            pdos: vec![
+                Self::fixed(5_000, 3_000),
+                Self::fixed(9_000, 3_000),
+                Self::fixed(15_000, 3_000),
+                Self::fixed(20_000, ma20),
+            ],
+            selected: 3,
+        }
+    }
+}
+
+/// One thing the EC did to the controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdEvent {
+    Read {
+        ns: u64,
+        port: usize,
+        reg: u8,
+    },
+    Write {
+        ns: u64,
+        port: usize,
+        reg: u8,
+        data: Vec<u8>,
+    },
+    Command {
+        ns: u64,
+        port: usize,
+        cmd: [u8; 4],
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Port {
+    regs: Vec<Vec<u8>>,
+    adapter: Option<Adapter>,
+    /// The sink switch is closed: either it does not wait for SRDY, or SRDY
+    /// arrived for this contract.
+    sinking: bool,
+}
+
+impl Port {
+    fn new() -> Self {
+        let mut regs: Vec<Vec<u8>> = (0..=0x7fu8).map(|r| vec![0; reg_len(r)]).collect();
+        regs[0x00].copy_from_slice(&0x0451u32.to_le_bytes());
+        regs[usize::from(REG_MODE)].copy_from_slice(b"APP ");
+        // Every event unmasked until the host says otherwise; the real POR
+        // mask comes from the application customization (not known).
+        regs[usize::from(REG_INT_MASK1)].fill(0xff);
+        Self {
+            regs,
+            adapter: None,
+            sinking: false,
+        }
+    }
+
+    fn word(&self, reg: u8) -> u64 {
+        let r = &self.regs[usize::from(reg)];
+        let mut b = [0u8; 8];
+        let n = r.len().min(8);
+        b[..n].copy_from_slice(&r[..n]);
+        u64::from_le_bytes(b)
+    }
+
+    fn set_word(&mut self, reg: u8, v: u64) {
+        let r = &mut self.regs[usize::from(reg)];
+        let n = r.len().min(8);
+        r[..n].copy_from_slice(&v.to_le_bytes()[..n]);
+    }
+
+    fn raise(&mut self, bits: u64) {
+        let ev = self.word(REG_INT_EVENT1) | bits;
+        self.set_word(REG_INT_EVENT1, ev);
+    }
+
+    fn irq(&self) -> bool {
+        self.word(REG_INT_EVENT1) & self.word(REG_INT_MASK1) != 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Tps65988 {
+    ports: [Port; 2],
+    log: Vec<PdEvent>,
+    /// Sink switches wait for the host's SRDY (Global System Configuration
+    /// PPxconfig 011b). Lenovo's setting is not known.
+    pub wait_srdy: bool,
+}
+
+impl Default for Tps65988 {
+    fn default() -> Self {
+        Self {
+            ports: [Port::new(), Port::new()],
+            log: Vec::new(),
+            wait_srdy: false,
+        }
+    }
+}
+
+impl Tps65988 {
+    /// Port index for an 8-bit address.
+    pub fn port_of(addr8: u8) -> Option<usize> {
+        PD_ADDR8.iter().position(|&a| a == addr8 & 0xfe)
+    }
+
+    pub fn log(&self) -> &[PdEvent] {
+        &self.log
+    }
+
+    /// I2C1_IRQ# asserted (active low on the wire).
+    pub fn irq(&self) -> bool {
+        self.ports.iter().any(Port::irq)
+    }
+
+    /// Some port is sinking from an attached source.
+    pub fn sinking(&self) -> bool {
+        self.ports.iter().any(|p| p.adapter.is_some() && p.sinking)
+    }
+
+    pub fn adapter(&self, port: usize) -> Option<&Adapter> {
+        self.ports[port].adapter.as_ref()
+    }
+
+    /// Attach a source, negotiate its selected PDO as sink, and raise the
+    /// events a real attach raises.
+    pub fn attach(&mut self, port: usize, adapter: Adapter) {
+        let p = &mut self.ports[port];
+        let pdo = adapter.pdos[adapter.selected];
+        // Status: PlugPresent, ConnState 110b (Rd, no Ra), sink, UFP,
+        // VBUS at a negotiated level, PD source without USB data.
+        p.set_word(REG_STATUS, 1 | (0b110 << 1) | (0b10 << 20) | (0b01 << 22));
+        // Power Status: connection, provides power (we sink), PD contract.
+        p.set_word(REG_POWER_STATUS, 1 | (1 << 1) | (0b11 << 2));
+        let mut caps = vec![0u8; 29];
+        caps[0] = adapter.pdos.len() as u8;
+        for (i, d) in adapter.pdos.iter().enumerate().take(7) {
+            caps[1 + 4 * i..5 + 4 * i].copy_from_slice(&d.to_le_bytes());
+        }
+        p.regs[usize::from(REG_RX_SOURCE_CAPS)] = caps;
+        let mut active = vec![0u8; 6];
+        active[..4].copy_from_slice(&pdo.to_le_bytes());
+        let flags = (adapter.pdos[0] >> 20) & 0x3ff;
+        active[4..].copy_from_slice(&(flags as u16).to_le_bytes());
+        p.regs[usize::from(REG_ACTIVE_PDO)] = active;
+        // RDO: object position, operating and maximum current from the PDO.
+        let ma10 = pdo & 0x3ff;
+        let rdo = ((adapter.selected as u32 + 1) << 28) | (ma10 << 10) | ma10;
+        p.set_word(REG_ACTIVE_RDO, u64::from(rdo));
+        p.adapter = Some(adapter);
+        p.sinking = !self.wait_srdy;
+        p.raise(
+            INT_PLUG
+                | INT_STATUS
+                | INT_POWER_STATUS
+                | INT_SOURCE_CAP_READY
+                | INT_NEW_CONTRACT_AS_CONS,
+        );
+    }
+
+    pub fn detach(&mut self, port: usize) {
+        let p = &mut self.ports[port];
+        for reg in [
+            REG_STATUS,
+            REG_POWER_STATUS,
+            REG_ACTIVE_PDO,
+            REG_ACTIVE_RDO,
+            REG_RX_SOURCE_CAPS,
+        ] {
+            p.regs[usize::from(reg)].fill(0);
+        }
+        p.adapter = None;
+        p.sinking = false;
+        p.raise(INT_PLUG | INT_STATUS | INT_POWER_STATUS);
+    }
+
+    /// Read `reg`: the byte count, then the data.
+    pub fn read(&mut self, port: usize, reg: u8, ns: u64) -> Vec<u8> {
+        self.log.push(PdEvent::Read { ns, port, reg });
+        let r = &self.ports[port].regs[usize::from(reg & 0x7f)];
+        let mut out = Vec::with_capacity(r.len() + 1);
+        out.push(r.len() as u8);
+        out.extend_from_slice(r);
+        out
+    }
+
+    /// Write `bytes` (`count, data...`) to `reg`.
+    pub fn write(&mut self, port: usize, reg: u8, bytes: &[u8], ns: u64) {
+        let data = bytes.get(1..).unwrap_or_default();
+        let n = usize::from(bytes.first().copied().unwrap_or(0)).min(data.len());
+        let data = &data[..n];
+        self.log.push(PdEvent::Write {
+            ns,
+            port,
+            reg,
+            data: data.to_vec(),
+        });
+        let p = &mut self.ports[port];
+        let Some(r) = p.regs.get_mut(usize::from(reg)) else {
+            return;
+        };
+        match reg {
+            // Read-only: the write is logged and has no effect.
+            REG_MODE | REG_INT_EVENT1 | REG_STATUS | REG_RX_SOURCE_CAPS | REG_ACTIVE_PDO
+            | REG_ACTIVE_RDO | REG_POWER_STATUS => {}
+            REG_INT_CLEAR1 => {
+                let mut b = [0u8; 8];
+                b[..data.len().min(8)].copy_from_slice(&data[..data.len().min(8)]);
+                let ev = p.word(REG_INT_EVENT1) & !u64::from_le_bytes(b);
+                p.set_word(REG_INT_EVENT1, ev);
+            }
+            REG_CMD1 => {
+                let len = r.len().min(data.len());
+                r[..len].copy_from_slice(&data[..len]);
+                self.command(port, ns);
+            }
+            _ => {
+                let len = r.len().min(data.len());
+                r[..len].copy_from_slice(&data[..len]);
+            }
+        }
+    }
+
+    /// Run the 4CC in Cmd1 to completion.
+    fn command(&mut self, port: usize, ns: u64) {
+        let p = &mut self.ports[port];
+        let cmd: [u8; 4] = p.regs[usize::from(REG_CMD1)][..4].try_into().unwrap();
+        let data = p.regs[usize::from(REG_DATA1)].clone();
+        self.log.push(PdEvent::Command {
+            ns,
+            port,
+            cmd,
+            data: data[..8].to_vec(),
+        });
+        let result: Option<u8> = match &cmd {
+            b"SRDY" => {
+                if p.adapter.is_some() {
+                    p.sinking = true;
+                    Some(0)
+                } else {
+                    Some(3)
+                }
+            }
+            b"SRYR" => {
+                p.sinking = false;
+                Some(0)
+            }
+            // Accepted with no modeled effect.
+            [0, 0, 0, 0] => return,
+            _ => None,
+        };
+        match result {
+            Some(code) => {
+                p.regs[usize::from(REG_DATA1)][0] = code;
+                p.regs[usize::from(REG_CMD1)].fill(0);
+            }
+            None => p.regs[usize::from(REG_CMD1)].copy_from_slice(b"!CMD"),
+        }
+        p.raise(INT_CMD1_COMPLETE);
+    }
+
+    /// Reads of registers this model leaves at zero.
+    pub fn unmodeled_reads(&self) -> Vec<(usize, u8)> {
+        let mut v: Vec<(usize, u8)> = self
+            .log
+            .iter()
+            .filter_map(|e| match *e {
+                PdEvent::Read { port, reg, .. } if !modeled(reg) => Some((port, reg)),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_publishes_contract_and_srdy_closes_switch() {
+        let mut pd = Tps65988 {
+            wait_srdy: true,
+            ..Tps65988::default()
+        };
+        pd.write(
+            1,
+            REG_INT_MASK1,
+            &[11, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0],
+            0,
+        );
+        assert!(!pd.irq());
+        pd.attach(1, Adapter::watts(65));
+        assert!(pd.irq() && !pd.sinking());
+        let r = pd.read(1, REG_ACTIVE_PDO, 0);
+        assert_eq!(r[0], 6);
+        let pdo = u32::from_le_bytes(r[1..5].try_into().unwrap());
+        assert_eq!((pdo & 0x3ff) * 10, 3250);
+        assert_eq!(((pdo >> 10) & 0x3ff) * 50, 20_000);
+        pd.write(
+            1,
+            REG_INT_CLEAR1,
+            &[11, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0],
+            0,
+        );
+        assert!(!pd.irq());
+        pd.write(1, REG_DATA1, &[1, 0], 0);
+        pd.write(1, REG_CMD1, &[4, b'S', b'R', b'D', b'Y'], 0);
+        assert!(pd.sinking());
+        assert_eq!(pd.read(1, REG_CMD1, 0), vec![4, 0, 0, 0, 0]);
+        pd.write(1, REG_CMD1, &[4, b'X', b'X', b'X', b'X'], 0);
+        assert_eq!(&pd.read(1, REG_CMD1, 0)[1..], b"!CMD");
+    }
+}
