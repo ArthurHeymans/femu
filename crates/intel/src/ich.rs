@@ -191,7 +191,7 @@ pub struct Lpc {
     pub pirq_efgh: [Reg<u8>; 4],
     #[block(0x6c, len = 0x70)]
     pub specific_6c: Latch<0x70>,
-    #[reg(0xdc, write = Self::bios_control_written)]
+    #[reg(0xdc, read = Self::read_bios_control, write = Self::bios_control_written)]
     bios_control: Reg<u8>,
     #[block(0xdd, len = 0x13)]
     specific_dd: Latch<0x13>,
@@ -201,11 +201,16 @@ pub struct Lpc {
 }
 
 impl Lpc {
+    fn read_bios_control(&mut self) -> u8 {
+        self.pch_spi
+            .as_ref()
+            .map_or_else(|| self.bios_control.get(), IntelSpiController::bios_cntl)
+    }
+
     fn bios_control_written(&mut self, _old: u8) {
         if let Some(spi) = &self.pch_spi {
             // PCH6 enforces BIOSWE and the sticky locks in the SPI controller.
             spi.pci_write(LPC, 0xdc, Width::B1, self.bios_control.get().into());
-            self.bios_control.set(spi.bios_cntl());
         }
     }
 }

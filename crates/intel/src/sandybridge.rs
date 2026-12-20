@@ -545,6 +545,11 @@ impl Chipset for SandyBridge {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
         }
 
+        // SPI checks SMM_BWP when starting a cycle. The previous access
+        // may have come from another processor or before an SMI or RSM.
+        if let crate::ich::IchSpi::Pch(spi) = &self.ich.spi {
+            spi.set_in_smm(access.smm);
+        }
         self.ich.decode_mmio(addr)
     }
 
@@ -610,16 +615,36 @@ mod tests {
     #[test]
     fn lpc_bios_control_gates_pch_flash_cycles() {
         use crate::ich::LPC;
-        use femu_spi::intel::BIOS_CNTL_BWE;
+        use femu_spi::{BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP};
 
         let mut sb = chipset();
-        // The test chip starts programmed to zero. Erase sector zero through
-        // HSFC, then close BIOSWE again before trying to program it.
-        for (enable, cycle, expected) in [(0, 7, 0), (BIOS_CNTL_BWE, 7, 0xff), (0, 5, 0xff)] {
+        sb.ich.lpc.rcba.set(0xfed1_c001);
+        // HSFC: one-byte program or sector erase with FGO set.
+        const PROGRAM: u64 = 5;
+        const ERASE: u64 = 7;
+        let smm_only = BIOS_CNTL_BWE | BIOS_CNTL_SMM_BWP;
+        for (control, smm, cycle, expected) in [
+            (0, false, ERASE, 0),
+            (BIOS_CNTL_BWE, false, ERASE, 0xff),
+            (smm_only, false, PROGRAM, 0xff),
+            (smm_only, true, PROGRAM, 0),
+            (smm_only, false, ERASE, 0),
+        ] {
             let hit = sb.config(LPC, 0xdc);
-            hit.device.write(hit.offset, Width::B1, enable.into());
-            sb.ich.spi.write(0x10, Width::B1, 0);
-            sb.ich.spi.write(0x06, Width::B2, cycle);
+            hit.device.write(hit.offset, Width::B1, control.into());
+            let write = Access {
+                write: true,
+                fetch: false,
+                smm,
+            };
+            for (addr, width, value) in [
+                (0xfed1_f808, Width::B4, 0),
+                (0xfed1_f810, Width::B1, 0),
+                (0xfed1_f806, Width::B2, cycle),
+            ] {
+                let hit = sb.memory(addr, write).unwrap();
+                hit.device.write(hit.offset, width, value);
+            }
             assert_eq!(sb.ich.flash.read(0, Width::B1), expected);
         }
     }
