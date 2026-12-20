@@ -171,6 +171,8 @@ pub enum CpuVendor {
 pub enum SmmFormat {
     #[default]
     Intel,
+    /// Sandy Bridge and later Intel models with an IEDBASE save slot.
+    IntelEm64t101,
     Amd64,
 }
 
@@ -219,7 +221,9 @@ pub struct Cpu {
     /// Where an SMI saves state and starts the handler. RESET sets it; INIT
     /// does not.
     pub smbase: u64,
-    /// Layout of the SMM state-save area (Intel vs AMD64).
+    /// Intel debug region base, relocated by RSM on EM64T101.
+    pub iedbase: u32,
+    /// Layout of the SMM state-save area.
     pub smm_format: SmmFormat,
     /// Decides the instructions whose behavior differs between vendors.
     pub vendor: CpuVendor,
@@ -391,6 +395,7 @@ impl Cpu {
             xcr0: 1,
             smm: false,
             smbase: 0x3_0000,
+            iedbase: 0,
             smm_format: SmmFormat::Intel,
             vendor: CpuVendor::Intel,
             xsave: None,
