@@ -261,7 +261,7 @@ impl Gm965Ich8 {
         // Observed in the X61 vendor BIOS (`bioscode_7.rom`): it tests bit 3 of
         // ICH8-M LPC `00:1f.0 +0xe4` to disable AHCI/RAID and configure 00:1f.2
         // in native IDE mode (`MAP = 0x00`), matching our PIO `AtaChannel`.
-        self.ich.lpc.specific_6c.write(0xe4 - 0x6c, Width::B4, 0x08);
+        self.ich.lpc.write(0xe4, Width::B4, 0x08);
     }
 
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {

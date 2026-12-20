@@ -608,6 +608,23 @@ mod tests {
     }
 
     #[test]
+    fn lpc_bios_control_gates_pch_flash_cycles() {
+        use crate::ich::LPC;
+        use femu_spi::intel::BIOS_CNTL_BWE;
+
+        let mut sb = chipset();
+        // The test chip starts programmed to zero. Erase sector zero through
+        // HSFC, then close BIOSWE again before trying to program it.
+        for (enable, cycle, expected) in [(0, 7, 0), (BIOS_CNTL_BWE, 7, 0xff), (0, 5, 0xff)] {
+            let hit = sb.config(LPC, 0xdc);
+            hit.device.write(hit.offset, Width::B1, enable.into());
+            sb.ich.spi.write(0x10, Width::B1, 0);
+            sb.ich.spi.write(0x06, Width::B2, cycle);
+            assert_eq!(sb.ich.flash.read(0, Width::B1), expected);
+        }
+    }
+
+    #[test]
     fn direct_ram_does_not_decode_above_4g() {
         let mut sb = chipset();
         sb.enable_direct_ram(256);

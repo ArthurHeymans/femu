@@ -189,10 +189,25 @@ pub struct Lpc {
     /// PIRQE..PIRQH routing control (bit 7 = disabled, bits 3:0 = 8259 IRQ).
     #[reg(0x68, mask = 0x8f, reset = 0x80)]
     pub pirq_efgh: [Reg<u8>; 4],
-    #[block(0x6c, len = 0x84)]
-    pub specific_6c: Latch<0x84>,
+    #[block(0x6c, len = 0x70)]
+    pub specific_6c: Latch<0x70>,
+    #[reg(0xdc, write = Self::bios_control_written)]
+    bios_control: Reg<u8>,
+    #[block(0xdd, len = 0x13)]
+    specific_dd: Latch<0x13>,
+    pch_spi: Option<IntelSpiController>,
     #[reg(0xf0)]
     pub rcba: Reg<u32>,
+}
+
+impl Lpc {
+    fn bios_control_written(&mut self, _old: u8) {
+        if let Some(spi) = &self.pch_spi {
+            // PCH6 enforces BIOSWE and the sticky locks in the SPI controller.
+            spi.pci_write(LPC, 0xdc, Width::B1, self.bios_control.get().into());
+            self.bios_control.set(spi.bios_cntl());
+        }
+    }
 }
 
 /// The power management I/O block at PMBASE.
@@ -555,7 +570,6 @@ impl IchSouthbridge {
         let mut sb = Self {
             generation,
             flash,
-            spi,
             config_address: ConfigAddress::default(),
             lpc: Lpc {
                 header: Header::new(lpc),
@@ -568,8 +582,15 @@ impl IchSouthbridge {
                 specific_64: Latch::default(),
                 pirq_efgh: Default::default(),
                 specific_6c: Latch::default(),
+                bios_control: Reg::default(),
+                specific_dd: Latch::default(),
+                pch_spi: match &spi {
+                    IchSpi::Pch(controller) => Some(controller.as_ref().clone()),
+                    IchSpi::Ich7(_) | IchSpi::Ich8(_) => None,
+                },
                 rcba: Reg::default(),
             },
+            spi,
             functions: functions
                 .into_iter()
                 .map(|(bdf, identity)| (bdf, Function::new(identity)))
