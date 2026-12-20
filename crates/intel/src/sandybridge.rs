@@ -255,6 +255,10 @@ pub struct ResetControl {
 }
 
 impl ResetControl {
+    pub fn take_reset(&mut self) -> Option<ResetKind> {
+        self.requested.take()
+    }
+
     fn written(&mut self, old: u8) {
         let new = self.value.get();
         if old & 0x04 == 0 && new & 0x04 != 0 {

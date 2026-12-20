@@ -153,10 +153,12 @@ fn minimal_cpu_rejects_unfeatured_but_keeps_no_row_unimplemented() {
         cpu.ip = next + instr.len() as u64;
     }
 
-    // RDPMC has no Extension row and must remain Trap::Unimplemented (not #UD).
-    let rdpmc_ip = cpu.ip;
-    assert!(matches!(cpu.step(&mut env), Err(Trap::Unimplemented(_))));
-    cpu.ip = rdpmc_ip + 2;
+    // RDPMC has no Extension row and executes (not #UD) when invoked at CPL0.
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.gpr[gpr::AX], 0);
+    assert_eq!(cpu.gpr[gpr::DX], 0);
+    cpu.gpr[gpr::AX] = 0xdead_beef;
+    cpu.gpr[gpr::DX] = 0;
 
     // TZCNT/LZCNT fall back to BSF/BSR (destination unchanged on zero source).
     cpu.step(&mut env).unwrap();

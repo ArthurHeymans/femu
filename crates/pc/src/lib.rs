@@ -151,6 +151,11 @@ pub trait Chipset {
     /// Broadcasts a local APIC EOI for `vector` to chipset I/O APICs.
     fn eoi(&mut self, _vector: u8) {}
 
+    /// Optional dynamic MSR read override (e.g. Haswell-EP MSR 0x300 mirroring UBOX CPUBUSNO).
+    fn msr_read(&mut self, _index: u32) -> Option<u64> {
+        None
+    }
+
     /// Notifies the chipset when software writes an MSR (e.g. AMD MMIO_CONF_BASE).
     fn msr_written(&mut self, _index: u32, _value: u64) {}
 

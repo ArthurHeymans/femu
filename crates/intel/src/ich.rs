@@ -486,6 +486,7 @@ impl Device for Bmide {
 pub struct IchGpio {
     regs: Latch<0x80>,
     lvl_strap: u32,
+    lvl2_strap: u32,
 }
 
 impl Default for IchGpio {
@@ -493,6 +494,7 @@ impl Default for IchGpio {
         let mut gpio = Self {
             regs: Latch::default(),
             lvl_strap: 0,
+            lvl2_strap: 0,
         };
         gpio.reset();
         gpio
@@ -504,23 +506,33 @@ impl IchGpio {
         self.lvl_strap = value;
     }
 
-    fn effective_lvl(&mut self) -> u32 {
-        let io_sel = self.regs.read(0x04, Width::B4) as u32;
-        let out_latch = self.regs.read(0x0c, Width::B4) as u32;
-        (out_latch & !io_sel) | (self.lvl_strap & io_sel)
+    pub fn set_lvl2_strap(&mut self, value: u32) {
+        self.lvl2_strap = value;
+    }
+
+    fn effective_lvl(&mut self, io_sel_off: u64, lvl_off: u64, strap: u32) -> u32 {
+        let io_sel = self.regs.read(io_sel_off, Width::B4) as u32;
+        let out_latch = self.regs.read(lvl_off, Width::B4) as u32;
+        (out_latch & !io_sel) | (strap & io_sel)
     }
 }
 
 impl Device for IchGpio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let len = width.bytes();
-        if offset < 0x10 && offset + len > 0x0c {
-            let lvl = self.effective_lvl().to_le_bytes();
+        let bank = [
+            (0x04u64, 0x0cu64, self.lvl_strap),
+            (0x34, 0x38, self.lvl2_strap),
+        ]
+        .into_iter()
+        .find(|&(_, lvl_off, _)| offset < lvl_off + 4 && offset + len > lvl_off);
+        if let Some((io_sel_off, lvl_off, strap)) = bank {
+            let lvl = self.effective_lvl(io_sel_off, lvl_off, strap).to_le_bytes();
             let mut val = 0u64;
             for i in 0..len {
                 let addr = offset + i;
-                let byte = if (0x0c..0x10).contains(&addr) {
-                    lvl[(addr - 0x0c) as usize]
+                let byte = if (lvl_off..lvl_off + 4).contains(&addr) {
+                    lvl[(addr - lvl_off) as usize]
                 } else {
                     self.regs.read(addr, Width::B1) as u8
                 };
@@ -537,9 +549,10 @@ impl Device for IchGpio {
 
     fn reset(&mut self) {
         self.regs.reset();
-        // Model simplification: default GP_IO_SEL to all-inputs so board straps
-        // read back before firmware programs direction registers.
+        // Model simplification: default GP_IO_SEL / GP_IO_SEL2 to all-inputs so
+        // board straps read back before firmware programs direction registers.
         self.regs.write(0x04, Width::B4, 0xffff_ffff);
+        self.regs.write(0x34, Width::B4, 0xffff_ffff);
     }
 }
 
@@ -664,7 +677,8 @@ impl IchSouthbridge {
             ata_primary_irq,
             ata_secondary_irq,
             bmide: Bmide::default(),
-            pic: Pic::new(interrupts),
+            // C610 §12.5.11 / ICH: ELCR2 bits 5 (IRQ13) and 0 (IRQ8) are reserved edge-triggered.
+            pic: Pic::with_elcr2_mask(interrupts, 0xde),
             irqs,
             cmos: Cmos::default(),
             ec: AcpiEc::default(),
@@ -692,6 +706,11 @@ impl IchSouthbridge {
     /// Configures board-strapped external pin levels for `GP_LVL` (`GPIOBASE + 0x0c`).
     pub fn set_gpio_lvl_strap(&mut self, value: u32) {
         self.gpio.set_lvl_strap(value);
+    }
+
+    /// Configures board-strapped external pin levels for `GP_LVL2` (`GPIOBASE + 0x38`).
+    pub fn set_gpio_lvl2_strap(&mut self, value: u32) {
+        self.gpio.set_lvl2_strap(value);
     }
 
     fn init_rcba_straps(&mut self) {
@@ -1549,6 +1568,7 @@ impl IchSouthbridge {
             0x3f6 => {
                 return Some(Hit::new(&mut self.ata_primary, ata::CONTROL_OFFSET, "ata0"));
             }
+            0x4d0 | 0x4d1 => return Some(Hit::new(&mut self.pic, port64, "elcr")),
             _ => {}
         }
 

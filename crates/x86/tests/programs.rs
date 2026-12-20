@@ -1183,40 +1183,42 @@ fn amd64_smm_preserves_tr_and_ldtr() {
     let handler = assemble(16, 0x8000, |a| a.rsm());
     env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
 
-    let mut cpu = Cpu::reset(0);
-    cpu.smm_format = femu_x86::SmmFormat::Amd64;
-    cpu.tr = femu_x86::Segment {
-        selector: 0x40,
-        base: 0xffff_fe00_0000_3000,
-        limit: 0x2087,
-        big: false,
-        long: false,
-    };
-    cpu.ldtr = femu_x86::Segment {
-        selector: 0x48,
-        base: 0xffff_8880_0010_0000,
-        limit: 0x0fff,
-        big: false,
-        long: false,
-    };
-    let saved_tr = cpu.tr;
-    let saved_ldtr = cpu.ldtr;
+    for format in [femu_x86::SmmFormat::Amd64, femu_x86::SmmFormat::Intel] {
+        let mut cpu = Cpu::reset(0);
+        cpu.smm_format = format;
+        cpu.tr = femu_x86::Segment {
+            selector: 0x40,
+            base: 0xffff_fe00_0000_3000,
+            limit: 0x2087,
+            big: false,
+            long: false,
+        };
+        cpu.ldtr = femu_x86::Segment {
+            selector: 0x48,
+            base: 0xffff_8880_0010_0000,
+            limit: 0x0fff,
+            big: false,
+            long: false,
+        };
+        let saved_tr = cpu.tr;
+        let saved_ldtr = cpu.ldtr;
 
-    cpu.enter_smm(&mut env);
-    // Simulate SMM handler loading its own TSS/LDT before RSM.
-    cpu.tr = femu_x86::Segment {
-        selector: 0x20,
-        base: 0x0000_0000_7f00_1000,
-        limit: 0x67,
-        big: false,
-        long: false,
-    };
-    cpu.ldtr = femu_x86::Segment::default();
+        cpu.enter_smm(&mut env);
+        // Simulate SMM handler loading its own TSS/LDT before RSM.
+        cpu.tr = femu_x86::Segment {
+            selector: 0x20,
+            base: 0x0000_0000_7f00_1000,
+            limit: 0x67,
+            big: false,
+            long: false,
+        };
+        cpu.ldtr = femu_x86::Segment::default();
 
-    cpu.step(&mut env).unwrap(); // RSM
-    assert!(!cpu.smm);
-    assert_eq!(cpu.tr, saved_tr);
-    assert_eq!(cpu.ldtr, saved_ldtr);
+        cpu.step(&mut env).unwrap(); // RSM
+        assert!(!cpu.smm);
+        assert_eq!(cpu.tr, saved_tr);
+        assert_eq!(cpu.ldtr, saved_ldtr);
+    }
 }
 
 #[test]

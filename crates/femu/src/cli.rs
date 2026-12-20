@@ -18,7 +18,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t480-ec|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
+  --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
@@ -129,6 +129,7 @@ pub enum Board {
     X60,
     X61,
     X220,
+    Leopard,
     K11,
     Fw16,
     Mj11,
@@ -193,11 +194,12 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::X60,
         Self::X61,
         Self::X220,
         Self::T480Ec,
+        Self::Leopard,
         Self::K11,
         Self::Fw16,
         Self::Mj11,
@@ -262,6 +264,13 @@ impl Board {
                 integrated_nic: true,
                 pxe: true,
                 sd_slot: true,
+                ..BoardCaps::NONE
+            },
+            Self::Leopard => BoardCaps {
+                name: "leopard",
+                max_cores: 16,
+                routes: true,
+                spd: true,
                 ..BoardCaps::NONE
             },
             Self::K11 => BoardCaps {
@@ -1043,7 +1052,7 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if matches!(options.nic, Some(NicSpec::I40e)) && !caps.i40e_nic {
         return Err(format!("option --nic i40e is not supported on {name}"));
     }
-    if options.console.scripted() && !matches!(options.board, Board::Ast2500) {
+    if options.console.scripted() && !matches!(options.board, Board::Ast2500 | Board::Leopard) {
         return Err(format!("option --serial-send is not supported on {name}"));
     }
     if options.routes && !caps.routes {

@@ -779,14 +779,18 @@ impl<C: Chipset> Env for System<C> {
         // A register the model does not know reads as zero and is flagged,
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
-        let (value, note) = match self.msrs.read(self.current, index) {
-            _ if index == 0x10 => (self.tsc(), ""),
-            Some(value) => (value, ""),
-            None => {
-                if let Some(audit) = &mut self.trace.audit {
-                    audit.msr(self.current, index, false, 0, Coverage::Unmodelled);
+        let (value, note) = if let Some(value) = self.chipset.msr_read(index) {
+            (value, "")
+        } else {
+            match self.msrs.read(self.current, index) {
+                _ if index == 0x10 => (self.tsc(), ""),
+                Some(value) => (value, ""),
+                None => {
+                    if let Some(audit) = &mut self.trace.audit {
+                        audit.msr(self.current, index, false, 0, Coverage::Unmodelled);
+                    }
+                    (0, "  (unmodelled)")
                 }
-                (0, "  (unmodelled)")
             }
         };
         self.log(format_args!("MSR read   {index:08x} => {value:016x}{note}"));

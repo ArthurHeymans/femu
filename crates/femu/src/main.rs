@@ -8,6 +8,7 @@ mod drives;
 mod dual;
 mod fw16;
 mod k11;
+mod leopard;
 mod linux;
 mod md25_cg0;
 mod mj11;
@@ -36,7 +37,7 @@ use femu_amd::psp_boot::Sp3Gen;
 use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
-use femu_intel::{merom, model_206ax, yonah};
+use femu_intel::{merom, model_206ax, model_306fx, yonah};
 use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, UserWire, WireBackend};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
@@ -97,12 +98,27 @@ fn read_spds(entries: &[(u8, std::path::PathBuf)]) -> Result<Vec<SpdEntry>, Box<
 }
 
 fn run_machine<C>(
+    chipset: C,
+    spds: Vec<(u8, Vec<u8>)>,
+    cpu: CpuModel,
+    clock: Clock,
+    trace: Trace,
+    options: &Options,
+) -> Result<(), Box<dyn Error>>
+where
+    C: Chipset + DerefMut<Target = IchSouthbridge>,
+{
+    run_machine_with_serial(chipset, spds, cpu, clock, trace, options, None)
+}
+
+fn run_machine_with_serial<C>(
     mut chipset: C,
     spds: Vec<(u8, Vec<u8>)>,
     cpu: CpuModel,
     clock: Clock,
     trace: Trace,
     options: &Options,
+    serial_rx: Option<std::rc::Rc<std::cell::RefCell<femu_pc::uart::Uart>>>,
 ) -> Result<(), Box<dyn Error>>
 where
     C: Chipset + DerefMut<Target = IchSouthbridge>,
@@ -194,6 +210,15 @@ where
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |machine| {
+        if let Some(ref uart) = serial_rx {
+            let mut u = uart.borrow_mut();
+            if u.rx_empty() {
+                let bytes: Vec<u8> = std::iter::from_fn(|| options.console.next_input()).collect();
+                if !bytes.is_empty() {
+                    u.receive(&bytes);
+                }
+            }
+        }
         while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
             let scancode = keys[next_key].1;
             machine.system.chipset.i8042.push_scancode(scancode);
@@ -334,6 +359,30 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 chipset.enable_direct_ram(256);
             }
             run_machine(chipset, spds, merom::t7300(), clock, trace, options)
+        }
+        Board::Leopard => {
+            let disk = match &options.disk {
+                Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                None => None,
+            };
+            let (mut chipset, uart1) = leopard::chipset(
+                flash,
+                clock.clone(),
+                options.console.writer(),
+                leopard::LeopardOptions { disk },
+            );
+            for &(addr, ref bytes) in &spds {
+                chipset.attach_spd(addr, bytes.clone());
+            }
+            run_machine_with_serial(
+                chipset,
+                Vec::new(),
+                model_306fx::e5_2620_v3(options.cores),
+                clock,
+                trace,
+                options,
+                Some(uart1),
+            )
         }
         Board::X220 => {
             let disk = match &options.disk {

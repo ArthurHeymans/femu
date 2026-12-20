@@ -809,6 +809,8 @@ impl Cpu {
                     gdtr_base_hi: save::hi_u32(self.gdtr.base),
                     idtr_base_hi: save::hi_u32(self.idtr.base),
                     cr3_hi: save::hi_u32(self.cr3),
+                    ldtr: self.ldtr,
+                    tr: self.tr,
                 });
                 let mut put =
                     |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
@@ -1032,6 +1034,10 @@ impl Cpu {
             eip
         };
         self.halted = env.mem_read(base + save::AUTO_HALT_RESTART, Width::B2) & 1 != 0;
+        if let Some(upper) = upper {
+            self.ldtr = upper.ldtr;
+            self.tr = upper.tr;
+        }
         self.smm = false;
         self.flush_tlb();
         env.cr0_written(self.cr0);
