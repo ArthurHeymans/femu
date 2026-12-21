@@ -25,18 +25,44 @@
 
 use std::collections::VecDeque;
 
+use zerocopy::{FromBytes, IntoBytes, byteorder::network_endian::U16};
+
+use crate::frame::{
+    ETH_TYPE_ARP, ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, EthHdr, IP_PROTO_ICMPV6,
+    IP_PROTO_UDP, Ipv4Hdr, Ipv6Hdr, MIN_FRAME, UdpHdr, VlanTag,
+};
 use crate::wire::WireBackend;
 
 const ETH_TYPE_NCSI: u16 = 0x88f8;
-const ETH_TYPE_VLAN: u16 = 0x8100;
-const ETH_TYPE_IPV4: u16 = 0x0800;
-const ETH_TYPE_IPV6: u16 = 0x86dd;
-const ETH_TYPE_ARP: u16 = 0x0806;
 const ETH_TYPE_LLDP: u16 = 0x88cc;
-const ETH_HEADER: usize = 14;
-/// Smallest frame without FCS (8.1.3).
-const MIN_FRAME: usize = 60;
 const BROADCAST: [u8; 6] = [0xff; 6];
+
+/// The parts of a LAN frame the receive filters look at.
+struct Lan<'a> {
+    da: &'a [u8; 6],
+    vid: Option<u16>,
+    ethertype: u16,
+    /// The bytes after the Ethernet header and VLAN tag.
+    l3: &'a [u8],
+}
+
+impl<'a> Lan<'a> {
+    fn parse(frame: &'a [u8]) -> Option<Self> {
+        let (eth, rest) = EthHdr::ref_from_prefix(frame).ok()?;
+        let (vid, ethertype, l3) = if eth.ethertype.get() == ETH_TYPE_VLAN {
+            let (tag, l3) = VlanTag::ref_from_prefix(rest).ok()?;
+            (Some(tag.tci.get() & 0x0fff), tag.ethertype.get(), l3)
+        } else {
+            (None, eth.ethertype.get(), rest)
+        };
+        Some(Self {
+            da: &eth.dst,
+            vid,
+            ethertype,
+            l3,
+        })
+    }
+}
 
 const HEADER_REVISION: u8 = 1;
 const HEADER: usize = 16;
@@ -354,34 +380,24 @@ impl Channel {
 
     /// Whether a frame from the LAN goes to the management controller (8.4.25-8.4.39).
     fn accepts(&self, cfg: &NcsiConfig, frame: &[u8]) -> bool {
-        if frame.len() < ETH_HEADER {
+        let Some(lan) = Lan::parse(frame) else {
+            return false;
+        };
+        let vlan_ok = match (lan.vid, self.vlan_mode) {
+            (None, VlanMode::VlanOnly) | (Some(_), VlanMode::Disabled) => false,
+            (None, _) | (Some(_), VlanMode::AnyVlanAndNonVlan) => true,
+            (Some(vid), VlanMode::VlanOnly | VlanMode::VlanAndNonVlan) => {
+                self.vlans.contains(&Some(vid))
+            }
+        };
+        if !vlan_ok {
             return false;
         }
-        let mut ethertype = be16(frame, 12);
-        let mut l3 = ETH_HEADER;
-        if ethertype == ETH_TYPE_VLAN {
-            if frame.len() < ETH_HEADER + 4 {
-                return false;
-            }
-            let vid = be16(frame, 14) & 0x0fff;
-            let ok = match self.vlan_mode {
-                VlanMode::VlanOnly | VlanMode::VlanAndNonVlan => self.vlans.contains(&Some(vid)),
-                VlanMode::AnyVlanAndNonVlan => true,
-                VlanMode::Disabled => false,
-            };
-            if !ok {
-                return false;
-            }
-            ethertype = be16(frame, 16);
-            l3 += 4;
-        } else if self.vlan_mode == VlanMode::VlanOnly {
-            return false;
-        }
-        let da = &frame[0..6];
-        if da == BROADCAST {
+        let da = lan.da;
+        if *da == BROADCAST {
             return self
                 .broadcast
-                .is_none_or(|mask| broadcast_kinds(frame, ethertype, l3) & mask != 0);
+                .is_none_or(|mask| broadcast_kinds(&lan) & mask != 0);
         }
         if da[0] & 1 != 0 {
             if self.has_multicast(cfg, da) {
@@ -389,7 +405,7 @@ impl Channel {
             }
             return self
                 .multicast
-                .is_none_or(|mask| multicast_kinds(frame, ethertype, l3) & mask != 0);
+                .is_none_or(|mask| multicast_kinds(&lan) & mask != 0);
         }
         self.has_unicast(cfg, da)
     }
@@ -533,8 +549,7 @@ impl NcsiNic {
         }
     }
 
-    fn control(&mut self, frame: &[u8]) {
-        let pkt = &frame[ETH_HEADER..];
+    fn control(&mut self, pkt: &[u8]) {
         let Some(c) = Command::parse(pkt) else {
             self.stats.rx_packets += 1;
             self.stats.dropped += 1;
@@ -926,8 +941,7 @@ impl NcsiNic {
 
     /// A pass-through frame from the BMC: it goes to the network of the channel whose enabled
     /// unicast filter holds its source address (8.4.15).
-    fn pass_tx(&mut self, frame: &[u8]) {
-        let src = &frame[6..12];
+    fn pass_tx(&mut self, src: &[u8; 6], frame: &[u8]) {
         let cfg = &self.cfg;
         let sending = |c: &Channel| c.enabled && c.network_tx;
         let (target, matched_mac) = if let Some(idx) = self
@@ -962,13 +976,13 @@ impl WireBackend for NcsiNic {
     }
 
     fn on_tx(&mut self, frame: &[u8]) {
-        if frame.len() < ETH_HEADER {
+        let Ok((eth, packet)) = EthHdr::ref_from_prefix(frame) else {
             return;
-        }
-        if be16(frame, 12) == ETH_TYPE_NCSI {
-            self.control(frame);
+        };
+        if eth.ethertype.get() == ETH_TYPE_NCSI {
+            self.control(packet);
         } else {
-            self.pass_tx(frame);
+            self.pass_tx(&eth.src, frame);
         }
     }
 
@@ -1059,14 +1073,13 @@ fn checksum(data: &[u8]) -> u32 {
 }
 
 fn ethernet(packet: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&BROADCAST);
-    frame.extend_from_slice(&BROADCAST);
-    frame.extend_from_slice(&ETH_TYPE_NCSI.to_be_bytes());
-    frame.extend_from_slice(packet);
-    if frame.len() < MIN_FRAME {
-        frame.resize(MIN_FRAME, 0);
-    }
+    let eth = EthHdr {
+        dst: BROADCAST,
+        src: BROADCAST,
+        ethertype: U16::new(ETH_TYPE_NCSI),
+    };
+    let mut frame = [eth.as_bytes(), packet].concat();
+    frame.resize(frame.len().max(MIN_FRAME), 0);
     frame
 }
 
@@ -1078,37 +1091,47 @@ fn be32(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-/// The UDP destination port of an IPv4 or IPv6 packet at `l3`, if it is UDP.
-fn udp_dst_port(frame: &[u8], ethertype: u16, l3: usize) -> Option<u16> {
-    match ethertype {
+/// The UDP destination port of an IPv4 or IPv6 packet, if it is UDP.
+fn udp_dst_port(lan: &Lan<'_>) -> Option<u16> {
+    let udp = match lan.ethertype {
         ETH_TYPE_IPV4 => {
-            let ip = frame.get(l3..)?;
-            let ihl = usize::from(ip.first()? & 0x0f) * 4;
-            (*ip.get(9)? == 17 && ip.len() >= ihl + 4).then(|| be16(ip, ihl + 2))
+            let (ip, _) = Ipv4Hdr::ref_from_prefix(lan.l3).ok()?;
+            if ip.proto != IP_PROTO_UDP {
+                return None;
+            }
+            lan.l3.get(ip.header_len()..)?
         }
         ETH_TYPE_IPV6 => {
-            let ip = frame.get(l3..)?;
-            (ip.len() >= 44 && ip[6] == 17).then(|| be16(ip, 42))
+            let (ip, rest) = Ipv6Hdr::ref_from_prefix(lan.l3).ok()?;
+            if ip.next_header != IP_PROTO_UDP {
+                return None;
+            }
+            rest
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let (udp, _) = UdpHdr::ref_from_prefix(udp).ok()?;
+    Some(udp.dst_port.get())
 }
 
-/// The ICMPv6 message type, if the packet at `l3` is IPv6 carrying ICMPv6.
-fn icmpv6_type(frame: &[u8], ethertype: u16, l3: usize) -> Option<u8> {
-    if ethertype != ETH_TYPE_IPV6 {
+/// The ICMPv6 message type, if the packet is IPv6 carrying ICMPv6.
+fn icmpv6_type(lan: &Lan<'_>) -> Option<u8> {
+    if lan.ethertype != ETH_TYPE_IPV6 {
         return None;
     }
-    let ip = frame.get(l3..)?;
-    (ip.len() >= 41 && ip[6] == 58).then(|| ip[40])
+    let (ip, rest) = Ipv6Hdr::ref_from_prefix(lan.l3).ok()?;
+    if ip.next_header != IP_PROTO_ICMPV6 {
+        return None;
+    }
+    rest.first().copied()
 }
 
 /// Which broadcast filters of Table 73 a broadcast frame matches.
-fn broadcast_kinds(frame: &[u8], ethertype: u16, l3: usize) -> u32 {
-    if ethertype == ETH_TYPE_ARP {
+fn broadcast_kinds(lan: &Lan<'_>) -> u32 {
+    if lan.ethertype == ETH_TYPE_ARP {
         return BCAST_ARP;
     }
-    match udp_dst_port(frame, ethertype, l3) {
+    match udp_dst_port(lan) {
         Some(68) => BCAST_DHCP_CLIENT,
         Some(67) => BCAST_DHCP_SERVER,
         Some(137 | 138) => BCAST_NETBIOS,
@@ -1117,10 +1140,10 @@ fn broadcast_kinds(frame: &[u8], ethertype: u16, l3: usize) -> u32 {
 }
 
 /// Which multicast filters of Table 78 a multicast frame matches.
-fn multicast_kinds(frame: &[u8], ethertype: u16, l3: usize) -> u32 {
-    let da = &frame[0..6];
-    let icmp = icmpv6_type(frame, ethertype, l3);
-    let port = udp_dst_port(frame, ethertype, l3);
+fn multicast_kinds(lan: &Lan<'_>) -> u32 {
+    let da = *lan.da;
+    let icmp = icmpv6_type(lan);
+    let port = udp_dst_port(lan);
     let mut kinds = 0;
     if da == [0x33, 0x33, 0, 0, 0, 1] {
         match icmp {
@@ -1139,14 +1162,13 @@ fn multicast_kinds(frame: &[u8], ethertype: u16, l3: usize) -> u32 {
     if da == [0x33, 0x33, 0, 1, 0, 2] && port == Some(546) {
         kinds |= MCAST_DHCPV6_CLIENTS;
     }
-    if ethertype == ETH_TYPE_LLDP
+    if lan.ethertype == ETH_TYPE_LLDP
         && [
             [1, 0x80, 0xc2, 0, 0, 0],
             [1, 0x80, 0xc2, 0, 0, 3],
             [1, 0x80, 0xc2, 0, 0, 0x0e],
         ]
-        .iter()
-        .any(|d| d == da)
+        .contains(&da)
     {
         kinds |= MCAST_LLDP;
     }
@@ -1163,6 +1185,8 @@ fn multicast_kinds(frame: &[u8], ethertype: u16, l3: usize) -> u32 {
 mod tests {
     use super::*;
     use crate::wire::QueueWire;
+
+    const ETH_HEADER: usize = size_of::<EthHdr>();
 
     const MC_MAC: [u8; 6] = [0xd8, 0x5e, 0xd3, 0x12, 0x3f, 0x14];
 

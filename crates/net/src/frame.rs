@@ -1,15 +1,19 @@
 //! Shared Ethernet / IPv4 / UDP wire headers (via `zerocopy`) and checksum helpers.
 
 use zerocopy::{
-    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::network_endian::U16,
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    byteorder::network_endian::{U16, U32},
 };
 
 pub const MIN_FRAME: usize = 60;
 
 pub const ETH_TYPE_IPV4: u16 = 0x0800;
 pub const ETH_TYPE_ARP: u16 = 0x0806;
+pub const ETH_TYPE_IPV6: u16 = 0x86dd;
+pub const ETH_TYPE_VLAN: u16 = 0x8100;
 
 pub const IP_PROTO_UDP: u8 = 17;
+pub const IP_PROTO_ICMPV6: u8 = 58;
 
 /// IEEE 802.3 Ethernet header (without optional 802.1Q tag or FCS).
 #[derive(
@@ -19,6 +23,17 @@ pub const IP_PROTO_UDP: u8 = 17;
 pub struct EthHdr {
     pub dst: [u8; 6],
     pub src: [u8; 6],
+    pub ethertype: U16,
+}
+
+/// IEEE 802.1Q tag control information and the EtherType it covers, after an [`EthHdr`]
+/// whose EtherType is [`ETH_TYPE_VLAN`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct VlanTag {
+    pub tci: U16,
     pub ethertype: U16,
 }
 
@@ -38,6 +53,27 @@ pub struct Ipv4Hdr {
     pub checksum: U16,
     pub src: [u8; 4],
     pub dst: [u8; 4],
+}
+
+impl Ipv4Hdr {
+    /// The header length in bytes, options included.
+    pub fn header_len(&self) -> usize {
+        usize::from(self.ver_ihl & 0x0f) * 4
+    }
+}
+
+/// RFC 8200 IPv6 fixed header.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct Ipv6Hdr {
+    pub ver_tc_flow: U32,
+    pub payload_len: U16,
+    pub next_header: u8,
+    pub hop_limit: u8,
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
 }
 
 /// RFC 768 UDP header.
