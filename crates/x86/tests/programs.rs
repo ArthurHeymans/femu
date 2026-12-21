@@ -238,6 +238,25 @@ fn system_management_mode_round_trip() {
     assert_eq!(cpu.step(&mut env), Err(Trap::Fault(Fault::InvalidOpcode)));
 }
 
+#[test]
+fn em64t101_relocates_iedbase_across_smis() {
+    let (mut cpu, mut env) = machine(|a| a.hlt());
+    cpu.smm_format = femu_x86::SmmFormat::IntelEm64t101;
+    let handler = assemble(16, 0x8000, |a| {
+        a.mov(esi, 0x3_feecu32)?;
+        a.mov(dword_ptr(esi), 0x7fc0_0000u32)?;
+        a.rsm()?;
+        Ok(())
+    });
+    env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
+    cpu.enter_smm(&mut env);
+    assert_eq!(env.mem_read(0x3_fefc, Width::B4), 0x30101);
+    run_to_halt(&mut cpu, &mut env);
+    env.mem_write(0x3_feec, Width::B4, 0);
+    cpu.enter_smm(&mut env);
+    assert_eq!(env.mem_read(0x3_feec, Width::B4), 0x7fc0_0000);
+}
+
 /// From 16-bit code LOOP and JCXZ count in CX and ignore the rest of ECX.
 #[test]
 fn loop_counter_width() {

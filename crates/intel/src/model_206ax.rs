@@ -177,7 +177,7 @@ pub fn i5_2540m() -> CpuModel {
         cores: 4,
         topology: Vec::new(),
         tsc_mhz: 2600,
-        smm_format: femu_pc::SmmFormat::Intel,
+        smm_format: femu_pc::SmmFormat::IntelEm64t101,
     }
 }
 

@@ -102,6 +102,25 @@ an absent TPM. The direct kernel boot path bypasses firmware raminit.
 and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
 postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
 
+### Testing Intel flash writes
+
+A BIOS-only build padded with `ff` has no Intel Flash Descriptor. On an X61
+or X220 the controller reports `FDV=0`, so firmware can boot but may refuse
+writes such as saving memory training. Prefer a complete image from your
+board. If you have only a padded build, the `with-ifd` example can supply
+an **emulation-only** descriptor. Give the BIOS offset in hex, for example
+`280000` on a stock 4 MiB X61, or `500000` on an 8 MiB X220.
+
+```sh
+cargo run --locked --release -p femu-spi --example with-ifd -- \
+    lenovo-x61-4m.pflash 280000 > x61-test.rom
+```
+
+The example requires erased padding and describes only the descriptor and
+BIOS regions. It does not reproduce the board's ME, GbE, straps or access
+permissions. Never flash this image. Use `--save-flash after.rom` and boot
+`after.rom` in a new process to test whether firmware reuses its data.
+
 ### M.2 sockets and the Framework 16 expansion bay
 
 `--disk` still populates the primary socket. Use `--nvme slot=file` for a

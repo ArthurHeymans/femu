@@ -622,6 +622,7 @@ mod save {
     pub const IDTR: u64 = 0xfe50;
     pub const CR4: u64 = 0xfe58;
     pub const EFER: u64 = 0xfe5c;
+    pub const IEDBASE: u64 = 0xfeec;
     pub const SMBASE: u64 = 0xfef8;
     pub const REVISION: u64 = 0xfefc;
     pub const IO_RESTART: u64 = 0xff00;
@@ -643,8 +644,8 @@ mod save {
 /// Revision 2 of the legacy 32-bit save map (P6 / Pentium M / Yonah), with
 /// I/O restart (bit 16) and SMBASE relocation (bit 17).
 const SMM_REVISION_LEGACY: u64 = 0x0003_0002;
-/// Intel EM64T100 save map revision (Core 2 / Merom and newer 64-bit CPUs).
-const SMM_REVISION_EM64T: u64 = 0x0003_0100;
+const SMM_REVISION_EM64T100: u64 = 0x0003_0100;
+const SMM_REVISION_EM64T101: u64 = 0x0003_0101;
 
 impl Cpu {
     /// Takes a system management interrupt: saves the processor state below
@@ -696,7 +697,7 @@ impl Cpu {
                     env.mem_write(base + 0xfff8 - 8 * index as u64, Width::B8, *value);
                 }
             }
-            crate::SmmFormat::Intel => {
+            crate::SmmFormat::Intel | crate::SmmFormat::IntelEm64t101 => {
                 for (index, value) in self.gpr.iter().enumerate() {
                     env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
                 }
@@ -722,8 +723,11 @@ impl Cpu {
                 put(save::IDTR + 4, self.idtr.limit.into());
                 put(save::CR4, self.cr4);
                 put(save::EFER, self.efer);
-                let revision = if self.efer & crate::cpu::EFER_LME != 0 {
-                    SMM_REVISION_EM64T
+                let revision = if self.smm_format == crate::SmmFormat::IntelEm64t101 {
+                    put(save::IEDBASE, self.iedbase.into());
+                    SMM_REVISION_EM64T101
+                } else if self.efer & crate::cpu::EFER_LME != 0 {
+                    SMM_REVISION_EM64T100
                 } else {
                     SMM_REVISION_LEGACY
                 };
@@ -875,6 +879,9 @@ impl Cpu {
         self.cr4 = get(save::CR4);
         self.efer = get(save::EFER);
         self.smbase = get(save::SMBASE);
+        if self.smm_format == crate::SmmFormat::IntelEm64t101 {
+            self.iedbase = get(save::IEDBASE) as u32;
+        }
         self.dr[7] = get(save::DR7);
         self.dr[6] = get(save::DR6);
         let eip = if self.efer & crate::cpu::EFER_LME != 0 {

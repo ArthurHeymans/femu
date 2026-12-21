@@ -457,8 +457,10 @@ impl<C: Chipset> Machine<C> {
                 Some(Mode::Init) if !deassert => {
                     // INIT keeps SMBASE and SMM format.
                     let smbase = self.cpus[target].smbase;
+                    let iedbase = self.cpus[target].iedbase;
                     self.cpus[target] = self.reset_state.clone();
                     self.cpus[target].smbase = smbase;
+                    self.cpus[target].iedbase = iedbase;
                     self.system.cores[target].cr0 = 0x6000_0010;
                     self.waiting[target] = true;
                 }
