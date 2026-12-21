@@ -43,6 +43,13 @@ pub trait Env {
     fn cache_invalidated(&mut self) {}
 }
 
+pub(crate) fn is_canonical(addr: u64) -> bool {
+    // In 48-bit linear addressing, bits 63..=47 must all match bit 47.
+    const CANONICAL_SIGN_MASK: u64 = 0xffff_8000_0000_0000;
+    let top = addr & CANONICAL_SIGN_MASK;
+    top == 0 || top == CANONICAL_SIGN_MASK
+}
+
 /// A segment register with its hidden descriptor cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Segment {
@@ -238,6 +245,9 @@ pub struct Cpu {
     /// Pre-instruction state of the last retired I/O instruction, for the SMM
     /// I/O instruction restart save-state fields (`SMBASE + FF04h..FF10h`).
     pub(crate) last_io: Option<IoState>,
+    /// Non-guest-visible upper 32 bits of 64-bit bases/CR3 saved across an
+    /// Intel-format SMI/RSM so reserved guest SMM save-area memory stays untouched.
+    pub(crate) smm_upper: Option<SmmUpper>,
     /// Microarchitectural TLB caching translated 4 KiB pages until explicitly
     /// invalidated by CR0/CR3/CR4/EFER writes, INVLPG/INVPCID, or SMM entry/exit.
     pub(crate) tlb: Tlb,
@@ -305,6 +315,14 @@ impl Tlb {
             slot.set(TlbEntry::default());
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SmmUpper {
+    pub seg_base_hi: [u32; 6],
+    pub gdtr_base_hi: u32,
+    pub idtr_base_hi: u32,
+    pub cr3_hi: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +421,7 @@ impl Cpu {
             halted: false,
             interrupt_shadow: false,
             last_io: None,
+            smm_upper: None,
             tlb: Tlb::default(),
         };
         cpu.gpr[gpr::DX] = u64::from(signature);
@@ -483,11 +502,8 @@ impl Cpu {
         fetch: bool,
         user: bool,
     ) -> Exec<u64> {
-        if self.efer & EFER_LMA != 0 {
-            let top = (vaddr as i64) >> 47;
-            if top != 0 && top != -1 {
-                return Err(Fault::GeneralProtection(0).into());
-            }
+        if self.efer & EFER_LMA != 0 && !is_canonical(vaddr) {
+            return Err(Fault::GeneralProtection(0).into());
         }
         if self.cr0 & CR0_PG == 0 {
             return Ok(vaddr);

@@ -451,6 +451,11 @@ fn divide_errors() {
         assert_eq!(arith::idiv(w, min.0, min.1, 1), Some((w.sign_bit(), 0)));
         assert_eq!(arith::idiv(w, min.0, min.1, w.mask()), None);
     }
+    // i128::MIN / -1 must return None (#DE) instead of panicking on overflow.
+    assert_eq!(
+        arith::idiv(Width::B8, 0, Width::B8.sign_bit(), u64::MAX),
+        None
+    );
 }
 
 fn bcd(n: u32) -> u8 {

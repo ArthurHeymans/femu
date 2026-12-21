@@ -232,7 +232,7 @@ pub fn idiv(w: Width, lo: u64, hi: u64, divisor: u64) -> Option<(u64, u64)> {
     let raw = u128::from(hi & w.mask()) << bits | u128::from(lo & w.mask());
     // Sign-extend the double-width dividend.
     let dividend = ((raw << (128 - 2 * bits)) as i128) >> (128 - 2 * bits);
-    let quotient = dividend / divisor;
+    let quotient = dividend.checked_div(divisor)?;
     let min = -(1i128 << (bits - 1));
     (min..-min).contains(&quotient).then(|| {
         (
