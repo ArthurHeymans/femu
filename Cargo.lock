@@ -337,6 +337,7 @@ dependencies = [
  "femu-pc",
  "femu-pci",
  "femu-storage",
+ "tock-registers",
  "zerocopy",
 ]
 
