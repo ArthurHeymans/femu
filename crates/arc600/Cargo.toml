@@ -1,0 +1,11 @@
+[package]
+name = "femu-arc600"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Rust ARC600 ARCompact (ARCv1) CPU interpreter"
+
+[lints]
+workspace = true
