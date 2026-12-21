@@ -490,12 +490,23 @@ impl Smn {
                 );
             }
         }
-        // Default NBIO bridge interrupt routing for Internal Bus A (`00:08.1`, devfn 0x41,
-        // bridge index 16): group 3, swizzle 2 (`0x0000_0023`), matching K11 hardware
-        // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
-        regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
-        let route = if soc == AmdSoc::Phoenix { 17 } else { 16 };
-        regs.insert(NBIO_BR_INT_ROUTING_BASE + route * 4, 0x0000_0023);
+        if soc == AmdSoc::Turin {
+            // Turin places the internal NBIF bridge at 00:07.1 (devfn 0x39), routed
+            // through N17 (0x1430_0084 = 0x1430_0040 + 4 * 0x11: MAP=1 at [20:16],
+            // swizzle=1 at [5:4], group=3 at [2:0]).
+            // Both large IOHCs with Kunlun xHCI (RB0 = +0x0, RB3 = +0x30_0000) expose N17.
+            for rb_offset in [0u32, 0x30_0000] {
+                regs.insert(IOHC_DEV_REMAP_BASE + rb_offset + 17 * 4, (7 << 3) | 1);
+                regs.insert(NBIO_BR_INT_ROUTING_BASE + rb_offset + 17 * 4, 0x0001_0013);
+            }
+        } else {
+            // Default NBIO bridge interrupt routing for Internal Bus A (`00:08.1`, devfn 0x41,
+            // bridge index 16): group 3, swizzle 2 (`0x0000_0023`), matching K11 hardware
+            // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
+            regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
+            let route = if soc == AmdSoc::Phoenix { 17 } else { 16 };
+            regs.insert(NBIO_BR_INT_ROUTING_BASE + route * 4, 0x0000_0023);
+        }
         if soc == AmdSoc::Phoenix {
             // Internal Bus C (`00:08.3`, devfn 0x43, USB4): bridge index 18, route 19 (group 7).
             regs.insert(IOHC_DEV_REMAP_BASE + 18 * 4, (8 << 3) | 3);
@@ -1090,10 +1101,20 @@ impl Smn {
     /// behind the bridge matching `devfn` (`device << 3 | function`), using the live
     /// IOHC remap (`0x13b1_00b8`) and IOAPIC routing (`0x1430_0040`) SMN tables.
     pub fn nbio_bridge_irq_pin(&self, devfn: u8, intx_pin: u8) -> Option<u8> {
+        self.nbio_bridge_irq_pin_for_rb(0, devfn, intx_pin)
+    }
+
+    /// Same as [`Self::nbio_bridge_irq_pin`], offset by `rb_offset` (e.g. `0x30_0000` for RB3).
+    pub fn nbio_bridge_irq_pin_for_rb(
+        &self,
+        rb_offset: u32,
+        devfn: u8,
+        intx_pin: u8,
+    ) -> Option<u8> {
         for idx in 0..NBIO_MAX_BRIDGES {
             let remap = self
                 .regs
-                .get(&(IOHC_DEV_REMAP_BASE + idx * 4))
+                .get(&(IOHC_DEV_REMAP_BASE + rb_offset + idx * 4))
                 .copied()
                 .unwrap_or(0);
             if (remap & 0xff) as u8 == devfn {
@@ -1115,12 +1136,19 @@ impl Smn {
                 };
                 let routing = self
                     .regs
-                    .get(&(NBIO_BR_INT_ROUTING_BASE + route * 4))
+                    .get(&(NBIO_BR_INT_ROUTING_BASE + rb_offset + route * 4))
                     .copied()
                     .unwrap_or(0);
                 let group = (routing & 0x7) as u8;
                 let swizzle = ((routing >> 4) & 0x3) as u8;
-                return Some(group * 4 + (swizzle + (intx_pin & 3)) % 4);
+                // Phoenix matches coreboot's additive `pcie_swizzle_table`; SP5/SP6
+                // server donor DSDTs use subtractive swizzle.
+                let pin = if self.soc == AmdSoc::Phoenix {
+                    ((intx_pin & 3) + swizzle) % 4
+                } else {
+                    ((intx_pin & 3) + 4 - swizzle) % 4
+                };
+                return Some(group * 4 + pin);
             }
         }
         None
@@ -1324,5 +1352,22 @@ mod tests {
         turin.write(MPIO_C2P_CMD, 0x01 << 8);
         turin.write(MPIO_C2P_DOORBELL_BRH, 1);
         assert_eq!(turin.read(MPIO_C2P_CMD), MPIO_READY_OK);
+    }
+
+    #[test]
+    fn nbio_bridge_irq_pin_uses_turin_nbif_7_1_and_subtractive_swizzle() {
+        let empty = NorFlash::from_bytes(Vec::new(), femu_spi::NorFlashConfig::w25q128jv());
+        let smn = Smn::with_soc(empty, 4, AmdSoc::Turin);
+        // N17 (0x1430_0084) = group 3, swizzle 1, map 1 -> pin 12 + (x + 4 - 1) % 4.
+        let devfn = (7 << 3) | 1;
+        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 0), Some(15)); // INTA#
+        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 1), Some(12)); // INTB#
+        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 2), Some(13)); // INTC#
+        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 3), Some(14)); // INTD#
+        assert_eq!(
+            smn.nbio_bridge_irq_pin_for_rb(0x30_0000, devfn, 3),
+            Some(14)
+        );
+        assert_eq!(smn.nbio_bridge_irq_pin((8 << 3) | 1, 0), None);
     }
 }

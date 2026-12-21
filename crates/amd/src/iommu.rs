@@ -5,31 +5,100 @@
 //! Remapping Table Entry (IRTE) lookup for both 32-bit legacy and 128-bit
 //! Guest Virtual APIC (GA) formats.
 
-use femu_bus::{Device, DmaTranslator, Ram, Width};
+use femu_bus::{Device, DmaTranslator, Ram, Reg, Width};
+use femu_pc::lapic::Destination;
+use tock_registers::register_bitfields;
 
-/// Control register (`0x0018`) bit definitions (AMD I/O Virtualization spec).
-const CTRL_IOMMU_EN: u64 = 1 << 0;
-const CTRL_EVT_LOG_EN: u64 = 1 << 2;
-const CTRL_CMD_BUF_EN: u64 = 1 << 12;
-const CTRL_GA_EN: u64 = 1 << 17;
+register_bitfields![u64,
+    Efr [
+        XT_SUP OFFSET(2) NUMBITS(1) [],
+        IA_SUP OFFSET(6) NUMBITS(1) [],
+        GA_SUP OFFSET(7) NUMBITS(1) [],
+    ],
+    Control [
+        IOMMU_EN OFFSET(0) NUMBITS(1) [],
+        EVT_LOG_EN OFFSET(2) NUMBITS(1) [],
+        CMD_BUF_EN OFFSET(12) NUMBITS(1) [],
+        GA_EN OFFSET(17) NUMBITS(1) [],
+        XT_EN OFFSET(50) NUMBITS(1) [],
+    ],
+    Dte0 [
+        VALID OFFSET(0) NUMBITS(1) [],
+        TV OFFSET(1) NUMBITS(1) [],
+        MODE OFFSET(9) NUMBITS(3) [],
+        ROOT OFFSET(12) NUMBITS(40) [],
+    ],
+    Dte2 [
+        IV OFFSET(0) NUMBITS(1) [],
+        INT_TAB_LEN OFFSET(1) NUMBITS(4) [],
+        INT_CTL OFFSET(60) NUMBITS(2) [
+            Abort = 0,
+            ForwardUnmapped = 1,
+            Remap = 2,
+        ],
+    ],
+    IrteGaLo [
+        REMAP_EN OFFSET(0) NUMBITS(1) [],
+        DEST_MODE OFFSET(6) NUMBITS(1) [],
+        DEST_LO OFFSET(8) NUMBITS(24) [],
+        DEST_LEGACY OFFSET(8) NUMBITS(8) [],
+    ],
+    IrteGaHi [
+        VECTOR OFFSET(0) NUMBITS(8) [],
+        DEST_HI OFFSET(56) NUMBITS(8) [],
+    ],
+];
+
+register_bitfields![u32,
+    Irte32 [
+        REMAP_EN OFFSET(0) NUMBITS(1) [],
+        DEST_MODE OFFSET(6) NUMBITS(1) [],
+        DEST OFFSET(8) NUMBITS(8) [],
+        VECTOR OFFSET(16) NUMBITS(8) [],
+    ],
+];
 
 /// Status register (`0x2020`) bit definitions.
 const STATUS_COM_WAIT_INT: u64 = 1 << 2;
 const STATUS_EVT_LOG_RUN: u64 = 1 << 3;
 const STATUS_CMD_BUF_RUN: u64 = 1 << 4;
 
-/// Extended Feature Register (`0x0030`): `IASup=1` (bit 6, `INVALIDATE_IOMMU_ALL`),
-/// `HATS=0` (4-level host page tables), `GATS=0` (4-level guest page tables).
-const EFR_VALUE: u64 = 1 << 6;
+/// Legacy Extended Feature Register (`0x0030`) default: `IASup=1` (bit 6,
+/// `INVALIDATE_IOMMU_ALL`), `HATS=0` (4-level host page tables), `GATS=0`
+/// (4-level guest page tables).
+const EFR_DEFAULT: u64 = Efr::IA_SUP::SET.value;
 
-/// Interrupt Remapping Table Entry format selected by Control `GAEn` (bit 17).
+/// Extended Feature Register bits for x2APIC interrupt remapping on SP5/Turin:
+/// `XTSup=1` (bit 2), `IASup=1` (bit 6), `GASup=1` (bit 7).
+pub const EFR_X2APIC: u64 =
+    Efr::GA_SUP::SET.value | Efr::IA_SUP::SET.value | Efr::XT_SUP::SET.value;
+
+/// Encode an MSI message `(addr, data)` into the 64-bit redirection-entry
+/// format expected by [`AmdIommu::resolve_ioapic_vector_for`].
+pub(crate) fn msi_rte(addr: u64, data: u16) -> u64 {
+    ((addr >> 12) & 0xff) << 56 | (addr & 4) << 9 | u64::from(data & 0x7ff)
+}
+
+/// Interrupt Remapping Table Entry format selected by Control `GAEn` (bit 17)
+/// and `XTEn` (bit 50).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrteFormat {
     /// 32-bit legacy IRTE (`GAEn=0`): `RemapEn` at bit 0, `Vector` at bits 23:16.
     Legacy32,
-    /// 128-bit Guest Virtual APIC IRTE (`GAEn=1`): `RemapEn` at bit 0,
-    /// `Vector` at bits 71:64 (qword 1 bits 7:0).
+    /// 128-bit Guest Virtual APIC IRTE (`GAEn=1`, `XTEn=0`): 8-bit xAPIC destination.
     Ga128,
+    /// 128-bit GA IRTE with x2APIC mode enabled (`GAEn=1`, `XTEn=1`): 32-bit destination.
+    Ga128Xt,
+}
+
+enum IrteLookup {
+    PassThrough,
+    Blocked,
+    Remapped {
+        vector: u8,
+        dest: Destination,
+        x2apic: bool,
+    },
 }
 
 /// Outcome of resolving an IOAPIC redirection entry through the AMD IOMMU.
@@ -55,8 +124,8 @@ impl RemapResult {
 }
 
 /// AMD IOMMU MMIO register bank.
-#[derive(Default)]
 pub struct AmdIommu {
+    efr: u64,
     dev_tab_base: u64,
     cmd_buf_base: u64,
     evt_log_base: u64,
@@ -68,7 +137,29 @@ pub struct AmdIommu {
     status: u64,
 }
 
+impl Default for AmdIommu {
+    fn default() -> Self {
+        Self::with_efr(EFR_DEFAULT)
+    }
+}
+
 impl AmdIommu {
+    /// Creates an AMD IOMMU advertising the given Extended Feature Register (`0x0030`).
+    pub fn with_efr(efr: u64) -> Self {
+        Self {
+            efr,
+            dev_tab_base: 0,
+            cmd_buf_base: 0,
+            evt_log_base: 0,
+            control: 0,
+            cmd_head: 0,
+            cmd_tail: 0,
+            evt_head: 0,
+            evt_tail: 0,
+            status: 0,
+        }
+    }
+
     fn reg_mut(&mut self, aligned: u64) -> Option<&mut u64> {
         match aligned {
             0x0000 => Some(&mut self.dev_tab_base),
@@ -84,20 +175,95 @@ impl AmdIommu {
         }
     }
 
+    fn control(&self) -> Reg<u64, Control::Register> {
+        Reg::new(self.control)
+    }
+
     fn iommu_enabled(&self) -> bool {
-        (self.control & CTRL_IOMMU_EN) != 0
+        self.control().is_set(Control::IOMMU_EN)
     }
 
     fn irte_format(&self) -> IrteFormat {
-        if (self.control & CTRL_GA_EN) != 0 {
-            IrteFormat::Ga128
+        let ctrl = self.control();
+        let efr = Reg::<u64, Efr::Register>::new(self.efr);
+        if ctrl.is_set(Control::GA_EN) {
+            if ctrl.is_set(Control::XT_EN) && efr.is_set(Efr::XT_SUP) {
+                IrteFormat::Ga128Xt
+            } else {
+                IrteFormat::Ga128
+            }
         } else {
             IrteFormat::Legacy32
         }
     }
 
+    fn lookup_irte(&self, ram: &mut Ram, dev_id: u16, rte: u64) -> IrteLookup {
+        if !self.iommu_enabled() {
+            return IrteLookup::PassThrough;
+        }
+        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
+        if dte_base == 0 {
+            return IrteLookup::PassThrough;
+        }
+        let dte2_raw = ram.read(dte_base + u64::from(dev_id) * 32 + 16, Width::B8);
+        let dte2 = Reg::<u64, Dte2::Register>::new(dte2_raw);
+        if !dte2.is_set(Dte2::IV) {
+            // IV (Interrupt Valid) is clear: pass through raw vector.
+            return IrteLookup::PassThrough;
+        }
+        match dte2.read_as_enum(Dte2::INT_CTL) {
+            Some(Dte2::INT_CTL::Value::ForwardUnmapped) => return IrteLookup::PassThrough,
+            Some(Dte2::INT_CTL::Value::Remap) => {}
+            _ => return IrteLookup::Blocked,
+        }
+        let max_entries = 1u64 << dte2.read(Dte2::INT_TAB_LEN).min(11);
+        // AMD IOMMU spec §2.2.5.1: IOAPIC RTE bits [10:0] carry the 11-bit IRTE index.
+        let idx = rte & 0x7ff;
+        let root = dte2_raw & 0x000f_ffff_ffff_ffc0;
+        if idx >= max_entries || root == 0 {
+            return IrteLookup::Blocked;
+        }
+        match self.irte_format() {
+            IrteFormat::Legacy32 => {
+                let irte =
+                    Reg::<u32, Irte32::Register>::new(ram.read(root + idx * 4, Width::B4) as u32);
+                if !irte.is_set(Irte32::REMAP_EN) {
+                    return IrteLookup::Blocked;
+                }
+                IrteLookup::Remapped {
+                    vector: irte.read(Irte32::VECTOR) as u8,
+                    dest: Destination::from_mode(
+                        irte.read(Irte32::DEST),
+                        irte.is_set(Irte32::DEST_MODE),
+                    ),
+                    x2apic: false,
+                }
+            }
+            fmt @ (IrteFormat::Ga128 | IrteFormat::Ga128Xt) => {
+                let lo = Reg::<u64, IrteGaLo::Register>::new(ram.read(root + idx * 16, Width::B8));
+                let hi =
+                    Reg::<u64, IrteGaHi::Register>::new(ram.read(root + idx * 16 + 8, Width::B8));
+                if !lo.is_set(IrteGaLo::REMAP_EN) {
+                    return IrteLookup::Blocked;
+                }
+                let x2apic = fmt == IrteFormat::Ga128Xt;
+                // Linux `struct irte_ga`: XT mode packs dest[23:0] in lo[31:8], dest[31:24] in hi[63:56].
+                let dest = if x2apic {
+                    (lo.read(IrteGaLo::DEST_LO) | (hi.read(IrteGaHi::DEST_HI) << 24)) as u32
+                } else {
+                    lo.read(IrteGaLo::DEST_LEGACY) as u32
+                };
+                IrteLookup::Remapped {
+                    vector: hi.read(IrteGaHi::VECTOR) as u8,
+                    dest: Destination::from_mode(dest, lo.is_set(IrteGaLo::DEST_MODE)),
+                    x2apic,
+                }
+            }
+        }
+    }
+
     pub fn process_commands(&mut self, ram: &mut Ram) {
-        if !self.iommu_enabled() || (self.control & CTRL_CMD_BUF_EN) == 0 {
+        if !self.iommu_enabled() || !self.control().is_set(Control::CMD_BUF_EN) {
             return;
         }
         let len_exp = ((self.cmd_buf_base >> 56) & 0xf).clamp(8, 15);
@@ -140,51 +306,10 @@ impl AmdIommu {
     /// Resolve an IOAPIC redirection-table entry through the AMD IOMMU
     /// Interrupt Remapping Table for `dev_id`.
     pub fn remap_ioapic_rte(&self, ram: &mut Ram, dev_id: u16, rte: u64) -> RemapResult {
-        if !self.iommu_enabled() {
-            return RemapResult::PassThrough;
-        }
-        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
-        if dte_base == 0 {
-            return RemapResult::PassThrough;
-        }
-        let dte2 = ram.read(dte_base + u64::from(dev_id) * 32 + 16, Width::B8);
-        if dte2 & 1 == 0 {
-            // IV (Interrupt Valid) is clear: pass through raw vector.
-            return RemapResult::PassThrough;
-        }
-        // DTE qword 2 bits [61:60]: IntCtl
-        //   00b = Abort, 01b = Forward unmapped, 10b = Remap via IRT, 11b = Reserved.
-        match (dte2 >> 60) & 3 {
-            0b01 => return RemapResult::PassThrough,
-            0b10 => {}
-            _ => return RemapResult::Blocked,
-        }
-        let int_tab_len = ((dte2 >> 1) & 0xf) as u32;
-        let max_entries = 1u64 << int_tab_len.min(11);
-        // AMD IOMMU spec §2.2.5.1: IOAPIC RTE bits [10:0] carry the 11-bit IRTE index.
-        let idx = rte & 0x7ff;
-        let root = dte2 & 0x000f_ffff_ffff_ffc0;
-        if idx >= max_entries || root == 0 {
-            return RemapResult::Blocked;
-        }
-        match self.irte_format() {
-            IrteFormat::Legacy32 => {
-                let irte = ram.read(root + idx * 4, Width::B4) as u32;
-                if irte & 1 != 0 {
-                    RemapResult::Remapped(((irte >> 16) & 0xff) as u8)
-                } else {
-                    RemapResult::Blocked
-                }
-            }
-            IrteFormat::Ga128 => {
-                let lo = ram.read(root + idx * 16, Width::B8);
-                let hi = ram.read(root + idx * 16 + 8, Width::B8);
-                if lo & 1 != 0 {
-                    RemapResult::Remapped((hi & 0xff) as u8)
-                } else {
-                    RemapResult::Blocked
-                }
-            }
+        match self.lookup_irte(ram, dev_id, rte) {
+            IrteLookup::PassThrough => RemapResult::PassThrough,
+            IrteLookup::Blocked => RemapResult::Blocked,
+            IrteLookup::Remapped { vector, .. } => RemapResult::Remapped(vector),
         }
     }
 
@@ -203,57 +328,16 @@ impl AmdIommu {
         rte: u64,
         apic_id: u32,
     ) -> Option<u8> {
-        let dest_matches = |dest: u32, logical: bool| -> bool {
-            if logical {
-                (dest & (1u32 << (apic_id & 7))) != 0
-            } else {
-                dest == apic_id || dest == 0xff
+        match self.lookup_irte(ram, dev_id, rte) {
+            IrteLookup::PassThrough => {
+                femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8)
             }
-        };
-        if !self.iommu_enabled() {
-            return femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id)
-                .then_some((rte & 0xff) as u8);
-        }
-        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
-        if dte_base == 0 {
-            return femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id)
-                .then_some((rte & 0xff) as u8);
-        }
-        let dte2 = ram.read(dte_base + u64::from(dev_id) * 32 + 16, Width::B8);
-        if dte2 & 1 == 0 || ((dte2 >> 60) & 3) == 0b01 {
-            return femu_pc::ioapic::IoApic::rte_matches_apic(rte, apic_id)
-                .then_some((rte & 0xff) as u8);
-        }
-        if ((dte2 >> 60) & 3) != 0b10 {
-            return None;
-        }
-        let int_tab_len = ((dte2 >> 1) & 0xf) as u32;
-        let max_entries = 1u64 << int_tab_len.min(11);
-        let idx = rte & 0x7ff;
-        let root = dte2 & 0x000f_ffff_ffff_ffc0;
-        if idx >= max_entries || root == 0 {
-            return None;
-        }
-        match self.irte_format() {
-            IrteFormat::Legacy32 => {
-                let irte = ram.read(root + idx * 4, Width::B4) as u32;
-                if irte & 1 == 0 {
-                    return None;
-                }
-                let logical = (irte & (1 << 6)) != 0;
-                let dest = (irte >> 8) & 0xff;
-                dest_matches(dest, logical).then_some(((irte >> 16) & 0xff) as u8)
-            }
-            IrteFormat::Ga128 => {
-                let lo = ram.read(root + idx * 16, Width::B8);
-                let hi = ram.read(root + idx * 16 + 8, Width::B8);
-                if lo & 1 == 0 {
-                    return None;
-                }
-                let logical = (lo & (1 << 6)) != 0;
-                let dest = (((lo >> 8) & 0xff) | (((lo >> 32) & 0x00ff_ffff) << 8)) as u32;
-                dest_matches(dest, logical).then_some((hi & 0xff) as u8)
-            }
+            IrteLookup::Blocked => None,
+            IrteLookup::Remapped {
+                vector,
+                dest,
+                x2apic,
+            } => dest.matches_apic(apic_id, x2apic).then_some(vector),
         }
     }
 
@@ -265,21 +349,20 @@ impl AmdIommu {
         if dte_base == 0 {
             return Some(iova);
         }
-        let dw0 = ram.read(dte_base + u64::from(dev_id) * 32, Width::B8);
-        let valid = dw0 & 1 != 0;
-        let tv = dw0 & 2 != 0;
-        let mode = ((dw0 >> 9) & 7) as u32;
-        if !valid {
+        let dw0_raw = ram.read(dte_base + u64::from(dev_id) * 32, Width::B8);
+        let dw0 = Reg::<u64, Dte0::Register>::new(dw0_raw);
+        let mode = dw0.read(Dte0::MODE) as u32;
+        if !dw0.is_set(Dte0::VALID) {
             return None;
         }
         // Valid DTE with TV=0 or Mode=0 explicitly bypasses address translation.
-        if !tv || mode == 0 {
+        if !dw0.is_set(Dte0::TV) || mode == 0 {
             return Some(iova);
         }
         if mode > 6 {
             return None;
         }
-        let mut table = dw0 & 0x000f_ffff_ffff_f000;
+        let mut table = dw0_raw & 0x000f_ffff_ffff_f000;
         let mut level = mode;
         for _ in 0..6 {
             let shift = 12 + (level - 1) * 9;
@@ -329,14 +412,15 @@ impl Device for AmdIommu {
         let aligned = offset & !7;
         let shift = (offset & 7) * 8;
         let val = match aligned {
-            0x0030 => EFR_VALUE,
+            0x0030 => self.efr,
             0x2020 => {
                 let mut st = self.status;
                 if self.iommu_enabled() {
-                    if self.control & CTRL_EVT_LOG_EN != 0 {
+                    let ctrl = self.control();
+                    if ctrl.is_set(Control::EVT_LOG_EN) {
                         st |= STATUS_EVT_LOG_RUN;
                     }
-                    if self.control & CTRL_CMD_BUF_EN != 0 {
+                    if ctrl.is_set(Control::CMD_BUF_EN) {
                         st |= STATUS_CMD_BUF_RUN;
                     }
                 }
@@ -362,7 +446,7 @@ impl Device for AmdIommu {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::with_efr(self.efr);
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -396,7 +480,7 @@ mod tests {
         assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x5123));
         iommu.write(0x0000, Width::B8, 0x1000);
         iommu.write(0x0008, Width::B8, 0x4000 | (8u64 << 56));
-        iommu.write(0x0018, Width::B8, CTRL_CMD_BUF_EN); // IommuEn=0
+        iommu.write(0x0018, Width::B8, Control::CMD_BUF_EN::SET.value); // IommuEn=0
         assert_eq!(iommu.read(0x2020, Width::B4) & STATUS_CMD_BUF_RUN, 0);
 
         // Queue a COMPLETION_WAIT targeting 0x6000; must not run while IommuEn=0.
@@ -409,7 +493,11 @@ mod tests {
         assert_eq!(iommu.read(0x2000, Width::B8), 0);
 
         // Enable IOMMU: translation + command execution + CmdBufRun become active.
-        iommu.write(0x0018, Width::B8, CTRL_IOMMU_EN | CTRL_CMD_BUF_EN);
+        iommu.write(
+            0x0018,
+            Width::B8,
+            (Control::IOMMU_EN::SET + Control::CMD_BUF_EN::SET).value,
+        );
         assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x1_2123));
         assert_eq!(iommu.translate(&mut ram, dev_id, 0x6000), None);
         assert_eq!(iommu.translate(&mut ram, 0x0200, 0x5123), None);
@@ -419,7 +507,7 @@ mod tests {
         assert_eq!(ram.read(0x6000, Width::B4), 0xdead_beef);
         assert_eq!(ram.read(0x6004, Width::B4), 0x1234_5678);
         assert_ne!(iommu.read(0x2020, Width::B4) & STATUS_CMD_BUF_RUN, 0);
-        assert_eq!(iommu.read(0x0030, Width::B8), EFR_VALUE);
+        assert_eq!(iommu.read(0x0030, Width::B8), EFR_DEFAULT);
 
         // Legacy 32-bit IRTE for FCH IOAPIC (dev_id=0x00a0): IntCtl=10b (Remap).
         let dte2_addr = 0x1000 + 0x00a0 * 32 + 16;
@@ -461,22 +549,76 @@ mod tests {
             RemapResult::PassThrough
         );
 
-        // 128-bit GA IRTE (`GAEn` = bit 17): vector lives in qword 1 bits [7:0].
+        // 128-bit GA IRTE (`GAEn` = bit 17) with XTEn=0 still uses xAPIC 8-bit broadcast (0xff).
+        let mut xt_iommu = AmdIommu::with_efr(EFR_X2APIC);
+        xt_iommu.write(0x0000, Width::B8, 0x1000);
         ram.write(
             dte2_addr,
             Width::B8,
             (0b10u64 << 60) | 0x8000 | (4 << 1) | 1,
         );
-        ram.write(0x8000, Width::B8, (0x99u64 << 16) | 1); // Destination=0x99, RemapEn=1
-        ram.write(0x8008, Width::B8, 0x5a); // Vector=0x5a in qword 1 bits [7:0]
-        iommu.write(
+        ram.write(0x8000, Width::B8, (0xffu64 << 8) | 1);
+        ram.write(0x8008, Width::B8, 0x5a);
+        xt_iommu.write(
             0x0018,
             Width::B8,
-            CTRL_IOMMU_EN | CTRL_CMD_BUF_EN | CTRL_GA_EN,
+            (Control::IOMMU_EN::SET + Control::CMD_BUF_EN::SET + Control::GA_EN::SET).value,
         );
         assert_eq!(
-            iommu.remap_ioapic_rte(&mut ram, 0x00a0, 0),
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x03),
+            Some(0x5a)
+        );
+        // Enabling XTEn switches GA128 to 32-bit x2APIC destinations and cluster logical mode.
+        xt_iommu.write(
+            0x0018,
+            Width::B8,
+            (Control::IOMMU_EN::SET
+                + Control::CMD_BUF_EN::SET
+                + Control::GA_EN::SET
+                + Control::XT_EN::SET)
+                .value,
+        );
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x03),
+            None
+        );
+        ram.write(0x8000, Width::B8, (0x100u64 << 8) | 1); // physical Destination=0x100, RemapEn=1
+        assert_eq!(
+            xt_iommu.remap_ioapic_rte(&mut ram, 0x00a0, 0),
             RemapResult::Remapped(0x5a)
         );
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x100),
+            Some(0x5a)
+        );
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x000),
+            None
+        );
+        // x2APIC cluster logical GA IRTE: cluster 0x10 (APIC IDs 0x100..0x10f), mask bit 4 -> 0x104.
+        let cluster_dest = (0x10u64 << 16) | (1 << 4);
+        ram.write(0x8000, Width::B8, (cluster_dest << 8) | (1 << 6) | 1);
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x104),
+            Some(0x5a)
+        );
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x103),
+            None
+        );
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x004),
+            None
+        );
+        // Logical broadcast destination u32::MAX (low 24 bits in lo[31:8], high 8 in hi[63:56]).
+        ram.write(0x8000, Width::B8, (0x00ff_ffffu64 << 8) | (1 << 6) | 1);
+        ram.write(0x8008, Width::B8, (0xffu64 << 56) | 0x5a);
+        assert_eq!(
+            xt_iommu.resolve_ioapic_vector_for(&mut ram, 0x00a0, 0, 0x104),
+            Some(0x5a)
+        );
+        // reset() preserves the SoC's configured EFR features.
+        xt_iommu.reset();
+        assert_eq!(xt_iommu.read(0x0030, Width::B8), EFR_X2APIC);
     }
 }

@@ -588,6 +588,29 @@ fn resolve_ioapic_vector<S: SmnNode>(
     }
 }
 
+pub(crate) fn resolve_iommu_vector_for(
+    iommu: Option<&AmdIommu>,
+    ram: &mut Ram,
+    dev_id: u16,
+    rte: u64,
+    apic_id: u32,
+) -> Option<u8> {
+    match iommu {
+        Some(iommu) => iommu.resolve_ioapic_vector_for(ram, dev_id, rte, apic_id),
+        None => IoApic::rte_matches_apic(rte, apic_id).then_some((rte & 0xff) as u8),
+    }
+}
+
+fn resolve_ioapic_vector_for<S: SmnNode>(
+    iommu: Option<&IommuSlot<S>>,
+    ram: &mut Ram,
+    dev_id: u16,
+    rte: u64,
+    apic_id: u32,
+) -> Option<u8> {
+    resolve_iommu_vector_for(iommu.map(|slot| &slot.iommu), ram, dev_id, rte, apic_id)
+}
+
 /// Source requester ID of the FCH IOAPIC (`00:14.0`). The IOMMU indexes its
 /// device table with it to find the interrupt remapping table.
 pub const FCH_IOAPIC_DEV_ID: u16 = 0x00a0;
@@ -889,12 +912,56 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         resolve_ioapic_vector(iommu, ram, FCH_IOAPIC_DEV_ID, rte)
     }
 
+    /// Returns the IOMMU attached to the root bridge at `seg_bus`, if present.
+    pub fn iommu(&self, seg_bus: PciSegBus) -> Option<&AmdIommu> {
+        self.rbs.get(&seg_bus)?.iommu.as_ref().map(|s| &s.iommu)
+    }
+
+    /// Drives an input pin on the NBIO IOAPIC belonging to `seg_bus`.
+    pub fn set_rb_ioapic_level(&mut self, seg_bus: PciSegBus, pin: u8, asserted: bool) {
+        if let Some(slot) = self.rbs.get_mut(&seg_bus) {
+            slot.ioapic.set_level(pin, asserted);
+        }
+    }
+
+    /// Resolves an MSI redirection entry through the IOMMU of a peer root bridge.
+    pub fn resolve_rb_msi_vector(
+        &self,
+        seg_bus: PciSegBus,
+        ram: &mut Ram,
+        dev_id: u16,
+        rte: u64,
+        apic_id: u32,
+    ) -> Option<u8> {
+        let iommu = self.rbs.get(&seg_bus)?.iommu.as_ref()?;
+        iommu
+            .iommu
+            .resolve_ioapic_vector_for(ram, dev_id, rte, apic_id)
+    }
+
     /// Returns true if any NBIO IOAPIC across any socket/die has a pending interrupt.
     pub fn interrupt_pending(&self, ram: &mut Ram) -> bool {
         self.rbs.values().any(|slot| {
             slot.ioapic
                 .highest_pending_vector_with(|rte| {
                     resolve_ioapic_vector(slot.iommu.as_ref(), ram, slot.ioapic_dev_id, rte)
+                })
+                .is_some()
+        })
+    }
+
+    /// Returns true if any NBIO IOAPIC has an interrupt pending for `apic_id`.
+    pub fn interrupt_pending_for(&self, ram: &mut Ram, apic_id: u32) -> bool {
+        self.rbs.values().any(|slot| {
+            slot.ioapic
+                .highest_pending_vector_with(|rte| {
+                    resolve_ioapic_vector_for(
+                        slot.iommu.as_ref(),
+                        ram,
+                        slot.ioapic_dev_id,
+                        rte,
+                        apic_id,
+                    )
                 })
                 .is_some()
         })
@@ -909,6 +976,21 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
             if let Some(v) = slot
                 .ioapic
                 .acknowledge_with(|rte| resolve_ioapic_vector(iommu, ram, dev_id, rte))
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Acknowledges the first pending NBIO IOAPIC interrupt targeting `apic_id`.
+    pub fn acknowledge_interrupt_for(&mut self, ram: &mut Ram, apic_id: u32) -> Option<u8> {
+        for slot in self.rbs.values_mut() {
+            let dev_id = slot.ioapic_dev_id;
+            let iommu = slot.iommu.as_ref();
+            if let Some(v) = slot
+                .ioapic
+                .acknowledge_with(|rte| resolve_ioapic_vector_for(iommu, ram, dev_id, rte, apic_id))
             {
                 return Some(v);
             }
