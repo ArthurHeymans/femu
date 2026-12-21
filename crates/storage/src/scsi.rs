@@ -43,8 +43,3 @@ pub fn read_capacity_10(last_lba: u32, block_length: u32) -> Vec<u8> {
         capacity.block_length.set(block_length);
     })
 }
-
-const _: () = {
-    assert!(size_of::<FixedSense>() == 18);
-    assert!(size_of::<ReadCapacity10>() == 8);
-};

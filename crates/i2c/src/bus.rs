@@ -203,6 +203,9 @@ impl I2cBus {
     }
 
     pub fn write_byte(&mut self, addr: u8, byte: u8, now_ns: u64) -> Result<u64, I2cAbort> {
+        if self.isolated {
+            return Err(I2cAbort::AddressNack);
+        }
         let Some(slave) = self.slaves.get_mut(&addr) else {
             return Err(I2cAbort::AddressNack);
         };
@@ -210,6 +213,9 @@ impl I2cBus {
     }
 
     pub fn read_byte(&mut self, addr: u8, now_ns: u64) -> Result<(u8, u64), I2cAbort> {
+        if self.isolated {
+            return Err(I2cAbort::AddressNack);
+        }
         let Some(slave) = self.slaves.get_mut(&addr) else {
             return Err(I2cAbort::AddressNack);
         };
@@ -217,6 +223,9 @@ impl I2cBus {
     }
 
     pub fn stop(&mut self, addr: u8, now_ns: u64) {
+        if self.isolated {
+            return;
+        }
         if let Some(slave) = self.slaves.get_mut(&addr) {
             slave.stop(now_ns);
             if let Some(line) = self.irq_lines.get(&addr) {

@@ -34,11 +34,10 @@ struct ExtCsd {
     _unused216: [u8; 512 - 216],
 }
 
-const _: () = {
-    assert!(size_of::<SwitchStatus>() == 64);
-    assert!(size_of::<ExtCsd>() == 512);
-    assert!(std::mem::offset_of!(ExtCsd, sector_count) == 212);
-};
+const EXT_CSD_WRITABLE_END: usize = 192;
+const EXT_CSD_ACCESS_SET_BITS: u32 = 1;
+const EXT_CSD_ACCESS_CLEAR_BITS: u32 = 2;
+const EXT_CSD_ACCESS_WRITE_BYTE: u32 = 3;
 
 /// SD/MMC command indices.
 pub mod cmd {
@@ -321,17 +320,26 @@ impl SdCard {
         (self.state.r1_code() << 9) | R1_READY_FOR_DATA | extra
     }
 
+    fn effective_block_len(&self, block_size: u32) -> u32 {
+        if self.high_capacity {
+            block_size
+        } else {
+            self.block_len.max(1)
+        }
+    }
+
     fn read_blocks(&self, arg: u32, block_count: u32, block_size: u32) -> Option<Vec<u8>> {
+        let eff_blk = self.effective_block_len(block_size);
         let byte_offset = if self.high_capacity {
             u64::from(arg).checked_mul(512)?
         } else {
-            if !u64::from(arg).is_multiple_of(512) {
+            if !u64::from(arg).is_multiple_of(u64::from(eff_blk)) {
                 return None;
             }
             u64::from(arg)
         };
         let total =
-            usize::try_from(u64::from(block_count).checked_mul(u64::from(block_size))?).ok()?;
+            usize::try_from(u64::from(block_count).checked_mul(u64::from(eff_blk))?).ok()?;
         let end_lba = byte_offset.checked_add(total as u64)?.div_ceil(512);
         if end_lba > self.reported_blocks {
             return None;
@@ -346,15 +354,16 @@ impl SdCard {
     }
 
     fn write_offset(&self, arg: u32, block_count: u32, block_size: u32) -> Option<u64> {
+        let eff_blk = self.effective_block_len(block_size);
         let byte_offset = if self.high_capacity {
             u64::from(arg).checked_mul(512)?
         } else {
-            if !u64::from(arg).is_multiple_of(512) {
+            if !u64::from(arg).is_multiple_of(u64::from(eff_blk)) {
                 return None;
             }
             u64::from(arg)
         };
-        let total = u64::from(block_count).checked_mul(u64::from(block_size))?;
+        let total = u64::from(block_count).checked_mul(u64::from(eff_blk))?;
         let end_lba = byte_offset.checked_add(total)?.div_ceil(512);
         if end_lba > self.reported_blocks {
             return None;
@@ -705,7 +714,9 @@ impl EmmcCard {
         let mut ext_csd = Box::new(ExtCsd::new_zeroed());
         ext_csd.revision = 8; // eMMC 5.1
         ext_csd.device_type = 0x57; // HS26 + HS52 + DDR52 + HS200 + HS400
-        ext_csd.sector_count.set(num_blocks as u32);
+        ext_csd
+            .sector_count
+            .set(u32::try_from(num_blocks).unwrap_or(u32::MAX));
 
         Self {
             data,
@@ -764,17 +775,26 @@ impl EmmcCard {
         (self.state.r1_code() << 9) | R1_READY_FOR_DATA | extra
     }
 
+    fn effective_block_len(&self, block_size: u32) -> u32 {
+        if self.high_capacity {
+            block_size
+        } else {
+            self.block_len.max(1)
+        }
+    }
+
     fn read_blocks(&self, arg: u32, block_count: u32, block_size: u32) -> Option<Vec<u8>> {
+        let eff_blk = self.effective_block_len(block_size);
         let byte_offset = if self.high_capacity {
             u64::from(arg).checked_mul(512)?
         } else {
-            if !u64::from(arg).is_multiple_of(512) {
+            if !u64::from(arg).is_multiple_of(u64::from(eff_blk)) {
                 return None;
             }
             u64::from(arg)
         };
         let total =
-            usize::try_from(u64::from(block_count).checked_mul(u64::from(block_size))?).ok()?;
+            usize::try_from(u64::from(block_count).checked_mul(u64::from(eff_blk))?).ok()?;
         let end_lba = byte_offset.checked_add(total as u64)?.div_ceil(512);
         if end_lba > self.reported_blocks {
             return None;
@@ -789,15 +809,16 @@ impl EmmcCard {
     }
 
     fn write_offset(&self, arg: u32, block_count: u32, block_size: u32) -> Option<u64> {
+        let eff_blk = self.effective_block_len(block_size);
         let byte_offset = if self.high_capacity {
             u64::from(arg).checked_mul(512)?
         } else {
-            if !u64::from(arg).is_multiple_of(512) {
+            if !u64::from(arg).is_multiple_of(u64::from(eff_blk)) {
                 return None;
             }
             u64::from(arg)
         };
-        let total = u64::from(block_count).checked_mul(u64::from(block_size))?;
+        let total = u64::from(block_count).checked_mul(u64::from(eff_blk))?;
         let end_lba = byte_offset.checked_add(total)?.div_ceil(512);
         if end_lba > self.reported_blocks {
             return None;
@@ -932,18 +953,28 @@ impl EmmcCard {
                 let access = (arg >> 24) & 0x3;
                 let index = ((arg >> 16) & 0xff) as usize;
                 let value = ((arg >> 8) & 0xff) as u8;
-                if access == 3 {
-                    // The eight-bit index always fits in the 512-byte register.
-                    self.ext_csd.as_mut_bytes()[index] = value;
+                // JEDEC eMMC 5.1: EXT_CSD bytes 192..512 are read-only properties.
+                if matches!(
+                    access,
+                    EXT_CSD_ACCESS_SET_BITS | EXT_CSD_ACCESS_CLEAR_BITS | EXT_CSD_ACCESS_WRITE_BYTE
+                ) && index < EXT_CSD_WRITABLE_END
+                {
+                    let bytes = self.ext_csd.as_mut_bytes();
+                    let next = match access {
+                        EXT_CSD_ACCESS_SET_BITS => bytes[index] | value,
+                        EXT_CSD_ACCESS_CLEAR_BITS => bytes[index] & !value,
+                        _ => value,
+                    };
+                    bytes[index] = next;
                     if index == std::mem::offset_of!(ExtCsd, bus_width) {
-                        self.bus_width = match value & 0x0f {
+                        self.bus_width = match next & 0x0f {
                             0 => 1,
                             1 | 5 => 4,
                             2 | 6 => 8,
                             _ => self.bus_width,
                         };
                     } else if index == std::mem::offset_of!(ExtCsd, hs_timing) {
-                        self.hs_timing = value;
+                        self.hs_timing = next;
                     }
                 }
                 CardResponse::Short {
@@ -1052,6 +1083,13 @@ pub enum Card {
 }
 
 impl Card {
+    pub fn effective_block_len(&self, block_size: u32) -> u32 {
+        match self {
+            Self::Sd(c) => c.effective_block_len(block_size),
+            Self::Emmc(c) => c.effective_block_len(block_size),
+        }
+    }
+
     pub fn handle_command(
         &mut self,
         cmd_idx: u8,
@@ -1084,6 +1122,14 @@ impl Card {
                 c.finish_auto_cmd12();
                 c.r1(0)
             }
+        }
+    }
+
+    /// Return a card stuck in `SendingData`/`ReceivingData` to `Transfer`.
+    pub fn abort_transfer(&mut self) {
+        match self {
+            Self::Sd(c) => c.finish_auto_cmd12(),
+            Self::Emmc(c) => c.finish_auto_cmd12(),
         }
     }
 

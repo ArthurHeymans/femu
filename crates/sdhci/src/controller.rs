@@ -60,6 +60,11 @@ const TM_MULTI_BLOCK: u16 = 1 << 5;
 // COMMAND (0x0E) bits
 const CMD_DATA_PRESENT: u16 = 1 << 5;
 
+// ADMA_ERROR (0x54) codes
+const ADMA_ERR_ST_STOP: u8 = 0x01;
+const ADMA_ERR_ST_FETCH: u8 = 0x03;
+const ADMA_ERR_LENGTH_MISMATCH: u8 = 0x04;
+
 // CAPABILITIES (0x40) bits
 pub const CAP_SUPPORT_8BIT: u32 = 1 << 18;
 pub const CAP_SUPPORT_ADMA2: u32 = 1 << 19;
@@ -662,6 +667,9 @@ impl SdhciController {
             self.cmd_state = CmdLineState::Idle;
             self.data_state = DataLineState::Idle;
             self.clock_stable_at_ns = None;
+            if let Some(card) = &mut self.card {
+                card.abort_transfer();
+            }
             return;
         }
 
@@ -672,6 +680,9 @@ impl SdhciController {
         }
         if bits & SR_DATA != 0 {
             self.data_state = DataLineState::Idle;
+            if let Some(card) = &mut self.card {
+                card.abort_transfer();
+            }
             self.int_status &= !(INT_TRANSFER_COMPLETE
                 | INT_DMA_INT
                 | INT_BUF_READ_READY
@@ -682,6 +693,9 @@ impl SdhciController {
     }
 
     fn start_command(&mut self, cmd_reg: u16) {
+        if self.software_reset != 0 {
+            return;
+        }
         self.command = cmd_reg;
         let cmd_idx = ((cmd_reg >> 8) & 0x3f) as u8;
         let resp_type = cmd_reg & 0x03;
@@ -756,6 +770,7 @@ impl SdhciController {
             return;
         };
 
+        let eff_blk = card.effective_block_len(blk_size);
         let resp = card.handle_command(pending.cmd_idx, pending.arg, blk_cnt, blk_size, now);
 
         match resp {
@@ -807,7 +822,14 @@ impl SdhciController {
                 self.response[0] = resp0;
                 self.set_int_bits(INT_CMD_COMPLETE);
                 if pending.has_data {
-                    let total = (blk_size as usize).saturating_mul(blk_cnt as usize);
+                    let write_cnt = if pending.cmd_idx == crate::card::cmd::WRITE_SINGLE_BLOCK {
+                        1
+                    } else {
+                        blk_cnt
+                    };
+                    let total =
+                        usize::try_from(u64::from(eff_blk).saturating_mul(u64::from(write_cnt)))
+                            .unwrap_or(usize::MAX);
                     self.begin_data_transfer(
                         pending.cmd_idx,
                         TransferDir::Write {
@@ -931,6 +953,9 @@ impl SdhciController {
                         &data[*pos..*pos + chunk],
                     );
                     if !ok {
+                        if let Some(card) = &mut self.card {
+                            card.abort_transfer();
+                        }
                         self.set_int_bits(INT_DATA_TIMEOUT);
                         return;
                     }
@@ -969,6 +994,9 @@ impl SdhciController {
                         .dma
                         .read_bytes(ram, "sdhci_sdma_write", addr, 4, &mut tmp);
                     if !ok {
+                        if let Some(card) = &mut self.card {
+                            card.abort_transfer();
+                        }
                         self.set_int_bits(INT_DATA_TIMEOUT);
                         return;
                     }
@@ -1005,6 +1033,7 @@ impl SdhciController {
         auto_cmd12: bool,
     ) {
         let mut desc_addr = self.adma_addr;
+        self.adma_error = 0;
         let desc_size: u64 = if is_64bit { 16 } else { 8 };
         let expected_total = match &*dir {
             TransferDir::Read { data, .. } => data.len(),
@@ -1015,15 +1044,13 @@ impl SdhciController {
 
         loop {
             if steps >= 1024 {
-                self.adma_error = 0x01;
-                self.set_int_bits(INT_ADMA_ERROR);
+                self.fail_adma(ADMA_ERR_ST_STOP);
                 return;
             }
             steps += 1;
 
             let Some(word0) = self.dma.read_u32(ram, "sdhci_adma2_desc", desc_addr, 4) else {
-                self.adma_error = 0x01;
-                self.set_int_bits(INT_ADMA_ERROR);
+                self.fail_adma(ADMA_ERR_ST_STOP);
                 return;
             };
             let attr = (word0 & 0xffff) as u16;
@@ -1034,8 +1061,7 @@ impl SdhciController {
                     .dma
                     .read_u64(ram, "sdhci_adma2_addr64", desc_addr + 4, 4)
                 else {
-                    self.adma_error = 0x01;
-                    self.set_int_bits(INT_ADMA_ERROR);
+                    self.fail_adma(ADMA_ERR_ST_STOP);
                     return;
                 };
                 a
@@ -1044,8 +1070,7 @@ impl SdhciController {
                     .dma
                     .read_u32(ram, "sdhci_adma2_addr32", desc_addr + 4, 4)
                 else {
-                    self.adma_error = 0x01;
-                    self.set_int_bits(INT_ADMA_ERROR);
+                    self.fail_adma(ADMA_ERR_ST_STOP);
                     return;
                 };
                 u64::from(a)
@@ -1060,8 +1085,7 @@ impl SdhciController {
                     addr: desc_addr,
                     attr,
                 });
-                self.adma_error = 0x01;
-                self.set_int_bits(INT_ADMA_ERROR);
+                self.fail_adma(ADMA_ERR_ST_STOP);
                 return;
             }
 
@@ -1075,8 +1099,7 @@ impl SdhciController {
                     desc_total = desc_total.saturating_add(len);
                     if desc_total > expected_total {
                         // SDHCI §2.2.30: ADMA Length Mismatch Error (bit 2).
-                        self.adma_error = 0x04;
-                        self.set_int_bits(INT_ADMA_ERROR);
+                        self.fail_adma(ADMA_ERR_LENGTH_MISMATCH);
                         return;
                     }
                     match dir {
@@ -1088,8 +1111,7 @@ impl SdhciController {
                                 4,
                                 &data[*pos..*pos + len],
                             ) {
-                                self.adma_error = 0x03;
-                                self.set_int_bits(INT_ADMA_ERROR);
+                                self.fail_adma(ADMA_ERR_ST_FETCH);
                                 return;
                             }
                             *pos += len;
@@ -1103,8 +1125,7 @@ impl SdhciController {
                                 4,
                                 &mut tmp,
                             ) {
-                                self.adma_error = 0x03;
-                                self.set_int_bits(INT_ADMA_ERROR);
+                                self.fail_adma(ADMA_ERR_ST_FETCH);
                                 return;
                             }
                             buf.extend_from_slice(&tmp);
@@ -1121,8 +1142,7 @@ impl SdhciController {
                         addr: desc_addr,
                         attr,
                     });
-                    self.adma_error = 0x01;
-                    self.set_int_bits(INT_ADMA_ERROR);
+                    self.fail_adma(ADMA_ERR_ST_STOP);
                     return;
                 }
             }
@@ -1134,8 +1154,7 @@ impl SdhciController {
 
         if desc_total != expected_total {
             // SDHCI §2.2.30: descriptor total length != programmed transfer length.
-            self.adma_error = 0x04;
-            self.set_int_bits(INT_ADMA_ERROR);
+            self.fail_adma(ADMA_ERR_LENGTH_MISMATCH);
             return;
         }
 
@@ -1148,6 +1167,14 @@ impl SdhciController {
             },
         );
         self.finish_transfer(finished, auto_cmd12, 0);
+    }
+
+    fn fail_adma(&mut self, code: u8) {
+        if let Some(card) = &mut self.card {
+            card.abort_transfer();
+        }
+        self.adma_error = code;
+        self.set_int_bits(INT_ADMA_ERROR);
     }
 
     fn finish_transfer(&mut self, dir: TransferDir, auto_cmd12: bool, extra_int: u32) {
@@ -1424,6 +1451,41 @@ impl Device for SdhciController {
                 self.adma_addr = (self.adma_addr & 0x0000_0000_ffff_ffff) | (value << 32);
             }
             _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sdma_addr = 0;
+        self.block_size = 0;
+        self.block_count = 0;
+        self.argument = 0;
+        self.transfer_mode = 0;
+        self.command = 0;
+        self.response = [0; 4];
+        self.host_control = 0;
+        self.power_control = 0;
+        self.block_gap_control = 0;
+        self.wakeup_control = 0;
+        self.clock_control = 0;
+        self.timeout_control = 0;
+        self.software_reset = 0;
+        self.int_status = 0;
+        self.int_enable = 0;
+        self.signal_enable = 0;
+        self.acmd_error = 0;
+        self.host_control2 = 0;
+        self.adma_error = 0;
+        self.adma_addr = 0;
+        self.cmd_state = CmdLineState::Idle;
+        self.data_state = DataLineState::Idle;
+        self.clock_stable_at_ns = None;
+        self.reset_clear_at_ns = None;
+        self.dma.set_quiesced(false);
+        if let Some(pci) = &mut self.pci {
+            pci.reset();
+        }
+        if let Some(card) = &mut self.card {
+            card.abort_transfer();
         }
     }
 }

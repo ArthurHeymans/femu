@@ -14,6 +14,13 @@ use crate::violation::Violation;
 pub const UHCI_IO_LEN: u32 = 32;
 
 const FRAME_NS: u64 = 1_000_000;
+const USBCMD_RUN_STOP: u16 = 1 << 0;
+const USBSTS_ERR_INT: u16 = 1 << 1;
+const USBSTS_HCHALTED: u16 = 1 << 5;
+const USBSTS_W1C_MASK: u16 = 0x1f;
+const TD_CS_CRC_TIMEOUT: u32 = 1 << 18;
+const TD_CS_STALLED: u32 = 1 << 22;
+const TD_CS_ACTIVE: u32 = 1 << 23;
 
 /// Strict UHCI host controller attached to a [`SharedBus`].
 pub struct UhciController {
@@ -315,9 +322,20 @@ impl UhciController {
             TransferResult::Done(data) => {
                 let actual = if pid == 0x69 {
                     let copied = data.len().min(max_len);
-                    if copied > 0 {
+                    if copied > 0
+                        && !self.dma.write_bytes(
+                            ram,
+                            "uhci_td_in",
+                            u64::from(buf),
+                            1,
+                            &data[..copied],
+                        )
+                    {
+                        let new_cs = (ctrl_sts & !TD_CS_ACTIVE) | TD_CS_STALLED | TD_CS_CRC_TIMEOUT;
                         self.dma
-                            .write_bytes(ram, "uhci_td_in", u64::from(buf), 1, &data[..copied]);
+                            .write_u32(ram, "uhci_td_err", td_addr + 4, 4, new_cs);
+                        self.usbsts_w1c |= USBSTS_ERR_INT;
+                        return (link, false);
                     }
                     copied
                 } else {
@@ -362,7 +380,9 @@ impl UhciController {
     ) -> TransferResult {
         if endpoint == 0 && pid == 0x2d {
             let mut raw = [0u8; 8];
-            self.dma.read_bytes(ram, "uhci_setup", buf, 1, &mut raw);
+            if !self.dma.read_bytes(ram, "uhci_setup", buf, 1, &mut raw) {
+                return TransferResult::TransactionError;
+            }
             let Some(setup) = SetupPacket::from_bytes(&raw) else {
                 return TransferResult::TransactionError;
             };
@@ -371,7 +391,9 @@ impl UhciController {
 
         let out_buf = if pid == 0xe1 && max_len > 0 {
             let mut out = vec![0u8; max_len];
-            self.dma.read_bytes(ram, "uhci_out", buf, 1, &mut out);
+            if !self.dma.read_bytes(ram, "uhci_out", buf, 1, &mut out) {
+                return TransferResult::TransactionError;
+            }
             out
         } else {
             Vec::new()
@@ -406,18 +428,31 @@ impl UhciController {
 
 impl Device for UhciController {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let val: u32 = match offset {
-            0x00 => u32::from(self.usbcmd),
-            0x02 => u32::from((self.usbsts_w1c & 0x1f) | (u16::from(self.usbcmd & 1 == 0) << 5)),
-            0x04 => u32::from(self.usbintr),
-            0x06 => u32::from(self.frnum),
-            0x08 => self.frbaseadd,
-            0x0c => u32::from(self.sofmod),
-            0x10 => u32::from(self.read_portsc(0)),
-            0x12 => u32::from(self.read_portsc(1)),
-            _ => 0,
-        };
-        u64::from(val) & width.mask()
+        let mut r = femu_bus::block::Read::new(offset, width);
+        r.supply(0x00, 2, u64::from(self.usbcmd));
+        if r.touches(0x02, 2) {
+            let halted = if self.usbcmd & USBCMD_RUN_STOP == 0 {
+                USBSTS_HCHALTED
+            } else {
+                0
+            };
+            r.supply(
+                0x02,
+                2,
+                u64::from((self.usbsts_w1c & USBSTS_W1C_MASK) | halted),
+            );
+        }
+        r.supply(0x04, 2, u64::from(self.usbintr));
+        r.supply(0x06, 2, u64::from(self.frnum));
+        r.supply(0x08, 4, u64::from(self.frbaseadd));
+        r.supply(0x0c, 1, u64::from(self.sofmod));
+        if r.touches(0x10, 2) {
+            r.supply(0x10, 2, u64::from(self.read_portsc(0)));
+        }
+        if r.touches(0x12, 2) {
+            r.supply(0x12, 2, u64::from(self.read_portsc(1)));
+        }
+        r.finish(0)
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {

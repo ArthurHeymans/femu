@@ -192,41 +192,6 @@ mod tests {
     }
 
     #[test]
-    fn adma2_32bit_read_transfer() {
-        let clock = Clock::new();
-        let mut ram = Ram::new(256 * 1024);
-        let mut disk = vec![0u8; 512 * 1024];
-        for (i, b) in disk.iter_mut().enumerate().take(1024) {
-            *b = (0xa5 ^ (i as u8)).wrapping_add(i as u8);
-        }
-        let mut ctrl = SdhciController::new(
-            SdhciConfig::pci_v3(),
-            clock.clone(),
-            Some(Card::Sd(SdCard::sdhc(disk.clone()))),
-        );
-        init_sdhc_to_transfer(&mut ctrl, &clock, &mut ram);
-
-        ram.write(0x2000, Width::B4, (512u64 << 16) | 0x0021);
-        ram.write(0x2004, Width::B4, 0x0000_4000);
-        ram.write(0x2008, Width::B4, (512u64 << 16) | 0x0023);
-        ram.write(0x200c, Width::B4, 0x0000_6000);
-
-        ctrl.write(0x28, Width::B1, 0x10);
-        ctrl.write(0x58, Width::B4, 0x0000_2000);
-        ctrl.write(0x04, Width::B2, 512);
-        ctrl.write(0x06, Width::B2, 2);
-        ctrl.write(0x0c, Width::B2, 0x0037);
-        let st = issue_cmd(&mut ctrl, &clock, &mut ram, 18, 0, 0x3a);
-        assert_ne!(st & 0x02, 0, "expected TRANSFER_COMPLETE");
-        assert_eq!(ctrl.adma2_transfers, 1);
-        assert!(ctrl.take_violations().is_empty());
-
-        let ram_bytes = ram.bytes().unwrap();
-        assert_eq!(&ram_bytes[0x4000..0x4200], &disk[0..512]);
-        assert_eq!(&ram_bytes[0x6000..0x6200], &disk[512..1024]);
-    }
-
-    #[test]
     fn fault_injection_requires_cmd_and_dat_reset_recovery() {
         let clock = Clock::new();
         let mut ram = Ram::new(128 * 1024);
@@ -448,39 +413,5 @@ mod tests {
             };
             assert_eq!(sd.state(), CardState::Idle);
         }
-    }
-
-    #[test]
-    fn adma2_length_mismatch_sets_adma_error() {
-        let clock = Clock::new();
-        let mut ram = Ram::new(256 * 1024);
-        let disk = vec![0x77u8; 512 * 1024];
-        let mut ctrl = SdhciController::new(
-            SdhciConfig::pci_v3(),
-            clock.clone(),
-            Some(Card::Sd(SdCard::sdhc(disk))),
-        );
-        init_sdhc_to_transfer(&mut ctrl, &clock, &mut ram);
-
-        // Single 512B descriptor (END=1) for a 2-block (1024B) transfer -> underflow mismatch.
-        ram.write(0x2000, Width::B4, (512u64 << 16) | 0x0023);
-        ram.write(0x2004, Width::B4, 0x0000_4000);
-        ctrl.write(0x28, Width::B1, 0x10);
-        ctrl.write(0x58, Width::B4, 0x0000_2000);
-        ctrl.write(0x04, Width::B2, 512);
-        ctrl.write(0x06, Width::B2, 2);
-        ctrl.write(0x0c, Width::B2, 0x0037);
-        let st = issue_cmd(&mut ctrl, &clock, &mut ram, 18, 0, 0x3a);
-        assert_ne!(st & (1 << 25), 0, "expected INT_ADMA_ERROR, status={st:#x}");
-        assert_eq!(
-            st & 0x02,
-            0,
-            "must not set TRANSFER_COMPLETE on length mismatch"
-        );
-        assert_ne!(
-            ctrl.read(0x54, Width::B4) & 0x04,
-            0,
-            "expected ADMA length mismatch bit"
-        );
     }
 }

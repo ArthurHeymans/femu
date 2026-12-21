@@ -218,27 +218,19 @@ impl HidI2cDevice {
     }
 
     fn build_hid_descriptor(&self) -> Vec<u8> {
-        let words = [
-            30u16,
-            0x0100,
-            self.config.report_descriptor.len() as u16,
-            REPORT_DESC_REG,
-            INPUT_REG,
-            self.config.max_input_length,
-            OUTPUT_REG,
-            0,
-            COMMAND_REG,
-            DATA_REG,
-            self.config.vendor_id,
-            self.config.product_id,
-            self.config.version_id,
-        ];
-        let mut out = Vec::with_capacity(30);
-        for w in words {
-            out.extend_from_slice(&w.to_le_bytes());
+        HidDescriptor {
+            report_desc_len: u16::try_from(self.config.report_descriptor.len()).unwrap_or(u16::MAX),
+            report_desc_reg: REPORT_DESC_REG,
+            input_reg: INPUT_REG,
+            max_input_len: self.config.max_input_length,
+            output_reg: OUTPUT_REG,
+            command_reg: COMMAND_REG,
+            data_reg: DATA_REG,
+            vendor_id: self.config.vendor_id,
+            product_id: self.config.product_id,
+            version_id: self.config.version_id,
         }
-        out.extend_from_slice(&[0u8; 4]);
-        out
+        .to_bytes()
     }
 
     fn handle_command(&mut self, arg: u8, opcode: u8, now_ns: u64) -> Result<(), I2cAbort> {
@@ -343,13 +335,56 @@ impl HidI2cDevice {
                 let bad_len = self.config.max_input_length.saturating_add(32);
                 self.read_buf[0..2].copy_from_slice(&bad_len.to_le_bytes());
             } else {
-                let total_len = (report.len() + 2) as u16;
-                self.read_buf[0..2].copy_from_slice(&total_len.to_le_bytes());
                 let copy_len = report.len().min(max_len.saturating_sub(2));
+                let total_len = u16::try_from(copy_len.saturating_add(2)).unwrap_or(u16::MAX);
+                self.read_buf[0..2].copy_from_slice(&total_len.to_le_bytes());
                 self.read_buf[2..2 + copy_len].copy_from_slice(&report[..copy_len]);
                 self.reports_delivered.set(self.reports_delivered.get() + 1);
             }
         }
+    }
+}
+
+const HID_DESCRIPTOR_LEN: u16 = 30;
+const HID_I2C_VERSION: u16 = 0x0100;
+const HID_DESCRIPTOR_TRAILING_RESERVED: [u8; 4] = [0; 4];
+
+/// Fields of the standard 30-byte HID-over-I2C 1.0 device descriptor.
+pub(crate) struct HidDescriptor {
+    pub report_desc_len: u16,
+    pub report_desc_reg: u16,
+    pub input_reg: u16,
+    pub max_input_len: u16,
+    pub output_reg: u16,
+    pub command_reg: u16,
+    pub data_reg: u16,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub version_id: u16,
+}
+
+impl HidDescriptor {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let words = [
+            HID_DESCRIPTOR_LEN,
+            HID_I2C_VERSION,
+            self.report_desc_len,
+            self.report_desc_reg,
+            self.input_reg,
+            self.max_input_len,
+            self.output_reg,
+            0,
+            self.command_reg,
+            self.data_reg,
+            self.vendor_id,
+            self.product_id,
+            self.version_id,
+        ];
+        words
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .chain(HID_DESCRIPTOR_TRAILING_RESERVED)
+            .collect()
     }
 }
 
