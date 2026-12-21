@@ -21,7 +21,7 @@ use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
-use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec, ResetKind};
+use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
 use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{
@@ -1830,14 +1830,6 @@ impl Chipset for Venice {
             None => Some((rte & 0xff) as u8),
         });
         self.fabric.eoi(vector, &mut self.ram);
-    }
-
-    fn take_reset(&mut self) -> Option<ResetKind> {
-        if std::mem::take(&mut self.cf9.triggered) {
-            Some(ResetKind::Platform)
-        } else {
-            None
-        }
     }
 
     fn msr_written(&mut self, index: u32, value: u64) {
