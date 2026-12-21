@@ -65,6 +65,7 @@ dependencies = [
  "femu-i2c",
  "femu-i40e",
  "femu-intel",
+ "femu-mec1653",
  "femu-net",
  "femu-pc",
  "femu-pci",

@@ -567,6 +567,18 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 },
             )
         }
+        Board::T480Ec => {
+            let mut ec = femu_mec1653::Machine::with_trace(flash, trace)?;
+            let mut button = options.ec_button_ms.map(|ms| u64::from(ms) * 1_000_000);
+            let outcome = runner::execute(&mut ec, options, options.max_instructions, |ec| {
+                if button.is_some_and(|at| ec.now_ns() >= at) {
+                    ec.power().wake(0, 2);
+                    button = None;
+                }
+                false
+            })?;
+            outcome.check(options, femu_core::Runnable::trace(&ec))
+        }
         Board::Ast2500 => {
             let clock = Clock::new();
             let mut soc = femu_aspeed::Ast2500::mj11(

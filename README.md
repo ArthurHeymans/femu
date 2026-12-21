@@ -270,6 +270,58 @@ It requires the chipset to latch the event without a third input report.
 suspend and lid wake cycles, then checks the power supplies and thermal
 zones. See [the Linux test instructions](tests/linux/README.md#framework-16-lid).
 
+## ThinkPad T480 embedded controller
+
+`t480-ec` is a standalone ARC600 machine. It takes the **raw EC flash payload**,
+not the BIOS image, an FL2 update container, or an ELF. It starts at the flash
+reset vector and does not implement the silicon boot ROM. The Rust execution
+path needs no external emulator or scripting runtime. Use locally obtained
+images; no firmware is distributed with femu.
+
+```sh
+cargo run --release -p femu -- --machine t480-ec --no-trace --coverage \
+    --max-instructions 5000000 "$STOCK_EC"
+cargo run --release -p femu -- --machine t480-ec --ec-button-ms 35 \
+    --no-trace --max-instructions 10000000 "$RUST_EC"
+cargo run --release -p femu-mec1653 --example verify -- stock "$STOCK_EC"
+cargo run --release -p femu-mec1653 --example verify -- release "$RUST_EC"
+rustup target add x86_64-unknown-none
+cargo run --release -p femu-mec1653 --example ec0_host_exercise -- \
+    --flash "$RUST_EC" --expect-build-id T480RS01
+```
+
+The last example compiles a bare-metal Rust host guest and runs it in femu's
+x86-64 TestBoard alongside the ARC600. Port accesses advance the EC to the
+host clock with a sub-instruction remainder. The guest polls the real EC0
+mailbox, reads the H8 identity, writes and reads back USB control, and issues
+burst and query commands. This is not a complete T480 x86 chipset or a boot
+of fstart. The built-in guest also receives EC SCI (IRQ9) and keyboard (IRQ1) interrupts through a latched GPE and the 8259 PICs.
+
+For the optional instruction tests, set `ARC_GNU_ROOT` to a cross-toolchain
+directory containing `bin/arc-elf32-{as,ld,objcopy}` and run
+`cargo test -p femu-arc600 -- --include-ignored`.
+
+The stock checkpoint test requires N24HT37W and expects an unsupported VCI
+latch-reset read. It checks the firmware's startup sum loop, timer interrupts,
+ThinkEngine and EEPROM activity before that stop. Further cases run separately
+with bounded VCI readback hypotheses. A checkpoint is **not** a boot pass.
+The release test exercises the hardware-layout `T480RS01` button-wake image
+through host ports, modeled board signals and reset events. No PC or image
+hash selects a peripheral response. These tests are not flash approval.
+
+The checks compare completed MMIO transactions with frozen reference hashes
+for N24HT37W and a specific `T480RS01` build, not a transcript that supplies
+register values. The test hashes each `read|write 0xaddr/width 0xvalue` line
+in order, in lowercase hex with a trailing newline. The Rust reference uses
+40 C and no host input through 35,157,968 ns. Other firmware hashes still run
+the live scenarios but do not claim a bit-exact reference match.
+
+The EC uses a deterministic 16 ns per instruction, not a measured frequency.
+Memory accesses outside modeled flash, SRAM or documented peripheral subsets
+stop the run. `--coverage` also records partial models that do respond, including
+pin storage, erased EEPROM and assumed board inputs. MMIO offsets in this
+machine's snapshots are absolute. Use the full trace for FIFO and W1C order.
+
 ## Writing a device
 
 A device is a struct whose registers are fields; `#[derive(Device)]` supplies
@@ -329,6 +381,8 @@ the DIMMs' SPD images.
 
 - `crates/bus`: `Device`, `Reg`, `Latch`, `Line`, `Clock`, RAM and ROM.
 - `crates/derive`: the `Device` derive macro.
+- `crates/arc600`: the ARCompact processor, independent of board devices.
+- `crates/mec1653`: the T480 EC machine, peripherals and board signals.
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait.
 - `crates/pc`: what every PC has: the machine around a chipset, the 8259
