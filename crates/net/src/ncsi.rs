@@ -26,11 +26,14 @@
 use std::collections::VecDeque;
 
 use tock_registers::{LocalRegisterCopy, RegisterLongName, fields::FieldValue, register_bitfields};
-use zerocopy::{FromBytes, IntoBytes, byteorder::network_endian::U16};
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    byteorder::network_endian::{U16, U32, U64},
+};
 
 use crate::frame::{
     ETH_TYPE_ARP, ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, EthHdr, IP_PROTO_ICMPV6,
-    IP_PROTO_UDP, Ipv4Hdr, Ipv6Hdr, MIN_FRAME, UdpHdr, VlanTag,
+    IP_PROTO_UDP, Ipv4Hdr, Ipv6Hdr, MIN_FRAME, UdpHdr, VlanTag, ones_sum,
 };
 use crate::wire::WireBackend;
 
@@ -66,8 +69,7 @@ impl<'a> Lan<'a> {
 }
 
 const HEADER_REVISION: u8 = 1;
-const HEADER: usize = 16;
-const CHECKSUM: usize = 4;
+const HEADER: usize = size_of::<ControlHdr>();
 const AEN_TYPE: u8 = 0xff;
 
 /// Command types (Table 21).
@@ -121,6 +123,356 @@ const AEN_LINK_STATUS_CHANGE: u8 = 0x00;
 const AEN_CONFIG_REQUIRED: u8 = 0x01;
 const AEN_HOST_DRIVER: u8 = 0x02;
 
+/// Control packet header (Table 10).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct ControlHdr {
+    mc_id: u8,
+    revision: u8,
+    _reserved: u8,
+    iid: u8,
+    typ: u8,
+    channel: u8,
+    flags_length: U16,
+    _reserved2: [u8; 8],
+}
+
+/// Three reserved bytes and a value: the payload of Select Package (Table 26), Disable Channel
+/// (Table 33), Enable VLAN (Table 61) and Set NC-SI Flow Control (Table 82), and the start of
+/// an AEN (Table 17).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct ByteParam {
+    _reserved: [u8; 3],
+    value: u8,
+}
+
+/// AEN Enable (Table 41).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct AenEnable {
+    _reserved: [u8; 3],
+    mc_id: u8,
+    control: U32,
+}
+
+/// Set Link (Table 44).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct SetLink {
+    settings: U32,
+    oem_settings: U32,
+}
+
+/// Set VLAN Filter (Table 56).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct SetVlanFilter {
+    _reserved: [u8; 2],
+    tci: U16,
+    _reserved2: [u8; 2],
+    selector: u8,
+    flags: u8,
+}
+
+/// Set MAC Address (Table 66).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct SetMacAddress {
+    mac: [u8; 6],
+    number: u8,
+    flags: u8,
+}
+
+/// Response and reason code, the start of every response (Table 12).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct ResponseStatus {
+    code: U16,
+    reason: U16,
+}
+
+/// Get Link Status response data (Table 50).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct LinkStatus {
+    status: U32,
+    other: U32,
+    oem: U32,
+}
+
+/// Link Status Change AEN data (8.5.1).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct LinkChange {
+    status: U32,
+    oem: U32,
+}
+
+/// Get Version ID response data (Table 87).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct VersionId {
+    version: [u8; 4],
+    _reserved: [u8; 3],
+    alpha2: u8,
+    firmware_name: [u8; 12],
+    firmware_version: U32,
+    device: U16,
+    vendor: U16,
+    subsystem: U16,
+    subsystem_vendor: U16,
+    manufacturer: U32,
+}
+
+/// Get Capabilities response data (Table 89).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct Capabilities {
+    flags: U32,
+    broadcast: U32,
+    multicast: U32,
+    buffering: U32,
+    aen: U32,
+    vlan_filters: u8,
+    mixed_filters: u8,
+    multicast_filters: u8,
+    unicast_filters: u8,
+    _reserved: [u8; 2],
+    vlan_modes: u8,
+    channels: u8,
+}
+
+/// Get Parameters response data up to the MAC addresses and VLAN tags (Table 93).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct Parameters {
+    mac_count: u8,
+    _reserved: [u8; 2],
+    mac_flags: u8,
+    vlan_count: u8,
+    _reserved2: u8,
+    vlan_flags: U16,
+    link_settings: U32,
+    broadcast: U32,
+    config: U32,
+    vlan_mode: u8,
+    flow_control: u8,
+    _reserved3: [u8; 2],
+    aen: U32,
+}
+
+/// Get NC-SI Statistics response data (Table 103).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct NcsiStatistics {
+    commands: U32,
+    dropped: U32,
+    type_errors: U32,
+    checksum_errors: U32,
+    rx_packets: U32,
+    tx_packets: U32,
+    aens: U32,
+}
+
+/// Get NC-SI Pass-through Statistics response data (Table 106).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct PassthroughStatistics {
+    tx_received: U64,
+    tx_dropped: U32,
+    tx_state_errors: U32,
+    tx_undersized: U32,
+    tx_oversized: U32,
+    rx_received: U32,
+    rx_dropped: U32,
+    rx_state_errors: U32,
+    rx_undersized: U32,
+    rx_oversized: U32,
+}
+
+/// A control packet whose header, length and checksum position check out (6.8.2.1).
+struct Request<'a> {
+    hdr: &'a ControlHdr,
+    payload: &'a [u8],
+    checksum_bad: bool,
+}
+
+impl<'a> Request<'a> {
+    fn parse(pkt: &'a [u8]) -> Option<Self> {
+        let (hdr, rest) = ControlHdr::ref_from_prefix(pkt).ok()?;
+        if hdr.revision != HEADER_REVISION {
+            return None;
+        }
+        let len = usize::from(FLAGS_LENGTH::LENGTH.read(hdr.flags_length.get()));
+        let padded = len.next_multiple_of(4);
+        let (body, rest) = rest.split_at_checked(padded)?;
+        let (want, _) = U32::read_from_prefix(rest).ok()?;
+        let want = want.get();
+        let checksum_bad = want != 0 && checksum(&pkt[..HEADER + padded]) != want;
+        Some(Self {
+            hdr,
+            payload: &body[..len],
+            checksum_bad,
+        })
+    }
+}
+
+/// What a Channel ID addresses (8.2.1.5).
+#[derive(Clone, Copy)]
+enum Target {
+    Package,
+    Channel(usize),
+}
+
+/// The payload length does not fit the command type.
+struct BadLength;
+
+/// Why a channel command is refused.
+enum Refusal {
+    BadLength,
+    /// A type this model does not implement.
+    Unknown,
+}
+
+fn exact<T: FromBytes + KnownLayout + Immutable>(payload: &[u8]) -> Result<&T, BadLength> {
+    T::ref_from_bytes(payload).map_err(|_| BadLength)
+}
+
+/// A command addressed to the package.
+enum PackageCommand<'a> {
+    Select,
+    Deselect,
+    SetFlowControl(u8),
+    GetStatus,
+    AenEnable(&'a AenEnable),
+    /// The manufacturer ID, if the payload holds one (8.4.119).
+    Oem(Option<&'a U32>),
+}
+
+impl<'a> PackageCommand<'a> {
+    /// Decodes a package command; `None` when the type is not one (Table 21).
+    fn decode(typ: u8, payload: &'a [u8]) -> Option<Result<Self, BadLength>> {
+        Some(match typ {
+            cmd::SELECT_PACKAGE => exact::<ByteParam>(payload).map(|_| Self::Select),
+            cmd::DESELECT_PACKAGE => exact::<()>(payload).map(|_| Self::Deselect),
+            cmd::SET_FLOW_CONTROL => {
+                exact::<ByteParam>(payload).map(|p| Self::SetFlowControl(p.value))
+            }
+            cmd::GET_PACKAGE_STATUS => exact::<()>(payload).map(|_| Self::GetStatus),
+            cmd::AEN_ENABLE => exact(payload).map(Self::AenEnable),
+            cmd::OEM => Ok(Self::Oem(
+                U32::ref_from_prefix(payload).ok().map(|(id, _)| id),
+            )),
+            _ => return None,
+        })
+    }
+}
+
+/// A command addressed to a channel.
+enum ChannelCommand<'a> {
+    ClearInitialState,
+    Enable,
+    Disable,
+    Reset,
+    SetNetworkTx(bool),
+    AenEnable(&'a AenEnable),
+    SetLink(&'a SetLink),
+    GetLinkStatus,
+    SetVlanFilter(&'a SetVlanFilter),
+    EnableVlan(u8),
+    DisableVlan,
+    SetMacAddress(&'a SetMacAddress),
+    EnableBroadcastFilter(u32),
+    DisableBroadcastFilter,
+    EnableMulticastFilter(u32),
+    DisableMulticastFilter,
+    GetVersionId,
+    GetCapabilities,
+    GetParameters,
+    GetNcsiStatistics,
+    GetPassthroughStatistics,
+}
+
+impl<'a> ChannelCommand<'a> {
+    /// Decodes a channel command; `None` for a package command type (Table 21).
+    fn decode(typ: u8, payload: &'a [u8]) -> Option<Result<Self, Refusal>> {
+        let unit = |c: Self| exact::<()>(payload).map(|_| c);
+        let command = match typ {
+            cmd::CLEAR_INITIAL_STATE => unit(Self::ClearInitialState),
+            cmd::ENABLE_CHANNEL => unit(Self::Enable),
+            cmd::DISABLE_CHANNEL => exact::<ByteParam>(payload).map(|_| Self::Disable),
+            cmd::RESET_CHANNEL => exact::<U32>(payload).map(|_| Self::Reset),
+            cmd::ENABLE_NETWORK_TX => unit(Self::SetNetworkTx(true)),
+            cmd::DISABLE_NETWORK_TX => unit(Self::SetNetworkTx(false)),
+            cmd::AEN_ENABLE => exact(payload).map(Self::AenEnable),
+            cmd::SET_LINK => exact(payload).map(Self::SetLink),
+            cmd::GET_LINK_STATUS => unit(Self::GetLinkStatus),
+            cmd::SET_VLAN_FILTER => exact(payload).map(Self::SetVlanFilter),
+            cmd::ENABLE_VLAN => exact::<ByteParam>(payload).map(|p| Self::EnableVlan(p.value)),
+            cmd::DISABLE_VLAN => unit(Self::DisableVlan),
+            cmd::SET_MAC_ADDRESS => exact(payload).map(Self::SetMacAddress),
+            cmd::ENABLE_BROADCAST_FILTER => {
+                exact::<U32>(payload).map(|m| Self::EnableBroadcastFilter(m.get()))
+            }
+            cmd::DISABLE_BROADCAST_FILTER => unit(Self::DisableBroadcastFilter),
+            cmd::ENABLE_MULTICAST_FILTER => {
+                exact::<U32>(payload).map(|m| Self::EnableMulticastFilter(m.get()))
+            }
+            cmd::DISABLE_MULTICAST_FILTER => unit(Self::DisableMulticastFilter),
+            cmd::GET_VERSION_ID => unit(Self::GetVersionId),
+            cmd::GET_CAPABILITIES => unit(Self::GetCapabilities),
+            cmd::GET_PARAMETERS => unit(Self::GetParameters),
+            cmd::GET_NCSI_STATISTICS => unit(Self::GetNcsiStatistics),
+            cmd::GET_PASSTHROUGH_STATISTICS => unit(Self::GetPassthroughStatistics),
+            cmd::SELECT_PACKAGE
+            | cmd::DESELECT_PACKAGE
+            | cmd::SET_FLOW_CONTROL
+            | cmd::GET_PACKAGE_STATUS
+            | cmd::OEM => return None,
+            _ => return Some(Err(Refusal::Unknown)),
+        };
+        Some(command.map_err(|BadLength| Refusal::BadLength))
+    }
+}
+
+/// The outcome of a command (Tables 15 and 16).
+enum Reply {
+    Completed(Vec<u8>),
+    Failed(u16),
+    /// Command Unsupported with "unknown command type", and the manufacturer ID of an OEM
+    /// command.
+    Unsupported(Option<U32>),
+}
+
+impl Reply {
+    fn done() -> Self {
+        Self::Completed(Vec::new())
+    }
+
+    fn with<T: IntoBytes + Immutable>(data: &T) -> Self {
+        Self::Completed(data.as_bytes().to_vec())
+    }
+
+    /// The response payload: response code, reason code and data.
+    fn encode(&self) -> Vec<u8> {
+        let (code, reason, data) = match self {
+            Self::Completed(data) => (CODE_COMPLETED, REASON_NONE, data.as_slice()),
+            Self::Failed(reason) => (CODE_FAILED, *reason, &[][..]),
+            Self::Unsupported(id) => (
+                CODE_UNSUPPORTED,
+                REASON_UNKNOWN_COMMAND,
+                id.as_ref().map_or(&[][..], |id| id.as_bytes()),
+            ),
+        };
+        let status = ResponseStatus {
+            code: U16::new(code),
+            reason: U16::new(reason),
+        };
+        [status.as_bytes(), data].concat()
+    }
+}
+
 register_bitfields![u8,
     /// Channel ID (8.2.1.5): the package and the internal channel, 0x1f for the package itself.
     CHANNEL_ID [
@@ -135,6 +487,12 @@ register_bitfields![u8,
     /// The last byte of Set VLAN Filter (Tables 56 and 58).
     VLAN_FLAGS [
         ENABLE OFFSET(0) NUMBITS(1) []
+    ],
+    /// VLAN Mode Support of Get Capabilities (Table 91).
+    VLAN_MODES [
+        VLAN_ONLY OFFSET(0) NUMBITS(1) [],
+        VLAN_AND_NON_VLAN OFFSET(1) NUMBITS(1) [],
+        ANY_VLAN_AND_NON_VLAN OFFSET(2) NUMBITS(1) []
     ]
 ];
 
@@ -361,31 +719,6 @@ struct CachedReply {
     frame: Vec<u8>,
 }
 
-fn expected_channel_payload_len(typ: u8) -> Option<usize> {
-    Some(match typ {
-        cmd::CLEAR_INITIAL_STATE
-        | cmd::ENABLE_CHANNEL
-        | cmd::ENABLE_NETWORK_TX
-        | cmd::DISABLE_NETWORK_TX
-        | cmd::GET_LINK_STATUS
-        | cmd::DISABLE_VLAN
-        | cmd::DISABLE_BROADCAST_FILTER
-        | cmd::DISABLE_MULTICAST_FILTER
-        | cmd::GET_VERSION_ID
-        | cmd::GET_CAPABILITIES
-        | cmd::GET_PARAMETERS
-        | cmd::GET_NCSI_STATISTICS
-        | cmd::GET_PASSTHROUGH_STATISTICS => 0,
-        cmd::DISABLE_CHANNEL
-        | cmd::RESET_CHANNEL
-        | cmd::ENABLE_VLAN
-        | cmd::ENABLE_BROADCAST_FILTER
-        | cmd::ENABLE_MULTICAST_FILTER => 4,
-        cmd::AEN_ENABLE | cmd::SET_LINK | cmd::SET_VLAN_FILTER | cmd::SET_MAC_ADDRESS => 8,
-        _ => return None,
-    })
-}
-
 struct Channel {
     wire: Box<dyn WireBackend>,
     initial: bool,
@@ -502,7 +835,7 @@ impl Channel {
     }
 
     /// Link Status and Other Indications (Tables 51 and 52).
-    fn link_status(&self, cfg: &NcsiConfig, host_driver: bool) -> [u32; 2] {
+    fn link_status(&self, cfg: &NcsiConfig, host_driver: bool) -> LinkStatus {
         let mut status = 0;
         if self.link_up() {
             // A full-duplex link, auto negotiated, with the same speed in the link partner's
@@ -529,7 +862,11 @@ impl Channel {
                 .value;
         }
         let other = OTHER_INDICATIONS::HOST_DRIVER.val(u32::from(host_driver));
-        [status, other.value]
+        LinkStatus {
+            status: U32::new(status),
+            other: U32::new(other.value),
+            oem: U32::new(0),
+        }
     }
 }
 
@@ -619,8 +956,11 @@ impl NcsiNic {
 
     fn send_aen(&mut self, index: usize, aen: u8, data: &[u8]) {
         let mc_id = self.channels[index].aen_mc_id;
-        let mut payload = vec![0, 0, 0, aen];
-        payload.extend_from_slice(data);
+        let aen = ByteParam {
+            _reserved: [0; 3],
+            value: aen,
+        };
+        let payload = [aen.as_bytes(), data].concat();
         let packet = packet(mc_id, 0, AEN_TYPE, self.channel_id(index), &payload);
         self.stats.aens += 1;
         self.push(packet);
@@ -642,412 +982,378 @@ impl NcsiNic {
                 self.channels[i].link_reported = up;
                 if aen.is_set(AEN_CONTROL::LINK_STATUS) {
                     let status = self.channels[i].link_status(&self.cfg, host);
-                    let mut data = status[0].to_be_bytes().to_vec();
-                    data.extend_from_slice(&0u32.to_be_bytes());
-                    self.send_aen(i, AEN_LINK_STATUS_CHANGE, &data);
+                    let data = LinkChange {
+                        status: status.status,
+                        oem: status.oem,
+                    };
+                    self.send_aen(i, AEN_LINK_STATUS_CHANGE, data.as_bytes());
                 }
             }
             if host != self.channels[i].host_reported {
                 self.channels[i].host_reported = host;
                 if aen.is_set(AEN_CONTROL::HOST_DRIVER) {
-                    self.send_aen(i, AEN_HOST_DRIVER, &u32::from(host).to_be_bytes());
+                    self.send_aen(i, AEN_HOST_DRIVER, U32::new(u32::from(host)).as_bytes());
                 }
             }
         }
     }
 
     fn control(&mut self, pkt: &[u8]) {
-        let Some(c) = Command::parse(pkt) else {
+        let Some(req) = Request::parse(pkt) else {
             self.stats.rx_packets += 1;
             self.stats.dropped += 1;
             return;
         };
-        if CHANNEL_ID::PACKAGE.read(c.channel) != self.cfg.package {
+        let hdr = req.hdr;
+        if CHANNEL_ID::PACKAGE.read(hdr.channel) != self.cfg.package {
             return;
         }
         self.stats.rx_packets += 1;
-        if c.checksum_bad {
+        if req.checksum_bad {
             self.stats.checksum_errors += 1;
             self.stats.dropped += 1;
             return;
         }
-        let internal = CHANNEL_ID::CHANNEL.read(c.channel);
-        let is_package = CHANNEL_ID::CHANNEL::Package.matches_all(c.channel);
-        if !is_package && usize::from(internal) >= self.channels.len() {
-            self.stats.dropped += 1;
-            return;
-        }
+        let target = if CHANNEL_ID::CHANNEL::Package.matches_all(hdr.channel) {
+            Target::Package
+        } else {
+            let index = usize::from(CHANNEL_ID::CHANNEL.read(hdr.channel));
+            if index >= self.channels.len() {
+                self.stats.dropped += 1;
+                return;
+            }
+            Target::Channel(index)
+        };
         if let Some(last) = &self.last
-            && (last.iid, last.channel, last.typ) == (c.iid, c.channel, c.typ)
+            && (last.iid, last.channel, last.typ) == (hdr.iid, hdr.channel, hdr.typ)
         {
             let reply = last.frame.clone();
             self.stats.commands += 1;
             self.out.push_back(reply);
             return;
         }
-        let reply = self.dispatch(&c, is_package, usize::from(internal));
-        let Some((code, reason, data)) = reply else {
+        let Some(reply) = self.dispatch(hdr.typ, req.payload, target) else {
             self.stats.dropped += 1;
             return;
         };
         // 6.1.14.4: every valid command but Deselect Package selects the package.
-        if c.typ != cmd::DESELECT_PACKAGE {
+        if hdr.typ != cmd::DESELECT_PACKAGE {
             self.selected = true;
         }
         self.stats.commands += 1;
-        if code == CODE_UNSUPPORTED {
+        if matches!(reply, Reply::Unsupported(_)) {
             self.stats.unsupported += 1;
         }
-        let mut payload = Vec::with_capacity(4 + data.len());
-        payload.extend_from_slice(&code.to_be_bytes());
-        payload.extend_from_slice(&reason.to_be_bytes());
-        payload.extend_from_slice(&data);
-        let packet = packet(c.mc_id, c.iid, c.typ | 0x80, c.channel, &payload);
+        let packet = packet(
+            hdr.mc_id,
+            hdr.iid,
+            hdr.typ | 0x80,
+            hdr.channel,
+            &reply.encode(),
+        );
         let frame = ethernet(&packet);
-        self.last = if c.typ == cmd::CLEAR_INITIAL_STATE {
+        self.last = if hdr.typ == cmd::CLEAR_INITIAL_STATE {
             None
         } else {
             Some(CachedReply {
-                iid: c.iid,
-                channel: c.channel,
-                typ: c.typ,
+                iid: hdr.iid,
+                channel: hdr.channel,
+                typ: hdr.typ,
                 frame: frame.clone(),
             })
         };
         self.out.push_back(frame);
-        if c.typ == cmd::DESELECT_PACKAGE {
+        if hdr.typ == cmd::DESELECT_PACKAGE {
             self.selected = false;
         }
     }
 
     /// Runs a command; `None` when the channel ID does not fit the command and it is dropped.
-    fn dispatch(
-        &mut self,
-        c: &Command<'_>,
-        is_package: bool,
-        index: usize,
-    ) -> Option<(u16, u16, Vec<u8>)> {
-        let ok = |data: Vec<u8>| Some((CODE_COMPLETED, REASON_NONE, data));
-        let fail = |reason: u16| Some((CODE_FAILED, reason, Vec::new()));
-        if c.typ >= 0x80 {
-            return Some((CODE_UNSUPPORTED, REASON_UNKNOWN_COMMAND, Vec::new()));
+    fn dispatch(&mut self, typ: u8, payload: &[u8], target: Target) -> Option<Reply> {
+        if typ >= 0x80 {
+            return Some(Reply::Unsupported(None));
         }
-        match c.typ {
-            cmd::SELECT_PACKAGE
-            | cmd::DESELECT_PACKAGE
-            | cmd::SET_FLOW_CONTROL
-            | cmd::GET_PACKAGE_STATUS
-            | cmd::OEM => {
-                if !is_package {
-                    return None;
-                }
-                return Some(self.package_command(c));
+        let index = match target {
+            Target::Package => {
+                return Some(match PackageCommand::decode(typ, payload)? {
+                    Ok(c) => self.package_command(c),
+                    Err(BadLength) => Reply::Failed(REASON_INVALID_LENGTH),
+                });
             }
-            cmd::AEN_ENABLE if is_package => return Some(self.package_command(c)),
-            _ => {}
+            Target::Channel(index) => index,
+        };
+        let command = ChannelCommand::decode(typ, payload)?;
+        if self.channels[index].initial && typ != cmd::CLEAR_INITIAL_STATE {
+            return Some(Reply::Failed(REASON_INIT_REQUIRED));
         }
-        if is_package {
-            return None;
-        }
-        if self.channels[index].initial && c.typ != cmd::CLEAR_INITIAL_STATE {
-            return fail(REASON_INIT_REQUIRED);
-        }
-        if let Some(expected_len) = expected_channel_payload_len(c.typ)
-            && c.payload.len() != expected_len
-        {
-            return fail(REASON_INVALID_LENGTH);
-        }
-        match c.typ {
-            cmd::CLEAR_INITIAL_STATE => {
+        Some(match command {
+            Ok(c) => self.channel_command(index, c),
+            Err(Refusal::BadLength) => Reply::Failed(REASON_INVALID_LENGTH),
+            Err(Refusal::Unknown) => Reply::Unsupported(None),
+        })
+    }
+
+    fn channel_command(&mut self, index: usize, c: ChannelCommand<'_>) -> Reply {
+        let fail = Reply::Failed;
+        match c {
+            ChannelCommand::ClearInitialState => {
                 self.channels[index].initial = false;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::ENABLE_CHANNEL => {
+            ChannelCommand::Enable => {
                 let ch = &mut self.channels[index];
                 ch.enabled = true;
                 ch.link_reported = ch.link_up();
                 ch.host_reported = self.host_driver;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::DISABLE_CHANNEL => {
+            ChannelCommand::Disable => {
                 self.channels[index].enabled = false;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::RESET_CHANNEL => {
+            ChannelCommand::Reset => {
                 self.channels[index].enter_initial_state(&self.cfg);
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::ENABLE_NETWORK_TX | cmd::DISABLE_NETWORK_TX => {
-                self.channels[index].network_tx = c.typ == cmd::ENABLE_NETWORK_TX;
-                ok(Vec::new())
+            ChannelCommand::SetNetworkTx(on) => {
+                self.channels[index].network_tx = on;
+                Reply::done()
             }
-            cmd::AEN_ENABLE => {
-                let control = be32(c.payload, 4);
-                if !within(control, self.cfg.aen_caps) {
+            ChannelCommand::AenEnable(p) => {
+                if !within(p.control.get(), self.cfg.aen_caps) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 let ch = &mut self.channels[index];
-                ch.aen.set(control);
-                ch.aen_mc_id = c.payload[3];
-                ok(Vec::new())
+                ch.aen.set(p.control.get());
+                ch.aen_mc_id = p.mc_id;
+                Reply::done()
             }
-            cmd::SET_LINK => {
+            ChannelCommand::SetLink(p) => {
                 if self.host_driver {
                     return fail(REASON_SET_LINK_HOST_CONFLICT);
                 }
-                self.channels[index].link_settings = be32(c.payload, 0);
-                ok(Vec::new())
+                self.channels[index].link_settings = p.settings.get();
+                Reply::done()
             }
-            cmd::GET_LINK_STATUS => {
+            ChannelCommand::GetLinkStatus => {
                 let ch = &mut self.channels[index];
-                let [status, other] = ch.link_status(&self.cfg, self.host_driver);
+                let status = ch.link_status(&self.cfg, self.host_driver);
                 ch.link_reported = ch.link_up();
-                let mut data = status.to_be_bytes().to_vec();
-                data.extend_from_slice(&other.to_be_bytes());
-                data.extend_from_slice(&0u32.to_be_bytes());
-                ok(data)
+                Reply::with(&status)
             }
-            cmd::SET_VLAN_FILTER => {
-                let vid = TCI::VID.read(be16(c.payload, 2));
-                let index_1 = usize::from(c.payload[6]);
-                let enable = VLAN_FLAGS::ENABLE.is_set(c.payload[7]);
+            ChannelCommand::SetVlanFilter(p) => {
+                let vid = TCI::VID.read(p.tci.get());
+                let enable = VLAN_FLAGS::ENABLE.is_set(p.flags);
+                let number = usize::from(p.selector);
                 let ch = &mut self.channels[index];
-                if index_1 == 0 || index_1 > ch.vlans.len() {
+                if !(1..=ch.vlans.len()).contains(&number) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 if vid == 0 {
                     return fail(REASON_VLAN_TAG_INVALID);
                 }
-                ch.vlans[index_1 - 1] = enable.then_some(vid);
-                ok(Vec::new())
+                ch.vlans[number - 1] = enable.then_some(vid);
+                Reply::done()
             }
-            cmd::ENABLE_VLAN => {
-                let Some(mode) = VlanMode::from_wire(c.payload[3]) else {
+            ChannelCommand::EnableVlan(mode) => {
+                let Some(mode) = VlanMode::from_wire(mode) else {
                     return fail(REASON_INVALID_PARAMETER);
                 };
                 self.channels[index].vlan_mode = mode;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::DISABLE_VLAN => {
+            ChannelCommand::DisableVlan => {
                 self.channels[index].vlan_mode = VlanMode::Disabled;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::SET_MAC_ADDRESS => {
-                let &[m0, m1, m2, m3, m4, m5, number, flags] = c.payload else {
-                    return fail(REASON_INVALID_LENGTH);
-                };
-                let mac = [m0, m1, m2, m3, m4, m5];
-                let number = usize::from(number);
-                let kind = MAC_FLAGS::ADDRESS_TYPE.read_as_enum(flags);
+            ChannelCommand::SetMacAddress(p) => {
+                let number = usize::from(p.number);
+                let kind = MAC_FLAGS::ADDRESS_TYPE.read_as_enum(p.flags);
                 let ch = &mut self.channels[index];
                 let Some(kind) = kind.filter(|_| (1..=ch.macs.len()).contains(&number)) else {
                     return fail(REASON_INVALID_PARAMETER);
                 };
-                if !MAC_FLAGS::ENABLE.is_set(flags) {
+                if !MAC_FLAGS::ENABLE.is_set(p.flags) {
                     ch.macs[number - 1] = None;
-                    return ok(Vec::new());
+                    return Reply::done();
                 }
-                if mac == [0; 6] {
+                if p.mac == [0; 6] {
                     return fail(REASON_MAC_ZERO);
                 }
                 let (unicast, multicast) = self.cfg.filter_kinds(number - 1);
                 let fits = match kind {
-                    MAC_FLAGS::ADDRESS_TYPE::Value::Unicast => unicast && !is_group(&mac),
-                    MAC_FLAGS::ADDRESS_TYPE::Value::Multicast => multicast && is_group(&mac),
+                    MAC_FLAGS::ADDRESS_TYPE::Value::Unicast => unicast && !is_group(&p.mac),
+                    MAC_FLAGS::ADDRESS_TYPE::Value::Multicast => multicast && is_group(&p.mac),
                 };
                 if !fits {
                     return fail(REASON_INVALID_PARAMETER);
                 }
-                ch.macs[number - 1] = Some(mac);
-                ok(Vec::new())
+                ch.macs[number - 1] = Some(p.mac);
+                Reply::done()
             }
-            cmd::ENABLE_BROADCAST_FILTER => {
-                let mask = be32(c.payload, 0);
+            ChannelCommand::EnableBroadcastFilter(mask) => {
                 if !within(mask, self.cfg.broadcast_caps) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 self.channels[index].broadcast = Some(BroadcastFilter::new(mask));
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::DISABLE_BROADCAST_FILTER => {
+            ChannelCommand::DisableBroadcastFilter => {
                 self.channels[index].broadcast = None;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::ENABLE_MULTICAST_FILTER => {
-                let mask = be32(c.payload, 0);
+            ChannelCommand::EnableMulticastFilter(mask) => {
                 if !within(mask, self.cfg.multicast_caps) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 self.channels[index].multicast = Some(MulticastFilter::new(mask));
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::DISABLE_MULTICAST_FILTER => {
+            ChannelCommand::DisableMulticastFilter => {
                 self.channels[index].multicast = None;
-                ok(Vec::new())
+                Reply::done()
             }
-            cmd::GET_VERSION_ID => ok(self.version_data()),
-            cmd::GET_CAPABILITIES => ok(self.capabilities_data()),
-            cmd::GET_PARAMETERS => ok(self.parameters_data(index)),
-            cmd::GET_NCSI_STATISTICS => {
+            ChannelCommand::GetVersionId => Reply::with(&self.version_id()),
+            ChannelCommand::GetCapabilities => Reply::with(&self.capabilities()),
+            ChannelCommand::GetParameters => Reply::Completed(self.parameters(index)),
+            ChannelCommand::GetNcsiStatistics => {
                 let s = self.stats;
-                let mut data = Vec::new();
-                for v in [
-                    s.commands,
-                    s.dropped,
-                    s.unsupported,
-                    s.checksum_errors,
-                    s.rx_packets,
-                    s.tx_packets,
-                    s.aens,
-                ] {
-                    data.extend_from_slice(&v.to_be_bytes());
-                }
-                ok(data)
+                Reply::with(&NcsiStatistics {
+                    commands: U32::new(s.commands),
+                    dropped: U32::new(s.dropped),
+                    type_errors: U32::new(s.unsupported),
+                    checksum_errors: U32::new(s.checksum_errors),
+                    rx_packets: U32::new(s.rx_packets),
+                    tx_packets: U32::new(s.tx_packets),
+                    aens: U32::new(s.aens),
+                })
             }
-            cmd::GET_PASSTHROUGH_STATISTICS => {
+            ChannelCommand::GetPassthroughStatistics => {
                 let s = self.channels[index].stats;
-                let mut data = s.tx_received.to_be_bytes().to_vec();
-                for v in [
-                    s.tx_dropped,
-                    s.tx_state_errors,
-                    s.tx_undersized,
-                    0,
-                    s.rx_received,
-                    s.rx_dropped,
-                    s.rx_state_errors,
-                    0,
-                    0,
-                ] {
-                    data.extend_from_slice(&v.to_be_bytes());
-                }
-                ok(data)
+                Reply::with(&PassthroughStatistics {
+                    tx_received: U64::new(s.tx_received),
+                    tx_dropped: U32::new(s.tx_dropped),
+                    tx_state_errors: U32::new(s.tx_state_errors),
+                    tx_undersized: U32::new(s.tx_undersized),
+                    tx_oversized: U32::new(0),
+                    rx_received: U32::new(s.rx_received),
+                    rx_dropped: U32::new(s.rx_dropped),
+                    rx_state_errors: U32::new(s.rx_state_errors),
+                    rx_undersized: U32::new(0),
+                    rx_oversized: U32::new(0),
+                })
             }
-            _ => Some((CODE_UNSUPPORTED, REASON_UNKNOWN_COMMAND, Vec::new())),
         }
     }
 
-    fn package_command(&mut self, c: &Command<'_>) -> (u16, u16, Vec<u8>) {
-        let done = (CODE_COMPLETED, REASON_NONE, Vec::new());
-        let bad_length = (CODE_FAILED, REASON_INVALID_LENGTH, Vec::new());
-        match c.typ {
-            cmd::SELECT_PACKAGE if c.payload.len() == 4 => done,
-            cmd::DESELECT_PACKAGE if c.payload.is_empty() => done,
-            cmd::SET_FLOW_CONTROL if c.payload.len() == 4 => {
-                if c.payload[3] > 3 {
-                    return (CODE_FAILED, REASON_INVALID_PARAMETER, Vec::new());
+    fn package_command(&mut self, c: PackageCommand<'_>) -> Reply {
+        match c {
+            PackageCommand::Select | PackageCommand::Deselect => Reply::done(),
+            PackageCommand::SetFlowControl(mode) => {
+                if mode > 3 {
+                    return Reply::Failed(REASON_INVALID_PARAMETER);
                 }
                 for ch in &mut self.channels {
-                    ch.flow_control = c.payload[3];
+                    ch.flow_control = mode;
                 }
-                done
+                Reply::done()
             }
-            cmd::GET_PACKAGE_STATUS if c.payload.is_empty() => {
-                (CODE_COMPLETED, REASON_NONE, 0u32.to_be_bytes().to_vec())
-            }
-            cmd::AEN_ENABLE if c.payload.len() == 8 => {
-                let control = be32(c.payload, 4);
-                if !within(control, self.cfg.aen_caps) {
-                    return (CODE_FAILED, REASON_INVALID_PARAMETER, Vec::new());
+            PackageCommand::GetStatus => Reply::with(&U32::new(0)),
+            PackageCommand::AenEnable(p) => {
+                if !within(p.control.get(), self.cfg.aen_caps) {
+                    return Reply::Failed(REASON_INVALID_PARAMETER);
                 }
-                done
+                Reply::done()
             }
-            cmd::OEM if c.payload.len() >= 4 => {
-                // 8.4.119: an unknown enterprise number is "unknown command type".
-                let mut data = Vec::new();
-                data.extend_from_slice(&c.payload[0..4]);
-                (CODE_UNSUPPORTED, REASON_UNKNOWN_COMMAND, data)
-            }
-            cmd::OEM => (CODE_UNSUPPORTED, REASON_UNKNOWN_COMMAND, Vec::new()),
-            _ => bad_length,
+            // 8.4.119: an unknown enterprise number is "unknown command type".
+            PackageCommand::Oem(id) => Reply::Unsupported(id.copied()),
         }
     }
 
-    fn version_data(&self) -> Vec<u8> {
-        let mut data = vec![0xf1, 0xf2, 0xf0, 0x00, 0, 0, 0, 0];
-        let mut name = [0u8; 12];
-        let bytes = self.cfg.firmware_name.as_bytes();
-        let n = bytes.len().min(name.len());
-        name[..n].copy_from_slice(&bytes[..n]);
-        data.extend_from_slice(&name);
-        data.extend_from_slice(&self.cfg.firmware_version.to_be_bytes());
-        for id in [
-            self.cfg.pci_ids[1],
-            self.cfg.pci_ids[0],
-            self.cfg.pci_ids[3],
-            self.cfg.pci_ids[2],
-        ] {
-            data.extend_from_slice(&id.to_be_bytes());
-        }
-        data.extend_from_slice(&self.cfg.manufacturer_id.to_be_bytes());
-        data
-    }
-
-    fn capabilities_data(&self) -> Vec<u8> {
+    fn version_id(&self) -> VersionId {
         let c = &self.cfg;
-        let flags =
-            (CAPABILITIES::HOST_DRIVER_STATUS::SET + CAPABILITIES::ALL_MULTICAST::SET).value;
-        let mut data = Vec::new();
-        for v in [
-            flags,
-            c.broadcast_caps.get(),
-            c.multicast_caps.get(),
-            0x4000,
-            c.aen_caps.get(),
-        ] {
-            data.extend_from_slice(&v.to_be_bytes());
+        let mut firmware_name = [0u8; 12];
+        let bytes = c.firmware_name.as_bytes();
+        let n = bytes.len().min(firmware_name.len());
+        firmware_name[..n].copy_from_slice(&bytes[..n]);
+        let [vendor, device, subsystem_vendor, subsystem] = c.pci_ids;
+        VersionId {
+            // NC-SI 1.2.0 in BCD; 0xf in the high nibble marks a single digit (8.4.44.1).
+            version: [0xf1, 0xf2, 0xf0, 0x00],
+            _reserved: [0; 3],
+            alpha2: 0,
+            firmware_name,
+            firmware_version: U32::new(c.firmware_version),
+            device: U16::new(device),
+            vendor: U16::new(vendor),
+            subsystem: U16::new(subsystem),
+            subsystem_vendor: U16::new(subsystem_vendor),
+            manufacturer: U32::new(c.manufacturer_id),
         }
-        data.extend_from_slice(&[
-            c.vlan_filters,
-            c.mixed_filters,
-            c.multicast_filters,
-            c.unicast_filters,
-            0,
-            0,
-            0x07,
-            self.channels.len() as u8,
-        ]);
-        data
     }
 
-    fn parameters_data(&self, index: usize) -> Vec<u8> {
+    fn capabilities(&self) -> Capabilities {
+        let c = &self.cfg;
+        let flags = CAPABILITIES::HOST_DRIVER_STATUS::SET + CAPABILITIES::ALL_MULTICAST::SET;
+        let vlan_modes = VLAN_MODES::VLAN_ONLY::SET
+            + VLAN_MODES::VLAN_AND_NON_VLAN::SET
+            + VLAN_MODES::ANY_VLAN_AND_NON_VLAN::SET;
+        Capabilities {
+            flags: U32::new(flags.value),
+            broadcast: U32::new(c.broadcast_caps.get()),
+            multicast: U32::new(c.multicast_caps.get()),
+            // 16 KiB of receive buffering (8.4.46.4).
+            buffering: U32::new(0x4000),
+            aen: U32::new(c.aen_caps.get()),
+            vlan_filters: c.vlan_filters,
+            mixed_filters: c.mixed_filters,
+            multicast_filters: c.multicast_filters,
+            unicast_filters: c.unicast_filters,
+            _reserved: [0; 2],
+            vlan_modes: vlan_modes.value,
+            channels: self.channels.len() as u8,
+        }
+    }
+
+    /// Get Parameters data: [`Parameters`], then the MAC addresses and VLAN tags (Table 93).
+    fn parameters(&self, index: usize) -> Vec<u8> {
         let ch = &self.channels[index];
-        let mut mac_flags = 0u8;
-        for (i, m) in ch.macs.iter().enumerate() {
-            if m.is_some() {
-                mac_flags |= 1 << i;
-            }
-        }
-        let mut vlan_flags = 0u16;
-        for (i, v) in ch.vlans.iter().enumerate() {
-            if v.is_some() {
-                vlan_flags |= 1 << i;
-            }
-        }
-        let config = (CONFIGURATION::BROADCAST_FILTER.val(u32::from(ch.broadcast.is_some()))
+        let enabled = |i: usize, on: bool| u16::from(on) << i;
+        let mac_flags = ch
+            .macs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| enabled(i, m.is_some()));
+        let vlan_flags = ch
+            .vlans
+            .iter()
+            .enumerate()
+            .map(|(i, v)| enabled(i, v.is_some()));
+        let config = CONFIGURATION::BROADCAST_FILTER.val(u32::from(ch.broadcast.is_some()))
             + CONFIGURATION::CHANNEL_ENABLED.val(u32::from(ch.enabled))
             + CONFIGURATION::NETWORK_TX.val(u32::from(ch.network_tx))
-            + CONFIGURATION::MULTICAST_FILTER.val(u32::from(ch.multicast.is_some())))
-        .value;
-        let mut data = vec![
-            ch.macs.len() as u8,
-            0,
-            0,
-            mac_flags,
-            ch.vlans.len() as u8,
-            0,
-        ];
-        data.extend_from_slice(&vlan_flags.to_be_bytes());
-        data.extend_from_slice(&ch.link_settings.to_be_bytes());
-        let broadcast = ch.broadcast.map_or(0, |f| f.get());
-        data.extend_from_slice(&broadcast.to_be_bytes());
-        data.extend_from_slice(&config.to_be_bytes());
-        data.extend_from_slice(&[ch.vlan_mode as u8, ch.flow_control, 0, 0]);
-        data.extend_from_slice(&ch.aen.get().to_be_bytes());
+            + CONFIGURATION::MULTICAST_FILTER.val(u32::from(ch.multicast.is_some()));
+        let params = Parameters {
+            mac_count: ch.macs.len() as u8,
+            _reserved: [0; 2],
+            mac_flags: mac_flags.fold(0, |a, b| a | b) as u8,
+            vlan_count: ch.vlans.len() as u8,
+            _reserved2: 0,
+            vlan_flags: U16::new(vlan_flags.fold(0, |a, b| a | b)),
+            link_settings: U32::new(ch.link_settings),
+            broadcast: U32::new(ch.broadcast.map_or(0, |f| f.get())),
+            config: U32::new(config.value),
+            vlan_mode: ch.vlan_mode as u8,
+            flow_control: ch.flow_control,
+            _reserved3: [0; 2],
+            aen: U32::new(ch.aen.get()),
+        };
+        let mut data = params.as_bytes().to_vec();
         for m in &ch.macs {
             data.extend_from_slice(&m.unwrap_or([0; 6]));
         }
         for v in &ch.vlans {
-            data.extend_from_slice(&v.unwrap_or(0).to_be_bytes());
+            data.extend_from_slice(U16::new(v.unwrap_or(0)).as_bytes());
         }
         data
     }
@@ -1123,49 +1429,20 @@ impl WireBackend for NcsiNic {
     }
 }
 
-/// A parsed control packet command.
-struct Command<'a> {
-    mc_id: u8,
-    iid: u8,
-    typ: u8,
-    channel: u8,
-    payload: &'a [u8],
-    checksum_bad: bool,
-}
-
-impl<'a> Command<'a> {
-    fn parse(pkt: &'a [u8]) -> Option<Self> {
-        if pkt.len() < HEADER + CHECKSUM || pkt[1] != HEADER_REVISION {
-            return None;
-        }
-        let len = usize::from(FLAGS_LENGTH::LENGTH.read(be16(pkt, 6)));
-        let padded = len.next_multiple_of(4);
-        if pkt.len() < HEADER + padded + CHECKSUM {
-            return None;
-        }
-        let want = be32(pkt, HEADER + padded);
-        let checksum_bad = want != 0 && checksum(&pkt[..HEADER + padded]) != want;
-        Some(Self {
-            mc_id: pkt[0],
-            iid: pkt[3],
-            typ: pkt[4],
-            channel: pkt[5],
-            payload: &pkt[HEADER..HEADER + len],
-            checksum_bad,
-        })
-    }
-}
-
 /// Builds a control packet with header, payload, padding and checksum (8.2).
 fn packet(mc_id: u8, iid: u8, typ: u8, channel: u8, payload: &[u8]) -> Vec<u8> {
-    let mut p = vec![0u8; HEADER];
-    p[0] = mc_id;
-    p[1] = HEADER_REVISION;
-    p[3] = iid;
-    p[4] = typ;
-    p[5] = channel;
-    p[6..8].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-    p.extend_from_slice(payload);
+    let flags_length = FLAGS_LENGTH::LENGTH.val(payload.len() as u16);
+    let hdr = ControlHdr {
+        mc_id,
+        revision: HEADER_REVISION,
+        _reserved: 0,
+        iid,
+        typ,
+        channel,
+        flags_length: U16::new(flags_length.value),
+        _reserved2: [0; 8],
+    };
+    let mut p = [hdr.as_bytes(), payload].concat();
     p.resize(HEADER + payload.len().next_multiple_of(4), 0);
     let sum = checksum(&p);
     p.extend_from_slice(&sum.to_be_bytes());
@@ -1174,11 +1451,7 @@ fn packet(mc_id: u8, iid: u8, typ: u8, channel: u8, payload: &[u8]) -> Vec<u8> {
 
 /// The checksum compensation of 8.2.2.3: the two's complement of the sum of 16-bit words.
 fn checksum(data: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    for w in data.chunks(2) {
-        sum = sum.wrapping_add(u32::from(w[0]) << 8 | u32::from(*w.get(1).unwrap_or(&0)));
-    }
-    sum.wrapping_neg()
+    ones_sum(data, 0).wrapping_neg()
 }
 
 fn ethernet(packet: &[u8]) -> Vec<u8> {
@@ -1195,14 +1468,6 @@ fn ethernet(packet: &[u8]) -> Vec<u8> {
 /// Whether a MAC address is a group (multicast or broadcast) address.
 fn is_group(mac: &[u8; 6]) -> bool {
     mac[0] & 1 != 0
-}
-
-fn be16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
-}
-
-fn be32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
 /// The UDP destination port of an IPv4 or IPv6 packet, if it is UDP.
@@ -1301,6 +1566,14 @@ mod tests {
     use crate::wire::QueueWire;
 
     const ETH_HEADER: usize = size_of::<EthHdr>();
+
+    fn be16(b: &[u8], off: usize) -> u16 {
+        u16::from_be_bytes([b[off], b[off + 1]])
+    }
+
+    fn be32(b: &[u8], off: usize) -> u32 {
+        u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
 
     const MC_MAC: [u8; 6] = [0xd8, 0x5e, 0xd3, 0x12, 0x3f, 0x14];
 
