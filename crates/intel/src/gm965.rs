@@ -6,7 +6,23 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
-use crate::ich::{ESMRAMC, HOST_BRIDGE, IchGeneration, IchSouthbridge, PEG, SMRAMC, within};
+use tock_registers::register_bitfields;
+
+use crate::ich::{
+    ESMRAMC, HOST_BRIDGE, IchGeneration, IchSouthbridge, MIB, MIB_U64, PEG, SMRAMC,
+    decode_pciexbar, within,
+};
+
+register_bitfields![u16,
+    /// GM965 TOLUD (0xb0): top of low usable DRAM in 1 MiB units (bits 15:4).
+    pub GM965_TOLUD [
+        LIMIT OFFSET(4) NUMBITS(12) []
+    ]
+];
+
+/// GM965 direct-boot RAM cap keeping TOLUD below 4 GiB.
+const DIRECT_RAM_MAX_MIB: u16 = 4095;
+const GM965_PCIEXBAR_ADDR_MASK: u64 = 0x000f_ffff_f000_0000;
 
 /// GM965 rank boundary registers count in 32 MiB units.
 const RANK_BOUNDARY_UNIT: u64 = 32 << 20;
@@ -53,7 +69,7 @@ pub struct HostBridge {
     pub specific_a4: Latch<0x0c>,
     /// Top of Low Usable DRAM (`0xb0`, bits 15:4 = address bits 31:20, i.e. 1 MiB units).
     #[reg(0xb0, mask = 0xfff0, reset = 0x0800)]
-    pub tolud: Reg<u16>,
+    pub tolud: Reg<u16, GM965_TOLUD::Register>,
     #[block(0xb2, len = 0x4e)]
     pub specific_b2: Latch<0x4e>,
 }
@@ -70,7 +86,7 @@ impl HostBridge {
     }
 
     fn tolud_bytes(&self) -> u64 {
-        u64::from(self.tolud.get() & 0xfff0) << 16
+        u64::from(self.tolud.read(GM965_TOLUD::LIMIT)) * MIB_U64
     }
 
     fn tseg_size(&self) -> u64 {
@@ -240,13 +256,14 @@ impl Gm965Ich8 {
     /// Pre-programs DRAM rank boundaries, TOLUD, and PAM0..6 for direct kernel
     /// boot without running firmware raminit.
     pub fn enable_direct_ram(&mut self, ram_mb: u16) {
-        let ranks = u64::from(ram_mb / 32).max(1);
-        self.mchbar.c0drb[0].set(ranks as u16);
-        self.host.tolud.set(ram_mb << 4);
+        let clamped_mb = ram_mb.min(DIRECT_RAM_MAX_MIB);
+        let ranks = (clamped_mb / 32).max(1);
+        self.mchbar.c0drb[0].set(ranks);
+        self.host.tolud.write(GM965_TOLUD::LIMIT.val(clamped_mb));
         for p in &mut self.host.pam {
             p.set(0x33);
         }
-        self.ich.ram.grow(usize::from(ram_mb) << 20);
+        self.ich.ram.grow(usize::from(clamped_mb) * MIB);
     }
 
     fn configure_gm965(&mut self) {
@@ -390,6 +407,9 @@ impl Chipset for Gm965Ich8 {
     fn warm_reset(&mut self) {
         self.host.reset();
         self.mchbar.reset();
+        self.epbar.reset();
+        self.dmibar.reset();
+        self.peg_ext.reset();
         self.ich.warm_reset();
         self.configure_gm965();
     }
@@ -421,18 +441,10 @@ impl Chipset for Gm965Ich8 {
             return Some(Hit::new(&mut self.dmibar, offset, "dmibar"));
         }
 
-        let pciexbar = self.host.pciexbar.get();
-        let size = 0x1000_0000u64 >> (pciexbar >> 1 & 3);
-        let base = pciexbar & !(size - 1) & 0x000f_ffff_f000_0000;
-        if enabled(pciexbar)
-            && let Some(offset) = within(addr, base, size)
+        if let Some((bdf, register)) =
+            decode_pciexbar(addr, self.host.pciexbar.get(), GM965_PCIEXBAR_ADDR_MASK)
         {
-            let bdf = Bdf::new(
-                (offset >> 20) as u8,
-                (offset >> 15 & 0x1f) as u8,
-                (offset >> 12 & 7) as u8,
-            );
-            return Some(self.config(bdf, offset & 0xfff));
+            return Some(self.config(bdf, register));
         }
 
         self.ich.decode_mmio(addr)

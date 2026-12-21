@@ -265,7 +265,7 @@ impl AuxDevice {
                 self.sliced_nibbles = 0;
                 vec![0xfa]
             }
-            _ => vec![0xfa],
+            _ => vec![0xfe],
         }
     }
 

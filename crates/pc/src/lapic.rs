@@ -37,6 +37,8 @@ register_bitfields![u32,
 const MASKED: u32 = 1 << 16;
 /// LVT timer mode bits 18:17: periodic is 01b.
 const TIMER_PERIODIC: u32 = 1 << 17;
+/// Writable bits in the low 32-bit interrupt command register.
+const ICR_WRITABLE_MASK: u32 = 0x000c_cfff;
 
 /// The timer's input clock. AMD's PPR (57019 §2.1.9) has it at 2×CLKIN
 /// without saying what CLKIN is; 100 MHz is an assumption.
@@ -44,6 +46,7 @@ pub const TIMER_HZ: u64 = 100_000_000;
 
 /// The 4 KiB register page at the address in IA32_APIC_BASE.
 #[derive(Device, Default)]
+#[device(reset = Self::reset_state)]
 pub struct LocalApic {
     #[reg(0x20, mask = 0xff00_0000)]
     pub id: Reg<u32>,
@@ -64,7 +67,7 @@ pub struct LocalApic {
     #[reg(0xf0, mask = 0x3ff, reset = 0xff)]
     pub spurious_vector: Reg<u32>,
     /// Writing the low half sends the interprocessor interrupt.
-    #[reg(0x300, mask = 0x000c_cfff, write = Self::command_written)]
+    #[reg(0x300, mask = ICR_WRITABLE_MASK, write = Self::command_written)]
     pub interrupt_command: Reg<u32, ICR::Register>,
     #[reg(0x310, mask = 0xff00_0000)]
     pub interrupt_destination: Reg<u32>,
@@ -215,11 +218,23 @@ impl LocalApic {
 
     /// Writes the 64-bit x2APIC ICR (MSR `0x830`) with a full 32-bit destination.
     pub fn write_x2apic_icr(&mut self, value: u64) {
-        let dest = (value >> 32) as u32;
+        let [l0, l1, l2, l3, h0, h1, h2, h3] = value.to_le_bytes();
+        let dest = u32::from_le_bytes([h0, h1, h2, h3]);
         self.pending_destination = dest;
-        self.interrupt_destination.set((dest & 0xff) << 24);
-        self.interrupt_command.set(value as u32);
-        self.command = Some(self.interrupt_command.get());
+        self.interrupt_destination
+            .set(u32::from_le_bytes([0, 0, 0, h0]));
+        let masked = u32::from_le_bytes([l0, l1, l2, l3]) & ICR_WRITABLE_MASK;
+        self.interrupt_command.set(masked);
+        self.command = Some(masked);
+    }
+
+    fn reset_state(&mut self) {
+        self.timer_start = None;
+        self.command = None;
+        self.irr = [0; 8];
+        self.isr = [0; 8];
+        self.pending_eoi = None;
+        self.pending_destination = 0;
     }
 
     /// Nanoseconds per count with divide configuration `bits`.

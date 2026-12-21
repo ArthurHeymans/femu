@@ -1,19 +1,21 @@
 //! TCG2 crypto-agile event log replay verifier and ACPI `TPM2` log-area parser.
-//!
-//! For building ACPI tables (`RSDP`, `XSDT`, `FADT`, `DSDT`, `TPM2`), use
-//! [`crate::acpi::builder::AcpiTables`] and [`crate::acpi::aml`].
 
 use super::engine::{PCR_COUNT, TPM_ALG_SHA1, TPM_ALG_SHA256, sha1, sha256};
 
 /// Reads `(lasa, laml)` from an ACPI `TPM2` table in RAM and verifies its checksum.
 pub fn parse_tpm2_log_area(ram: &[u8], tpm2_addr: u64) -> Option<(u64, u32)> {
     let base = usize::try_from(tpm2_addr).ok()?;
-    let slice = ram.get(base..base + 76)?;
+    let hdr_end = base.checked_add(76)?;
+    let slice = ram.get(base..hdr_end)?;
     if &slice[0..4] != b"TPM2" {
         return None;
     }
     let len = u32::from_le_bytes(slice[4..8].try_into().ok()?) as usize;
-    let full = ram.get(base..base + len)?;
+    if len < 76 {
+        return None;
+    }
+    let table_end = base.checked_add(len)?;
+    let full = ram.get(base..table_end)?;
     if full.iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
         return None;
     }
@@ -48,13 +50,14 @@ pub fn replay_tcg2_event_log(log: &[u8]) -> Result<ReplayedEventLog, String> {
         return Err("invalid SpecID signature".into());
     }
     let alg_count = u32::from_le_bytes(spec_data[24..28].try_into().unwrap()) as usize;
+    let alg_bytes = alg_count
+        .checked_mul(4)
+        .and_then(|n| 28usize.checked_add(n))
+        .filter(|&end| end <= spec_data.len())
+        .ok_or("SpecID algorithm list truncated")?;
     let mut algorithms = Vec::with_capacity(alg_count);
-    for i in 0..alg_count {
-        let off = 28 + i * 4;
-        if off + 4 > spec_data.len() {
-            return Err("SpecID algorithm list truncated".into());
-        }
-        algorithms.push(u16::from_le_bytes([spec_data[off], spec_data[off + 1]]));
+    for chunk in spec_data[28..alg_bytes].as_chunks::<4>().0 {
+        algorithms.push(u16::from_le_bytes([chunk[0], chunk[1]]));
     }
 
     let mut pcr_sha256 = [[0u8; 32]; PCR_COUNT];

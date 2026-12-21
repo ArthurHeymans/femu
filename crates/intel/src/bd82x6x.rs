@@ -1,15 +1,64 @@
 //! Intel 6-series PCH (Cougar Point, BD82x6x) devices that the ICH model
-//! does not have: the Management Engine interface and the HPET.
+//! does not have: the Management Engine interface.
 //!
 //! The rest of the PCH (LPC, RCBA, SPI, SMBus, power management, legacy PC
 //! devices) is [`IchSouthbridge`](crate::ich::IchSouthbridge) with
-//! [`IchGeneration::Pch6`](crate::ich::IchGeneration::Pch6).
+//! [`IchGeneration::Pch6`](crate::ich::IchGeneration::Pch6). The HPET wraps
+//! [`femu_pc::hpet::Hpet`] with Intel PCH defaults.
 
 use std::collections::VecDeque;
 
-use femu_bus::{Clock, Device, Latch, Reg};
+use femu_bus::{Clock, Device, Latch, Reg, Width};
 use femu_pci::{Bdf, Header, Identity};
 use tock_registers::register_bitfields;
+
+/// Intel HPET wrapper around [`femu_pc::hpet::Hpet`] preserving the Intel PCH
+/// defaults (`0x8086`, 8 timers) on [`Hpet::new`].
+#[derive(Debug)]
+pub struct Hpet(femu_pc::hpet::Hpet);
+
+impl Hpet {
+    pub const BASE: u64 = femu_pc::hpet::Hpet::BASE;
+    pub const LEN: u64 = femu_pc::hpet::Hpet::LEN;
+
+    /// Intel 6-series PCH HPET (8 timers, vendor `0x8086`).
+    pub fn new(clock: Clock) -> Self {
+        Self::intel_pch(clock)
+    }
+
+    /// Intel ICH7 HPET (3 timers, vendor `0x8086`).
+    pub fn ich7(clock: Clock) -> Self {
+        Self(femu_pc::hpet::Hpet::ich7(clock))
+    }
+
+    /// Intel 6-series PCH HPET (8 timers, vendor `0x8086`).
+    pub fn intel_pch(clock: Clock) -> Self {
+        Self(femu_pc::hpet::Hpet::intel_pch(clock))
+    }
+
+    /// Legacy replacement poll for Intel ICH/PCH: `None` selects the PIT.
+    pub fn legacy_irq0(&mut self) -> Option<bool> {
+        self.0.legacy_irq0()
+    }
+}
+
+impl Device for Hpet {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.0.read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.0.write(offset, width, value);
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        self.0.name(offset)
+    }
+}
 
 /// Management Engine Interface #1 (HECI), device 22 function 0.
 pub const MEI: Bdf = Bdf::new(0, 0x16, 0);
@@ -333,184 +382,6 @@ impl MeiMmio {
     }
 }
 
-/// High Precision Event Timer at 0xFED0_0000 (enabled by RCBA HPTC).
-///
-/// The main counter runs at 14.31818 MHz from the machine clock while
-/// enabled. Timer 0 supports legacy IRQ0 replacement in 32-bit mode.
-/// Other comparators retain programmed values without generating interrupts.
-#[derive(Device)]
-#[device(reset = Self::reset_state)]
-pub struct Hpet {
-    /// General capabilities: 69.841279 ns period, 64-bit, legacy
-    /// replacement capable, Intel vendor ID.
-    #[reg(0x00, ro, reset = 0x0429_b17f_8086_a701)]
-    pub capabilities: Reg<u64>,
-    #[block(0x08, len = 0x08)]
-    pub reserved: Latch<0x08>,
-    /// General configuration: bit 0 enables the main counter.
-    #[reg(0x10, mask = 0x3, write = Self::configuration_written)]
-    pub configuration: Reg<u64>,
-    #[block(0x18, len = 0x08)]
-    pub reserved_18: Latch<0x08>,
-    #[reg(0x20, w1c = 0xff)]
-    pub interrupt_status: Reg<u64>,
-    #[block(0x28, len = 0xc8)]
-    pub reserved_28: Latch<0xc8>,
-    #[reg(0xf0, read = Self::read_counter, write = Self::counter_written)]
-    pub counter: Reg<u64>,
-    #[block(0xf8, len = 8)]
-    reserved_f8: Latch<8>,
-    #[reg(0x100, reset = 0x10, mask = 0x3f4e)]
-    timer0: Reg<u32>,
-    #[reg(0x108, reset = 0xffff_ffff, write = Self::timer0_written)]
-    comparator: Reg<u32>,
-    #[block(0x110, len = 0x2f0)]
-    pub timers: Latch<0x2f0>,
-    deadline: Option<u64>,
-    period: u32,
-
-    timer_count: u8,
-    clock: Clock,
-    /// Counter value at `since`, the clock time it was last started or set.
-    base: u64,
-    since: u64,
-}
-
-impl Hpet {
-    pub const BASE: u64 = 0xfed0_0000;
-    pub const LEN: u64 = 0x400;
-    /// Counter ticks per second.
-    const HZ: u128 = 14_318_180;
-
-    pub fn new(clock: Clock) -> Self {
-        Self::with_timers(clock, 8)
-    }
-
-    pub(crate) fn ich7(clock: Clock) -> Self {
-        Self::with_timers(clock, 3)
-    }
-
-    fn with_timers(clock: Clock, timer_count: u8) -> Self {
-        let mut hpet = Self {
-            timer_count,
-            capabilities: Reg::default(),
-            reserved: Latch::default(),
-            configuration: Reg::default(),
-            reserved_18: Latch::default(),
-            interrupt_status: Reg::default(),
-            reserved_28: Latch::default(),
-            counter: Reg::default(),
-            reserved_f8: Latch::default(),
-            timer0: Reg::default(),
-            comparator: Reg::default(),
-            deadline: None,
-            period: 0,
-            timers: Latch::default(),
-            clock,
-            base: 0,
-            since: 0,
-        };
-        hpet.reset();
-        hpet
-    }
-
-    fn enabled(&self) -> bool {
-        self.configuration.get() & 1 != 0
-    }
-
-    fn reset_state(&mut self) {
-        let count = u64::from(self.timer_count - 1);
-        let caps = self.capabilities.get() & !0x1f00;
-        self.capabilities.set(caps | count << 8);
-        self.base = 0;
-        self.since = 0;
-        self.deadline = None;
-        self.period = 0;
-    }
-
-    fn timer0_written(&mut self, _old: u32) {
-        let cfg = self.timer0.get();
-        let value = self.comparator.get();
-        // In periodic mode SETVAL loads the initial absolute expiry. A
-        // subsequent write changes the reload interval, not that expiry.
-        if cfg & 8 == 0 || cfg & 0x40 != 0 {
-            let now = self.now();
-            self.deadline = Some(now.wrapping_add(u64::from(value.wrapping_sub(now as u32))));
-            self.timer0.set(cfg & !0x40);
-        }
-        self.period = if cfg & 8 != 0 { value } else { 0 };
-        if let Some(deadline) = self.deadline {
-            self.comparator.set(deadline as u32);
-        }
-    }
-
-    /// None selects the PIT. In legacy mode the comparator replaces the
-    /// PIT even while its own interrupt output is masked.
-    pub(crate) fn legacy_irq0(&mut self) -> Option<bool> {
-        if self.configuration.get() & 2 == 0 {
-            return None;
-        }
-        let now = self.now();
-        if self.enabled()
-            && let Some(at) = self.deadline
-            && now >= at
-        {
-            let period = u64::from(self.period);
-            self.deadline = if period == 0 {
-                None
-            } else {
-                let next = now.wrapping_add(period - (now - at) % period);
-                self.comparator.set(next as u32);
-                Some(next)
-            };
-            return Some(self.timer0.get() & 4 != 0);
-        }
-        Some(false)
-    }
-
-    fn now(&self) -> u64 {
-        if !self.enabled() {
-            return self.base;
-        }
-        let elapsed = u128::from(self.clock.now().saturating_sub(self.since));
-        self.base
-            .wrapping_add((elapsed * Self::HZ / 1_000_000_000) as u64)
-    }
-
-    fn read_counter(&mut self) -> u64 {
-        self.now()
-    }
-
-    fn counter_written(&mut self, _old: u64) {
-        self.base = self.counter.get();
-        self.since = self.clock.now();
-    }
-
-    fn configuration_written(&mut self, old: u64) {
-        let was_enabled = old & 1 != 0;
-        if was_enabled != self.enabled() {
-            // Freeze or restart the counter where it is.
-            let now = if was_enabled {
-                let elapsed = u128::from(self.clock.now().saturating_sub(self.since));
-                self.base
-                    .wrapping_add((elapsed * Self::HZ / 1_000_000_000) as u64)
-            } else {
-                self.base
-            };
-            self.base = now;
-            self.since = self.clock.now();
-        }
-    }
-}
-
-impl std::fmt::Debug for Hpet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Hpet")
-            .field("counter", &self.now())
-            .finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,42 +441,5 @@ mod tests {
         assert_eq!((eop_hdr >> 16) & 0x1ff, 8);
         assert_eq!(mmio.read(0x08, Width::B4) as u32, 0x0000_8cff);
         assert_eq!(mmio.read(0x08, Width::B4) as u32, 0);
-    }
-
-    #[test]
-    fn timer_zero_uses_the_first_deadline_then_the_period() {
-        let clock = Clock::new();
-        let mut hpet = Hpet::ich7(clock.clone());
-        assert_eq!(hpet.legacy_irq0(), None);
-        hpet.write(0x100, Width::B4, 0x14c); // enable periodic, SETVAL, 32-bit
-        hpet.write(0x108, Width::B4, 2000);
-        hpet.write(0x108, Width::B4, 1000);
-        hpet.write(0x10, Width::B4, 3);
-        clock.advance(100_000); // 1431 ticks
-        assert_eq!(hpet.legacy_irq0(), Some(false));
-        clock.advance(50_000); // 2147 ticks
-        assert_eq!(hpet.legacy_irq0(), Some(true));
-        assert_eq!(hpet.legacy_irq0(), Some(false));
-        assert_eq!(hpet.read(0x108, Width::B4), 3000);
-        clock.advance(100_000);
-        assert_eq!(hpet.legacy_irq0(), Some(true));
-        hpet.write(0x10, Width::B4, 1);
-        assert_eq!(hpet.legacy_irq0(), None);
-    }
-
-    #[test]
-    fn hpet_counts_only_while_enabled() {
-        let clock = Clock::new();
-        let mut hpet = Hpet::new(clock.clone());
-        clock.advance(1_000_000);
-        assert_eq!(hpet.read(0xf0, Width::B4), 0);
-        hpet.write(0x10, Width::B4, 1);
-        clock.advance(1_000_000); // 1 ms
-        assert_eq!(hpet.read(0xf0, Width::B4), 14_318);
-        hpet.write(0x10, Width::B4, 0);
-        clock.advance(1_000_000);
-        assert_eq!(hpet.read(0xf0, Width::B4), 14_318);
-        hpet.reset();
-        assert_eq!(hpet.read(0xf0, Width::B4), 0);
     }
 }

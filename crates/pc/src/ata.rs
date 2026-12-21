@@ -244,6 +244,13 @@ impl AtaChannel {
             self.abort();
             return;
         };
+        if lba
+            .checked_add(count)
+            .is_none_or(|end| end > drive.sectors())
+        {
+            self.abort();
+            return;
+        }
         let mut buf = VecDeque::with_capacity((count as usize) * SECTOR_SIZE);
         for i in 0..count {
             let Some(sec) = drive.read_sector(lba + i) else {

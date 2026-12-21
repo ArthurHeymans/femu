@@ -12,7 +12,7 @@ use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
 use crate::bd82x6x::{Hpet, MEI, Mei, MeiMmio};
-use crate::ich::{GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, PEG, SMRAMC, within};
+use crate::ich::{GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, MIB, PEG, SMRAMC, within};
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
 
@@ -317,7 +317,7 @@ impl SandyBridge {
             dmibar: Latch::default(),
             epbar: Latch::default(),
             mei: Mei::new(mei),
-            hpet: Hpet::new(clock.clone()),
+            hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
             mei_mmio: MeiMmio::new(),
             reset_control: ResetControl::default(),
@@ -343,7 +343,8 @@ impl SandyBridge {
     /// Pre-programs the memory map for a direct kernel boot without running
     /// firmware raminit: `ram_mb` of DRAM on channel 0, PAM0..6 to DRAM.
     pub fn enable_direct_ram(&mut self, ram_mb: u16) {
-        let size = u32::from(ram_mb);
+        let clamped_mb = ram_mb.min(4095);
+        let size = u32::from(clamped_mb);
         self.mchbar
             .dram
             .store(Mchbar::MAD_DIMM_CH0, Width::B4, u64::from(size / 256));
@@ -359,7 +360,7 @@ impl SandyBridge {
         for pam in &mut self.host.pam {
             pam.set(0x33);
         }
-        self.ich.ram.grow(usize::from(ram_mb) << 20);
+        self.ich.ram.grow(usize::from(clamped_mb) * MIB);
     }
 
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
@@ -550,7 +551,9 @@ impl Chipset for SandyBridge {
         if let crate::ich::IchSpi::Pch(spi) = &self.ich.spi {
             spi.set_in_smm(access.smm);
         }
-        self.ich.decode_mmio(addr)
+        // Sandy Bridge owns IGD (00:02.0) directly; never fall through to
+        // IchSouthbridge's legacy GMA950 decoder when DEVEN.D2EN is clear.
+        self.ich.decode_mmio_without_igd(addr)
     }
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
@@ -582,7 +585,7 @@ impl Chipset for SandyBridge {
                 }
             }
         }
-        self.ich.decode_port(port)
+        self.ich.decode_port_without_igd(port)
     }
 }
 
