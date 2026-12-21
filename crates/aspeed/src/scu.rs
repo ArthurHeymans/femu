@@ -256,6 +256,17 @@ pub struct WdtCause {
 /// WDTx1C reset mask at reset (AST2500 v1.6 p.647): every block except the
 /// SDRAM controller, AHB bridges, MCTP, X-DMA, and SPI controller; bit 0 resets the ARM.
 const WDT_RESET_MASK_INIT: u32 = 0x023f_fff3;
+const NS_PER_SEC: u128 = 1_000_000_000;
+const WDT_REG_RESTART: u64 = 0x08;
+const WDT_REG_CTRL: u64 = 0x0c;
+const WDT_REG_TIMEOUT_STATUS: u64 = 0x10;
+const WDT_REG_TIMEOUT_CLEAR: u64 = 0x14;
+const WDT_RESTART_KEY: u32 = 0x4755;
+const WDT_STATUS_TIMEOUT: u32 = 0x0001;
+const WDT_STATUS_COUNT_MASK: u32 = 0xff00;
+const WDT_CLR_TIMEOUT: u32 = 0x0001;
+const WDT_CLR_COUNT_MASK: u32 = 0x00fe;
+const WDT_CLR_COUNT_KEY: u32 = 0x0076; // 0x3b in bits [7:1]
 
 impl Wdt {
     pub fn new(clock: femu_bus::Clock) -> Self {
@@ -297,7 +308,10 @@ impl Wdt {
             if ticks == 0 {
                 continue;
             }
-            self.last_ns[ch] = now;
+            // Advance last_ns by exact consumed ticks so fractional ticks are not lost.
+            let consumed_ns = u64::try_from(u128::from(ticks) * NS_PER_SEC / u128::from(freq_hz))
+                .unwrap_or(u64::MAX);
+            self.last_ns[ch] = self.last_ns[ch].saturating_add(consumed_ns);
             let cur = self.regs[base];
             if ticks >= u64::from(cur) {
                 self.regs[base] = 0;
@@ -340,24 +354,36 @@ impl Device for Wdt {
             let ch = (offset / 0x20) as usize;
             let reg_in_wdt = offset & 0x1c;
             let base_idx = idx & !7;
-            self.regs[idx] = v;
-            if reg_in_wdt == 0x08 && v == 0x4755 {
-                self.regs[base_idx] = self.regs[base_idx + 1];
-                if ch < 3 {
-                    self.last_ns[ch] = self.clock.now();
+            match reg_in_wdt {
+                WDT_REG_RESTART => {
+                    // Restart register is write-only; magic 0x4755 reloads counter.
+                    if v == WDT_RESTART_KEY {
+                        self.regs[base_idx] = self.regs[base_idx + 1];
+                        if ch < 3 {
+                            self.last_ns[ch] = self.clock.now();
+                        }
+                    }
                 }
-            } else if reg_in_wdt == 0x0c && ch < 3 {
-                self.last_ns[ch] = self.clock.now();
-            } else if reg_in_wdt == 0x14 {
-                // Clear the timeout (bit 0) and, with the key 0x3b in bits 7:1,
-                // the event counter of the status (+0x10).
-                let status = &mut self.regs[base_idx + 4];
-                if v & 1 != 0 {
-                    *status &= !1;
+                WDT_REG_TIMEOUT_STATUS => {
+                    // Timeout status is read-only.
                 }
-                if (v >> 1) & 0x7f == 0x3b {
-                    *status &= !0xff00;
+                WDT_REG_TIMEOUT_CLEAR => {
+                    // Clear timeout (bit 0) and, with key 0x3b in bits 7:1, event counter.
+                    let status = &mut self.regs[base_idx + 4];
+                    if v & WDT_CLR_TIMEOUT != 0 {
+                        *status &= !WDT_STATUS_TIMEOUT;
+                    }
+                    if v & WDT_CLR_COUNT_MASK == WDT_CLR_COUNT_KEY {
+                        *status &= !WDT_STATUS_COUNT_MASK;
+                    }
                 }
+                WDT_REG_CTRL => {
+                    self.regs[idx] = v;
+                    if ch < 3 {
+                        self.last_ns[ch] = self.clock.now();
+                    }
+                }
+                _ => self.regs[idx] = v,
             }
         }
     }

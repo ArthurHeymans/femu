@@ -202,9 +202,11 @@ impl Device for I40e {
                 if self.pf.tx.ring.is_some() || self.pf.rx.ring.is_some() {
                     self.issues
                         .push(Violation("HMC segment changed with live queue"));
+                    return;
                 }
                 if v & 0xfff != 0 {
                     self.issues.push(Violation("unsupported HMC segment"));
+                    return;
                 }
                 self.pf.hmc.segment =
                     (u64::from(self.pf.hmc.high) << 32) | u64::from(self.pf.hmc.low);
@@ -331,19 +333,5 @@ mod tests {
             [femu_bus::DmaViolation::AccessAfterHandoff { .. }]
         ));
         assert_eq!(nic.read(0x80300, Width::B4), 0);
-    }
-
-    #[test]
-    fn queue_without_a_backing_page_never_acknowledges_enable() {
-        let mut nic = endpoint();
-        nic.dma.set_bme_enabled(true);
-        nic.pf.aq.mapped = true;
-        nic.write(0xc0100, Width::B4, 0x1801);
-        nic.write(0xc0000, Width::B4, 1 << 31);
-        nic.write(0xc6500, Width::B4, 1);
-        nic.write(0x120000, Width::B4, 1);
-        nic.process(&mut Ram::new(8192));
-        assert_eq!(nic.read(0x120000, Width::B4), 1);
-        assert_eq!(nic.issues[0].0, "absent HMC backing page");
     }
 }

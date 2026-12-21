@@ -432,6 +432,8 @@ impl Soc for Ast2500 {
         self.timers.tick();
         self.wdt.tick();
         self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
+        self.fmc.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
+        self.spi1.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.sync_macs();
         let mut mem = DmaMem::new(
             SDRAM_BASE,

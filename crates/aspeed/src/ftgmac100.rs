@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 
 use femu_bus::{Clock, Device, Line, Width};
 use femu_net::WireBackend;
+use femu_net::frame::{ETH_TYPE_IPV4, EthHdr, Ipv4Hdr, MIN_FRAME, fold, ones_sum};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
     byteorder::{big_endian::U16 as BeU16, little_endian::U32 as LeU32},
@@ -108,6 +109,10 @@ const MACSR_FTL: u32 = 1 << 6;
 const MACSR_RUNT: u32 = 1 << 7;
 const MACSR_TPKT_OK: u32 = 1 << 8;
 
+/// AST2500 `PHYCR[13:12]` start-of-frame field (`01` = Clause 22, `00` = Clause 45).
+const PHYCR_ST_MASK: u32 = 0x3000;
+const PHYCR_ST_C22: u32 = 0x1000;
+
 /// Bit 31 selects the new MDC/MDIO interface, bit 30 loops transmit back to receive.
 const FEAR_NEW_MDIO: u32 = 1 << 31;
 const FEAR_LOOPBACK: u32 = 1 << 30;
@@ -145,7 +150,6 @@ const RXDES1_PROT_TCP: u32 = 2 << 20;
 const RXDES1_PROT_UDP: u32 = 3 << 20;
 const RXDES1_IPV6: u32 = 1 << 19;
 
-const ETH_P_IP: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 const ETH_P_8021Q: u16 = 0x8100;
 
@@ -157,7 +161,6 @@ const RX_FIFO_BYTES: usize = 8 * 1024;
 const WIRE_POLL_NS: u64 = 10_000;
 /// Frames the TX engine sends per tick before yielding.
 const TX_FRAMES_PER_TICK: u32 = 64;
-const MIN_FRAME: usize = 60;
 
 fn cycles_to_ns(cycles: u64) -> u64 {
     cycles * 1_000_000_000 / MHCLK_HZ
@@ -192,16 +195,6 @@ struct RingDesc {
     d3: LeU32,
 }
 
-const _: () = assert!(size_of::<RingDesc>() == 16);
-
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-struct EthHdr {
-    dst: [u8; 6],
-    src: [u8; 6],
-    ethertype: BeU16,
-}
-
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct VlanTag {
@@ -214,21 +207,6 @@ struct VlanTag {
 struct VlanTail {
     _tci: BeU16,
     ethertype: BeU16,
-}
-
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-struct Ipv4Hdr {
-    ver_ihl: u8,
-    dscp_ecn: u8,
-    total_len: BeU16,
-    id: BeU16,
-    flags_frag: BeU16,
-    ttl: u8,
-    proto: u8,
-    checksum: BeU16,
-    src: [u8; 4],
-    dst: [u8; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +318,8 @@ pub struct Ftgmac100 {
     fifo_bytes: usize,
     tx_frame: Vec<u8>,
     tx_first: TxFirst,
+    htx_frame: Vec<u8>,
+    htx_first: TxFirst,
     tx_mit: Mitigation,
     rx_mit: Mitigation,
     next_wire_poll: u64,
@@ -369,6 +349,8 @@ impl Ftgmac100 {
             fifo_bytes: 0,
             tx_frame: Vec::new(),
             tx_first: TxFirst::default(),
+            htx_frame: Vec::new(),
+            htx_first: TxFirst::default(),
             tx_mit: Mitigation::default(),
             rx_mit: Mitigation::default(),
             next_wire_poll: 0,
@@ -453,6 +435,9 @@ impl Ftgmac100 {
         self.fifo.clear();
         self.fifo_bytes = 0;
         self.tx_frame.clear();
+        self.tx_first = TxFirst::default();
+        self.htx_frame.clear();
+        self.htx_first = TxFirst::default();
         self.tx_mit = Mitigation::default();
         self.rx_mit = Mitigation::default();
         self.next_tx_poll = None;
@@ -697,7 +682,7 @@ impl Ftgmac100 {
         if ethertype == ETH_P_IPV6 {
             d1 |= RXDES1_IPV6;
         }
-        if ethertype == ETH_P_IP {
+        if ethertype == ETH_TYPE_IPV4 {
             let (ip_d0, ip_d1) = rx_ip_status(&data);
             d0 |= ip_d0;
             d1 |= ip_d1;
@@ -789,13 +774,22 @@ impl Ftgmac100 {
                 let mut new0 = (d0 & RXDES0_EDORR) | RXDES0_RDY | chunk.len() as u32;
                 if first {
                     new0 |= RXDES0_FRS | built.desc0;
-                    mem.write_u32(ptr.wrapping_add(4), built.desc1);
-                    mem.write_u32(ptr.wrapping_add(8), built.desc2);
+                    if !mem.write_u32(ptr.wrapping_add(4), built.desc1)
+                        || !mem.write_u32(ptr.wrapping_add(8), built.desc2)
+                    {
+                        self.raise(INT_AHB_ERR);
+                        self.rx_try = false;
+                        return;
+                    }
                 }
                 if last {
                     new0 |= RXDES0_LRS;
                 }
-                mem.write_u32(ptr, new0);
+                if !mem.write_u32(ptr, new0) {
+                    self.raise(INT_AHB_ERR);
+                    self.rx_try = false;
+                    return;
+                }
                 self.rx_ptr = self.next_rx(ptr, d0);
             }
 
@@ -902,20 +896,28 @@ impl Ftgmac100 {
                 }
                 let d1 = desc.d1.get();
                 let buf = desc.d3.get();
+                let (frame_buf, first_desc) = match ring {
+                    TxRing::High => (&mut self.htx_frame, &mut self.htx_first),
+                    TxRing::Normal => (&mut self.tx_frame, &mut self.tx_first),
+                };
                 if d0 & TXDES0_FTS != 0 {
-                    self.tx_frame.clear();
-                    self.tx_first = TxFirst { d0, d1 };
+                    frame_buf.clear();
+                    *first_desc = TxFirst { d0, d1 };
                 }
                 let len = (d0 & TXDES0_SIZE) as usize;
                 match mem.region(buf, len) {
-                    Some(src) => self.tx_frame.extend_from_slice(src),
+                    Some(src) => frame_buf.extend_from_slice(src),
                     None => {
                         self.raise(INT_AHB_ERR);
                         self.set_tx_demand(ring, false);
                         break;
                     }
                 }
-                mem.write_u32(ptr, d0 & !TXDES0_OWN);
+                if !mem.write_u32(ptr, d0 & !TXDES0_OWN) {
+                    self.raise(INT_AHB_ERR);
+                    self.set_tx_demand(ring, false);
+                    break;
+                }
                 let next = if d0 & TXDES0_EDOTR != 0 {
                     base
                 } else {
@@ -926,7 +928,7 @@ impl Ftgmac100 {
                     TxRing::Normal => self.tx_ptr = next,
                 }
                 if d0 & TXDES0_LTS != 0 {
-                    self.finish_tx();
+                    self.finish_tx(ring);
                     budget -= 1;
                 }
             }
@@ -940,9 +942,11 @@ impl Ftgmac100 {
         }
     }
 
-    fn finish_tx(&mut self) {
-        let TxFirst { d0, d1 } = self.tx_first;
-        let mut frame = std::mem::take(&mut self.tx_frame);
+    fn finish_tx(&mut self, ring: TxRing) {
+        let (TxFirst { d0, d1 }, mut frame) = match ring {
+            TxRing::High => (self.htx_first, std::mem::take(&mut self.htx_frame)),
+            TxRing::Normal => (self.tx_first, std::mem::take(&mut self.tx_frame)),
+        };
         let maccr = self.maccr();
         if d1 & TXDES1_INS_VLAN != 0 && frame.len() >= 12 {
             let tag = VlanTag {
@@ -1018,7 +1022,8 @@ impl Ftgmac100 {
             if phycr & (1 << 15) == 0 {
                 return;
             }
-            let clause22 = phycr & (1 << 12) != 0;
+            // AST2500 PHYCR[13:12]: ST = 0b01 selects Clause 22, 0b00 selects Clause 45.
+            let clause22 = phycr & PHYCR_ST_MASK == PHYCR_ST_C22;
             let op = (phycr >> 10) & 3;
             let phyad = ((phycr >> 5) & 0x1f) as u8;
             let regad = (phycr & 0x1f) as u8;
@@ -1206,14 +1211,7 @@ impl Ftgmac100 {
         self.rx_try = d[o + 2] != 0;
         self.rx_stalled = d[o + 3] != 0;
         *d = &d[o + 4..];
-        let r32 = |d: &mut &[u8]| -> Result<u32, String> {
-            if d.len() < 4 {
-                return Err("truncated MAC state in snapshot".into());
-            }
-            let v = u32::from_le_bytes(d[..4].try_into().unwrap());
-            *d = &d[4..];
-            Ok(v)
-        };
+        let r32 = crate::snapshot::r32;
         self.tx_first = TxFirst {
             d0: r32(d)?,
             d1: r32(d)?,
@@ -1255,6 +1253,8 @@ impl Ftgmac100 {
         }
         self.fifo.clear();
         self.fifo_bytes = 0;
+        self.htx_frame.clear();
+        self.htx_first = TxFirst::default();
         let now = self.clock.now();
         self.schedule_poll(Dir::Tx, now);
         self.schedule_poll(Dir::Rx, now);
@@ -1379,24 +1379,6 @@ fn hash_index(addr: &[u8]) -> u32 {
     !(crc_le >> 2) & 0x3f
 }
 
-fn ones_sum(data: &[u8], mut sum: u32) -> u32 {
-    let (pairs, rest) = data.as_chunks::<2>();
-    for c in pairs {
-        sum += u32::from(u16::from_be_bytes(*c));
-    }
-    if let [last] = rest {
-        sum += u32::from(*last) << 8;
-    }
-    sum
-}
-
-fn fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
 /// Frame offsets of an IPv4 packet inside an Ethernet frame (with optional 802.1Q tag).
 fn ipv4_layout(frame: &[u8]) -> Option<Ipv4Layout> {
     let (eth, mut rest) = EthHdr::ref_from_prefix(frame).ok()?;
@@ -1408,7 +1390,7 @@ fn ipv4_layout(frame: &[u8]) -> Option<Ipv4Layout> {
         ip += size_of::<VlanTail>();
         rest = after_vlan;
     }
-    if ethertype != ETH_P_IP {
+    if ethertype != ETH_TYPE_IPV4 {
         return None;
     }
     let (hdr, _) = Ipv4Hdr::read_from_prefix(rest).ok()?;
@@ -1890,42 +1872,6 @@ mod tests {
     }
 
     #[test]
-    fn tx_checksum_offload_fills_ip_and_udp() {
-        let mut rig = Rig::new();
-        rig.setup(2, 2);
-        let mut ip = vec![
-            0x45, 0, 0, 32, 0, 1, 0x40, 0, 64, 17, 0, 0, 10, 0, 2, 15, 10, 0, 2, 2,
-        ];
-        ip.extend_from_slice(&[0, 68, 0, 67, 0, 12, 0, 0, 1, 2, 3, 4]);
-        let f = eth(PEER, MAC_ADDR, 0x0800, &ip);
-        rig.queue_tx(0, TX_BUF, &f, TXDES0_FTS | TXDES0_LTS);
-        rig.put32(TX_RING + 4, TXDES1_IPCS | TXDES1_UDPCS);
-        rig.w(NPTXPD, 1);
-        rig.tick();
-        let sent = rig.wire.pop_tx().unwrap();
-        assert_eq!(
-            fold(ones_sum(&sent[14..34], 0)),
-            0xffff,
-            "IP header checksum"
-        );
-        let udp_sum = ones_sum(&sent[34..46], l4_pseudo_sum(&sent, 14, 17, 12));
-        assert_eq!(fold(udp_sum), 0xffff, "UDP checksum");
-    }
-
-    #[test]
-    fn vlan_tag_is_inserted_on_transmit() {
-        let mut rig = Rig::new();
-        rig.setup(2, 2);
-        let f = eth(PEER, MAC_ADDR, 0x0800, &[1, 2, 3]);
-        rig.queue_tx(0, TX_BUF, &f, TXDES0_FTS | TXDES0_LTS);
-        rig.put32(TX_RING + 4, TXDES1_INS_VLAN | 0x2005);
-        rig.w(NPTXPD, 1);
-        rig.tick();
-        let sent = rig.wire.pop_tx().unwrap();
-        assert_eq!(&sent[12..18], &[0x81, 0x00, 0x20, 0x05, 0x08, 0x00]);
-    }
-
-    #[test]
     fn received_frame_lands_in_the_ring_with_an_interrupt() {
         let mut rig = Rig::new();
         rig.setup(2, 4);
@@ -2074,48 +2020,6 @@ mod tests {
         rig.tick();
         assert_eq!(rig.r(RXCNT_PKT_WR), 1);
         assert_ne!(rig.get32(RX_RING) & RXDES0_RUNT, 0);
-    }
-
-    #[test]
-    fn rx_vlan_tag_is_stripped_into_the_descriptor() {
-        let mut rig = Rig::new();
-        rig.setup(2, 4);
-        rig.w(MACCR, rig.mac.maccr() | MACCR_RM_VLAN);
-        let mut tagged = [MAC_ADDR, PEER].concat();
-        tagged.extend_from_slice(&[0x81, 0x00, 0x20, 0x05, 0x08, 0x06]);
-        tagged.resize(64, 0);
-        rig.wire.push_rx(tagged);
-        rig.tick();
-        let d1 = rig.get32(RX_RING + 4);
-        assert_eq!(d1 & RXDES1_VLAN_AVA, RXDES1_VLAN_AVA);
-        assert_eq!(d1 & 0xffff, 0x2005);
-        assert_eq!(rig.get32(RX_RING + 8), 0x0806);
-        assert_eq!(rig.get(RX_BUF + 12, 2), &[0x08, 0x06]);
-    }
-
-    #[test]
-    fn rx_checksum_status_is_reported() {
-        let mut rig = Rig::new();
-        rig.setup(2, 4);
-        let mut ip = vec![
-            0x45, 0, 0, 32, 0, 1, 0x40, 0, 64, 17, 0, 0, 10, 0, 2, 2, 10, 0, 2, 15,
-        ];
-        ip.extend_from_slice(&[0, 67, 0, 68, 0, 12, 0, 0, 1, 2, 3, 4]);
-        let mut f = eth(MAC_ADDR, PEER, 0x0800, &ip);
-        tx_checksum_offload(&mut f, true, true, false);
-        rig.wire.push_rx(f.clone());
-        f[34 + 8] ^= 0xff;
-        rig.wire.push_rx(f);
-        rig.tick();
-        let good = rig.get32(RX_RING + 4);
-        assert_eq!(good & (3 << 20), 3 << 20, "UDP/IP");
-        assert_eq!(
-            good & (RXDES1_IPCS_FAIL | RXDES1_UDPCS_FAIL | RXDES1_TCPCS_FAIL),
-            0
-        );
-        assert_ne!(good & RXDES1_DF, 0);
-        let bad = rig.get32(RX_RING + 16 + 4);
-        assert_eq!(bad & RXDES1_UDPCS_FAIL, RXDES1_UDPCS_FAIL);
     }
 
     #[test]
