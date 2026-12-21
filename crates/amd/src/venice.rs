@@ -2056,6 +2056,24 @@ mod tests {
         assert!(v.memory(0xfedc_2000, Access::default()).is_some()); // I2C0
     }
 
+    /// The board runner rebuilds Venice through the PSP boot path and polls
+    /// [`Venice::reset_pending`] between steps, so a step must not consume it.
+    #[test]
+    fn cf9_reset_stays_pending_for_the_board_runner_across_a_step() {
+        let mut venice = test_venice(true);
+        let hit = venice.port(0xcf9, Width::B1).unwrap();
+        hit.device.write(hit.offset, Width::B1, 0x06);
+        let mut machine = femu_pc::Machine::new(
+            venice,
+            venice_cpu_with_sockets(SocketCount::One, 1),
+            Clock::new(),
+            femu_pc::Trace::discard(),
+        );
+        machine.set_reset_cs_base(0x7000_0000);
+        machine.step().unwrap();
+        assert!(machine.system.chipset.reset_pending());
+    }
+
     #[test]
     fn venice_2p_exposes_four_iods_two_segments_and_socket1_aps() {
         let boot = PspBootImage {
