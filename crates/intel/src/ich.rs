@@ -70,8 +70,57 @@ pub const SATA: Bdf = Bdf::new(0, 0x1f, 2);
 pub const SMBUS: Bdf = Bdf::new(0, 0x1f, 3);
 
 pub const GIB4: u64 = 1 << 32;
+pub const MIB: usize = 1024 * 1024;
+pub(crate) const MIB_U64: u64 = 1024 * 1024;
 /// The top of the flash is also decoded just below 1 MiB.
 const LEGACY_FLASH: u64 = 0x2_0000;
+const GM965_GTTMMADR_LEN: u64 = MIB_U64;
+const GM965_GTTMMADR_MASK: u32 = !0xf_ffff;
+const I945_GTTMMADR_MASK: u32 = !0x7_ffff;
+
+register_bitfields![u64,
+    /// Host bridge PCIEXBAR enable and window size encoding.
+    pub PCIEXBAR [
+        EN OFFSET(0) NUMBITS(1) [],
+        LENGTH OFFSET(1) NUMBITS(2) [
+            Mib256 = 0,
+            Mib128 = 1,
+            Mib64 = 2,
+            Reserved = 3
+        ]
+    ],
+    /// Byte offset inside an ECAM window decomposed into BDF and register.
+    ECAM_OFFSET [
+        REG OFFSET(0) NUMBITS(12) [],
+        FUNC OFFSET(12) NUMBITS(3) [],
+        DEV OFFSET(15) NUMBITS(5) [],
+        BUS OFFSET(20) NUMBITS(8) []
+    ]
+];
+
+/// Decodes an ECAM memory access against a host bridge `PCIEXBAR` register.
+///
+/// `addr_mask` selects the platform's supported physical base bits (e.g.
+/// `0xf000_0000` on 945GM, `0x000f_ffff_f000_0000` on GM965).
+pub(crate) fn decode_pciexbar(addr: u64, pciexbar: u64, addr_mask: u64) -> Option<(Bdf, u64)> {
+    if !PCIEXBAR::EN.is_set(pciexbar) {
+        return None;
+    }
+    let size = match PCIEXBAR::LENGTH.read_as_enum(pciexbar) {
+        Some(PCIEXBAR::LENGTH::Value::Mib256) => 256 * MIB_U64,
+        Some(PCIEXBAR::LENGTH::Value::Mib128) => 128 * MIB_U64,
+        Some(PCIEXBAR::LENGTH::Value::Mib64) => 64 * MIB_U64,
+        Some(PCIEXBAR::LENGTH::Value::Reserved) | None => return None,
+    };
+    let base = pciexbar & !(size - 1) & addr_mask;
+    let offset = within(addr, base, size)?;
+    let bdf = Bdf::new(
+        u8::try_from(ECAM_OFFSET::BUS.read(offset)).ok()?,
+        u8::try_from(ECAM_OFFSET::DEV.read(offset)).ok()?,
+        u8::try_from(ECAM_OFFSET::FUNC.read(offset)).ok()?,
+    );
+    Some((bdf, ECAM_OFFSET::REG.read(offset)))
+}
 
 /// The offset of `addr` in a window of `len` bytes at `base`.
 pub fn within(addr: u64, base: u64, len: u64) -> Option<u64> {
@@ -1069,24 +1118,21 @@ impl IchSouthbridge {
 
     fn poll_endpoint_irqs(&mut self) {
         let mut asserted_gsis = 0u32;
+        let mut asserted_pic_irqs = [false; 16];
+        let mut touched_pic_irqs = [false; 16];
         let bdfs: Vec<Bdf> = self.endpoint_irqs.keys().copied().collect();
+        let mut updates = Vec::with_capacity(bdfs.len());
         for bdf in bdfs {
             let (level, rising, old_pic) = {
-                let (line, asserted) = self.endpoint_irqs.get(&bdf).expect("endpoint irq entry");
+                let Some((line, asserted)) = self.endpoint_irqs.get(&bdf) else {
+                    continue;
+                };
                 (line.level(), line.take_edge(), *asserted)
             };
             let route = self.route_pci_function(bdf);
             let target_pic = if level { self.pci_pic_irq(bdf) } else { None };
-            if target_pic != old_pic {
-                if let Some(old) = old_pic {
-                    self.irqs[old].set(false);
-                }
-                if let Some(new_irq) = target_pic {
-                    self.irqs[new_irq].set(true);
-                }
-                if let Some((_, asserted)) = self.endpoint_irqs.get_mut(&bdf) {
-                    *asserted = target_pic;
-                }
+            if let Some(irq) = target_pic {
+                asserted_pic_irqs[irq] = true;
             }
             if let Some(route) = route {
                 if level {
@@ -1096,9 +1142,34 @@ impl IchSouthbridge {
                     self.ioapic.raise(route.gsi);
                 }
             }
+            if target_pic != old_pic {
+                updates.push((bdf, old_pic, target_pic));
+            }
         }
-        // PCI INTx is shared and level triggered. Hold the pin until every
-        // function on this PIRQ has deasserted, including across LAPIC EOI.
+        // PCI INTx is shared and level triggered. Hold both the PIC IRQ and the
+        // IOAPIC GSI asserted until every function routed to them deasserts.
+        for (bdf, old_pic, target_pic) in updates {
+            if let Some(old) = old_pic {
+                touched_pic_irqs[old] = true;
+            }
+            if let Some(new_irq) = target_pic {
+                touched_pic_irqs[new_irq] = true;
+            }
+            if let Some((_, asserted)) = self.endpoint_irqs.get_mut(&bdf) {
+                *asserted = target_pic;
+            }
+        }
+        for ((line, touched), asserted) in self
+            .irqs
+            .iter()
+            .zip(touched_pic_irqs)
+            .zip(asserted_pic_irqs)
+            .skip(1)
+        {
+            if touched {
+                line.set(asserted);
+            }
+        }
         for pin in 16..24 {
             self.ioapic.set_level(pin, asserted_gsis & (1 << pin) != 0);
         }
@@ -1233,6 +1304,16 @@ impl IchSouthbridge {
 
     /// Decodes southbridge MMIO windows (VRAM, flash, RCBA+SPI, IOAPIC, GMA, HDA, board MMIO).
     pub fn decode_mmio(&mut self, addr: u64) -> Option<Hit<'_>> {
+        self.decode_mmio_inner(addr, true)
+    }
+
+    /// Like [`Self::decode_mmio`], omitting the legacy GMA950 BAR0 decoder for
+    /// chipsets (such as Sandy Bridge) that own IGD MMIO directly.
+    pub(crate) fn decode_mmio_without_igd(&mut self, addr: u64) -> Option<Hit<'_>> {
+        self.decode_mmio_inner(addr, false)
+    }
+
+    fn decode_mmio_inner(&mut self, addr: u64, decode_igd: bool) -> Option<Hit<'_>> {
         if self
             .functions
             .get(&IGD)
@@ -1262,12 +1343,28 @@ impl IchSouthbridge {
             return Some(Hit::new(&mut self.ioapic, offset, "ioapic"));
         }
 
-        if let Some(igd) = self.functions.get(&IGD)
+        if decode_igd
+            && let Some(igd) = self.functions.get(&IGD)
             && igd.header.command.get() & 2 != 0
         {
-            let base = u64::from(igd.header.bar[0].get() & !0x7_ffff);
+            // GM965/ICH8 uses a 64-bit GTTMMADR (BAR0+BAR1, 1 MiB); 945GM/ICH7 uses
+            // a 32-bit BAR0 (512 KiB).
+            let (base, len) = if self.generation == IchGeneration::Ich7 {
+                (
+                    u64::from(igd.header.bar[0].get() & I945_GTTMMADR_MASK),
+                    gma950::MMIO_LEN,
+                )
+            } else {
+                let [l0, l1, l2, l3] =
+                    (igd.header.bar[0].get() & GM965_GTTMMADR_MASK).to_le_bytes();
+                let [h0, h1, h2, h3] = igd.header.bar[1].get().to_le_bytes();
+                (
+                    u64::from_le_bytes([l0, l1, l2, l3, h0, h1, h2, h3]),
+                    GM965_GTTMMADR_LEN,
+                )
+            };
             if base != 0
-                && let Some(offset) = within(addr, base, gma950::MMIO_LEN)
+                && let Some(offset) = within(addr, base, len)
             {
                 return Some(Hit::new(&mut self.gma, offset, "gma950"));
             }
@@ -1330,6 +1427,16 @@ impl IchSouthbridge {
     /// Decodes southbridge I/O ports (PMBASE, GPIOBASE, SMBus, GMA I/O, SATA, legacy PC, board ports).
     /// PCI CF8/CFC is handled by the northbridge wrapper.
     pub fn decode_port(&mut self, port: u16) -> Option<Hit<'_>> {
+        self.decode_port_inner(port, true)
+    }
+
+    /// Like [`Self::decode_port`], omitting the legacy GMA950 IOBAR decoder for
+    /// chipsets (such as Sandy Bridge) that own IGD I/O decoding directly.
+    pub(crate) fn decode_port_without_igd(&mut self, port: u16) -> Option<Hit<'_>> {
+        self.decode_port_inner(port, false)
+    }
+
+    fn decode_port_inner(&mut self, port: u16, decode_igd: bool) -> Option<Hit<'_>> {
         let port64 = u64::from(port);
         let pmbase = u64::from(self.lpc.pmbase.get() & 0xff80);
         if pmbase != 0
@@ -1356,7 +1463,8 @@ impl IchSouthbridge {
             }
         }
 
-        if let Some(igd) = self.functions.get(&IGD)
+        if decode_igd
+            && let Some(igd) = self.functions.get(&IGD)
             && igd.header.command.get() & 1 != 0
         {
             // 945GM places IOBAR in BAR1; GM965 places IOBAR in BAR4 (BAR1 is

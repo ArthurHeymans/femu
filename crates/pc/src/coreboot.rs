@@ -43,6 +43,8 @@ pub enum LayoutError {
     },
     /// The coreboot table does not fit inside guest RAM.
     TableOutOfRam { table: Range<u64>, ram_bytes: u64 },
+    /// The encoded coreboot table exceeds the reserved table window.
+    TableTooLarge { actual: usize, max: usize },
 }
 
 impl fmt::Display for LayoutError {
@@ -62,6 +64,10 @@ impl fmt::Display for LayoutError {
                 f,
                 "coreboot table {:#x}..{:#x} exceeds guest RAM ({:#x} bytes)",
                 table.start, table.end, ram_bytes
+            ),
+            Self::TableTooLarge { actual, max } => write!(
+                f,
+                "coreboot table ({actual} bytes) exceeds reserved window ({max} bytes)"
             ),
         }
     }
@@ -576,6 +582,12 @@ pub fn build_coreboot_table_with_config(
     let mut out = Vec::with_capacity(24 + records_bytes.len());
     out.extend_from_slice(&header);
     out.extend_from_slice(&records_bytes);
+    if out.len() > table_len as usize {
+        return Err(LayoutError::TableTooLarge {
+            actual: out.len(),
+            max: table_len as usize,
+        });
+    }
     Ok(out)
 }
 

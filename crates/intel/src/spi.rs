@@ -69,24 +69,6 @@ impl FlashDescriptor {
         let limit = (((reg >> 16) & 0x1fff) as usize) << 12;
         (limit >= base).then_some(base..limit + 0x1000)
     }
-
-    /// Reads one 32-bit descriptor word selected by `FDOC` (`FDSS` bits 14:12, `FDSI` bits 11:2).
-    pub fn read_fdoc(&self, data: &[u8], fdoc: u32) -> u32 {
-        let section = (fdoc >> 12) & 0x7;
-        let index = ((fdoc >> 2) & 0x3ff) as usize;
-        let base = match section {
-            0 => self.sig_offset,
-            1 => self.fcba,
-            2 => self.frba,
-            3 => self.fmba,
-            4 => self.fisba,
-            _ => return 0xffff_ffff,
-        };
-        let off = base + index * 4;
-        data.get(off..off + 4)
-            .and_then(|s| s.try_into().ok())
-            .map_or(0xffff_ffff, u32::from_le_bytes)
-    }
 }
 
 /// Shared SPI NOR flash chip backing both memory-mapped BIOS fetches and the
@@ -459,15 +441,6 @@ register_bitfields![u16,
     ]
 ];
 
-register_bitfields![u8,
-    pub ICH8_SSFS [
-        SCIP OFFSET(0) NUMBITS(1) [],
-        FDONE OFFSET(2) NUMBITS(1) [],
-        FCERR OFFSET(3) NUMBITS(1) [],
-        AEL OFFSET(4) NUMBITS(1) []
-    ]
-];
-
 /// Intel ICH8 SPI host controller at `RCBA + 0x3020` (descriptor mode + SW/HW sequencing).
 #[derive(Device)]
 pub struct Ich8Spi {
@@ -715,49 +688,5 @@ mod tests {
         spi.write(0x00, Width::B2, 0x8000);
         spi.write(0x58, Width::B1, 0xaa);
         assert_eq!(spi.read(0x58, Width::B1), 0x9f);
-    }
-
-    #[test]
-    fn ich8_spi_parses_ifd_and_serves_fdoc_and_hwseq() {
-        let mut img = vec![0xffu8; 0x10_0000]; // 1 MiB
-        // Minimal IFD at 0x10:
-        img[0x10..0x14].copy_from_slice(&IFD_SIGNATURE.to_le_bytes());
-        // FLMAP0: FCBA=0x30 (3 << 4), FRBA=0x40 (4 << 4), NC=0
-        img[0x14..0x18].copy_from_slice(&0x0004_0003u32.to_le_bytes());
-        // FLCOMP at 0x30: density0 = 1 (1 MiB -> 1 << (19+1))
-        img[0x30..0x34].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-        // FREG0 (IFD): 0x0000..0x1000
-        img[0x40..0x44].copy_from_slice(&0x0000_0000u32.to_le_bytes());
-        // FREG1 (BIOS): 0x80000..0x100000 (base=0x80, limit=0xff)
-        img[0x44..0x48].copy_from_slice(&0x00ff_0080u32.to_le_bytes());
-        img[0x80000..0x80004].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-
-        let flash = SpiFlash::new(img, [0xc2, 0x20, 0x14]);
-        assert_eq!(flash.bios_len(), 0x8_0000);
-        let mut spi = Ich8Spi::new(flash);
-
-        // FDV + FDOPSS set, FREG1 populated
-        assert_eq!(spi.read(0x04, Width::B2) & 0x6000, 0x6000);
-        assert_eq!(spi.read(0x58, Width::B4), 0x00ff_0080);
-
-        // FDOC/FDOD reads FLMAP0 (section 0, index 1 -> 0x0004) and FLCOMP (section 1, index 0 -> 0x1000)
-        spi.write(0xb0, Width::B4, 0x0004);
-        assert_eq!(spi.read(0xb4, Width::B4), 0x0004_0003);
-        spi.write(0xb0, Width::B4, 0x1000);
-        assert_eq!(spi.read(0xb4, Width::B4), 0x0000_0001);
-
-        // Hardware sequencing read at 0x80000 (4 bytes)
-        spi.write(0x08, Width::B4, 0x80000);
-        spi.write(0x06, Width::B2, (3 << 8) | 1); // FDBC=3, FCYCLE=Read(0), FGO=1
-        assert_eq!(spi.read(0x04, Width::B2) & 1, 1); // FDONE
-        assert_eq!(spi.read(0x10, Width::B4), 0x1234_5678);
-
-        // BERASE reports 4 KiB (0b01 << 3), and reset_registers clears FLOCKDN.
-        assert_eq!((spi.read(0x04, Width::B2) >> 3) & 3, 1);
-        spi.write(0x04, Width::B2, 0x8000);
-        assert_ne!(spi.read(0x04, Width::B2) & 0x8000, 0);
-        spi.reset_registers();
-        assert_eq!(spi.read(0x04, Width::B2) & 0x8000, 0);
-        assert_eq!(spi.read(0x04, Width::B2) & 0x6000, 0x6000);
     }
 }
