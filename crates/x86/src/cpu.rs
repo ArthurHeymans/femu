@@ -264,7 +264,11 @@ struct TlbEntry {
     nx: bool,
 }
 
+#[cfg(not(kani))]
 const TLB_SIZE: usize = 16;
+// Direct-mapped proof properties are independent of table size; 4 keeps CBMC fast.
+#[cfg(kani)]
+const TLB_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct Tlb([std::cell::Cell<TlbEntry>; TLB_SIZE]);

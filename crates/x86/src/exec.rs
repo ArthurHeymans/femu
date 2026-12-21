@@ -2103,7 +2103,8 @@ impl Cpu {
                 self.flags = flags;
             }
             M::Shld | M::Shrd => {
-                let w = self.width(instr, 0)?;
+                let w = alu::DoubleShiftWidth::from_width(self.width(instr, 0)?)
+                    .ok_or(Fault::InvalidOpcode)?;
                 let a = self.read(env, instr, 0)?;
                 let fill = self.read(env, instr, 1)?;
                 let count = self.read(env, instr, 2)?;
