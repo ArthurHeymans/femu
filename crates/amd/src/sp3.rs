@@ -1013,13 +1013,27 @@ impl FchAcpiMmio {
 
 impl Device for FchAcpiMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        // ACPI PM timer at 0xfed8_0808 (3.579545 MHz)
-        if offset == 0x808 {
-            let ticks = (self.clock.now().saturating_mul(3_579_545)) / 1_000_000_000;
-            return (ticks & 0x00ff_ffff) & width.mask();
+        const FCH_PM_TMR_BASE: u64 = 0x808;
+        const FCH_PM_TMR_LEN: u64 = 4;
+        const FCH_SMI_PTR_BASE: u64 = 0x294;
+        const FCH_SMI_PTR_LEN: u64 = 2;
+        const PM_TMR_HZ: u128 = 3_579_545;
+        const NS_PER_SEC: u128 = 1_000_000_000;
+        const PM_TMR_MASK_24: u128 = 0x00ff_ffff;
+
+        // ACPI PM timer at 0xfed8_0808..0x80c (3.579545 MHz, 24-bit).
+        if (FCH_PM_TMR_BASE..FCH_PM_TMR_BASE + FCH_PM_TMR_LEN).contains(&offset) {
+            let ticks = ((u128::from(self.clock.now()) * PM_TMR_HZ) / NS_PER_SEC) & PM_TMR_MASK_24;
+            let mut read = femu_bus::block::Read::new(offset, width);
+            read.supply(
+                FCH_PM_TMR_BASE,
+                FCH_PM_TMR_LEN,
+                u64::try_from(ticks).unwrap_or(0),
+            );
+            return read.finish(0);
         }
         // SMIx94 SmiPointer: bit 0 = SCI, bits 1..=5 = SmiStatus0..4 non-zero.
-        if offset == 0x294 {
+        if (FCH_SMI_PTR_BASE..FCH_SMI_PTR_BASE + FCH_SMI_PTR_LEN).contains(&offset) {
             let mut ptr = 0u16;
             for k in 0..5usize {
                 let base = 0x280 + k * 4;
@@ -1027,7 +1041,9 @@ impl Device for FchAcpiMmio {
                     ptr |= 1 << (1 + k);
                 }
             }
-            return u64::from(ptr) & width.mask();
+            let mut read = femu_bus::block::Read::new(offset, width);
+            read.supply(FCH_SMI_PTR_BASE, FCH_SMI_PTR_LEN, u64::from(ptr));
+            return read.finish(0);
         }
         let mut val = 0u64;
         for i in 0..width.bytes() as usize {
@@ -1560,52 +1576,17 @@ impl Sp3 {
                 0x51 => {
                     // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: requires prior 0x50 enable
                     // and validated command/RAM/flash bounds.
-                    if !self.rom_armor_active
-                        || !valid_buf
-                        || total_size < 28
-                        || buf.checked_add(28).is_none_or(|e| e > ram_len)
-                    {
-                        status = MBOX_PSP_INVALID_PARAMETER;
-                        "bad_armor_buf".into()
-                    } else {
-                        let tx = self.ram.read(buf + 8, Width::B4) as u32;
-                        let ptr = self.ram.read(buf + 12, Width::B8);
-                        let off = self.ram.read(buf + 20, Width::B4) as u32;
-                        let len = self.ram.read(buf + 24, Width::B4) as usize;
-                        let flash = self.spi.flash();
-                        let flash_len = flash.len();
-                        let flash_ok = (off as usize)
-                            .checked_add(len)
-                            .is_some_and(|e| e <= flash_len);
-                        let ram_ok = ptr.checked_add(len as u64).is_some_and(|e| e <= ram_len);
-                        let op = match tx {
-                            1 if flash_ok && ram_ok => {
-                                let mut tmp = vec![0xffu8; len];
-                                flash.read_raw(off, &mut tmp);
-                                for (i, &b) in tmp.iter().enumerate() {
-                                    self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
-                                }
-                                "READ"
-                            }
-                            2 if flash_ok && ram_ok => {
-                                let mut tmp = vec![0u8; len];
-                                for (i, slot) in tmp.iter_mut().enumerate() {
-                                    *slot = self.ram.read(ptr + i as u64, Width::B1) as u8;
-                                }
-                                flash.program_raw(off, &tmp);
-                                "WRITE"
-                            }
-                            3 if flash_ok && matches!(len, 4096 | 65536) => {
-                                flash.erase_raw(off, len);
-                                "ERASE"
-                            }
-                            _ => {
-                                status = MBOX_PSP_INVALID_PARAMETER;
-                                "INVALID"
-                            }
-                        };
-                        format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
-                    }
+                    let (st, msg) = crate::exec_armor_spi_tx(
+                        &mut self.ram,
+                        &self.spi.flash(),
+                        &self.spi,
+                        self.rom_armor_active,
+                        buf,
+                        28,
+                        true,
+                    );
+                    status = st;
+                    msg
                 }
                 _ => {
                     self.fabric.nodes[node_idx]
@@ -1796,11 +1777,11 @@ impl Chipset for Sp3 {
 
     fn msr_written(&mut self, msr: u32, value: u64) {
         if msr == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = (value & 1) != 0;
-            let bits = ((value >> 2) & 0xf).min(12) as u8;
-            self.mmconf_bus_bits = if bits == 0 { 8 } else { bits };
-            self.mmconf_len = 1u64 << (u32::from(self.mmconf_bus_bits) + 20);
-            self.mmconf_base = value & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Sp3);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_bus_bits = cfg.bus_bits;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
             self.extra_trace.push(format!(
                 "MSR MMIO_CONF_BASE <= {value:#x} (en={} base={:#x} len={:#x})",
                 self.mmconf_enabled, self.mmconf_base, self.mmconf_len
@@ -1908,11 +1889,7 @@ impl Chipset for Sp3 {
     }
 }
 
-fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
-    for (i, &b) in bytes.iter().enumerate() {
-        ram.write(addr + i as u64, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 #[cfg(test)]
 mod tests {

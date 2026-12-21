@@ -1923,8 +1923,8 @@ impl Zeppelin {
             status = 1;
             "invalid_buf".into()
         };
-        // Write header.status = status at buf + 4
-        if status == 0 && buf_has(8) {
+        // Write header.status = status at buf + 4 (including errors).
+        if buf_has(8) {
             self.ram.write(buf_addr + 4, Width::B4, u64::from(status));
         }
         let mut smn = self.host_bridge.smn.borrow_mut();
@@ -1943,18 +1943,7 @@ impl Zeppelin {
     }
 }
 
-fn write_ram(ram: &mut Ram, base: u64, data: &[u8]) {
-    let ram_len = ram.len() as u64;
-    for (i, &b) in data.iter().enumerate() {
-        let Some(addr) = base.checked_add(i as u64) else {
-            break;
-        };
-        if addr >= ram_len {
-            break;
-        }
-        ram.write(addr, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
     let ram_len = ram.len() as u64;
@@ -2326,10 +2315,10 @@ impl Chipset for Zeppelin {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = ((value >> 2) & 0xf).min(8);
-            self.mmconf_len = 1u64 << (20 + bus_bits);
-            self.mmconf_base = value & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Zeppelin);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
         }
     }
 }

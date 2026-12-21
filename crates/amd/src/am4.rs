@@ -510,6 +510,7 @@ pub struct Am4Smn {
     thread_enable: u32,
     pending_aps: Vec<usize>,
     pending_events: Vec<String>,
+    assumptions: crate::Assumptions,
 }
 
 impl Am4Smn {
@@ -595,6 +596,7 @@ impl Am4Smn {
             thread_enable: 1,
             pending_aps: Vec::new(),
             pending_events: Vec::new(),
+            assumptions: crate::Assumptions::default(),
         }
     }
 
@@ -1148,11 +1150,7 @@ pub struct Am4 {
     pub mmio: AddressMap,
 }
 
-fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
-    for (i, &b) in data.iter().enumerate() {
-        ram.write(addr + i as u64, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 impl Am4 {
     pub fn new(
@@ -1527,7 +1525,10 @@ impl Am4 {
                 0x36 if valid_d2 => {
                     self.ram.write(buf_addr + 8, Width::B4, 0);
                 }
-                _ => {}
+                _ => {
+                    self.smn
+                        .update(|smn| smn.assumptions.record("AM4_PSP", cmd.into()));
+                }
             }
             self.smn.update(|smn| smn.c2p_cmd = MP0_C2P_READY);
         }
@@ -1998,6 +1999,10 @@ impl Chipset for Am4 {
         events
     }
 
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.smn.0.borrow().assumptions.report(audit);
+    }
+
     fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
         self.smn.update(|smn| out.append(&mut smn.pending_aps));
     }
@@ -2070,11 +2075,10 @@ impl Chipset for Am4 {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = (((value >> 2) & 0xf) as u8).min(8);
-            self.mmconf_bus_bits = bus_bits;
-            let len = 1u64 << (20 + u32::from(bus_bits));
-            self.mmconf_base = value & !(len - 1) & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Am4);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_bus_bits = cfg.bus_bits;
+            self.mmconf_base = cfg.base;
         }
     }
 }
