@@ -8,6 +8,7 @@
 mod board;
 mod gpio;
 pub mod host;
+pub mod power;
 mod timing;
 
 /// Nominal MEC1653 main clock in Hz (shared by `timing` and `thermal`).
