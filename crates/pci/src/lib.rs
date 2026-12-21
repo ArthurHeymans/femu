@@ -15,7 +15,23 @@ pub use fabric::{
 
 use std::fmt;
 
+use femu_bus::block::{Write as BlockWrite, overlap};
 use femu_bus::{Device, Latch, Reg, Width};
+
+const HEADER_LEN: u64 = 0x40;
+pub(crate) const BAR_COUNT: usize = 6;
+pub(crate) const BAR_BYTES: u64 = 4;
+const PCI_STATUS_CAP_LIST: u16 = 0x0010;
+const PCIE_CAP_ID: u8 = 0x10;
+const PCIE_CAP_FLAGS_ROOT_PORT: [u8; 2] = [0x42, 0x00];
+const PCIE_CAP_LINK_CAP_OFF: u64 = 0x0c;
+const PCIE_CAP_LINK_STS_OFF: u64 = 0x12;
+const PCIE_CAP_SLOT_STS_OFF: u64 = 0x1a;
+const PCIE_CAP_ROOT_CTL_OFF: u64 = 0x1c;
+const PCIE_CAP_ROOT_CAP_OFF: u64 = 0x1e;
+const PCIE_CAP_LEN: u64 = 0x20;
+const MSI_CAP_LEN: u64 = 16;
+const PM_CAP_LEN: u64 = 8;
 
 /// Bus, device and function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -148,26 +164,37 @@ impl std::ops::Deref for Bars {
 
 impl Device for Bars {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let index = (offset / 4) as usize;
-        let shift = (offset % 4) * 8;
-        let val = self.regs.get(index).map_or(0, |r| r.get());
-        (u64::from(val) >> shift) & width.mask()
+        let mut out = [0u8; 8];
+        for (slot, i) in out[..width as usize].iter_mut().zip(0u64..) {
+            let Some(byte_off) = offset.checked_add(i) else {
+                break;
+            };
+            let Some(index) = usize::try_from(byte_off / BAR_BYTES).ok() else {
+                continue;
+            };
+            let lane = usize::try_from(byte_off % BAR_BYTES).unwrap_or(0);
+            *slot = self
+                .regs
+                .get(index)
+                .map_or(0, |r| r.get().to_le_bytes()[lane]);
+        }
+        u64::from_le_bytes(out)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let index = (offset / 4) as usize;
-        let Some(reg) = self.regs.get_mut(index) else {
-            return;
-        };
-        let shift = (offset % 4) * 8;
-        let byte_mask = (width.mask() as u32) << shift;
-        let write_val = ((value as u32) << shift) & byte_mask;
-        let cur = reg.get();
-        let rw_written = (cur & !byte_mask) | write_val;
-        let rw_bits = (rw_written & self.mask[index]) | self.flags[index];
-        let w1c = self.w1c[index];
-        let w1c_bits = (cur & w1c) & !(write_val & w1c);
-        reg.set((rw_bits & !w1c) | w1c_bits);
+        let access = BlockWrite::new(offset, width, value);
+        for (index, reg) in self.regs.iter_mut().enumerate() {
+            let reg_base = u64::try_from(index).unwrap_or(0) * BAR_BYTES;
+            if let Some(part) = access.part(reg_base, BAR_BYTES) {
+                let next = part.apply(
+                    u64::from(reg.get()),
+                    u64::from(self.mask[index]),
+                    u64::from(self.w1c[index]),
+                );
+                let next_u32 = u32::try_from(next).unwrap_or(0);
+                reg.set(next_u32 | self.flags[index]);
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -322,6 +349,8 @@ impl Function {
 #[derive(Clone, Copy, Debug)]
 struct PcieRootPortState {
     cap_offset: u64,
+    cap_header: u32,
+    link_cap: u32,
     link_status: u16,
     slot_status: u16,
     root_cap: u16,
@@ -447,21 +476,38 @@ impl PcieFunction {
         link_status: u16,
         slot_status: u16,
     ) {
-        self.header.status.set(0x0010); // Capabilities List
-        self.header.capabilities_ptr.set(cap_offset as u8);
+        let status = self.header.status.get() | PCI_STATUS_CAP_LIST;
+        self.header.status.set(status);
+        let next = self.header.capabilities_ptr.get();
+        let cap_header = u32::from_le_bytes([
+            PCIE_CAP_ID,
+            next,
+            PCIE_CAP_FLAGS_ROOT_PORT[0],
+            PCIE_CAP_FLAGS_ROOT_PORT[1],
+        ]);
+        let ptr = u8::try_from(cap_offset).expect("capability offset fits in u8");
+        self.header.capabilities_ptr.set(ptr);
+        let base = cap_offset - HEADER_LEN;
+        self.specific.write(base, Width::B4, u64::from(cap_header));
         self.specific
-            .write(cap_offset - 0x40, Width::B4, 0x0042_0010);
-        self.specific
-            .write(cap_offset + 0x0c - 0x40, Width::B4, u64::from(link_cap));
-        self.specific
-            .write(cap_offset + 0x12 - 0x40, Width::B2, u64::from(link_status));
-        self.specific
-            .write(cap_offset + 0x1a - 0x40, Width::B2, u64::from(slot_status));
+            .write(base + PCIE_CAP_LINK_CAP_OFF, Width::B4, u64::from(link_cap));
+        self.specific.write(
+            base + PCIE_CAP_LINK_STS_OFF,
+            Width::B2,
+            u64::from(link_status),
+        );
+        self.specific.write(
+            base + PCIE_CAP_SLOT_STS_OFF,
+            Width::B2,
+            u64::from(slot_status),
+        );
         let root_cap = 0x0001u16; // Bit 0: CRS Software Visibility
         self.specific
-            .write(cap_offset + 0x1e - 0x40, Width::B2, u64::from(root_cap));
+            .write(base + PCIE_CAP_ROOT_CAP_OFF, Width::B2, u64::from(root_cap));
         self.pcie_root_port = Some(PcieRootPortState {
             cap_offset,
+            cap_header,
+            link_cap,
             link_status,
             slot_status,
             root_cap,
@@ -504,60 +550,117 @@ impl PcieFunction {
     }
 }
 
-impl Device for PcieFunction {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
+impl PcieFunction {
+    fn read_single(&mut self, offset: u64, width: Width) -> Option<u64> {
+        let end = offset.checked_add(width.bytes())?;
         if let Some((base, msi)) = &mut self.msi
-            && (*base..*base + 16).contains(&offset)
+            && overlap(offset, width, *base, MSI_CAP_LEN).is_some()
         {
-            return msi.read(offset - *base, width);
+            return (offset >= *base && end <= *base + MSI_CAP_LEN)
+                .then(|| msi.read(offset - *base, width));
         }
         if let Some((base, pm)) = &mut self.pm
-            && (*base..*base + 8).contains(&offset)
+            && overlap(offset, width, *base, PM_CAP_LEN).is_some()
         {
-            return pm.read(offset - *base, width);
+            return (offset >= *base && end <= *base + PM_CAP_LEN)
+                .then(|| pm.read(offset - *base, width));
         }
-        if offset < 0x40 {
-            self.header.read(offset, width)
-        } else {
-            self.specific.read(offset - 0x40, width)
+        if end <= HEADER_LEN {
+            return Some(self.header.read(offset, width));
         }
+        if offset >= HEADER_LEN {
+            return Some(self.specific.read(offset - HEADER_LEN, width));
+        }
+        None
     }
 
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
+    fn write_single(&mut self, offset: u64, width: Width, value: u64) -> bool {
+        let Some(end) = offset.checked_add(width.bytes()) else {
+            return true;
+        };
         if let Some((base, msi)) = &mut self.msi
-            && (*base..*base + 16).contains(&offset)
+            && overlap(offset, width, *base, MSI_CAP_LEN).is_some()
         {
-            msi.write(offset - *base, width, value);
-            return;
+            if offset >= *base && end <= *base + MSI_CAP_LEN {
+                msi.write(offset - *base, width, value);
+                return true;
+            }
+            return false;
         }
         if let Some((base, pm)) = &mut self.pm
-            && (*base..*base + 8).contains(&offset)
+            && overlap(offset, width, *base, PM_CAP_LEN).is_some()
         {
-            pm.write(offset - *base, width, value);
-            return;
+            if offset >= *base && end <= *base + PM_CAP_LEN {
+                pm.write(offset - *base, width, value);
+                return true;
+            }
+            return false;
         }
-        if offset < 0x40 {
+        if end <= HEADER_LEN {
             self.header.write(offset, width, value);
-        } else {
-            self.specific.write(offset - 0x40, width, value);
-            if let Some(rp) = &mut self.pcie_root_port {
+            return true;
+        }
+        if offset >= HEADER_LEN {
+            self.specific.write(offset - HEADER_LEN, width, value);
+            if let Some(rp) = &mut self.pcie_root_port
+                && offset < rp.cap_offset + PCIE_CAP_LEN
+                && end > rp.cap_offset
+            {
+                let base = rp.cap_offset - HEADER_LEN;
+                self.specific
+                    .write(base, Width::B4, u64::from(rp.cap_header));
                 self.specific.write(
-                    rp.cap_offset + 0x12 - 0x40,
+                    base + PCIE_CAP_LINK_CAP_OFF,
+                    Width::B4,
+                    u64::from(rp.link_cap),
+                );
+                self.specific.write(
+                    base + PCIE_CAP_LINK_STS_OFF,
                     Width::B2,
                     u64::from(rp.link_status),
                 );
                 self.specific.write(
-                    rp.cap_offset + 0x1a - 0x40,
+                    base + PCIE_CAP_SLOT_STS_OFF,
                     Width::B2,
                     u64::from(rp.slot_status),
                 );
                 self.specific.write(
-                    rp.cap_offset + 0x1e - 0x40,
+                    base + PCIE_CAP_ROOT_CAP_OFF,
                     Width::B2,
                     u64::from(rp.root_cap),
                 );
-                rp.root_ctl = self.specific.read(rp.cap_offset + 0x1c - 0x40, Width::B2) as u16;
+                let ctl = self
+                    .specific
+                    .read(base + PCIE_CAP_ROOT_CTL_OFF, Width::B2)
+                    .to_le_bytes();
+                rp.root_ctl = u16::from_le_bytes([ctl[0], ctl[1]]);
             }
+            return true;
+        }
+        false
+    }
+}
+
+impl Device for PcieFunction {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if let Some(value) = self.read_single(offset, width) {
+            return value;
+        }
+        let mut out = [0u8; 8];
+        for (slot, addr) in out[..width as usize].iter_mut().zip(offset..) {
+            *slot = self
+                .read_single(addr, Width::B1)
+                .map_or(0, |b| b.to_le_bytes()[0]);
+        }
+        u64::from_le_bytes(out)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if self.write_single(offset, width, value) {
+            return;
+        }
+        for (&byte, addr) in value.to_le_bytes()[..width as usize].iter().zip(offset..) {
+            self.write_single(addr, Width::B1, u64::from(byte));
         }
     }
 }
