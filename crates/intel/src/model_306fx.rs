@@ -16,8 +16,9 @@ const VARIABLE_MTRRS: u32 = 10;
 
 const CPUID: &[((u32, u32), [u32; 4])] = &[
     ((0x0, 0), [MAX_BASIC, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
-    // Leaf 1: VMX/SMX/AVX cleared to match femu-x86 implemented ISA.
-    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x0fba_e39f, 0xbfeb_fbff]),
+    // Leaf 1: VMX/SMX/AVX/FMA/F16C cleared to match femu-x86 implemented ISA;
+    // MOVBE and RDRAND enabled.
+    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x4ffa_e39f, 0xbfeb_fbff]),
     (
         (0x2, 0),
         [0x7603_6301, 0x00f0_b6ff, 0x0000_0000, 0x00c3_0000],
@@ -47,9 +48,11 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x6, 0),
         [0x0000_0077, 0x0000_0002, 0x0000_0009, 0x0000_0000],
     ),
+    // Leaf 7.0: Haswell-EP features implemented by femu-x86 (FSGSBASE, BMI1, SMEP,
+    // BMI2, ERMS, INVPCID); AVX2/HLE/RTM and unmodeled spec-ctrl MSRs cleared.
     (
         (0x7, 0),
-        [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x9c00_0400],
+        [0x0000_0000, 0x0000_0789, 0x0000_0000, 0x0000_0000],
     ),
     (
         (0xa, 0),
@@ -65,8 +68,8 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         [0x0000_0001, 0x0000_0000, 0x0000_0000, 0x0000_0000],
     ),
     ((0x8000_0000, 0), [MAX_EXTENDED, 0, 0, 0]),
-    // LAHF, SYSCALL, NX, PDPE1GB, RDTSCP, Intel 64.
-    ((0x8000_0001, 0), [0, 0, 0x0000_0001, 0x2c10_0800]),
+    // LAHF, LZCNT, SYSCALL, NX, PDPE1GB, RDTSCP, Intel 64.
+    ((0x8000_0001, 0), [0, 0, 0x0000_0021, 0x2c10_0800]),
     // "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz"
     (
         (0x8000_0002, 0),
@@ -106,6 +109,12 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let mut regs = entry.map_or([0; 4], |(_, regs)| *regs);
     if leaf == 1 {
         regs[1] = (regs[1] & 0x00ff_ffff) | ((topology.apic_id & 0xff) << 24);
+    } else if leaf == 4 && subleaf <= 3 {
+        let cores_m1 = topology.cores_per_socket().saturating_sub(1);
+        regs[0] = (regs[0] & 0x03ff_ffff) | ((cores_m1 & 0x3f) << 26);
+        if subleaf == 3 {
+            regs[0] = (regs[0] & !0x03ff_c000) | ((cores_m1 & 0xfff) << 14);
+        }
     }
     regs
 }

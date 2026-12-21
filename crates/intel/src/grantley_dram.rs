@@ -99,6 +99,19 @@ pub struct GrantleyDram {
     /// Per-rank, per-strobe write validity latched by the last CPGC write sequence.
     tx_written: [[bool; STROBES]; RANKS],
     tx_seen_write: [bool; RANKS],
+    /// 16-entry CADB pattern buffer (`(PATCADBPROG0, PATCADBPROG1)`).
+    cadb_lines: [(u32, u32); 16],
+    /// Effective per-rank CKE levels (from last CADB line or `MISCCKECTL` override).
+    cke_level: u8,
+    /// Per-rank DDR4 mode registers MR0..=MR6 (Side A view).
+    mr: [[u16; 7]; RANKS],
+    /// RCD control words written via MR7 (4-bit RC00..RC0F, 8-bit RC1x..RCFx).
+    rcw: [u8; 256],
+    /// Per-rank ZQCL calibration observed.
+    zq_calibrated: [bool; RANKS],
+    /// Per-rank last MPR pattern write (Side A loc 0, Side B loc 3).
+    mpr_pattern: [[u8; 2]; RANKS],
+    cadb_burst_count: u32,
     trace_events: Vec<String>,
     cpgc_count: u32,
     wl_count: u32,
@@ -124,6 +137,13 @@ impl GrantleyDram {
             timing: ChannelTiming::default(),
             tx_written: [[false; STROBES]; RANKS],
             tx_seen_write: [false; RANKS],
+            cadb_lines: [(0, 0); 16],
+            cke_level: 0,
+            mr: [[0; 7]; RANKS],
+            rcw: [0; 256],
+            zq_calibrated: [false; RANKS],
+            mpr_pattern: [[0; 2]; RANKS],
+            cadb_burst_count: 0,
             trace_events: Vec::new(),
             cpgc_count: 0,
             wl_count: 0,
@@ -132,6 +152,30 @@ impl GrantleyDram {
 
     pub fn take_trace_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.trace_events)
+    }
+
+    pub fn mr(&self, rank: usize, reg: usize) -> u16 {
+        self.mr[rank][reg]
+    }
+
+    pub fn rcw(&self, word: usize) -> u8 {
+        self.rcw[word]
+    }
+
+    pub fn zq_calibrated(&self, rank: usize) -> bool {
+        self.zq_calibrated[rank]
+    }
+
+    pub fn cke_level(&self) -> u8 {
+        self.cke_level
+    }
+
+    pub fn mpr_pattern(&self, rank: usize, side: usize) -> u8 {
+        self.mpr_pattern[rank][side]
+    }
+
+    pub fn cadb_burst_count(&self) -> u32 {
+        self.cadb_burst_count
     }
 
     pub fn reset(&mut self) {
@@ -143,6 +187,13 @@ impl GrantleyDram {
         self.ddrio_ext.reset();
         self.tx_written = [[false; STROBES]; RANKS];
         self.tx_seen_write = [false; RANKS];
+        self.cadb_lines = [(0, 0); 16];
+        self.cke_level = 0;
+        self.mr = [[0; 7]; RANKS];
+        self.rcw = [0; 256];
+        self.zq_calibrated = [false; RANKS];
+        self.mpr_pattern = [[0; 2]; RANKS];
+        self.cadb_burst_count = 0;
         self.trace_events.clear();
         self.cpgc_count = 0;
         self.wl_count = 0;
@@ -209,6 +260,99 @@ impl GrantleyDram {
             }
         }
         out
+    }
+
+    fn latch_alert(&mut self) {
+        let alert = self.dp.read_u32(0x164);
+        self.dp.write_u32(0x164, alert | 1);
+        let vmse = self.dp.read_u32(0x308);
+        self.dp.write_u32(0x308, vmse | (1 << 24));
+    }
+
+    /// Execute the programmed CADB pattern buffer (`PATCADBMRS.START..=END`)
+    /// when `CPGC_SEQCTL_0` launches in `Mrs` mode (`INITIALIZATION_MODE == 2`).
+    fn run_cadb_burst(&mut self) {
+        let mrs = self.ctl.read_u32(0x504);
+        let start = ((mrs >> 8) & 0xf) as usize;
+        let end = ((mrs >> 16) & 0xf) as usize;
+        let misc_cke = self.ctl.read_u32(0x544);
+        let cke_ovr = (misc_cke & 0xff) as u8;
+        let cke_on = ((misc_cke >> 15) & 0xff) as u8;
+
+        let mut idx = start;
+        let mut parity_error = false;
+        for _ in 0..16 {
+            let (prog0, prog1) = self.cadb_lines[idx];
+            let mrs_cur = self.ctl.read_u32(0x504);
+            self.ctl
+                .write_u32(0x504, (mrs_cur & !(0xf << 24)) | ((idx as u32) << 24));
+
+            let addr = prog0 & 0x1_ffff;
+            let bank = ((prog0 >> 24) & 0xf) as u8;
+            let cs_active = (!prog1) & 0x3ff;
+            let ctrl = ((prog1 >> 12) & 0xf) as u8;
+            let cke_line = ((prog1 >> 24) & 0x3f) as u8;
+            let par = (prog1 >> 31) & 1;
+
+            let eff_cke = (cke_line & !cke_ovr) | (cke_on & cke_ovr);
+            self.cke_level = eff_cke;
+
+            // Even C/A parity over ACT_n:RAS_n:CAS_n:WE_n, BG1:BG0:BA1:BA0, and A16:0.
+            let ones = ctrl.count_ones() + bank.count_ones() + addr.count_ones();
+            if cs_active != 0 && (ones & 1) != par {
+                parity_error = true;
+            } else {
+                match ctrl {
+                    // MRS / RCD control word (MR7).
+                    0b1000 => {
+                        if bank == 7 {
+                            let (word, data) = if addr & 0xf00 != 0 {
+                                (((addr >> 4) & 0xf0) as usize, (addr & 0xff) as u8)
+                            } else {
+                                (((addr >> 4) & 0x0f) as usize, (addr & 0x0f) as u8)
+                            };
+                            self.rcw[word] = data;
+                        } else if bank <= 6 {
+                            for (rank, mr) in self.mr.iter_mut().enumerate() {
+                                if cs_active & (1 << rank) != 0 && (eff_cke & (1 << rank)) != 0 {
+                                    mr[usize::from(bank)] = addr as u16;
+                                }
+                            }
+                        }
+                    }
+                    // MPR pattern write (Side A loc 0, Side B inverted loc 3).
+                    0b1100 => {
+                        for (rank, mpr) in self.mpr_pattern.iter_mut().enumerate() {
+                            if cs_active & (1 << rank) != 0 && (eff_cke & (1 << rank)) != 0 {
+                                if bank == 0 {
+                                    mpr[0] = addr as u8;
+                                } else if bank == 0xc {
+                                    mpr[1] = (addr ^ 0x2bf8) as u8;
+                                }
+                            }
+                        }
+                    }
+                    // ZQCL (A10 high).
+                    0b1110 if addr & (1 << 10) != 0 => {
+                        for (rank, zq) in self.zq_calibrated.iter_mut().enumerate() {
+                            if cs_active & (1 << rank) != 0 && (eff_cke & (1 << rank)) != 0 {
+                                *zq = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if idx == end {
+                break;
+            }
+            idx = (idx + 1) & 0xf;
+        }
+        if parity_error {
+            self.latch_alert();
+        }
+        self.cadb_burst_count += 1;
     }
 
     fn clear_cpgc_errors(&mut self) {
@@ -328,10 +472,7 @@ impl GrantleyDram {
                 .zip(&self.timing.cmd_center_pi)
                 .any(|(&v, &c)| (v - c).abs() > self.timing.cmd_half_eye_pi);
             if cmd_fail {
-                let alert = self.dp.read_u32(0x164);
-                self.dp.write_u32(0x164, alert | 1);
-                let vmse = self.dp.read_u32(0x308);
-                self.dp.write_u32(0x308, vmse | (1 << 24));
+                self.latch_alert();
             }
             // Read/Write DQ/DQS timing windows (CPGC_SUBSEQ0_CTL 0x310 bits 23:20:
             // 0 = Read, 1 = Write).
@@ -473,13 +614,19 @@ impl GrantleyDram {
                 }
                 if value & (1 << 0) != 0 {
                     let mode = (value >> 8) & 0x3;
-                    if ch == 0 && mode == 1 && self.run_cpgc_feedback() {
-                        err |= 1;
+                    if ch == 0 {
+                        match mode {
+                            1 if self.run_cpgc_feedback() => err |= 1,
+                            2 => self.run_cadb_burst(),
+                            _ => {}
+                        }
                     }
                     err |= 1 << (16 + ch);
                 }
                 self.test.write_u32(0x204, err);
-                self.test.write_u32(offset, value & !0x5);
+                // Only LOCAL_CLEAR_ERRS (bit 2) self-clears; LOCAL_START_TEST (bit 0)
+                // remains set until software clears it after completion.
+                self.test.write_u32(offset, value & !0x4);
             }
             _ => {}
         }
@@ -544,7 +691,44 @@ impl Device for GrantleyDram {
                 self.ddrio_ext.write(local, width, value);
                 self.handle_ddrio_write(true, local);
             }
-            CTL_BASE => self.ctl.write(local, width, value),
+            CTL_BASE => {
+                let aligned = local & !3;
+                let prev_mrs = if aligned == 0x504 {
+                    self.ctl.read_u32(0x504)
+                } else {
+                    0
+                };
+                self.ctl.write(local, width, value);
+                match aligned {
+                    // PATCADBMRS: MRS_CURRENT_POINTER (bits 27:24) is read-only.
+                    0x504 => {
+                        let raw = self.ctl.read_u32(0x504);
+                        self.ctl
+                            .write_u32(0x504, (raw & !(0xf << 24)) | (prev_mrs & (0xf << 24)));
+                    }
+                    // PATCADBWRPNTR: 4-bit write pointer.
+                    0x52c => {
+                        let wr = self.ctl.read_u32(0x52c) & 0xf;
+                        self.ctl.write_u32(0x52c, wr);
+                    }
+                    // PATCADBPROG1: commit (PROG0, PROG1) entry and advance write pointer.
+                    0x534 if local + width.bytes() == 0x538 => {
+                        let ptr = (self.ctl.read_u32(0x52c) & 0xf) as usize;
+                        let prog0 = self.ctl.read_u32(0x530);
+                        let prog1 = self.ctl.read_u32(0x534);
+                        self.cadb_lines[ptr] = (prog0, prog1);
+                        self.ctl.write_u32(0x52c, ((ptr + 1) & 0xf) as u32);
+                    }
+                    // MISCCKECTL: update overridden rank CKE levels immediately.
+                    0x544 => {
+                        let cke_reg = self.ctl.read_u32(0x544);
+                        let cke_ovr = (cke_reg & 0xff) as u8;
+                        let cke_on = ((cke_reg >> 15) & 0xff) as u8;
+                        self.cke_level = (self.cke_level & !cke_ovr) | (cke_on & cke_ovr);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -574,6 +758,13 @@ impl Device for GrantleyDram {
             DDRIO_BASE => self.ddrio.name(local),
             DDRIO_EXT_BASE => self.ddrio_ext.name(local),
             CTL_BASE => match local {
+                0x500 => Some("patcadbctl".into()),
+                0x504 => Some("patcadbmrs".into()),
+                0x52c => Some("patcadbwrpntr".into()),
+                0x530 => Some("patcadbprog0".into()),
+                0x534 => Some("patcadbprog1".into()),
+                0x540 => Some("cpgc_miscodtctl".into()),
+                0x544 => Some("cpgc_miscckectl".into()),
                 0x558..0x568 => Some(format!("cpgc_err_data{}", (local - 0x558) / 4)),
                 0x568 => Some("cpgc_err_chunk".into()),
                 0x56c => Some("cpgc_err_byte".into()),
@@ -582,5 +773,104 @@ impl Device for GrantleyDram {
             },
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(device: u16) -> Identity {
+        Identity::intel(device, 0x02, 0x08_80_00, 0x80)
+    }
+
+    fn prog1(cs_mask: u32, ctrl: u32, cke: u32, addr: u32, bank: u32, flip_parity: bool) -> u32 {
+        let ones = ctrl.count_ones() + bank.count_ones() + addr.count_ones();
+        let par = (ones & 1) ^ u32::from(flip_parity);
+        ((!cs_mask) & 0x3ff) | (ctrl << 12) | (cke << 24) | (par << 31)
+    }
+
+    fn launch_mrs(dram: &mut GrantleyDram, start: u32, end: u32, prev_cur: u32) {
+        // Attempt to clobber read-only MRS_CURRENT_POINTER (bits 27:24) with 0xf.
+        dram.write(
+            CTL_BASE + 0x504,
+            Width::B4,
+            u64::from(3 | (start << 8) | (end << 16) | (0xf << 24)),
+        );
+        assert_eq!(
+            (dram.read(CTL_BASE + 0x504, Width::B4) >> 24) & 0xf,
+            u64::from(prev_cur)
+        );
+        // fstart cadence: arm mode=Mrs (0x200), launch with START+CLEAR (0x205),
+        // expect CLEAR self-cleared and START held (0x201), GLOBALERR done set.
+        dram.write(TEST_BASE + 0x208, Width::B4, 0x200);
+        assert_eq!(dram.read(TEST_BASE + 0x208, Width::B4), 0x200);
+        dram.write(TEST_BASE + 0x208, Width::B4, 0x205);
+        assert_eq!(dram.read(TEST_BASE + 0x208, Width::B4), 0x201);
+        assert_ne!(dram.read(TEST_BASE + 0x204, Width::B4) & (1 << 16), 0);
+        dram.write(TEST_BASE + 0x208, Width::B4, 0x204);
+        assert_eq!(dram.read(TEST_BASE + 0x208, Width::B4), 0x200);
+    }
+
+    #[test]
+    fn cadb_mrs_cke_and_parity_alert() {
+        let mut dram =
+            GrantleyDram::new(id(0x2f71), id(0x2fb0), id(0x2fb2), id(0x2fbc), id(0x2fbd));
+
+        // Hold rank 0 CKE low via MISCCKECTL override while line drives CKE high.
+        dram.write(CTL_BASE + 0x544, Width::B4, 0x01);
+        dram.write(CTL_BASE + 0x52c, Width::B4, 0);
+        let mr0_addr = 0x0b20;
+        dram.write(CTL_BASE + 0x530, Width::B4, u64::from(mr0_addr));
+        dram.write(
+            CTL_BASE + 0x534,
+            Width::B4,
+            u64::from(prog1(1, 0b1000, 0x01, mr0_addr, 0, false)),
+        );
+        assert_eq!(dram.read(CTL_BASE + 0x52c, Width::B4), 1);
+        launch_mrs(&mut dram, 0, 0, 0);
+        assert_eq!(dram.mr(0, 0), 0);
+        assert_eq!(dram.cke_level(), 0);
+
+        // Raise rank 0 CKE override, send MR0, RCW RC0F=0x5, ZQCL, and MPR pattern write.
+        dram.write(CTL_BASE + 0x544, Width::B4, 0x01 | (0x01 << 15));
+        dram.write(CTL_BASE + 0x52c, Width::B4, 0);
+        let rcw_addr = 0x00f5;
+        let mpr_addr = 0x0055;
+        let zqcl_addr = 1 << 10;
+        let entries = [
+            (mr0_addr, prog1(1, 0b1000, 0, mr0_addr, 0, false)),
+            (
+                rcw_addr | (7 << 24),
+                prog1(0b11, 0b1000, 0, rcw_addr, 7, false),
+            ),
+            (zqcl_addr, prog1(1, 0b1110, 0, zqcl_addr, 0, false)),
+            (mpr_addr, prog1(1, 0b1100, 0, mpr_addr, 0, false)),
+        ];
+        for (p0, p1) in entries {
+            dram.write(CTL_BASE + 0x530, Width::B4, u64::from(p0));
+            dram.write(CTL_BASE + 0x534, Width::B4, u64::from(p1));
+        }
+        assert_eq!(dram.read(CTL_BASE + 0x52c, Width::B4), 4);
+        launch_mrs(&mut dram, 0, 3, 0);
+        assert_eq!(dram.mr(0, 0), mr0_addr as u16);
+        assert_eq!(dram.rcw(0x0f), 0x5);
+        assert!(dram.zq_calibrated(0));
+        assert_eq!(dram.mpr_pattern(0, 0), 0x55);
+        assert_eq!(dram.read(DP_BASE + 0x164, Width::B4) & 1, 0);
+        assert_eq!(dram.cadb_burst_count(), 2);
+
+        // Inverted C/A parity on PREA latches ALERTSIGNAL and VMSE_ERROR.
+        dram.write(CTL_BASE + 0x52c, Width::B4, 0);
+        let prea = 1 << 10;
+        dram.write(CTL_BASE + 0x530, Width::B4, u64::from(prea));
+        dram.write(
+            CTL_BASE + 0x534,
+            Width::B4,
+            u64::from(prog1(1, 0b1010, 0, prea, 0, true)),
+        );
+        launch_mrs(&mut dram, 0, 0, 3);
+        assert_eq!(dram.read(DP_BASE + 0x164, Width::B4) & 1, 1);
+        assert_ne!(dram.read(DP_BASE + 0x308, Width::B4) & (1 << 24), 0);
     }
 }
