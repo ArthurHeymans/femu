@@ -25,6 +25,7 @@
 
 use std::collections::VecDeque;
 
+use tock_registers::{LocalRegisterCopy, RegisterLongName, fields::FieldValue, register_bitfields};
 use zerocopy::{FromBytes, IntoBytes, byteorder::network_endian::U16};
 
 use crate::frame::{
@@ -51,7 +52,7 @@ impl<'a> Lan<'a> {
         let (eth, rest) = EthHdr::ref_from_prefix(frame).ok()?;
         let (vid, ethertype, l3) = if eth.ethertype.get() == ETH_TYPE_VLAN {
             let (tag, l3) = VlanTag::ref_from_prefix(rest).ok()?;
-            (Some(tag.tci.get() & 0x0fff), tag.ethertype.get(), l3)
+            (Some(TCI::VID.read(tag.tci.get())), tag.ethertype.get(), l3)
         } else {
             (None, eth.ethertype.get(), rest)
         };
@@ -67,7 +68,6 @@ impl<'a> Lan<'a> {
 const HEADER_REVISION: u8 = 1;
 const HEADER: usize = 16;
 const CHECKSUM: usize = 4;
-const PACKAGE_CHANNEL: u8 = 0x1f;
 const AEN_TYPE: u8 = 0xff;
 
 /// Command types (Table 21).
@@ -121,31 +121,100 @@ const AEN_LINK_STATUS_CHANGE: u8 = 0x00;
 const AEN_CONFIG_REQUIRED: u8 = 0x01;
 const AEN_HOST_DRIVER: u8 = 0x02;
 
-/// AEN Control bits (Table 42) this model implements.
-const AEN_CTL_LINK: u32 = 1 << 0;
-const AEN_CTL_CONFIG: u32 = 1 << 1;
-const AEN_CTL_HOST: u32 = 1 << 2;
+register_bitfields![u8,
+    /// Channel ID (8.2.1.5): the package and the internal channel, 0x1f for the package itself.
+    CHANNEL_ID [
+        CHANNEL OFFSET(0) NUMBITS(5) [Package = 0x1f],
+        PACKAGE OFFSET(5) NUMBITS(3) []
+    ],
+    /// The last byte of Set MAC Address (Tables 66, 68 and 69).
+    MAC_FLAGS [
+        ENABLE OFFSET(0) NUMBITS(1) [],
+        ADDRESS_TYPE OFFSET(5) NUMBITS(3) [Unicast = 0, Multicast = 1]
+    ],
+    /// The last byte of Set VLAN Filter (Tables 56 and 58).
+    VLAN_FLAGS [
+        ENABLE OFFSET(0) NUMBITS(1) []
+    ]
+];
 
-/// Broadcast packet filter bits (Table 73).
-pub const BCAST_ARP: u32 = 1 << 0;
-pub const BCAST_DHCP_CLIENT: u32 = 1 << 1;
-pub const BCAST_DHCP_SERVER: u32 = 1 << 2;
-pub const BCAST_NETBIOS: u32 = 1 << 3;
+register_bitfields![u16,
+    /// Flags and payload length of the control packet header (Table 10).
+    FLAGS_LENGTH [
+        LENGTH OFFSET(0) NUMBITS(12) []
+    ],
+    /// IEEE 802.1Q tag control information (Table 55).
+    TCI [
+        VID OFFSET(0) NUMBITS(12) []
+    ]
+];
 
-/// Multicast packet filter bits (Table 78).
-pub const MCAST_IPV6_NA: u32 = 1 << 0;
-pub const MCAST_IPV6_RA: u32 = 1 << 1;
-pub const MCAST_DHCPV6_RELAY: u32 = 1 << 2;
-pub const MCAST_DHCPV6_CLIENTS: u32 = 1 << 3;
-pub const MCAST_IPV6_MLD: u32 = 1 << 4;
-pub const MCAST_IPV6_NS: u32 = 1 << 5;
-pub const MCAST_LLDP: u32 = 1 << 6;
-pub const MCAST_MDNS_V4: u32 = 1 << 7;
-pub const MCAST_MDNS_V6: u32 = 1 << 8;
+register_bitfields![u32,
+    /// AEN Control, the AENs this model implements (Table 42).
+    pub AEN_CONTROL [
+        LINK_STATUS OFFSET(0) NUMBITS(1) [],
+        CONFIG_REQUIRED OFFSET(1) NUMBITS(1) [],
+        HOST_DRIVER OFFSET(2) NUMBITS(1) []
+    ],
+    /// Broadcast Packet Filter Settings (Table 73).
+    pub BROADCAST [
+        ARP OFFSET(0) NUMBITS(1) [],
+        DHCP_CLIENT OFFSET(1) NUMBITS(1) [],
+        DHCP_SERVER OFFSET(2) NUMBITS(1) [],
+        NETBIOS OFFSET(3) NUMBITS(1) []
+    ],
+    /// Multicast Packet Filter Settings (Table 78).
+    pub MULTICAST [
+        IPV6_NA OFFSET(0) NUMBITS(1) [],
+        IPV6_RA OFFSET(1) NUMBITS(1) [],
+        DHCPV6_RELAY OFFSET(2) NUMBITS(1) [],
+        DHCPV6_CLIENTS OFFSET(3) NUMBITS(1) [],
+        IPV6_MLD OFFSET(4) NUMBITS(1) [],
+        IPV6_NS OFFSET(5) NUMBITS(1) [],
+        LLDP OFFSET(6) NUMBITS(1) [],
+        MDNS_V4 OFFSET(7) NUMBITS(1) [],
+        MDNS_V6 OFFSET(8) NUMBITS(1) []
+    ],
+    /// Link Status (Table 51), the fields of a full-duplex copper link.
+    LINK_STATUS [
+        LINK_UP OFFSET(0) NUMBITS(1) [],
+        SPEED_DUPLEX OFFSET(1) NUMBITS(4) [
+            Base10TFull = 0x2,
+            Base100TxFull = 0x5,
+            Base1000TFull = 0x7
+        ],
+        AUTONEG_ENABLED OFFSET(5) NUMBITS(1) [],
+        AUTONEG_COMPLETE OFFSET(6) NUMBITS(1) [],
+        PARTNER_1000T_FULL OFFSET(9) NUMBITS(1) [],
+        PARTNER_100TX_FULL OFFSET(12) NUMBITS(1) [],
+        PARTNER_10T_FULL OFFSET(14) NUMBITS(1) []
+    ],
+    /// Other Indications of Get Link Status (Table 52).
+    OTHER_INDICATIONS [
+        HOST_DRIVER OFFSET(0) NUMBITS(1) []
+    ],
+    /// Capabilities Flags (Table 90).
+    CAPABILITIES [
+        HOST_DRIVER_STATUS OFFSET(1) NUMBITS(1) [],
+        ALL_MULTICAST OFFSET(4) NUMBITS(1) []
+    ],
+    /// Configuration Flags of Get Parameters (Table 97).
+    CONFIGURATION [
+        BROADCAST_FILTER OFFSET(0) NUMBITS(1) [],
+        CHANNEL_ENABLED OFFSET(1) NUMBITS(1) [],
+        NETWORK_TX OFFSET(2) NUMBITS(1) [],
+        MULTICAST_FILTER OFFSET(3) NUMBITS(1) []
+    ]
+];
 
-/// Capabilities flags (Table 90).
-const CAP_HOST_DRIVER_STATUS: u32 = 1 << 1;
-const CAP_ALL_MULTICAST: u32 = 1 << 4;
+pub type AenControl = LocalRegisterCopy<u32, AEN_CONTROL::Register>;
+pub type BroadcastFilter = LocalRegisterCopy<u32, BROADCAST::Register>;
+pub type MulticastFilter = LocalRegisterCopy<u32, MULTICAST::Register>;
+
+/// Whether every bit of `value` is one of `caps`.
+fn within<R: RegisterLongName>(value: u32, caps: LocalRegisterCopy<u32, R>) -> bool {
+    value & !caps.get() == 0
+}
 
 /// Configuration of a [`NcsiNic`].
 #[derive(Debug, Clone)]
@@ -169,10 +238,10 @@ pub struct NcsiConfig {
     /// Number of VLAN filters per channel, at most 15.
     pub vlan_filters: u8,
     /// Broadcast and multicast packet filters the channels offer (Tables 73 and 78).
-    pub broadcast_caps: u32,
-    pub multicast_caps: u32,
+    pub broadcast_caps: BroadcastFilter,
+    pub multicast_caps: MulticastFilter,
     /// AEN types the channels can send (Table 42).
-    pub aen_caps: u32,
+    pub aen_caps: AenControl,
     /// Whether the host driver is running, as reported in Get Link Status.
     pub host_driver: bool,
 }
@@ -190,9 +259,31 @@ impl Default for NcsiConfig {
             multicast_filters: 1,
             mixed_filters: 2,
             vlan_filters: 2,
-            broadcast_caps: BCAST_ARP | BCAST_DHCP_CLIENT | BCAST_DHCP_SERVER | BCAST_NETBIOS,
-            multicast_caps: 0x1ff,
-            aen_caps: AEN_CTL_LINK | AEN_CTL_CONFIG | AEN_CTL_HOST,
+            broadcast_caps: BroadcastFilter::new(
+                (BROADCAST::ARP::SET
+                    + BROADCAST::DHCP_CLIENT::SET
+                    + BROADCAST::DHCP_SERVER::SET
+                    + BROADCAST::NETBIOS::SET)
+                    .value,
+            ),
+            multicast_caps: MulticastFilter::new(
+                (MULTICAST::IPV6_NA::SET
+                    + MULTICAST::IPV6_RA::SET
+                    + MULTICAST::DHCPV6_RELAY::SET
+                    + MULTICAST::DHCPV6_CLIENTS::SET
+                    + MULTICAST::IPV6_MLD::SET
+                    + MULTICAST::IPV6_NS::SET
+                    + MULTICAST::LLDP::SET
+                    + MULTICAST::MDNS_V4::SET
+                    + MULTICAST::MDNS_V6::SET)
+                    .value,
+            ),
+            aen_caps: AenControl::new(
+                (AEN_CONTROL::LINK_STATUS::SET
+                    + AEN_CONTROL::CONFIG_REQUIRED::SET
+                    + AEN_CONTROL::HOST_DRIVER::SET)
+                    .value,
+            ),
             host_driver: false,
         }
     }
@@ -303,11 +394,11 @@ struct Channel {
     /// The MAC address filters; `None` is a disabled filter.
     macs: Vec<Option<[u8; 6]>>,
     /// The broadcast filter settings, `None` when the filter is off and all broadcasts pass.
-    broadcast: Option<u32>,
-    multicast: Option<u32>,
+    broadcast: Option<BroadcastFilter>,
+    multicast: Option<MulticastFilter>,
     vlan_mode: VlanMode,
     vlans: Vec<Option<u16>>,
-    aen: u32,
+    aen: AenControl,
     aen_mc_id: u8,
     link_settings: u32,
     flow_control: u8,
@@ -329,7 +420,7 @@ impl Channel {
             multicast: None,
             vlan_mode: VlanMode::Disabled,
             vlans: Vec::new(),
-            aen: 0,
+            aen: AenControl::new(0),
             aen_mc_id: 0,
             link_settings: 0,
             flow_control: 0,
@@ -351,7 +442,7 @@ impl Channel {
         self.multicast = None;
         self.vlan_mode = VlanMode::Disabled;
         self.vlans = vec![None; usize::from(cfg.vlan_filters)];
-        self.aen = 0;
+        self.aen.set(0);
         self.aen_mc_id = 0;
         self.link_settings = 0;
         self.link_reported = false;
@@ -397,32 +488,48 @@ impl Channel {
         if *da == BROADCAST {
             return self
                 .broadcast
-                .is_none_or(|mask| broadcast_kinds(&lan) & mask != 0);
+                .is_none_or(|f| f.any_matching_bits_set(broadcast_kinds(&lan)));
         }
-        if da[0] & 1 != 0 {
+        if is_group(da) {
             if self.has_multicast(cfg, da) {
                 return true;
             }
             return self
                 .multicast
-                .is_none_or(|mask| multicast_kinds(&lan) & mask != 0);
+                .is_none_or(|f| f.any_matching_bits_set(multicast_kinds(&lan)));
         }
         self.has_unicast(cfg, da)
     }
 
+    /// Link Status and Other Indications (Tables 51 and 52).
     fn link_status(&self, cfg: &NcsiConfig, host_driver: bool) -> [u32; 2] {
         let mut status = 0;
         if self.link_up() {
-            // Table 51: speed and duplex 10BASE-T FD, 100BASE-TX FD or 1000BASE-T FD, auto
-            // negotiation complete, and the same speed in the link partner's advertisement.
-            let (code, partner) = match cfg.link_mbps {
-                10 => (0x2, 1 << 14),
-                100 => (0x5, 1 << 12),
-                _ => (0x7, 1 << 9),
+            // A full-duplex link, auto negotiated, with the same speed in the link partner's
+            // advertisement.
+            let (speed, partner) = match cfg.link_mbps {
+                10 => (
+                    LINK_STATUS::SPEED_DUPLEX::Base10TFull,
+                    LINK_STATUS::PARTNER_10T_FULL::SET,
+                ),
+                100 => (
+                    LINK_STATUS::SPEED_DUPLEX::Base100TxFull,
+                    LINK_STATUS::PARTNER_100TX_FULL::SET,
+                ),
+                _ => (
+                    LINK_STATUS::SPEED_DUPLEX::Base1000TFull,
+                    LINK_STATUS::PARTNER_1000T_FULL::SET,
+                ),
             };
-            status = 1 | code << 1 | 1 << 5 | 1 << 6 | partner;
+            status = (LINK_STATUS::LINK_UP::SET
+                + speed
+                + LINK_STATUS::AUTONEG_ENABLED::SET
+                + LINK_STATUS::AUTONEG_COMPLETE::SET
+                + partner)
+                .value;
         }
-        [status, u32::from(host_driver)]
+        let other = OTHER_INDICATIONS::HOST_DRIVER.val(u32::from(host_driver));
+        [status, other.value]
     }
 }
 
@@ -493,7 +600,7 @@ impl NcsiNic {
         for i in 0..self.channels.len() {
             if self.selected
                 && self.channels[i].enabled
-                && self.channels[i].aen & AEN_CTL_CONFIG != 0
+                && self.channels[i].aen.is_set(AEN_CONTROL::CONFIG_REQUIRED)
             {
                 self.send_aen(i, AEN_CONFIG_REQUIRED, &[]);
             }
@@ -503,7 +610,7 @@ impl NcsiNic {
     }
 
     fn channel_id(&self, index: usize) -> u8 {
-        self.cfg.package << 5 | index as u8
+        (CHANNEL_ID::PACKAGE.val(self.cfg.package) + CHANNEL_ID::CHANNEL.val(index as u8)).value
     }
 
     fn push(&mut self, packet: Vec<u8>) {
@@ -533,7 +640,7 @@ impl NcsiNic {
             }
             if up != self.channels[i].link_reported {
                 self.channels[i].link_reported = up;
-                if aen & AEN_CTL_LINK != 0 {
+                if aen.is_set(AEN_CONTROL::LINK_STATUS) {
                     let status = self.channels[i].link_status(&self.cfg, host);
                     let mut data = status[0].to_be_bytes().to_vec();
                     data.extend_from_slice(&0u32.to_be_bytes());
@@ -542,7 +649,7 @@ impl NcsiNic {
             }
             if host != self.channels[i].host_reported {
                 self.channels[i].host_reported = host;
-                if aen & AEN_CTL_HOST != 0 {
+                if aen.is_set(AEN_CONTROL::HOST_DRIVER) {
                     self.send_aen(i, AEN_HOST_DRIVER, &u32::from(host).to_be_bytes());
                 }
             }
@@ -555,7 +662,7 @@ impl NcsiNic {
             self.stats.dropped += 1;
             return;
         };
-        if c.package() != self.cfg.package {
+        if CHANNEL_ID::PACKAGE.read(c.channel) != self.cfg.package {
             return;
         }
         self.stats.rx_packets += 1;
@@ -564,8 +671,8 @@ impl NcsiNic {
             self.stats.dropped += 1;
             return;
         }
-        let internal = c.channel & PACKAGE_CHANNEL;
-        let is_package = internal == PACKAGE_CHANNEL;
+        let internal = CHANNEL_ID::CHANNEL.read(c.channel);
+        let is_package = CHANNEL_ID::CHANNEL::Package.matches_all(c.channel);
         if !is_package && usize::from(internal) >= self.channels.len() {
             self.stats.dropped += 1;
             return;
@@ -676,11 +783,11 @@ impl NcsiNic {
             }
             cmd::AEN_ENABLE => {
                 let control = be32(c.payload, 4);
-                if control & !self.cfg.aen_caps != 0 {
+                if !within(control, self.cfg.aen_caps) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 let ch = &mut self.channels[index];
-                ch.aen = control;
+                ch.aen.set(control);
                 ch.aen_mc_id = c.payload[3];
                 ok(Vec::new())
             }
@@ -701,9 +808,9 @@ impl NcsiNic {
                 ok(data)
             }
             cmd::SET_VLAN_FILTER => {
-                let vid = be16(c.payload, 2) & 0x0fff;
+                let vid = TCI::VID.read(be16(c.payload, 2));
                 let index_1 = usize::from(c.payload[6]);
-                let enable = c.payload[7] & 1 != 0;
+                let enable = VLAN_FLAGS::ENABLE.is_set(c.payload[7]);
                 let ch = &mut self.channels[index];
                 if index_1 == 0 || index_1 > ch.vlans.len() {
                     return fail(REASON_INVALID_PARAMETER);
@@ -731,13 +838,12 @@ impl NcsiNic {
                 };
                 let mac = [m0, m1, m2, m3, m4, m5];
                 let number = usize::from(number);
-                let kind = flags >> 5;
-                let enable = flags & 1 != 0;
+                let kind = MAC_FLAGS::ADDRESS_TYPE.read_as_enum(flags);
                 let ch = &mut self.channels[index];
-                if number == 0 || number > ch.macs.len() || kind > 1 {
+                let Some(kind) = kind.filter(|_| (1..=ch.macs.len()).contains(&number)) else {
                     return fail(REASON_INVALID_PARAMETER);
-                }
-                if !enable {
+                };
+                if !MAC_FLAGS::ENABLE.is_set(flags) {
                     ch.macs[number - 1] = None;
                     return ok(Vec::new());
                 }
@@ -745,7 +851,11 @@ impl NcsiNic {
                     return fail(REASON_MAC_ZERO);
                 }
                 let (unicast, multicast) = self.cfg.filter_kinds(number - 1);
-                if (kind == 0 && !unicast) || (kind == 1 && !multicast) || (mac[0] & 1 != kind) {
+                let fits = match kind {
+                    MAC_FLAGS::ADDRESS_TYPE::Value::Unicast => unicast && !is_group(&mac),
+                    MAC_FLAGS::ADDRESS_TYPE::Value::Multicast => multicast && is_group(&mac),
+                };
+                if !fits {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 ch.macs[number - 1] = Some(mac);
@@ -753,10 +863,10 @@ impl NcsiNic {
             }
             cmd::ENABLE_BROADCAST_FILTER => {
                 let mask = be32(c.payload, 0);
-                if mask & !self.cfg.broadcast_caps != 0 {
+                if !within(mask, self.cfg.broadcast_caps) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
-                self.channels[index].broadcast = Some(mask);
+                self.channels[index].broadcast = Some(BroadcastFilter::new(mask));
                 ok(Vec::new())
             }
             cmd::DISABLE_BROADCAST_FILTER => {
@@ -765,10 +875,10 @@ impl NcsiNic {
             }
             cmd::ENABLE_MULTICAST_FILTER => {
                 let mask = be32(c.payload, 0);
-                if mask & !self.cfg.multicast_caps != 0 {
+                if !within(mask, self.cfg.multicast_caps) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
-                self.channels[index].multicast = Some(mask);
+                self.channels[index].multicast = Some(MulticastFilter::new(mask));
                 ok(Vec::new())
             }
             cmd::DISABLE_MULTICAST_FILTER => {
@@ -836,7 +946,7 @@ impl NcsiNic {
             }
             cmd::AEN_ENABLE if c.payload.len() == 8 => {
                 let control = be32(c.payload, 4);
-                if control & !self.cfg.aen_caps != 0 {
+                if !within(control, self.cfg.aen_caps) {
                     return (CODE_FAILED, REASON_INVALID_PARAMETER, Vec::new());
                 }
                 done
@@ -874,14 +984,15 @@ impl NcsiNic {
 
     fn capabilities_data(&self) -> Vec<u8> {
         let c = &self.cfg;
-        let flags = CAP_HOST_DRIVER_STATUS | CAP_ALL_MULTICAST;
+        let flags =
+            (CAPABILITIES::HOST_DRIVER_STATUS::SET + CAPABILITIES::ALL_MULTICAST::SET).value;
         let mut data = Vec::new();
         for v in [
             flags,
-            c.broadcast_caps,
-            c.multicast_caps,
+            c.broadcast_caps.get(),
+            c.multicast_caps.get(),
             0x4000,
-            c.aen_caps,
+            c.aen_caps.get(),
         ] {
             data.extend_from_slice(&v.to_be_bytes());
         }
@@ -912,10 +1023,11 @@ impl NcsiNic {
                 vlan_flags |= 1 << i;
             }
         }
-        let config = u32::from(ch.broadcast.is_some())
-            | u32::from(ch.enabled) << 1
-            | u32::from(ch.network_tx) << 2
-            | u32::from(ch.multicast.is_some()) << 3;
+        let config = (CONFIGURATION::BROADCAST_FILTER.val(u32::from(ch.broadcast.is_some()))
+            + CONFIGURATION::CHANNEL_ENABLED.val(u32::from(ch.enabled))
+            + CONFIGURATION::NETWORK_TX.val(u32::from(ch.network_tx))
+            + CONFIGURATION::MULTICAST_FILTER.val(u32::from(ch.multicast.is_some())))
+        .value;
         let mut data = vec![
             ch.macs.len() as u8,
             0,
@@ -926,10 +1038,11 @@ impl NcsiNic {
         ];
         data.extend_from_slice(&vlan_flags.to_be_bytes());
         data.extend_from_slice(&ch.link_settings.to_be_bytes());
-        data.extend_from_slice(&ch.broadcast.unwrap_or(0).to_be_bytes());
+        let broadcast = ch.broadcast.map_or(0, |f| f.get());
+        data.extend_from_slice(&broadcast.to_be_bytes());
         data.extend_from_slice(&config.to_be_bytes());
         data.extend_from_slice(&[ch.vlan_mode as u8, ch.flow_control, 0, 0]);
-        data.extend_from_slice(&ch.aen.to_be_bytes());
+        data.extend_from_slice(&ch.aen.get().to_be_bytes());
         for m in &ch.macs {
             data.extend_from_slice(&m.unwrap_or([0; 6]));
         }
@@ -1025,7 +1138,7 @@ impl<'a> Command<'a> {
         if pkt.len() < HEADER + CHECKSUM || pkt[1] != HEADER_REVISION {
             return None;
         }
-        let len = usize::from(be16(pkt, 6) & 0x0fff);
+        let len = usize::from(FLAGS_LENGTH::LENGTH.read(be16(pkt, 6)));
         let padded = len.next_multiple_of(4);
         if pkt.len() < HEADER + padded + CHECKSUM {
             return None;
@@ -1040,10 +1153,6 @@ impl<'a> Command<'a> {
             payload: &pkt[HEADER..HEADER + len],
             checksum_bad,
         })
-    }
-
-    fn package(&self) -> u8 {
-        self.channel >> 5
     }
 }
 
@@ -1081,6 +1190,11 @@ fn ethernet(packet: &[u8]) -> Vec<u8> {
     let mut frame = [eth.as_bytes(), packet].concat();
     frame.resize(frame.len().max(MIN_FRAME), 0);
     frame
+}
+
+/// Whether a MAC address is a group (multicast or broadcast) address.
+fn is_group(mac: &[u8; 6]) -> bool {
+    mac[0] & 1 != 0
 }
 
 fn be16(b: &[u8], off: usize) -> u16 {
@@ -1127,40 +1241,40 @@ fn icmpv6_type(lan: &Lan<'_>) -> Option<u8> {
 }
 
 /// Which broadcast filters of Table 73 a broadcast frame matches.
-fn broadcast_kinds(lan: &Lan<'_>) -> u32 {
+fn broadcast_kinds(lan: &Lan<'_>) -> FieldValue<u32, BROADCAST::Register> {
     if lan.ethertype == ETH_TYPE_ARP {
-        return BCAST_ARP;
+        return BROADCAST::ARP::SET;
     }
     match udp_dst_port(lan) {
-        Some(68) => BCAST_DHCP_CLIENT,
-        Some(67) => BCAST_DHCP_SERVER,
-        Some(137 | 138) => BCAST_NETBIOS,
-        _ => 0,
+        Some(68) => BROADCAST::DHCP_CLIENT::SET,
+        Some(67) => BROADCAST::DHCP_SERVER::SET,
+        Some(137 | 138) => BROADCAST::NETBIOS::SET,
+        _ => FieldValue::none(),
     }
 }
 
 /// Which multicast filters of Table 78 a multicast frame matches.
-fn multicast_kinds(lan: &Lan<'_>) -> u32 {
+fn multicast_kinds(lan: &Lan<'_>) -> FieldValue<u32, MULTICAST::Register> {
     let da = *lan.da;
     let icmp = icmpv6_type(lan);
     let port = udp_dst_port(lan);
-    let mut kinds = 0;
+    let mut kinds = FieldValue::none();
     if da == [0x33, 0x33, 0, 0, 0, 1] {
         match icmp {
-            Some(136) => kinds |= MCAST_IPV6_NA,
-            Some(134) => kinds |= MCAST_IPV6_RA,
-            Some(130..=132) => kinds |= MCAST_IPV6_MLD,
+            Some(136) => kinds += MULTICAST::IPV6_NA::SET,
+            Some(134) => kinds += MULTICAST::IPV6_RA::SET,
+            Some(130..=132) => kinds += MULTICAST::IPV6_MLD::SET,
             _ => {}
         }
     }
     if da[0..2] == [0x33, 0x33] && da[2] == 0xff && icmp == Some(135) {
-        kinds |= MCAST_IPV6_NS;
+        kinds += MULTICAST::IPV6_NS::SET;
     }
     if (da == [0x33, 0x33, 0, 1, 0, 2] || da == [0x33, 0x33, 0, 1, 0, 3]) && port == Some(547) {
-        kinds |= MCAST_DHCPV6_RELAY;
+        kinds += MULTICAST::DHCPV6_RELAY::SET;
     }
     if da == [0x33, 0x33, 0, 1, 0, 2] && port == Some(546) {
-        kinds |= MCAST_DHCPV6_CLIENTS;
+        kinds += MULTICAST::DHCPV6_CLIENTS::SET;
     }
     if lan.ethertype == ETH_TYPE_LLDP
         && [
@@ -1170,13 +1284,13 @@ fn multicast_kinds(lan: &Lan<'_>) -> u32 {
         ]
         .contains(&da)
     {
-        kinds |= MCAST_LLDP;
+        kinds += MULTICAST::LLDP::SET;
     }
     if da == [1, 0, 0x5e, 0, 0, 0xfb] && port == Some(5353) {
-        kinds |= MCAST_MDNS_V4;
+        kinds += MULTICAST::MDNS_V4::SET;
     }
     if da == [0x33, 0x33, 0, 0, 0, 0xfb] && port == Some(5353) {
-        kinds |= MCAST_MDNS_V6;
+        kinds += MULTICAST::MDNS_V6::SET;
     }
     kinds
 }
@@ -1407,7 +1521,10 @@ mod tests {
         let c = send(&mut nic, 21, cmd::GET_CAPABILITIES, 1, &[]);
         ok(&c);
         assert_eq!(c.data.len(), 28);
-        assert_eq!(be32(&c.data, 0), CAP_HOST_DRIVER_STATUS | CAP_ALL_MULTICAST);
+        assert_eq!(
+            be32(&c.data, 0),
+            (CAPABILITIES::HOST_DRIVER_STATUS::SET + CAPABILITIES::ALL_MULTICAST::SET).value
+        );
         assert_eq!(be32(&c.data, 4), 0xf);
         assert_eq!(
             &c.data[20..24],
@@ -1525,13 +1642,16 @@ mod tests {
     #[test]
     fn parameters_follow_the_configuration() {
         let (mut nic, _) = rig(1);
-        start(&mut nic, BCAST_ARP | BCAST_DHCP_CLIENT);
+        start(
+            &mut nic,
+            BROADCAST::ARP::SET.value | BROADCAST::DHCP_CLIENT::SET.value,
+        );
         ok(&send(
             &mut nic,
             20,
             cmd::ENABLE_MULTICAST_FILTER,
             0,
-            &MCAST_LLDP.to_be_bytes(),
+            &MULTICAST::LLDP::SET.value.to_be_bytes(),
         ));
         ok(&send(
             &mut nic,
@@ -1542,7 +1662,10 @@ mod tests {
         ));
         let p = send(&mut nic, 22, cmd::GET_PARAMETERS, 0, &[]);
         ok(&p);
-        assert_eq!(be32(&p.data, 12), BCAST_ARP | BCAST_DHCP_CLIENT);
+        assert_eq!(
+            be32(&p.data, 12),
+            BROADCAST::ARP::SET.value | BROADCAST::DHCP_CLIENT::SET.value
+        );
         assert_eq!(
             be32(&p.data, 16),
             0b1111,
@@ -1674,7 +1797,7 @@ mod tests {
             "a frame for a channel that is not enabled is counted and dropped"
         );
 
-        start(&mut nic, BCAST_ARP);
+        start(&mut nic, BROADCAST::ARP::SET.value);
         nic.on_tx(&arp);
         assert_eq!(
             lan.pop_tx().unwrap(),
@@ -1707,7 +1830,10 @@ mod tests {
     fn rx_filters_follow_the_configuration() {
         let (mut nic, lans) = rig(1);
         let lan = &lans[0];
-        start(&mut nic, BCAST_ARP | BCAST_DHCP_CLIENT);
+        start(
+            &mut nic,
+            BROADCAST::ARP::SET.value | BROADCAST::DHCP_CLIENT::SET.value,
+        );
         let to_mc = eth(MC_MAC, [2, 0, 0, 0, 0, 9], 0x0800, &[0; 20]);
         let to_other = eth([2, 0, 0, 0, 0, 7], [2, 0, 0, 0, 0, 9], 0x0800, &[0; 20]);
         let arp = eth(BROADCAST, [2, 0, 0, 0, 0, 9], ETH_TYPE_ARP, &[0; 28]);
@@ -1746,7 +1872,7 @@ mod tests {
             40,
             cmd::ENABLE_MULTICAST_FILTER,
             0,
-            &MCAST_MDNS_V4.to_be_bytes(),
+            &MULTICAST::MDNS_V4::SET.value.to_be_bytes(),
         ));
         assert_eq!(
             delivered(&mut nic, lan, &[&mdns, &all_nodes]),
@@ -1772,7 +1898,7 @@ mod tests {
     #[test]
     fn vlan_tagged_frames_need_vlan_mode_and_a_filter() {
         let (mut nic, lans) = rig(1);
-        start(&mut nic, BCAST_ARP);
+        start(&mut nic, BROADCAST::ARP::SET.value);
         let tagged = |vid: u16| {
             let mut f = Vec::new();
             f.extend_from_slice(&MC_MAC);
@@ -1835,7 +1961,7 @@ mod tests {
     fn link_changes_send_an_aen_to_an_enabled_channel() {
         let (mut nic, lans) = rig(1);
         // The MC ID of AEN Enable is in every AEN (8.4.19).
-        start(&mut nic, BCAST_ARP);
+        start(&mut nic, BROADCAST::ARP::SET.value);
         ok(&send(
             &mut nic,
             20,
@@ -1883,7 +2009,7 @@ mod tests {
     #[test]
     fn host_driver_and_reset_aens() {
         let (mut nic, _) = rig(1);
-        start(&mut nic, BCAST_ARP);
+        start(&mut nic, BROADCAST::ARP::SET.value);
         ok(&send(
             &mut nic,
             20,
@@ -1962,7 +2088,7 @@ mod tests {
     #[test]
     fn statistics_count_what_happened() {
         let (mut nic, lans) = rig(1);
-        start(&mut nic, BCAST_ARP);
+        start(&mut nic, BROADCAST::ARP::SET.value);
         lans[0].push_rx(eth(BROADCAST, [2, 0, 0, 0, 0, 9], ETH_TYPE_ARP, &[0; 28]));
         assert!(nic.poll_rx().is_some());
         lans[0].push_rx(eth(
