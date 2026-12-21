@@ -47,10 +47,27 @@ struct KcsInner {
     events: Vec<String>,
 }
 
+const MAX_KCS_EVENTS: usize = 4096;
+
 impl KcsInner {
     fn update_bmc_irq(&self) {
         let pending = self.bmc_irq_enable && (self.str_reg & KCS_STR_IBF != 0);
         self.bmc_irq.set(pending);
+    }
+
+    fn push_event(&mut self, build: impl FnOnce() -> String) {
+        if self.events.len() < MAX_KCS_EVENTS {
+            self.events.push(build());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.idr = 0;
+        self.odr = 0;
+        self.str_reg = 0;
+        self.bmc_irq_enable = false;
+        self.events.clear();
+        self.update_bmc_irq();
     }
 }
 
@@ -119,13 +136,13 @@ impl Device for KcsHostSide {
             0 => {
                 s.idr = byte;
                 s.str_reg = (s.str_reg & !KCS_STR_CMD_DATA) | KCS_STR_IBF;
-                s.events.push(format!("KCS host->bmc DATA {byte:#04x}"));
+                s.push_event(|| format!("KCS host->bmc DATA {byte:#04x}"));
                 s.update_bmc_irq();
             }
             1 => {
                 s.idr = byte;
                 s.str_reg |= KCS_STR_CMD_DATA | KCS_STR_IBF;
-                s.events.push(format!("KCS host->bmc CMD  {byte:#04x}"));
+                s.push_event(|| format!("KCS host->bmc CMD  {byte:#04x}"));
                 s.update_bmc_irq();
             }
             _ => {}
@@ -141,11 +158,7 @@ impl Device for KcsHostSide {
     }
 
     fn reset(&mut self) {
-        let mut s = self.inner.borrow_mut();
-        s.idr = 0;
-        s.odr = 0;
-        s.str_reg = 0;
-        s.update_bmc_irq();
+        self.inner.borrow_mut().reset();
     }
 }
 
@@ -169,7 +182,7 @@ impl KcsBmcSide {
         let mut s = self.inner.borrow_mut();
         s.odr = byte;
         s.str_reg |= KCS_STR_OBF;
-        s.events.push(format!("KCS bmc->host ODR  {byte:#04x}"));
+        s.push_event(|| format!("KCS bmc->host ODR  {byte:#04x}"));
     }
 
     pub fn read_str(&self) -> u8 {
@@ -228,13 +241,7 @@ impl KcsBmcSide {
     }
 
     pub fn reset(&mut self) {
-        let mut s = self.inner.borrow_mut();
-        s.idr = 0;
-        s.odr = 0;
-        s.str_reg = 0;
-        s.bmc_irq_enable = false;
-        s.events.clear();
-        s.update_bmc_irq();
+        self.inner.borrow_mut().reset();
     }
 }
 

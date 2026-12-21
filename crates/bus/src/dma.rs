@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crate::{Device, Ram, Width};
+use crate::Ram;
 
 const PAGE_SIZE: u64 = 0x1000;
 
@@ -331,6 +331,22 @@ impl DmaBus {
         true
     }
 
+    fn page_chunks(addr: u64, total: usize) -> impl Iterator<Item = (u64, usize, usize)> {
+        let mut cur_iova = addr;
+        let mut offset = 0usize;
+        std::iter::from_fn(move || {
+            if offset >= total {
+                return None;
+            }
+            let page_rem = (PAGE_SIZE - (cur_iova & (PAGE_SIZE - 1))) as usize;
+            let chunk = page_rem.min(total - offset);
+            let item = (cur_iova, offset, chunk);
+            cur_iova = cur_iova.wrapping_add(u64::try_from(chunk).unwrap_or(0));
+            offset += chunk;
+            Some(item)
+        })
+    }
+
     pub fn read_bytes_translated(
         &mut self,
         ram: &mut Ram,
@@ -347,11 +363,7 @@ impl DmaBus {
         if out.is_empty() {
             return true;
         }
-        let mut cur_iova = addr;
-        let mut offset = 0usize;
-        while offset < out.len() {
-            let page_rem = (PAGE_SIZE - (cur_iova & (PAGE_SIZE - 1))) as usize;
-            let chunk = page_rem.min(out.len() - offset);
+        for (cur_iova, offset, chunk) in Self::page_chunks(addr, out.len()) {
             let Some(pa) = xlat.translate(ram, cur_iova, false) else {
                 self.violations.push(DmaViolation::TranslationFault {
                     label,
@@ -366,16 +378,8 @@ impl DmaBus {
                 out.fill(0xff);
                 return false;
             }
-            if let Some(bytes) = ram.bytes() {
-                let start = pa as usize;
-                out[offset..offset + chunk].copy_from_slice(&bytes[start..start + chunk]);
-            } else {
-                for (i, slot) in out[offset..offset + chunk].iter_mut().enumerate() {
-                    *slot = ram.read(pa + i as u64, Width::B1) as u8;
-                }
-            }
-            cur_iova = cur_iova.wrapping_add(chunk as u64);
-            offset += chunk;
+            let start = pa as usize;
+            out[offset..offset + chunk].copy_from_slice(&ram.as_mut_slice()[start..start + chunk]);
         }
         true
     }
@@ -395,13 +399,29 @@ impl DmaBus {
         if data.is_empty() {
             return true;
         }
-        // Validate all pages before writing so a later-page fault never leaves
-        // partial writes behind, without heap allocation.
-        let mut cur_iova = addr;
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let page_rem = (PAGE_SIZE - (cur_iova & (PAGE_SIZE - 1))) as usize;
-            let chunk = page_rem.min(data.len() - offset);
+        let first_rem = (PAGE_SIZE - (addr & (PAGE_SIZE - 1))) as usize;
+        // Fast path: single-page DMA translates once with no heap allocation.
+        if data.len() <= first_rem {
+            let Some(pa) = xlat.translate(ram, addr, true) else {
+                self.violations.push(DmaViolation::TranslationFault {
+                    label,
+                    addr,
+                    len: data.len(),
+                    write: true,
+                });
+                return false;
+            };
+            if !self.check_phys(ram, label, pa, data.len()) {
+                return false;
+            }
+            let start = pa as usize;
+            ram.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
+            return true;
+        }
+        // Multi-page write: translate and validate every page once before copying
+        // so a later-page fault never leaves partial writes behind.
+        let mut segments = Vec::new();
+        for (cur_iova, offset, chunk) in Self::page_chunks(addr, data.len()) {
             let Some(pa) = xlat.translate(ram, cur_iova, true) else {
                 self.violations.push(DmaViolation::TranslationFault {
                     label,
@@ -414,22 +434,11 @@ impl DmaBus {
             if !self.check_phys(ram, label, pa, chunk) {
                 return false;
             }
-            cur_iova = cur_iova.wrapping_add(chunk as u64);
-            offset += chunk;
+            segments.push((pa as usize, offset, chunk));
         }
-        cur_iova = addr;
-        offset = 0;
-        while offset < data.len() {
-            let page_rem = (PAGE_SIZE - (cur_iova & (PAGE_SIZE - 1))) as usize;
-            let chunk = page_rem.min(data.len() - offset);
-            let pa = xlat
-                .translate(ram, cur_iova, true)
-                .expect("validated above");
-            for (i, &byte) in data[offset..offset + chunk].iter().enumerate() {
-                ram.write(pa + i as u64, Width::B1, u64::from(byte));
-            }
-            cur_iova = cur_iova.wrapping_add(chunk as u64);
-            offset += chunk;
+        let bytes = ram.as_mut_slice();
+        for (start, offset, chunk) in segments {
+            bytes[start..start + chunk].copy_from_slice(&data[offset..offset + chunk]);
         }
         true
     }
