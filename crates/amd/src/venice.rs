@@ -1767,6 +1767,7 @@ impl Chipset for Venice {
 
     fn next_event_ns(&self) -> Option<u64> {
         [
+            self.pit.next_event_ns(),
             self.hpet.next_event_ns(),
             self.xhci.next_event_ns(),
             self.tpm.as_ref().and_then(AmdTpm::next_event_ns),
@@ -2064,6 +2065,18 @@ mod tests {
         machine.set_reset_cs_base(0x7000_0000);
         machine.step().unwrap();
         assert!(machine.system.chipset.reset_pending());
+    }
+
+    #[test]
+    fn next_event_covers_the_interval_timer() {
+        let mut venice = test_venice(true);
+        assert_eq!(venice.next_event_ns(), None);
+        // Counter 0, mode 2, 11932 counts: 100 Hz.
+        for (port, value) in [(0x43, 0x34), (0x40, 0x9c), (0x40, 0x2e)] {
+            let hit = venice.port(port, Width::B1).unwrap();
+            hit.device.write(hit.offset, Width::B1, value);
+        }
+        assert_eq!(venice.next_event_ns(), Some(10_000_151));
     }
 
     #[test]

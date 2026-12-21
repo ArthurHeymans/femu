@@ -3394,6 +3394,7 @@ impl Chipset for Phoenix {
 
     fn next_event_ns(&self) -> Option<u64> {
         [
+            self.pit.next_event_ns(),
             self.hpet.next_event_ns(),
             self.gpio7
                 .as_ref()

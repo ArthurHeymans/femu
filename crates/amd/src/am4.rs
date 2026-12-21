@@ -1977,6 +1977,7 @@ impl Chipset for Am4 {
 
     fn next_event_ns(&self) -> Option<u64> {
         [
+            self.pit.next_event_ns(),
             self.hpet.next_event_ns(),
             self.spi.next_event_ns(),
             self.promontory
@@ -1990,6 +1991,7 @@ impl Chipset for Am4 {
         ]
         .into_iter()
         .flatten()
+        .chain(self.i2c.iter().filter_map(DesignWareI2c::next_event_ns))
         .min()
     }
 
