@@ -399,23 +399,34 @@ the DIMMs' SPD images.
 ## Layout
 
 - `crates/bus`: `Device`, `Reg`, `Latch`, `Line`, `Clock`, RAM and ROM.
+- `crates/core`: architecture-agnostic runtime primitives: access tracing,
+  coverage auditing, generic runnable machine interface, 16550A UART, and
+  host-BMC links.
 - `crates/derive`: the `Device` derive macro.
 - `crates/arc600`: the ARCompact processor, independent of board devices.
 - `crates/mec1653`: the T480 EC machine, peripherals and board signals.
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait.
+- `crates/arm`: ARMv6 (`ARM1176JZF-S`) instruction interpreter, CP15, v6 MMU,
+  and SoC machine loop.
+- `crates/aspeed`: ASPEED AST2500 BMC SoC model implementing `femu_arm::Soc`.
 - `crates/pc`: what every PC has: the machine around a chipset, the 8259
   pair, the 8254, the I/O APIC and local APIC registers, 16550 UART, 8042
   keyboard controller, CMOS/RTC, ACPI EC, Super I/O, ATA/IDE PIO channel,
   and ACPI `_PRT` verification.
 - `crates/pci`: configuration header, BAR sizing, generic function, mechanism #1.
 - `crates/smbus`: the bus at protocol level and a serial EEPROM.
+- `crates/i2c`: DesignWare APB I2C controller, virtual `I2cBus`, HID-over-I2C
+  slave, and native ELAN touchpad models.
 - `crates/intel`: 945GM and GM965 with ICH7/ICH8, GMA950 display/GMBUS EDID,
   the ICH SMBus host, Yonah and Merom; Sandy Bridge (`sandybridge.rs`) with a
   6-series PCH (`bd82x6x.rs`: ME interface, HPET), its DRAM controller with a
   memory-training model (`snb_dram.rs`), graphics MMIO (`snb_igd.rs`) and the
   i5-2540M (`model_206ax.rs`).
 - `crates/amd`: PSP image loading, SMN, FCH, BMC and Zen chipsets.
+- `crates/storage`: storage command responses shared by IDE, AHCI and USB mass
+  storage.
+- `crates/i40e`: polled Intel 700-series PF model for firmware boot.
 - `crates/nvme`, `ahci`, `sdhci`, `net`, `spi`, `usb`: peripheral models.
 - `crates/femu`: board wiring, CLI, execution policy in `runner.rs` and comparison in `report.rs`.
 

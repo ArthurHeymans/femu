@@ -516,53 +516,26 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     let cs = &mut machine.system.chipset;
                     let spi_stats = cs.spi.stats();
                     if spi_stats.commands != 0 || cs.spi.is_write_protected() {
-                        eprintln!(
-                            "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, rom_page={}, locked={})",
-                            spi_stats.commands,
-                            spi_stats.reads,
-                            spi_stats.programs,
-                            spi_stats.erases_4k,
-                            spi_stats.erases_64k,
-                            spi_stats.illegal_accesses,
-                            cs.spi.rom_page(),
-                            cs.spi.is_write_protected(),
-                        );
+                        print_spi100("", &cs.spi, true);
                     }
-                    for v in cs.spi.take_violations() {
-                        eprintln!("spi100 violation: {v}");
-                    }
+                    print_violations("spi100 violation", cs.spi.take_violations());
                     let nic_bdf = cs.nic_bridge();
                     if let Some(nic) = &mut cs.nic {
-                        for v in nic.take_violations(nic_bdf) {
-                            eprintln!("nic violation: {v}");
-                        }
+                        print_violations("nic violation", nic.take_violations(nic_bdf));
                     }
                     for (slot, nvme) in cs.drives() {
-                        eprintln!(
-                            "nvme: {} reads, {} writes ({} dma violations) slot={slot}",
+                        print_nvme(
+                            "",
                             nvme.reads,
                             nvme.writes,
-                            nvme.dma_violations().len()
+                            nvme.dma_violations().len(),
+                            Some(slot),
                         );
                     }
-                    for v in cs.gpio.take_violations() {
-                        eprintln!("gpio violation: {v}");
-                    }
-                    for v in cs.xhci.take_violations() {
-                        eprintln!("xhci violation: {v}");
-                    }
+                    print_violations("gpio violation", cs.gpio.take_violations());
+                    print_violations("xhci violation", cs.xhci.take_violations());
                     if let Some(cxl) = cs.cxl_state() {
-                        let cxl = cxl.borrow();
-                        eprintln!(
-                            "cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-                            cxl.dvsec_ctrl,
-                            cxl.decoders[0].base,
-                            cxl.decoders[0].size,
-                            cxl.decoders[0].committed(),
-                            cxl.decoders[1].base,
-                            cxl.decoders[1].size,
-                            cxl.decoders[1].committed(),
-                        );
+                        print_cxl("", cxl);
                     }
                 },
             )
@@ -648,6 +621,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 .map(|p| read_pxe_file(p, "bootx64.efi"))
                 .transpose()?;
             let mj11_cores = CoreCount::new(options.cores).expect("validated by cli");
+            let mj11_cpu = || {
+                if options.sockets == femu_amd::fabric::SocketCount::Two {
+                    femu_amd::zeppelin::naples_with_sockets(options.sockets, mj11_cores)
+                } else {
+                    femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores)
+                }
+            };
             let mj11_opts = mj11::Mj11Options {
                 cores: mj11_cores,
                 sockets: options.sockets,
@@ -710,12 +690,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     host_chipset.gpio.set_line(149, false);
                 }
                 let reset_base = host_chipset.boot.reset_cs_base;
-                let mut host_machine = Machine::new(
-                    host_chipset,
-                    femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores),
-                    clock.clone(),
-                    trace,
-                );
+                let mut host_machine = Machine::new(host_chipset, mj11_cpu(), clock.clone(), trace);
                 host_machine.set_reset_cs_base(reset_base);
                 let mut bmc_machine = femu_arm::Machine::new(bmc_soc, clock, Trace::discard());
                 if let Some(path) = &options.bmc.load {
@@ -752,52 +727,31 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         options.console.writer(),
                         &mj11_opts,
                     )?;
-                    Ok((
-                        chipset,
-                        if options.sockets == femu_amd::fabric::SocketCount::Two {
-                            femu_amd::zeppelin::naples_with_sockets(options.sockets, mj11_cores)
-                        } else {
-                            femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores)
-                        },
-                    ))
+                    Ok((chipset, mj11_cpu()))
                 },
                 |machine| {
-                    let spi_stats = machine.system.chipset.spi.stats();
-                    eprintln!(
-                        "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, locked={})",
-                        spi_stats.commands,
-                        spi_stats.reads,
-                        spi_stats.programs,
-                        spi_stats.erases_4k,
-                        spi_stats.erases_64k,
-                        spi_stats.illegal_accesses,
-                        machine.system.chipset.spi.is_write_protected(),
-                    );
-                    for v in machine.system.chipset.spi.take_violations() {
-                        eprintln!("spi100 violation: {v}");
-                    }
-                    if let Some(nic) = &mut machine.system.chipset.nic1 {
+                    let cs = &mut machine.system.chipset;
+                    print_spi100("", &cs.spi, false);
+                    print_violations("spi100 violation", cs.spi.take_violations());
+                    if let Some(nic) = &mut cs.nic1 {
                         eprintln!(
                             "nic1: {} tx, {} rx, {} resets",
                             nic.tx_frames(),
                             nic.rx_frames(),
                             nic.resets(),
                         );
-                        for v in nic.take_violations() {
-                            eprintln!("nic1 violation: {v}");
-                        }
+                        print_violations("nic1 violation", nic.take_violations());
                     }
-                    if let Some(nvme) = &machine.system.chipset.nvme {
-                        eprintln!(
-                            "nvme: {} reads, {} writes ({} dma violations)",
+                    if let Some(nvme) = &cs.nvme {
+                        print_nvme(
+                            "",
                             nvme.reads,
                             nvme.writes,
-                            nvme.dma_violations().len()
+                            nvme.dma_violations().len(),
+                            None,
                         );
                     }
-                    for v in machine.system.chipset.gpio.take_violations() {
-                        eprintln!("gpio violation: {v}");
-                    }
+                    print_violations("gpio violation", cs.gpio.take_violations());
                 },
             )
         }
@@ -850,43 +804,28 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     ))
                 },
                 |machine| {
-                    let spi_stats = machine.system.chipset.spi.stats();
-                    eprintln!(
-                        "spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, rom_page={}, locked={})",
-                        spi_stats.commands,
-                        spi_stats.reads,
-                        spi_stats.programs,
-                        spi_stats.erases_4k,
-                        spi_stats.erases_64k,
-                        spi_stats.illegal_accesses,
-                        machine.system.chipset.spi.rom_page(),
-                        machine.system.chipset.spi.is_write_protected(),
-                    );
-                    for v in machine.system.chipset.spi.take_violations() {
-                        eprintln!("spi100 violation: {v}");
-                    }
-                    if let Some(nic) = &mut machine.system.chipset.nic {
+                    let cs = &mut machine.system.chipset;
+                    print_spi100("", &cs.spi, true);
+                    print_violations("spi100 violation", cs.spi.take_violations());
+                    if let Some(nic) = &mut cs.nic {
                         eprintln!(
                             "nic: {} tx, {} rx, {} resets",
                             nic.tx_frames(),
                             nic.rx_frames(),
                             nic.resets(),
                         );
-                        for v in nic.take_violations() {
-                            eprintln!("nic violation: {v}");
-                        }
+                        print_violations("nic violation", nic.take_violations());
                     }
-                    if let Some(nvme) = &machine.system.chipset.nvme {
-                        eprintln!(
-                            "nvme: {} reads, {} writes ({} dma violations)",
+                    if let Some(nvme) = &cs.nvme {
+                        print_nvme(
+                            "",
                             nvme.reads,
                             nvme.writes,
-                            nvme.dma_violations().len()
+                            nvme.dma_violations().len(),
+                            None,
                         );
                     }
-                    for v in machine.system.chipset.gpio.take_violations() {
-                        eprintln!("gpio violation: {v}");
-                    }
+                    print_violations("gpio violation", cs.gpio.take_violations());
                 },
             )
         }
@@ -960,9 +899,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         spi.illegal_accesses,
                         cs.spi.is_write_protected(),
                     );
-                    for v in cs.spi.take_violations() {
-                        eprintln!("venice spi100 violation: {v}");
-                    }
+                    print_violations("venice spi100 violation", cs.spi.take_violations());
                     if let Some(ref mut nic) = cs.nic {
                         eprintln!(
                             "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
@@ -970,16 +907,15 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             nic.rx_frames(),
                             nic.resets(),
                         );
-                        for v in nic.take_violations() {
-                            eprintln!("venice nic violation: {v}");
-                        }
+                        print_violations("venice nic violation", nic.take_violations());
                     }
                     if let Some(ref nvme) = cs.nvme {
-                        eprintln!(
-                            "venice nvme: {} reads, {} writes ({} dma violations)",
+                        print_nvme(
+                            "venice ",
                             nvme.reads,
                             nvme.writes,
-                            nvme.dma_violations().len()
+                            nvme.dma_violations().len(),
+                            None,
                         );
                     }
                     if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
@@ -990,29 +926,15 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         );
                     }
                     if let Some(cxl) = cs.cxl_state() {
-                        let cxl = cxl.borrow();
-                        eprintln!(
-                            "venice cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-                            cxl.dvsec_ctrl,
-                            cxl.decoders[0].base,
-                            cxl.decoders[0].size,
-                            cxl.decoders[0].committed(),
-                            cxl.decoders[1].base,
-                            cxl.decoders[1].size,
-                            cxl.decoders[1].committed(),
-                        );
+                        print_cxl("venice ", cxl);
                     }
                     if let Some(ref path) = mailbox_log_path
                         && let Err(e) = write_venice_mailbox_log(path, cs)
                     {
                         eprintln!("venice mailbox log error: {e}");
                     }
-                    for v in cs.fch_gpio.take_violations() {
-                        eprintln!("venice gpio violation: {v}");
-                    }
-                    for v in cs.xhci.take_violations() {
-                        eprintln!("venice xhci violation: {v}");
-                    }
+                    print_violations("venice gpio violation", cs.fch_gpio.take_violations());
+                    print_violations("venice xhci violation", cs.xhci.take_violations());
                 },
             )
         }
@@ -1039,17 +961,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 },
                 |machine| {
                     let cs = &mut machine.system.chipset;
-                    let spi_stats = cs.spi.stats();
-                    eprintln!(
-                        "b450 spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, locked={})",
-                        spi_stats.commands,
-                        spi_stats.reads,
-                        spi_stats.programs,
-                        spi_stats.erases_4k,
-                        spi_stats.erases_64k,
-                        spi_stats.illegal_accesses,
-                        cs.spi.is_write_protected(),
-                    );
+                    print_spi100("b450 ", &cs.spi, false);
                     if let Some(pt) = &cs.promontory {
                         eprintln!(
                             "b450 promontory: fw_loaded={} uploaded_dwords={}",
@@ -1058,20 +970,69 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                         );
                     }
                     if let Some(ref nvme) = cs.nvme {
-                        eprintln!(
-                            "b450 nvme: {} reads, {} writes ({} dma violations)",
+                        print_nvme(
+                            "b450 ",
                             nvme.reads,
                             nvme.writes,
-                            nvme.dma_violations().len()
+                            nvme.dma_violations().len(),
+                            None,
                         );
                     }
-                    for v in cs.gpio.take_violations() {
-                        eprintln!("b450 gpio violation: {v}");
-                    }
+                    print_violations("b450 gpio violation", cs.gpio.take_violations());
                 },
             )
         }
     }
+}
+
+fn print_violations<V: std::fmt::Display>(label: &str, violations: impl IntoIterator<Item = V>) {
+    for v in violations {
+        eprintln!("{label}: {v}");
+    }
+}
+
+fn print_spi100(prefix: &str, spi: &femu_spi::AmdSpi100Controller, show_rom_page: bool) {
+    let stats = spi.stats();
+    let page = if show_rom_page {
+        format!("rom_page={}, ", spi.rom_page())
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "{prefix}spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, {page}locked={})",
+        stats.commands,
+        stats.reads,
+        stats.programs,
+        stats.erases_4k,
+        stats.erases_64k,
+        stats.illegal_accesses,
+        spi.is_write_protected(),
+    );
+}
+
+fn print_nvme(prefix: &str, reads: u64, writes: u64, dma_violations: usize, slot: Option<&str>) {
+    match slot {
+        Some(slot) => eprintln!(
+            "{prefix}nvme: {reads} reads, {writes} writes ({dma_violations} dma violations) slot={slot}"
+        ),
+        None => eprintln!(
+            "{prefix}nvme: {reads} reads, {writes} writes ({dma_violations} dma violations)"
+        ),
+    }
+}
+
+fn print_cxl(prefix: &str, cxl: &std::rc::Rc<std::cell::RefCell<femu_pci::cxl::CxlType3State>>) {
+    let cxl = cxl.borrow();
+    eprintln!(
+        "{prefix}cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
+        cxl.dvsec_ctrl,
+        cxl.decoders[0].base,
+        cxl.decoders[0].size,
+        cxl.decoders[0].committed(),
+        cxl.decoders[1].base,
+        cxl.decoders[1].size,
+        cxl.decoders[1].committed(),
+    );
 }
 
 fn write_venice_mailbox_log(path: &Path, cs: &femu_amd::venice::Venice) -> Result<(), String> {
