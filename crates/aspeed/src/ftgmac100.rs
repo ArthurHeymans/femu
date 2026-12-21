@@ -1189,6 +1189,30 @@ impl Ftgmac100 {
         }
     }
 
+    /// Saves high-priority TX ring assembly state (snapshot V7+).
+    pub(crate) fn save_hp_tx(&self, out: &mut Vec<u8>) {
+        crate::snapshot::w32(out, self.htx_first.d0);
+        crate::snapshot::w32(out, self.htx_first.d1);
+        crate::snapshot::w32(out, u32::try_from(self.htx_frame.len()).unwrap_or(0));
+        out.extend_from_slice(&self.htx_frame);
+    }
+
+    /// Restores high-priority TX ring assembly state (snapshot V7+).
+    pub(crate) fn load_hp_tx(&mut self, d: &mut &[u8]) -> Result<(), String> {
+        let r32 = crate::snapshot::r32;
+        self.htx_first = TxFirst {
+            d0: r32(d)?,
+            d1: r32(d)?,
+        };
+        let len = usize::try_from(r32(d)?).map_err(|_| "HP TX frame length overflow")?;
+        if d.len() < len {
+            return Err("truncated MAC htx_frame in snapshot".into());
+        }
+        self.htx_frame = d[..len].to_vec();
+        *d = &d[len..];
+        Ok(())
+    }
+
     pub(crate) fn load_state(&mut self, d: &mut &[u8]) -> Result<(), String> {
         const FIXED: usize = REG_WORDS * 4 + 12 + 4;
         if d.len() < FIXED {
