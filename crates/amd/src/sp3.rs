@@ -1418,10 +1418,6 @@ impl Sp3 {
         self.cf9.triggered
     }
 
-    pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.triggered)
-    }
-
     pub fn flash_bytes(&self) -> Vec<u8> {
         let flash = self.spi.flash();
         let mut out = vec![0xffu8; flash.len()];

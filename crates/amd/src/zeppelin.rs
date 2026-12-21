@@ -1676,10 +1676,6 @@ impl Zeppelin {
         self.cf9.triggered
     }
 
-    pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.triggered)
-    }
-
     /// Replaces the stub IPMI KCS port with a live hardware link to an emulated BMC.
     pub fn attach_live_kcs(&mut self, kcs: KcsHostSide) {
         self.ipmi_kcs = KcsPort::Live(kcs);

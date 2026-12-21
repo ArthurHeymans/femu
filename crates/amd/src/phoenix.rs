@@ -2183,10 +2183,6 @@ impl Phoenix {
         self.cf9.triggered
     }
 
-    pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.triggered)
-    }
-
     pub fn flash_bytes(&self) -> Vec<u8> {
         self.flash.0.snapshot(0, self.flash.0.len())
     }
