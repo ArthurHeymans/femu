@@ -8,7 +8,7 @@ use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
 use crate::car::{self, CacheAsRam};
-use crate::lapic::{ICR, LocalApic};
+use crate::lapic::{ApicMode, Destination, ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
 use crate::{
     Access, Chipset, CpuModel, CpuTopology, CpuVendor, NANOSECONDS_PER_INSTRUCTION,
@@ -440,12 +440,26 @@ impl<C: Chipset> Machine<C> {
         let shorthand = command.read_as_enum(ICR::SHORTHAND);
         // An INIT that de-asserts a level only resynchronises arbitration.
         let deassert = !command.is_set(ICR::ASSERT) && command.is_set(ICR::LEVEL_TRIGGERED);
+        let logical = command.is_set(ICR::LOGICAL);
+        let dest = Destination::from_mode(destination, logical);
+        let from_x2apic =
+            ApicMode::from_msr(self.system.msrs.read(from, IA32_APIC_BASE).unwrap_or(0))
+                == ApicMode::X2Apic;
         for target in 0..self.cpus.len() {
+            let x2apic =
+                ApicMode::from_msr(self.system.msrs.read(target, IA32_APIC_BASE).unwrap_or(0))
+                    == ApicMode::X2Apic;
             let addressed = match shorthand {
                 Some(Shorthand::ToSelf) => target == from,
                 Some(Shorthand::All) => true,
                 Some(Shorthand::AllButSelf) => target != from,
-                _ => self.system.cores[target].topology.apic_id == destination,
+                _ if logical => self.system.cores[target]
+                    .lapic
+                    .matches_logical(destination, x2apic),
+                _ => {
+                    let target_id = self.system.cores[target].topology.apic_id;
+                    dest.matches(target_id, 0, from_x2apic)
+                }
             };
             if !addressed {
                 continue;
@@ -760,15 +774,17 @@ impl<C: Chipset> Env for System<C> {
 
     fn rdmsr(&mut self, index: u32) -> Option<u64> {
         if (0x800..=0x83f).contains(&index) {
-            let apic_base = self.msrs.read(self.current, 0x1b).unwrap_or(0);
+            let apic_base = self.msrs.read(self.current, IA32_APIC_BASE).unwrap_or(0);
             // x2APIC MSRs require IA32_APIC_BASE.EN (bit 11) and EXTD (bit 10).
-            if (apic_base & 0xc00) != 0xc00 {
+            if ApicMode::from_msr(apic_base) != ApicMode::X2Apic {
                 return None;
             }
             let lapic = &mut self.cores[self.current].lapic;
             let value = match index {
                 0x802 => u64::from(lapic.x2apic_id()),
+                0x80d => u64::from(lapic.x2apic_ldr()),
                 0x830 => lapic.read_x2apic_icr(),
+                0x83f => return None, // write-only Self IPI MSR
                 _ => lapic.read(u64::from(index - 0x800) << 4, Width::B4),
             };
             self.log(format_args!(
@@ -799,13 +815,16 @@ impl<C: Chipset> Env for System<C> {
 
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
         if (0x800..=0x83f).contains(&index) {
-            let apic_base = self.msrs.read(self.current, 0x1b).unwrap_or(0);
-            if (apic_base & 0xc00) != 0xc00 {
+            let apic_base = self.msrs.read(self.current, IA32_APIC_BASE).unwrap_or(0);
+            if ApicMode::from_msr(apic_base) != ApicMode::X2Apic {
                 return None;
             }
             let lapic = &mut self.cores[self.current].lapic;
             match index {
+                0x80d => return None, // read-only Logical Destination Register
                 0x830 => lapic.write_x2apic_icr(value),
+                0x83f if value >> 8 != 0 => return None, // bits [63:8] are reserved
+                0x83f => lapic.raise(value as u8),
                 _ => {
                     lapic.write(
                         u64::from(index - 0x800) << 4,
@@ -1195,6 +1214,46 @@ mod tests {
         // Flash outside the range is still read-only.
         system.mem_write(top - 0x1000, Width::B1, 0x99);
         assert_eq!(system.mem_read(top - 0x1000, Width::B1), 0x00);
+    }
+
+    #[test]
+    fn x2apic_msr_permissions_and_cluster_broadcast_ipis() {
+        let mut m = machine_with_cores(&[], 2);
+        // Enable x2APIC (EN | EXTD) on both cores and assign distinct cluster IDs.
+        m.system.msrs.write(0, IA32_APIC_BASE, 0xfee0_0c00);
+        m.system.msrs.write(1, IA32_APIC_BASE, 0xfee0_0c00);
+        m.system.cores[0].lapic = LocalApic::new(0x000, m.system.clock.clone(), true);
+        m.system.cores[0].topology.apic_id = 0x000;
+        m.system.cores[1].lapic = LocalApic::new(0x104, m.system.clock.clone(), true);
+        m.system.cores[1].topology.apic_id = 0x104;
+
+        m.system.current = 1;
+        assert_eq!(m.system.rdmsr(0x80d), Some((0x10 << 16) | (1 << 4)));
+        assert_eq!(m.system.wrmsr(0x80d, 0), None, "LDR is read-only");
+        assert_eq!(m.system.rdmsr(0x83f), None, "SELF_IPI is write-only");
+        assert_eq!(m.system.wrmsr(0x83f, 0x141), None, "reserved bits #GP");
+
+        // Self-IPI via MSR 0x83f delivers to the issuing core only.
+        assert_eq!(m.system.wrmsr(0x83f, 0x41), Some(()));
+        assert_eq!(m.system.cores[1].lapic.next_vector(), Some(0x41));
+        assert_eq!(m.system.cores[0].lapic.next_vector(), None);
+
+        // Cluster logical IPI (bit 11 = logical, dest = cluster 0x10 | mask bit 4).
+        m.system.current = 0;
+        let cmd = ((0x10u64 << 16 | (1 << 4)) << 32) | (1 << 11) | 0x52;
+        m.system.wrmsr(0x830, cmd).unwrap();
+        let (icr, dest) = m.system.cores[0].lapic.take_command().unwrap();
+        m.interprocessor_interrupt(0, icr, dest);
+        assert_eq!(m.system.cores[1].lapic.next_vector(), Some(0x52));
+        assert_eq!(m.system.cores[0].lapic.next_vector(), None);
+
+        // Logical broadcast (u32::MAX) delivers to all x2APIC cores.
+        let bcast = (u64::from(u32::MAX) << 32) | (1 << 11) | 0x63;
+        m.system.wrmsr(0x830, bcast).unwrap();
+        let (icr, dest) = m.system.cores[0].lapic.take_command().unwrap();
+        m.interprocessor_interrupt(0, icr, dest);
+        assert_eq!(m.system.cores[0].lapic.next_vector(), Some(0x63));
+        assert_eq!(m.system.cores[1].lapic.next_vector(), Some(0x63));
     }
 
     #[test]

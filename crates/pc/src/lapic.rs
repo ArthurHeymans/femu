@@ -8,6 +8,72 @@
 use femu_bus::{Clock, Device, Reg};
 use tock_registers::register_bitfields;
 
+register_bitfields![u64,
+    pub ApicBase [
+        BSP OFFSET(8) NUMBITS(1) [],
+        EXTD OFFSET(10) NUMBITS(1) [],
+        EN OFFSET(11) NUMBITS(1) []
+    ]
+];
+
+/// Operating mode selected by `IA32_APIC_BASE` (`EN` bit 11, `EXTD` bit 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApicMode {
+    Disabled,
+    XApic,
+    X2Apic,
+}
+
+impl ApicMode {
+    pub fn from_msr(msr: u64) -> Self {
+        let reg = Reg::<u64, ApicBase::Register>::new(msr);
+        match (reg.is_set(ApicBase::EN), reg.is_set(ApicBase::EXTD)) {
+            (true, true) => Self::X2Apic,
+            (true, false) => Self::XApic,
+            (false, _) => Self::Disabled,
+        }
+    }
+}
+
+/// Shared APIC interrupt destination matcher for LAPIC, IOAPIC, and AMD-Vi IRTEs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Physical(u32),
+    Logical(u32),
+}
+
+impl Destination {
+    pub fn from_mode(dest: u32, logical: bool) -> Self {
+        if logical {
+            Self::Logical(dest)
+        } else {
+            Self::Physical(dest)
+        }
+    }
+
+    /// True if this destination addresses `apic_id` using `flat_ldr` in xAPIC logical mode.
+    pub fn matches(self, apic_id: u32, flat_ldr: u8, x2apic: bool) -> bool {
+        match (self, x2apic) {
+            (Self::Physical(dest), true) => dest == apic_id || dest == u32::MAX,
+            (Self::Physical(dest), false) => dest == apic_id || dest == 0xff,
+            (Self::Logical(dest), true) => {
+                if dest == u32::MAX {
+                    return true;
+                }
+                let cluster = apic_id >> 4;
+                let mask = 1u32 << (apic_id & 0xf);
+                (dest >> 16) == cluster && (dest & mask) != 0
+            }
+            (Self::Logical(dest), false) => (u32::from(flat_ldr) & dest & 0xff) != 0,
+        }
+    }
+
+    /// True if this destination addresses `apic_id` (assuming flat logical ID `1 << (apic_id & 7)`).
+    pub fn matches_apic(self, apic_id: u32, x2apic: bool) -> bool {
+        self.matches(apic_id, 1u8 << (apic_id & 7), x2apic)
+    }
+}
+
 register_bitfields![u32,
     pub ICR [
         VECTOR OFFSET(0) NUMBITS(8) [],
@@ -211,6 +277,18 @@ impl LocalApic {
         self.x2apic_id
     }
 
+    /// Read-only x2APIC Logical Destination Register (MSR `0x80d`):
+    /// cluster ID (`x2apic_id[31:4]`) in bits `[31:16]`, bitmask `1 << (id & 0xf)` in `[15:0]`.
+    pub fn x2apic_ldr(&self) -> u32 {
+        ((self.x2apic_id & !0xf) << 12) | (1u32 << (self.x2apic_id & 0xf))
+    }
+
+    /// True if `dest` matches this APIC ID in logical mode (x2APIC cluster or xAPIC flat).
+    pub fn matches_logical(&self, dest: u32, x2apic: bool) -> bool {
+        let flat_ldr = (self.logical_destination.get() >> 24) as u8;
+        Destination::Logical(dest).matches(self.x2apic_id, flat_ldr, x2apic)
+    }
+
     /// Reads the 64-bit x2APIC ICR (MSR `0x830`).
     pub fn read_x2apic_icr(&self) -> u64 {
         u64::from(self.interrupt_command.get()) | (u64::from(self.pending_destination) << 32)
@@ -405,6 +483,10 @@ mod tests {
     fn x2apic_preserves_32bit_id_and_icr_destination() {
         let mut apic = LocalApic::new(0x104, Clock::new(), true);
         assert_eq!(apic.x2apic_id(), 0x104);
+        assert_eq!(apic.x2apic_ldr(), (0x10u32 << 16) | (1u32 << 4));
+        assert!(apic.matches_logical((0x10u32 << 16) | 0x0011, true));
+        assert!(!apic.matches_logical((0x11u32 << 16) | 0x0010, true));
+        assert!(apic.matches_logical(u32::MAX, true));
         assert_eq!(apic.read(0x20, Width::B4) >> 24, 0x04);
         apic.write_x2apic_icr((0x180u64 << 32) | 0x0000_4608);
         assert_eq!(apic.read_x2apic_icr(), (0x180u64 << 32) | 0x0000_4608);

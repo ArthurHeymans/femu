@@ -504,15 +504,14 @@ impl Cpu {
         if instr.mnemonic() == Mnemonic::Lzcnt && !self.features.has(Extension::Lzcnt) {
             return self.bit_scan(env, instr, true);
         }
-        // On Intel CPUs without CPUID.80000001H:ECX.PREFETCHW or CET,
-        // PREFETCHW (0F 0D /r) and ENDBR32/ENDBR64 (F3 0F 1E FB/FA) are
-        // reserved NOP hints (SDM Vol. 2A/2B), not #UD. Stock Haswell-EP SMM
-        // spinlocks emit PREFETCHW and modern Linux kernels emit ENDBR64.
+        // ENDBR32/64 (F3 0F 1E FB/FA) execute as NOPs on processors without CET_IBT.
+        if matches!(instr.mnemonic(), Mnemonic::Endbr32 | Mnemonic::Endbr64) {
+            return Ok(());
+        }
+        // On Intel CPUs without CPUID.80000001H:ECX.PREFETCHW, PREFETCH/PREFETCHW
+        // (0F 0D /r) are reserved NOP hints (SDM Vol. 2A/2B), not #UD.
         if self.vendor == CpuVendor::Intel
-            && matches!(
-                instr.mnemonic(),
-                Mnemonic::Prefetch | Mnemonic::Prefetchw | Mnemonic::Endbr32 | Mnemonic::Endbr64
-            )
+            && matches!(instr.mnemonic(), Mnemonic::Prefetch | Mnemonic::Prefetchw)
         {
             return Ok(());
         }
@@ -2418,7 +2417,7 @@ impl Cpu {
                 self.require_cpl0()?;
                 self.flush_tlb();
             }
-            M::Clflush | M::Prefetch | M::Serialize | M::Endbr32 | M::Endbr64 => {}
+            M::Clflush | M::Prefetch | M::Serialize => {}
             M::Cpuid => {
                 let leaf = self.gpr[gpr::AX] as u32;
                 let subleaf = self.gpr[gpr::CX] as u32;

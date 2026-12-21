@@ -532,3 +532,23 @@ fn fistp_sets_ie_and_f80_to_f64_preserves_small_exponents() {
     ));
     assert_eq!(got, 2.0f64.powi(-1020));
 }
+
+#[test]
+fn endbr_executes_as_nop_without_cet_ibt() {
+    let base_features = FeatureSet::from_cpuid(|leaf, _sub| match leaf {
+        0 => [1, 0, 0, 0],
+        1 => [0, 0, 0, 1 << 0],
+        _ => [0; 4],
+    });
+    let mut env = Flat::new(0x1_0000);
+    // ENDBR32 (F3 0F 1E FB) in 32-bit mode and ENDBR64 (F3 0F 1E FA) in 64-bit mode.
+    env.load(0x1000, &[0xf3, 0x0f, 0x1e, 0xfb]);
+    let mut cpu32 = protected32_cpu(base_features);
+    cpu32.step(&mut env).unwrap();
+    assert_eq!(cpu32.ip, 0x1004);
+
+    let mut cpu64 = long64_cpu(base_features, &mut env);
+    env.load(0x1000, &[0xf3, 0x0f, 0x1e, 0xfa]);
+    cpu64.step(&mut env).unwrap();
+    assert_eq!(cpu64.ip, 0x1004);
+}

@@ -171,11 +171,7 @@ impl IoApic {
     pub fn rte_matches_apic(entry: u64, apic_id: u32) -> bool {
         let dest = ((entry >> 56) & 0xff) as u32;
         let logical = (entry & (1 << 11)) != 0;
-        if logical {
-            (dest & (1u32 << (apic_id & 7))) != 0
-        } else {
-            dest == apic_id || dest == 0xff
-        }
+        crate::lapic::Destination::from_mode(dest, logical).matches_apic(apic_id, false)
     }
 
     /// Highest-priority pending vector on this I/O APIC, if any.
