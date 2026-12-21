@@ -5,8 +5,16 @@
     reason = "peripherals are wired into Machine in feat/t480-ec"
 )]
 
+mod battery;
 mod board;
+mod charger;
 mod gpio;
+pub mod pd;
+pub use battery::{
+    SBS_DISCHARGING, SBS_FULLY_CHARGED, SBS_FULLY_DISCHARGED, SBS_OVER_CHARGED_ALARM,
+    SBS_OVER_TEMP_ALARM, SBS_TERMINATE_CHARGE_ALARM,
+};
+pub use charger::ChargerView;
 pub mod host;
 pub mod power;
 mod thermal;
