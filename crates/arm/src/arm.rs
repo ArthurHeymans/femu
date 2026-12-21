@@ -6,7 +6,7 @@ use crate::cp15::Cp15Effect;
 use crate::cpu::{CPSR_C, CPSR_E, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu, Exception};
 use crate::{Env, Trap};
 
-fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
+pub(crate) fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
     let c = u64::from(carry_in);
     let unsigned = u64::from(a) + u64::from(b) + c;
     let res = unsigned as u32;
@@ -16,7 +16,7 @@ fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
     (res, carry, overflow)
 }
 
-fn shift_imm(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
+pub(crate) fn shift_imm(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
     match shift_type & 3 {
         // LSL
         0 => {
@@ -59,7 +59,7 @@ fn shift_imm(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) 
     }
 }
 
-fn shift_reg(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
+pub(crate) fn shift_reg(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
     let s = amount & 0xff;
     if s == 0 {
         return (val, c_in);
@@ -105,6 +105,16 @@ fn shift_reg(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) 
         }
         _ => unreachable!(),
     }
+}
+
+pub(crate) fn rev16(val: u32) -> u32 {
+    let [b0, b1, b2, b3] = val.to_le_bytes();
+    u32::from_le_bytes([b1, b0, b3, b2])
+}
+
+pub(crate) fn revsh(val: u32) -> u32 {
+    let [b0, b1, ..] = val.to_le_bytes();
+    i32::from(i16::from_be_bytes([b0, b1])).cast_unsigned()
 }
 
 pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
@@ -1154,15 +1164,12 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             }
             // REV16
             (0x0b, 5) => {
-                let lo = (rm_val as u16).swap_bytes();
-                let hi = ((rm_val >> 16) as u16).swap_bytes();
-                cpu.set_reg(rd, u32::from(lo) | (u32::from(hi) << 16));
+                cpu.set_reg(rd, rev16(rm_val));
                 return Ok(());
             }
             // REVSH
             (0x0f, 5) => {
-                let lo = (rm_val as u16).swap_bytes() as i16 as i32 as u32;
-                cpu.set_reg(rd, lo);
+                cpu.set_reg(rd, revsh(rm_val));
                 return Ok(());
             }
             // SEL
@@ -1185,11 +1192,8 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         }
     }
 
-    // SSAT / USAT (op1 in 0x0a..=0x0f with op2 bit 0 == 0)
-    if ((op1 & 0x1c) == 0x0c || (op1 & 0x1e) == 0x0a || (op1 & 0x1e) == 0x0e)
-        && (op2 & 1) == 0
-        && (op1 & 0x1a) == 0x0a
-    {
+    // SSAT / USAT (op1 in {0x0a, 0x0b, 0x0e, 0x0f} with op2 bit 0 == 0)
+    if (op1 & 0x1a) == 0x0a && (op2 & 1) == 0 {
         let unsigned = (op1 & 4) != 0;
         let sat_imm = (instr >> 16) & 0x1f;
         let sh = (instr >> 6) & 1 != 0;

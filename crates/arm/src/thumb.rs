@@ -2,18 +2,9 @@
 
 use femu_bus::Width;
 
+use crate::arm::{add_with_carry, rev16, revsh, shift_imm, shift_reg};
 use crate::cpu::{CPSR_C, CPSR_E, Cpu, Exception};
 use crate::{Env, Trap};
-
-fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
-    let c = u64::from(carry_in);
-    let unsigned = u64::from(a) + u64::from(b) + c;
-    let res = unsigned as u32;
-    let carry = unsigned > 0xffff_ffff;
-    let signed = (a as i32 as i64) + (b as i32 as i64) + (carry_in as i64);
-    let overflow = signed != (res as i32 as i64);
-    (res, carry, overflow)
-}
 
 pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
     let top3 = instr >> 13;
@@ -45,31 +36,7 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let imm5 = ((instr >> 6) & 0x1f) as u32;
                 let val = cpu.reg(rm);
                 let c_in = cpu.cpsr & CPSR_C != 0;
-                let (res, c) = match op {
-                    0 => {
-                        if imm5 == 0 {
-                            (val, c_in)
-                        } else {
-                            (val << imm5, (val >> (32 - imm5)) & 1 != 0)
-                        }
-                    }
-                    1 => {
-                        if imm5 == 0 {
-                            (0, val >> 31 != 0)
-                        } else {
-                            (val >> imm5, (val >> (imm5 - 1)) & 1 != 0)
-                        }
-                    }
-                    2 => {
-                        if imm5 == 0 {
-                            let s = val >> 31 != 0;
-                            (if s { u32::MAX } else { 0 }, s)
-                        } else {
-                            (((val as i32) >> imm5) as u32, (val >> (imm5 - 1)) & 1 != 0)
-                        }
-                    }
-                    _ => unreachable!(),
-                };
+                let (res, c) = shift_imm(val, u32::from(op), imm5, c_in);
                 cpu.set_reg(rd, res);
                 cpu.set_nzc(res, c);
             }
@@ -348,43 +315,17 @@ fn exec_alu(cpu: &mut Cpu, instr: u16) -> Result<(), Trap> {
             cpu.set_nz(r);
         }
         2 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if s < 32 {
-                (a << s, (a >> (32 - s)) & 1 != 0)
-            } else if s == 32 {
-                (0, a & 1 != 0)
-            } else {
-                (0, false)
-            };
+            let (r, c) = shift_reg(a, 0, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
         3 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if s < 32 {
-                (a >> s, (a >> (s - 1)) & 1 != 0)
-            } else if s == 32 {
-                (0, a >> 31 != 0)
-            } else {
-                (0, false)
-            };
+            let (r, c) = shift_reg(a, 1, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
         4 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if s < 32 {
-                (((a as i32) >> s) as u32, (a >> (s - 1)) & 1 != 0)
-            } else {
-                let sign = a >> 31 != 0;
-                (if sign { u32::MAX } else { 0 }, sign)
-            };
+            let (r, c) = shift_reg(a, 2, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
@@ -399,14 +340,7 @@ fn exec_alu(cpu: &mut Cpu, instr: u16) -> Result<(), Trap> {
             cpu.set_nzcv(r, c, v);
         }
         7 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if (s & 31) == 0 {
-                (a, a >> 31 != 0)
-            } else {
-                (a.rotate_right(s & 31), (a >> ((s & 31) - 1)) & 1 != 0)
-            };
+            let (r, c) = shift_reg(a, 3, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
@@ -515,12 +449,8 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
         let v = cpu.reg(rm);
         let res = match op {
             0 => v.swap_bytes(),
-            1 => {
-                let lo = (v as u16).swap_bytes();
-                let hi = ((v >> 16) as u16).swap_bytes();
-                u32::from(lo) | (u32::from(hi) << 16)
-            }
-            3 => (v as u16).swap_bytes() as i16 as i32 as u32,
+            1 => rev16(v),
+            3 => revsh(v),
             _ => return Err(Trap::Unimplemented(format!("Thumb rev {instr:#06x}"))),
         };
         cpu.set_reg(rd, res);

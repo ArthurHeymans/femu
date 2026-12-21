@@ -41,7 +41,7 @@ impl Env for FlatMem {
             Width::B1 => u32::from(self.ram[off]),
             Width::B2 => u32::from(u16::from_le_bytes([self.ram[off], self.ram[off + 1]])),
             Width::B4 => self.read_u32(addr),
-            Width::B8 => self.read_u32(addr),
+            Width::B8 => unreachable!("ARMv6 Env::read_phys is 32-bit"),
         }
     }
 
@@ -50,7 +50,8 @@ impl Env for FlatMem {
         match width {
             Width::B1 => self.ram[off] = value as u8,
             Width::B2 => self.ram[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes()),
-            Width::B4 | Width::B8 => self.ram[off..off + 4].copy_from_slice(&value.to_le_bytes()),
+            Width::B4 => self.ram[off..off + 4].copy_from_slice(&value.to_le_bytes()),
+            Width::B8 => unreachable!("ARMv6 Env::write_phys is 32-bit"),
         }
     }
 
@@ -69,16 +70,24 @@ impl Env for FlatMem {
     }
 }
 
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn assemble(triple: &str, asm: &str) -> Vec<u8> {
     let id = std::process::id();
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let obj = std::env::temp_dir().join(format!("femu-arm-test-{id}-{n}.o"));
-    let bin = std::env::temp_dir().join(format!("femu-arm-test-{id}-{n}.bin"));
+    let obj = TempFile(std::env::temp_dir().join(format!("femu-arm-test-{id}-{n}.o")));
+    let bin = TempFile(std::env::temp_dir().join(format!("femu-arm-test-{id}-{n}.bin")));
 
     let out = Command::new("llvm-mc")
         .args(["-triple", triple, "-filetype=obj", "-o"])
-        .arg(&obj)
+        .arg(&obj.0)
         .stdin(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -96,8 +105,8 @@ fn assemble(triple: &str, asm: &str) -> Vec<u8> {
 
     let oc = Command::new("llvm-objcopy")
         .args(["-O", "binary"])
-        .arg(&obj)
-        .arg(&bin)
+        .arg(&obj.0)
+        .arg(&bin.0)
         .output()
         .expect("llvm-objcopy must be available");
     assert!(
@@ -105,10 +114,7 @@ fn assemble(triple: &str, asm: &str) -> Vec<u8> {
         "objcopy failed: {}",
         String::from_utf8_lossy(&oc.stderr)
     );
-    let bytes = std::fs::read(&bin).unwrap();
-    let _ = std::fs::remove_file(&obj);
-    let _ = std::fs::remove_file(&bin);
-    bytes
+    std::fs::read(&bin.0).unwrap()
 }
 
 #[test]
