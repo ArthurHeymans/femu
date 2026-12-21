@@ -189,6 +189,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-mec1653"
+version = "0.1.0"
+dependencies = [
+ "femu-arc600",
+ "femu-bus",
+ "femu-core",
+ "femu-pc",
+ "femu-smbus",
+ "femu-x86",
+ "sha2",
+ "tock-registers",
+ "zerocopy",
+]
+
+[[package]]
 name = "femu-net"
 version = "0.1.0"
 dependencies = [
