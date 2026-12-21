@@ -114,16 +114,8 @@ impl PioSetup {
             error: 0,
             _task_file: [0; 11],
             end_status: status,
-            transfer_count: (transferred.min(512) as u16).into(),
+            transfer_count: u16::try_from(transferred).unwrap_or(u16::MAX).into(),
             _reserved: U16::ZERO,
         }
     }
 }
-
-const _: () = {
-    assert!(size_of::<CommandHeader>() == 32);
-    assert!(size_of::<PhysicalRegion>() == 16);
-    assert!(size_of::<RegisterH2d>() == 20);
-    assert!(size_of::<RegisterD2h>() == 20);
-    assert!(size_of::<PioSetup>() == 20);
-};

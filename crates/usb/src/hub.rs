@@ -251,6 +251,12 @@ impl UsbDevice for Hub {
         self.alt_setting = 0;
         for port in &mut self.ports {
             port.set_power(false);
+            port.connect_change = false;
+            port.enable_change = false;
+            port.reset_change = false;
+            if let Some(dev) = port.device.as_mut() {
+                dev.reset();
+            }
         }
     }
 

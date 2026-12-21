@@ -90,6 +90,12 @@ pub struct AmdSpi100Stats {
     pub illegal_accesses: u64,
 }
 
+const REG_SPI_CNTRL0_BYTE2: usize = 0x02;
+const REG_SPI_CNTRL0_BYTE3: usize = 0x03;
+const SPI_CNTRL0_ILLEGAL_ACCESS: u8 = 0x20;
+const SPI_CNTRL0_BUSY: u8 = 0x80;
+const REG_SPI_STATUS_RANGE: std::ops::RangeInclusive<usize> = 0x4c..=0x4f;
+
 struct PendingAmdCmd {
     complete_at_ns: u64,
     rx_offset: usize,
@@ -210,6 +216,10 @@ impl AmdSpi100State {
             self.trace_events.push(format!(
                 "SPI100 BLOCKED (write_protected) addr={addr:#x} len={len:#x}"
             ));
+            self.violations.push(SpiViolation::WriteWhileProtected {
+                addr,
+                reason: "SPI100 write_protected / ROM Armor",
+            });
             return false;
         }
         if len == 0 {
@@ -243,6 +253,8 @@ impl AmdSpi100State {
         self.stats.commands += 1;
 
         if tx + rx > AMD_SPI100_FIFO_SIZE {
+            self.regs[REG_SPI_CNTRL0_BYTE2] |= SPI_CNTRL0_ILLEGAL_ACCESS;
+            self.stats.illegal_accesses += 1;
             self.violations.push(SpiViolation::AmdFifoOverflow {
                 tx,
                 rx,
@@ -586,6 +598,12 @@ impl Device for AmdSpi100Controller {
                     // SpiHostAccessRomEn (bit 7) are write-0-only lockdown bits.
                     s.regs[0x02] &= !(b & (1 << 5));
                     s.regs[0x02] &= b | 0x3f;
+                } else if off == REG_SPI_CNTRL0_BYTE3 {
+                    // Bit 7 (SPI_CNTRL0.BUSY) is read-only.
+                    s.regs[REG_SPI_CNTRL0_BYTE3] =
+                        (s.regs[REG_SPI_CNTRL0_BYTE3] & SPI_CNTRL0_BUSY) | (b & !SPI_CNTRL0_BUSY);
+                } else if REG_SPI_STATUS_RANGE.contains(&off) {
+                    // SPI_STATUS (0x4c..=0x4f) is read-only.
                 } else if (0x04..0x0c).contains(&off) && s.config.write_protected {
                     // Restricted opcode table is locked once SPI write protection is active.
                 } else {

@@ -15,6 +15,9 @@ use crate::violation::Violation;
 pub const OHCI_MMIO_LEN: u64 = 0x1000;
 
 const FRAME_NS: u64 = 1_000_000;
+const TD_CC_DEVICE_NOT_RESPONDING: u32 = 5;
+const TD_CC_SHIFT: u32 = 28;
+const TD_CTRL_PRESERVE_MASK: u32 = 0x0fff_ffff;
 
 /// Strict OHCI host controller attached to a [`SharedBus`].
 pub struct OhciController {
@@ -423,8 +426,18 @@ impl OhciController {
                             break;
                         }
                         let take = seg_len.min(copied - done);
-                        self.dma
-                            .write_bytes(ram, "ohci_td_in", addr, 1, &data[done..done + take]);
+                        if !self.dma.write_bytes(
+                            ram,
+                            "ohci_td_in",
+                            addr,
+                            1,
+                            &data[done..done + take],
+                        ) {
+                            let new_ctrl = (ctrl & TD_CTRL_PRESERVE_MASK)
+                                | (TD_CC_DEVICE_NOT_RESPONDING << TD_CC_SHIFT);
+                            self.dma.write_u32(ram, "ohci_td_err", td_addr, 4, new_ctrl);
+                            return Some((next_td, true));
+                        }
                         done += take;
                     }
                     if copied == total_len {
@@ -456,18 +469,27 @@ impl OhciController {
         }
     }
 
-    fn read_segments(&mut self, ram: &mut Ram, segs: &[(u64, usize); 2], total: usize) -> Vec<u8> {
+    fn read_segments(
+        &mut self,
+        ram: &mut Ram,
+        segs: &[(u64, usize); 2],
+        total: usize,
+    ) -> Option<Vec<u8>> {
         let mut out = vec![0u8; total];
         let mut done = 0;
         for &(addr, seg_len) in segs {
             if seg_len == 0 {
                 continue;
             }
-            self.dma
-                .read_bytes(ram, "ohci_out", addr, 1, &mut out[done..done + seg_len]);
+            if !self
+                .dma
+                .read_bytes(ram, "ohci_out", addr, 1, &mut out[done..done + seg_len])
+            {
+                return None;
+            }
             done += seg_len;
         }
-        out
+        Some(out)
     }
 
     fn dispatch_td(
@@ -483,7 +505,9 @@ impl OhciController {
             if total_len != 8 {
                 return TransferResult::TransactionError;
             }
-            let raw = self.read_segments(ram, segs, 8);
+            let Some(raw) = self.read_segments(ram, segs, 8) else {
+                return TransferResult::TransactionError;
+            };
             let Some(setup) = SetupPacket::from_bytes(&raw) else {
                 return TransferResult::TransactionError;
             };
@@ -491,7 +515,10 @@ impl OhciController {
         }
 
         let out_buf = if dp == 1 && total_len > 0 {
-            self.read_segments(ram, segs, total_len)
+            let Some(out) = self.read_segments(ram, segs, total_len) else {
+                return TransferResult::TransactionError;
+            };
+            out
         } else {
             Vec::new()
         };
@@ -543,7 +570,9 @@ impl Device for OhciController {
             }
             _ => 0,
         };
-        u64::from(val) & width.mask()
+        let mut r = femu_bus::block::Read::new(offset, width);
+        r.supply(offset & !3, 4, u64::from(val));
+        r.finish(0)
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {

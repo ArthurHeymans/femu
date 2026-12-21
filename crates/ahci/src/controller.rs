@@ -36,7 +36,9 @@ const PORT_SIZE: u64 = 0x80;
 const MAX_PORTS: usize = 32;
 
 // PCI config offsets
+const INTEL_MAP_OFFSET: u64 = 0x90;
 const INTEL_PCS_OFFSET: u64 = 0x92;
+const INTEL_PCS_WINDOW_END: u64 = 0x94;
 
 // HBA register offsets
 const HBA_CAP: u64 = 0x00;
@@ -262,15 +264,31 @@ impl AhciPci {
 impl Device for AhciPci {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let pcs_enabled = self.pcs.borrow().enabled;
-        if pcs_enabled && (0x90..0x94).contains(&offset) {
-            let mut low = self.func.read(0x90, Width::B2) as u32;
+        let end = offset.saturating_add(width.bytes());
+        if pcs_enabled && offset < INTEL_PCS_WINDOW_END && end > INTEL_MAP_OFFSET {
+            let mut low = u32::from_le_bytes({
+                let [b0, b1, ..] = self.func.read(INTEL_MAP_OFFSET, Width::B2).to_le_bytes();
+                [b0, b1, 0, 0]
+            });
             if let Some(map) = self.ich7_map {
                 low = (low & 0xff00) | u32::from(map);
             }
-            let pcs = u32::from(self.read_pcs_u16());
-            let dword = low | (pcs << 16);
-            let shift = (offset - 0x90) * 8;
-            return (u64::from(dword) >> shift) & width.mask();
+            let [l0, l1, ..] = low.to_le_bytes();
+            let [p0, p1] = self.read_pcs_u16().to_le_bytes();
+            let pcs_window = [l0, l1, p0, p1];
+            let mut out = [0u8; 8];
+            for (slot, reg) in out
+                .iter_mut()
+                .take(usize::try_from(width.bytes()).unwrap_or(8))
+                .zip(offset..end)
+            {
+                *slot = if (INTEL_MAP_OFFSET..INTEL_PCS_WINDOW_END).contains(&reg) {
+                    pcs_window[usize::try_from(reg - INTEL_MAP_OFFSET).unwrap_or(0)]
+                } else {
+                    self.func.read(reg, Width::B1).to_le_bytes()[0]
+                };
+            }
+            return u64::from_le_bytes(out);
         }
         self.func.read(offset, width)
     }
@@ -1165,14 +1183,22 @@ impl AhciController {
                         transferred += chunk;
                     }
                 } else if is_write {
-                    transferred = write_data.as_ref().map_or(0, Vec::len);
+                    let expected = match self.ports[port_idx].device.as_ref() {
+                        Some(AhciDevice::Sata(disk)) => disk.write_byte_len(&cfis),
+                        _ => 0,
+                    };
+                    transferred = write_data.as_ref().map_or(0, |buf| expected.min(buf.len()));
                 }
 
                 let prdbc =
                     hdr_addr + std::mem::offset_of!(CommandHeader, bytes_transferred) as u64;
-                let _ = self
-                    .dma
-                    .write_u32(ram, "ahci.prdbc", prdbc, 4, transferred as u32);
+                let _ = self.dma.write_u32(
+                    ram,
+                    "ahci.prdbc",
+                    prdbc,
+                    4,
+                    u32::try_from(transferred).unwrap_or(u32::MAX),
+                );
 
                 if fre {
                     if matches!(transfer, TransferKind::PioIn | TransferKind::PioOut) {
@@ -1240,6 +1266,7 @@ impl AhciController {
         p.activity = PortActivity::ErrorHalted;
         if p.is & p.ie != 0 {
             self.hba_is |= 1 << port_idx;
+            self.update_irq();
         }
     }
 
@@ -1625,9 +1652,21 @@ impl Device for AhciController {
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         self.update_timers();
         let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let write_val = if width == Width::B4 && shift == 0 {
-            value as u32
+        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(aligned, 4) else {
+            return;
+        };
+        let is_w1c = if aligned < PORT_BASE {
+            aligned == HBA_IS
+        } else {
+            matches!(
+                (aligned - PORT_BASE) % PORT_SIZE,
+                PX_IS | PX_SERR | PX_SNTF | PX_SACT | PX_CI
+            )
+        };
+        let write_val = if is_w1c {
+            // Do not read-modify-write W1C/RW1 registers: writing back existing
+            // 1-bits would spuriously clear sibling bits or re-trigger commands.
+            part.apply(0, u32::MAX.into(), 0)
         } else {
             let cur = if aligned < PORT_BASE {
                 self.read_hba_reg(aligned)
@@ -1635,9 +1674,15 @@ impl Device for AhciController {
                 let rel = aligned - PORT_BASE;
                 self.read_port_reg((rel / PORT_SIZE) as usize, rel % PORT_SIZE)
             };
-            let mask = (width.mask() as u32) << shift;
-            (cur & !mask) | (((value as u32) << shift) & mask)
-        };
+            // BOHC.OOC is W1C; mask it out of `old` so `write_hba_reg` clears it
+            // only when the access explicitly writes a 1 to bit 3.
+            let old = if aligned == HBA_BOHC {
+                cur & !BOHC_OOC
+            } else {
+                cur
+            };
+            part.apply(u64::from(old), u32::MAX.into(), 0)
+        } as u32;
 
         if aligned < PORT_BASE {
             self.write_hba_reg(aligned, write_val);

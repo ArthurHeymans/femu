@@ -37,6 +37,13 @@ const TRB_NOOP_CMD: u32 = 23;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_CMD_COMPLETION: u32 = 33;
 
+// TRB / context field constants
+const TRB_BSR: u32 = 1 << 9;
+const TRB_CC_SHIFT: u32 = 24;
+const SLOT_CTX_STATE_SHIFT: u32 = 27;
+const SLOT_STATE_DEFAULT: u32 = 1;
+const SLOT_STATE_ADDRESSED: u32 = 2;
+
 // Completion codes
 const CC_SUCCESS: u32 = 1;
 const CC_BABBLE: u32 = 3;
@@ -652,6 +659,31 @@ impl XhciController {
         self.iman |= 1;
     }
 
+    fn halt_ep_xact_err(
+        &mut self,
+        ram: &mut Ram,
+        slot_id: u8,
+        dci: u8,
+        trb_addr: u64,
+        residual: u32,
+    ) {
+        if let Some(ep) = self
+            .slots
+            .get_mut(&slot_id)
+            .and_then(|s| s.endpoints.get_mut(&dci))
+        {
+            ep.state = EpState::Halted;
+        }
+        self.post_event(
+            ram,
+            trb_addr,
+            (CC_USB_XACT_ERR << TRB_CC_SHIFT) | residual,
+            TRB_TRANSFER_EVENT,
+            slot_id,
+            dci,
+        );
+    }
+
     fn process_command_ring(&mut self, ram: &mut Ram) {
         for _ in 0..64 {
             let trb_addr = self.cmd_dequeue;
@@ -687,7 +719,9 @@ impl XhciController {
                     self.slots.remove(&slot_id);
                     (CC_SUCCESS, slot_id)
                 }
-                TRB_ADDRESS_DEVICE => self.cmd_address_device(ram, slot_id, param),
+                TRB_ADDRESS_DEVICE => {
+                    self.cmd_address_device(ram, slot_id, param, dw3 & TRB_BSR != 0)
+                }
                 TRB_CONFIGURE_EP => self.cmd_configure_endpoint(ram, slot_id, param),
                 TRB_EVALUATE_CTX => self.cmd_evaluate_context(ram, slot_id, param),
                 TRB_RESET_EP => {
@@ -772,7 +806,13 @@ impl XhciController {
         (CC_NO_SLOTS, 0)
     }
 
-    fn cmd_address_device(&mut self, ram: &mut Ram, slot_id: u8, input_ctx: u64) -> (u32, u8) {
+    fn cmd_address_device(
+        &mut self,
+        ram: &mut Ram,
+        slot_id: u8,
+        input_ctx: u64,
+        bsr: bool,
+    ) -> (u32, u8) {
         if !self.slots.contains_key(&slot_id) {
             return (CC_SLOT_NOT_ENABLED, slot_id);
         }
@@ -830,8 +870,13 @@ impl XhciController {
         };
         let ep0_tr = (u64::from(ep0_tr_hi) << 32) | u64::from(ep0_tr_lo);
 
-        let addr = self.next_usb_addr;
-        self.next_usb_addr = (self.next_usb_addr % 127) + 1;
+        let addr = if bsr {
+            0
+        } else {
+            let a = self.next_usb_addr;
+            self.next_usb_addr = (self.next_usb_addr % 127) + 1;
+            a
+        };
 
         let (is_hub, tt_parent) = {
             let mut bus = self.bus.borrow_mut();
@@ -840,10 +885,12 @@ impl XhciController {
             else {
                 return (CC_USB_XACT_ERR, slot_id);
             };
-            dev.set_address(addr);
+            if !bsr {
+                dev.set_address(addr);
+            }
             let is_hub = dev.as_hub().is_some();
             // Walk the real bus to find the nearest High-Speed hub parent (if any).
-            let tt_parent = if route_string != 0 && (speed_id == 1 || speed_id == 2) {
+            let tt_parent = if !bsr && route_string != 0 && (speed_id == 1 || speed_id == 2) {
                 bus.split_parent_for_owner(PortOwner::Xhci, addr)
             } else {
                 None
@@ -929,12 +976,17 @@ impl XhciController {
                 .read_u64(ram, "xhci_dcbaa", self.dcbaap + u64::from(slot_id) * 8, 8)
             && out_ctx != 0
         {
+            let slot_state = if bsr {
+                SLOT_STATE_DEFAULT
+            } else {
+                SLOT_STATE_ADDRESSED
+            };
             self.dma.write_u32(
                 ram,
                 "xhci_out_sc3",
                 out_ctx + 12,
                 4,
-                u32::from(addr) | (2 << 27),
+                u32::from(addr) | (slot_state << SLOT_CTX_STATE_SHIFT),
             );
         }
 
@@ -943,7 +995,8 @@ impl XhciController {
 
     fn cmd_configure_endpoint(&mut self, ram: &mut Ram, slot_id: u8, input_ctx: u64) -> (u32, u8) {
         let stride = self.context_stride();
-        let (Some(add_flags), Some(sc0), Some(sc1)) = (
+        let (Some(drop_flags), Some(add_flags), Some(sc0), Some(sc1)) = (
+            self.dma.read_u32(ram, "xhci_icc_drop", input_ctx, 4),
             self.dma.read_u32(ram, "xhci_icc_add", input_ctx + 4, 4),
             self.dma
                 .read_u32(ram, "xhci_cfg_sc0", input_ctx + stride, 32),
@@ -974,7 +1027,11 @@ impl XhciController {
         }
 
         for dci in 2..=31u8 {
-            if add_flags & (1 << dci) != 0 {
+            let dci_bit = 1u32 << dci;
+            if drop_flags & dci_bit != 0 && add_flags & dci_bit == 0 {
+                slot.endpoints.remove(&dci);
+            }
+            if add_flags & dci_bit != 0 {
                 let ep_ctx = input_ctx + stride * (u64::from(dci) + 1);
                 let (Some(tr_lo), Some(tr_hi)) = (
                     self.dma.read_u32(ram, "xhci_ep_tr_lo", ep_ctx + 8, 4),
@@ -1120,8 +1177,13 @@ impl XhciController {
                     let dir_in = dw3 & (1 << 16) != 0;
                     let out_data = if !dir_in && len > 0 {
                         let mut buf = vec![0u8; len];
-                        self.dma
-                            .read_bytes(ram, "xhci_ep0_out", buf_addr, 1, &mut buf);
+                        if !self
+                            .dma
+                            .read_bytes(ram, "xhci_ep0_out", buf_addr, 1, &mut buf)
+                        {
+                            self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, 0);
+                            return;
+                        }
                         buf
                     } else {
                         Vec::new()
@@ -1149,14 +1211,17 @@ impl XhciController {
                         TransferResult::Done(data) => {
                             let residual = if dir_in && trb_type == TRB_DATA {
                                 let copied = data.len().min(len);
-                                if copied > 0 {
-                                    self.dma.write_bytes(
+                                if copied > 0
+                                    && !self.dma.write_bytes(
                                         ram,
                                         "xhci_ep0_in",
                                         buf_addr,
                                         1,
                                         &data[..copied],
-                                    );
+                                    )
+                                {
+                                    self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, 0);
+                                    return;
                                 }
                                 (len - copied) as u32
                             } else {
@@ -1221,10 +1286,16 @@ impl XhciController {
                 TRB_NORMAL => {
                     let ep_num = dci / 2;
                     let is_in = (dci & 1) != 0;
+                    let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
                     let out_data = if !is_in && len > 0 {
                         let mut buf = vec![0u8; len];
-                        self.dma
-                            .read_bytes(ram, "xhci_norm_out", buf_addr, 1, &mut buf);
+                        if !self
+                            .dma
+                            .read_bytes(ram, "xhci_norm_out", buf_addr, 1, &mut buf)
+                        {
+                            self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, len_u32);
+                            return;
+                        }
                         buf
                     } else {
                         Vec::new()
@@ -1246,14 +1317,17 @@ impl XhciController {
                         TransferResult::Done(data) => {
                             let residual = if is_in {
                                 let copied = data.len().min(len);
-                                if copied > 0 {
-                                    self.dma.write_bytes(
+                                if copied > 0
+                                    && !self.dma.write_bytes(
                                         ram,
                                         "xhci_norm_in",
                                         buf_addr,
                                         1,
                                         &data[..copied],
-                                    );
+                                    )
+                                {
+                                    self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, len_u32);
+                                    return;
                                 }
                                 (len - copied) as u32
                             } else {
@@ -1534,6 +1608,7 @@ impl Device for XhciController {
                 self.event_ring_base = 0;
             }
             r if r == RTS_OFFSET + 0x38 => {
+                // ERDP.EHB (bit 3) is separate from IMAN.IP (bit 0); EHB is not latched.
                 self.erdp = (self.erdp & 0xffff_ffff_0000_0000) | u64::from(val & !0xf);
                 let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
                 if self.erdp == enq_addr {

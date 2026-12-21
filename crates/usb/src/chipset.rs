@@ -2,22 +2,16 @@
 //! [`femu_pci::PciFabric`] (`PciEndpoint`).
 
 use std::any::Any;
-#[cfg(test)]
-use std::ops::{Deref, DerefMut};
 
-#[cfg(test)]
-use femu_bus::{Clock, Hit};
 use femu_bus::{Device, Width};
 #[cfg(test)]
-use femu_pc::test_board::{MmioPeripheral, PostHandoffReport};
+use femu_pc::test_board::MmioPeripheral;
 #[cfg(test)]
-use femu_pc::{Access, Chipset};
+use femu_pci::DeviceViolation;
 use femu_pci::{
     Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, PciDma, PciEndpoint,
     QuiesceIssue,
 };
-#[cfg(test)]
-use femu_pci::{DeviceViolation, StrictFunctionConfig};
 
 #[cfg(test)]
 pub use femu_pc::test_board::{SerialCapture, TestBoard};
@@ -340,84 +334,5 @@ impl PciEndpoint for UhciController {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
-    }
-}
-
-/// Thin USB convenience wrapper over [`TestBoard`].
-#[cfg(test)]
-pub struct UsbTestChipset {
-    pub board: TestBoard,
-}
-
-#[cfg(test)]
-impl UsbTestChipset {
-    pub fn new(ram_bytes: usize, clock: Clock) -> Self {
-        Self {
-            board: TestBoard::new(ram_bytes, clock),
-        }
-    }
-
-    pub fn add_pcie_bridge(&mut self, bdf: Bdf, secondary_bus: u8, subordinate_bus: u8) {
-        self.board.pci.add_bridge(
-            bdf,
-            secondary_bus,
-            subordinate_bus,
-            0xe000_0000,
-            0xefff_ffff,
-            StrictFunctionConfig::default(),
-        );
-    }
-
-    pub fn add_usb_host(&mut self, bdf: Bdf, host: Box<dyn PciEndpoint>) {
-        self.board.pci.add_endpoint(bdf, host);
-    }
-
-    pub fn add_mmio_ehci(&mut self, base: u64, ehci: EhciController) {
-        self.board
-            .add_mmio(base..base + EHCI_MMIO_LEN, Box::new(ehci))
-            .expect("MMIO EHCI range must not overlap");
-    }
-
-    pub fn audit_post_handoff(&mut self, window_ns: u64, max_steps: usize) -> PostHandoffReport {
-        self.board.audit_post_handoff(window_ns, max_steps)
-    }
-}
-
-#[cfg(test)]
-impl Deref for UsbTestChipset {
-    type Target = TestBoard;
-
-    fn deref(&self) -> &Self::Target {
-        &self.board
-    }
-}
-
-#[cfg(test)]
-impl DerefMut for UsbTestChipset {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.board
-    }
-}
-
-#[cfg(test)]
-impl Chipset for UsbTestChipset {
-    fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        self.board.memory(addr, access)
-    }
-
-    fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
-        self.board.port(port, width)
-    }
-
-    fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize {
-        self.board.peek(addr, access, buf)
-    }
-
-    fn tick(&mut self) {
-        self.board.tick();
-    }
-
-    fn next_event_ns(&self) -> Option<u64> {
-        self.board.next_event_ns()
     }
 }
