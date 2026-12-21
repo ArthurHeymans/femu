@@ -10,6 +10,7 @@ description = "ARC600 embedded controller and ThinkPad T480 board model"
 [dependencies]
 femu-bus.workspace = true
 femu-core.workspace = true
+femu-smbus.workspace = true
 tock-registers.workspace = true
 
 [lints]
