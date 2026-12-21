@@ -35,7 +35,6 @@ const DMA_CTRL_DIR_TO_FLASH: u32 = 0b010;
 const DMA_CTRL_CALC_CSUM: u32 = 0b100;
 const DMA_FLASH_ADDR_MASK: u32 = 0x03ff_ffff;
 const DMA_LEN_MASK: u32 = 0x01ff_ffff;
-const FLASH_SECTOR_4K: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct FmcDmaOp {
@@ -661,27 +660,25 @@ impl Fmc {
                     .is_some_and(|end| end <= sdram.len())
             })
         else {
-            // Out-of-range DRAM address: do not fake DMA completion.
+            // Out-of-range DRAM address: signal abort instead of silently dropping.
+            s.intr_status |= INTR_ABORT;
             return;
         };
         let flash_start = usize::try_from(op.flash_addr).unwrap_or(usize::MAX);
-        let Some(flash_end) = flash_start
+        if flash_start
             .checked_add(op.len)
-            .filter(|&end| !s.flash.is_empty() && end <= s.flash.len())
-        else {
+            .is_none_or(|end| s.flash.is_empty() || end > s.flash.len())
+        {
+            s.intr_status |= INTR_ABORT;
             return;
-        };
+        }
         let dram_slice = &mut sdram[dram_off..dram_off + op.len];
         if op.to_flash {
-            for (idx, chunk) in dram_slice.chunks(PAGE).enumerate() {
-                let offset = u32::try_from(idx * PAGE).unwrap_or(u32::MAX);
-                let Some(addr) = op.flash_addr.checked_add(offset) else {
-                    return;
-                };
-                s.flash.program_raw(addr, chunk);
+            if !s.commands_enabled() {
+                s.intr_status |= INTR_PROTECTED;
+                return;
             }
-            let pages = (flash_start / FLASH_SECTOR_4K)..flash_end.div_ceil(FLASH_SECTOR_4K);
-            s.dirty_pages.extend(pages);
+            s.start_program(flash_start, dram_slice);
         } else {
             s.flash.read_raw(op.flash_addr, dram_slice);
         }
@@ -904,6 +901,8 @@ impl Device for FmcCtrl {
                             });
                             s.dma_checksum = sum;
                             s.intr_status |= INTR_DMA_DONE;
+                        } else {
+                            s.intr_status |= INTR_ABORT;
                         }
                         s.pending_dma = None;
                     } else {
@@ -1050,6 +1049,25 @@ mod tests {
         (fmc, ctrl, win, clock)
     }
 
+    /// One user-mode command: `tx`, then `rx` bytes read back.
+    fn command(ctrl: &mut FmcCtrl, win: &mut FmcFlashWindow, tx: &[u8], rx: &mut [u8]) {
+        ctrl.write(0x10, Width::B4, 0x07);
+        ctrl.write(0x10, Width::B4, 0x03);
+        for &b in tx {
+            win.write(0, Width::B1, u64::from(b));
+        }
+        for r in rx.iter_mut() {
+            *r = win.read(0, Width::B1) as u8;
+        }
+        ctrl.write(0x10, Width::B4, 0x07);
+    }
+
+    fn status(ctrl: &mut FmcCtrl, win: &mut FmcFlashWindow) -> u8 {
+        let mut st = [0];
+        command(ctrl, win, &[0x05], &mut st);
+        st[0]
+    }
+
     const WRITE_ENABLE: u64 = 1 << 16;
 
     #[test]
@@ -1059,6 +1077,21 @@ mod tests {
         assert_eq!(ctrl.read(0x30, Width::B4), 0x5040_0000);
         assert_eq!(ctrl.read(0x34, Width::B4), 0x5450_0000);
         assert_eq!(ctrl.read(0x38, Width::B4), 0x5854_0000);
+    }
+
+    #[test]
+    fn user_mode_needs_the_ce_write_enable() {
+        let (_, mut ctrl, mut win, _) = ast2500();
+        let mut id = [0xee; 3];
+        command(&mut ctrl, &mut win, &[0x9f], &mut id);
+        assert_eq!(
+            id,
+            [0, 0, 0],
+            "a CE that is not write enabled executes nothing"
+        );
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x9f], &mut id);
+        assert_eq!(id, [0x20, 0xba, 0x20]);
     }
 
     #[test]
@@ -1072,6 +1105,151 @@ mod tests {
             fmc.take_violations(),
             vec![SpiViolation::AliasedMmapWrite { addr: 0x100 }]
         );
+    }
+
+    #[test]
+    fn a_program_starts_when_cs_rises_and_keeps_the_chip_busy() {
+        let (fmc, mut ctrl, mut win, clock) = ast2500();
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        assert_eq!(status(&mut ctrl, &mut win), 0x02);
+        command(
+            &mut ctrl,
+            &mut win,
+            &[0x12, 0x03, 0xe0, 0x00, 0x00, 0xa5, 0x5a],
+            &mut [],
+        );
+        assert_eq!(fmc.image()[0x3e0_0000..0x3e0_0003], [0xa5, 0x5a, 0xff]);
+        assert_eq!(
+            status(&mut ctrl, &mut win),
+            0x01,
+            "busy, write enable spent"
+        );
+        clock.advance(PAGE_PROGRAM_NS);
+        assert_eq!(status(&mut ctrl, &mut win), 0x00);
+    }
+
+    #[test]
+    fn a_busy_chip_ignores_commands() {
+        let (_, mut ctrl, mut win, clock) = ast2500();
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        command(
+            &mut ctrl,
+            &mut win,
+            &[0xdc, 0x03, 0xe0, 0x00, 0x00],
+            &mut [],
+        );
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        assert_eq!(
+            status(&mut ctrl, &mut win),
+            0x01,
+            "WREN while busy is ignored"
+        );
+        clock.advance(ERASE_64K_NS);
+        assert_eq!(status(&mut ctrl, &mut win), 0x00);
+    }
+
+    #[test]
+    fn a_power_cut_in_an_erase_leaves_half_erased_cells() {
+        let (fmc, mut ctrl, mut win, clock) = ast2500();
+        {
+            let s = fmc.inner.borrow();
+            s.flash.load_slice(0x3e0_0000, &vec![0x00; 65536]);
+        }
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        command(
+            &mut ctrl,
+            &mut win,
+            &[0xdc, 0x03, 0xe0, 0x00, 0x00],
+            &mut [],
+        );
+        clock.advance(ERASE_64K_NS / 2);
+        fmc.power_off();
+        let image = fmc.image();
+        assert!(image[0x3e0_0000..0x3e0_8000].iter().all(|&b| b == 0xff));
+        assert!(
+            image[0x3e0_8000..0x3e1_0000]
+                .iter()
+                .all(|&b| b == TEAR_ERASE_MASK)
+        );
+    }
+
+    #[test]
+    fn a_planned_cut_stops_the_chip_in_the_nth_command() {
+        let (fmc, mut ctrl, mut win, clock) = ast2500();
+        fmc.plan_power_cut(2, 0.5);
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        for i in 0..3u8 {
+            command(&mut ctrl, &mut win, &[0x06], &mut []);
+            command(
+                &mut ctrl,
+                &mut win,
+                &[0x12, 0x03, 0xe0, i, 0, 0, 0, 0, 0],
+                &mut [],
+            );
+            clock.advance(PAGE_PROGRAM_NS);
+        }
+        let image = fmc.image();
+        assert!(fmc.cut_happened());
+        assert_eq!(
+            image[0x3e0_0000..0x3e0_0004],
+            [0, 0, 0, 0],
+            "first program done"
+        );
+        assert_eq!(
+            image[0x3e0_0100..0x3e0_0104],
+            [0, 0, 0xff, 0xff],
+            "second one half done"
+        );
+        assert_eq!(image[0x3e0_0200], 0xff, "nothing after the cut");
+    }
+
+    #[test]
+    fn the_flag_status_register_and_sfdp_answer() {
+        let (_, mut ctrl, mut win, _) = ast2500();
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        let mut flag = [0];
+        command(&mut ctrl, &mut win, &[0x70], &mut flag);
+        assert_eq!(flag[0], FLAG_READY);
+        let mut sfdp = [0; 4];
+        command(&mut ctrl, &mut win, &[0x5a, 0, 0, 0, 0], &mut sfdp);
+        assert_eq!(&sfdp, b"SFDP");
+    }
+
+    #[test]
+    fn a_write_filter_turns_user_mode_off() {
+        let (_, mut ctrl, mut win, _) = ast2500();
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        ctrl.write(0xa4, Width::B4, 0b10);
+        let mut id = [0; 3];
+        command(&mut ctrl, &mut win, &[0x9f], &mut id);
+        assert_eq!(id, [0xff; 3]);
+        assert_ne!(ctrl.read(0x08, Width::B4) & u64::from(INTR_ABORT), 0);
+        ctrl.write(0x08, Width::B4, u64::from(INTR_ABORT));
+        assert_eq!(ctrl.read(0x08, Width::B4), 0);
+    }
+
+    #[test]
+    fn a_power_cut_undoes_wrapped_page_program_bytes() {
+        let (fmc, mut ctrl, mut win, _) = ast2500();
+        fmc.plan_power_cut(1, 0.0);
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        // Write 8 bytes starting at page offset 0xfc (wraps 4 bytes to 0x00..0x04).
+        command(
+            &mut ctrl,
+            &mut win,
+            &[
+                0x12, 0x03, 0xe0, 0x00, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            &mut [],
+        );
+        let image = fmc.image();
+        assert!(fmc.cut_happened());
+        assert_eq!(image[0x3e0_00fc..0x3e0_0100], [0xff; 4]);
+        assert_eq!(image[0x3e0_0000..0x3e0_0004], [0xff; 4]);
     }
 
     #[test]

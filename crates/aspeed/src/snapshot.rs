@@ -14,9 +14,10 @@ const MAGIC_V3: &[u8; 8] = b"FEMUBMC3";
 const MAGIC_V4: &[u8; 8] = b"FEMUBMC4";
 const MAGIC_V5: &[u8; 8] = b"FEMUBMC5";
 const MAGIC_V6: &[u8; 8] = b"FEMUBMC6";
+const MAGIC_V7: &[u8; 8] = b"FEMUBMC7";
 const PAGE: usize = 4096;
 
-fn w32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn w32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -157,10 +158,13 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
 
     // V6: extended FMC registers (seg12, write filters, lock, flag status).
     soc.fmc.save_ext_regs(&mut raw);
+    // V7: high-priority TX ring assembly state.
+    soc.mac1.save_hp_tx(&mut raw);
+    soc.mac2.save_hp_tx(&mut raw);
 
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-    let mut file_bytes = Vec::with_capacity(MAGIC_V6.len() + compressed.len());
-    file_bytes.extend_from_slice(MAGIC_V6);
+    let mut file_bytes = Vec::with_capacity(MAGIC_V7.len() + compressed.len());
+    file_bytes.extend_from_slice(MAGIC_V7);
     file_bytes.extend_from_slice(&compressed);
     fs::write(path, file_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -172,6 +176,7 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
         return Err(format!("{}: invalid BMC snapshot magic", path.display()));
     }
     let version: u8 = match &bytes[..8] {
+        m if m == MAGIC_V7 => 7,
         m if m == MAGIC_V6 => 6,
         m if m == MAGIC_V5 => 5,
         m if m == MAGIC_V4 => 4,
@@ -315,6 +320,10 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     }
     if version >= 6 {
         soc.fmc.load_ext_regs(&mut d)?;
+    }
+    if version >= 7 {
+        soc.mac1.load_hp_tx(&mut d)?;
+        soc.mac2.load_hp_tx(&mut d)?;
     }
     if !d.is_empty() {
         return Err(format!(

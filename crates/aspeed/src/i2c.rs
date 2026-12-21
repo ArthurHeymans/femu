@@ -7,6 +7,7 @@ const INTR_TX_ACK: u32 = 1 << 0;
 const INTR_TX_NAK: u32 = 1 << 1;
 const INTR_RX_DONE: u32 = 1 << 2;
 const INTR_NORMAL_STOP: u32 = 1 << 4;
+const INTR_ABNORMAL: u32 = 1 << 6;
 
 const CMD_M_START: u32 = 1 << 0;
 const CMD_M_TX: u32 = 1 << 1;
@@ -164,7 +165,8 @@ impl AspeedI2c {
                 .map(|off| off as usize)
                 .filter(|&off| off.checked_add(len).is_some_and(|end| end <= sdram.len()))
             else {
-                // Out-of-range DMA: do not silently drop bytes or report false completion.
+                // Out-of-range DMA: raise abnormal status instead of silently dropping bytes.
+                b.intr_sts |= INTR_ABNORMAL;
                 if !op.is_rx {
                     b.intr_sts |= INTR_TX_NAK;
                 }

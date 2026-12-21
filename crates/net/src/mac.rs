@@ -32,12 +32,10 @@ const CSR_IMC: u64 = 0x00D8;
 const CSR_EXTCNF_CTRL: u64 = 0x0F00;
 
 /// Returns `true` for write-only/W1C/W1S CSRs and CSRs whose read has side effects
-/// (`STATUS` polls PHY link, `ICR` clears on read, `EXTCNF_CTRL` advances FW hold).
+/// (`STATUS` polls PHY link, `ICR` clears on read). `EXTCNF_CTRL` uses `peek_extcnf_ctrl`
+/// for partial writes so byte 0 (`MDIO_SW_OWNERSHIP`) is preserved without consuming a FW hold.
 const fn csr_write_skips_rmw(off: u64) -> bool {
-    matches!(
-        off,
-        CSR_STATUS | CSR_ICR | CSR_ICS | CSR_IMS | CSR_IMC | CSR_EXTCNF_CTRL
-    )
+    matches!(off, CSR_STATUS | CSR_ICR | CSR_ICS | CSR_IMS | CSR_IMC)
 }
 
 /// Computes the 12-bit multicast table hash index from destination MAC bytes `dst[4..6]`.
@@ -534,17 +532,22 @@ impl IntelGbE {
         st.get()
     }
 
-    fn read_extcnf_ctrl(&mut self) -> u32 {
+    fn peek_extcnf_ctrl(&self) -> u32 {
         let mut r = Reg::<u32, EXTCNF_CTRL::Register>::new(self.extcnf_ctrl.get());
         if self.swflag_owner.is_some() {
             r.modify(EXTCNF_CTRL::MDIO_SW_OWNERSHIP::SET);
         } else {
             r.modify(EXTCNF_CTRL::MDIO_SW_OWNERSHIP::CLEAR);
         }
+        r.get()
+    }
+
+    fn read_extcnf_ctrl(&mut self) -> u32 {
+        let val = self.peek_extcnf_ctrl();
         if let Some(SwFlagOwner::Firmware(Some(left))) = self.swflag_owner {
             self.swflag_owner = (left > 1).then_some(SwFlagOwner::Firmware(Some(left - 1)));
         }
-        r.get()
+        val
     }
 
     fn write_extcnf_ctrl(&mut self, val: u32) {
@@ -790,7 +793,7 @@ impl IntelGbE {
     fn read_csr32(&mut self, offset: u64) -> u32 {
         match offset {
             0x0000 => self.ctrl.get(),
-            0x0008 => self.read_status(),
+            CSR_STATUS => self.read_status(),
             0x000C => {
                 // STRAP: on SPT+, bits [5:1] encode (nvm_size_4k - 1). 1 => 8 KiB (two 4 KiB banks).
                 if self.family.is_spt() { 1 << 1 } else { 0 }
@@ -815,20 +818,20 @@ impl IntelGbE {
             0x002C => self.fcah,
             0x0030 => self.fct,
             0x0034 => self.kumeran_ctrl,
-            0x00C0 => {
+            CSR_ICR => {
                 let v = self.icr.get();
                 self.icr.set(0);
                 self.update_irq();
                 v
             }
             0x00C4 => self.itr,
-            0x00D0 => self.ims,
+            CSR_IMS => self.ims,
             0x0100 => self.rctl.get(),
             0x0170 => self.fcttv,
             0x0400 => self.tctl.get(),
             0x0410 => self.tipg,
             0x0E00 => self.ledctl,
-            0x0F00 => self.read_extcnf_ctrl(),
+            CSR_EXTCNF_CTRL => self.read_extcnf_ctrl(),
             0x1000 => self.pba,
             0x1008 => self.pbs,
             0x003C => self.fextnvm3,
@@ -884,7 +887,7 @@ impl IntelGbE {
                 }
                 self.ctrl.set(val);
             }
-            0x0008 => {
+            CSR_STATUS => {
                 // Software clears STATUS.LAN_INIT_DONE by writing 0 to bit 9.
                 if self.spec.uses_lan_init_done
                     && !Reg::<u32, STATUS::Register>::new(val).is_set(STATUS::LAN_INIT_DONE)
@@ -957,18 +960,18 @@ impl IntelGbE {
             0x003C => self.fextnvm3 = val,
             0x0024 => self.fextnvm4 = val,
             0x00E4 => self.fextnvm7 = val,
-            0x00C0 => {
+            CSR_ICR => {
                 let next = self.icr.get() & !val;
                 self.icr.set(next);
                 self.update_irq();
             }
             0x00C4 => self.itr = val,
-            0x00C8 => self.raise_icr(val),
-            0x00D0 => {
+            CSR_ICS => self.raise_icr(val),
+            CSR_IMS => {
                 self.ims |= val;
                 self.update_irq();
             }
-            0x00D8 => {
+            CSR_IMC => {
                 self.ims &= !val;
                 self.update_irq();
             }
@@ -989,7 +992,7 @@ impl IntelGbE {
             0x0400 => self.tctl.set(val),
             0x0410 => self.tipg = val,
             0x0E00 => self.ledctl = val,
-            0x0F00 => self.write_extcnf_ctrl(val),
+            CSR_EXTCNF_CTRL => self.write_extcnf_ctrl(val),
             0x1000 => self.pba = val,
             0x1008 => self.pbs = val,
             0x3004 => self.kabgtxd = val,
@@ -1102,8 +1105,14 @@ impl Device for IntelGbE {
         let off = offset & !3;
         let lane = usize::try_from(offset % 4).unwrap_or(0);
         let len = usize::try_from(width.bytes()).unwrap_or(0).min(4 - lane);
-        let mut dword = if width != Width::B4 && !csr_write_skips_rmw(off) {
-            self.read_csr32(off).to_le_bytes()
+        let mut dword = if width != Width::B4 {
+            if off == CSR_EXTCNF_CTRL {
+                self.peek_extcnf_ctrl().to_le_bytes()
+            } else if !csr_write_skips_rmw(off) {
+                self.read_csr32(off).to_le_bytes()
+            } else {
+                [0u8; 4]
+            }
         } else {
             [0u8; 4]
         };
@@ -1289,6 +1298,26 @@ mod tests {
         nic.reset();
         assert_eq!(nic.read(0, Width::B4) & (1 << 26), 0);
         assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0);
+    }
+
+    #[test]
+    fn tx_drain_cannot_discard_retained_rx() {
+        for ring in [RetainedRing::Tx, RetainedRing::Rx] {
+            let mut nic = spt();
+            nic.pci.retained = ring;
+            nic.write(0x5bbc, Width::B4, 0x2000);
+            nic.spt_tx_progress(false);
+            if ring == RetainedRing::Rx {
+                assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0x100);
+                nic.write(0x2828, Width::B4, 0x0100_011f);
+                nic.write(0x100, Width::B4, 2);
+                nic.write(0x100, Width::B4, 0);
+            }
+            assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0);
+            nic.write(0, Width::B4, 1 << 26);
+            assert_eq!(nic.resets(), 1);
+            assert!(nic.take_violations().is_empty());
+        }
     }
 
     #[test]
