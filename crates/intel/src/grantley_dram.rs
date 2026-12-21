@@ -212,7 +212,9 @@ impl GrantleyDram {
     }
 
     fn clear_cpgc_errors(&mut self) {
-        for off in [0x558u64, 0x55c, 0x560, 0x564, 0x568, 0x56c, 0x610] {
+        for off in [
+            0x558u64, 0x55c, 0x560, 0x564, 0x568, 0x56c, 0x570, 0x574, 0x610,
+        ] {
             self.ctl.write_u32(off, 0);
         }
     }
@@ -275,19 +277,25 @@ impl GrantleyDram {
     /// Evaluate DDRIO/RCD training feedback when a CPGC test runs on channel 0.
     /// Returns true if any CPGC data/ECC comparison error occurred.
     fn run_cpgc_feedback(&mut self) -> bool {
-        let d0 = self.read_byte_u32(0, 0xe8);
         let rank = self.active_rank();
         let rtl = self.round_trip(rank);
         let iol = self.io_latency(rank);
+        let d0_lane0 = self.read_byte_u32(0, 0xe8);
         let rcven0 = self.read_nibble_u32(0, 4 * (rank as u64)) & 0x1ff;
         self.cpgc_count += 1;
-        // RX_TRAIN (bit 0) or READ_LEVEL (bit 2): Receive Enable DQS sampling.
+        // RX_TRAIN (bit 0) or READ_LEVEL (bit 2): Receive Enable DQS sampling (per lane).
         let mut fb0 = 0u32;
         let mut err_byte = 0u32;
-        if d0 & ((1 << 0) | (1 << 2)) != 0 {
+        let any_rx_train =
+            (0..BYTES).any(|l| self.read_byte_u32(l, 0xe8) & ((1 << 0) | (1 << 2)) != 0);
+        if any_rx_train {
             let base_pi = QCLK_PI * (rtl - iol);
 
             for lane in 0..BYTES {
+                let d0 = self.read_byte_u32(lane, 0xe8);
+                if d0 & ((1 << 0) | (1 << 2)) == 0 {
+                    continue;
+                }
                 let mut counts = [0u32; 2];
                 for (upper, slot) in counts.iter_mut().enumerate() {
                     let strobe = lane + upper * BYTES;
@@ -295,9 +303,10 @@ impl GrantleyDram {
                     let rcven = (rx_grp0 & 0x1ff) as i32;
                     let sample_pi = rcven + base_pi;
                     let t_start = self.timing.dqs_start_pi[rank][strobe];
-                    // Before the burst arrives, DQS sits low (preamble / idle).
-                    // Once inside the burst, DQS toggles with period DCLK_PI (128 ticks).
-                    *slot = if sample_pi < t_start {
+                    let t_end = t_start + 8 * QCLK_PI;
+                    // Before the burst arrives or after BL8 finishes, DQS sits idle (low).
+                    // During the burst, DQS toggles with period DCLK_PI (128 ticks).
+                    *slot = if sample_pi < t_start || sample_pi >= t_end {
                         0
                     } else {
                         let phase = (sample_pi - t_start).rem_euclid(DCLK_PI);
@@ -339,9 +348,6 @@ impl GrantleyDram {
                     _ => {}
                 }
             }
-            if !did_write && !did_read {
-                did_read = true;
-            }
             let cwl_adj = self.cwl_adj_cycles();
             if did_write {
                 self.tx_seen_write[rank] = true;
@@ -350,7 +356,15 @@ impl GrantleyDram {
                     let tx_dq = (tx0 & 0x1ff) as i32;
                     let tx_dqs = ((tx0 >> 9) & 0x1ff) as i32;
                     let off = tx_dq - tx_dqs;
+                    // Check both DQ-to-DQS alignment and write-leveled DQS-to-CK phase.
+                    // Both vendor MRC and fstart write_level.rs position TX_DQS one QCLK
+                    // (64 PI) earlier than the measured WL_TRAIN rising edge.
+                    let wl_target = self.timing.wl_ck_pi[rank][strobe] - QCLK_PI;
+                    let wl_phase = (tx_dqs - wl_target).rem_euclid(DCLK_PI);
+                    let wl_ok = wl_phase <= self.timing.tx_dq_half_eye_pi
+                        || wl_phase >= DCLK_PI - self.timing.tx_dq_half_eye_pi;
                     let ok = cwl_adj == self.timing.cwl_adj_cycles
+                        && wl_ok
                         && (off - self.timing.tx_dq_offset_pi[rank][strobe]).abs()
                             <= self.timing.tx_dq_half_eye_pi;
                     self.tx_written[rank][strobe] = ok;
@@ -358,17 +372,30 @@ impl GrantleyDram {
             }
             let mut err_dq = 0u64;
             let mut err_ecc = 0u32;
+            let base_pi = QCLK_PI * (rtl - iol);
+            // CPGC_MISCODTCTL.MPR_READS (ctl + 0x540 bit 31): reads come from
+            // the DRAM Multi-Purpose Register, not from prior array writes.
+            let mpr_reads = self.ctl.read_u32(0x540) & (1 << 31) != 0;
             if did_read {
                 for strobe in 0..STROBES {
                     let lane = strobe % BYTES;
                     let upper = strobe / BYTES;
                     let rx_grp0 = self.read_nibble_u32(strobe, 4 * (rank as u64));
+                    let rcven = (rx_grp0 & 0x1ff) as i32;
+                    let sample_pi = rcven + base_pi;
+                    let t_start = self.timing.dqs_start_pi[rank][strobe];
+                    // Vendor MRC subtracts up to 6 QCLKs from ROUNDTRIP when transitioning
+                    // from ReceiveEnable (READ_LEVEL=1) to RdDqDqs (MPR reads).
+                    let rcven_bad =
+                        sample_pi < t_start - 6 * QCLK_PI || sample_pi > t_start + 8 * QCLK_PI + 32;
                     let dqs_p = ((rx_grp0 >> 10) & 0x7f) as i32;
                     let dqs_n = ((rx_grp0 >> 17) & 0x7f) as i32;
                     let center = self.timing.rx_dqs_center_pi[rank][strobe];
-                    let rx_bad = (dqs_p - center).abs() > self.timing.rx_dqs_half_eye_pi
+                    let rx_bad = rcven_bad
+                        || (dqs_p - center).abs() > self.timing.rx_dqs_half_eye_pi
                         || (dqs_n - center).abs() > self.timing.rx_dqs_half_eye_pi;
-                    let tx_bad = self.tx_seen_write[rank] && !self.tx_written[rank][strobe];
+                    let tx_bad =
+                        !mpr_reads && self.tx_seen_write[rank] && !self.tx_written[rank][strobe];
                     if rx_bad || tx_bad {
                         // CPGC_ERR_BYTE bit order: 2 * lane + upper (fstart cpgc::group).
                         err_byte |= 1 << (2 * lane + upper);
@@ -409,7 +436,7 @@ impl GrantleyDram {
             let dqs_p = (rx0 >> 10) & 0x7f;
             let dqs_n = (rx0 >> 17) & 0x7f;
             self.trace_events.push(format!(
-                "CPGC#{} d0={d0:#010x} r={rank} rcven0={rcven0} dqs0={dqs_p}/{dqs_n} fb0={fb0:#x} alert={alert:#x} err_b={err_byte:#07x}",
+                "CPGC#{} d0={d0_lane0:#010x} r={rank} rcven0={rcven0} dqs0={dqs_p}/{dqs_n} fb0={fb0:#x} alert={alert:#x} err_b={err_byte:#07x}",
                 self.cpgc_count
             ));
         }
@@ -445,7 +472,8 @@ impl GrantleyDram {
                     }
                 }
                 if value & (1 << 0) != 0 {
-                    if ch == 0 && self.run_cpgc_feedback() {
+                    let mode = (value >> 8) & 0x3;
+                    if ch == 0 && mode == 1 && self.run_cpgc_feedback() {
                         err |= 1;
                     }
                     err |= 1 << (16 + ch);
@@ -491,24 +519,21 @@ impl Device for GrantleyDram {
             }
             DP_BASE => {
                 // W1C bits: ALERTSIGNAL.SEEN (0x164 bit 0), VMSE_ERROR (0x308 bits 25:24).
+                // Apply W1C only to bits inside the actually written byte lane(s).
                 let aligned = local & !3;
                 let prev = match aligned {
                     0x164 | 0x308 => self.dp.read_u32(aligned),
                     _ => 0,
                 };
                 self.dp.write(local, width, value);
-                match aligned {
-                    0x164 => {
-                        let wrote = self.dp.read_u32(0x164);
-                        self.dp.write_u32(0x164, (prev & !wrote) & 1 | (wrote & !1));
-                    }
-                    0x308 => {
-                        let wrote = self.dp.read_u32(0x308);
-                        let w1c = 3 << 24;
-                        self.dp
-                            .write_u32(0x308, (prev & !wrote & w1c) | (wrote & !w1c));
-                    }
-                    _ => {}
+                if matches!(aligned, 0x164 | 0x308) {
+                    let shift = (local & 3) * 8;
+                    let byte_mask = (width.mask() as u32) << shift;
+                    let written_ones = ((value as u32) << shift) & byte_mask;
+                    let w1c = if aligned == 0x164 { 1 } else { 3 << 24 };
+                    let raw = self.dp.read_u32(aligned);
+                    let cleared = prev & !(written_ones & w1c) & w1c;
+                    self.dp.write_u32(aligned, cleared | (raw & !w1c));
                 }
             }
             DDRIO_BASE => {

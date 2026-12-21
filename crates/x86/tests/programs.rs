@@ -1247,3 +1247,46 @@ fn intel_smm_preserves_64bit_bases_without_touching_reserved_slots() {
     cpu.step(&mut env).unwrap(); // RSM
     assert_eq!(cpu, expected);
 }
+
+#[test]
+fn intel_em64t_smm_uses_sdm_save_map_and_preserves_high_bases() {
+    let mut env = Flat {
+        ram: vec![0; 0x5_0000],
+        port_writes: Vec::new(),
+    };
+    env.ram[0x3_8000..0x3_8002].copy_from_slice(&[0x0f, 0xaa]); // RSM
+
+    let mut cpu = Cpu::reset(0);
+    cpu.smm_format = femu_x86::SmmFormat::Intel;
+    cpu.efer = (1 << 8) | (1 << 10); // LME | LMA
+    cpu.cr0 = 0x8005_0033;
+    cpu.cr3 = 0x0000_0001_040b_1801;
+    cpu.ip = 0xffff_ffff_a680_1934;
+    cpu.gpr[gpr::AX] = 0x1122_3344_5566_7788;
+    cpu.gdtr = femu_x86::Table {
+        base: 0xffff_fe67_9ec4_2000,
+        limit: 0x7f,
+    };
+
+    cpu.enter_smm(&mut env);
+    let qword = |off: usize| u64::from_le_bytes(env.ram[off..off + 8].try_into().unwrap());
+    let dword = |off: usize| u32::from_le_bytes(env.ram[off..off + 4].try_into().unwrap());
+    assert_eq!(dword(0x3_fefc), 0x0003_0100);
+    assert_eq!(qword(0x3_ff5c), 0x1122_3344_5566_7788); // RAX
+    assert_eq!(qword(0x3_ffd8), 0xffff_ffff_a680_1934); // RIP
+    assert_eq!(qword(0x3_fff0), 0x0000_0001_040b_1801); // CR3
+    assert_eq!(qword(0x3_fff8), 0x8005_0033); // CR0
+    assert_eq!(qword(0x3_ffe0), (1 << 8) | (1 << 10)); // IA32_EFER
+    assert_eq!(dword(0x3_fe40), 0); // CR4
+    assert_eq!(dword(0x3_ffa8), 0); // ES selector
+    assert_eq!(dword(0x3_fe8c), 0x9ec4_2000); // GDTR base low
+    assert_eq!(dword(0x3_fdd0), 0xffff_fe67); // GDTR base high
+
+    // Simulate a 32-bit compatibility update to the low half of GDTR.base; upper 32 bits must survive.
+    env.ram[0x3_fe8c..0x3_fe90].copy_from_slice(&0x9ec4_3000u32.to_le_bytes());
+
+    cpu.step(&mut env).unwrap(); // RSM
+    assert_eq!(cpu.gdtr.base, 0xffff_fe67_9ec4_3000);
+    assert_eq!(cpu.cr3, 0x0000_0001_040b_1801);
+    assert_eq!(cpu.ip, 0xffff_ffff_a680_1934);
+}

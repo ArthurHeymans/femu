@@ -423,10 +423,6 @@ impl Chipset for Gm965Ich8 {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        if let Some(offset) = self.ram_offset(addr, access) {
-            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
-        }
-
         let enabled = |base: u64| base & 1 != 0;
         let window = |base: u64, align: u64, len: u64| {
             enabled(base).then(|| within(addr, base & !(align - 1), len))?
@@ -445,6 +441,10 @@ impl Chipset for Gm965Ich8 {
             decode_pciexbar(addr, self.host.pciexbar.get(), GM965_PCIEXBAR_ADDR_MASK)
         {
             return Some(self.config(bdf, register));
+        }
+
+        if let Some(offset) = self.ram_offset(addr, access) {
+            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
         }
 
         self.ich.decode_mmio(addr)

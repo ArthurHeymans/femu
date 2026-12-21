@@ -22,7 +22,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x2, 0),
         [0x7603_6301, 0x00f0_b6ff, 0x0000_0000, 0x00c3_0000],
     ),
-    // Deterministic cache parameters: L1D (32 KiB), L1I (32 KiB), L2 (256 KiB), L3 (20 MiB).
+    // Deterministic cache parameters: L1D (32 KiB), L1I (32 KiB), L2 (256 KiB), L3 (15 MiB).
     (
         (0x4, 0),
         [0x1c00_4121, 0x01c0_003f, 0x0000_003f, 0x0000_0000],
@@ -37,7 +37,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     (
         (0x4, 3),
-        [0x1c03_c163, 0x04c0_003f, 0x0000_3fff, 0x0000_0006],
+        [0x1c03_c163, 0x04c0_003f, 0x0000_2fff, 0x0000_0006],
     ),
     (
         (0x5, 0),
@@ -150,7 +150,7 @@ fn msrs(cores: usize) -> Vec<MsrSpec> {
         MsrSpec::package_ro(0x606, 0x0000_0000_000a_1003), // MSR_RAPL_POWER_UNIT
         MsrSpec::package_rw(0x610, 0x0000_0000_0000_0000), // MSR_PKG_POWER_LIMIT
         MsrSpec::package_ro(0x614, 0x0000_0000_0000_02a8), // MSR_PKG_POWER_SKU
-        MsrSpec::ro(0x61e, 0),                             // MSR_DRAM_ENERGY_STATUS / uncore
+        MsrSpec::ro(0x619, 0),                             // MSR_DRAM_ENERGY_STATUS
         MsrSpec::rw(0xc000_0080, 0),                       // IA32_EFER
     ];
     // Fixed-range MTRRs and variable-range MTRR pairs.

@@ -116,6 +116,8 @@ register_bitfields![u32,
 /// HFS of an ME 7 firmware in its normal working state with initialisation
 /// complete and no errors.
 const HFS_NORMAL: u32 = 0x0000_0245;
+/// HFS of a Wellsburg SPS firmware in operational SPS mode (`OPERATION_MODE = 0xf`, guess — no cited source).
+pub const HFS_SPS_NORMAL: u32 = 0x000f_0245;
 /// GMES as the X220's firmware reports it before DRAM init done (ICC
 /// programmed, power-on PM event, progress code 3, CPU-replaced not valid).
 const GMES_BEFORE_DID: u32 = 0x3900_0006;
@@ -131,6 +133,7 @@ const UMA_MIB: u32 = 32;
 /// the DRAM init done acknowledgement. The extend registers report no
 /// measurement, so the BIOS does not go on to MKHI messaging.
 #[derive(Device)]
+#[device(reset = Self::reset_state)]
 pub struct Mei {
     #[block(0x00, len = 0x40)]
     pub header: Header,
@@ -145,10 +148,20 @@ pub struct Mei {
     pub h_gs: Reg<u32, ME_H_GS::Register>,
     #[block(0x50, len = 0xb0)]
     pub specific: Latch<0xb0>,
+    sps: bool,
 }
 
 impl Mei {
     pub fn new(identity: Identity) -> Self {
+        Self::with_personality(identity, false)
+    }
+
+    /// Creates a Wellsburg SPS HECI personality (`OPERATION_MODE = 0xf`, no UMA request).
+    pub fn new_sps(identity: Identity) -> Self {
+        Self::with_personality(identity, true)
+    }
+
+    fn with_personality(identity: Identity, sps: bool) -> Self {
         let mut header = Header::new(identity);
         header.set_mmio64_bar(0, 16, false);
         let mut mei = Self {
@@ -158,9 +171,17 @@ impl Mei {
             gmes: Reg::default(),
             h_gs: Reg::default(),
             specific: Latch::default(),
+            sps,
         };
         mei.reset();
         mei
+    }
+
+    fn reset_state(&mut self) {
+        if self.sps {
+            self.hfs.set(HFS_SPS_NORMAL);
+            self.uma.set(0);
+        }
     }
 
     fn h_gs_written(&mut self, _old: u32) {
@@ -198,6 +219,7 @@ pub struct MeiMmio {
     me_cbwp: u8,
     rx_buf: Vec<u32>,
     tx_buf: VecDeque<u32>,
+    sps: bool,
 }
 
 impl Default for MeiMmio {
@@ -231,8 +253,16 @@ impl MeiMmio {
             me_cbwp: 0,
             rx_buf: Vec::new(),
             tx_buf: VecDeque::new(),
+            sps: false,
         };
         mmio.reset();
+        mmio
+    }
+
+    /// Creates an SPS HECI MMIO endpoint (Wellsburg C610 / SPS 3.x).
+    pub fn new_sps() -> Self {
+        let mut mmio = Self::new();
+        mmio.sps = true;
         mmio
     }
 
@@ -358,8 +388,14 @@ impl MeiMmio {
 
             match (group_id, command) {
                 (Self::MKHI_GROUP_GEN, Self::MKHI_GEN_GET_FW_VERSION) => {
-                    // ME 7.1.21.1134 (code + recovery versions, 16 bytes).
-                    for val in [1u16, 7, 1134, 21, 1, 7, 1134, 21] {
+                    let vals = if self.sps {
+                        // guess: SPS 3.0.x operational/recovery placeholder version (no cited source).
+                        [0u16, 3, 0, 0, 0, 3, 0, 0]
+                    } else {
+                        // ME 7.1.21.1134 (code + recovery versions, 16 bytes).
+                        [1u16, 7, 1134, 21, 1, 7, 1134, 21]
+                    };
+                    for val in vals {
                         payload.extend_from_slice(&val.to_le_bytes());
                     }
                 }
@@ -373,7 +409,9 @@ impl MeiMmio {
                     payload.extend_from_slice(&0u32.to_le_bytes()); // action = continue
                 }
                 _ => {
-                    // Generic success with 4 zero bytes of data.
+                    // Unrecognized MKHI command: return non-zero failure status (result = byte 3 = 0xff)
+                    // rather than silently faking success.
+                    payload[3] = 0xff;
                     payload.extend_from_slice(&0u32.to_le_bytes());
                 }
             }
