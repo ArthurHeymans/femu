@@ -16,7 +16,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
+  --machine <x60|x61|x220|t480-ec|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
@@ -28,6 +28,7 @@ options:
   --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
+  --ec-button-ms <ms>      assert the ThinkEngine button wake latch at <ms> (t480-ec only)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
@@ -125,6 +126,7 @@ pub enum Board {
     Fw16,
     Mj11,
     Ast2500,
+    T480Ec,
     S8030Rome,
     S8030Milan,
     Md25Cg0,
@@ -286,8 +288,12 @@ impl Board {
                 usb_host: false,
                 sd_slot: false,
             },
-            Self::Ast2500 => BoardCaps {
-                name: "ast2500",
+            Self::T480Ec | Self::Ast2500 => BoardCaps {
+                name: if matches!(self, Self::T480Ec) {
+                    "t480-ec"
+                } else {
+                    "ast2500"
+                },
                 max_cores: 1,
                 direct_kernel: false,
                 ps2_keys: false,
@@ -584,6 +590,7 @@ pub struct Options {
     pub tpm: Option<TpmKind>,
     /// AST2500 BMC options (`--bmc-*`).
     pub bmc: BmcOptions,
+    pub ec_button_ms: Option<u32>,
 }
 
 /// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
@@ -794,6 +801,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut cxl = false;
     let mut tpm = None;
     let mut bmc = BmcOptions::default();
+    let mut ec_button_ms = None;
 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -809,6 +817,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     "fw16" => Board::Fw16,
                     "mj11" => Board::Mj11,
                     "ast2500" => Board::Ast2500,
+                    "t480-ec" => Board::T480Ec,
                     "s8030-rome" => Board::S8030Rome,
                     "s8030-milan" => Board::S8030Milan,
                     "md25-cg0" => Board::Md25Cg0,
@@ -825,7 +834,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     "b450-cezanne" => Board::B450(Am4Cpu::Cezanne),
                     other => {
                         return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, s4056-turin, or b450-<summit|pinnacle|raven|picasso|matisse|renoir|vermeer|cezanne>)"
+                            "unknown machine {other} (expected x60, x61, x220, t480-ec, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, s4056-turin, or b450-<summit|pinnacle|raven|picasso|matisse|renoir|vermeer|cezanne>)"
                         ));
                     }
                 };
@@ -870,6 +879,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     .unwrap_or(&raw);
                 mmconf_base =
                     Some(u64::from_str_radix(trimmed, 16).map_err(|e| format!("{arg}: {e}"))?);
+            }
+            "--ec-button-ms" => {
+                ec_button_ms = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
             }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -1076,6 +1088,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         cxl,
         tpm,
         bmc,
+        ec_button_ms,
     };
     validate(&options, nic_link.is_some())?;
     Ok(CliAction::Run(Box::new(options)))
@@ -1083,6 +1096,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
 
 fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     let caps = options.board.caps();
+    if options.ec_button_ms.is_some() && options.board != Board::T480Ec {
+        return Err("--ec-button-ms requires --machine t480-ec".into());
+    }
     let name = caps.name;
 
     if options.cores > caps.max_cores {
