@@ -14,5 +14,10 @@ femu-core.workspace = true
 femu-smbus.workspace = true
 tock-registers.workspace = true
 
+[dev-dependencies]
+femu-pc.workspace = true
+femu-x86.workspace = true
+zerocopy.workspace = true
+
 [lints]
 workspace = true
