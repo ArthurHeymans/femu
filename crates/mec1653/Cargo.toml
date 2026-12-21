@@ -1,0 +1,16 @@
+[package]
+name = "femu-mec1653"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ARC600 embedded controller and ThinkPad T480 board model"
+
+[dependencies]
+femu-bus.workspace = true
+femu-core.workspace = true
+tock-registers.workspace = true
+
+[lints]
+workspace = true
