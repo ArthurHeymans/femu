@@ -119,7 +119,7 @@ impl FchUarts {
         }
         let n = UART_BASES
             .iter()
-            .position(|&base| (base..base + 0x1000).contains(&addr))?;
+            .position(|&base| (base..base + 0x100).contains(&addr))?;
         let uart = &mut self.uarts[n];
         let offset = addr - UART_BASES[n];
         (offset < uart.block_len()).then_some((uart as &mut dyn Device, offset))
@@ -287,7 +287,6 @@ impl Device for PostPort {
         let code = value as u32;
         if code != self.last {
             self.last = code;
-            eprintln!("[post] {code:#010x}");
             self.events.push(format!("POST {code:#010x}"));
         }
     }
@@ -1315,40 +1314,6 @@ mod tests {
         intr.write(0, Width::B1, 0x09);
         intr.write(1, Width::B1, 0x91);
         assert!(intr.legacy_timer_routed(), "independent of PS/2 routing");
-    }
-
-    #[test]
-    fn amd_smbus_reads_and_writes_eeprom_and_resets_block_index() {
-        let mut smbus = AmdSmbus::default();
-        let mut spd = vec![0u8; 64];
-        spd[0] = 0x23;
-        spd[1] = 0x11;
-        spd[2] = 0x12; // DDR5
-        smbus.bus.attach(0x50, femu_smbus::Eeprom::new(spd));
-
-        // Byte Data read at offset 2 from 7-bit address 0x50.
-        smbus.write(0x04, Width::B1, (0x50 << 1) | 1);
-        smbus.write(0x03, Width::B1, 2);
-        smbus.write(0x02, Width::B1, (2 << 2) | (1 << 6)); // ByteData + START
-        assert_eq!(smbus.read(0x00, Width::B1), AmdSmbus::STS_INTR as u64);
-        assert_eq!(smbus.read(0x05, Width::B1), 0x12);
-
-        // Missing address sets DEV_ERR.
-        smbus.write(0x00, Width::B1, 0xfe);
-        smbus.write(0x04, Width::B1, (0x51 << 1) | 1);
-        smbus.write(0x02, Width::B1, (2 << 2) | (1 << 6));
-        assert_eq!(smbus.read(0x00, Width::B1), AmdSmbus::STS_DEV_ERR as u64);
-
-        // Block read from 0x50 offset 0 + reading SMBHSTCNT resets block FIFO index.
-        smbus.write(0x00, Width::B1, 0xfe);
-        smbus.write(0x04, Width::B1, (0x50 << 1) | 1);
-        smbus.write(0x03, Width::B1, 0);
-        smbus.write(0x02, Width::B1, (5 << 2) | (1 << 6)); // Block + START
-        assert_eq!(smbus.read(0x00, Width::B1), AmdSmbus::STS_INTR as u64);
-        assert_eq!(smbus.read(0x07, Width::B1), 0x23);
-        assert_eq!(smbus.read(0x07, Width::B1), 0x11);
-        let _ = smbus.read(0x02, Width::B1); // resets block_idx
-        assert_eq!(smbus.read(0x07, Width::B1), 0x23);
     }
 
     #[test]

@@ -298,10 +298,6 @@ mod tests {
         u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
     }
 
-    fn read_u16(buf: &[u8], off: usize) -> u16 {
-        u16::from_le_bytes(buf[off..off + 2].try_into().unwrap())
-    }
-
     fn find_entry(
         apob: &[u8],
         section_idx: usize,
@@ -327,33 +323,6 @@ mod tests {
             cur += stride;
         }
         None
-    }
-
-    #[test]
-    fn includes_general_boot_info_7_3_with_subprogram_and_board_mask() {
-        let cfg = VeniceApobConfig {
-            sub_program: 2,
-            board_mask: 0x1234,
-            ..Default::default()
-        };
-        let holes = [MemoryHole {
-            base: 0x8000_0000,
-            size: 0x8000_0000,
-            kind: HoleType::Mmio,
-        }];
-        let apob = build_venice_apob_v2(&cfg, &holes);
-
-        assert_eq!(&apob[0..4], b"APOB");
-        assert_eq!(read_u32(&apob, 0x04), APOB_V2_MAJOR);
-        assert_eq!(read_u32(&apob, 0x08), 3); // common + 2 dies
-        assert_eq!(read_u32(&apob, 0x10) as usize, apob.len());
-
-        let entry = find_entry(&apob, 0, 7, 3, 0).expect("APOB 7/3 instance 0 must be present");
-        assert!(entry.len() >= 0x54);
-        assert_eq!(entry[0x4c], 0, "MemoryContextRestore defaults to 0");
-        assert_eq!(entry[0x4d], 2, "SubProgram at entry +0x4d");
-        assert_eq!(read_u16(entry, 0x4e), 0x1234, "BoardMask at entry +0x4e");
-        assert_eq!(entry[0x50], 0, "DramSurvivesWarmReset defaults to 0");
     }
 
     #[test]

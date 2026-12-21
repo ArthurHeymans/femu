@@ -1006,7 +1006,7 @@ impl Device for SharedFlash {
         let mut buf = [0xffu8; 8];
         let n = width.bytes() as usize;
         self.0.read_raw(offset as u32, &mut buf[..n]);
-        u64::from_le_bytes(buf)
+        u64::from_le_bytes(buf) & width.mask()
     }
 
     fn write(&mut self, _offset: u64, _width: Width, _value: u64) {}
@@ -1097,21 +1097,38 @@ impl Device for FchAcpiMmio {
         // PMxC0 S5_RESET_STATUS is write-1-to-clear. A normal power-on leaves
         // no reason (Linux on the vendor firmware prints none).
         const S5_RESET_STATUS: std::ops::Range<u64> = 0x3c0..0x3c4;
-        if S5_RESET_STATUS.contains(&offset) {
-            let current = self.regs.read(offset, width);
-            self.regs.write(offset, width, current & !value);
+        const AOAC_END: u64 = 0x1e80;
+        const AOAC_PWR_ON_DEV: u64 = 0x08;
+        let write = femu_bus::block::Write::new(offset, width, value);
+        if let Some(part) = write.part(
+            S5_RESET_STATUS.start,
+            S5_RESET_STATUS.end - S5_RESET_STATUS.start,
+        ) {
+            let old_s5 = self.regs.read(S5_RESET_STATUS.start, Width::B4);
+            let next_s5 = part.apply(old_s5, 0, u64::from(u32::MAX));
+            self.regs.write(S5_RESET_STATUS.start, Width::B4, next_s5);
+            for off in offset..offset.saturating_add(width.bytes()) {
+                if !S5_RESET_STATUS.contains(&off)
+                    && let Some(byte) = write.part(off, 1)
+                {
+                    self.regs
+                        .write(off, Width::B1, byte.apply(0, u64::from(u8::MAX), 0));
+                }
+            }
             return;
         }
         self.regs.write(offset, width, value);
         // AOAC device control/status pairs live at 0x1e40..0x1e80:
         // even byte = DEVCTRL (bit 3 = PWR_ON_DEV), odd byte = DEVSTS (0x07 = powered on).
-        let bytes = width.bytes();
-        for i in 0..bytes {
-            let off = offset + i;
-            if (Self::AOAC_BASE..0x1e80).contains(&off) && (off & 1) == 0 {
-                let ctrl = ((value >> (i * 8)) & 0xff) as u8;
-                let sts = if ctrl & 0x08 != 0 { Self::READY } else { 0 };
-                self.regs.write(off + 1, Width::B1, sts);
+        for ctrl_off in (Self::AOAC_BASE..AOAC_END).step_by(2) {
+            if let Some(byte) = write.part(ctrl_off, 1) {
+                let ctrl = byte.apply(0, u64::from(u8::MAX), 0);
+                let sts = if ctrl & AOAC_PWR_ON_DEV != 0 {
+                    Self::READY
+                } else {
+                    0
+                };
+                self.regs.write(ctrl_off + 1, Width::B1, sts);
             }
         }
     }
@@ -1139,25 +1156,6 @@ impl Device for FchAcpiMmio {
         };
         Some(name)
     }
-}
-
-#[test]
-fn espi_open_drain_capability_survives_configuration_and_reset() {
-    let mut espi = FchEspiMmio::default();
-    let get = (8 << 16) | 9;
-    let set = (8 << 16) | 8;
-    espi.write(4, Width::B4, 1 << 19);
-    espi.write(0, Width::B4, set);
-    espi.write(0, Width::B4, get);
-    assert_eq!(espi.read(4, Width::B4) & (1 << 19), 0);
-    espi.slave_cfg.capabilities |= EspiSlaveCfg::OPEN_DRAIN_SUPPORTED;
-    espi.write(4, Width::B4, 1 << 23);
-    espi.write(0, Width::B4, set);
-    espi.write(0, Width::B4, get);
-    assert_eq!(espi.read(4, Width::B4) & 0x88_0000, 0x88_0000);
-    espi.write(0, Width::B4, 0x0a);
-    espi.write(0, Width::B4, get);
-    assert_eq!(espi.read(4, Width::B4) & 0x88_0000, 0x08_0000);
 }
 
 /// AMD Zen SoC chipset (Phoenix / Siena / Genoa / Turin).
@@ -1251,6 +1249,7 @@ pub struct Phoenix {
     i2c: Option<[(DesignWareI2c, Line); 4]>,
     /// SPI controller MMIO at `0xfec1_0000` (4 KiB).
     pub spi: AmdSpi100Controller,
+    rom_armor_active: bool,
     /// FCH eSPI/LPC MMIO at `0xfec2_0000` (4 KiB).
     espi_mmio: FchEspiMmio,
     resume_console: Option<u16>,
@@ -1933,6 +1932,7 @@ impl Phoenix {
             cf9: Cf9Reset::default(),
             fch_mmio,
             spi,
+            rom_armor_active: false,
             espi_mmio,
             resume_console: None,
             smbus: AmdSmbus::default(),
@@ -2467,67 +2467,23 @@ impl Phoenix {
                     if valid_buf && buf + 12 <= ram_len {
                         self.ram.write(buf + 8, Width::B4, u64::from(flash_size));
                     }
+                    self.rom_armor_active = true;
                     self.spi.enable_rom_armor("PSP 0x50 ARMOR_ENTER_SMM_MODE");
                     format!("flash_size={flash_size:#x}")
                 }
                 // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: execute READ(1)/WRITE(2)/ERASE(3) against flash.
                 0x51 => {
-                    if !valid_buf || buf.saturating_add(28) > ram_len {
-                        status = MBOX_PSP_INVALID_PARAMETER;
-                        "bad_armor_buf".into()
-                    } else {
-                        let tx = self.ram.read(buf + 8, Width::B4) as u32;
-                        let ptr = self.ram.read(buf + 12, Width::B8);
-                        let off = self.ram.read(buf + 20, Width::B4) as usize;
-                        let len = self.ram.read(buf + 24, Width::B4) as usize;
-                        let protected_hit = if matches!(tx, 2 | 3) {
-                            self.spi.check_protected_range(off, len)
-                        } else {
-                            None
-                        };
-                        if let Some(region) = protected_hit {
-                            status = MBOX_PSP_INVALID_PARAMETER;
-                            format!("BLOCKED tx={tx} off={off:#x} len={len:#x} protected={region}")
-                        } else {
-                            let flash_len = self.flash.len();
-                            let op = match tx {
-                                1 => {
-                                    let mut tmp = vec![0xffu8; len];
-                                    if off < flash_len {
-                                        let avail = (flash_len - off).min(len);
-                                        self.flash.0.read_raw(off as u32, &mut tmp[..avail]);
-                                    }
-                                    for (i, &b) in tmp.iter().enumerate() {
-                                        self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
-                                    }
-                                    "READ"
-                                }
-                                2 => {
-                                    if off < flash_len {
-                                        let avail = (flash_len - off).min(len);
-                                        let mut tmp = vec![0u8; avail];
-                                        for (i, slot) in tmp.iter_mut().enumerate() {
-                                            *slot = self.ram.read(ptr + i as u64, Width::B1) as u8;
-                                        }
-                                        self.flash.0.program_raw(off as u32, &tmp);
-                                    }
-                                    "WRITE"
-                                }
-                                3 => {
-                                    let end = (off + len).min(flash_len);
-                                    if off < end {
-                                        self.flash.0.erase_raw(off as u32, end - off);
-                                    }
-                                    "ERASE"
-                                }
-                                _ => {
-                                    status = MBOX_PSP_INVALID_PARAMETER;
-                                    "INVALID"
-                                }
-                            };
-                            format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
-                        }
-                    }
+                    let (st, msg) = crate::exec_armor_spi_tx(
+                        &mut self.ram,
+                        &self.flash.0,
+                        &self.spi,
+                        self.rom_armor_active,
+                        buf,
+                        28,
+                        false,
+                    );
+                    status = st;
+                    msg
                 }
                 _ => {
                     assume();
@@ -2760,11 +2716,7 @@ impl Phoenix {
     }
 }
 
-fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
-    for (i, &b) in bytes.iter().enumerate() {
-        ram.write(addr + i as u64, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 // A vector number alone is ambiguous: Linux can assign the same vector to
 // different IRQs on different cores. Both arbitration and ack need the target.
@@ -3586,11 +3538,11 @@ impl Chipset for Phoenix {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let raw_bits = ((value >> 2) & 0xf).min(12) as u8;
-            self.mmconf_bus_bits = if raw_bits == 0 { 8 } else { raw_bits };
-            self.mmconf_len = 1u64 << (20 + u32::from(self.mmconf_bus_bits));
-            self.mmconf_base = value & 0x000f_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Zen4Plus);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_bus_bits = cfg.bus_bits;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
         }
     }
 }
@@ -4579,5 +4531,35 @@ mod tests {
         assert_eq!(id(&mut phx, 6, 0, 4), Some(0x15c1_1022));
         assert_eq!(id(&mut phx, 6, 0, 5), None);
         assert_eq!(id(&mut phx, 6, 0, 6), None);
+    }
+
+    #[test]
+    fn espi_open_drain_capability_survives_configuration_and_reset() {
+        const ESPI_DN_TXHDR_0: u64 = 0x00;
+        const ESPI_DN_TXHDR_1: u64 = 0x04;
+        const ESPI_CMD_SET_CFG: u64 = 0x08;
+        const ESPI_CMD_GET_CFG: u64 = 0x09;
+        const ESPI_CMD_RESET: u64 = 0x0a;
+        const ESPI_CFG_GENERAL: u64 = 0x0008;
+        const ESPI_HDR_REG_OFFSET: u64 = 0x0001_0000;
+        const ESPI_OPEN_DRAIN_EN: u64 = 0x0080_0000;
+        let open_drain_cap = u64::from(EspiSlaveCfg::OPEN_DRAIN_SUPPORTED);
+
+        let mut espi = FchEspiMmio::default();
+        let get = (ESPI_CFG_GENERAL * ESPI_HDR_REG_OFFSET) | ESPI_CMD_GET_CFG;
+        let set = (ESPI_CFG_GENERAL * ESPI_HDR_REG_OFFSET) | ESPI_CMD_SET_CFG;
+        espi.write(ESPI_DN_TXHDR_1, Width::B4, open_drain_cap);
+        espi.write(ESPI_DN_TXHDR_0, Width::B4, set);
+        espi.write(ESPI_DN_TXHDR_0, Width::B4, get);
+        assert_eq!(espi.read(ESPI_DN_TXHDR_1, Width::B4) & open_drain_cap, 0);
+        espi.slave_cfg.capabilities |= EspiSlaveCfg::OPEN_DRAIN_SUPPORTED;
+        espi.write(ESPI_DN_TXHDR_1, Width::B4, ESPI_OPEN_DRAIN_EN);
+        espi.write(ESPI_DN_TXHDR_0, Width::B4, set);
+        espi.write(ESPI_DN_TXHDR_0, Width::B4, get);
+        let both = ESPI_OPEN_DRAIN_EN | open_drain_cap;
+        assert_eq!(espi.read(ESPI_DN_TXHDR_1, Width::B4) & both, both);
+        espi.write(ESPI_DN_TXHDR_0, Width::B4, ESPI_CMD_RESET);
+        espi.write(ESPI_DN_TXHDR_0, Width::B4, get);
+        assert_eq!(espi.read(ESPI_DN_TXHDR_1, Width::B4) & both, open_drain_cap);
     }
 }

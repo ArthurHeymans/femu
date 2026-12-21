@@ -175,7 +175,9 @@ impl AmdGpio {
     /// Power firmware can pull down a driven reset without changing the
     /// mux, interrupt configuration or the write-one-to-clear status bits.
     pub(crate) fn assert_reset(&mut self, pin: u16) {
-        let pad = &mut self.pins[usize::from(pin)];
+        let Some(pad) = self.pins.get_mut(usize::from(pin)) else {
+            return;
+        };
         pad.config.config_bits = Pad::HIGH::CLEAR.modify(pad.config.config_bits);
         self.update_power_good(pin);
     }
@@ -303,35 +305,37 @@ impl Device for AmdGpio {
             return;
         };
         pin.sync_from_line();
-        let val = if width == Width::B4 && offset.is_multiple_of(4) {
-            value as u32
-        } else {
-            let shift = (offset % 4) * 8;
-            let mask = (width.mask() as u32) << shift;
-            (pin.read_u32() & !mask) | (((value as u32) << shift) & mask)
+        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(offset & !3, 4)
+        else {
+            return;
         };
+        let writable = u64::from(!(BIT_PIN_STS | STATUS_MASK));
+        let next_cfg = u32::try_from(part.apply(u64::from(pin.config.config_bits), writable, 0))
+            .unwrap_or_default();
+        let int_cleared = part.apply(u64::from(BIT_INT_STS), 0, u64::from(BIT_INT_STS)) == 0;
+        let wake_cleared = part.apply(u64::from(BIT_WAKE_STS), 0, u64::from(BIT_WAKE_STS)) == 0;
 
         // Check for WakeSts clobber when acknowledging InterruptSts.
-        if pin.wake_sts && (val & BIT_INT_STS) != 0 && (val & BIT_WAKE_STS) != 0 {
+        if pin.wake_sts && int_cleared && wake_cleared {
             self.violations.push(AmdGpioViolation::WakeStatusClobbered {
                 pin: pin_idx as u16,
-                value: val,
+                value: u32::try_from(part.apply(0, u64::from(u32::MAX), 0)).unwrap_or_default(),
             });
         }
 
         // Update RW config bits (ignoring RO PinSts and W1C status bits).
-        pin.config.config_bits = val & !(BIT_PIN_STS | STATUS_MASK);
+        pin.config.config_bits = next_cfg;
         if self.irq_inputs.contains(&pin_idx) {
-            pin.config.edge_triggered = !Pad::LEVEL.is_set(val);
+            pin.config.edge_triggered = !Pad::LEVEL.is_set(next_cfg);
         }
 
-        // W1C status bits.
-        if (val & BIT_INT_STS) != 0 {
+        // W1C status bits only for lanes actually written by this access.
+        if int_cleared {
             // Real AMD GPIO level-trigger quirk: if line is still asserted on a
             // level-triggered pin, InterruptSts immediately re-asserts.
             pin.interrupt_sts = !pin.config.edge_triggered && pin.line.level();
         }
-        if (val & BIT_WAKE_STS) != 0 {
+        if wake_cleared {
             pin.wake_sts = false;
         }
         self.update_power_good(pin_idx as u16);

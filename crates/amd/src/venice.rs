@@ -726,6 +726,7 @@ pub struct Venice {
     fch_lpc: FchPciFunc,
     /// Strict AMD FCH SPI100 controller at `0xFEC1_0000`.
     pub spi: AmdSpi100Controller,
+    rom_armor_active: bool,
     /// PCIe GPP bridges:
     /// - `00:01.0` -> bus 2 (NIC)
     /// - `00:01.1` -> bus 3 (CXL)
@@ -1083,6 +1084,7 @@ impl Venice {
             mmconf_enabled: sockets > 1,
             boot_log,
             trace_events,
+            rom_armor_active: false,
         }
     }
 
@@ -1298,6 +1300,7 @@ impl Venice {
                             if buf == 0 || buf + 0x10 > ram_len {
                                 C2P_STATUS_INVALID_PARAM
                             } else {
+                                self.rom_armor_active = true;
                                 self.spi.set_write_protected(true);
                                 self.ram.write(buf + 0x04, Width::B4, 0);
                                 self.ram
@@ -1313,65 +1316,23 @@ impl Venice {
                         }
                         // ARMOR_SPI_TRANSACTION (0x51): execute RA_READ(1)/RA_WRITE(2)/RA_ERASE(3) against NorFlash.
                         0x51 => {
-                            if buf == 0 || buf + 0x20 > ram_len {
-                                C2P_STATUS_INVALID_PARAM
-                            } else {
-                                let tx = self.ram.read(buf + 0x08, Width::B4) as u32;
-                                let data_ptr = self.ram.read(buf + 0x0c, Width::B8);
-                                let offset = self.ram.read(buf + 0x14, Width::B4) as u32;
-                                let size = self.ram.read(buf + 0x18, Width::B4) as usize;
-                                let in_flash = (offset as usize)
-                                    .checked_add(size)
-                                    .is_some_and(|end| end <= self.flash.len());
-                                let st = match tx {
-                                    1 if in_flash
-                                        && data_ptr != 0
-                                        && data_ptr.saturating_add(size as u64) <= ram_len =>
-                                    {
-                                        let mut tmp = vec![0u8; size];
-                                        self.flash.read_raw(offset, &mut tmp);
-                                        for (i, &b) in tmp.iter().enumerate() {
-                                            self.ram.write(
-                                                data_ptr + i as u64,
-                                                Width::B1,
-                                                u64::from(b),
-                                            );
-                                        }
-                                        0
-                                    }
-                                    2 if in_flash
-                                        && data_ptr != 0
-                                        && data_ptr.saturating_add(size as u64) <= ram_len =>
-                                    {
-                                        let mut tmp = vec![0u8; size];
-                                        for (i, slot) in tmp.iter_mut().enumerate() {
-                                            *slot =
-                                                self.ram.read(data_ptr + i as u64, Width::B1) as u8;
-                                        }
-                                        self.flash.program_raw(offset, &tmp);
-                                        0
-                                    }
-                                    3 if in_flash
-                                        && (offset & 0xfff) == 0
-                                        && size > 0
-                                        && (size & 0xfff) == 0 =>
-                                    {
-                                        for sector in (offset..offset + size as u32).step_by(0x1000)
-                                        {
-                                            self.flash.erase_raw(sector, 0x1000);
-                                        }
-                                        0
-                                    }
-                                    _ => C2P_STATUS_INVALID_PARAM,
-                                };
+                            let (st, detail) = crate::exec_armor_spi_tx(
+                                &mut self.ram,
+                                &self.flash,
+                                &self.spi,
+                                self.rom_armor_active,
+                                buf,
+                                0x20,
+                                false,
+                            );
+                            if buf != 0 && buf.checked_add(8).is_some_and(|e| e <= ram_len) {
                                 self.ram.write(buf + 0x04, Width::B4, u64::from(st));
-                                let msg = format!(
-                                    "PSP ROM Armor SPI_TRANSACTION tx={tx} off={offset:#x} len={size:#x} => status={st:#x}"
-                                );
-                                self.boot_log.push(msg.clone());
-                                self.trace_events.push(msg);
-                                st
                             }
+                            let msg =
+                                format!("PSP ROM Armor SPI_TRANSACTION {detail} => status={st:#x}");
+                            self.boot_log.push(msg.clone());
+                            self.trace_events.push(msg);
+                            st
                         }
                         _ => C2P_STATUS_INVALID_PARAM,
                     }
@@ -1881,12 +1842,17 @@ impl Chipset for Venice {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let raw_bits = (value >> 2) & 0xf;
-            let bus_bits = if raw_bits == 0 { 8 } else { raw_bits.min(12) } as u8;
-            self.mmconf_bus_bits = bus_bits;
-            self.mmconf_len = 1u64 << (20 + u32::from(bus_bits));
-            self.mmconf_base = value & 0x000f_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Zen4Plus);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_bus_bits = cfg.bus_bits;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
+        }
+    }
+
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        for node in &self.fabric.nodes {
+            node.smn.borrow().report_gaps(audit);
         }
     }
 

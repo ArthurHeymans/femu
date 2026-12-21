@@ -934,17 +934,23 @@ impl Smn {
                         let target = args[0];
                         let mask = args[1];
                         let val = args[2];
-                        let cur = self.read(target);
-                        if mask == 0 {
-                            self.regs.insert(MPIO_ARG, cur);
+                        if (target & !3) == MPIO_C2P_CMD {
+                            self.trace_events.push(format!(
+                                "MPIO cmd={cmd:#04x}({name}) rejected recursive target={target:#x}"
+                            ));
                         } else {
-                            let next = (cur & !mask) | (val & mask);
-                            self.write(target, next);
-                            self.regs.insert(MPIO_ARG, next);
+                            let cur = self.read(target);
+                            if mask == 0 {
+                                self.regs.insert(MPIO_ARG, cur);
+                            } else {
+                                let next = (cur & !mask) | (val & mask);
+                                self.write(target, next);
+                                self.regs.insert(MPIO_ARG, next);
+                            }
+                            self.trace_events.push(format!(
+                                "MPIO cmd={cmd:#04x}({name}) addr={target:#x} mask={mask:#x} val={val:#x}"
+                            ));
                         }
-                        self.trace_events.push(format!(
-                            "MPIO cmd={cmd:#04x}({name}) addr={target:#x} mask={mask:#x} val={val:#x}"
-                        ));
                     }
                     _ => {
                         if self.soc == AmdSoc::Phoenix
