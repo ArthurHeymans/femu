@@ -607,6 +607,21 @@ pub struct IchSouthbridge {
     pub mmio: AddressMap,
 }
 
+/// Returns whether `PAM0..PAM6` permit a DRAM read or write at `addr`.
+/// Returns `false` for the legacy VGA/SMRAM aperture (`0xa_0000..0xc_0000`).
+pub(crate) fn pam_allows(addr: u64, write: bool, pam: &[u8; 7]) -> bool {
+    let attribute = match addr {
+        0xa_0000..0xc_0000 => return false,
+        0xf_0000..0x10_0000 => pam[0] >> 4,
+        0xc_0000..0xf_0000 => {
+            let segment = (addr - 0xc_0000) >> 14;
+            pam[1 + segment as usize / 2] >> (segment % 2 * 4)
+        }
+        _ => return true,
+    };
+    attribute & if write { 2 } else { 1 } != 0
+}
+
 impl IchSouthbridge {
     pub fn new(
         flash: Vec<u8>,
@@ -948,6 +963,22 @@ impl IchSouthbridge {
                 pic_irq: self.pirq_pic_irq(0),
             });
         }
+        // Wellsburg C610 sSATA (00:11.4) has no D17IP/D17IR pair; C610 §15.1.21
+        // marks the pin read-only, and the F06 DSDT routes it to PIRQA..PIRQD (GSI 16..19).
+        if self.generation == IchGeneration::Pch6 && bdf == Bdf::new(0, 0x11, 4) {
+            let pin = self
+                .pci_header(bdf)
+                .map(|h| u64::from(h.interrupt_pin.get()))
+                .and_then(|p| p.checked_sub(1))
+                .filter(|&p| p < 4)? as u8;
+            return Some(Route {
+                function: bdf,
+                pin,
+                pirq: pin,
+                gsi: 16 + pin,
+                pic_irq: self.pirq_pic_irq(pin),
+            });
+        }
         let (ip_off, ir_off) = Self::device_ip_ir_offsets(bdf.device)?;
         let raw_pin = (self.rcba.read(ip_off, Width::B4) >> (4 * u64::from(bdf.function))) & 0x0f;
         let pin = raw_pin.checked_sub(1).filter(|&p| p < 4).or_else(|| {
@@ -1069,16 +1100,8 @@ impl IchSouthbridge {
             return allowed.then_some(addr);
         }
 
-        let attribute = match addr {
-            0xf_0000..0x10_0000 => pam[0].get() >> 4,
-            0xc_0000..0xf_0000 => {
-                let segment = (addr - 0xc_0000) >> 14;
-                pam[1 + segment as usize / 2].get() >> (segment % 2 * 4)
-            }
-            _ => return Some(addr),
-        };
-        let enabled = attribute & if access.write { 2 } else { 1 } != 0;
-        enabled.then_some(addr)
+        let pam_bytes = pam.each_ref().map(|r| r.get());
+        pam_allows(addr, access.write, &pam_bytes).then_some(addr)
     }
 
     /// Returns a handle to ISA PIC IRQ line `irq` (`0..16`).
