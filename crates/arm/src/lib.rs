@@ -2,11 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod arith;
 mod arm;
 pub mod cp15;
 pub mod cpu;
 pub mod machine;
 pub mod mmu;
+#[cfg(kani)]
+mod proofs;
 mod thumb;
 
 use femu_bus::{Hit, Width};
@@ -21,6 +24,22 @@ pub enum Trap {
     Unimplemented(String),
     FetchedUnmapped(u32),
 }
+
+/// Builds [`Trap::Unimplemented`] without pulling `core::fmt` and allocation
+/// into Kani CBMC harnesses.
+#[cfg(not(kani))]
+macro_rules! unimplemented_trap {
+    ($($arg:tt)*) => {
+        crate::Trap::Unimplemented(format!($($arg)*))
+    };
+}
+#[cfg(kani)]
+macro_rules! unimplemented_trap {
+    ($($arg:tt)*) => {
+        crate::Trap::Unimplemented(String::new())
+    };
+}
+pub(crate) use unimplemented_trap;
 
 /// Physical memory and interrupt environment provided to [`Cpu`].
 pub trait Env {

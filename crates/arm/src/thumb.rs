@@ -2,7 +2,8 @@
 
 use femu_bus::Width;
 
-use crate::arm::{add_with_carry, rev16, revsh, shift_imm, shift_reg};
+use crate::arith::{add_with_carry, shift_imm, shift_reg};
+use crate::arm::{rev16, revsh};
 use crate::cpu::{CPSR_C, CPSR_E, Cpu, Exception};
 use crate::{Env, Trap};
 
@@ -451,7 +452,7 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
             0 => v.swap_bytes(),
             1 => rev16(v),
             3 => revsh(v),
-            _ => return Err(Trap::Unimplemented(format!("Thumb rev {instr:#06x}"))),
+            _ => return Err(crate::unimplemented_trap!("Thumb rev {instr:#06x}")),
         };
         cpu.set_reg(rd, res);
         return Ok(());
@@ -547,5 +548,5 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
         cpu.take_exception(Exception::PrefetchAbort);
         return Ok(());
     }
-    Err(Trap::Unimplemented(format!("Thumb misc {instr:#06x}")))
+    Err(crate::unimplemented_trap!("Thumb misc {instr:#06x}"))
 }
