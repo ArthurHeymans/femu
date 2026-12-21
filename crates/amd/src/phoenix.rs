@@ -30,7 +30,7 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
     IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount,
-    SocketTopology, decode_ecam,
+    SocketTopology, acknowledge_fch_or_nbio, decode_ecam,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -3487,31 +3487,11 @@ impl Chipset for Phoenix {
     fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
         let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
-        let resolve = |device, rte, ram: &mut Ram| local_vector(iommu, ram, device, rte, apic_id);
-        let fch_vec = self
-            .ioapic
-            .highest_pending_vector_with(|rte| resolve(0x00a0, rte, ram));
-        let nbio_vec = self
-            .nbio_ioapic
-            .highest_pending_vector_with(|rte| resolve(0x0001, rte, ram));
-        match (fch_vec, nbio_vec) {
-            (Some(fch), Some(nbio)) if nbio > fch => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| resolve(0x0001, rte, ram))
-                .unwrap(),
-            (Some(_), _) => self
-                .ioapic
-                .acknowledge_with(|rte| resolve(0x00a0, rte, ram))
-                .unwrap(),
-            (None, Some(_)) => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| resolve(0x0001, rte, ram))
-                .unwrap(),
-            (None, None) => self
-                .peer_fabric
-                .acknowledge_interrupt(&mut self.ram)
-                .unwrap_or_else(|| self.pic.acknowledge()),
-        }
+        acknowledge_fch_or_nbio(&mut self.ioapic, &mut self.nbio_ioapic, |device, rte| {
+            local_vector(iommu, ram, device, rte, apic_id)
+        })
+        .or_else(|| self.peer_fabric.acknowledge_interrupt(ram))
+        .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
@@ -3841,6 +3821,31 @@ mod tests {
             Box::new(std::io::sink()),
             config,
         )
+    }
+
+    #[test]
+    fn higher_vector_wins_between_the_fch_and_nbio_ioapics_and_the_fch_wins_ties() {
+        let in_service = |apic: &mut IoApic| apic.read(0x10, Width::B4) & (1 << 14) != 0;
+        for (fch, nbio, vector, from_fch) in [
+            (Some(0x41), None, 0x41, true),
+            (None, Some(0x41), 0x41, false),
+            (Some(0x41), Some(0x51), 0x51, false),
+            (Some(0x51), Some(0x41), 0x51, true),
+            (Some(0x41), Some(0x41), 0x41, true),
+        ] {
+            let mut phx = test_phoenix();
+            for (apic, vector) in [(&mut phx.ioapic, fch), (&mut phx.nbio_ioapic, nbio)] {
+                // Pin 4: level-triggered, so Remote IRR shows which IOAPIC delivered.
+                apic.write(0x00, Width::B1, 0x10 + 4 * 2);
+                if let Some(vector) = vector {
+                    apic.write(0x10, Width::B4, (1 << 15) | vector);
+                    apic.set_level(4, true);
+                }
+            }
+            assert_eq!(phx.acknowledge_interrupt(), vector);
+            assert_eq!(in_service(&mut phx.ioapic), from_fch);
+            assert_eq!(in_service(&mut phx.nbio_ioapic), !from_fch);
+        }
     }
 
     #[test]
