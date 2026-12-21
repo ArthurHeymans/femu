@@ -168,6 +168,46 @@ impl Pic {
     }
 }
 
+/// The pair at its PC/AT ports, plus the edge/level control registers
+/// (ELCR) at `0x4d0`/`0x4d1` that PCH-era chipsets add. The offset is the port.
+impl Device for Pic {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        // The IRR a command-port read returns reflects the wires now, even
+        // while the CPU has interrupts masked and never polls INTR.
+        self.sample();
+        match offset {
+            0x20 | 0x21 => self.master.read(offset & 1, width),
+            0xa0 | 0xa1 => self.slave.read(offset & 1, width),
+            0x4d0 => self.master.level_triggered.into(),
+            0x4d1 => self.slave.level_triggered.into(),
+            _ => width.mask(),
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match offset {
+            0x20 | 0x21 => self.master.write(offset & 1, width, value),
+            0xa0 | 0xa1 => self.slave.write(offset & 1, width, value),
+            // 200-series PCH vol. 2 §29.1.15-16: ELCR1 bits 2:0 and ELCR2
+            // bit 0 (IRQ0-2, IRQ8) are reserved.
+            0x4d0 => self.master.level_triggered = value as u8 & 0xf8,
+            0x4d1 => self.slave.level_triggered = value as u8 & 0xfe,
+            _ => {}
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(
+            match offset {
+                0x20 | 0xa0 => "command",
+                0x21 | 0xa1 => "data",
+                _ => "elcr",
+            }
+            .into(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
