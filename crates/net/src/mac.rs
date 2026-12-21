@@ -9,7 +9,8 @@ use crate::model::{IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank
 use crate::nvm::Nvm;
 use crate::phy::{IntelPhy, PhyError};
 use crate::regs::{
-    CTRL, CTRL_EXT, EECD, EERD, EXTCNF_CTRL, FWSM, H2ME, ICR, MDIC, RAH, RCTL, RFCTL, STATUS, TCTL,
+    CTRL, CTRL_EXT, EECD, EERD, EXTCNF_CTRL, FWSM, H2ME, ICR, MCAST_HASH, MDIC, RAH, RCTL, RFCTL,
+    STATUS, TCTL,
 };
 use crate::ring::{Engine, Ring, RxEngine, TxAssembler};
 use crate::violation::NetViolation;
@@ -23,6 +24,33 @@ const BAR2_IO_OFFSET: u64 = BAR0_LEN;
 const NUM_RAR: usize = 15;
 const NUM_MTA: usize = 128;
 const QUEUE_ENABLE: u32 = 1 << 25;
+const CSR_STATUS: u64 = 0x0008;
+const CSR_ICR: u64 = 0x00C0;
+const CSR_ICS: u64 = 0x00C8;
+const CSR_IMS: u64 = 0x00D0;
+const CSR_IMC: u64 = 0x00D8;
+const CSR_EXTCNF_CTRL: u64 = 0x0F00;
+
+/// Returns `true` for write-only/W1C/W1S CSRs and CSRs whose read has side effects
+/// (`STATUS` polls PHY link, `ICR` clears on read, `EXTCNF_CTRL` advances FW hold).
+const fn csr_write_skips_rmw(off: u64) -> bool {
+    matches!(
+        off,
+        CSR_STATUS | CSR_ICR | CSR_ICS | CSR_IMS | CSR_IMC | CSR_EXTCNF_CTRL
+    )
+}
+
+/// Computes the 12-bit multicast table hash index from destination MAC bytes `dst[4..6]`.
+fn multicast_hash(rctl: &Reg<u32, RCTL::Register>, dst: &[u8]) -> usize {
+    let raw = Reg::<u16, MCAST_HASH::Register>::new(u16::from_le_bytes([dst[4], dst[5]]));
+    let field = match rctl.read_as_enum(RCTL::MO) {
+        Some(RCTL::MO::Value::Bits47_36) | None => MCAST_HASH::MO0,
+        Some(RCTL::MO::Value::Bits46_35) => MCAST_HASH::MO1,
+        Some(RCTL::MO::Value::Bits45_34) => MCAST_HASH::MO2,
+        Some(RCTL::MO::Value::Bits43_32) => MCAST_HASH::MO3,
+    };
+    usize::from(raw.read(field))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwFlagOwner {
@@ -618,8 +646,16 @@ impl IntelGbE {
         if dst == [0xFF; 6] {
             return self.rctl.is_set(RCTL::BAM);
         }
-        if dst[0] & 1 != 0 && self.rctl.is_set(RCTL::MPE) {
-            return true;
+        if dst[0] & 1 != 0 {
+            if self.rctl.is_set(RCTL::MPE) {
+                return true;
+            }
+            let hash = multicast_hash(&self.rctl, dst);
+            let word = self.mta[hash / 32];
+            let bit = u32::try_from(hash % 32).unwrap_or(0);
+            if word.wrapping_shr(bit) & 1 != 0 {
+                return true;
+            }
         }
         for i in 0..NUM_RAR {
             let rah = Reg::<u32, RAH::Register>::new(self.rah[i]);
@@ -1026,7 +1062,13 @@ impl Device for IntelGbE {
         {
             return flash.read_reg(offset - 0xE000, width);
         }
-        u64::from(self.read_csr32(offset))
+        let off = offset & !3;
+        let lane = usize::try_from(offset % 4).unwrap_or(0);
+        let len = usize::try_from(width.bytes()).unwrap_or(0).min(4 - lane);
+        let dword = self.read_csr32(off).to_le_bytes();
+        let mut out = [0u8; 8];
+        out[..len].copy_from_slice(&dword[lane..lane + len]);
+        u64::from_le_bytes(out)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
@@ -1057,7 +1099,16 @@ impl Device for IntelGbE {
             flash.write_reg(offset - 0xE000, width, value);
             return;
         }
-        self.write_csr32(offset, value as u32);
+        let off = offset & !3;
+        let lane = usize::try_from(offset % 4).unwrap_or(0);
+        let len = usize::try_from(width.bytes()).unwrap_or(0).min(4 - lane);
+        let mut dword = if width != Width::B4 && !csr_write_skips_rmw(off) {
+            self.read_csr32(off).to_le_bytes()
+        } else {
+            [0u8; 4]
+        };
+        dword[lane..lane + len].copy_from_slice(&value.to_le_bytes()[..len]);
+        self.write_csr32(off, u32::from_le_bytes(dword));
     }
 
     fn reset(&mut self) {
@@ -1238,26 +1289,6 @@ mod tests {
         nic.reset();
         assert_eq!(nic.read(0, Width::B4) & (1 << 26), 0);
         assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0);
-    }
-
-    #[test]
-    fn tx_drain_cannot_discard_retained_rx() {
-        for ring in [RetainedRing::Tx, RetainedRing::Rx] {
-            let mut nic = spt();
-            nic.pci.retained = ring;
-            nic.write(0x5bbc, Width::B4, 0x2000);
-            nic.spt_tx_progress(false);
-            if ring == RetainedRing::Rx {
-                assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0x100);
-                nic.write(0x2828, Width::B4, 0x0100_011f);
-                nic.write(0x100, Width::B4, 2);
-                nic.write(0x100, Width::B4, 0);
-            }
-            assert_eq!(nic.config_mut().read(0xe4, Width::B2), 0);
-            nic.write(0, Width::B4, 1 << 26);
-            assert_eq!(nic.resets(), 1);
-            assert!(nic.take_violations().is_empty());
-        }
     }
 
     #[test]

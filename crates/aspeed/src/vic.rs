@@ -60,6 +60,10 @@ impl Vic {
     }
 
     pub fn line(&self, irq: u32) -> Line {
+        assert!(
+            (irq as usize) < self.lines.len(),
+            "AST2500 VIC IRQ {irq} out of range (expected 0..64)"
+        );
         self.lines[irq as usize].clone()
     }
 
@@ -93,7 +97,7 @@ impl Vic {
 impl Device for Vic {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         let raw = self.raw_status();
-        let val = match offset {
+        let val = match offset & !3 {
             // AST2500 VIC new mapping (base +0x80, low at +0, high at +4) + legacy aliases (+0x00..+0x38).
             0x00 | 0x80 => (raw & self.enable & !self.select) as u32,
             0x84 => ((raw & self.enable & !self.select) >> 32) as u32,
@@ -122,7 +126,7 @@ impl Device for Vic {
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let v = value as u32;
-        match offset {
+        match offset & !3 {
             0x0c | 0x98 => self.select = (self.select & 0xffff_ffff_0000_0000) | u64::from(v),
             0x9c => self.select = (self.select & 0x0000_0000_ffff_ffff) | (u64::from(v) << 32),
             0x10 | 0xa0 => self.enable |= u64::from(v),
@@ -148,7 +152,7 @@ impl Device for Vic {
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        let name = match offset {
+        let name = match offset & !3 {
             0x80 => "irq_status_lo",
             0x84 => "irq_status_hi",
             0x90 => "raw_status_lo",

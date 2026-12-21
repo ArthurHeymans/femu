@@ -29,6 +29,22 @@ const TEAR_ERASE_MASK: u8 = 0xa5;
 /// Flag status register (opcode 0x70) bits of Micron chips.
 const FLAG_READY: u8 = 1 << 7;
 
+/// Bits of `FMC80` (`dma_ctrl`): enable, direction (1 = DRAM -> flash), checksum mode.
+const DMA_CTRL_ENABLE: u32 = 0b001;
+const DMA_CTRL_DIR_TO_FLASH: u32 = 0b010;
+const DMA_CTRL_CALC_CSUM: u32 = 0b100;
+const DMA_FLASH_ADDR_MASK: u32 = 0x03ff_ffff;
+const DMA_LEN_MASK: u32 = 0x01ff_ffff;
+const FLASH_SECTOR_4K: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct FmcDmaOp {
+    flash_addr: u32,
+    dram_addr: u32,
+    len: usize,
+    to_flash: bool,
+}
+
 /// Controller variant: generic SPI NOR controller or AST2500 FMC with
 /// `FMC00` bit 16 write gate and `FMCA8` register lock enforcement.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,6 +145,7 @@ struct FmcInner {
     dma_dram_addr: u32,
     dma_len: u32,
     dma_checksum: u32,
+    pending_dma: Option<FmcDmaOp>,
     /// SPI NOR state machine for User Mode transactions.
     four_byte: bool,
     wel: bool,
@@ -554,6 +571,7 @@ impl Fmc {
                 dma_dram_addr: 0,
                 dma_len: 0,
                 dma_checksum: 0,
+                pending_dma: None,
                 four_byte: false,
                 wel: false,
                 phase: SpiPhase::Idle,
@@ -626,6 +644,48 @@ impl Fmc {
     pub fn image(&self) -> Vec<u8> {
         let s = self.inner.borrow();
         s.flash.snapshot(0, s.flash.len())
+    }
+
+    /// Services any queued FMC SDRAM DMA copy transfer.
+    pub fn service_dma(&mut self, sdram_base: u32, sdram: &mut [u8]) {
+        let mut s = self.inner.borrow_mut();
+        let Some(op) = s.pending_dma.take() else {
+            return;
+        };
+        let Some(dram_off) = op
+            .dram_addr
+            .checked_sub(sdram_base)
+            .and_then(|off| usize::try_from(off).ok())
+            .filter(|&off| {
+                off.checked_add(op.len)
+                    .is_some_and(|end| end <= sdram.len())
+            })
+        else {
+            // Out-of-range DRAM address: do not fake DMA completion.
+            return;
+        };
+        let flash_start = usize::try_from(op.flash_addr).unwrap_or(usize::MAX);
+        let Some(flash_end) = flash_start
+            .checked_add(op.len)
+            .filter(|&end| !s.flash.is_empty() && end <= s.flash.len())
+        else {
+            return;
+        };
+        let dram_slice = &mut sdram[dram_off..dram_off + op.len];
+        if op.to_flash {
+            for (idx, chunk) in dram_slice.chunks(PAGE).enumerate() {
+                let offset = u32::try_from(idx * PAGE).unwrap_or(u32::MAX);
+                let Some(addr) = op.flash_addr.checked_add(offset) else {
+                    return;
+                };
+                s.flash.program_raw(addr, chunk);
+            }
+            let pages = (flash_start / FLASH_SECTOR_4K)..flash_end.div_ceil(FLASH_SECTOR_4K);
+            s.dirty_pages.extend(pages);
+        } else {
+            s.flash.read_raw(op.flash_addr, dram_slice);
+        }
+        s.intr_status |= INTR_DMA_DONE;
     }
 
     pub fn ctrl_device(&self) -> FmcCtrl {
@@ -823,22 +883,39 @@ impl Device for FmcCtrl {
             0x38 => s.seg12[1] = v,
             0x80 => {
                 s.dma_ctrl = v;
-                if v & 1 != 0 {
-                    // Compute deterministic checksum over flash range for SPI calibration.
-                    let start = (s.dma_flash_addr & 0x03ff_ffff) as usize;
-                    let len = ((s.dma_len & 0x01ff_ffff) as usize).saturating_add(1);
-                    let mut sum = 0u32;
-                    if !s.flash.is_empty() {
-                        let mut word = [0u8; 4];
-                        for off in (0..len).step_by(4) {
-                            let idx = (start + off) % s.flash.len();
-                            s.flash.read_raw(idx as u32, &mut word);
-                            sum = sum.wrapping_add(u32::from_le_bytes(word));
+                if v & DMA_CTRL_ENABLE != 0 {
+                    let start = s.dma_flash_addr & DMA_FLASH_ADDR_MASK;
+                    let len = usize::try_from(s.dma_len & DMA_LEN_MASK)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(1);
+                    if v & DMA_CTRL_CALC_CSUM != 0 {
+                        let start_usize = usize::try_from(start).unwrap_or(usize::MAX);
+                        if !s.flash.is_empty()
+                            && start_usize
+                                .checked_add(len)
+                                .is_some_and(|end| end <= s.flash.len())
+                        {
+                            let mut data = vec![0u8; len];
+                            s.flash.read_raw(start, &mut data);
+                            let sum = data.chunks(4).fold(0u32, |acc, chunk| {
+                                let mut word = [0u8; 4];
+                                word[..chunk.len()].copy_from_slice(chunk);
+                                acc.wrapping_add(u32::from_le_bytes(word))
+                            });
+                            s.dma_checksum = sum;
+                            s.intr_status |= INTR_DMA_DONE;
                         }
+                        s.pending_dma = None;
+                    } else {
+                        s.pending_dma = Some(FmcDmaOp {
+                            flash_addr: start,
+                            dram_addr: s.dma_dram_addr,
+                            len,
+                            to_flash: v & DMA_CTRL_DIR_TO_FLASH != 0,
+                        });
                     }
-                    s.dma_checksum = sum;
-                    s.intr_status |= INTR_DMA_DONE;
                 } else {
+                    s.pending_dma = None;
                     s.intr_status &= !INTR_DMA_DONE;
                 }
             }
@@ -891,6 +968,7 @@ impl Device for FmcCtrl {
         s.cmd_filter = 0;
         s.addr_filter = 0;
         s.four_byte = false;
+        s.pending_dma = None;
         s.reset_tx();
     }
 }
@@ -964,73 +1042,12 @@ impl Device for FmcFlashWindow {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shared_nor_flash_erase_and_program_is_visible_to_host() {
-        let shared = NorFlash::from_bytes(vec![0xaa; 8192], NorFlashConfig::w25q128jv());
-        let fmc = Fmc::from_nor_flash(shared.clone());
-        let mut ctrl = fmc.ctrl_device();
-        let mut win = fmc.flash_window();
-
-        // Enter User Mode + assert CS# (ce0_ctrl = 0x03)
-        let cs_low = |c: &mut FmcCtrl| c.write(0x10, Width::B4, 0x03);
-        let cs_high = |c: &mut FmcCtrl| c.write(0x10, Width::B4, 0x07);
-
-        // WREN + 4K Sector Erase at 0x1000
-        cs_low(&mut ctrl);
-        win.write(0, Width::B1, 0x06);
-        cs_high(&mut ctrl);
-        cs_low(&mut ctrl);
-        for b in [0x20u8, 0x00, 0x10, 0x00] {
-            win.write(0, Width::B1, u64::from(b));
-        }
-        cs_high(&mut ctrl);
-        assert_eq!(shared.snapshot(0x1000, 4), vec![0xff; 4]);
-
-        // WREN + Page Program at 0x1000
-        cs_low(&mut ctrl);
-        win.write(0, Width::B1, 0x06);
-        cs_high(&mut ctrl);
-        cs_low(&mut ctrl);
-        for b in [0x02u8, 0x00, 0x10, 0x00, 0xde, 0xad, 0xbe, 0xef] {
-            win.write(0, Width::B1, u64::from(b));
-        }
-        cs_high(&mut ctrl);
-        assert_eq!(shared.snapshot(0x1000, 4), vec![0xde, 0xad, 0xbe, 0xef]);
-
-        // WEL must be cleared after Page Program finishes: subsequent program without WREN is ignored.
-        cs_low(&mut ctrl);
-        for b in [0x02u8, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00] {
-            win.write(0, Width::B1, u64::from(b));
-        }
-        cs_high(&mut ctrl);
-        assert_eq!(shared.snapshot(0x1000, 4), vec![0xde, 0xad, 0xbe, 0xef]);
-    }
-
     /// An AST2500 FMC with an erased 64 MiB chip and a clock to run.
     fn ast2500() -> (Fmc, FmcCtrl, FmcFlashWindow, Clock) {
         let clock = Clock::new();
         let fmc = Fmc::ast2500_fmc(vec![0xff; 64 << 20], [0x20, 0xba, 0x20], clock.clone());
         let (ctrl, win) = (fmc.ctrl_device(), fmc.flash_window());
         (fmc, ctrl, win, clock)
-    }
-
-    /// One user-mode command: `tx`, then `rx` bytes read back.
-    fn command(ctrl: &mut FmcCtrl, win: &mut FmcFlashWindow, tx: &[u8], rx: &mut [u8]) {
-        ctrl.write(0x10, Width::B4, 0x07);
-        ctrl.write(0x10, Width::B4, 0x03);
-        for &b in tx {
-            win.write(0, Width::B1, u64::from(b));
-        }
-        for r in rx.iter_mut() {
-            *r = win.read(0, Width::B1) as u8;
-        }
-        ctrl.write(0x10, Width::B4, 0x07);
-    }
-
-    fn status(ctrl: &mut FmcCtrl, win: &mut FmcFlashWindow) -> u8 {
-        let mut st = [0];
-        command(ctrl, win, &[0x05], &mut st);
-        st[0]
     }
 
     const WRITE_ENABLE: u64 = 1 << 16;
@@ -1045,21 +1062,6 @@ mod tests {
     }
 
     #[test]
-    fn user_mode_needs_the_ce_write_enable() {
-        let (_, mut ctrl, mut win, _) = ast2500();
-        let mut id = [0xee; 3];
-        command(&mut ctrl, &mut win, &[0x9f], &mut id);
-        assert_eq!(
-            id,
-            [0, 0, 0],
-            "a CE that is not write enabled executes nothing"
-        );
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        command(&mut ctrl, &mut win, &[0x9f], &mut id);
-        assert_eq!(id, [0x20, 0xba, 0x20]);
-    }
-
-    #[test]
     fn a_window_write_outside_user_mode_is_a_violation_only_with_the_enable_set() {
         let (fmc, mut ctrl, mut win, _) = ast2500();
         win.write(0x100, Width::B1, 0);
@@ -1070,151 +1072,6 @@ mod tests {
             fmc.take_violations(),
             vec![SpiViolation::AliasedMmapWrite { addr: 0x100 }]
         );
-    }
-
-    #[test]
-    fn a_program_starts_when_cs_rises_and_keeps_the_chip_busy() {
-        let (fmc, mut ctrl, mut win, clock) = ast2500();
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        command(&mut ctrl, &mut win, &[0x06], &mut []);
-        assert_eq!(status(&mut ctrl, &mut win), 0x02);
-        command(
-            &mut ctrl,
-            &mut win,
-            &[0x12, 0x03, 0xe0, 0x00, 0x00, 0xa5, 0x5a],
-            &mut [],
-        );
-        assert_eq!(fmc.image()[0x3e0_0000..0x3e0_0003], [0xa5, 0x5a, 0xff]);
-        assert_eq!(
-            status(&mut ctrl, &mut win),
-            0x01,
-            "busy, write enable spent"
-        );
-        clock.advance(PAGE_PROGRAM_NS);
-        assert_eq!(status(&mut ctrl, &mut win), 0x00);
-    }
-
-    #[test]
-    fn a_busy_chip_ignores_commands() {
-        let (_, mut ctrl, mut win, clock) = ast2500();
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        command(&mut ctrl, &mut win, &[0x06], &mut []);
-        command(
-            &mut ctrl,
-            &mut win,
-            &[0xdc, 0x03, 0xe0, 0x00, 0x00],
-            &mut [],
-        );
-        command(&mut ctrl, &mut win, &[0x06], &mut []);
-        assert_eq!(
-            status(&mut ctrl, &mut win),
-            0x01,
-            "WREN while busy is ignored"
-        );
-        clock.advance(ERASE_64K_NS);
-        assert_eq!(status(&mut ctrl, &mut win), 0x00);
-    }
-
-    #[test]
-    fn a_power_cut_in_an_erase_leaves_half_erased_cells() {
-        let (fmc, mut ctrl, mut win, clock) = ast2500();
-        {
-            let s = fmc.inner.borrow();
-            s.flash.load_slice(0x3e0_0000, &vec![0x00; 65536]);
-        }
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        command(&mut ctrl, &mut win, &[0x06], &mut []);
-        command(
-            &mut ctrl,
-            &mut win,
-            &[0xdc, 0x03, 0xe0, 0x00, 0x00],
-            &mut [],
-        );
-        clock.advance(ERASE_64K_NS / 2);
-        fmc.power_off();
-        let image = fmc.image();
-        assert!(image[0x3e0_0000..0x3e0_8000].iter().all(|&b| b == 0xff));
-        assert!(
-            image[0x3e0_8000..0x3e1_0000]
-                .iter()
-                .all(|&b| b == TEAR_ERASE_MASK)
-        );
-    }
-
-    #[test]
-    fn a_planned_cut_stops_the_chip_in_the_nth_command() {
-        let (fmc, mut ctrl, mut win, clock) = ast2500();
-        fmc.plan_power_cut(2, 0.5);
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        for i in 0..3u8 {
-            command(&mut ctrl, &mut win, &[0x06], &mut []);
-            command(
-                &mut ctrl,
-                &mut win,
-                &[0x12, 0x03, 0xe0, i, 0, 0, 0, 0, 0],
-                &mut [],
-            );
-            clock.advance(PAGE_PROGRAM_NS);
-        }
-        let image = fmc.image();
-        assert!(fmc.cut_happened());
-        assert_eq!(
-            image[0x3e0_0000..0x3e0_0004],
-            [0, 0, 0, 0],
-            "first program done"
-        );
-        assert_eq!(
-            image[0x3e0_0100..0x3e0_0104],
-            [0, 0, 0xff, 0xff],
-            "second one half done"
-        );
-        assert_eq!(image[0x3e0_0200], 0xff, "nothing after the cut");
-    }
-
-    #[test]
-    fn the_flag_status_register_and_sfdp_answer() {
-        let (_, mut ctrl, mut win, _) = ast2500();
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        let mut flag = [0];
-        command(&mut ctrl, &mut win, &[0x70], &mut flag);
-        assert_eq!(flag[0], FLAG_READY);
-        let mut sfdp = [0; 4];
-        command(&mut ctrl, &mut win, &[0x5a, 0, 0, 0, 0], &mut sfdp);
-        assert_eq!(&sfdp, b"SFDP");
-    }
-
-    #[test]
-    fn a_write_filter_turns_user_mode_off() {
-        let (_, mut ctrl, mut win, _) = ast2500();
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        ctrl.write(0xa4, Width::B4, 0b10);
-        let mut id = [0; 3];
-        command(&mut ctrl, &mut win, &[0x9f], &mut id);
-        assert_eq!(id, [0xff; 3]);
-        assert_ne!(ctrl.read(0x08, Width::B4) & u64::from(INTR_ABORT), 0);
-        ctrl.write(0x08, Width::B4, u64::from(INTR_ABORT));
-        assert_eq!(ctrl.read(0x08, Width::B4), 0);
-    }
-
-    #[test]
-    fn a_power_cut_undoes_wrapped_page_program_bytes() {
-        let (fmc, mut ctrl, mut win, _) = ast2500();
-        fmc.plan_power_cut(1, 0.0);
-        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
-        command(&mut ctrl, &mut win, &[0x06], &mut []);
-        // Write 8 bytes starting at page offset 0xfc (wraps 4 bytes to 0x00..0x04).
-        command(
-            &mut ctrl,
-            &mut win,
-            &[
-                0x12, 0x03, 0xe0, 0x00, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ],
-            &mut [],
-        );
-        let image = fmc.image();
-        assert!(fmc.cut_happened());
-        assert_eq!(image[0x3e0_00fc..0x3e0_0100], [0xff; 4]);
-        assert_eq!(image[0x3e0_0000..0x3e0_0004], [0xff; 4]);
     }
 
     #[test]

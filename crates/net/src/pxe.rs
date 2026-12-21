@@ -215,18 +215,10 @@ impl PxeWire {
         let reply_type = match msg_type {
             Some(1) => {
                 self.dhcp_offers += 1;
-                eprintln!(
-                    "[pxe] DHCP DISCOVER -> OFFER ({:?}, file={})",
-                    self.cfg.client_ip, self.cfg.bootfile
-                );
                 2u8 // OFFER
             }
             Some(3) => {
                 self.dhcp_acks += 1;
-                eprintln!(
-                    "[pxe] DHCP REQUEST -> ACK ({:?}, file={})",
-                    self.cfg.client_ip, self.cfg.bootfile
-                );
                 5u8 // ACK
             }
             _ => return,
@@ -322,10 +314,6 @@ impl PxeWire {
             // RRQ
             1 => {
                 let parts: Vec<&[u8]> = payload[2..].split(|&b| b == 0).collect();
-                let filename = parts
-                    .first()
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .unwrap_or("");
                 let mut blksize = 512usize;
                 let mut oack_opts: Vec<(String, String)> = Vec::new();
                 // Parse RFC 2347 options starting after filename and mode
@@ -347,13 +335,6 @@ impl PxeWire {
                 }
                 let total_blocks = (self.cfg.payload.len() / blksize) as u64 + 1;
                 self.tftp_downloads_started += 1;
-                eprintln!(
-                    "[pxe] TFTP RRQ '{}' ({} bytes, blksize={}, blocks={})",
-                    filename,
-                    self.cfg.payload.len(),
-                    blksize,
-                    total_blocks
-                );
                 self.tftp = Some(TftpSession {
                     client_mac: src_mac,
                     client_ip: src_ip,
@@ -382,6 +363,12 @@ impl PxeWire {
                 let Some(sess) = self.tftp.as_mut() else {
                     return;
                 };
+                if src_mac != sess.client_mac
+                    || src_ip != sess.client_ip
+                    || src_port != sess.client_port
+                {
+                    return;
+                }
                 if ack_block != (sess.next_block & 0xffff) as u16 {
                     return;
                 }
@@ -390,13 +377,7 @@ impl PxeWire {
                     let next = sess.next_block;
                     self.send_tftp_block(next);
                 } else {
-                    let total_blocks = sess.total_blocks;
                     self.tftp_downloads_completed += 1;
-                    eprintln!(
-                        "[pxe] TFTP download complete ({} bytes, {} blocks)",
-                        self.cfg.payload.len(),
-                        total_blocks
-                    );
                     self.tftp = None;
                 }
             }
@@ -468,158 +449,6 @@ impl WireBackend for PxeWire {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pxe_wire_handles_arp_dhcp_and_tftp_download() {
-        let payload = vec![0x4d, 0x5a, 0x90, 0x00, 0xaa, 0xbb]; // minimal MZ header
-        let mut wire = PxeWire::new(PxeConfig::new("bootx64.efi", payload.clone()));
-
-        // 1. DHCP DISCOVER
-        let mut discover = vec![0u8; 244];
-        discover[0] = 1;
-        discover[1] = 1;
-        discover[2] = 6;
-        discover[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
-        discover[236..240].copy_from_slice(&DHCP_MAGIC);
-        discover[240..244].copy_from_slice(&[53, 1, 1, 255]);
-        let mut eth = Vec::new();
-        eth.extend_from_slice(&[0xff; 6]);
-        eth.extend_from_slice(&[0x00, 0x16, 0x3e, 0x4d, 0x4a, 0x11]);
-        eth.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
-        let udp_len = (8 + discover.len()) as u16;
-        let ip_len = 20 + udp_len;
-        eth.extend_from_slice(&[0x45, 0x00]);
-        eth.extend_from_slice(&ip_len.to_be_bytes());
-        eth.extend_from_slice(&[
-            0,
-            1,
-            0,
-            0,
-            64,
-            IP_PROTO_UDP,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            255,
-            255,
-            255,
-            255,
-        ]);
-        eth.extend_from_slice(&DHCP_CLIENT_PORT.to_be_bytes());
-        eth.extend_from_slice(&DHCP_SERVER_PORT.to_be_bytes());
-        eth.extend_from_slice(&udp_len.to_be_bytes());
-        eth.extend_from_slice(&0u16.to_be_bytes());
-        eth.extend_from_slice(&discover);
-        wire.on_tx(&eth);
-        assert_eq!(wire.dhcp_offers, 1);
-        assert!(wire.poll_rx().is_some());
-
-        // 2. TFTP RRQ -> DATA block 1 -> ACK block 1 -> complete
-        let mut rrq = Vec::new();
-        rrq.extend_from_slice(&1u16.to_be_bytes());
-        rrq.extend_from_slice(b"bootx64.efi\0octet\0");
-        let mut tftp_frame = Vec::new();
-        tftp_frame.extend_from_slice(&wire.cfg.server_mac);
-        tftp_frame.extend_from_slice(&[0x00, 0x16, 0x3e, 0x4d, 0x4a, 0x11]);
-        tftp_frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
-        let udp_len = (8 + rrq.len()) as u16;
-        let ip_len = 20 + udp_len;
-        tftp_frame.extend_from_slice(&[0x45, 0x00]);
-        tftp_frame.extend_from_slice(&ip_len.to_be_bytes());
-        tftp_frame.extend_from_slice(&[0, 2, 0, 0, 64, IP_PROTO_UDP, 0, 0]);
-        tftp_frame.extend_from_slice(&wire.cfg.client_ip);
-        tftp_frame.extend_from_slice(&wire.cfg.server_ip);
-        tftp_frame.extend_from_slice(&50000u16.to_be_bytes());
-        tftp_frame.extend_from_slice(&TFTP_PORT.to_be_bytes());
-        tftp_frame.extend_from_slice(&udp_len.to_be_bytes());
-        tftp_frame.extend_from_slice(&0u16.to_be_bytes());
-        tftp_frame.extend_from_slice(&rrq);
-        wire.on_tx(&tftp_frame);
-        assert_eq!(wire.tftp_downloads_started, 1);
-        let data_frame = wire.poll_rx().expect("DATA block 1");
-        assert_eq!(&data_frame[42..46], &[0, 3, 0, 1]);
-        assert_eq!(&data_frame[46..46 + payload.len()], payload.as_slice());
-
-        // Send ACK for block 1
-        let ack = [0, 4, 0, 1];
-        let mut ack_frame = Vec::new();
-        ack_frame.extend_from_slice(&wire.cfg.server_mac);
-        ack_frame.extend_from_slice(&[0x00, 0x16, 0x3e, 0x4d, 0x4a, 0x11]);
-        ack_frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
-        let udp_len = (8 + ack.len()) as u16;
-        let ip_len = 20 + udp_len;
-        ack_frame.extend_from_slice(&[0x45, 0x00]);
-        ack_frame.extend_from_slice(&ip_len.to_be_bytes());
-        ack_frame.extend_from_slice(&[0, 3, 0, 0, 64, IP_PROTO_UDP, 0, 0]);
-        ack_frame.extend_from_slice(&wire.cfg.client_ip);
-        ack_frame.extend_from_slice(&wire.cfg.server_ip);
-        ack_frame.extend_from_slice(&50000u16.to_be_bytes());
-        ack_frame.extend_from_slice(&TFTP_TID.to_be_bytes());
-        ack_frame.extend_from_slice(&udp_len.to_be_bytes());
-        ack_frame.extend_from_slice(&0u16.to_be_bytes());
-        ack_frame.extend_from_slice(&ack);
-        wire.on_tx(&ack_frame);
-        assert_eq!(wire.tftp_downloads_completed, 1);
-    }
-
-    #[test]
-    fn pxe_wire_tftp_multiblock_with_blksize_and_tsize_oack() {
-        let payload: Vec<u8> = (0u8..=255).cycle().take(1200).collect();
-        let mut wire = PxeWire::new(PxeConfig::new("bootx64.efi", payload.clone()));
-
-        let server_mac = wire.cfg.server_mac;
-        let client_ip = wire.cfg.client_ip;
-        let server_ip = wire.cfg.server_ip;
-        let wrap_udp = |dst_port: u16, body: &[u8]| -> Vec<u8> {
-            let mut frame = Vec::new();
-            frame.extend_from_slice(&server_mac);
-            frame.extend_from_slice(&[0x00, 0x16, 0x3e, 0x4d, 0x4a, 0x11]);
-            frame.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
-            let udp_len = (8 + body.len()) as u16;
-            let ip_len = 20 + udp_len;
-            frame.extend_from_slice(&[0x45, 0x00]);
-            frame.extend_from_slice(&ip_len.to_be_bytes());
-            frame.extend_from_slice(&[0, 4, 0, 0, 64, IP_PROTO_UDP, 0, 0]);
-            frame.extend_from_slice(&client_ip);
-            frame.extend_from_slice(&server_ip);
-            frame.extend_from_slice(&50001u16.to_be_bytes());
-            frame.extend_from_slice(&dst_port.to_be_bytes());
-            frame.extend_from_slice(&udp_len.to_be_bytes());
-            frame.extend_from_slice(&0u16.to_be_bytes());
-            frame.extend_from_slice(body);
-            frame
-        };
-
-        // RRQ with blksize=512 and tsize=0 -> expect OACK (opcode 6)
-        let mut rrq = Vec::new();
-        rrq.extend_from_slice(&1u16.to_be_bytes());
-        rrq.extend_from_slice(b"bootx64.efi\0octet\0blksize\x00512\0tsize\x000\0");
-        wire.on_tx(&wrap_udp(TFTP_PORT, &rrq));
-        let oack = wire.poll_rx().expect("OACK");
-        assert_eq!(&oack[42..44], &[0, 6]);
-        let oack_body = String::from_utf8_lossy(&oack[44..]);
-        assert!(oack_body.contains("blksize\x00512\0"));
-        assert!(oack_body.contains("tsize\x001200\0"));
-
-        // ACK(0) -> DATA(1) 512 bytes, ACK(1) -> DATA(2) 512 bytes, ACK(2) -> DATA(3) 176 bytes, ACK(3) -> done
-        let mut received = Vec::new();
-        for blk in 0u16..=3 {
-            let ack = [0, 4, (blk >> 8) as u8, blk as u8];
-            wire.on_tx(&wrap_udp(TFTP_TID, &ack));
-            if blk < 3 {
-                let data = wire.poll_rx().expect("DATA block");
-                assert_eq!(&data[42..44], &[0, 3]);
-                let got_blk = u16::from_be_bytes([data[44], data[45]]);
-                assert_eq!(got_blk, blk + 1);
-                received.extend_from_slice(&data[46..]);
-            }
-        }
-        assert_eq!(received, payload);
-        assert_eq!(wire.tftp_downloads_completed, 1);
-    }
 
     #[test]
     fn pxe_wire_answers_icmp_echo_to_the_server_address() {

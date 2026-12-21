@@ -131,6 +131,7 @@ impl Timers {
 impl Device for Timers {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         let now = self.clock.now();
+        let offset = offset & !3;
         match offset {
             0x00..=0x2c => {
                 let idx = (offset / 0x10) as usize;
@@ -164,6 +165,7 @@ impl Device for Timers {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let v = value as u32;
         let now = self.clock.now();
+        let offset = offset & !3;
         match offset {
             0x00..=0x2c => {
                 let idx = (offset / 0x10) as usize;
@@ -205,7 +207,7 @@ impl Device for Timers {
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        let name = match offset {
+        let name = match offset & !3 {
             0x00 => "tm1_status",
             0x04 => "tm1_reload",
             0x10 => "tm2_status",
@@ -222,12 +224,18 @@ impl Device for Timers {
     }
 
     fn reset(&mut self) {
+        let now = self.clock.now();
         self.ctrl1 = 0;
         self.ctrl2 = 0;
         for c in &mut self.ch {
             c.status = 0;
             c.reload = 0;
+            c.match1 = 0;
+            c.match2 = 0;
             c.enabled = false;
+            c.ext_clk = false;
+            c.overflow_irq_en = false;
+            c.last_tick_ns = now;
             c.irq.set(false);
         }
     }

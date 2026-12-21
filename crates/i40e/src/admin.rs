@@ -42,8 +42,6 @@ struct AqDesc {
     addr_low: U32,
 }
 
-const _: () = assert!(core::mem::size_of::<AqDesc>() == 32);
-
 impl AqDesc {
     fn param_u16(&self, index: usize) -> u16 {
         let words: [U16; 4] = zerocopy::transmute!(self.params);

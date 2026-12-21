@@ -104,6 +104,12 @@ register_bitfields![u32,
         UPE OFFSET(3) NUMBITS(1) [],
         MPE OFFSET(4) NUMBITS(1) [],
         LPE OFFSET(5) NUMBITS(1) [],
+        MO OFFSET(12) NUMBITS(2) [
+            Bits47_36 = 0,
+            Bits46_35 = 1,
+            Bits45_34 = 2,
+            Bits43_32 = 3
+        ],
         BAM OFFSET(15) NUMBITS(1) [],
         BSIZE OFFSET(16) NUMBITS(2) [],
         BSEX OFFSET(25) NUMBITS(1) [],
@@ -148,6 +154,16 @@ register_bitfields![u32,
             Erase = 3
         ],
         FDBC OFFSET(8) NUMBITS(6) []
+    ]
+];
+
+register_bitfields![u16,
+    /// Upper two destination MAC bytes (`dst[4..6]`) indexed by `RCTL.MO`.
+    pub MCAST_HASH [
+        MO0 OFFSET(4) NUMBITS(12) [],
+        MO1 OFFSET(3) NUMBITS(12) [],
+        MO2 OFFSET(2) NUMBITS(12) [],
+        MO3 OFFSET(0) NUMBITS(12) []
     ]
 ];
 

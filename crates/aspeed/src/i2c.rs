@@ -158,28 +158,39 @@ impl AspeedI2c {
             };
             any = true;
             let len = b.dma_len as usize;
-            let base = b.dma_addr.wrapping_sub(sdram_base) as usize;
+            let Some(base) = b
+                .dma_addr
+                .checked_sub(sdram_base)
+                .map(|off| off as usize)
+                .filter(|&off| off.checked_add(len).is_some_and(|end| end <= sdram.len()))
+            else {
+                // Out-of-range DMA: do not silently drop bytes or report false completion.
+                if !op.is_rx {
+                    b.intr_sts |= INTR_TX_NAK;
+                }
+                if op.stop {
+                    b.active_eeprom = false;
+                    b.intr_sts |= INTR_NORMAL_STOP;
+                }
+                continue;
+            };
             let mut sts = 0u32;
             if op.is_rx {
-                for i in 0..len {
-                    let byte = if b.active_eeprom
+                for slot in &mut sdram[base..base + len] {
+                    *slot = if b.active_eeprom
                         && let Some(ee) = &mut b.eeprom
                     {
                         ee.read_byte()
                     } else {
                         0xff
                     };
-                    if let Some(slot) = sdram.get_mut(base + i) {
-                        *slot = byte;
-                    }
                 }
                 b.dma_len = 0;
                 sts |= INTR_RX_DONE;
             } else if b.active_eeprom
                 && let Some(ee) = &mut b.eeprom
             {
-                for i in 0..len {
-                    let byte = sdram.get(base + i).copied().unwrap_or(0);
+                for &byte in &sdram[base..base + len] {
                     ee.write_byte(byte);
                 }
                 b.dma_len = 0;
@@ -395,7 +406,11 @@ impl Device for AspeedI2c {
 
     fn reset(&mut self) {
         for b in &mut self.buses {
-            let eeprom = b.eeprom.take();
+            let mut eeprom = b.eeprom.take();
+            if let Some(ee) = &mut eeprom {
+                ee.ptr = 0;
+                ee.addr_bytes = 0;
+            }
             *b = BusState::default();
             b.eeprom = eeprom;
         }

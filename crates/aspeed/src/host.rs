@@ -261,9 +261,10 @@ impl Device for Ast2700Sio {
                     self.ldn
                 } else if reg < 0x30 {
                     self.global[reg]
+                } else if let Some(slot) = self.ldn_regs.get(usize::from(self.ldn)) {
+                    slot[reg]
                 } else {
-                    let ldn = (self.ldn as usize).min(0x1f);
-                    self.ldn_regs[ldn][reg]
+                    0xff
                 };
                 u64::from(val)
             }
@@ -303,9 +304,8 @@ impl Device for Ast2700Sio {
                     if reg != 0x20 && reg != 0x21 {
                         self.global[reg] = byte;
                     }
-                } else {
-                    let ldn = (self.ldn as usize).min(0x1f);
-                    self.ldn_regs[ldn][reg] = byte;
+                } else if let Some(slot) = self.ldn_regs.get_mut(usize::from(self.ldn)) {
+                    slot[reg] = byte;
                 }
             }
             _ => {}
@@ -336,6 +336,15 @@ const KCS_STATE_IDLE: u8 = 0 << 6;
 const KCS_STATE_READ: u8 = 1 << 6;
 const KCS_STATE_WRITE: u8 = 2 << 6;
 const KCS_STATE_ERROR: u8 = 3 << 6;
+const MSI_OEM_SKU_SELECTOR: u8 = 0x10;
+const AST_SCU_REV_LOW: u16 = 0x0303;
+
+/// Converts an AST2500/AST2600 PCI revision byte (e.g. `0x41` = A1, `0x51` = A1)
+/// into the `SCU7C` silicon revision word (`0x0401_0303`, `0x0501_0303`).
+const fn ast_scu_rev(revision: u8) -> u32 {
+    let [hi, lo] = AST_SCU_REV_LOW.to_be_bytes();
+    u32::from_be_bytes([revision / 0x10, revision % 0x10, hi, lo])
+}
 
 /// KCS control codes written to the command port.
 const KCS_CMD_GET_STATUS_ABORT: u8 = 0x60;
@@ -524,7 +533,7 @@ impl Ast2600Kcs {
 
     fn dispatch_request(&mut self) {
         if self.rx_buf.len() < 2 {
-            self.phase = KCS_STATE_ERROR_PHASE;
+            self.phase = Ast2600KcsPhase::Error;
             return;
         }
         let netfn_lun = self.rx_buf[0];
@@ -664,7 +673,9 @@ impl Ast2600Kcs {
             (0x04, 0x02) => 0x00,
             // MSI OEM SKU query (NetFn 0x28, Cmd 0x23, selector 0x10)
             (0x28, 0x23) => {
-                if let Some(sku) = &self.identity.msi_sku {
+                if req.first().copied() == Some(MSI_OEM_SKU_SELECTOR)
+                    && let Some(sku) = &self.identity.msi_sku
+                {
                     resp_data.extend_from_slice(sku.as_bytes());
                     resp_data.push(0);
                     0x00
@@ -704,8 +715,6 @@ impl Ast2600Kcs {
         }
     }
 }
-
-const KCS_STATE_ERROR_PHASE: Ast2600KcsPhase = Ast2600KcsPhase::Error;
 
 impl Device for Ast2600Kcs {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
@@ -927,7 +936,7 @@ pub struct Ast2600SuperIo {
     index: u8,
     ldn: u8,
     global: [u8; 256],
-    ldns: [[u8; 256]; 16],
+    ldns: [[u8; 256]; 32],
 }
 
 impl Default for Ast2600SuperIo {
@@ -938,7 +947,7 @@ impl Default for Ast2600SuperIo {
             index: 0,
             ldn: 0,
             global: [0; 256],
-            ldns: [[0; 256]; 16],
+            ldns: [[0; 256]; 32],
         };
         // AST2600 Super I/O chip ID at 0x20/0x21 (0x2600).
         sio.global[0x20] = 0x26;
@@ -965,8 +974,10 @@ impl Device for Ast2600SuperIo {
             self.ldn
         } else if idx < 0x30 {
             self.global[idx]
+        } else if let Some(slot) = self.ldns.get(usize::from(self.ldn)) {
+            slot[idx]
         } else {
-            self.ldns[usize::from(self.ldn & 0x0f)][idx]
+            0xff
         };
         u64::from(val)
     }
@@ -995,8 +1006,8 @@ impl Device for Ast2600SuperIo {
                 self.ldn = b;
             } else if idx < 0x30 {
                 self.global[idx] = b;
-            } else {
-                self.ldns[usize::from(self.ldn & 0x0f)][idx] = b;
+            } else if let Some(slot) = self.ldns.get_mut(usize::from(self.ldn)) {
+                slot[idx] = b;
             }
         }
     }
@@ -1048,6 +1059,7 @@ impl Device for AstVgaConfig {
 
 struct AstVgaMmio {
     regs: Latch<0x2_0000>,
+    scu_rev: u32,
     crtc_idx: u8,
     crtc: [u8; 256],
     seq_idx: u8,
@@ -1066,7 +1078,7 @@ impl Device for AstVgaMmio {
                 self.vsync_toggle = !self.vsync_toggle;
                 if self.vsync_toggle { 0x09 } else { 0x00 }
             }
-            0xf004 => 0x0401_0303,
+            0xf004 => u64::from(self.scu_rev),
             _ => self.regs.read(offset, width),
         }
     }
@@ -1166,6 +1178,7 @@ impl AstVga {
             },
             mmio: AstVgaMmio {
                 regs: Latch::default(),
+                scu_rev: ast_scu_rev(revision),
                 crtc_idx: 0,
                 crtc,
                 seq_idx: 0,

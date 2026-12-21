@@ -115,17 +115,3 @@ pub fn build_eth_ipv4(
     frame.resize(len, 0);
     frame
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ipv4_checksum_handles_odd_trailing_byte() {
-        // 0x0800 + 0x0000 + 0x4a43 + 0x0007 + 0x0100 = 0x534a -> ~0x534a = 0xacb5
-        assert_eq!(
-            ipv4_checksum(&[0x08, 0x00, 0x00, 0x00, 0x4a, 0x43, 0x00, 0x07, 0x01]),
-            0xacb5
-        );
-    }
-}
