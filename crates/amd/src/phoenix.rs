@@ -2494,6 +2494,22 @@ impl Phoenix {
         self.spi.is_write_protected()
     }
 
+    /// Initial value of `MSR_MMIO_CONF_BASE` (`0xc001_0058`) matching the
+    /// chipset's configured ECAM base and bus width.
+    pub fn initial_mmconf_msr(&self) -> u64 {
+        self.mmconf_base | (u64::from(self.mmconf_bus_bits) << 2) | u64::from(self.mmconf_enabled)
+    }
+
+    /// Overrides the root port hosting the optional attached NIC.
+    pub fn set_nic_bridge(&mut self, bdf: Bdf) {
+        self.nic_bridge = bdf;
+        if bdf.function != 0 {
+            self.pci_functions
+                .entry(Bdf::new(bdf.bus, bdf.device, 0))
+                .or_insert_with(|| PcieFunction::new(Identity::amd(0x14ea, 0, 0x06_00_00, 0x80)));
+        }
+    }
+
     /// BDF of the root port hosting the optional attached NIC.
     pub fn nic_bridge(&self) -> Bdf {
         self.nic_bridge

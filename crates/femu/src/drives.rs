@@ -59,6 +59,7 @@ impl Placement {
             Board::K11 => PhoenixConfig::default().m2,
             Board::S4056Genoa => sp5::GENOA,
             Board::S4056Turin => sp5::TURIN,
+            Board::Turin2d24tm3 => sp5::TURIN2D24TM3,
             Board::S8040 => sp5::SIENA,
             _ => &[],
         };

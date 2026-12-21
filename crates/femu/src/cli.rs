@@ -18,10 +18,10 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
+  --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
-  --sockets <1|2>          socket count on AMD server boards (default 1)
+  --sockets <1|2>          socket count on AMD server boards (default 1; 2 on turin2d24tm3)
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
@@ -141,6 +141,7 @@ pub enum Board {
     S8040,
     S4056Genoa,
     S4056Turin,
+    Turin2d24tm3,
     B450(Am4Cpu),
 }
 
@@ -194,7 +195,7 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::X60,
         Self::X61,
         Self::X220,
@@ -210,6 +211,7 @@ impl Board {
         Self::S8040,
         Self::S4056Genoa,
         Self::S4056Turin,
+        Self::Turin2d24tm3,
         Self::B450(Am4Cpu::Summit),
         Self::B450(Am4Cpu::Pinnacle),
         Self::B450(Am4Cpu::Raven),
@@ -371,6 +373,10 @@ impl Board {
             },
             Self::S4056Turin => BoardCaps {
                 name: "s4056-turin",
+                ..Self::S4056Genoa.caps()
+            },
+            Self::Turin2d24tm3 => BoardCaps {
+                name: "turin2d24tm3",
                 ..Self::S4056Genoa.caps()
             },
             Self::B450(cpu) => BoardCaps {
@@ -681,7 +687,7 @@ pub(crate) fn parse_spi_protect(raw: &str, idx: usize) -> Result<(String, Range<
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String> {
     let mut board = Board::X60;
     let mut cores: usize = 1;
-    let mut sockets = femu_amd::fabric::SocketCount::One;
+    let mut sockets = None;
     let mut mmconf_base = None;
     let mut spi_lock = false;
     let mut save_flash = None;
@@ -764,8 +770,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             }
             "--sockets" => {
                 let n: u8 = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
-                sockets = femu_amd::fabric::SocketCount::new(n)
-                    .ok_or_else(|| format!("{arg}: must be 1 or 2"))?;
+                sockets = Some(
+                    femu_amd::fabric::SocketCount::new(n)
+                        .ok_or_else(|| format!("{arg}: must be 1 or 2"))?,
+                );
             }
             "--mmconf-base" => {
                 let raw = value()?;
@@ -957,7 +965,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         console: runner::Console::new(expect, sends)?,
         board,
         cores,
-        sockets,
+        sockets: sockets.unwrap_or(match board {
+            Board::Turin2d24tm3 => femu_amd::fabric::SocketCount::Two,
+            _ => femu_amd::fabric::SocketCount::One,
+        }),
         mmconf_base,
         spi_lock,
         save_flash,
@@ -1019,6 +1030,7 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
                 | Board::S8030Milan
                 | Board::S4056Genoa
                 | Board::S4056Turin
+                | Board::Turin2d24tm3
                 | Board::Md25Cg0
         )
     {
@@ -1027,7 +1039,7 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if let Some(base) = options.mmconf_base {
         if !matches!(
             options.board,
-            Board::S8040 | Board::S4056Genoa | Board::S4056Turin
+            Board::S8040 | Board::S4056Genoa | Board::S4056Turin | Board::Turin2d24tm3
         ) {
             return Err(format!("--mmconf-base is not supported on {name}"));
         }

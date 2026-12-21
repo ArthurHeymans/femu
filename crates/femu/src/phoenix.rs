@@ -67,7 +67,14 @@ pub fn run(
                 usb_disk.as_deref(),
                 !options.keys.is_empty(),
             )?;
-            Ok((chipset, cpu_model_for_sockets(soc, options.sockets, cores)))
+            let mut model = cpu_model_for_sockets(soc, options.sockets, cores);
+            let spec = model
+                .msrs
+                .iter_mut()
+                .find(|m| m.index == 0xc001_0058)
+                .expect("AMD CPU model defines MSR_MMIO_CONF_BASE (0xc001_0058)");
+            spec.reset = chipset.initial_mmconf_msr();
+            Ok((chipset, model))
         },
         |machine| {
             let cs = &mut machine.system.chipset;
@@ -90,7 +97,12 @@ pub fn run(
                 );
             }
             print_violations("gpio violation", cs.gpio.take_violations());
-            print_violations("xhci violation", cs.xhci.take_violations());
+            for (bdf, violation) in cs.take_xhci_violations() {
+                eprintln!(
+                    "xhci violation {:02x}:{:02x}.{}: {violation}",
+                    bdf.bus, bdf.device, bdf.function
+                );
+            }
             if let Some(cxl) = cs.cxl_state() {
                 print_cxl("", cxl);
             }
