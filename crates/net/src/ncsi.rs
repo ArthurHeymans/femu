@@ -32,8 +32,8 @@ use zerocopy::{
 };
 
 use crate::frame::{
-    ETH_TYPE_ARP, ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_VLAN, EthHdr, IP_PROTO_ICMPV6,
-    IP_PROTO_UDP, Ipv4Hdr, Ipv6Hdr, MIN_FRAME, UdpHdr, VlanTag, ones_sum,
+    ETH_TYPE_ARP, ETH_TYPE_IPV6, ETH_TYPE_VLAN, EthHdr, IP_PROTO_ICMPV6, MIN_FRAME, VlanTag,
+    ones_sum, transport, udp_dst_port,
 };
 use crate::wire::WireBackend;
 
@@ -1470,39 +1470,16 @@ fn is_group(mac: &[u8; 6]) -> bool {
     mac[0] & 1 != 0
 }
 
-/// The UDP destination port of an IPv4 or IPv6 packet, if it is UDP.
-fn udp_dst_port(lan: &Lan<'_>) -> Option<u16> {
-    let udp = match lan.ethertype {
-        ETH_TYPE_IPV4 => {
-            let (ip, _) = Ipv4Hdr::ref_from_prefix(lan.l3).ok()?;
-            if ip.proto != IP_PROTO_UDP {
-                return None;
-            }
-            lan.l3.get(ip.header_len()..)?
-        }
-        ETH_TYPE_IPV6 => {
-            let (ip, rest) = Ipv6Hdr::ref_from_prefix(lan.l3).ok()?;
-            if ip.next_header != IP_PROTO_UDP {
-                return None;
-            }
-            rest
-        }
-        _ => return None,
-    };
-    let (udp, _) = UdpHdr::ref_from_prefix(udp).ok()?;
-    Some(udp.dst_port.get())
-}
-
 /// The ICMPv6 message type, if the packet is IPv6 carrying ICMPv6.
 fn icmpv6_type(lan: &Lan<'_>) -> Option<u8> {
     if lan.ethertype != ETH_TYPE_IPV6 {
         return None;
     }
-    let (ip, rest) = Ipv6Hdr::ref_from_prefix(lan.l3).ok()?;
-    if ip.next_header != IP_PROTO_ICMPV6 {
+    let (proto, payload) = transport(lan.ethertype, lan.l3)?;
+    if proto != IP_PROTO_ICMPV6 {
         return None;
     }
-    rest.first().copied()
+    payload.first().copied()
 }
 
 /// Which broadcast filters of Table 73 a broadcast frame matches.
@@ -1510,7 +1487,7 @@ fn broadcast_kinds(lan: &Lan<'_>) -> FieldValue<u32, BROADCAST::Register> {
     if lan.ethertype == ETH_TYPE_ARP {
         return BROADCAST::ARP::SET;
     }
-    match udp_dst_port(lan) {
+    match udp_dst_port(lan.ethertype, lan.l3) {
         Some(68) => BROADCAST::DHCP_CLIENT::SET,
         Some(67) => BROADCAST::DHCP_SERVER::SET,
         Some(137 | 138) => BROADCAST::NETBIOS::SET,
@@ -1522,7 +1499,7 @@ fn broadcast_kinds(lan: &Lan<'_>) -> FieldValue<u32, BROADCAST::Register> {
 fn multicast_kinds(lan: &Lan<'_>) -> FieldValue<u32, MULTICAST::Register> {
     let da = *lan.da;
     let icmp = icmpv6_type(lan);
-    let port = udp_dst_port(lan);
+    let port = udp_dst_port(lan.ethertype, lan.l3);
     let mut kinds = FieldValue::none();
     if da == [0x33, 0x33, 0, 0, 0, 1] {
         match icmp {
@@ -1563,6 +1540,7 @@ fn multicast_kinds(lan: &Lan<'_>) -> FieldValue<u32, MULTICAST::Register> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::ETH_TYPE_IPV4;
     use crate::wire::QueueWire;
 
     const ETH_HEADER: usize = size_of::<EthHdr>();
@@ -2166,6 +2144,34 @@ mod tests {
         assert_eq!(delivered(&mut nic, lan, &[&group]), [false]);
         let st = nic.passthrough_stats(0);
         assert_eq!((st.rx_received, st.rx_dropped), (14, 5));
+    }
+
+    #[test]
+    fn the_mld_filter_sees_past_the_router_alert_option() {
+        let (mut nic, lans) = rig(1);
+        start(&mut nic, 0);
+        // An MLDv1 general query: RFC 2710 requires the Hop-by-Hop Router Alert option.
+        let mut query = vec![0x60, 0, 0, 0, 0, 32, 0, 1];
+        query.extend_from_slice(&"fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        query.extend_from_slice(&"ff02::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        query.extend_from_slice(&[58, 0, 5, 2, 0, 0, 1, 0]);
+        query.extend_from_slice(&[130, 0, 0, 0, 0x27, 0x10, 0, 0]);
+        query.extend_from_slice(&[0; 16]);
+        let query = eth(
+            [0x33, 0x33, 0, 0, 0, 1],
+            [2, 0, 0, 0, 0, 9],
+            ETH_TYPE_IPV6,
+            &query,
+        );
+        for (iid, filter, passes) in [
+            (40, MULTICAST::IPV6_MLD::SET, true),
+            (41, MULTICAST::IPV6_RA::SET, false),
+        ] {
+            let mask = filter.value.to_be_bytes();
+            ok(&send(&mut nic, iid, cmd::ENABLE_MULTICAST_FILTER, 0, &mask));
+            lans[0].push_rx(query.clone());
+            assert_eq!(nic.poll_rx().is_some(), passes);
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub const ETH_TYPE_ARP: u16 = 0x0806;
 pub const ETH_TYPE_IPV6: u16 = 0x86dd;
 pub const ETH_TYPE_VLAN: u16 = 0x8100;
 
+pub const IP_PROTO_HOPOPTS: u8 = 0;
 pub const IP_PROTO_UDP: u8 = 17;
 pub const IP_PROTO_ICMPV6: u8 = 58;
 
@@ -86,6 +87,39 @@ pub struct UdpHdr {
     pub dst_port: U16,
     pub len: U16,
     pub checksum: U16,
+}
+
+/// The transport protocol and payload of an IPv4 or IPv6 packet, after the IPv4 options or the
+/// IPv6 Hop-by-Hop Options header.
+pub fn transport(ethertype: u16, packet: &[u8]) -> Option<(u8, &[u8])> {
+    match ethertype {
+        ETH_TYPE_IPV4 => {
+            let (ip, _) = Ipv4Hdr::ref_from_prefix(packet).ok()?;
+            Some((ip.proto, packet.get(ip.header_len()..)?))
+        }
+        ETH_TYPE_IPV6 => {
+            let (ip, rest) = Ipv6Hdr::ref_from_prefix(packet).ok()?;
+            if ip.next_header != IP_PROTO_HOPOPTS {
+                return Some((ip.next_header, rest));
+            }
+            // RFC 8200 4.3: next header, then the length in 8-byte units after the first.
+            let &[next, len, ..] = rest else {
+                return None;
+            };
+            Some((next, rest.get((usize::from(len) + 1) * 8..)?))
+        }
+        _ => None,
+    }
+}
+
+/// The UDP destination port of an IPv4 or IPv6 packet, if it is UDP.
+pub fn udp_dst_port(ethertype: u16, packet: &[u8]) -> Option<u16> {
+    let (proto, payload) = transport(ethertype, packet)?;
+    if proto != IP_PROTO_UDP {
+        return None;
+    }
+    let (udp, _) = UdpHdr::ref_from_prefix(payload).ok()?;
+    Some(udp.dst_port.get())
 }
 
 /// Accumulates big-endian 16-bit words into a one's-complement sum, including
