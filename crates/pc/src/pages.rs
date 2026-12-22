@@ -37,6 +37,7 @@ pub(crate) struct Pages {
     /// Copies, because flash is in a cell its controller shares.
     rom: Vec<RomPage>,
     generation: u64,
+    decode: u64,
 }
 
 impl Pages {
@@ -55,12 +56,25 @@ impl Pages {
                 })
                 .collect(),
             generation: 1,
+            decode: 1,
         }
     }
 
     /// The chipset may decode addresses differently from now on.
     pub fn forget(&mut self) {
         self.generation += 1;
+        self.devices_changed();
+    }
+
+    /// Devices may have started or stopped decoding addresses that are not
+    /// memory, as a PCIe device does when its link comes up.
+    pub fn devices_changed(&mut self) {
+        self.decode += 1;
+    }
+
+    /// Changes whenever any address may decode differently.
+    pub fn decode(&self) -> u64 {
+        self.decode
     }
 
     /// The RAM offset of `len` bytes at `addr`, if they are known to be in

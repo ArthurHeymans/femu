@@ -375,6 +375,8 @@ impl Gm965Ich8 {
 }
 
 impl Chipset for Gm965Ich8 {
+    const TICK_REMAPS_DEVICES: bool = false;
+
     fn ram(&mut self) -> &mut Ram {
         &mut self.ich.ram
     }

@@ -17,9 +17,12 @@
 //! there keep serving accesses. Firmware relies on this when it sets CR0.CD
 //! around an MTRR update in the middle of running from cache-as-RAM.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+
+use crate::Access;
 
 const PAGE: u64 = 0x1000;
+const LINE: u64 = 64;
 const CR0_CD: u64 = 1 << 30;
 const MTRR_DEF_TYPE: u32 = 0x2ff;
 const MTRR_ENABLE: u64 = 1 << 11;
@@ -33,13 +36,30 @@ pub fn is_range_register(index: u32) -> bool {
     index == MTRR_DEF_TYPE || (0x200..0x214).contains(&index)
 }
 
+struct Page {
+    bytes: Box<[u8; PAGE as usize]>,
+    /// By line, for reads and for writes: PAM can send the two to different
+    /// places.
+    unbacked: Box<[[Unbacked; (PAGE / LINE) as usize]; 2]>,
+}
+
+/// The addresses in a line, one bit each, that decoded to nothing the cache
+/// could write back to. A device can be smaller than a line, so one address
+/// says nothing about the next.
+#[derive(Clone, Copy, Default)]
+struct Unbacked {
+    addresses: u64,
+    /// The [`Pages::decode`](crate::pages::Pages::decode) they are from.
+    decode: u64,
+}
+
 #[derive(Default)]
 pub struct CacheAsRam {
     /// `(base, mask)` of each write-back range lines are filled in; empty
     /// while the cache is disabled.
     ranges: Vec<(u64, u64)>,
     /// The lines filled so far, kept until the cache is invalidated.
-    pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
+    pages: BTreeMap<u64, Page>,
 }
 
 impl CacheAsRam {
@@ -77,6 +97,37 @@ impl CacheAsRam {
         self.pages.contains_key(&(addr & !(PAGE - 1))) || Self::covered(&self.ranges, addr)
     }
 
+    /// Notes that `addr` decoded to nothing the cache could write back to.
+    pub fn set_unbacked(&mut self, addr: u64, access: Access, decode: u64) {
+        if let Some(page) = self.pages.get_mut(&(addr & !(PAGE - 1))) {
+            let line = &mut page.unbacked[usize::from(access.write)][(addr % PAGE / LINE) as usize];
+            if line.decode != decode {
+                *line = Unbacked {
+                    addresses: 0,
+                    decode,
+                };
+            }
+            line.addresses |= 1 << (addr % LINE);
+        }
+    }
+
+    /// `len` bytes at `addr`, if the cache holds them all in one page and
+    /// need not ask the chipset about `addr`.
+    pub fn unbacked(
+        &mut self,
+        addr: u64,
+        len: u64,
+        access: Access,
+        decode: u64,
+    ) -> Option<&mut [u8]> {
+        let page = self.pages.get_mut(&(addr & !(PAGE - 1)))?;
+        let line = page.unbacked[usize::from(access.write)][(addr % PAGE / LINE) as usize];
+        let at = (addr % PAGE) as usize;
+        (line.decode == decode && line.addresses & 1 << (addr % LINE) != 0)
+            .then(|| page.bytes.get_mut(at..at + len as usize))
+            .flatten()
+    }
+
     /// The first and last address of each range, below 4 GiB.
     pub fn spans(&self) -> impl Iterator<Item = (u64, u64)> {
         let low = |value: u64| value & 0xffff_ffff;
@@ -102,11 +153,15 @@ impl CacheAsRam {
         backing: impl FnOnce(u64, &mut [u8]),
     ) -> &mut [u8; PAGE as usize] {
         let base = addr & !(PAGE - 1);
-        self.pages.entry(base).or_insert_with(|| {
-            let mut page = Box::new([0xff; PAGE as usize]);
-            backing(base, &mut page[..]);
-            page
-        })
+        let page = self.pages.entry(base).or_insert_with(|| {
+            let mut bytes = Box::new([0xff; PAGE as usize]);
+            backing(base, &mut bytes[..]);
+            Page {
+                bytes,
+                unbacked: Box::new([[Unbacked::default(); (PAGE / LINE) as usize]; 2]),
+            }
+        });
+        &mut page.bytes
     }
 }
 
