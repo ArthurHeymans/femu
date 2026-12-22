@@ -32,7 +32,9 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fabric::{CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode};
+use crate::fabric::{
+    CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio,
+};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
     FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio, SharedFchMmioView,
@@ -2039,29 +2041,11 @@ impl Chipset for Am4 {
     }
 
     fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
-        let iommu = &self.iommu;
-        let ram = &mut self.ram;
-        let fch_vec = self.ioapic.highest_pending_vector_with(|rte| {
-            iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id)
-        });
-        let nbio_vec = self.nbio_ioapic.highest_pending_vector_with(|rte| {
-            iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id)
-        });
-        match (fch_vec, nbio_vec) {
-            (Some(fch), Some(nbio)) if nbio > fch => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id))
-                .unwrap(),
-            (Some(_), _) => self
-                .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id))
-                .unwrap(),
-            (None, Some(_)) => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id))
-                .unwrap(),
-            (None, None) => self.pic.acknowledge(),
-        }
+        let (iommu, ram) = (&self.iommu, &mut self.ram);
+        acknowledge_fch_or_nbio(&mut self.ioapic, &mut self.nbio_ioapic, |device, rte| {
+            iommu.resolve_ioapic_vector_for(ram, device, rte, apic_id)
+        })
+        .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {

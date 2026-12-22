@@ -592,6 +592,28 @@ fn resolve_ioapic_vector<S: SmnNode>(
 /// device table with it to find the interrupt remapping table.
 pub const FCH_IOAPIC_DEV_ID: u16 = 0x00a0;
 
+/// Source requester ID of the NBIO IOAPIC (`00:00.1`).
+pub(crate) const NBIO_IOAPIC_DEV_ID: u16 = 0x0001;
+
+/// Acknowledges the higher of the vectors pending on the FCH and NBIO IOAPICs.
+/// The FCH wins a tie. `resolve` maps a requester ID and redirection entry to
+/// the vector to deliver.
+///
+/// SP3 and Venice do not use this: they always serve the FCH first.
+pub(crate) fn acknowledge_fch_or_nbio(
+    fch: &mut IoApic,
+    nbio: &mut IoApic,
+    mut resolve: impl FnMut(u16, u64) -> Option<u8>,
+) -> Option<u8> {
+    let fch_vector = fch.highest_pending_vector_with(|rte| resolve(FCH_IOAPIC_DEV_ID, rte));
+    let nbio_vector = nbio.highest_pending_vector_with(|rte| resolve(NBIO_IOAPIC_DEV_ID, rte));
+    if nbio_vector > fch_vector {
+        nbio.acknowledge_with(|rte| resolve(NBIO_IOAPIC_DEV_ID, rte))
+    } else {
+        fch.acknowledge_with(|rte| resolve(FCH_IOAPIC_DEV_ID, rte))
+    }
+}
+
 enum MmioHit {
     Psp(usize, u64),
     SecondaryFch(usize, u64),

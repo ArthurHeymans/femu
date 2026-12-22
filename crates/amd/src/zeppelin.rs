@@ -30,7 +30,7 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
     IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode,
-    SocketCount, SocketTopology,
+    SocketCount, SocketTopology, acknowledge_fch_or_nbio,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -2271,32 +2271,12 @@ impl Chipset for Zeppelin {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let iommu = &self.iommu;
-        let ram = &mut self.ram;
-        let fch_vec = self
-            .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
-        let nbio_vec = self
-            .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
-        match (fch_vec, nbio_vec) {
-            (Some(fch), Some(nbio)) if nbio > fch => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .unwrap(),
-            (Some(_), _) => self
-                .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
-                .unwrap(),
-            (None, Some(_)) => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .unwrap(),
-            (None, None) => self
-                .peer_fabric
-                .acknowledge_interrupt(&mut self.ram)
-                .unwrap_or_else(|| self.pic.acknowledge()),
-        }
+        let (iommu, ram) = (&self.iommu, &mut self.ram);
+        acknowledge_fch_or_nbio(&mut self.ioapic, &mut self.nbio_ioapic, |device, rte| {
+            iommu.resolve_ioapic_vector(ram, device, rte)
+        })
+        .or_else(|| self.peer_fabric.acknowledge_interrupt(ram))
+        .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
