@@ -379,7 +379,7 @@ impl DmaBus {
                 return false;
             }
             let start = pa as usize;
-            out[offset..offset + chunk].copy_from_slice(&ram.as_mut_slice()[start..start + chunk]);
+            ram.load(start, &mut out[offset..offset + chunk]);
         }
         true
     }
@@ -415,7 +415,7 @@ impl DmaBus {
                 return false;
             }
             let start = pa as usize;
-            ram.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
+            ram.store(start, data);
             return true;
         }
         // Multi-page write: translate and validate every page once before copying
@@ -436,9 +436,8 @@ impl DmaBus {
             }
             segments.push((pa as usize, offset, chunk));
         }
-        let bytes = ram.as_mut_slice();
         for (start, offset, chunk) in segments {
-            bytes[start..start + chunk].copy_from_slice(&data[offset..offset + chunk]);
+            ram.store(start, &data[offset..offset + chunk]);
         }
         true
     }

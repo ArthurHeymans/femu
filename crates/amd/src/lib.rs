@@ -9,7 +9,7 @@ use femu_bus::Ram;
 use femu_spi::{AmdSpi100Controller, NorFlash};
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::little_endian::{U32, U64};
-use zerocopy::{FromBytes, Immutable, KnownLayout};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 pub mod am4;
 pub mod am4_topology;
@@ -50,7 +50,7 @@ const ARMOR_ERASE_4K: usize = 4096;
 const ARMOR_ERASE_64K: usize = 65_536;
 
 #[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 struct ArmorSpiTxHeader {
     total_size: U32,
     status: U32,
@@ -118,11 +118,7 @@ pub(crate) fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
     let Ok(start) = usize::try_from(addr) else {
         return;
     };
-    let Some(dst) = ram.as_mut_slice().get_mut(start..) else {
-        return;
-    };
-    let len = dst.len().min(bytes.len());
-    dst[..len].copy_from_slice(&bytes[..len]);
+    ram.store(start, bytes);
 }
 
 /// Executes an AMD ROM Armor `0x51` SPI transaction (`READ=1`, `WRITE=2`,
@@ -144,16 +140,12 @@ pub(crate) fn exec_armor_spi_tx(
     if !rom_armor_active || buf == 0 {
         return (ARMOR_INVALID_PARAM, "bad_armor_buf".into());
     }
-    let slice = ram.as_mut_slice();
-    let Some(req_bytes) = buf_start
-        .checked_add(buf_len)
-        .and_then(|end| slice.get(buf_start..end))
-    else {
+    let in_ram = |start: usize, len| start.checked_add(len).is_some_and(|end| end <= ram.len());
+    if !in_ram(buf_start, buf_len) {
         return (ARMOR_INVALID_PARAM, "bad_armor_buf".into());
-    };
-    let Ok((hdr, _)) = ArmorSpiTxHeader::read_from_prefix(req_bytes) else {
-        return (ARMOR_INVALID_PARAM, "bad_armor_buf".into());
-    };
+    }
+    let mut hdr = ArmorSpiTxHeader::new_zeroed();
+    ram.load(buf_start, hdr.as_mut_bytes());
     if u64::from(hdr.total_size.get()) < min_bytes {
         return (ARMOR_INVALID_PARAM, "bad_armor_buf".into());
     }
@@ -166,11 +158,9 @@ pub(crate) fn exec_armor_spi_tx(
     let flash_ok = off_usize
         .checked_add(len)
         .is_some_and(|end| end <= flash.len());
-    let ram_range = (ptr != 0)
-        .then(|| usize::try_from(ptr).ok())
-        .flatten()
-        .and_then(|start| start.checked_add(len).map(|end| start..end))
-        .filter(|range| range.end <= slice.len());
+    let ram_start = usize::try_from(ptr)
+        .ok()
+        .filter(|&start| start != 0 && in_ram(start, len));
 
     if matches!(tx, ARMOR_TX_WRITE | ARMOR_TX_ERASE)
         && let Some(region) = spi.check_protected_range(off_usize, len)
@@ -181,13 +171,17 @@ pub(crate) fn exec_armor_spi_tx(
         );
     }
 
-    match (tx, ram_range) {
-        (ARMOR_TX_READ, Some(range)) if flash_ok => {
-            flash.read_raw(off, &mut slice[range]);
+    match (tx, ram_start) {
+        (ARMOR_TX_READ, Some(start)) if flash_ok => {
+            let mut data = vec![0; len];
+            flash.read_raw(off, &mut data);
+            ram.store(start, &data);
             (0, format!("op=READ off={off:#x} len={len:#x} ptr={ptr:#x}"))
         }
-        (ARMOR_TX_WRITE, Some(range)) if flash_ok => {
-            flash.program_raw(off, &slice[range]);
+        (ARMOR_TX_WRITE, Some(start)) if flash_ok => {
+            let mut data = vec![0; len];
+            ram.load(start, &mut data);
+            flash.program_raw(off, &data);
             (
                 0,
                 format!("op=WRITE off={off:#x} len={len:#x} ptr={ptr:#x}"),

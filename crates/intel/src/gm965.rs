@@ -386,10 +386,7 @@ impl Chipset for Gm965Ich8 {
     }
     fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize {
         if let Some(offset) = self.ram_offset(addr, access) {
-            let source = &self.ich.ram.bytes().expect("RAM has bytes")[offset as usize..];
-            let len = source.len().min(buf.len());
-            buf[..len].copy_from_slice(&source[..len]);
-            return len;
+            return self.ich.ram.load(offset as usize, buf);
         }
         if let Some(offset) = self.ich.flash_offset(addr) {
             return self.ich.flash.peek_bios(offset, buf);

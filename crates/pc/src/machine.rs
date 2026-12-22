@@ -594,9 +594,7 @@ impl<C: Chipset> System<C> {
             smm: self.smm,
         };
         if let Some(offset) = self.known_ram(addr, buf.len() as u64, access) {
-            let start = offset as usize;
-            let ram = self.chipset.ram().bytes().expect("RAM has bytes");
-            buf.copy_from_slice(&ram[start..start + buf.len()]);
+            self.chipset.ram().load(offset as usize, buf);
             return true;
         }
         let revision = self.chipset.rom_revision();

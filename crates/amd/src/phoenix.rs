@@ -2682,11 +2682,10 @@ impl Phoenix {
     /// immediately afterwards, including for the unrelated GPIO table.
     fn transfer_power_table(&mut self, address: u64) {
         let mut smn = self.host_bridge.smn.borrow_mut();
-        let ram = self.ram.as_mut_slice();
-        let table = usize::try_from(address)
-            .ok()
-            .and_then(|start| ram.get(start..))
-            .and_then(|bytes| bytes.get(..0x208));
+        let table = usize::try_from(address).ok().and_then(|start| {
+            let mut table = [0; 0x208];
+            (self.ram.load(start, &mut table) == table.len()).then_some(table)
+        });
         let Some(table) = table.filter(|_| address != 0) else {
             smn.smu_resp = 0xff;
             smn.push_trace(format!("SMU PPTable invalid DRAM address {address:#x}"));
@@ -2722,8 +2721,10 @@ impl Phoenix {
         let Some(pairs) = usize::try_from(address)
             .ok()
             .filter(|&start| start != 0)
-            .and_then(|start| self.ram.as_mut_slice().get(start..))
-            .and_then(|tail| tail.get(..32 * 8))
+            .and_then(|start| {
+                let mut pairs = [0; 32 * 8];
+                (self.ram.load(start, &mut pairs) == pairs.len()).then_some(pairs)
+            })
         else {
             smn.smu_resp = 0xff;
             self.handoff_gaps
@@ -3616,13 +3617,8 @@ impl Chipset for Phoenix {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if let Some(bytes) = self.ram.bytes()
-            && (addr as usize) < bytes.len()
-        {
-            let slice = &bytes[addr as usize..];
-            let len = slice.len().min(buf.len());
-            buf[..len].copy_from_slice(&slice[..len]);
-            return len;
+        if addr < self.ram.len() as u64 {
+            return self.ram.load(addr as usize, buf);
         }
         if let Some(off) = self.flash_offset(addr) {
             return self
