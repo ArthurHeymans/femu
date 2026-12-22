@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// A device on the bus. Every method is one SMBus protocol; a device
 /// implements the ones it supports and does not acknowledge the rest.
@@ -59,6 +61,81 @@ impl Bus {
     /// The device that acknowledges `address`.
     pub fn slave(&mut self, address: u8) -> Option<&mut (dyn Slave + 'static)> {
         self.0.get_mut(&address).map(Box::as_mut)
+    }
+}
+
+/// The page that every EE1004 on a segment has selected.
+type SpdPage = Rc<Cell<usize>>;
+
+/// The 512-byte EEPROM on a DDR4 module (JEDEC EE1004-v): two 256-byte pages,
+/// of which commands address the selected one. The contents are write
+/// protected, as on a module that left the factory.
+pub struct Ee1004 {
+    pages: Vec<Eeprom>,
+    page: SpdPage,
+}
+
+impl Ee1004 {
+    /// Puts modules on `bus`, with the page select commands they share.
+    /// Without modules nothing answers those either.
+    pub fn attach_all(bus: &mut Bus, modules: impl IntoIterator<Item = (u8, Vec<u8>)>) {
+        let page = SpdPage::default();
+        for (address, data) in modules {
+            let pages = data.chunks(256).map(|page| Eeprom::new(page.to_vec()));
+            let module = Self {
+                pages: pages.collect(),
+                page: page.clone(),
+            };
+            bus.attach(address, module);
+            for select in 0..2 {
+                let page = page.clone();
+                bus.attach(0x36 + select, PageSelect { select, page });
+            }
+        }
+    }
+
+    fn selected(&mut self) -> Option<&mut Eeprom> {
+        self.pages.get_mut(self.page.get())
+    }
+}
+
+impl Slave for Ee1004 {
+    fn receive_byte(&mut self) -> Option<u8> {
+        self.selected()?.receive_byte()
+    }
+
+    fn read_byte_data(&mut self, command: u8) -> Option<u8> {
+        self.selected()?.read_byte_data(command)
+    }
+
+    /// The second byte wraps within the page.
+    fn read_word_data(&mut self, command: u8) -> Option<u16> {
+        let page = self.selected()?;
+        let low = page.read_byte_data(command)?;
+        Some(u16::from_le_bytes([low, page.receive_byte()?]))
+    }
+}
+
+/// The set page address commands: SPA0 at 36h and SPA1 at 37h.
+struct PageSelect {
+    select: u8,
+    page: SpdPage,
+}
+
+impl Slave for PageSelect {
+    /// Masters send one or two bytes, which mean nothing.
+    fn send_byte(&mut self, _value: u8) -> bool {
+        self.page.set(self.select.into());
+        true
+    }
+
+    fn write_byte_data(&mut self, _command: u8, value: u8) -> bool {
+        self.send_byte(value)
+    }
+
+    /// Read page address: at 36h, modules acknowledge while on page 0.
+    fn receive_byte(&mut self) -> Option<u8> {
+        (self.select == 0 && self.page.get() == 0).then_some(0)
     }
 }
 
@@ -167,5 +244,31 @@ mod tests {
         bus.attach(0x50, Eeprom::new(data));
         assert_eq!(bus.slave(0x50).unwrap().read_byte_data(0), Some(0x55));
         assert!(bus.slave(0x51).is_none());
+    }
+
+    #[test]
+    fn ee1004_modules_share_the_selected_page() {
+        // Byte n of page p holds n ^ p.
+        let contents: Vec<u8> = (0..=255).chain((0..=255).map(|n| n ^ 1)).collect();
+        let mut bus = Bus::default();
+        Ee1004::attach_all(&mut bus, [(0x50, contents.clone()), (0x51, contents)]);
+        let read = |bus: &mut Bus| {
+            [0x50, 0x51].map(|address| bus.slave(address).unwrap().read_byte_data(0x10))
+        };
+        assert_eq!(read(&mut bus), [Some(0x10); 2]);
+        assert_eq!(bus.slave(0x36).unwrap().receive_byte(), Some(0));
+
+        assert!(bus.slave(0x37).unwrap().write_byte_data(0, 0));
+        assert_eq!(read(&mut bus), [Some(0x11); 2]);
+        // Only 36h reports the page.
+        assert_eq!(bus.slave(0x36).unwrap().receive_byte(), None);
+        assert_eq!(bus.slave(0x37).unwrap().receive_byte(), None);
+
+        // A word at the end of the page wraps to its start, and the address
+        // pointer follows.
+        let module = bus.slave(0x50).unwrap();
+        assert_eq!(module.read_word_data(0xff), Some(0x01fe));
+        assert_eq!(module.receive_byte(), Some(0x00));
+        assert!(!module.write_byte_data(0, 0xaa));
     }
 }
