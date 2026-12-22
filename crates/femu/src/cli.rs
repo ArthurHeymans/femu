@@ -1122,14 +1122,14 @@ fn parse_hostfwd(raw: &str) -> Result<HostForward, String> {
         addr.parse()
             .map_err(|_| format!("{usage}: bad address {addr:?}"))?
     };
-    let host_port: u16 = port
-        .parse()
-        .map_err(|_| format!("{usage}: bad host port {port:?}"))?;
-    let guest_port: u16 = guest_port
-        .parse()
-        .ok()
-        .filter(|p| *p != 0)
-        .ok_or_else(|| format!("{usage}: bad guest port {guest_port:?}"))?;
+    let parse_port = |what: &str, raw: &str| {
+        raw.parse()
+            .ok()
+            .filter(|p: &u16| *p != 0)
+            .ok_or_else(|| format!("{usage}: bad {what} port {raw:?}"))
+    };
+    let host_port = parse_port("host", port)?;
+    let guest_port = parse_port("guest", guest_port)?;
     Ok(HostForward {
         bind: SocketAddr::new(addr, host_port),
         guest_port,
@@ -1472,6 +1472,7 @@ mod tests {
             "tcp::8443-443",
             "tcp::x-:443",
             "tcp::1-:0",
+            "tcp::0-:1",
             "tcp:nope:1-:2",
             "udp::1-:2",
         ] {
