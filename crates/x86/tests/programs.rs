@@ -1071,7 +1071,7 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
 }
 
 #[test]
-fn compat_mode_sysret_uses_16byte_idt_gate() {
+fn compat_mode_sysret_and_int_through_16byte_idt_gates() {
     use femu_x86::{Segment, Table};
 
     let mut env = Flat {
@@ -1163,6 +1163,18 @@ fn compat_mode_sysret_uses_16byte_idt_gate() {
     // IRETQ returns cleanly back to compat-mode ring 3.
     step(&mut cpu, &mut env).unwrap();
     assert_eq!((cpu.ip, cpu.cpl()), (0x1_1002, 3));
+
+    // Ring 3 may not call a DPL 0 gate: #GP names the IDT entry, and the
+    // processor stays in ring 3. An external interrupt ignores the gate's DPL.
+    put_u64(&mut env.ram, 0x6000 + 0x80 * 16, gate_lo & !(3 << 45));
+    cpu.ip = 0x1_1000;
+    assert_eq!(
+        cpu.step(&mut env),
+        Err(Trap::Fault(Fault::GeneralProtection(0x80 << 3 | 2)))
+    );
+    assert_eq!((cpu.ip, cpu.cpl()), (0x1_1000, 3));
+    cpu.interrupt(&mut env, 0x80).unwrap();
+    assert_eq!((cpu.ip, cpu.cpl()), (0x1_2000, 0));
 }
 
 #[test]
