@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod channel;
 pub mod frame;
 pub mod mac;
 pub mod model;
@@ -15,6 +16,7 @@ pub mod user;
 pub mod violation;
 pub mod wire;
 
+pub use channel::Connector;
 pub use mac::IntelGbE;
 pub use model::{
     IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind, PhyGen, UlpBoot,
