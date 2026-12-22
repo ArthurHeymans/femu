@@ -1290,3 +1290,57 @@ fn intel_em64t_smm_uses_sdm_save_map_and_preserves_high_bases() {
     assert_eq!(cpu.cr3, 0x0000_0001_040b_1801);
     assert_eq!(cpu.ip, 0xffff_ffff_a680_1934);
 }
+
+/// An SMI handler that sets the I/O instruction restart field runs the last
+/// iteration again, at its full 64-bit address.
+#[test]
+fn em64t_io_restart_repeats_the_last_iteration() {
+    const RIP: u64 = 0xffff_ffff_8000_1000;
+    const DATA: u64 = 0xffff_ffff_8000_2000;
+    let mut env = Flat {
+        ram: vec![0; 0x10_0000],
+        port_writes: Vec::new(),
+    };
+    let handler = assemble(16, 0x8000, |a| {
+        a.mov(word_ptr(0xff00).cs(), 0xffu32)?; // I/O instruction restart
+        a.rsm()
+    });
+    env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
+    let code = assemble(64, RIP, |a| a.rep().outsb());
+    env.ram[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    env.ram[0x2000..0x2003].copy_from_slice(b"abc");
+    // PML4[511] and PDPT[510]: a 1 GiB page from RIP's high half to address 0.
+    env.ram[0x1_0ff8..0x1_1000].copy_from_slice(&0x1_1003u64.to_le_bytes());
+    env.ram[0x1_1ff0..0x1_1ff8].copy_from_slice(&0x83u64.to_le_bytes());
+
+    let mut cpu = Cpu::reset(0);
+    cpu.smm_format = femu_x86::SmmFormat::IntelEm64t101;
+    cpu.cr3 = 0x1_0000;
+    cpu.cr4 = 1 << 5; // PAE
+    cpu.efer = 0x500; // LME | LMA
+    cpu.cr0 = 0x8000_0011; // PG | PE
+    cpu.seg[seg::CS].base = 0;
+    cpu.seg[seg::CS].long = true;
+    cpu.seg[seg::CS].big = false;
+    cpu.gpr[gpr::CX] = 3;
+    cpu.gpr[gpr::SI] = DATA;
+    cpu.ip = RIP;
+
+    cpu.step(&mut env).unwrap();
+    let after = cpu.clone();
+    cpu.enter_smm(&mut env);
+    cpu.step(&mut env).unwrap();
+    cpu.step(&mut env).unwrap();
+    assert_eq!(
+        (cpu.ip, cpu.gpr[gpr::CX], cpu.gpr[gpr::SI]),
+        (RIP, 1, DATA + 2)
+    );
+    cpu.step(&mut env).unwrap();
+    assert_eq!((cpu.ip, cpu.gpr), (after.ip, after.gpr));
+    let written: Vec<u8> = env
+        .port_writes
+        .iter()
+        .map(|&(_, value)| value as u8)
+        .collect();
+    assert_eq!(written, b"abcc");
+}

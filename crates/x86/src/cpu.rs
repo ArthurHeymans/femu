@@ -1,7 +1,7 @@
 use std::fmt;
 
 use femu_bus::Width;
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter};
+use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFormatter};
 
 use crate::alu::{DF, IF};
 use crate::isa::{FeatureSet, XsaveLayout};
@@ -268,12 +268,11 @@ pub struct Cpu {
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
     pub interrupt_shadow: bool,
-    /// Pre-instruction state of the last retired I/O instruction, for the SMM
-    /// I/O instruction restart save-state fields (`SMBASE + FF04h..FF10h`).
+    /// The last instruction, if it was an I/O instruction, for an SMI handler
+    /// to restart.
     pub(crate) last_io: Option<IoState>,
-    /// Non-guest-visible upper 32 bits of 64-bit bases/CR3 saved across an
-    /// Intel-format SMI/RSM so reserved guest SMM save-area memory stays untouched.
-    pub(crate) smm_upper: Option<SmmUpper>,
+    /// Set between an SMI and RSM.
+    pub(crate) smm_hidden: Option<SmmHidden>,
     /// Microarchitectural TLB caching translated 4 KiB pages until explicitly
     /// invalidated by CR0/CR3/CR4/EFER writes, INVLPG/INVPCID, or SMM entry/exit.
     pub(crate) tlb: Tlb,
@@ -347,22 +346,27 @@ impl Tlb {
     }
 }
 
+/// State an Intel SMI saves inside the processor, because the state save area
+/// has no slot for it or only one for its low half. The reserved parts of the
+/// save area stay untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SmmUpper {
+pub(crate) struct SmmHidden {
     pub seg: [Segment; 6],
     pub gdtr: Table,
     pub idtr: Table,
-    pub cr3_hi: u32,
     pub ldtr: Segment,
     pub tr: Segment,
+    pub cr3: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The registers before an I/O instruction, or before the last iteration of a
+/// repeated one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct IoState {
-    pub ip: u64,
-    pub edi: u64,
-    pub ecx: u64,
-    pub esi: u64,
+    pub rip: u64,
+    pub rdi: u64,
+    pub rcx: u64,
+    pub rsi: u64,
 }
 
 /// Direct-mapped decoded instruction cache. Verifies fetched bytes on every
@@ -453,7 +457,7 @@ impl Cpu {
             halted: false,
             interrupt_shadow: false,
             last_io: None,
-            smm_upper: None,
+            smm_hidden: None,
             tlb: Tlb::default(),
         };
         cpu.gpr[gpr::DX] = u64::from(signature);
@@ -969,6 +973,16 @@ impl Cpu {
         self.step_instr(env, instr)
     }
 
+    /// What an SMI handler needs to restart the I/O instruction at `rip`.
+    pub(crate) fn io_state(&self, rip: u64) -> IoState {
+        IoState {
+            rip,
+            rdi: self.gpr[gpr::DI],
+            rcx: self.gpr[gpr::CX],
+            rsi: self.gpr[gpr::SI],
+        }
+    }
+
     fn step_instr(&mut self, env: &mut impl Env, instr: Instruction) -> Result<Outcome, Trap> {
         let before = self.clone();
         self.interrupt_shadow = false;
@@ -981,24 +995,8 @@ impl Cpu {
         match self.execute(env, &instr) {
             Ok(()) if self.halted => Ok(Outcome::Halted),
             Ok(()) => {
-                use iced_x86::Mnemonic;
-                if matches!(
-                    instr.mnemonic(),
-                    Mnemonic::In
-                        | Mnemonic::Out
-                        | Mnemonic::Insb
-                        | Mnemonic::Insw
-                        | Mnemonic::Insd
-                        | Mnemonic::Outsb
-                        | Mnemonic::Outsw
-                        | Mnemonic::Outsd
-                ) {
-                    self.last_io = Some(IoState {
-                        ip: before.ip,
-                        edi: before.gpr[gpr::DI],
-                        ecx: before.gpr[gpr::CX],
-                        esi: before.gpr[gpr::SI],
-                    });
+                if matches!(instr.mnemonic(), Mnemonic::In | Mnemonic::Out) {
+                    self.last_io = Some(before.io_state(before.ip));
                 }
                 Ok(Outcome::Retired)
             }
