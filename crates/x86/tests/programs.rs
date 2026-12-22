@@ -250,6 +250,32 @@ fn x87_compares_set_the_status_word_and_pop() {
     assert_eq!(cpu.fpu_sw >> 11 & 7, 0, "every operand was popped");
 }
 
+/// PUNPCKxx and PSHUFB share mnemonics between their MMX and XMM forms. The
+/// MMX form works on 8 bytes and leaves the XMM register of that number alone.
+#[test]
+fn mmx_unpack_and_shuffle_leave_xmm_registers_alone() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.punpcklbw(mm0, mm1)?;
+        a.punpckhwd(mm2, mm1)?;
+        a.pshufb(mm3, mm4)?;
+        a.hlt()?;
+        Ok(())
+    });
+    let xmm = std::array::from_fn(|i| 0xaaaa_0000 + i as u128);
+    cpu.xmm = xmm;
+    cpu.mm[0] = 0x0706_0504_0302_0100;
+    cpu.mm[1] = 0x1716_1514_1312_1110;
+    cpu.mm[2] = 0x0706_0504_0302_0100;
+    cpu.mm[3] = 0x0706_0504_0302_0100;
+    // Reverses the bytes. Bit 3 of an index is ignored; bit 7 stores zero.
+    cpu.mm[4] = 0x8101_0203_0405_060f;
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(cpu.mm[0], 0x1303_1202_1101_1000);
+    assert_eq!(cpu.mm[2], 0x1716_0706_1514_0504);
+    assert_eq!(cpu.mm[3], 0x0001_0203_0405_0607);
+    assert_eq!(cpu.xmm, xmm);
+}
+
 /// CMPXCHG8B, which 32-bit code uses for 64-bit atomics.
 #[test]
 fn compare_and_exchange_eight_bytes() {
