@@ -4,7 +4,7 @@
 //!
 //! The stack runs on the machine's clock, not the host's, so its retransmission timers keep
 //! pace with a guest that runs much slower than real time. Host sockets are polled, at most once
-//! every [`HOST_IO_EVERY`] polls of the wire, to keep the cost of system calls out of the
+//! every `HOST_IO_EVERY` polls of the wire, to keep the cost of system calls out of the
 //! emulation loop.
 
 use std::collections::VecDeque;
@@ -17,7 +17,9 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use zerocopy::FromBytes;
 
+use crate::frame::{ETH_TYPE_IPV4, EthHdr, MIN_FRAME, udp_dst_port};
 use crate::pxe::{PxeConfig, PxeWire};
 use crate::wire::WireBackend;
 
@@ -27,8 +29,6 @@ const HOST_IO_EVERY: u32 = 32;
 const MAX_CONNECTIONS: usize = 64;
 /// Bytes of buffer per direction of a forwarded connection.
 const BUFFER: usize = 32 * 1024;
-/// The shortest Ethernet frame, without the FCS.
-const MIN_FRAME: usize = 60;
 /// Ethernet frame size the stack uses, without the FCS.
 const MTU: usize = 1514;
 
@@ -282,44 +282,12 @@ fn now(clock: &Clock) -> Instant {
     Instant::from_micros((clock.now() / 1000) as i64)
 }
 
-/// Whether `FEMU_USERNET_TRACE` asks for a line per frame the stack and the guest exchange.
-fn trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FEMU_USERNET_TRACE").is_some())
-}
-
-/// One line about a frame, for the trace.
-fn summary(f: &[u8]) -> String {
-    if f.len() >= 54 && f[12..14] == [8, 0] && f[23] == 6 {
-        return format!(
-            "tcp {}:{} > {}:{} flags {:#04x} len {}",
-            Ipv4Addr::new(f[26], f[27], f[28], f[29]),
-            u16::from_be_bytes([f[34], f[35]]),
-            Ipv4Addr::new(f[30], f[31], f[32], f[33]),
-            u16::from_be_bytes([f[36], f[37]]),
-            f[47],
-            f.len()
-        );
-    }
-    format!(
-        "ethertype {:02x}{:02x} len {}",
-        f.get(12).copied().unwrap_or(0),
-        f.get(13).copied().unwrap_or(0),
-        f.len()
-    )
-}
-
-/// True for a frame that belongs to the DHCP or TFTP server of [`PxeWire`]: IPv4 UDP to
-/// port 67 or 69.
+/// Whether a frame is for the DHCP or TFTP server of [`PxeWire`].
 fn is_dhcp(frame: &[u8]) -> bool {
-    if frame.len() < 14 + 20 + 8 || frame[12..14] != [0x08, 0x00] || frame[23] != 17 {
-        return false;
-    }
-    let ihl = usize::from(frame[14] & 0xf) * 4;
-    let Some(udp) = frame.get(14 + ihl..14 + ihl + 4) else {
-        return false;
-    };
-    matches!(u16::from_be_bytes([udp[2], udp[3]]), 67 | 69)
+    EthHdr::ref_from_prefix(frame).is_ok_and(|(eth, packet)| {
+        eth.ethertype.get() == ETH_TYPE_IPV4
+            && matches!(udp_dst_port(ETH_TYPE_IPV4, packet), Some(67 | 69))
+    })
 }
 
 impl WireBackend for UserWire {
@@ -328,9 +296,6 @@ impl WireBackend for UserWire {
     }
 
     fn on_tx(&mut self, frame: &[u8]) {
-        if trace() {
-            eprintln!("usernet: guest sent {}", summary(frame));
-        }
         if is_dhcp(frame) {
             self.dhcp.on_tx(frame);
         } else {
@@ -351,11 +316,6 @@ impl WireBackend for UserWire {
         // A wire pads short frames, and the MAC of the guest drops runts.
         if let Some(f) = frame.as_mut() {
             f.resize(f.len().max(MIN_FRAME), 0);
-        }
-        if let Some(f) = &frame
-            && trace()
-        {
-            eprintln!("usernet: guest gets {}", summary(f));
         }
         frame
     }
