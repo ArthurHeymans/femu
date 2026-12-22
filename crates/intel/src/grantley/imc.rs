@@ -186,27 +186,34 @@ mod tests {
     use femu_bus::Width;
     use femu_smbus::Ee1004;
 
+    /// A dual-rank 16 GiB module.
+    const SPD: &[u8] = include_bytes!("../../../smbus/testdata/hma42gr7mfr4n-tf.spd");
+
+    #[test]
+    fn capacity_counts_data_dies_and_ranks() {
+        assert_eq!(ddr4_capacity(SPD), Some(16 << 30));
+    }
+
     #[test]
     fn only_smm_unlocks_writes_which_select_the_spd_page() {
         const COMMAND: u64 = 0x184;
         const CONTROL: u64 = 0x188;
         let mut imc = Imc::default();
         imc.reset();
-        let module = [[0x11; 256], [0x22; 256]].concat();
-        Ee1004::attach_all(&mut imc.smbus[0].bus, [(0x50, module)]);
+        Ee1004::attach_all(&mut imc.smbus[0].bus, [(0x50, SPD.to_vec())]);
         let transaction = |imc: &mut Imc, control, command| {
             imc.write(CONTROL, Width::B4, control);
             imc.write(COMMAND, Width::B4, command);
             imc.read(0x180, Width::B4)
         };
-        let read_byte = |imc: &mut Imc| transaction(imc, 0xa800_0000, 0x8000_0000);
+        let read_byte = |imc: &mut Imc| transaction(imc, 0xa800_0000, 0x8040_0000);
         let select_page_1 = |imc: &mut Imc| transaction(imc, 0x6800_0000, 0x8f00_0000);
 
         assert_eq!(imc.read(CONTROL, Width::B4), 0xac00_0000);
         assert_eq!(select_page_1(&mut imc), 0x2000_0000);
-        assert_eq!(read_byte(&mut imc), 0x8000_0011);
+        assert_eq!(read_byte(&mut imc), 0x8000_000b);
         imc.set_in_smm(true);
         assert_eq!(select_page_1(&mut imc), 0x4000_0000);
-        assert_eq!(read_byte(&mut imc), 0x8000_0022);
+        assert_eq!(read_byte(&mut imc), 0x8000_0080);
     }
 }
