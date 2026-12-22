@@ -171,6 +171,7 @@ impl<C: Chipset> Machine<C> {
                 (model.cpuid)(leaf, subleaf, boot)
             });
         let cpus = vec![reset_state.clone(); model.cores];
+        let decode_cache = DecodeCache::new(reset_state.features);
         Self {
             cpus,
             // Only the boot processor runs from the reset vector.
@@ -178,7 +179,7 @@ impl<C: Chipset> Machine<C> {
             smi: vec![false; model.cores],
             reset_state,
             reset_cs_base: 0xffff_0000,
-            decode_cache: DecodeCache::new(),
+            decode_cache,
             system: System {
                 chipset,
                 cores: topologies

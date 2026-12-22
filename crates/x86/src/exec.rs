@@ -493,8 +493,6 @@ impl Cpu {
     }
 
     pub(crate) fn execute(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
-        use Mnemonic as M;
-
         if instr.is_invalid() || instr.encoding() == EncodingKind::VEX && !self.vex_enabled(instr) {
             return Err(Fault::InvalidOpcode.into());
         }
@@ -527,6 +525,13 @@ impl Cpu {
         if let Some((op, width)) = string_op(instr) {
             return self.string(env, instr, op, width);
         }
+        self.perform(env, instr)
+    }
+
+    /// Runs an instruction already known to be legal and not a string one.
+    pub(crate) fn perform(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+        use Mnemonic as M;
+
         if instr.is_jcc_short_or_near() {
             if self.condition(instr.condition_code()) {
                 self.jump(instr.near_branch_target(), self.operand_width(instr));

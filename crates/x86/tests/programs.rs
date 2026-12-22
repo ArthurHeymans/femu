@@ -2,7 +2,7 @@
 //! operand decoding, the stack, string instructions, mode switches,
 //! interrupts and faults.
 
-use femu_x86::{CF, Cpu, Env, Fault, IF, Outcome, Trap, Width, ZF, gpr, seg};
+use femu_x86::{CF, Cpu, DecodeCache, Env, Fault, IF, Outcome, Trap, Width, ZF, gpr, seg};
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
@@ -10,6 +10,7 @@ use iced_x86::code_asm::*;
 const CODE_SEGMENT: u16 = 0x1000;
 const CODE_BASE: usize = 0x1_0000;
 
+#[derive(Clone)]
 struct Flat {
     ram: Vec<u8>,
     port_writes: Vec<(u16, u64)>,
@@ -79,13 +80,37 @@ fn machine(program: Assemble) -> (Cpu, Flat) {
     (cpu, env)
 }
 
-/// Runs until HLT and returns the number of steps taken.
+/// One step, which must be the same from a decode cache.
+#[track_caller]
+fn step(cpu: &mut Cpu, env: &mut (impl Env + Clone)) -> Result<Outcome, Trap> {
+    let (mut cached, mut cached_env) = (cpu.clone(), env.clone());
+    let mut cache = DecodeCache::new(cpu.features);
+    let outcome = cpu.step(env);
+    assert_eq!(cached.step_cached(&mut cached_env, &mut cache), outcome);
+    assert_eq!(cached, *cpu);
+    outcome
+}
+
+/// Runs until HLT and returns the number of steps taken. A second processor
+/// runs the same program from a decode cache and must agree at every step.
 #[track_caller]
 fn run_to_halt(cpu: &mut Cpu, env: &mut Flat) -> usize {
+    let (mut cached, mut cached_env) = (cpu.clone(), env.clone());
+    let mut cache = DecodeCache::new(cpu.features);
     for steps in 1..100_000 {
-        match cpu.step(env) {
+        let outcome = cpu.step(env);
+        assert_eq!(
+            cached.step_cached(&mut cached_env, &mut cache),
+            outcome,
+            "cached step {steps}"
+        );
+        assert_eq!(cached, *cpu, "cached step {steps}");
+        match outcome {
             Ok(Outcome::Retired) => {}
-            Ok(Outcome::Halted) => return steps,
+            Ok(Outcome::Halted) => {
+                assert!(cached_env.ram == env.ram, "cached memory differs");
+                return steps;
+            }
             Err(trap) => panic!("{trap:?} at {:04x}:{:x}", cpu.seg[seg::CS].selector, cpu.ip),
         }
     }
@@ -235,7 +260,10 @@ fn system_management_mode_round_trip() {
 
     // Outside system management mode RSM is not an instruction.
     let (mut cpu, mut env) = machine(|a| a.rsm());
-    assert_eq!(cpu.step(&mut env), Err(Trap::Fault(Fault::InvalidOpcode)));
+    assert_eq!(
+        step(&mut cpu, &mut env),
+        Err(Trap::Fault(Fault::InvalidOpcode))
+    );
 }
 
 #[test]
@@ -310,10 +338,10 @@ fn repeated_string_instructions() {
     // A long repeat is restartable: one step does part of it and leaves the
     // instruction pointer on it, with the registers describing the rest.
     for _ in 0..3 {
-        cpu.step(&mut env).unwrap();
+        step(&mut cpu, &mut env).unwrap();
     }
     let copy = cpu.ip;
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(cpu.ip, copy);
     let left = reg32(&cpu, gpr::CX);
     assert!((1..5000).contains(&left), "{left} iterations left");
@@ -439,10 +467,13 @@ fn a_fault_leaves_the_instruction_unexecuted() {
     env.ram[..2].copy_from_slice(&handler.to_le_bytes());
     env.ram[2..4].copy_from_slice(&CODE_SEGMENT.to_le_bytes());
     for _ in 0..3 {
-        cpu.step(&mut env).unwrap();
+        step(&mut cpu, &mut env).unwrap();
     }
     let before = cpu.clone();
-    assert_eq!(cpu.step(&mut env), Err(Trap::Fault(Fault::DivideError)));
+    assert_eq!(
+        step(&mut cpu, &mut env),
+        Err(Trap::Fault(Fault::DivideError))
+    );
     assert_eq!(cpu, before);
 
     // Delivered, the fault returns to the DIV itself.
@@ -458,20 +489,22 @@ fn a_fault_leaves_the_instruction_unexecuted() {
         a.wrmsr()?;
         Ok(())
     });
-    cpu.step(&mut env).unwrap();
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(
         (reg32(&cpu, gpr::DX), reg32(&cpu, gpr::AX)),
         (0x1122_3344, 0x5566_7788)
     );
     assert_eq!(
-        cpu.step(&mut env),
+        step(&mut cpu, &mut env),
         Err(Trap::Fault(Fault::GeneralProtection(0)))
     );
 
     let (mut cpu, mut env) = machine(|a| a.fsin());
     let before = cpu.clone();
-    assert!(matches!(cpu.step(&mut env), Err(Trap::Unimplemented(what)) if what.contains("fsin")));
+    assert!(
+        matches!(step(&mut cpu, &mut env), Err(Trap::Unimplemented(what)) if what.contains("fsin"))
+    );
     assert_eq!(cpu, before);
 }
 
@@ -511,14 +544,14 @@ fn i386_int80_uses_the_tss_stack_and_iret_restores_user_esp() {
     let handler = assemble(32, 0x7000, |a| a.iretd());
     env.ram[0x7000..0x7000 + handler.len()].copy_from_slice(&handler);
     for _ in 0..9 {
-        cpu.step(&mut env).unwrap();
+        step(&mut cpu, &mut env).unwrap();
     }
     assert_eq!(
         (cpu.ip, cpu.cpl(), cpu.gpr[gpr::SP]),
         (0x7000, 0, 0x9000 - 20)
     );
     assert_eq!(env.mem_read(0x9000 - 8, Width::B4), 0x1_8000);
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(
         (cpu.ip, cpu.cpl(), cpu.gpr[gpr::SP]),
         (0x1_1002, 3, 0x1_8000)
@@ -576,7 +609,7 @@ fn pae_32bit_paging_translates_2m_and_4k_pages() {
     cpu.ip = 0x1_0000;
 
     for _ in 0..32 {
-        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+        if matches!(step(&mut cpu, &mut env).unwrap(), Outcome::Halted) {
             break;
         }
     }
@@ -635,7 +668,7 @@ fn sse2_double_precision_and_movlpd_movhpd() {
     cpu.ip = 0x1_0000;
 
     for _ in 0..32 {
-        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+        if matches!(step(&mut cpu, &mut env).unwrap(), Outcome::Halted) {
             break;
         }
     }
@@ -694,7 +727,7 @@ fn tlb_survives_live_pde_split_until_cr3_reload() {
     cpu.ip = 0x4000;
 
     for _ in 0..8 {
-        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+        if matches!(step(&mut cpu, &mut env).unwrap(), Outcome::Halted) {
             break;
         }
     }
@@ -855,12 +888,12 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
     cpu.ip = 0x4000;
 
     // SWAPGS exchanges GS.base and KERNEL_GS_BASE.
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(cpu.seg[seg::GS].base, 0xaaaa_bbbb);
     assert_eq!(cpu.kernel_gs_base, 0x1111_2222);
 
     // SYSRETQ transitions to ring 3 at RCX (0x4010) with CS=0x2b, SS=0x23.
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(cpu.cpl(), 3);
     assert_eq!(cpu.ip, 0x4010);
     assert_eq!(cpu.seg[seg::CS].selector, 0x2b);
@@ -868,7 +901,7 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
 
     // Accessing unmapped 0x20_0000 in ring 3 raises #PF with error=4 (user read, not present).
     assert_eq!(
-        cpu.step(&mut env),
+        step(&mut cpu, &mut env),
         Err(Trap::Fault(Fault::PageFault {
             addr: 0x20_0000,
             error: 4,
@@ -877,7 +910,7 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
 
     // SYSCALL returns to ring 0 at LSTAR (0x4030) and masks IF via FMASK.
     cpu.ip = 0x4020;
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(cpu.cpl(), 0);
     assert_eq!(cpu.ip, 0x4030);
     assert_eq!(cpu.gpr[gpr::CX], 0x4020 + u64::try_from(sc.len()).unwrap());
@@ -888,11 +921,11 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
     cpu.gpr[gpr::CX] = 0x0001_0000_0000_0000;
     cpu.vendor = CpuVendor::Intel;
     assert_eq!(
-        cpu.step(&mut env),
+        step(&mut cpu, &mut env),
         Err(Trap::Fault(Fault::GeneralProtection(0)))
     );
     cpu.vendor = CpuVendor::Amd;
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(cpu.ip, 0x0001_0000_0000_0000);
 }
 
@@ -975,19 +1008,19 @@ fn compat_mode_sysret_uses_16byte_idt_gate() {
     cpu.ip = 0x1_0000;
 
     // Non-REX.W SYSRET enters 32-bit compatibility mode (CS.L=0, CS.D=1).
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(cpu.cpl(), 3);
     assert_eq!(cpu.seg[seg::CS].selector, 0x1b);
     assert_eq!(cpu.seg[seg::SS].selector, 0x23);
     assert!(cpu.seg[seg::CS].big && !cpu.seg[seg::CS].long);
 
     // INT 0x80 from compat mode must use the 16-byte IA-32e IDT gate.
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!((cpu.ip, cpu.cpl()), (0x1_2000, 0));
     assert!(cpu.long_mode());
 
     // IRETQ returns cleanly back to compat-mode ring 3.
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!((cpu.ip, cpu.cpl()), (0x1_1002, 3));
 }
 
@@ -995,6 +1028,7 @@ fn compat_mode_sysret_uses_16byte_idt_gate() {
 fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
     use std::collections::BTreeMap;
 
+    #[derive(Clone)]
     struct LongEnv {
         ram: Vec<u8>,
         msrs: BTreeMap<u32, u64>,
@@ -1161,7 +1195,7 @@ fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
     cpu.ip = 0x1_0000;
 
     for _ in 0..100 {
-        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+        if matches!(step(&mut cpu, &mut env).unwrap(), Outcome::Halted) {
             break;
         }
     }
@@ -1214,7 +1248,7 @@ fn amd64_smm_preserves_tr_and_ldtr() {
         };
         cpu.ldtr = femu_x86::Segment::default();
 
-        cpu.step(&mut env).unwrap(); // RSM
+        step(&mut cpu, &mut env).unwrap(); // RSM
         assert!(!cpu.smm);
         assert_eq!(cpu.tr, saved_tr);
         assert_eq!(cpu.ldtr, saved_ldtr);
@@ -1244,7 +1278,7 @@ fn intel_smm_preserves_64bit_bases_without_touching_reserved_slots() {
     // Reserved region previously used by invented *_HI slots must stay untouched.
     assert!(env.ram[0x3_fe60..0x3_fe84].iter().all(|&b| b == 0));
 
-    cpu.step(&mut env).unwrap(); // RSM
+    step(&mut cpu, &mut env).unwrap(); // RSM
     assert_eq!(cpu, expected);
 }
 
@@ -1285,7 +1319,7 @@ fn intel_em64t_smm_uses_sdm_save_map_and_preserves_high_bases() {
     // Simulate a 32-bit compatibility update to the low half of GDTR.base; upper 32 bits must survive.
     env.ram[0x3_fe8c..0x3_fe90].copy_from_slice(&0x9ec4_3000u32.to_le_bytes());
 
-    cpu.step(&mut env).unwrap(); // RSM
+    step(&mut cpu, &mut env).unwrap(); // RSM
     assert_eq!(cpu.gdtr.base, 0xffff_fe67_9ec4_3000);
     assert_eq!(cpu.cr3, 0x0000_0001_040b_1801);
     assert_eq!(cpu.ip, 0xffff_ffff_a680_1934);
@@ -1326,16 +1360,16 @@ fn em64t_io_restart_repeats_the_last_iteration() {
     cpu.gpr[gpr::SI] = DATA;
     cpu.ip = RIP;
 
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     let after = cpu.clone();
     cpu.enter_smm(&mut env);
-    cpu.step(&mut env).unwrap();
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!(
         (cpu.ip, cpu.gpr[gpr::CX], cpu.gpr[gpr::SI]),
         (RIP, 1, DATA + 2)
     );
-    cpu.step(&mut env).unwrap();
+    step(&mut cpu, &mut env).unwrap();
     assert_eq!((cpu.ip, cpu.gpr), (after.ip, after.gpr));
     let written: Vec<u8> = env
         .port_writes
