@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
 use crate::bus::{
@@ -28,7 +28,6 @@ pub struct OhciController {
     num_ports: u8,
     clock: Clock,
     dma: DmaBus,
-    irq_line: Option<Line>,
     violations: Vec<Violation>,
 
     control: u32,
@@ -70,7 +69,6 @@ impl OhciController {
             num_ports,
             clock,
             dma: DmaBus::new(DmaConfig::BIT32),
-            irq_line: None,
             violations: Vec::new(),
             control: 0,
             cmd_status: 0,
@@ -85,27 +83,6 @@ impl OhciController {
             last_frame_ns: 0,
             pipes: BTreeMap::new(),
         }
-    }
-
-    /// Connects a PCI INTx interrupt line driven by `HcInterruptEnable.MIE`
-    /// and `HcInterruptStatus & HcInterruptEnable`.
-    pub fn with_irq_line(mut self, line: Line) -> Self {
-        self.irq_line = Some(line);
-        self.update_irq();
-        self
-    }
-
-    pub fn interrupt_pending(&self) -> bool {
-        (self.int_enable & 0x8000_0000) != 0
-            && (self.int_status & self.int_enable & 0x7fff_ffff) != 0
-    }
-
-    pub(crate) fn update_irq(&self) {
-        femu_pci::update_intx_line(
-            self.irq_line.as_ref(),
-            self.interrupt_pending(),
-            self.pci.header.command.get(),
-        );
     }
 
     pub fn amd_fch(num_ports: u8, clock: Clock) -> Self {
@@ -264,7 +241,6 @@ impl OhciController {
         self.done_head = 0;
         self.fm_number = 0;
         self.pipes.clear();
-        self.update_irq();
         let mut bus = self.bus.borrow_mut();
         for i in 0..usize::from(self.num_ports) {
             if let Some(port) = bus.ports.get_mut(self.port_offset + i)
@@ -332,7 +308,6 @@ impl OhciController {
             self.done_head = 0;
             self.int_status |= 1 << 1; // WDH
         }
-        self.update_irq();
     }
 
     fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) {
@@ -606,18 +581,9 @@ impl Device for OhciController {
                     self.cmd_status = val & !1;
                 }
             }
-            0x0c => {
-                self.int_status &= !val;
-                self.update_irq();
-            }
-            0x10 => {
-                self.int_enable |= val;
-                self.update_irq();
-            }
-            0x14 => {
-                self.int_enable &= !val;
-                self.update_irq();
-            }
+            0x0c => self.int_status &= !val,
+            0x10 => self.int_enable |= val,
+            0x14 => self.int_enable &= !val,
             0x18 => self.hcca = val & !0xff,
             0x20 => self.ctrl_head_ed = val & !0xf,
             0x28 => self.bulk_head_ed = val & !0xf,

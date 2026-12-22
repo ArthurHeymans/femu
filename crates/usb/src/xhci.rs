@@ -385,6 +385,7 @@ impl XhciController {
         self
     }
 
+    /// Also run every tick, so a change of `COMMAND.INTX_DISABLE` takes effect.
     pub(crate) fn update_irq(&self) {
         femu_pci::update_intx_line(
             self.irq_line.as_ref(),
@@ -1868,10 +1869,10 @@ mod tests {
         // PCI COMMAND.INTX_DISABLE suppresses the line without clearing IMAN.IP.
         xhci.pci
             .write(0x04, Width::B2, u64::from(femu_pci::CMD_INTX_DISABLE));
-        xhci.update_irq();
+        crate::chipset::tick(&mut xhci);
         assert!(!irq.level());
         xhci.pci.write(0x04, Width::B2, 0);
-        xhci.update_irq();
+        crate::chipset::tick(&mut xhci);
         assert!(irq.level());
 
         // W1C clears IMAN.IP and deasserts INTx.
