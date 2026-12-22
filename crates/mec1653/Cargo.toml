@@ -17,6 +17,7 @@ tock-registers.workspace = true
 [dev-dependencies]
 femu-pc.workspace = true
 femu-x86.workspace = true
+sha2.workspace = true
 zerocopy.workspace = true
 
 [lints]

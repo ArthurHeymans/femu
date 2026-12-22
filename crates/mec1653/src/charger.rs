@@ -64,6 +64,8 @@ pub struct ChargerView {
 }
 
 pub(crate) const CHARGER_ADDR8: u8 = 0x12;
+/// §8.6.6.1: 3.3 A at POR and after the adapter is removed.
+const IIN_HOST_DEFAULT: u16 = 0x4100;
 /// §8.6.4 POR value for the 3-cell strap.
 const MAX_CHARGE_VOLTAGE_3S: u16 = 12_592;
 
@@ -96,7 +98,7 @@ impl Default for Bq25700a {
             otg_current: 0,
             input_voltage: 0,
             min_system_voltage: 0x2400,
-            iin_host: 0x4100,
+            iin_host: IIN_HOST_DEFAULT,
             watchdog_from_ns: 0,
             ac: true,
             watchdog_expiries: 0,
@@ -238,12 +240,14 @@ impl Bq25700a {
 
     /// §8.3.9.1: without a write of 0x14 or 0x15 inside the period,
     /// ChargeCurrent resets to zero and every other register is kept.
-    /// §8.6.3: CHRG_OK low (adapter removed) also clears it.
+    /// §8.6.3: CHRG_OK low (adapter removed) also clears it, and §8.6.6.1
+    /// puts IIN_HOST back to its default.
     pub fn tick(&mut self, now_ns: u64, ac: bool) {
         self.now_ns = now_ns;
         self.ac = ac;
         if !ac {
             self.charge_current = 0;
+            self.iin_host = IIN_HOST_DEFAULT;
         }
         if self.watchdog_deadline().is_some_and(|d| now_ns >= d) {
             self.charge_current = 0;
