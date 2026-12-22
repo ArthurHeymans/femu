@@ -3,7 +3,7 @@
 //! Northbridge chipsets (`i945`, `gm965`, `sandybridge`) compose
 //! [`IchSouthbridge`] with their own host bridge and MCHBAR decoders.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Reg, Width};
 use femu_pc::Access;
@@ -1033,31 +1033,21 @@ impl IchSouthbridge {
     /// Where the interrupt pins of bus-0 functions go (APIC GSI and PIC IRQ),
     /// as the root complex and LPC PIRQ registers are programmed now.
     pub fn interrupt_routes(&mut self) -> Vec<Route> {
-        let mut routes = Vec::new();
-        // Their pins are fixed.
-        for bdf in [IGD, SSATA] {
-            routes.extend(self.route_pci_function(bdf));
-        }
-        for device in std::iter::once(XHCI.device).chain(0x19..=0x1f) {
-            for function in 0..8u8 {
-                let bdf = Bdf::new(0, device, function);
-                if !self.has_pci_function(bdf) {
-                    continue;
-                }
-                let Some((ip_off, _)) = Self::device_ip_ir_offsets(device) else {
-                    continue;
-                };
-                // Only list functions whose DxxIP nibble is non-zero (programmed).
-                let raw_pin =
-                    (self.rcba.read(ip_off, Width::B4) >> (4 * u64::from(function))) & 0xf;
-                if (1..=4).contains(&raw_pin)
-                    && let Some(route) = self.route_pci_function(bdf)
-                {
-                    routes.push(route);
-                }
-            }
-        }
-        routes
+        let functions = self.functions.keys().chain(self.pci_endpoints.keys());
+        let functions: BTreeSet<Bdf> = functions.copied().collect();
+        functions
+            .into_iter()
+            .filter(|bdf| {
+                // Leave out the pins that firmware has not programmed.
+                Self::device_ip_ir_offsets(bdf.device).is_none_or(|(ip, _)| {
+                    let pins = self.rcba.read(ip, Width::B4);
+                    (1..=4).contains(&(pins >> (4 * u64::from(bdf.function)) & 0xf))
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|bdf| self.route_pci_function(bdf))
+            .collect()
     }
 
     pub fn route_behind_bridge(

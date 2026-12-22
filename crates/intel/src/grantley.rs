@@ -96,8 +96,6 @@ pub struct Grantley {
     uncore: Uncore,
     address_map: PciFunction<iio::AddressMap>,
     iio: BTreeMap<Bdf, PciFunction>,
-    /// HECI-1 and HECI-2.
-    heci: [Heci; 2],
     hpet: Hpet,
     iobp: Iobp,
     reset_control: ResetControl,
@@ -142,26 +140,33 @@ impl Grantley {
         for (engine, modules) in uncore.imc.smbus.iter_mut().zip(memory.segments) {
             Ee1004::attach_all(&mut engine.bus, modules);
         }
+        let mut ich = IchSouthbridge::new(
+            flash,
+            wellsburg::LPC_ID,
+            wellsburg::STUBS.into_iter().chain(root_ports),
+            IchGeneration::Pch6,
+            clock.clone(),
+        );
+        for (bdf, label, id) in [
+            (MEI, "mei mmio", wellsburg::MEI_ID),
+            (MEI2, "mei2 mmio", wellsburg::MEI2_ID),
+        ] {
+            let heci = Heci::new(label, id, MeFirmware::Sps);
+            ich.attach_pci_endpoint(bdf, Box::new(heci));
+        }
         Self {
             uncore,
             address_map: PciFunction::new(iio::ADDRESS_MAP_ID),
             iio: iio::FUNCTIONS
                 .map(|(bdf, id)| (bdf, PciFunction::new(id)))
                 .into(),
-            heci: [wellsburg::MEI_ID, wellsburg::MEI2_ID].map(|id| Heci::new(id, MeFirmware::Sps)),
-            hpet: Hpet::intel_pch(clock.clone()),
+            hpet: Hpet::intel_pch(clock),
             iobp: Iobp::default(),
             reset_control: ResetControl::default(),
             smrr: Smrr::default(),
             dram_bytes: memory.bytes,
             board_events: Rc::default(),
-            ich: IchSouthbridge::new(
-                flash,
-                wellsburg::LPC_ID,
-                wellsburg::STUBS.into_iter().chain(root_ports),
-                IchGeneration::Pch6,
-                clock,
-            ),
+            ich,
         }
     }
 
@@ -180,11 +185,7 @@ impl Grantley {
             let label = format!("{label} (extended)");
             return Hit::new(&mut self.ich.absent, register, label);
         }
-        match bdf {
-            MEI => Hit::new(&mut self.heci[0].function, register, label),
-            MEI2 => Hit::new(&mut self.heci[1].function, register, label),
-            _ => self.ich.config_southbridge(bdf, register),
-        }
+        self.ich.config_southbridge(bdf, register)
     }
 
     fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
@@ -258,7 +259,6 @@ impl Chipset for Grantley {
         self.uncore.warm_reset();
         self.address_map.reset();
         self.iio.values_mut().for_each(Device::reset);
-        self.heci.iter_mut().for_each(Heci::reset);
         self.hpet.reset();
         self.iobp.reset();
         self.reset_control.reset();
@@ -290,13 +290,6 @@ impl Chipset for Grantley {
         self.set_in_smm(access.smm);
         if let Some((bdf, register)) = self.uncore.decode_mmcfg(addr) {
             return Some(self.config(bdf, register));
-        }
-        let mut hecis = self.heci.iter().enumerate();
-        if let Some((index, offset)) =
-            hecis.find_map(|(index, heci)| Some((index, heci.mmio_offset(addr)?)))
-        {
-            let label = ["mei mmio", "mei2 mmio"][index];
-            return Some(Hit::new(&mut self.heci[index].mmio, offset, label));
         }
         if let Some(offset) = self.ich.hpet_offset(addr) {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
