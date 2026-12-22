@@ -12,6 +12,7 @@ mod leopard;
 mod linux;
 mod md25_cg0;
 mod mj11;
+mod pch;
 mod phoenix;
 mod report;
 mod runner;
@@ -25,12 +26,14 @@ mod x220;
 mod x60;
 mod x61;
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::fs::File;
 use std::io;
 use std::ops::DerefMut;
 use std::path::Path;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use cli::{Board, CliAction, NicSpec, Options, USAGE};
 use femu_amd::psp_boot::Sp3Gen;
@@ -40,6 +43,7 @@ use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, model_306fx, yonah};
 use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, UserWire, WireBackend};
 use femu_pc::ata::AtaDrive;
+use femu_pc::uart::Uart;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
 use femu_smbus::Eeprom;
@@ -97,28 +101,15 @@ fn read_spds(entries: &[(u8, std::path::PathBuf)]) -> Result<Vec<SpdEntry>, Box<
     Ok(spds)
 }
 
+/// `serial` is the console if `--serial-send` can type on it.
 fn run_machine<C>(
-    chipset: C,
-    spds: Vec<(u8, Vec<u8>)>,
-    cpu: CpuModel,
-    clock: Clock,
-    trace: Trace,
-    options: &Options,
-) -> Result<(), Box<dyn Error>>
-where
-    C: Chipset + DerefMut<Target = IchSouthbridge>,
-{
-    run_machine_with_serial(chipset, spds, cpu, clock, trace, options, None)
-}
-
-fn run_machine_with_serial<C>(
     mut chipset: C,
-    spds: Vec<(u8, Vec<u8>)>,
+    spds: Vec<SpdEntry>,
     cpu: CpuModel,
     clock: Clock,
     trace: Trace,
     options: &Options,
-    serial_rx: Option<std::rc::Rc<std::cell::RefCell<femu_pc::uart::Uart>>>,
+    serial: Option<Rc<RefCell<Uart>>>,
 ) -> Result<(), Box<dyn Error>>
 where
     C: Chipset + DerefMut<Target = IchSouthbridge>,
@@ -182,19 +173,13 @@ where
             chipset.attach_pci_endpoint(Bdf::new(0, 0x1e, 0), Box::new(ctrl));
         }
     }
-    let usb_bus = [
-        Bdf::new(0, 0x1d, 7),
-        Bdf::new(0, 0x1d, 0),
-        Bdf::new(0, 0x1a, 0),
-    ]
-    .into_iter()
-    .find_map(|bdf| {
-        chipset
-            .pci_endpoints
-            .get(&bdf)
-            .and_then(|ep| ep.as_any().downcast_ref::<femu_usb::EhciController>())
-            .map(|ehci| ehci.bus.clone())
-    });
+    // Devices go on the first EHCI controller, which has the highest address.
+    let usb_bus = chipset
+        .pci_endpoints
+        .values()
+        .rev()
+        .find_map(|ep| ep.as_any().downcast_ref::<femu_usb::EhciController>())
+        .map(|ehci| ehci.bus.clone());
     if let Some(ref bus) = usb_bus {
         let usb_disk = setup::read_usb_disk(options)?;
         setup::attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
@@ -218,14 +203,11 @@ where
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |machine| {
-        if let Some(ref uart) = serial_rx {
-            let mut u = uart.borrow_mut();
-            if u.rx_empty() {
-                let bytes: Vec<u8> = std::iter::from_fn(|| options.console.next_input()).collect();
-                if !bytes.is_empty() {
-                    u.receive(&bytes);
-                }
-            }
+        if let Some(uart) = &serial
+            && uart.borrow().rx_empty()
+        {
+            let input: Vec<u8> = std::iter::from_fn(|| options.console.next_input()).collect();
+            uart.borrow_mut().receive(&input);
         }
         while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
             let scancode = keys[next_key].1;
@@ -354,7 +336,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             } else {
                 x60::configure_memory(&mut chipset, &spds, options.x60_preamble.unwrap_or(8))?;
             }
-            run_machine(chipset, spds, yonah::t2400(), clock, trace, options)
+            run_machine(chipset, spds, yonah::t2400(), clock, trace, options, None)
         }
         Board::X61 => {
             let mut chipset = x61::chipset(
@@ -366,34 +348,27 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(chipset, spds, merom::t7300(), clock, trace, options)
+            run_machine(chipset, spds, merom::t7300(), clock, trace, options, None)
         }
         Board::Leopard => {
             let disk = match &options.disk {
                 Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
                 None => None,
             };
-            let (mut chipset, uart1) = leopard::chipset(
+            let (chipset, com1) = leopard::chipset(
                 flash,
                 clock.clone(),
                 options.console.writer(),
+                spds,
                 leopard::LeopardOptions {
                     disk,
                     cores: options.cores,
                 },
-            );
-            for &(addr, ref bytes) in &spds {
-                chipset.attach_spd(addr, bytes.clone());
-            }
-            run_machine_with_serial(
-                chipset,
-                Vec::new(),
-                model_306fx::e5_2620_v3(options.cores),
-                clock,
-                trace,
-                options,
-                Some(uart1),
-            )
+            )?;
+            let cpu = model_306fx::e5_2620_v3(options.cores);
+            // The modules are on the processor's SMBus, not the PCH's.
+            let spds = Vec::new();
+            run_machine(chipset, spds, cpu, clock, trace, options, Some(com1))
         }
         Board::X220 => {
             let disk = match &options.disk {
@@ -420,6 +395,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 clock,
                 trace,
                 options,
+                None,
             )
         }
         Board::K11 => k11::run(options, flash, trace, &spds),

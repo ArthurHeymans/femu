@@ -3,8 +3,9 @@
 //!
 //! The PCI functions and their IDs are those of a running X220.
 
-use femu_ahci::{AhciConfig, AhciController, AhciDevice, SataDisk};
+use femu_ahci::AhciConfig;
 use femu_bus::Clock;
+use femu_intel::ich::SATA;
 use femu_intel::sandybridge::SandyBridge;
 use femu_intel::snb_dram::{Calibration, RankTiming};
 use femu_net::{
@@ -14,8 +15,8 @@ use femu_pc::ec::AcpiEc;
 use femu_pc::tpm::TpmTis;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
-use femu_usb::{EhciConfig, EhciController};
 
+use crate::pch;
 use crate::thinkpad::{self, Pmh7};
 
 /// PCH stepping B3 reports revision 05h; its PCIe root ports B5h.
@@ -113,38 +114,11 @@ pub fn chipset(
     attach_peripherals(&mut chipset, console);
 
     // QM67 Cougar Point AHCI at 00:1f.2 (6 ports; --disk attaches to port 0).
-    let sata_bdf = Bdf::new(0, 0x1f, 2);
-    let mut ahci_cfg = AhciConfig::intel_cougar_point(6);
-    ahci_cfg.pci_identity.revision = PCH_REVISION;
-    // Idle ports stop immediately on real hardware; zero virtual delays avoid
-    // multi-million-instruction SMM PIT-polling waits during POST.
-    ahci_cfg.hba_reset_delay_ns = 0;
-    ahci_cfg.stop_delay_ns = 0;
-    ahci_cfg.clo_delay_ns = 0;
-    let mut ahci = AhciController::new(ahci_cfg, clock.clone())
-        .with_irq_line(chipset.endpoint_irq_line(sata_bdf));
-    ahci.pci.func.header.interrupt_pin.set(2); // INTB#
-    if let Some(image) = opts.disk {
-        ahci.attach(0, AhciDevice::Sata(SataDisk::new("FEMU SSD", image)));
-    }
-    chipset.attach_pci_endpoint(sata_bdf, Box::new(ahci));
-
-    // QM67 Cougar Point EHCI #2 (00:1a.0, 6 ports) and EHCI #1 (00:1d.0, 8 ports).
-    let ehci2_bdf = Bdf::new(0, 0x1a, 0);
-    let mut ehci2_cfg = EhciConfig::intel_pch(6);
-    ehci2_cfg.pci_identity = Identity::intel(0x1c2d, PCH_REVISION, 0x0c_03_20, 0x00);
-    let mut ehci2 = EhciController::new(ehci2_cfg, clock.clone())
-        .with_irq_line(chipset.endpoint_irq_line(ehci2_bdf));
-    ehci2.pci.header.interrupt_pin.set(1); // INTA#
-    chipset.attach_pci_endpoint(ehci2_bdf, Box::new(ehci2));
-
-    let ehci1_bdf = Bdf::new(0, 0x1d, 0);
-    let mut ehci1_cfg = EhciConfig::intel_pch(8);
-    ehci1_cfg.pci_identity = Identity::intel(0x1c26, PCH_REVISION, 0x0c_03_20, 0x00);
-    let mut ehci1 =
-        EhciController::new(ehci1_cfg, clock).with_irq_line(chipset.endpoint_irq_line(ehci1_bdf));
-    ehci1.pci.header.interrupt_pin.set(1); // INTA#
-    chipset.attach_pci_endpoint(ehci1_bdf, Box::new(ehci1));
+    let mut ahci = AhciConfig::intel_cougar_point(6);
+    ahci.pci_identity.revision = PCH_REVISION;
+    pch::attach_ahci(&mut chipset, SATA, ahci, Some(2), opts.disk, clock.clone());
+    let ehci = |device| Identity::intel(device, PCH_REVISION, 0x0c_03_20, 0x00);
+    pch::attach_ehci(&mut chipset, ehci(0x1c26), ehci(0x1c2d), &clock);
 
     // QM67 PCH2 integrated 82579LM GbE at 00:19.0 (BARs left at 0 for firmware allocation).
     let nic_bdf = Bdf::new(0, 0x19, 0);

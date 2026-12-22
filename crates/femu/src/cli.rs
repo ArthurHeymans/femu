@@ -20,7 +20,8 @@ options:
   -V, --version            show version and exit
   --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
-  --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
+  --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0) and
+                           leopard (1..=6); default 1
   --sockets <1|2>          socket count on AMD server boards (default 1; 2 on turin2d24tm3)
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
@@ -51,7 +52,9 @@ options:
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
-                           example 0x50=dimm.bin; without one the slots are empty
+                           example 0x50=dimm.bin; without one the slots are empty.
+                           Leopard has every address twice: the second module at one
+                           goes on channels 2 and 3
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
                            port 0 on X220/Leopard, NVMe on AMD boards); writes stay in memory
   --save-disk <file>       save the (possibly modified) primary disk after the run
@@ -166,6 +169,8 @@ pub struct BoardCaps {
     pub x60_options: bool,
     pub usb_host: bool,
     pub sd_slot: bool,
+    /// `--serial-send` types on its console.
+    pub serial_input: bool,
 }
 
 impl BoardCaps {
@@ -190,6 +195,7 @@ impl BoardCaps {
         x60_options: false,
         usb_host: false,
         sd_slot: false,
+        serial_input: false,
     };
 }
 
@@ -270,7 +276,8 @@ impl Board {
             },
             Self::Leopard => BoardCaps {
                 name: "leopard",
-                max_cores: 16,
+                max_cores: femu_intel::grantley::CORES,
+                serial_input: true,
                 routes: true,
                 spd: true,
                 ..BoardCaps::NONE
@@ -312,6 +319,7 @@ impl Board {
             },
             Self::Ast2500 => BoardCaps {
                 name: "ast2500",
+                serial_input: true,
                 ..BoardCaps::NONE
             },
             Self::S8030Rome => BoardCaps {
@@ -1064,7 +1072,7 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if matches!(options.nic, Some(NicSpec::I40e)) && !caps.i40e_nic {
         return Err(format!("option --nic i40e is not supported on {name}"));
     }
-    if options.console.scripted() && !matches!(options.board, Board::Ast2500 | Board::Leopard) {
+    if options.console.scripted() && !caps.serial_input {
         return Err(format!("option --serial-send is not supported on {name}"));
     }
     if options.routes && !caps.routes {
