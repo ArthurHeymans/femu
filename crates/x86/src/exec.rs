@@ -225,7 +225,8 @@ impl Cpu {
             offset = offset.wrapping_add(self.read_register(base)?);
         }
         if index != Register::None {
-            let scaled = self.read_register(index)? * u64::from(instr.memory_index_scale());
+            let scale = u64::from(instr.memory_index_scale());
+            let scaled = self.read_register(index)?.wrapping_mul(scale);
             offset = offset.wrapping_add(scaled);
         }
         Ok((instr.memory_segment().number(), offset & aw.mask()))
