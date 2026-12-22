@@ -6,13 +6,12 @@
 //! [`IchGeneration::Pch6`](crate::ich::IchGeneration::Pch6). The HPET wraps
 //! [`femu_pc::hpet::Hpet`] with Intel PCH defaults.
 
+use std::any::Any;
 use std::collections::VecDeque;
 
 use femu_bus::{Clock, Device, Latch, Reg, Width};
-use femu_pci::{Bdf, Header, Identity};
+use femu_pci::{Bdf, Header, Identity, PciEndpoint};
 use tock_registers::register_bitfields;
-
-use crate::ich::within;
 
 /// Intel HPET wrapper around [`femu_pc::hpet::Hpet`] preserving the Intel PCH
 /// defaults (`0x8086`, 8 timers) on [`Hpet::new`].
@@ -402,13 +401,16 @@ const HECI_MMIO_LEN: u64 = 16;
 /// One Host Embedded Controller Interface: its PCI function and the message
 /// buffers behind BAR0.
 pub struct Heci {
-    pub function: Mei,
-    pub mmio: MeiMmio,
+    /// Names the message buffers in the log and in snapshots.
+    label: &'static str,
+    function: Mei,
+    mmio: MeiMmio,
 }
 
 impl Heci {
-    pub fn new(identity: Identity, firmware: MeFirmware) -> Self {
+    pub fn new(label: &'static str, identity: Identity, firmware: MeFirmware) -> Self {
         Self {
+            label,
             function: Mei::new(identity, firmware),
             mmio: MeiMmio {
                 firmware,
@@ -416,15 +418,35 @@ impl Heci {
             },
         }
     }
+}
 
-    /// The register in [`Self::mmio`] that `addr` reaches.
-    pub fn mmio_offset(&self, addr: u64) -> Option<u64> {
-        within(addr, self.function.header.mmio64_base(0)?, HECI_MMIO_LEN)
+impl PciEndpoint for Heci {
+    fn label(&self) -> &'static str {
+        self.label
     }
 
-    pub fn reset(&mut self) {
-        self.function.reset();
-        self.mmio.reset();
+    fn config(&self) -> &Header {
+        &self.function.header
+    }
+
+    fn config_mut(&mut self) -> &mut dyn Device {
+        &mut self.function
+    }
+
+    fn mmio_window(&self) -> Option<(u64, u64)> {
+        Some((self.function.header.mmio64_base(0)?, HECI_MMIO_LEN))
+    }
+
+    fn bar_device(&mut self) -> Option<&mut dyn Device> {
+        Some(&mut self.mmio)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }
 

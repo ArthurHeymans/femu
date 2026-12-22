@@ -280,7 +280,6 @@ pub struct SandyBridge {
     pub mchbar: Mchbar,
     pub dmibar: Latch<0x1000>,
     pub epbar: Latch<0x1000>,
-    pub mei: Heci,
     pub hpet: Hpet,
     /// Graphics MMIO and GTT (GTTMMADR, 4 MiB).
     pub igd_mmio: SnbIgd,
@@ -321,12 +320,13 @@ impl SandyBridge {
             mchbar: Mchbar::new(),
             dmibar: Latch::default(),
             epbar: Latch::default(),
-            mei: Heci::new(mei, MeFirmware::Me7),
             hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
             reset_control: ResetControl::default(),
             ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Pch6, clock),
         };
+        let mei = Heci::new("mei mmio", mei, MeFirmware::Me7);
+        chipset.ich.attach_pci_endpoint(MEI, Box::new(mei));
         chipset.configure();
         chipset
     }
@@ -375,7 +375,6 @@ impl SandyBridge {
         }
         match bdf {
             HOST_BRIDGE => Hit::new(&mut self.host, register, label),
-            MEI => Hit::new(&mut self.mei.function, register, label),
             // PEG ports are fused off on this processor.
             PEG => Hit::new(&mut self.ich.absent, register, format!("{label} (absent)")),
             IGD if !self.host.igd_enabled() => Hit::new(
@@ -463,7 +462,6 @@ impl Chipset for SandyBridge {
         self.mchbar.warm_reset();
         self.dmibar.reset();
         self.epbar.reset();
-        self.mei.reset();
         self.hpet.reset();
         self.igd_mmio.reset();
         self.reset_control.reset();
@@ -504,9 +502,6 @@ impl Chipset for SandyBridge {
             && let Some(offset) = within(addr, base, IGD_MMIO_LEN)
         {
             return Some(Hit::new(&mut self.igd_mmio, offset, "igd"));
-        }
-        if let Some(offset) = self.mei.mmio_offset(addr) {
-            return Some(Hit::new(&mut self.mei.mmio, offset, "mei mmio"));
         }
         if let Some(offset) = self.ich.hpet_offset(addr) {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
