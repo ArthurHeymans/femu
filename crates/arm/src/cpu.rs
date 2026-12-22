@@ -75,6 +75,25 @@ pub enum Exception {
     Fiq,
 }
 
+/// Why an instruction ended early. [`Cpu::step`] takes the data abort, and its
+/// caller gets the trap.
+pub(crate) enum Stop {
+    DataAbort(MmuFault),
+    Trap(Trap),
+}
+
+impl From<MmuFault> for Stop {
+    fn from(fault: MmuFault) -> Self {
+        Self::DataAbort(fault)
+    }
+}
+
+impl From<Trap> for Stop {
+    fn from(trap: Trap) -> Self {
+        Self::Trap(trap)
+    }
+}
+
 /// ARM1176JZF-S processor state.
 pub struct Cpu {
     /// Active R0..R15. `r[15]` holds the address of the current instruction.
@@ -569,7 +588,7 @@ impl Cpu {
 
         let pc = self.r[15];
         let priv_mode = self.privileged();
-        if self.is_thumb() {
+        let (result, length) = if self.is_thumb() {
             let pa = match self
                 .tlb
                 .translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode)
@@ -584,10 +603,7 @@ impl Cpu {
                 return Err(Trap::FetchedUnmapped(pa));
             };
             let instr = raw as u16;
-            thumb::exec(self, env, instr)?;
-            if !self.pc_written {
-                self.r[15] = self.r[15].wrapping_add(2);
-            }
+            (thumb::exec(self, env, instr), 2)
         } else {
             let pa = match self
                 .tlb
@@ -602,10 +618,15 @@ impl Cpu {
             let Some(instr) = env.fetch_phys(pa, Width::B4) else {
                 return Err(Trap::FetchedUnmapped(pa));
             };
-            arm::exec(self, env, instr)?;
-            if !self.pc_written {
-                self.r[15] = self.r[15].wrapping_add(4);
-            }
+            (arm::exec(self, env, instr), 4)
+        };
+        match result {
+            Ok(()) => {}
+            Err(Stop::DataAbort(fault)) => self.data_abort(fault),
+            Err(Stop::Trap(trap)) => return Err(trap),
+        }
+        if !self.pc_written {
+            self.r[15] = self.r[15].wrapping_add(length);
         }
         Ok(())
     }
