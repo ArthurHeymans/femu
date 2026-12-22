@@ -332,7 +332,7 @@ from a USB-PD contract.
 The release test exercises the hardware-layout `T480RS01` button-wake image
 through host ports, modeled board signals and reset events. `random` runs
 seeded host and board event sequences, `charge` the charging policy and
-`charge-long` 70 s of charging (about 10 minutes). These expect a build that
+`charge-long` 70 s of charging (about 14 minutes). These expect a build that
 charges BT0 first, as stock does. No PC or image hash selects a peripheral
 response. These tests are not flash approval.
 
