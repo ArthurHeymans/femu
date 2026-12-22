@@ -24,9 +24,9 @@ const PROTOCOL_TCG_2: u8 = 0x02;
 const COM_ID_DISCOVERY: u16 = 0x0001;
 /// ComID of TPER_RESET.
 const COM_ID_TPER_RESET: u16 = 0x0004;
-/// The ComID for Opal sessions, as reported by Level 0 Discovery. It differs in
-/// both bytes, unlike the well-known ComIDs, so it catches a lost high byte.
-pub const BASE_COM_ID: u16 = 0x07fe;
+/// The ComID for Opal sessions, as reported by Level 0 Discovery. Neither of its
+/// bytes alone, nor both swapped, is a ComID this drive accepts.
+pub const BASE_COM_ID: u16 = 0x1234;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -34,8 +34,6 @@ pub enum Direction {
     Send,
     /// IF-RECV: drive to host.
     Receive,
-    /// ATA TRUSTED NON-DATA, whose direction the command does not say.
-    NonData,
 }
 
 /// One security command as the drive decoded it.
@@ -116,14 +114,24 @@ struct ComPacket {
     length: U32,
 }
 
-/// An Opal V2 security subsystem. Clones share one command log, so a test can
+/// An Opal V2 security subsystem in its factory state. Clones share one command log, so a test can
 /// keep a handle to the subsystem it attached to a drive.
 #[derive(Clone, Debug, Default)]
 pub struct SecuritySubsystem {
+    /// ProgrammaticResetEnable of the TPerInfo table, FALSE from the factory.
+    tper_reset_enabled: bool,
     log: Rc<RefCell<Vec<SecurityCommand>>>,
 }
 
 impl SecuritySubsystem {
+    /// A drive whose owner has enabled TPER_RESET.
+    pub fn with_tper_reset() -> Self {
+        Self {
+            tper_reset_enabled: true,
+            ..Self::default()
+        }
+    }
+
     /// Every command received so far, rejected ones included.
     pub fn commands(&self) -> Vec<SecurityCommand> {
         self.log.borrow().clone()
@@ -160,8 +168,9 @@ impl SecuritySubsystem {
 
     /// IF-SEND.
     pub fn send(&self, protocol: u8, sp_specific: u16, data: &[u8]) -> Result<(), Rejected> {
-        let accepted =
-            !data.is_empty() && (protocol, sp_specific) == (PROTOCOL_TCG_2, COM_ID_TPER_RESET);
+        let accepted = !data.is_empty()
+            && self.tper_reset_enabled
+            && (protocol, sp_specific) == (PROTOCOL_TCG_2, COM_ID_TPER_RESET);
         self.record(SecurityCommand {
             direction: Direction::Send,
             protocol,
@@ -173,13 +182,20 @@ impl SecuritySubsystem {
         accepted.then_some(()).ok_or(Rejected)
     }
 
-    /// A command without a payload. No TCG command has one, so it is rejected.
-    pub fn non_data(&self, protocol: u8, sp_specific: u16) -> Rejected {
+    /// Log a command that the transport refuses by itself, for example because
+    /// its length does not match the data or is zero.
+    pub fn refuse(
+        &self,
+        direction: Direction,
+        protocol: u8,
+        sp_specific: u16,
+        length: usize,
+    ) -> Rejected {
         self.record(SecurityCommand {
-            direction: Direction::NonData,
+            direction,
             protocol,
             sp_specific,
-            length: 0,
+            length,
             data: Vec::new(),
             accepted: false,
         });
@@ -212,7 +228,7 @@ fn discovery() -> Vec<u8> {
         header(&mut reply.tper, 0x0001);
         reply.tper.data.flags = 0x11; // Sync and streaming supported
         header(&mut reply.locking, 0x0002);
-        reply.locking.data.flags = 0x01; // Locking supported, not enabled
+        reply.locking.data.flags = 0x09; // Locking and media encryption supported
         header(&mut reply.opal, 0x0203);
         reply.opal.data.base_com_id.set(BASE_COM_ID);
         reply.opal.data.com_id_count.set(1);
@@ -227,18 +243,21 @@ mod tests {
 
     #[test]
     fn answers_only_supported_protocols_and_com_ids() {
-        let drive = SecuritySubsystem::default();
+        let drive = SecuritySubsystem::with_tper_reset();
         let reply = drive.receive(1, 1, 512).unwrap();
         assert_eq!(reply.len(), 512);
         // The Opal V2 descriptor follows the header and two 16-byte descriptors.
-        assert_eq!(reply[80..86], [0x02, 0x03, 0x10, 16, 0x07, 0xfe]);
+        assert_eq!(reply[80..86], [0x02, 0x03, 0x10, 16, 0x12, 0x34]);
         assert_eq!(drive.receive(0, 0, 512).unwrap()[6..11], [0, 3, 0, 1, 2]);
-        assert_eq!(drive.receive(1, 0x07fe, 512).unwrap()[4..6], [0x07, 0xfe]);
+        assert_eq!(drive.receive(1, 0x1234, 512).unwrap()[4..6], [0x12, 0x34]);
         // A byte-swapped ComID must not pass for the real one.
         assert_eq!(drive.receive(1, 0x0100, 512), Err(Rejected));
         assert_eq!(drive.send(2, 0x0400, &[0; 512]), Err(Rejected));
         assert_eq!(drive.send(2, 4, &[0; 512]), Ok(()));
         let accepted: Vec<_> = drive.commands().iter().map(|c| c.accepted).collect();
         assert_eq!(accepted, [true, true, true, false, false, true]);
+        // TPER_RESET is disabled from the factory.
+        let factory = SecuritySubsystem::default();
+        assert_eq!(factory.send(2, 4, &[0; 512]), Err(Rejected));
     }
 }

@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use femu_storage::scsi;
-use femu_storage::tcg::SecuritySubsystem;
+use femu_storage::tcg::{Direction, SecuritySubsystem};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, big_endian as be, little_endian::U32,
 };
@@ -17,6 +17,7 @@ const CSW_SIGNATURE: u32 = 0x5342_5355;
 const BOT_DIR_IN: u8 = 0x80;
 const CSW_STATUS_FAILED: u8 = 1;
 const SENSE_ILLEGAL_REQUEST: (u8, u8, u8) = (0x05, 0x20, 0x00);
+const SENSE_INVALID_FIELD_IN_CDB: (u8, u8, u8) = (0x05, 0x24, 0x00);
 const CDB10_LEN_RANGE: std::ops::RangeInclusive<u8> = 10..=16;
 
 #[derive(Debug, Default, Clone)]
@@ -88,9 +89,18 @@ struct SecurityCommand12 {
 }
 
 impl SecurityCommand12 {
+    fn counts_blocks(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+
     fn byte_length(&self) -> u64 {
-        let unit = if self.flags & 0x80 != 0 { 512 } else { 1 };
+        let unit = if self.counts_blocks() { 512 } else { 1 };
         u64::from(self.length.get()) * unit
+    }
+
+    /// SIIS tables 7 and 8: the TCG protocols need a length in blocks, not zero.
+    fn valid_for_tcg(&self) -> bool {
+        !matches!(self.protocol, 1 | 2) || (self.counts_blocks() && self.length.get() != 0)
     }
 }
 
@@ -168,6 +178,8 @@ enum BotPhase {
         tag: u32,
         protocol: u8,
         sp_specific: u16,
+        /// Bytes the command takes; the host may announce and send more.
+        length: usize,
         remaining_bytes: usize,
         buf: Vec<u8>,
     },
@@ -538,15 +550,30 @@ impl MassStorage {
                 TransferResult::ack()
             }
             0xa2 | 0xb5 => {
-                let Some(security) = self.security.as_ref().filter(|_| cb_len == 12) else {
+                let Some(security) = self.security.clone() else {
                     return invalid_cmd(self);
                 };
                 let command: &SecurityCommand12 = zerocopy::transmute_ref!(cb);
                 let (protocol, sp_specific) = (command.protocol, command.sp_specific.get());
                 let to_host = cb[0] == 0xa2;
+                let direction = if to_host {
+                    Direction::Receive
+                } else {
+                    Direction::Send
+                };
                 let length = command.byte_length();
-                // BOT §6.7: the CBW must provide for the length the command asks for.
-                if length > transfer_len as u64 || to_host != (flags & BOT_DIR_IN != 0) {
+                let log_length = usize::try_from(length).unwrap_or(usize::MAX);
+                if cb_len != 12 || !command.valid_for_tcg() || (!to_host && length == 0) {
+                    security.refuse(direction, protocol, sp_specific, log_length);
+                    let result = invalid_cmd(self);
+                    self.sense = SENSE_INVALID_FIELD_IN_CDB;
+                    return result;
+                }
+                // BOT §6.7: the CBW must provide for the length the command asks
+                // for. Its direction bit counts only when there is data.
+                let wrong_direction = transfer_len > 0 && to_host != (flags & BOT_DIR_IN != 0);
+                if length > transfer_len as u64 || wrong_direction {
+                    security.refuse(direction, protocol, sp_specific, log_length);
                     let residue = u32::try_from(transfer_len).unwrap_or(u32::MAX);
                     let csw = Self::make_csw(tag, residue, 2);
                     self.phase = if flags & BOT_DIR_IN != 0 {
@@ -556,21 +583,22 @@ impl MassStorage {
                     };
                     return TransferResult::ack();
                 }
-                let length = length as usize;
+                let length = log_length;
                 if to_host {
                     let Ok(data) = security.receive(protocol, sp_specific, length) else {
-                        return invalid_cmd(self);
+                        let result = invalid_cmd(self);
+                        self.sense = SENSE_INVALID_FIELD_IN_CDB;
+                        return result;
                     };
                     self.phase = reply(data);
-                } else if length == 0 {
-                    return invalid_cmd(self);
                 } else {
                     self.phase = BotPhase::SecurityOut {
                         tag,
                         protocol,
                         sp_specific,
-                        remaining_bytes: length,
-                        buf: Vec::with_capacity(length),
+                        length,
+                        remaining_bytes: transfer_len,
+                        buf: Vec::with_capacity(transfer_len),
                     };
                 }
                 TransferResult::ack()
@@ -697,6 +725,7 @@ impl UsbDevice for MassStorage {
                 tag,
                 protocol,
                 sp_specific,
+                length,
                 remaining_bytes,
                 buf,
             } => {
@@ -707,12 +736,16 @@ impl UsbDevice for MassStorage {
                     let accepted = self
                         .security
                         .as_ref()
-                        .is_some_and(|s| s.send(*protocol, *sp_specific, buf).is_ok());
+                        .is_some_and(|s| s.send(*protocol, *sp_specific, &buf[..*length]).is_ok());
                     if !accepted {
-                        self.sense = SENSE_ILLEGAL_REQUEST;
+                        self.sense = SENSE_INVALID_FIELD_IN_CDB;
                     }
                     self.phase = BotPhase::Status {
-                        csw: Self::make_csw(*tag, 0, u8::from(!accepted)),
+                        csw: Self::make_csw(
+                            *tag,
+                            (buf.len() - *length) as u32,
+                            u8::from(!accepted),
+                        ),
                     };
                 }
                 TransferResult::ack()
@@ -777,5 +810,73 @@ impl UsbDevice for MassStorage {
             }
             _ => TransferResult::Stall,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Send a command and its data, and return the CSW residue and status.
+    fn send(disk: &mut MassStorage, cdb: [u8; 12], cbw_length: u32, data: &[u8]) -> (u32, u8) {
+        let mut cbw = vec![];
+        cbw.extend(CBW_SIGNATURE.to_le_bytes());
+        cbw.extend(7u32.to_le_bytes());
+        cbw.extend(cbw_length.to_le_bytes());
+        cbw.extend([0, 0, 12]);
+        cbw.extend(cdb);
+        cbw.extend([0; 4]);
+        disk.transfer_out(2, &cbw);
+        disk.transfer_out(2, data);
+        let TransferResult::Done(csw) = disk.transfer_in(1, 13) else {
+            panic!("no CSW");
+        };
+        (u32::from_le_bytes(csw[8..12].try_into().unwrap()), csw[12])
+    }
+
+    #[test]
+    fn security_out_counts_blocks_and_reports_unused_data() {
+        let security = SecuritySubsystem::with_tper_reset();
+        let mut disk = MassStorage::new(UsbSpeed::High, vec![]);
+        disk.security = Some(security.clone());
+        disk.configured = true;
+        let cdb = |com_id: [u8; 2], inc_512, length| {
+            [
+                0xb5, 2, com_id[0], com_id[1], inc_512, 0, 0, 0, 0, length, 0, 0,
+            ]
+        };
+        assert_eq!(
+            send(&mut disk, cdb([0, 4], 0x80, 1), 512, &[0; 512]),
+            (0, 0)
+        );
+        // The host announces and sends more than the command takes.
+        let twice = [0; 1024];
+        assert_eq!(
+            send(&mut disk, cdb([0, 4], 0x80, 1), 1024, &twice),
+            (512, 0)
+        );
+        // Byte-swapped ComID.
+        assert_eq!(
+            send(&mut disk, cdb([4, 0], 0x80, 1), 512, &[0; 512]),
+            (0, 1)
+        );
+        assert_eq!(disk.sense, SENSE_INVALID_FIELD_IN_CDB);
+        // INC_512 clear: refused before any data moves.
+        let (_, status) = send(&mut disk, cdb([0, 4], 0, 200), 200, &[]);
+        assert_eq!((status, disk.sense), (1, SENSE_INVALID_FIELD_IN_CDB));
+        let seen: Vec<_> = security
+            .commands()
+            .iter()
+            .map(|c| (c.sp_specific, c.length, c.accepted))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (4, 512, true),
+                (4, 512, true),
+                (0x400, 512, false),
+                (4, 200, false),
+            ]
+        );
     }
 }
