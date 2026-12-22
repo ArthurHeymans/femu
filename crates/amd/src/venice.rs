@@ -1785,6 +1785,10 @@ impl Chipset for Venice {
         .min()
     }
 
+    fn interrupt_held_back(&self) -> bool {
+        self.fch_ioapic.requesting() || self.fabric.interrupt_requested()
+    }
+
     fn interrupt_pending(&mut self) -> bool {
         let fch_iommu = self
             .fabric

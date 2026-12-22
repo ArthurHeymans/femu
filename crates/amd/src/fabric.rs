@@ -950,6 +950,12 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         })
     }
 
+    /// Returns true if any NBIO IOAPIC requests an interrupt, whatever its
+    /// IOMMU makes of it.
+    pub fn interrupt_requested(&self) -> bool {
+        self.rbs.values().any(|slot| slot.ioapic.requesting())
+    }
+
     /// Returns true if any NBIO IOAPIC has an interrupt pending for `apic_id`.
     pub fn interrupt_pending_for(&self, ram: &mut Ram, apic_id: u32) -> bool {
         self.rbs.values().any(|slot| {

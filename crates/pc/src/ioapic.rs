@@ -189,6 +189,13 @@ impl IoApic {
             .max()
     }
 
+    /// True when at least one unmasked pin has a pending interrupt, wherever
+    /// an IOMMU would send it.
+    pub fn requesting(&self) -> bool {
+        self.highest_pending_vector_with(|_| Some(u8::MAX))
+            .is_some()
+    }
+
     /// True when at least one unmasked pin has a pending interrupt with a valid vector.
     pub fn pending(&self) -> bool {
         (self.pending | (self.line_level & !self.remote_irr)) != 0

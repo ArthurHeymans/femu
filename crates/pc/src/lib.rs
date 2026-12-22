@@ -9,6 +9,7 @@
 
 pub mod acpi;
 pub mod ata;
+mod burst;
 mod car;
 pub mod chromeec;
 pub mod cmos;
@@ -156,6 +157,13 @@ pub trait Chipset {
     /// Defaults to routing all chipset interrupts to APIC ID 0 (BSP).
     fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
         apic_id == 0 && self.interrupt_pending()
+    }
+
+    /// Whether an interrupt request waits for no more than an entry in RAM,
+    /// such as an IOMMU's remapping table, to let it through. It may say so
+    /// for any other request too.
+    fn interrupt_held_back(&self) -> bool {
+        false
     }
 
     /// Acknowledges and returns the highest-priority pending vector for `apic_id`.

@@ -1,7 +1,7 @@
 //! Execution policy is independent of board construction and diagnostics.
 use crate::{cli::Options, drives::Drive};
 use femu_bus::Clock;
-use femu_core::{Audit, Runnable, StopReason, Trace};
+use femu_core::{Audit, Recent, Runnable, StopReason, Trace};
 use femu_pc::{Chipset, CpuModel, Machine};
 use std::{
     cell::{Cell, RefCell},
@@ -192,7 +192,7 @@ pub(super) fn execute<M: Runnable>(
     max_instructions: u64,
     mut reset: impl FnMut(&mut M) -> bool,
 ) -> Result<Outcome, Box<dyn Error>> {
-    let mut recent = VecDeque::with_capacity(64);
+    let mut recent = Recent::default();
     let stop = loop {
         if machine.trace().audit.as_ref().is_some_and(Audit::reached) {
             break Outcome::Write;
@@ -206,11 +206,18 @@ pub(super) fn execute<M: Runnable>(
         if machine.instructions() >= max_instructions {
             break Outcome::Limit;
         }
-        let at = machine.pc();
-        if recent.len() == recent.capacity() {
-            recent.pop_front();
+        if !options.instructions {
+            // Keys are due at exact instruction counts.
+            let keys = options.keys.iter().map(|&(when, _)| when);
+            let next_key = keys.filter(|&when| when > machine.instructions()).min();
+            let limit = next_key.map_or(max_instructions, |when| when.min(max_instructions));
+            machine.burst(limit, &mut recent);
+            if machine.instructions() >= limit {
+                continue;
+            }
         }
-        recent.push_back(at);
+        let at = machine.pc();
+        recent.push(at);
         if options.instructions {
             let text = machine.disassemble();
             let note = format_args!("[{at}] {text}");

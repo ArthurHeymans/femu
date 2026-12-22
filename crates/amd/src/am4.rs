@@ -2018,6 +2018,10 @@ impl Chipset for Am4 {
         self.smn.update(|smn| out.append(&mut smn.pending_aps));
     }
 
+    fn interrupt_held_back(&self) -> bool {
+        self.ioapic.requesting() || self.nbio_ioapic.requesting()
+    }
+
     fn interrupt_pending(&mut self) -> bool {
         self.interrupt_pending_for(0)
     }

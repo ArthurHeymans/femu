@@ -21,6 +21,13 @@ pub trait Env {
         }
     }
 
+    /// Called before a page walk and before an access that crosses a page,
+    /// which take several accesses that must all happen or none. `true`
+    /// gives the instruction up. Only the environment of a burst says so.
+    fn refuse_compound(&mut self) -> bool {
+        false
+    }
+
     fn io_read(&mut self, port: u16, width: Width) -> u64;
 
     fn io_write(&mut self, port: u16, width: Width, value: u64);
@@ -164,10 +171,33 @@ impl From<Fault> for Trap {
     }
 }
 
-pub(crate) type Exec<T = ()> = Result<T, Trap>;
+/// Why an instruction was given up part way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Abort {
+    Trap(Trap),
+    /// [`Env::refuse_compound`] refused. Only a burst sees this.
+    Refused,
+}
+
+impl From<Fault> for Abort {
+    fn from(fault: Fault) -> Self {
+        Self::Trap(fault.into())
+    }
+}
+
+impl From<Abort> for Trap {
+    fn from(abort: Abort) -> Self {
+        match abort {
+            Abort::Trap(trap) => trap,
+            Abort::Refused => unreachable!("only the environment of a burst refuses"),
+        }
+    }
+}
+
+pub(crate) type Exec<T = ()> = Result<T, Abort>;
 
 pub(crate) fn unimplemented<T>(what: impl Into<String>) -> Exec<T> {
-    Err(Trap::Unimplemented(what.into()))
+    Err(Abort::Trap(Trap::Unimplemented(what.into())))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +585,9 @@ impl Cpu {
                 return Ok(entry.pfn | (vaddr & 0xfff));
             }
         }
+        if env.refuse_compound() {
+            return Err(Abort::Refused);
+        }
         let base_err = (u16::from(write) << 1) | (u16::from(user) << 2) | (u16::from(fetch) << 4);
         let pf = |present: bool| {
             Err(Fault::PageFault {
@@ -822,6 +855,9 @@ impl Cpu {
             let paddr = self.translate(env, vaddr, false, false)?;
             return Ok(env.mem_read(paddr, width));
         }
+        if env.refuse_compound() {
+            return Err(Abort::Refused);
+        }
         let mut bytes = [0u8; 8];
         for (i, slot) in bytes[..len as usize].iter_mut().enumerate() {
             let paddr = self.translate(env, vaddr.wrapping_add(i as u64), false, false)?;
@@ -842,6 +878,9 @@ impl Cpu {
             let paddr = self.translate(env, vaddr, true, false)?;
             env.mem_write(paddr, width, value);
             return Ok(());
+        }
+        if env.refuse_compound() {
+            return Err(Abort::Refused);
         }
         let mut paddrs = [0u64; 8];
         for (i, slot) in paddrs[..len as usize].iter_mut().enumerate() {
@@ -943,7 +982,7 @@ impl Cpu {
         }
     }
 
-    fn next_ip(&self, instr: &Instruction) -> u64 {
+    pub(crate) fn next_ip(&self, instr: &Instruction) -> u64 {
         let next = self.ip.wrapping_add(instr.len() as u64);
         if self.long_mode() {
             next
@@ -957,9 +996,9 @@ impl Cpu {
     fn step_integer(&mut self, env: &mut impl Env, instr: &Instruction) -> Result<Outcome, Trap> {
         let before = (self.gpr, self.flags, self.ip, self.tlb.clone());
         self.ip = self.next_ip(instr);
-        if let Err(trap) = self.perform(env, instr) {
+        if let Err(abort) = self.perform(env, instr) {
             (self.gpr, self.flags, self.ip, self.tlb) = before;
-            return Err(trap.named(instr));
+            return Err(Trap::from(abort).named(instr));
         }
         self.interrupt_shadow = false;
         self.last_io = None;
@@ -1011,7 +1050,7 @@ impl Cpu {
                 } else {
                     *self = before;
                 }
-                Err(trap.named(&instr))
+                Err(Trap::from(trap).named(&instr))
             }
         }
     }
@@ -1024,6 +1063,7 @@ impl Cpu {
         }
         self.enter_handler(env, fault.vector(), fault.error_code(), false)
             .inspect_err(|_| *self = before)
+            .map_err(Trap::from)
     }
 
     /// Whether [`Cpu::interrupt`] would be accepted now.
@@ -1037,6 +1077,7 @@ impl Cpu {
         self.halted = false;
         self.enter_handler(env, vector, None, false)
             .inspect_err(|_| *self = before)
+            .map_err(Trap::from)
     }
 
     pub(crate) fn stack_width(&self) -> Width {

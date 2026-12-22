@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod alu;
+mod burst;
 mod cpu;
 mod crypto;
 mod decode;
@@ -25,6 +26,7 @@ mod smm;
 mod system;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};
+pub use burst::MemoryEnv;
 pub use cpu::{Cpu, CpuVendor, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
 pub use decode::DecodeCache;
 pub use femu_bus::Width;

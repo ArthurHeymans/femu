@@ -4116,6 +4116,13 @@ impl Chipset for Phoenix {
         None
     }
 
+    fn interrupt_held_back(&self) -> bool {
+        self.ioapic.requesting()
+            || self.nbio_ioapic.requesting()
+            || self.nbio_ioapics_extra.values().any(IoApic::requesting)
+            || self.peer_fabric.interrupt_requested()
+    }
+
     fn interrupt_pending(&mut self) -> bool {
         self.interrupt_pending_for(0)
     }

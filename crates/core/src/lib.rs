@@ -30,10 +30,47 @@ pub enum StopReason {
     Trace(io::Error),
 }
 
+/// The last program counters of a run.
+pub struct Recent {
+    ring: [Pc; Self::LEN],
+    seen: u64,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self {
+            ring: [Pc::default(); Self::LEN],
+            seen: 0,
+        }
+    }
+}
+
+impl Recent {
+    const LEN: usize = 64;
+
+    #[inline]
+    pub fn push(&mut self, pc: Pc) {
+        self.ring[(self.seen % Self::LEN as u64) as usize] = pc;
+        self.seen += 1;
+    }
+
+    /// Oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Pc> {
+        let first = self.seen.saturating_sub(Self::LEN as u64);
+        (first..self.seen).map(|at| &self.ring[(at % Self::LEN as u64) as usize])
+    }
+}
+
 /// Architecture-agnostic execution interface used by the `femu` runner.
 pub trait Runnable {
     /// Executes one step (one instruction per active core) and advances the clock.
     fn step(&mut self) -> Result<(), StopReason>;
+
+    /// May run some ordinary instructions at once, as [`step`](Self::step)
+    /// would one by one, and adds the program counter of each to `recent`.
+    /// It stops at `limit` total instructions and before anything the caller
+    /// could observe: a device access, a trace event or an error.
+    fn burst(&mut self, _limit: u64, _recent: &mut Recent) {}
 
     /// Current program counter of the primary processor (for tracing and history).
     fn pc(&self) -> Pc;
