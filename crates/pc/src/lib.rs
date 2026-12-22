@@ -121,6 +121,9 @@ pub trait Chipset {
     }
 
     /// Returns the kind of reset requested by the chipset since the last call, if any.
+    /// [`Machine`] then resets in place through [`Chipset::warm_reset`]. A chipset
+    /// that its board rebuilds instead keeps the default and reports a pending
+    /// reset to the board runner.
     fn take_reset(&mut self) -> Option<ResetKind> {
         None
     }

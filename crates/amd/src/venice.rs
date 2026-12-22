@@ -21,7 +21,7 @@ use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
-use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec, ResetKind};
+use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
 use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{
@@ -1832,14 +1832,6 @@ impl Chipset for Venice {
         self.fabric.eoi(vector, &mut self.ram);
     }
 
-    fn take_reset(&mut self) -> Option<ResetKind> {
-        if std::mem::take(&mut self.cf9.triggered) {
-            Some(ResetKind::Platform)
-        } else {
-            None
-        }
-    }
-
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
             let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Zen4Plus);
@@ -2054,6 +2046,24 @@ mod tests {
         };
         assert_eq!(vga_vid, 0x1a03);
         assert!(v.memory(0xfedc_2000, Access::default()).is_some()); // I2C0
+    }
+
+    /// The board runner rebuilds Venice through the PSP boot path and polls
+    /// [`Venice::reset_pending`] between steps, so a step must not consume it.
+    #[test]
+    fn cf9_reset_stays_pending_for_the_board_runner_across_a_step() {
+        let mut venice = test_venice(true);
+        let hit = venice.port(0xcf9, Width::B1).unwrap();
+        hit.device.write(hit.offset, Width::B1, 0x06);
+        let mut machine = femu_pc::Machine::new(
+            venice,
+            venice_cpu_with_sockets(SocketCount::One, 1),
+            Clock::new(),
+            femu_pc::Trace::discard(),
+        );
+        machine.set_reset_cs_base(0x7000_0000);
+        machine.step().unwrap();
+        assert!(machine.system.chipset.reset_pending());
     }
 
     #[test]
