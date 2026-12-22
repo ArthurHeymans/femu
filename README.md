@@ -304,6 +304,7 @@ cargo run --release -p femu -- --machine t480-ec --ec-button-ms 35 \
     --no-trace --max-instructions 10000000 "$RUST_EC"
 cargo run --release -p femu-mec1653 --example verify -- stock "$STOCK_EC"
 cargo run --release -p femu-mec1653 --example verify -- release "$RUST_EC"
+# Also: stock-pd "$STOCK_EC"; random, charge, charge-long "$RUST_EC"
 rustup target add x86_64-unknown-none
 cargo run --release -p femu-mec1653 --example ec0_host_exercise -- \
     --flash "$RUST_EC" --expect-build-id T480RS01
@@ -320,20 +321,25 @@ For the optional instruction tests, set `ARC_GNU_ROOT` to a cross-toolchain
 directory containing `bin/arc-elf32-{as,ld,objcopy}` and run
 `cargo test -p femu-arc600 -- --include-ignored`.
 
-The stock checkpoint test requires N24HT37W and expects an unsupported VCI
-latch-reset read. It checks the firmware's startup sum loop, timer interrupts,
-ThinkEngine and EEPROM activity before that stop. Further cases run separately
-with bounded VCI readback hypotheses. A checkpoint is **not** a boot pass.
-The release test exercises the hardware-layout `T480RS01` button-wake image
-through host ports, modeled board signals and reset events. No PC or image
-hash selects a peripheral response. These tests are not flash approval.
+The stock test requires N24HT37W. In strict mode it expects a stop at the
+first read of bits no model drives, GPIO165's pad bits. With those bits
+filled it checks the startup sum loop, timer interrupts, ThinkEngine and
+EEPROM activity up to the VCI latch-reset read, and how far the fills leave
+MMIO unchanged. A checkpoint is **not** a boot pass.
+`stock-pd` checks stock's TPS65988 driver and the input limit it derives
+from a USB-PD contract.
 
-The checks compare completed MMIO transactions with frozen reference hashes
-for N24HT37W and a specific `T480RS01` build, not a transcript that supplies
-register values. The test hashes each `read|write 0xaddr/width 0xvalue` line
-in order, in lowercase hex with a trailing newline. The Rust reference uses
-40 C and no host input through 35,157,968 ns. Other firmware hashes still run
-the live scenarios but do not claim a bit-exact reference match.
+The release test exercises the hardware-layout `T480RS01` button-wake image
+through host ports, modeled board signals and reset events. `random` runs
+seeded host and board event sequences, `charge` the charging policy and
+`charge-long` 70 s of charging (about 10 minutes). These expect a build that
+charges BT0 first, as stock does. No PC or image hash selects a peripheral
+response. These tests are not flash approval.
+
+The stock frontier compares completed MMIO transactions with a frozen QEMU
+reference hash for N24HT37W, not a transcript that supplies register values.
+The test hashes each `read|write 0xaddr/width 0xvalue` line in order, in
+lowercase hex with a trailing newline.
 
 The EC uses a deterministic 16 ns per instruction, not a measured frequency.
 Memory accesses outside modeled flash, SRAM or documented peripheral subsets
