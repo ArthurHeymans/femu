@@ -79,13 +79,17 @@ impl Read {
 
     /// The assembled value, with `fill` in the bytes no register claimed.
     pub fn finish(self, fill: u8) -> u64 {
-        let mut value = self.value;
-        for byte in 0..self.width.bytes() {
-            if self.supplied & 1 << byte == 0 {
-                value |= u64::from(fill) << (8 * byte);
-            }
-        }
-        value
+        self.finish_over(u64::from_le_bytes([fill; 8]))
+    }
+
+    /// The assembled value, with the bytes of `background` where no register
+    /// claimed them.
+    pub fn finish_over(self, background: u64) -> u64 {
+        (0..self.width.bytes())
+            .filter(|byte| self.supplied & 1 << byte == 0)
+            .fold(self.value, |value, byte| {
+                value | background & 0xff << (8 * byte)
+            })
     }
 }
 
