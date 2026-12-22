@@ -737,8 +737,8 @@ impl<C: Chipset> System<C> {
         };
         let (value, target) = match hit {
             Some(hit) => {
-                match hit.kind {
-                    HitKind::Ram => {
+                match (hit.kind, write) {
+                    (HitKind::Ram, _) => {
                         let len = hit.device.bytes().map_or(0, <[u8]>::len);
                         // Another processor may have its local APIC there.
                         let page = Some(addr & !0xfff);
@@ -746,8 +746,10 @@ impl<C: Chipset> System<C> {
                             self.pages.add_ram(addr, hit.offset, len, access);
                         }
                     }
-                    HitKind::Rom if write.is_none() => {}
-                    _ => self.pages.forget(),
+                    (HitKind::Register | HitKind::Quiet | HitKind::Rom, None) => {}
+                    (HitKind::Register | HitKind::Quiet | HitKind::Rom, Some(_)) => {
+                        self.pages.forget();
+                    }
                 }
                 let value = match write {
                     Some(value) => {

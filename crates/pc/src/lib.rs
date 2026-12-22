@@ -98,8 +98,9 @@ pub trait Chipset {
     fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize;
 
     /// Lets devices catch up with the clock. Called every few instructions.
-    /// This must not change which addresses are RAM or ROM: the machine asks again
-    /// only after an access to a device or a model-specific register.
+    /// This must not change which addresses are RAM or ROM: the machine asks
+    /// again only after a write to a device or a model-specific register, a
+    /// reset or a change of SMM. Reading a register must not change it either.
     fn tick(&mut self) {}
 
     /// Whether a deep AMD C-state request should park its issuing CPU.
