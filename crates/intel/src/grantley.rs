@@ -108,10 +108,11 @@ impl Iobp {
         let opcode = (self.status >> 8) & 0xff;
         let route = (self.be_route & 0xff) as u8;
         let key = (route, self.addr);
-        match opcode {
+        let resp = match opcode {
             // Read / PciCfgRead
             0x06 | 0x04 => {
                 self.data = self.regs.get(&key).copied().unwrap_or(0);
+                0
             }
             // Write / PciCfgWrite
             0x07 | 0x05 => {
@@ -124,11 +125,13 @@ impl Iobp {
                 }
                 let prev = self.regs.get(&key).copied().unwrap_or(0);
                 self.regs.insert(key, (prev & !mask) | (self.data & mask));
+                0
             }
-            _ => {}
-        }
-        // Clear BUSY (bit 0) and report success (RESPONSE bits 2:1 = 0).
-        self.status &= !0x0007;
+            // Unhandled opcode: report failure (RESPONSE = 1).
+            _ => 0x0002,
+        };
+        // Clear BUSY (bit 0) and set RESPONSE (bits 2:1).
+        self.status = (self.status & !0x0007) | resp;
     }
 
     fn read_bytes(&self) -> [u8; 12] {
@@ -217,7 +220,7 @@ impl Pcu1 {
             // BIOS_MAILBOX_INTERFACE: bit 31 RUN_BUSY triggers pCode command.
             0x90 if value & 0x8000_0000 != 0 => {
                 let cmd = (value & 0xff) as u8;
-                let addr = (value >> 8) & 0x7f_ffff;
+                let addr = (value >> 8) & 0x1f_ffff;
                 let data = self.inner.read_u32(0x8c);
                 self.trace_events.push(format!(
                     "PCU1 mailbox cmd={cmd:#04x} addr={addr:#x} data={data:#010x}"
@@ -225,18 +228,17 @@ impl Pcu1 {
                 // Clear RUN_BUSY and report completion code 0 (success).
                 self.inner.write_u32(0x90, 0);
             }
-            // BIOS_RESET_CPL: mirror RST_CPL1 (bit 1) -> PCODE_INIT_DONE1 (bit 9).
+            // BIOS_RESET_CPL: RST_CPL1..4 (bits 1..=4) are RW1S and mirror to
+            // PCODE_INIT_DONE1..4 (bits 9..=12).
             0x94 => {
-                let mut next = value;
-                if value & (1 << 1) != 0 {
-                    next |= 1 << 9;
-                }
-                self.inner.write_u32(0x94, next);
+                let rst = value & 0x1e;
+                let done = (rst & 0x1e) << 8;
+                self.inner.write_u32(0x94, value | done);
             }
-            // MC_BIOS_REQ: clear RUN_BUSY (bit 31) and mirror QCLK ratio to MC_BIOS_DATA (0x9c).
+            // MC_BIOS_REQ: clear RUN_BUSY (bit 31); QCLK ratio takes effect only on warm reset
+            // into MC_BIOS_DATA (0x9c).
             0x98 if value & 0x8000_0000 != 0 => {
                 self.inner.write_u32(0x98, value & 0x7fff_ffff);
-                self.inner.write_u32(0x9c, value & 0x3f);
             }
             _ => {}
         }
@@ -246,7 +248,8 @@ impl Pcu1 {
     /// `MC_BIOS_REQ` (`0x98`) survives and pCode applies its QCLK ratio into `MC_BIOS_DATA` (`0x9c`).
     pub fn warm_reset(&mut self) {
         let mc_bios_req = self.inner.read_u32(0x98);
-        let mc_bios_data = if mc_bios_req & 0x3f != 0 {
+        let req_type = (mc_bios_req >> 8) & 0xf;
+        let mc_bios_data = if mc_bios_req & 0x3f != 0 && req_type <= 1 {
             mc_bios_req & 0x3f
         } else {
             self.inner.read_u32(0x9c)
@@ -301,16 +304,67 @@ pub struct Imc0 {
     spds: [BTreeMap<u8, Vec<u8>>; 2],
     /// Active EE1004 256-byte page (0 or 1) per engine.
     spd_page: [u8; 2],
+    /// Cached total DRAM capacity in bytes from attached DDR4 SPDs.
+    spd_bytes_total: u64,
     trace_events: Vec<String>,
 }
 
 impl Imc0 {
+    /// `SMBCNTL.SMB_DIS_WRT` (bit 26) resets to 1 (writes sent as reads until cleared).
+    const SMB_DIS_WRT: u32 = 1 << 26;
+    const SMB_CKOVRD: u32 = 1 << 27;
+    const SMB_SOFT_RST: u32 = 1 << 10;
+    const SMB_BUSY: u32 = 1 << 28;
+
     pub fn new(identity: Identity) -> Self {
+        let mut inner = UncoreFn::new(identity);
+        inner.write_u32(0x188, Self::SMB_DIS_WRT);
+        inner.write_u32(0x198, Self::SMB_DIS_WRT);
         Self {
-            inner: UncoreFn::new(identity),
+            inner,
             spds: [BTreeMap::new(), BTreeMap::new()],
             spd_page: [0, 0],
+            spd_bytes_total: 0,
             trace_events: Vec::new(),
+        }
+    }
+
+    /// Total DRAM capacity in bytes decoded from attached DDR4 SPD EEPROMs.
+    #[inline]
+    pub fn spd_bytes(&self) -> u64 {
+        self.spd_bytes_total
+    }
+
+    fn recompute_spd_bytes(&mut self) {
+        self.spd_bytes_total = self
+            .spds
+            .iter()
+            .flat_map(|m| m.values())
+            .filter_map(|spd| {
+                // DDR4 SPD (byte 2 == 0x0c): density (b4[3:0]), width (b12[2:0]),
+                // ranks (b12[5:3] + 1), primary bus width (b13[2:0]).
+                if spd.len() < 16 || spd[2] != 0x0c {
+                    return None;
+                }
+                let die_bits = 256u64 << (spd[4] & 0x0f); // Mbit
+                let width = 4u64 << (spd[12] & 0x07);
+                let ranks = u64::from(((spd[12] >> 3) & 0x07) + 1);
+                let bus_width = 8u64 << (spd[13] & 0x07);
+                Some((die_bits << 17) * (bus_width / width) * ranks)
+            })
+            .sum();
+    }
+
+    pub fn warm_reset(&mut self) {
+        let busy: [u32; 2] = [
+            self.inner.read_u32(0x180) & Self::SMB_BUSY,
+            self.inner.read_u32(0x190) & Self::SMB_BUSY,
+        ];
+        self.reset();
+        for (seg, b) in busy.into_iter().enumerate() {
+            if b != 0 {
+                self.inner.write_u32(0x180 + (seg as u64) * 0x10, b);
+            }
         }
     }
 
@@ -320,6 +374,7 @@ impl Imc0 {
         }
         let seg = usize::from(addr >= 0x54);
         self.spds[seg].insert(addr, bytes);
+        self.recompute_spd_bytes();
     }
 
     fn execute_smb(&mut self, seg: usize) {
@@ -362,7 +417,9 @@ impl Imc0 {
                     let off = usize::from(self.spd_page[seg]) * 256 + ba;
                     if let Some(&b0) = spd.get(off) {
                         let data = if is_word {
-                            let b1 = spd.get(off + 1).copied().unwrap_or(0xff);
+                            // EE1004 word reads wrap within the active 256-byte page.
+                            let off1 = usize::from(self.spd_page[seg]) * 256 + ((ba + 1) & 0xff);
+                            let b1 = spd.get(off1).copied().unwrap_or(0xff);
                             u32::from(u16::from_le_bytes([b0, b1]))
                         } else {
                             u32::from(b0)
@@ -401,7 +458,17 @@ impl Device for Imc0 {
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         self.inner.write(offset, width, value);
         for seg in 0..2 {
-            let cmd_off = 0x184 + (seg as u64) * 0x10;
+            let stat_off = 0x180 + (seg as u64) * 0x10;
+            let cmd_off = stat_off + 4;
+            let cntl_off = stat_off + 8;
+            if (cntl_off..cntl_off + 4).contains(&offset) {
+                let cntl = self.inner.read_u32(cntl_off);
+                // Holding SMB_CKOVRD low with SMB_SOFT_RST set recovers a sticky SMB_BUSY.
+                if cntl & Self::SMB_SOFT_RST != 0 && cntl & Self::SMB_CKOVRD == 0 {
+                    let stat = self.inner.read_u32(stat_off);
+                    self.inner.write_u32(stat_off, stat & !Self::SMB_BUSY);
+                }
+            }
             if (cmd_off..cmd_off + 4).contains(&offset) {
                 let cmd = self.inner.read_u32(cmd_off);
                 if cmd & 0x8000_0000 != 0 {
@@ -421,6 +488,8 @@ impl Device for Imc0 {
 
     fn reset(&mut self) {
         self.inner.reset();
+        self.inner.write_u32(0x188, Self::SMB_DIS_WRT);
+        self.inner.write_u32(0x198, Self::SMB_DIS_WRT);
         self.spd_page = [0, 0];
         self.trace_events.clear();
     }
@@ -534,8 +603,11 @@ pub struct Grantley {
     pub reset_control: ResetControl,
     pub ich: IchSouthbridge,
     high_ram: HighRam,
-    /// Active uncore bus number (reset default `0xff` on socket 0).
+    /// Active uncore bus number (reset default `0x01` on socket 0).
     pub uncore_bus: u8,
+    /// Tracked `IA32_SMRR_PHYSBASE` (`0x1f2`) and `IA32_SMRR_PHYSMASK` (`0x1f3`).
+    smrr_physbase: u64,
+    smrr_physmask: u64,
     /// Pre-populated direct RAM in MiB when running without firmware raminit.
     direct_ram_mb: Option<u32>,
 }
@@ -674,20 +746,15 @@ impl Grantley {
             ssata.header.interrupt_pin.set(1);
         }
 
-        let mut mei_dev = Mei::new(mei);
-        // Wellsburg SPS/ME10 firmware status defaults (let firmware observe normal SPS).
-        mei_dev.hfs.set(0x0000_0245);
-
+        let mei_dev = Mei::new_sps(mei);
         let mei2_dev = ich.functions.remove(&MEI2).map(|f| {
-            let mut m = Mei::new(Identity {
+            Mei::new_sps(Identity {
                 vendor: f.header.vendor.get(),
                 device: f.header.device.get(),
                 revision: f.header.revision_class.get() as u8,
                 class: f.header.revision_class.get() >> 8,
                 header_type: f.header.header_type.get(),
-            });
-            m.hfs.set(0x0000_0245);
-            m
+            })
         });
 
         Self {
@@ -703,17 +770,36 @@ impl Grantley {
             ),
             pcu1: Pcu1::new(pcu1_id),
             mei: mei_dev,
-            mei_mmio: MeiMmio::new(),
+            mei_mmio: MeiMmio::new_sps(),
             mei2: mei2_dev,
-            mei2_mmio: MeiMmio::new(),
+            mei2_mmio: MeiMmio::new_sps(),
             hpet: Hpet::new(clock),
             iobp: Iobp::default(),
             reset_control: ResetControl::default(),
             ich,
             high_ram: HighRam::default(),
             uncore_bus: DEFAULT_UNCORE_BUS,
+            smrr_physbase: 0,
+            smrr_physmask: 0,
             direct_ram_mb: None,
         }
+    }
+
+    pub fn with_cores(mut self, cores: usize) -> Self {
+        let mask = if cores >= 18 {
+            0x3_ffff
+        } else {
+            (1u32 << cores.max(1)) - 1
+        };
+        if let Some(ubox6) = self.uncore_functions.get_mut(&(UBOX_DEV, UBOX_MISC_FN)) {
+            ubox6.write_u32(0xb4, mask);
+        }
+        if let Some(pcu3) = self.uncore_functions.get_mut(&(PCU_DEV, PCU_CAP_FN)) {
+            pcu3.write_u32(0x98, mask);
+            pcu3.write_u32(0x9c, mask);
+            pcu3.write_u32(0xb4, mask);
+        }
+        self
     }
 
     pub fn attach_spd(&mut self, addr: u8, bytes: Vec<u8>) {
@@ -877,23 +963,53 @@ impl Grantley {
         (base != 0).then_some(base)
     }
 
-    fn ram_offset(&mut self, addr: u64, _access: Access) -> Option<u64> {
+    fn in_protected_smram(&mut self, addr: u64, access: Access) -> bool {
+        if access.smm {
+            return false;
+        }
+        // CPU SMRAM protection follows IA32_SMRR_PHYSBASE/PHYSMASK (MSR 0x1f2/0x1f3)
+        // once valid (bit 11).
+        if self.smrr_physmask & (1 << 11) != 0 {
+            let mask = self.smrr_physmask & 0x0000_0fff_ffff_f000;
+            let base = self.smrr_physbase & mask;
+            if (addr & mask) == base {
+                return true;
+            }
+        }
+        // When TSEG is programmed and SMRR is valid, also gate TSEG_BASE..=TSEG_LIMIT.
+        if self.smrr_physmask & (1 << 11) != 0
+            && let Some(map) = self.iio_functions.get_mut(&IIO_MAP)
+        {
+            let base_mb = (map.read_u32(TSEG_BASE_OFF) >> 20) & 0xfff;
+            let limit_mb = (map.read_u32(TSEG_LIMIT_OFF) >> 20) & 0xfff;
+            if base_mb <= limit_mb && limit_mb != 0 {
+                let start = u64::from(base_mb) << 20;
+                let end = u64::from(limit_mb + 1) << 20;
+                if (start..end).contains(&addr) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
         let ram_bytes = if let Some(mb) = self.direct_ram_mb {
             u64::from(mb) << 20
         } else {
+            if addr >= GIB4 || self.in_protected_smram(addr, access) {
+                return None;
+            }
+            let spd_cap = self.imc0.spd_bytes();
             let map = self.iio_functions.get_mut(&IIO_MAP)?;
             let tolm = map.read_u32(TOLM_OFF);
-            if tolm == 0 {
+            if tolm == 0 || spd_cap == 0 {
                 return None;
             }
             // IIO TOLM bits 31:26 encode the inclusive 64 MiB top-of-low-memory granule.
-            let tolm_end = (u64::from(tolm >> 26) + 1) << 26;
-            if addr >= tolm_end && addr < GIB4 {
-                return None;
-            }
-            let _ = (TSEG_BASE_OFF, TSEG_LIMIT_OFF);
-            let low_top = tolm_end.min(3 << 30);
-            if addr >= GIB4 {
+            let tolm_end = ((u64::from(tolm >> 26) + 1) << 26).min(GIB4);
+            let low_top = tolm_end.min(spd_cap);
+            if addr >= low_top {
                 return None;
             }
             self.ich.ram.grow(low_top as usize);
@@ -906,7 +1022,18 @@ impl Grantley {
         if self.direct_ram_mb.is_some() || addr < GIB4 {
             return None;
         }
+        let spd_cap = self.imc0.spd_bytes();
         let map = self.iio_functions.get_mut(&IIO_MAP)?;
+        let tolm = map.read_u32(TOLM_OFF);
+        let tolm_end = if tolm == 0 {
+            0
+        } else {
+            ((u64::from(tolm >> 26) + 1) << 26).min(GIB4)
+        };
+        let high_cap = spd_cap.saturating_sub(tolm_end);
+        if high_cap == 0 {
+            return None;
+        }
         let tohm_lo = map.read_u32(TOHM_OFF);
         let tohm_hi = map.read_u32(TOHM_OFF + 4);
         let tohm_raw = (u64::from(tohm_hi) << 32) | u64::from(tohm_lo);
@@ -914,7 +1041,7 @@ impl Grantley {
             return None;
         }
         // IIO TOHM (5.0:0xd4/0xd8) bits 63:26 encode the last 64 MiB block of high DRAM.
-        let tohm_end = ((tohm_raw >> 26) + 1) << 26;
+        let tohm_end = (((tohm_raw >> 26) + 1) << 26).min(GIB4.saturating_add(high_cap));
         (addr < tohm_end).then_some(addr - GIB4)
     }
 }
@@ -952,10 +1079,9 @@ impl Chipset for Grantley {
     }
 
     fn take_reset(&mut self) -> Option<ResetKind> {
-        if let Some(kind) = self.reset_control.take_reset() {
-            return Some(kind);
-        }
-        self.ich.take_reset()
+        self.reset_control
+            .take_reset()
+            .or_else(|| self.ich.take_reset())
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
@@ -1015,19 +1141,20 @@ impl Chipset for Grantley {
             }
         }
 
-        self.imc0.reset();
+        self.imc0.warm_reset();
         self.dram.reset();
         self.pcu1.warm_reset();
         self.mei.reset();
         self.mei_mmio.reset();
         if let Some(mei2) = &mut self.mei2 {
             mei2.reset();
-            mei2.hfs.set(0x0000_0245);
         }
         self.mei2_mmio.reset();
         self.hpet.reset();
         self.iobp.reset();
         self.reset_control.reset();
+        self.smrr_physbase = 0;
+        self.smrr_physmask = 0;
         self.ich.warm_reset();
     }
 
@@ -1039,6 +1166,14 @@ impl Chipset for Grantley {
         None
     }
 
+    fn msr_written(&mut self, index: u32, value: u64) {
+        match index {
+            0x1f2 => self.smrr_physbase = value,
+            0x1f3 => self.smrr_physmask = value,
+            _ => {}
+        }
+    }
+
     fn eoi(&mut self, vector: u8) {
         self.ich.ioapic.eoi(vector);
     }
@@ -1048,12 +1183,6 @@ impl Chipset for Grantley {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        if let Some(offset) = self.ram_offset(addr, access) {
-            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
-        }
-        if let Some(offset) = self.high_ram_offset(addr) {
-            return Some(Hit::new(&mut self.high_ram, offset, "high_ram").quiet());
-        }
         if let Some((base, size)) = self.mmcfg_window()
             && let Some(offset) = within(addr, base, size)
         {
@@ -1091,6 +1220,12 @@ impl Chipset for Grantley {
         {
             return Some(Hit::new(&mut self.iobp, offset, "iobp"));
         }
+        if let Some(offset) = self.ram_offset(addr, access) {
+            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
+        }
+        if let Some(offset) = self.high_ram_offset(addr) {
+            return Some(Hit::new(&mut self.high_ram, offset, "high_ram").quiet());
+        }
         self.ich.decode_mmio(addr)
     }
 
@@ -1106,5 +1241,111 @@ impl Chipset for Grantley {
             return Some(Hit::new(&mut self.reset_control, 0, "rst_cnt"));
         }
         self.ich.decode_port(port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(device: u16, class: u32) -> Identity {
+        Identity {
+            vendor: 0x8086,
+            device,
+            revision: 0x02,
+            class,
+            header_type: 0x80,
+        }
+    }
+
+    fn grantley() -> Grantley {
+        Grantley::new(
+            vec![0; 0x1000],
+            id(0x8d47, 0x06_01_00),
+            id(0x8d3a, 0x07_80_00),
+            [(MEI2, id(0x8d3b, 0x07_80_00))],
+            [(IIO_MAP, id(0x2f28, 0x08_80_00))],
+            [
+                ((SAD_DEV, SAD_FN), id(0x2ffd, 0x08_80_00)),
+                ((UBOX_DEV, UBOX_BUSNO_FN), id(0x2f1f, 0x08_80_00)),
+                ((PCU_DEV, PCU_MB_FN), id(0x2f99, 0x08_80_00)),
+            ],
+            Clock::new(),
+        )
+    }
+
+    #[test]
+    fn grantley_enforces_sps_smbus_pcu_iobp_smrr_and_w1c() {
+        let mut g = grantley();
+        // Wellsburg SPS HECI personality.
+        assert_eq!(g.mei.hfs.get(), crate::bd82x6x::HFS_SPS_NORMAL);
+        assert_eq!(g.mei.uma.get(), 0);
+        assert_eq!(
+            g.mei2.as_ref().unwrap().hfs.get(),
+            crate::bd82x6x::HFS_SPS_NORMAL
+        );
+
+        // SMB_DIS_WRT (bit 26) resets to 1 and sticky SMB_BUSY survives warm reset.
+        assert_ne!(g.imc0.read(0x188, Width::B4) & (1 << 26), 0);
+        g.imc0.inner.write_u32(0x180, 1 << 28);
+        g.warm_reset();
+        assert_ne!(g.imc0.read(0x180, Width::B4) & (1 << 28), 0);
+        assert_ne!(g.imc0.read(0x188, Width::B4) & (1 << 26), 0);
+        // Holding SMB_CKOVRD low + SMB_SOFT_RST recovers SMB_BUSY.
+        g.imc0.write(0x188, Width::B4, 1 << 10);
+        assert_eq!(g.imc0.read(0x180, Width::B4) & (1 << 28), 0);
+
+        // MC_BIOS_REQ latches QCLK into MC_BIOS_DATA only on warm reset.
+        g.pcu1.write(0x98, Width::B4, 0x8000_000e);
+        assert_eq!(g.pcu1.read(0x9c, Width::B4), 0);
+        g.warm_reset();
+        assert_eq!(g.pcu1.read(0x9c, Width::B4), 0x0e);
+
+        // IOBP reports failure on unknown opcode.
+        g.iobp.write(8, Width::B2, (0x99u64 << 8) | 1);
+        assert_eq!(g.iobp.read(8, Width::B2) & 0x7, 0x2);
+
+        // Real 16 GiB SPD attached + TOLM = 2 GiB + MMCFG at 0x8000_0000 (256 MiB).
+        let spd = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../roms/leopard/HMA42GR7MFR4N-TF.spd"
+        ));
+        if let Ok(spd) = spd {
+            g.attach_spd(0x50, spd);
+            assert_eq!(g.imc0.spd_bytes(), 16u64 << 30);
+            g.iio_functions
+                .get_mut(&IIO_MAP)
+                .unwrap()
+                .write_u32(TOLM_OFF, 0x8000_0000);
+            g.uncore_functions
+                .get_mut(&(SAD_DEV, SAD_FN))
+                .unwrap()
+                .write_u32(MMCFG_RULE_OFF, 0x7c00_0001); // overlaps low RAM intentionally
+            assert_ne!(
+                g.memory(0x7c00_0000, Access::default()).unwrap().label,
+                "ram"
+            );
+            // SMRR hides range from non-SMM access while remaining visible in SMM.
+            g.msr_written(0x1f2, 0x7f00_0000);
+            g.msr_written(0x1f3, 0x0000_0fff_ff00_0800);
+            assert!(g.ram_offset(0x7f00_0000, Access::default()).is_none());
+            assert!(
+                g.ram_offset(
+                    0x7f00_0000,
+                    Access {
+                        smm: true,
+                        ..Access::default()
+                    }
+                )
+                .is_some()
+            );
+        }
+
+        // Sub-dword write to byte 1 of ALERTSIGNAL must not clear bit 0.
+        g.dram.dp.write_u32(0x164, 1);
+        g.dram.write(DP_BASE + 0x165, Width::B1, 0xff);
+        assert_eq!(g.dram.dp.read_u32(0x164) & 1, 1);
+        g.dram.write(DP_BASE + 0x164, Width::B1, 1);
+        assert_eq!(g.dram.dp.read_u32(0x164) & 1, 0);
     }
 }

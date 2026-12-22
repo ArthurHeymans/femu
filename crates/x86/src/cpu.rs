@@ -349,9 +349,9 @@ impl Tlb {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SmmUpper {
-    pub seg_base_hi: [u32; 6],
-    pub gdtr_base_hi: u32,
-    pub idtr_base_hi: u32,
+    pub seg: [Segment; 6],
+    pub gdtr: Table,
+    pub idtr: Table,
     pub cr3_hi: u32,
     pub ldtr: Segment,
     pub tr: Segment,

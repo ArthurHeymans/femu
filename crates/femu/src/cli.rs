@@ -46,14 +46,14 @@ options:
                            repeatable, in order (both sides take \\r \\n \\t
                            \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
                            --expect-serial then counts only later output
-                           (--machine ast2500)
+                           (--machine ast2500, leopard)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
   --spd <address>=<file>   put a memory module's SPD EEPROM on the SMBus, for
                            example 0x50=dimm.bin; without one the slots are empty
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
-                           port 0 on X220, NVMe on AMD boards); writes stay in memory
+                           port 0 on X220/Leopard, NVMe on AMD boards); writes stay in memory
   --save-disk <file>       save the (possibly modified) primary disk after the run
   --fw16-bay <mode>        empty (default), dual-x4, gpu, gpu-timeout
   --fw16-lid <state>       open or close; append @text or +<ms>ms@text to any EC

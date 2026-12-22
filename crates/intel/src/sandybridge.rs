@@ -498,10 +498,6 @@ impl Chipset for SandyBridge {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        if let Some(offset) = self.ram_offset(addr, access) {
-            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
-        }
-
         let enabled = |base: u64| base & 1 != 0;
         let window = |base: u64, len: u64| {
             enabled(base).then(|| within(addr, base & 0x7f_ffff_ffff & !(len - 1), len))?
@@ -554,6 +550,9 @@ impl Chipset for SandyBridge {
         // may have come from another processor or before an SMI or RSM.
         if let crate::ich::IchSpi::Pch(spi) = &self.ich.spi {
             spi.set_in_smm(access.smm);
+        }
+        if let Some(offset) = self.ram_offset(addr, access) {
+            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
         }
         // Sandy Bridge owns IGD (00:02.0) directly; never fall through to
         // IchSouthbridge's legacy GMA950 decoder when DEVEN.D2EN is clear.

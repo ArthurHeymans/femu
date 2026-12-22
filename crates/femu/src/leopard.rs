@@ -88,7 +88,7 @@ const IIO_FUNCTIONS: &[(Bdf, Identity)] = &[
     (Bdf::new(0, 0x05, 4), intel(0x2f2c, 0x02, 0x08_00_20, 0x80)), // IOAPIC
 ];
 
-/// Haswell-EP uncore functions on the CPU uncore bus (default `0xff`).
+/// Haswell-EP uncore functions on the CPU uncore bus (default `0x01`).
 const UNCORE_FUNCTIONS: &[((u8, u8), Identity)] = &[
     ((0x08, 0), intel(0x2f80, 0x02, 0x08_80_00, 0x80)), // QPI 0
     ((0x08, 3), intel(0x2f83, 0x02, 0x08_80_00, 0x80)), // QPI 0 Link/PHY
@@ -115,15 +115,14 @@ const UNCORE_FUNCTIONS: &[((u8, u8), Identity)] = &[
     ((0x10, 7), intel(0x2f1f, 0x02, 0x08_80_00, 0x80)), // UBOX Scratchpad
     ((0x12, 0), intel(0x2fa0, 0x02, 0x08_80_00, 0x80)), // HA0
     ((0x12, 1), intel(0x2f30, 0x02, 0x11_01_00, 0x80)), // HA0 PMON
-    ((0x12, 4), intel(0x2f60, 0x02, 0x08_80_00, 0x80)), // HA1
     ((0x13, 0), intel(0x2fa8, 0x02, 0x08_80_00, 0x80)), // iMC0 Main
     ((0x13, 1), intel(0x2f71, 0x02, 0x08_80_00, 0x80)), // iMC0 RAS
     ((0x13, 2), intel(0x2faa, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch0
     ((0x13, 3), intel(0x2fab, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch1
-    ((0x14, 0), intel(0x2fb0, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch0 Thermal
-    ((0x14, 1), intel(0x2fb1, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch1 Thermal
-    ((0x14, 2), intel(0x2fb2, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch0 Error
-    ((0x14, 3), intel(0x2fb3, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch1 Error
+    ((0x14, 0), intel(0x2fb0, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch0 Ctl / Thermal
+    ((0x14, 1), intel(0x2fb1, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch1 Ctl / Thermal
+    ((0x14, 2), intel(0x2fb2, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch0 DP / Error
+    ((0x14, 3), intel(0x2fb3, 0x02, 0x08_80_00, 0x80)), // iMC0 Ch1 DP / Error
     ((0x14, 4), intel(0x2fbc, 0x02, 0x08_80_00, 0x80)), // DDRIO 0
     ((0x14, 5), intel(0x2fbd, 0x02, 0x08_80_00, 0x80)), // DDRIO 0 Ext
     ((0x14, 6), intel(0x2fbe, 0x02, 0x08_80_00, 0x80)), // DDRIO 0/1 Pair
@@ -163,6 +162,7 @@ impl Device for SharedUart {
 
 pub struct LeopardOptions {
     pub disk: Option<Vec<u8>>,
+    pub cores: usize,
 }
 
 pub fn chipset(
@@ -179,7 +179,8 @@ pub fn chipset(
         IIO_FUNCTIONS.iter().copied(),
         UNCORE_FUNCTIONS.iter().copied(),
         clock.clone(),
-    );
+    )
+    .with_cores(opts.cores);
     // GPIO9 high selects AST2400 (vs AST1010) on Quanta F06.
     chipset.set_gpio_lvl_strap(1 << 9);
     // GPIO45 (bit 13) and GPIO55 (bit 23) on GP_LVL2 high select normal boot

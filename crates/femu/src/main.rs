@@ -182,11 +182,19 @@ where
             chipset.attach_pci_endpoint(Bdf::new(0, 0x1e, 0), Box::new(ctrl));
         }
     }
-    let usb_bus = chipset
-        .pci_endpoints
-        .get(&Bdf::new(0, 0x1d, 7))
-        .and_then(|ep| ep.as_any().downcast_ref::<femu_usb::EhciController>())
-        .map(|ehci| ehci.bus.clone());
+    let usb_bus = [
+        Bdf::new(0, 0x1d, 7),
+        Bdf::new(0, 0x1d, 0),
+        Bdf::new(0, 0x1a, 0),
+    ]
+    .into_iter()
+    .find_map(|bdf| {
+        chipset
+            .pci_endpoints
+            .get(&bdf)
+            .and_then(|ep| ep.as_any().downcast_ref::<femu_usb::EhciController>())
+            .map(|ehci| ehci.bus.clone())
+    });
     if let Some(ref bus) = usb_bus {
         let usb_disk = setup::read_usb_disk(options)?;
         setup::attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
@@ -369,7 +377,10 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 flash,
                 clock.clone(),
                 options.console.writer(),
-                leopard::LeopardOptions { disk },
+                leopard::LeopardOptions {
+                    disk,
+                    cores: options.cores,
+                },
             );
             for &(addr, ref bytes) in &spds {
                 chipset.attach_spd(addr, bytes.clone());

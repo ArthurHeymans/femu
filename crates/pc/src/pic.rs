@@ -15,6 +15,7 @@ pub struct I8259 {
     /// Which initialisation word the next data write is, if any.
     init_step: Option<u8>,
     expects_icw4: bool,
+    auto_eoi: bool,
     read_in_service: bool,
 }
 
@@ -28,7 +29,9 @@ impl I8259 {
     }
 
     fn acknowledge(&mut self, input: u8) {
-        self.in_service |= 1 << input;
+        if !self.auto_eoi {
+            self.in_service |= 1 << input;
+        }
         if self.level_triggered & 1 << input == 0 {
             self.requests &= !(1 << input);
         }
@@ -52,6 +55,7 @@ impl Device for I8259 {
             (0, _) if value & 0x10 != 0 => {
                 (self.mask, self.in_service, self.requests) = (0, 0, 0);
                 self.read_in_service = false;
+                self.auto_eoi = false;
                 self.expects_icw4 = value & 1 != 0;
                 self.init_step = Some(2);
             }
@@ -76,6 +80,10 @@ impl Device for I8259 {
                 self.init_step = Some(3);
             }
             (_, Some(3)) => self.init_step = self.expects_icw4.then_some(4),
+            (_, Some(4)) => {
+                self.auto_eoi = value & 0x02 != 0;
+                self.init_step = None;
+            }
             (_, Some(_)) => self.init_step = None,
             (_, None) => self.mask = value,
         }
@@ -162,10 +170,12 @@ impl Pic {
         let Some(input) = self.master.highest() else {
             return self.master.vector_base + 7;
         };
-        self.master.in_service |= 1 << input;
         if input != CASCADE {
             self.master.acknowledge(input);
             return self.master.vector_base + input;
+        }
+        if !self.master.auto_eoi {
+            self.master.in_service |= 1 << input;
         }
         match self.slave.highest() {
             Some(input) => {
@@ -281,5 +291,24 @@ mod tests {
         assert!(!pic.pending());
         // Acknowledging a request that is gone is the spurious interrupt.
         assert_eq!(pic.acknowledge(), 0x0f);
+    }
+
+    #[test]
+    fn auto_eoi_does_not_leave_in_service_set() {
+        let (mut pic, lines) = pic();
+        // Reinitialize master with ICW4 AEOI (bit 1) set.
+        pic.master.write(0, Width::B1, 0x11);
+        pic.master.write(1, Width::B1, 0x08);
+        pic.master.write(1, Width::B1, 0x04);
+        pic.master.write(1, Width::B1, 0x03); // 8086 mode + AEOI
+        pic.master.write(1, Width::B1, 0x00);
+
+        lines[4].pulse();
+        lines[1].pulse();
+        assert_eq!(pic.acknowledge(), 0x09);
+        assert!(pic.pending(), "AEOI allows lower-priority IRQ immediately");
+        assert_eq!(pic.acknowledge(), 0x0c);
+        pic.master.write(0, Width::B1, 0x0b); // read ISR
+        assert_eq!(pic.master.read(0, Width::B1), 0);
     }
 }

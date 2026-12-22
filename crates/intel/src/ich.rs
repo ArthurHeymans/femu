@@ -902,9 +902,11 @@ impl IchSouthbridge {
         (reg & 0x80 == 0).then_some(reg & 0x0f)
     }
 
-    /// RCBA `(DxxIP, DxxIR)` register offsets for bus-0 ICH/PCH devices 25..=31.
+    /// RCBA `(DxxIP, DxxIR)` register offsets for bus-0 ICH/PCH devices.
     fn device_ip_ir_offsets(device: u8) -> Option<(u64, u64)> {
         match device {
+            20 => Some((0x3128, 0x3160)), // xHCI (Panther Point / Lynx Point / C610)
+            22 => Some((0x3124, 0x315c)), // MEI (Ibex Peak / Cougar Point / Lynx Point / C610)
             25 => Some((0x3118, 0x3150)),
             26 => Some((0x3114, 0x314c)),
             27 => Some((0x3110, 0x3148)),

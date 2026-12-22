@@ -350,10 +350,6 @@ impl Chipset for I945Ich7 {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        if let Some(offset) = self.ram_offset(addr, access) {
-            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
-        }
-
         let enabled = |base: u32| base & 1 != 0;
         let window = |base: u32, align: u32, len: u64| {
             enabled(base).then(|| within(addr, u64::from(base & !(align - 1)), len))?
@@ -381,6 +377,10 @@ impl Chipset for I945Ich7 {
             && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
         {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
+        }
+
+        if let Some(offset) = self.ram_offset(addr, access) {
+            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
         }
         self.ich.decode_mmio(addr)
     }

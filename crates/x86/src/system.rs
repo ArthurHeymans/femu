@@ -689,13 +689,19 @@ impl Cpu {
 mod save {
     use super::{Env, Width};
 
-    pub const GPR64: u64 = 0xfd00;
-    pub const RIP64: u64 = 0xfd80;
+    pub const GDTR_UPPER_BASE: u64 = 0xfdd0;
+    pub const LDTR_UPPER_BASE: u64 = 0xfdd4;
+    pub const IDTR_UPPER_BASE: u64 = 0xfdd8;
     pub const HIDDEN_SEGMENTS: u64 = 0xfe00;
+    pub const CR4_EM64T: u64 = 0xfe40;
     pub const GDTR: u64 = 0xfe48;
     pub const IDTR: u64 = 0xfe50;
     pub const CR4: u64 = 0xfe58;
     pub const EFER: u64 = 0xfe5c;
+    pub const GDTR_BASE_EM64T: u64 = 0xfe8c;
+    pub const IDTR_BASE_EM64T: u64 = 0xfe94;
+    pub const LDTR_BASE_EM64T: u64 = 0xfe9c;
+    pub const CS_BASE: u64 = 0xfee4;
     pub const IEDBASE: u64 = 0xfeec;
 
     pub const SEG_FLAG_BIG: u64 = 1;
@@ -733,7 +739,17 @@ mod save {
     pub const IO_ECX: u64 = 0xff08;
     pub const IO_ESI: u64 = 0xff0c;
     pub const IO_EIP: u64 = 0xff10;
+    pub const GPR_EM64T: u64 = 0xff1c;
     pub const SELECTORS: u64 = 0xffa8;
+    pub const LDTR_SEL: u64 = 0xffc0;
+    pub const TR_SEL: u64 = 0xffc4;
+    pub const DR7_EM64T: u64 = 0xffc8;
+    pub const DR6_EM64T: u64 = 0xffd0;
+    pub const RIP_EM64T: u64 = 0xffd8;
+    pub const EFER_EM64T: u64 = 0xffe0;
+    pub const RFLAGS_EM64T: u64 = 0xffe8;
+    pub const CR3_EM64T: u64 = 0xfff0;
+    pub const CR0_EM64T: u64 = 0xfff8;
     pub const DR7: u64 = 0xffc8;
     pub const DR6: u64 = 0xffcc;
     pub const GENERAL: u64 = 0xffd0;
@@ -742,6 +758,10 @@ mod save {
     pub const CR3: u64 = 0xfff8;
     pub const CR0: u64 = 0xfffc;
 }
+
+/// Intel 64 SMM save-state GPR order starting at `SMBASE + 0xff1c`:
+/// `R15..=R8, RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI`.
+const INTEL_EM64T_GPR_ORDER: [usize; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
 /// Revision 2 of the legacy 32-bit save map (P6 / Pentium M / Yonah), with
 /// I/O restart (bit 16) and SMBASE relocation (bit 17).
@@ -800,72 +820,148 @@ impl Cpu {
                 }
             }
             crate::SmmFormat::Intel | crate::SmmFormat::IntelEm64t101 => {
-                for (index, value) in self.gpr.iter().enumerate() {
-                    env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
-                }
-                env.mem_write(base + save::RIP64, Width::B8, self.ip);
+                let use_em64t = self.smm_format == crate::SmmFormat::IntelEm64t101
+                    || self.efer & crate::cpu::EFER_LME != 0;
+                // Keep hidden descriptor/upper-base state outside guest SMRAM so
+                // reserved regions (such as `0xfe60..0xfe84`) stay untouched.
                 self.smm_upper = Some(crate::cpu::SmmUpper {
-                    seg_base_hi: self.seg.map(|s| save::hi_u32(s.base)),
-                    gdtr_base_hi: save::hi_u32(self.gdtr.base),
-                    idtr_base_hi: save::hi_u32(self.idtr.base),
+                    seg: self.seg,
+                    gdtr: self.gdtr,
+                    idtr: self.idtr,
                     cr3_hi: save::hi_u32(self.cr3),
                     ldtr: self.ldtr,
                     tr: self.tr,
                 });
-                let mut put =
-                    |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
-                for (index, value) in self.gpr[..8].iter().enumerate() {
-                    put(
-                        save::GENERAL + 4 * u64::try_from(index).unwrap_or(0),
-                        *value,
-                    );
-                }
-                for (index, segment) in self.seg.iter().enumerate() {
-                    let idx = u64::try_from(index).unwrap_or(0);
-                    let hidden = save::HIDDEN_SEGMENTS + 12 * idx;
-                    put(save::SELECTORS + 4 * idx, segment.selector.into());
-                    put(hidden, u64::from(save::lo_u32(segment.base)));
-                    put(hidden + 4, segment.limit.into());
-                    let flags_bits = if segment.big { save::SEG_FLAG_BIG } else { 0 }
-                        | if segment.long { save::SEG_FLAG_LONG } else { 0 };
-                    put(hidden + 8, flags_bits);
-                }
-                put(save::GDTR, u64::from(save::lo_u32(self.gdtr.base)));
-                put(save::GDTR + 4, self.gdtr.limit.into());
-                put(save::IDTR, u64::from(save::lo_u32(self.idtr.base)));
-                put(save::IDTR + 4, self.idtr.limit.into());
-                put(save::CR4, self.cr4);
-                put(save::EFER, self.efer);
-                let revision = if self.smm_format == crate::SmmFormat::IntelEm64t101 {
-                    put(save::IEDBASE, self.iedbase.into());
-                    SMM_REVISION_EM64T101
-                } else if self.efer & crate::cpu::EFER_LME != 0 {
-                    SMM_REVISION_EM64T100
-                } else {
-                    SMM_REVISION_LEGACY
-                };
-                put(save::SMBASE, base);
-                put(save::REVISION, revision);
-                put(save::DR7, self.dr[7]);
-                put(save::DR6, self.dr[6]);
-                put(save::EIP, self.ip);
-                put(save::EFLAGS, self.flags.into());
-                put(save::CR3, u64::from(save::lo_u32(self.cr3)));
-                put(save::CR0, self.cr0);
                 let (io_edi, io_ecx, io_esi, io_eip) = match self.last_io {
                     Some(io) => (io.edi, io.ecx, io.esi, io.ip),
                     None => (0, 0, 0, 0),
                 };
-                put(save::IO_EDI, io_edi);
-                put(save::IO_ECX, io_ecx);
-                put(save::IO_ESI, io_esi);
-                put(save::IO_EIP, io_eip);
+                env.mem_write(base + save::IO_EDI, Width::B4, io_edi);
+                env.mem_write(base + save::IO_ECX, Width::B4, io_ecx);
+                env.mem_write(base + save::IO_ESI, Width::B4, io_esi);
+                env.mem_write(base + save::IO_EIP, Width::B4, io_eip);
                 env.mem_write(base + save::IO_RESTART, Width::B2, 0);
                 env.mem_write(
                     base + save::AUTO_HALT_RESTART,
                     Width::B2,
                     self.halted.into(),
                 );
+                env.mem_write(base + save::SMBASE, Width::B4, base);
+                if self.smm_format == crate::SmmFormat::IntelEm64t101 {
+                    env.mem_write(base + save::IEDBASE, Width::B4, self.iedbase.into());
+                }
+                let revision = if self.smm_format == crate::SmmFormat::IntelEm64t101 {
+                    SMM_REVISION_EM64T101
+                } else if use_em64t {
+                    SMM_REVISION_EM64T100
+                } else {
+                    SMM_REVISION_LEGACY
+                };
+                env.mem_write(base + save::REVISION, Width::B4, revision);
+                if use_em64t {
+                    // Intel 64 SMM State-Save Area (EM64T rev 30100/30101).
+                    env.mem_write(
+                        base + save::GDTR_UPPER_BASE,
+                        Width::B4,
+                        u64::from(save::hi_u32(self.gdtr.base)),
+                    );
+                    env.mem_write(
+                        base + save::LDTR_UPPER_BASE,
+                        Width::B4,
+                        u64::from(save::hi_u32(self.ldtr.base)),
+                    );
+                    env.mem_write(
+                        base + save::IDTR_UPPER_BASE,
+                        Width::B4,
+                        u64::from(save::hi_u32(self.idtr.base)),
+                    );
+                    env.mem_write(base + save::CR4_EM64T, Width::B4, self.cr4);
+                    env.mem_write(
+                        base + save::GDTR_BASE_EM64T,
+                        Width::B4,
+                        u64::from(save::lo_u32(self.gdtr.base)),
+                    );
+                    env.mem_write(
+                        base + save::IDTR_BASE_EM64T,
+                        Width::B4,
+                        u64::from(save::lo_u32(self.idtr.base)),
+                    );
+                    env.mem_write(
+                        base + save::LDTR_BASE_EM64T,
+                        Width::B4,
+                        u64::from(save::lo_u32(self.ldtr.base)),
+                    );
+                    env.mem_write(
+                        base + save::CS_BASE,
+                        Width::B4,
+                        u64::from(save::lo_u32(self.seg[seg::CS].base)),
+                    );
+                    for (slot, &reg) in INTEL_EM64T_GPR_ORDER.iter().enumerate() {
+                        env.mem_write(
+                            base + save::GPR_EM64T + 8 * slot as u64,
+                            Width::B8,
+                            self.gpr[reg],
+                        );
+                    }
+                    for (index, segment) in self.seg.iter().enumerate() {
+                        env.mem_write(
+                            base + save::SELECTORS + 4 * index as u64,
+                            Width::B4,
+                            segment.selector.into(),
+                        );
+                    }
+                    env.mem_write(base + save::LDTR_SEL, Width::B4, self.ldtr.selector.into());
+                    env.mem_write(base + save::TR_SEL, Width::B4, self.tr.selector.into());
+                    env.mem_write(base + save::DR7_EM64T, Width::B8, self.dr[7]);
+                    env.mem_write(base + save::DR6_EM64T, Width::B8, self.dr[6]);
+                    env.mem_write(base + save::RIP_EM64T, Width::B8, self.ip);
+                    env.mem_write(base + save::EFER_EM64T, Width::B8, self.efer);
+                    env.mem_write(base + save::RFLAGS_EM64T, Width::B8, self.flags.into());
+                    env.mem_write(base + save::CR3_EM64T, Width::B8, self.cr3);
+                    env.mem_write(base + save::CR0_EM64T, Width::B8, self.cr0);
+                } else {
+                    for (index, segment) in self.seg.iter().enumerate() {
+                        let idx = u64::try_from(index).unwrap_or(0);
+                        let hidden = save::HIDDEN_SEGMENTS + 12 * idx;
+                        env.mem_write(
+                            base + hidden,
+                            Width::B4,
+                            u64::from(save::lo_u32(segment.base)),
+                        );
+                        env.mem_write(base + hidden + 4, Width::B4, segment.limit.into());
+                        let flags_bits = if segment.big { save::SEG_FLAG_BIG } else { 0 }
+                            | if segment.long { save::SEG_FLAG_LONG } else { 0 };
+                        env.mem_write(base + hidden + 8, Width::B4, flags_bits);
+                        env.mem_write(
+                            base + save::SELECTORS + 4 * idx,
+                            Width::B4,
+                            segment.selector.into(),
+                        );
+                    }
+                    env.mem_write(
+                        base + save::GDTR,
+                        Width::B4,
+                        u64::from(save::lo_u32(self.gdtr.base)),
+                    );
+                    env.mem_write(base + save::GDTR + 4, Width::B4, self.gdtr.limit.into());
+                    env.mem_write(
+                        base + save::IDTR,
+                        Width::B4,
+                        u64::from(save::lo_u32(self.idtr.base)),
+                    );
+                    env.mem_write(base + save::IDTR + 4, Width::B4, self.idtr.limit.into());
+                    env.mem_write(base + save::CR4, Width::B4, self.cr4);
+                    env.mem_write(base + save::EFER, Width::B4, self.efer);
+                    env.mem_write(base + save::DR7, Width::B4, self.dr[7]);
+                    env.mem_write(base + save::DR6, Width::B4, self.dr[6]);
+                    for (index, value) in self.gpr[..8].iter().enumerate() {
+                        env.mem_write(base + save::GENERAL + 4 * index as u64, Width::B4, *value);
+                    }
+                    env.mem_write(base + save::EIP, Width::B4, self.ip);
+                    env.mem_write(base + save::EFLAGS, Width::B4, self.flags.into());
+                    env.mem_write(base + save::CR3, Width::B4, self.cr3);
+                    env.mem_write(base + save::CR0, Width::B4, self.cr0);
+                }
             }
         }
 
@@ -959,85 +1055,125 @@ impl Cpu {
             env.cr0_written(self.cr0);
             return Ok(());
         }
-        let rip64 = env.mem_read(base + save::RIP64, Width::B8);
-        for (index, reg) in self.gpr.iter_mut().enumerate() {
-            *reg = env.mem_read(base + save::GPR64 + 8 * index as u64, Width::B8);
-        }
+        let revision = env.mem_read(base + save::REVISION, Width::B4);
+        let use_em64t = matches!(revision, SMM_REVISION_EM64T100 | SMM_REVISION_EM64T101);
         let upper = self.smm_upper.take();
-        for (index, seg) in self.seg.iter_mut().enumerate() {
-            let idx = u64::try_from(index).unwrap_or(0);
-            let hidden = save::HIDDEN_SEGMENTS + 12 * idx;
-            let flags_bits = env.mem_read(base + hidden + 8, Width::B4);
-            let base_lo = save::read_u32(env, base + hidden);
-            let base_hi = upper.map_or(0, |u| u.seg_base_hi[index]);
-            *seg = Segment {
-                selector: save::read_u16(env, base + save::SELECTORS + 4 * idx),
-                base: save::join_u64(base_lo, base_hi),
-                limit: save::read_u32(env, base + hidden + 4),
-                big: flags_bits & save::SEG_FLAG_BIG != 0,
-                long: flags_bits & save::SEG_FLAG_LONG != 0,
+        if use_em64t {
+            for (slot, &reg) in INTEL_EM64T_GPR_ORDER.iter().enumerate() {
+                self.gpr[reg] = env.mem_read(base + save::GPR_EM64T + 8 * slot as u64, Width::B8);
+            }
+            if let Some(upper) = upper {
+                self.seg = upper.seg;
+                self.gdtr = upper.gdtr;
+                self.idtr = upper.idtr;
+                self.ldtr = upper.ldtr;
+                self.tr = upper.tr;
+            }
+            for (index, seg) in self.seg.iter_mut().enumerate() {
+                let idx = u64::try_from(index).unwrap_or(0);
+                seg.selector = save::read_u16(env, base + save::SELECTORS + 4 * idx);
+                if index == seg::CS {
+                    let cs_lo = save::read_u32(env, base + save::CS_BASE);
+                    let cs_hi = upper.map_or(0, |u| save::hi_u32(u.seg[index].base));
+                    seg.base = save::join_u64(cs_lo, cs_hi);
+                }
+            }
+            self.gdtr.base = save::join_u64(
+                save::read_u32(env, base + save::GDTR_BASE_EM64T),
+                save::read_u32(env, base + save::GDTR_UPPER_BASE),
+            );
+            self.idtr.base = save::join_u64(
+                save::read_u32(env, base + save::IDTR_BASE_EM64T),
+                save::read_u32(env, base + save::IDTR_UPPER_BASE),
+            );
+            self.ldtr.selector = save::read_u16(env, base + save::LDTR_SEL);
+            self.ldtr.base = save::join_u64(
+                save::read_u32(env, base + save::LDTR_BASE_EM64T),
+                save::read_u32(env, base + save::LDTR_UPPER_BASE),
+            );
+            self.tr.selector = save::read_u16(env, base + save::TR_SEL);
+            self.cr4 = env.mem_read(base + save::CR4_EM64T, Width::B4);
+            self.efer = env.mem_read(base + save::EFER_EM64T, Width::B8);
+            self.cr3 = env.mem_read(base + save::CR3_EM64T, Width::B8);
+            self.cr0 = env.mem_read(base + save::CR0_EM64T, Width::B8);
+            self.dr[7] = env.mem_read(base + save::DR7_EM64T, Width::B8);
+            self.dr[6] = env.mem_read(base + save::DR6_EM64T, Width::B8);
+            self.flags = env.mem_read(base + save::RFLAGS_EM64T, Width::B8) as u32 | 2;
+            let eip = env.mem_read(base + save::RIP_EM64T, Width::B8);
+            let io_eip = env.mem_read(base + save::IO_EIP, Width::B4);
+            self.ip = if env.mem_read(base + save::IO_RESTART, Width::B2) == 0xff {
+                io_eip
+            } else {
+                eip
             };
-        }
-        let gdtr_base = save::join_u64(
-            save::read_u32(env, base + save::GDTR),
-            upper.map_or(0, |u| u.gdtr_base_hi),
-        );
-        let idtr_base = save::join_u64(
-            save::read_u32(env, base + save::IDTR),
-            upper.map_or(0, |u| u.idtr_base_hi),
-        );
-        let cr3 = save::join_u64(
-            save::read_u32(env, base + save::CR3),
-            upper.map_or(0, |u| u.cr3_hi),
-        );
-        let gdtr_limit = save::read_u16(env, base + save::GDTR + 4);
-        let idtr_limit = save::read_u16(env, base + save::IDTR + 4);
-        let mut get = |offset: u64| env.mem_read(base + offset, Width::B4);
-        self.efer = get(save::EFER);
-        if self.efer & crate::cpu::EFER_LME == 0 {
+        } else {
             for (index, reg) in self.gpr[..8].iter_mut().enumerate() {
-                *reg = get(save::GENERAL + 4 * u64::try_from(index).unwrap_or(0));
+                *reg = env.mem_read(
+                    base + save::GENERAL + 4 * u64::try_from(index).unwrap_or(0),
+                    Width::B4,
+                );
+            }
+            for (index, seg) in self.seg.iter_mut().enumerate() {
+                let idx = u64::try_from(index).unwrap_or(0);
+                let hidden = save::HIDDEN_SEGMENTS + 12 * idx;
+                let flags_bits = env.mem_read(base + hidden + 8, Width::B4);
+                *seg = Segment {
+                    selector: save::read_u16(env, base + save::SELECTORS + 4 * idx),
+                    base: save::join_u64(
+                        save::read_u32(env, base + hidden),
+                        upper.map_or(0, |u| save::hi_u32(u.seg[index].base)),
+                    ),
+                    limit: save::read_u32(env, base + hidden + 4),
+                    big: flags_bits & save::SEG_FLAG_BIG != 0,
+                    long: flags_bits & save::SEG_FLAG_LONG != 0,
+                };
+            }
+            self.gdtr = crate::Table {
+                base: save::join_u64(
+                    save::read_u32(env, base + save::GDTR),
+                    upper.map_or(0, |u| save::hi_u32(u.gdtr.base)),
+                ),
+                limit: save::read_u16(env, base + save::GDTR + 4),
+            };
+            self.idtr = crate::Table {
+                base: save::join_u64(
+                    save::read_u32(env, base + save::IDTR),
+                    upper.map_or(0, |u| save::hi_u32(u.idtr.base)),
+                ),
+                limit: save::read_u16(env, base + save::IDTR + 4),
+            };
+            self.cr4 = env.mem_read(base + save::CR4, Width::B4);
+            self.efer = env.mem_read(base + save::EFER, Width::B4);
+            self.dr[7] = env.mem_read(base + save::DR7, Width::B4);
+            self.dr[6] = env.mem_read(base + save::DR6, Width::B4);
+            let eip = env.mem_read(base + save::EIP, Width::B4);
+            let io_eip = env.mem_read(base + save::IO_EIP, Width::B4);
+            self.flags = env.mem_read(base + save::EFLAGS, Width::B4) as u32 | 2;
+            self.cr3 = save::join_u64(
+                save::read_u32(env, base + save::CR3),
+                upper.map_or(0, |u| u.cr3_hi),
+            );
+            self.cr0 = env.mem_read(base + save::CR0, Width::B4);
+            self.ip = if env.mem_read(base + save::IO_RESTART, Width::B2) == 0xff {
+                io_eip
+            } else {
+                eip
+            };
+            if let Some(upper) = upper {
+                self.ldtr = upper.ldtr;
+                self.tr = upper.tr;
             }
         }
-        self.gdtr = crate::Table {
-            base: gdtr_base,
-            limit: gdtr_limit,
-        };
-        self.idtr = crate::Table {
-            base: idtr_base,
-            limit: idtr_limit,
-        };
-        self.cr4 = get(save::CR4);
-        self.smbase = get(save::SMBASE);
+        self.smbase = env.mem_read(base + save::SMBASE, Width::B4);
         if self.smm_format == crate::SmmFormat::IntelEm64t101 {
-            self.iedbase = get(save::IEDBASE) as u32;
+            self.iedbase = env.mem_read(base + save::IEDBASE, Width::B4) as u32;
         }
-        self.dr[7] = get(save::DR7);
-        self.dr[6] = get(save::DR6);
-        let eip = if self.efer & crate::cpu::EFER_LME != 0 {
-            rip64
-        } else {
-            get(save::EIP)
-        };
-        let io_eip = get(save::IO_EIP);
-        self.flags = get(save::EFLAGS) as u32 | 2;
-        self.cr3 = cr3;
-        self.cr0 = get(save::CR0);
         if self.cr0 & crate::cpu::CR0_PG != 0 && self.efer & crate::cpu::EFER_LME != 0 {
             self.efer |= crate::cpu::EFER_LMA;
         } else {
             self.efer &= !crate::cpu::EFER_LMA;
         }
-        self.ip = if env.mem_read(base + save::IO_RESTART, Width::B2) == 0xff {
-            io_eip
-        } else {
-            eip
-        };
         self.halted = env.mem_read(base + save::AUTO_HALT_RESTART, Width::B2) & 1 != 0;
-        if let Some(upper) = upper {
-            self.ldtr = upper.ldtr;
-            self.tr = upper.tr;
-        }
         self.smm = false;
         self.flush_tlb();
         env.cr0_written(self.cr0);
