@@ -6,7 +6,13 @@ use std::io::Write;
 use femu_amd::fabric::CoreCount;
 use femu_amd::phoenix::{Phoenix, PhoenixConfig};
 use femu_amd::psp_boot;
+use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
+use femu_pc::Trace;
+
+use crate::cli::Options;
+use crate::phoenix;
+use crate::setup::SpdEntry;
 
 pub fn chipset(
     flash: Vec<u8>,
@@ -34,4 +40,20 @@ pub fn chipset(
             ..PhoenixConfig::default()
         },
     ))
+}
+
+pub fn run(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+    spds: &[SpdEntry],
+) -> Result<(), Box<dyn Error>> {
+    phoenix::run(
+        options,
+        flash,
+        trace,
+        spds,
+        AmdSoc::Phoenix,
+        |flash, clock, cores| chipset(flash, clock, options.console.writer(), cores),
+    )
 }
