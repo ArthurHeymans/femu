@@ -93,6 +93,7 @@ impl UhciController {
         int_ok || err_ok || res_ok
     }
 
+    /// Also run every tick, so a change of `COMMAND.INTX_DISABLE` takes effect.
     pub(crate) fn update_irq(&self) {
         femu_pci::update_intx_line(
             self.irq_line.as_ref(),
@@ -311,7 +312,6 @@ impl UhciController {
                 link = next_link;
             }
         }
-        self.update_irq();
     }
 
     /// Returns `(next_link_pointer, retired)`.

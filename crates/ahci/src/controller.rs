@@ -634,13 +634,11 @@ impl AhciController {
     }
 
     fn update_irq(&mut self) {
-        if let Some(line) = &self.irq_line {
-            let active = self.pci.ahci_selected()
-                && self.ghc & GHC_IE != 0
-                && self.hba_is != 0
-                && self.pci.func.header.command.get() & femu_pci::CMD_INTX_DISABLE == 0;
-            line.set(active);
-        }
+        femu_pci::update_intx_line(
+            self.irq_line.as_ref(),
+            self.pci.ahci_selected() && self.ghc & GHC_IE != 0 && self.hba_is != 0,
+            self.pci.func.header.command.get(),
+        );
     }
 
     /// Attaches a SATA or ATAPI device to `port` (0-based).

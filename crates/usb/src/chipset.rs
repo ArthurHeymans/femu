@@ -59,6 +59,7 @@ impl PciEndpoint for XhciController {
     fn tick(&mut self, dma: &mut PciDma<'_>) {
         self.set_dma_bme_enabled(dma.bme_allowed());
         self.process(dma.ram_mut());
+        self.update_irq();
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -121,6 +122,7 @@ impl PciEndpoint for EhciController {
     fn tick(&mut self, dma: &mut PciDma<'_>) {
         self.set_dma_bme_enabled(dma.bme_allowed());
         self.process(dma.ram_mut());
+        self.update_irq();
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -278,6 +280,7 @@ impl PciEndpoint for UhciController {
     fn tick(&mut self, dma: &mut PciDma<'_>) {
         self.set_dma_bme_enabled(dma.bme_allowed());
         self.process(dma.ram_mut());
+        self.update_irq();
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -303,4 +306,13 @@ impl PciEndpoint for UhciController {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Lets `endpoint` catch up with the clock and its configuration space, as a
+/// chipset does.
+#[cfg(test)]
+pub(crate) fn tick(endpoint: &mut dyn PciEndpoint) {
+    let mut ram = femu_bus::Ram::new(0x1000);
+    let mut bus = femu_bus::DmaBus::default();
+    endpoint.tick(&mut PciDma::new(&mut ram, &mut bus, true));
 }

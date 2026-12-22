@@ -182,6 +182,7 @@ impl EhciController {
         (self.usbsts_w1c & self.usbintr & 0x3f) != 0
     }
 
+    /// Also run every tick, so a change of `COMMAND.INTX_DISABLE` takes effect.
     pub(crate) fn update_irq(&self) {
         femu_pci::update_intx_line(
             self.irq_line.as_ref(),
@@ -412,7 +413,6 @@ impl EhciController {
         if self.usbcmd & (1 << 4) != 0 && (self.periodiclistbase & !0xfff) != 0 {
             self.process_periodic_schedule(ram);
         }
-        self.update_irq();
     }
 
     fn seg_addr(&self, lo: u32) -> u64 {
@@ -881,12 +881,13 @@ mod tests {
         ehci.update_irq();
         assert!(irq.level());
 
+        // The controller is stopped, so only the tick itself can notice.
         ehci.pci
             .write(0x04, Width::B2, u64::from(femu_pci::CMD_INTX_DISABLE));
-        ehci.update_irq();
+        crate::chipset::tick(&mut ehci);
         assert!(!irq.level());
         ehci.pci.write(0x04, Width::B2, 0);
-        ehci.update_irq();
+        crate::chipset::tick(&mut ehci);
         assert!(irq.level());
 
         // W1C clears USBSTS.USBINT.
