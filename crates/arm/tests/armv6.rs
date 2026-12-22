@@ -389,3 +389,58 @@ fn thumb_ldmia_and_pop_abort_leave_regs_intact() {
     assert_eq!(cpu.r[13], 0x000f_fffc, "SP unchanged on abort");
     assert_eq!(cpu.r[3], 0x3333_3333, "r3 must not be clobbered on abort");
 }
+
+/// The first word is mapped and the second is not. The aborted instruction
+/// must leave its registers alone, but a completed store stays written.
+#[test]
+fn second_word_abort_keeps_registers_and_the_first_store() {
+    const CPSR_F: u32 = 1 << 6;
+    const CPSR_I: u32 = 1 << 7;
+    const LAST_WORD: u32 = 0x000f_fffc;
+    let code = assemble(
+        "armv6k-none-eabi",
+        r#"
+        ldrd r2, r3, [r0], #8
+        strd r2, r3, [r0], #8
+        ldmia r0!, {r2, r3}
+        stmia r0!, {r2, r3}
+        ldrexd r2, r3, [r0]
+        strexd r4, r2, r3, [r0]
+        "#,
+    );
+    for (index, is_store) in [false, true, false, true, false, true]
+        .into_iter()
+        .enumerate()
+    {
+        let mut mem = FlatMem::new(0x20_0000);
+        mem.load(0x100, &code);
+        // Identity-map the first megabyte only.
+        mem.write_u32(0x0001_0000, (3 << 10) | 0x2);
+        mem.write_u32(LAST_WORD, 0xaaaa_bbbb);
+
+        let mut cpu = Cpu::reset();
+        cpu.cp15.ttbr0 = 0x0001_0000;
+        cpu.cp15.dacr = 0x1;
+        cpu.cp15.sctlr |= SCTLR_M | SCTLR_XP;
+        cpu.write_cpsr(femu_arm::Mode::Svc as u32 | CPSR_I | CPSR_F);
+        cpu.r[15] = 0x100 + 4 * index as u32;
+        cpu.r[0] = LAST_WORD;
+        cpu.r[2..5].copy_from_slice(&[0x2222_2222, 0x3333_3333, 0x4444_4444]);
+        // Let the store-exclusive reach memory.
+        cpu.exclusive_addr = Some(LAST_WORD);
+        cpu.step(&mut mem).unwrap();
+
+        assert_eq!(cpu.r[15], 0x10, "instruction {index} must abort");
+        assert_eq!(cpu.r[14], 0x108 + 4 * index as u32, "instruction {index}");
+        assert_eq!(cpu.cp15.dfar, LAST_WORD + 4, "instruction {index}");
+        assert_eq!(cpu.cp15.dfsr & (1 << 11) != 0, is_store);
+        assert_eq!(cpu.r[0], LAST_WORD, "instruction {index} wrote back");
+        assert_eq!(
+            cpu.r[2..5],
+            [0x2222_2222, 0x3333_3333, 0x4444_4444],
+            "instruction {index}"
+        );
+        let first = if is_store { 0x2222_2222 } else { 0xaaaa_bbbb };
+        assert_eq!(mem.read_u32(LAST_WORD), first, "instruction {index}");
+    }
+}
