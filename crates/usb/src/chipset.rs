@@ -35,13 +35,7 @@ impl PciEndpoint for XhciController {
     }
 
     fn mmio_window(&self) -> Option<(u64, u64)> {
-        if self.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let lo = u64::from(self.pci.header.bar[0].get() & !0xf);
-        let hi = u64::from(self.pci.header.bar[1].get());
-        let base = lo | (hi << 32);
-        (base != 0).then_some((base, XHCI_MMIO_LEN))
+        Some((self.pci.header.mmio64_base(0)?, XHCI_MMIO_LEN))
     }
 
     fn bar_device(&mut self) -> Option<&mut dyn Device> {

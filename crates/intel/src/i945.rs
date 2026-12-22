@@ -372,10 +372,7 @@ impl Chipset for I945Ich7 {
             return Some(self.config(bdf, register));
         }
 
-        let hptc = self.ich.rcba.read(0x3404, Width::B1);
-        if hptc & 0x80 != 0
-            && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
-        {
+        if let Some(offset) = self.ich.hpet_offset(addr) {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
         }
 

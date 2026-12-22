@@ -278,6 +278,14 @@ impl Header {
         self.identity
     }
 
+    /// Where the 64-bit MMIO BAR at `index` decodes, if firmware enabled
+    /// memory decoding and assigned it an address.
+    pub fn mmio64_base(&self, index: usize) -> Option<u64> {
+        let low = u64::from(self.bar[index].get() & !0xf);
+        let base = u64::from(self.bar[index + 1].get()) << 32 | low;
+        (self.command.get() & CMD_MEM_ENABLE != 0 && base != 0).then_some(base)
+    }
+
     /// Configures `bar[index]` as a standard PCI I/O BAR of power-of-two `size`.
     pub fn set_io_bar(&mut self, index: usize, size: u32) {
         assert!(size.is_power_of_two() && size >= 4);
