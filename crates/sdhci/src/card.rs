@@ -201,119 +201,67 @@ pub fn build_legacy_csd(num_blocks: u64, csd_structure: u32) -> ([u32; 4], u64) 
     (csd, blocks)
 }
 
-/// SD card model (SDSC v1.x/v2.0 or SDHC/SDXC).
-pub struct SdCard {
+/// The registers, storage and commands that SD and eMMC cards have in common.
+struct CardCore {
     data: Vec<u8>,
     reported_blocks: u64,
     high_capacity: bool,
     state: CardState,
-    app_cmd: bool,
     rca: u16,
     block_len: u32,
     bus_width: u8,
-    high_speed: bool,
     cid: [u32; 4],
     csd: [u32; 4],
     ocr_poll_count: u32,
     ocr_first_poll_ns: Option<u64>,
-    pub faults: CardFaults,
     reads: Rc<Cell<u64>>,
     writes: Rc<Cell<u64>>,
 }
 
-impl SdCard {
-    /// Create an SDHC/SDXC card (CSD v2.0, block-addressed).
-    pub fn sdhc(mut data: Vec<u8>) -> Self {
-        let min_blocks = data.len().div_ceil(512).max(1024) as u64;
-        let (csd, reported_blocks) = build_sd_csd_v2(min_blocks);
-        let needed_bytes = (reported_blocks as usize).saturating_mul(512);
-        if data.len() < needed_bytes && needed_bytes <= 64 * 1024 * 1024 {
-            data.resize(needed_bytes, 0);
-        }
+impl CardCore {
+    fn new(
+        data: Vec<u8>,
+        reported_blocks: u64,
+        high_capacity: bool,
+        cid: [u32; 4],
+        csd: [u32; 4],
+    ) -> Self {
         Self {
             data,
             reported_blocks,
-            high_capacity: true,
+            high_capacity,
             state: CardState::Idle,
-            app_cmd: false,
-            rca: 0x1234,
+            rca: 0,
             block_len: 512,
             bus_width: 1,
-            high_speed: false,
-            cid: [0x0353_4453, 0x4433_3247, 0x8012_3456, 0x7801_8a01],
+            cid,
             csd,
             ocr_poll_count: 0,
             ocr_first_poll_ns: None,
-            faults: CardFaults {
-                ocr_busy_polls: 3,
-                ocr_ready_delay_ns: 3_000_000, // 3 ms
-                supports_high_speed: true,
-                ..CardFaults::default()
-            },
             reads: Rc::new(Cell::new(0)),
             writes: Rc::new(Cell::new(0)),
         }
     }
 
-    /// Create an SDSC card (CSD v1.0, byte-addressed).
-    pub fn sdsc(mut data: Vec<u8>) -> Self {
-        let blocks = data.len().div_ceil(512).max(16) as u64;
-        let (csd, reported_blocks) = build_legacy_csd(blocks, 0);
-        let needed_bytes = (reported_blocks as usize).saturating_mul(512);
-        if data.len() < needed_bytes {
-            data.resize(needed_bytes, 0);
-        }
-        Self {
-            data,
-            reported_blocks,
-            high_capacity: false,
-            state: CardState::Idle,
-            app_cmd: false,
-            rca: 0x2345,
-            block_len: 512,
-            bus_width: 1,
-            high_speed: false,
-            cid: [0x0353_4453, 0x4430_3247, 0x8023_4567, 0x8901_5a01],
-            csd,
-            ocr_poll_count: 0,
-            ocr_first_poll_ns: None,
-            faults: CardFaults {
-                ocr_busy_polls: 2,
-                ocr_ready_delay_ns: 2_000_000,
-                supports_high_speed: false,
-                ..CardFaults::default()
-            },
-            reads: Rc::new(Cell::new(0)),
-            writes: Rc::new(Cell::new(0)),
+    fn state_violation(&self) -> CardResponse {
+        CardResponse::StateViolation {
+            state: self.state.name(),
         }
     }
 
-    pub fn reads_counter(&self) -> Rc<Cell<u64>> {
-        self.reads.clone()
+    fn go_idle(&mut self) {
+        self.state = CardState::Idle;
+        self.bus_width = 1;
+        self.ocr_poll_count = 0;
+        self.ocr_first_poll_ns = None;
     }
 
-    pub fn writes_counter(&self) -> Rc<Cell<u64>> {
-        self.writes.clone()
-    }
-
-    pub fn state(&self) -> CardState {
-        self.state
-    }
-
-    pub fn bus_width(&self) -> u8 {
-        self.bus_width
-    }
-
-    pub fn is_high_speed(&self) -> bool {
-        self.high_speed
-    }
-
-    pub fn reported_blocks(&self) -> u64 {
-        self.reported_blocks
-    }
-
-    pub fn data(&self) -> &[u8] {
-        &self.data
+    /// Counts an operating condition poll. Returns whether the card has powered up.
+    fn poll_power_up(&mut self, faults: &CardFaults, now_ns: u64) -> bool {
+        let first_ns = *self.ocr_first_poll_ns.get_or_insert(now_ns);
+        self.ocr_poll_count = self.ocr_poll_count.saturating_add(1);
+        let elapsed = now_ns.saturating_sub(first_ns);
+        self.ocr_poll_count > faults.ocr_busy_polls && elapsed >= faults.ocr_ready_delay_ns
     }
 
     fn r1(&self, extra: u32) -> u32 {
@@ -371,91 +319,48 @@ impl SdCard {
         Some(byte_offset)
     }
 
-    fn handle_command(
+    fn commit_write(&mut self, byte_offset: u64, payload: &[u8]) {
+        let start = byte_offset as usize;
+        let end = start.saturating_add(payload.len());
+        if end > self.data.len() {
+            self.data.resize(end, 0);
+        }
+        self.data[start..end].copy_from_slice(payload);
+        self.writes
+            .set(self.writes.get() + (payload.len().div_ceil(512) as u64));
+    }
+
+    fn finish_auto_cmd12(&mut self) {
+        if matches!(
+            self.state,
+            CardState::SendingData | CardState::ReceivingData
+        ) {
+            self.state = CardState::Transfer;
+        }
+    }
+
+    /// Commands with the same meaning on SD and eMMC.
+    fn command(
         &mut self,
+        faults: &mut CardFaults,
         cmd_idx: u8,
         arg: u32,
         block_count: u32,
         block_size: u32,
-        now_ns: u64,
     ) -> CardResponse {
-        let is_app = std::mem::take(&mut self.app_cmd);
-
-        if is_app {
-            return self.handle_acmd(cmd_idx, arg, now_ns);
-        }
-
         match cmd_idx {
-            cmd::GO_IDLE_STATE => {
-                self.state = CardState::Idle;
-                self.bus_width = 1;
-                self.high_speed = false;
-                self.ocr_poll_count = 0;
-                self.ocr_first_poll_ns = None;
-                CardResponse::None
-            }
-            cmd::SEND_IF_COND_OR_EXT_CSD => {
-                if self.state != CardState::Idle {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                if self.faults.sd_v1_no_cmd8 {
-                    return CardResponse::Timeout;
-                }
-                // SD v2.0+ echoes VHS (bits 11:8) + check pattern (bits 7:0).
-                if (arg & 0xf00) == 0x100 {
-                    CardResponse::Short {
-                        resp0: arg & 0xfff,
-                        busy: false,
-                    }
-                } else {
-                    CardResponse::Timeout
-                }
-            }
-            cmd::APP_CMD => {
-                // Valid in Idle (RCA=0) or Standby/Transfer (matching RCA).
-                let req_rca = (arg >> 16) as u16;
-                if self.state != CardState::Idle && req_rca != self.rca {
-                    return CardResponse::Timeout;
-                }
-                self.app_cmd = true;
-                CardResponse::Short {
-                    resp0: self.r1(R1_APP_CMD),
-                    busy: false,
-                }
-            }
             cmd::ALL_SEND_CID => {
                 if self.state != CardState::Ready {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                    return self.state_violation();
                 }
                 self.state = CardState::Ident;
                 CardResponse::Long(encode_sdhci_r2(self.cid))
             }
-            cmd::SEND_RELATIVE_ADDR => {
-                if !matches!(self.state, CardState::Ident | CardState::Standby) {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                self.state = CardState::Standby;
-                let r6 =
-                    (u32::from(self.rca) << 16) | (self.state.r1_code() << 9) | R1_READY_FOR_DATA;
-                CardResponse::Short {
-                    resp0: r6,
-                    busy: false,
-                }
-            }
             cmd::SEND_CSD => {
                 if self.state != CardState::Standby {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                    return self.state_violation();
                 }
-                let req_rca = (arg >> 16) as u16;
-                if req_rca != self.rca {
+                if (arg >> 16) as u16 != self.rca {
                     return CardResponse::Timeout;
                 }
                 CardResponse::Long(encode_sdhci_r2(self.csd))
@@ -479,9 +384,7 @@ impl SdCard {
             }
             cmd::SET_BLOCKLEN => {
                 if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                    return self.state_violation();
                 }
                 self.block_len = arg;
                 CardResponse::Short {
@@ -489,11 +392,238 @@ impl SdCard {
                     busy: false,
                 }
             }
-            cmd::SWITCH_FUNC => {
+            cmd::READ_SINGLE_BLOCK | cmd::READ_MULTIPLE_BLOCK => {
                 if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
+                    return self.state_violation();
+                }
+                if faults.cmd_timeout_on_read > 0 {
+                    faults.cmd_timeout_on_read -= 1;
+                    return CardResponse::Timeout;
+                }
+                let count = if cmd_idx == cmd::READ_SINGLE_BLOCK {
+                    1
+                } else {
+                    block_count.max(1)
+                };
+                let Some(data) = self.read_blocks(arg, count, block_size) else {
+                    return CardResponse::Short {
+                        resp0: self.r1(R1_OUT_OF_RANGE),
+                        busy: false,
                     };
+                };
+                self.reads.set(self.reads.get() + u64::from(count));
+                if cmd_idx == cmd::READ_MULTIPLE_BLOCK {
+                    self.state = CardState::SendingData;
+                }
+                CardResponse::DataRead {
+                    resp0: self.r1(0),
+                    data,
+                }
+            }
+            cmd::WRITE_SINGLE_BLOCK | cmd::WRITE_MULTIPLE_BLOCK => {
+                if self.state != CardState::Transfer {
+                    return self.state_violation();
+                }
+                let count = if cmd_idx == cmd::WRITE_SINGLE_BLOCK {
+                    1
+                } else {
+                    block_count.max(1)
+                };
+                let Some(byte_offset) = self.write_offset(arg, count, block_size) else {
+                    return CardResponse::Short {
+                        resp0: self.r1(R1_OUT_OF_RANGE),
+                        busy: false,
+                    };
+                };
+                if cmd_idx == cmd::WRITE_MULTIPLE_BLOCK {
+                    self.state = CardState::ReceivingData;
+                }
+                CardResponse::DataWrite {
+                    resp0: self.r1(0),
+                    byte_offset,
+                }
+            }
+            cmd::STOP_TRANSMISSION => {
+                self.state = CardState::Transfer;
+                CardResponse::Short {
+                    resp0: self.r1(0),
+                    busy: true,
+                }
+            }
+            cmd::SEND_STATUS => CardResponse::Short {
+                resp0: self.r1(0),
+                busy: false,
+            },
+            _ => CardResponse::Short {
+                resp0: self.r1(R1_ILLEGAL_COMMAND),
+                busy: false,
+            },
+        }
+    }
+}
+
+/// SD card model (SDSC v1.x/v2.0 or SDHC/SDXC).
+pub struct SdCard {
+    core: CardCore,
+    app_cmd: bool,
+    high_speed: bool,
+    pub faults: CardFaults,
+}
+
+impl SdCard {
+    /// Create an SDHC/SDXC card (CSD v2.0, block-addressed).
+    pub fn sdhc(mut data: Vec<u8>) -> Self {
+        let min_blocks = data.len().div_ceil(512).max(1024) as u64;
+        let (csd, reported_blocks) = build_sd_csd_v2(min_blocks);
+        let needed_bytes = (reported_blocks as usize).saturating_mul(512);
+        if data.len() < needed_bytes && needed_bytes <= 64 * 1024 * 1024 {
+            data.resize(needed_bytes, 0);
+        }
+        Self {
+            core: CardCore {
+                rca: 0x1234,
+                ..CardCore::new(
+                    data,
+                    reported_blocks,
+                    true,
+                    [0x0353_4453, 0x4433_3247, 0x8012_3456, 0x7801_8a01],
+                    csd,
+                )
+            },
+            app_cmd: false,
+            high_speed: false,
+            faults: CardFaults {
+                ocr_busy_polls: 3,
+                ocr_ready_delay_ns: 3_000_000, // 3 ms
+                supports_high_speed: true,
+                ..CardFaults::default()
+            },
+        }
+    }
+
+    /// Create an SDSC card (CSD v1.0, byte-addressed).
+    pub fn sdsc(mut data: Vec<u8>) -> Self {
+        let blocks = data.len().div_ceil(512).max(16) as u64;
+        let (csd, reported_blocks) = build_legacy_csd(blocks, 0);
+        let needed_bytes = (reported_blocks as usize).saturating_mul(512);
+        if data.len() < needed_bytes {
+            data.resize(needed_bytes, 0);
+        }
+        Self {
+            core: CardCore {
+                rca: 0x2345,
+                ..CardCore::new(
+                    data,
+                    reported_blocks,
+                    false,
+                    [0x0353_4453, 0x4430_3247, 0x8023_4567, 0x8901_5a01],
+                    csd,
+                )
+            },
+            app_cmd: false,
+            high_speed: false,
+            faults: CardFaults {
+                ocr_busy_polls: 2,
+                ocr_ready_delay_ns: 2_000_000,
+                supports_high_speed: false,
+                ..CardFaults::default()
+            },
+        }
+    }
+
+    pub fn reads_counter(&self) -> Rc<Cell<u64>> {
+        self.core.reads.clone()
+    }
+
+    pub fn writes_counter(&self) -> Rc<Cell<u64>> {
+        self.core.writes.clone()
+    }
+
+    pub fn state(&self) -> CardState {
+        self.core.state
+    }
+
+    pub fn bus_width(&self) -> u8 {
+        self.core.bus_width
+    }
+
+    pub fn is_high_speed(&self) -> bool {
+        self.high_speed
+    }
+
+    pub fn reported_blocks(&self) -> u64 {
+        self.core.reported_blocks
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.core.data
+    }
+
+    fn handle_command(
+        &mut self,
+        cmd_idx: u8,
+        arg: u32,
+        block_count: u32,
+        block_size: u32,
+        now_ns: u64,
+    ) -> CardResponse {
+        let is_app = std::mem::take(&mut self.app_cmd);
+
+        if is_app {
+            return self.handle_acmd(cmd_idx, arg, now_ns);
+        }
+
+        match cmd_idx {
+            cmd::GO_IDLE_STATE => {
+                self.core.go_idle();
+                self.high_speed = false;
+                CardResponse::None
+            }
+            cmd::SEND_IF_COND_OR_EXT_CSD => {
+                if self.core.state != CardState::Idle {
+                    return self.core.state_violation();
+                }
+                if self.faults.sd_v1_no_cmd8 {
+                    return CardResponse::Timeout;
+                }
+                // SD v2.0+ echoes VHS (bits 11:8) + check pattern (bits 7:0).
+                if (arg & 0xf00) == 0x100 {
+                    CardResponse::Short {
+                        resp0: arg & 0xfff,
+                        busy: false,
+                    }
+                } else {
+                    CardResponse::Timeout
+                }
+            }
+            cmd::APP_CMD => {
+                // Valid in Idle (RCA=0) or Standby/Transfer (matching RCA).
+                let req_rca = (arg >> 16) as u16;
+                if self.core.state != CardState::Idle && req_rca != self.core.rca {
+                    return CardResponse::Timeout;
+                }
+                self.app_cmd = true;
+                CardResponse::Short {
+                    resp0: self.core.r1(R1_APP_CMD),
+                    busy: false,
+                }
+            }
+            cmd::SEND_RELATIVE_ADDR => {
+                if !matches!(self.core.state, CardState::Ident | CardState::Standby) {
+                    return self.core.state_violation();
+                }
+                self.core.state = CardState::Standby;
+                let r6 = (u32::from(self.core.rca) << 16)
+                    | (self.core.state.r1_code() << 9)
+                    | R1_READY_FOR_DATA;
+                CardResponse::Short {
+                    resp0: r6,
+                    busy: false,
+                }
+            }
+            cmd::SWITCH_FUNC => {
+                if self.core.state != CardState::Transfer {
+                    return self.core.state_violation();
                 }
                 let switch_mode = (arg & (1 << 31)) != 0;
                 let group1_req = (arg & 0x0f) as u8;
@@ -525,90 +655,21 @@ impl SdCard {
                 };
                 status.selected_groups_2_and_1 = selected;
                 CardResponse::DataRead {
-                    resp0: self.r1(0),
+                    resp0: self.core.r1(0),
                     data,
                 }
             }
-            cmd::READ_SINGLE_BLOCK | cmd::READ_MULTIPLE_BLOCK => {
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                if self.faults.cmd_timeout_on_read > 0 {
-                    self.faults.cmd_timeout_on_read -= 1;
-                    return CardResponse::Timeout;
-                }
-                let count = if cmd_idx == cmd::READ_SINGLE_BLOCK {
-                    1
-                } else {
-                    block_count.max(1)
-                };
-                let Some(data) = self.read_blocks(arg, count, block_size) else {
-                    return CardResponse::Short {
-                        resp0: self.r1(R1_OUT_OF_RANGE),
-                        busy: false,
-                    };
-                };
-                self.reads.set(self.reads.get() + u64::from(count));
-                if cmd_idx == cmd::READ_MULTIPLE_BLOCK {
-                    self.state = CardState::SendingData;
-                }
-                CardResponse::DataRead {
-                    resp0: self.r1(0),
-                    data,
-                }
-            }
-            cmd::WRITE_SINGLE_BLOCK | cmd::WRITE_MULTIPLE_BLOCK => {
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                let count = if cmd_idx == cmd::WRITE_SINGLE_BLOCK {
-                    1
-                } else {
-                    block_count.max(1)
-                };
-                let Some(byte_offset) = self.write_offset(arg, count, block_size) else {
-                    return CardResponse::Short {
-                        resp0: self.r1(R1_OUT_OF_RANGE),
-                        busy: false,
-                    };
-                };
-                if cmd_idx == cmd::WRITE_MULTIPLE_BLOCK {
-                    self.state = CardState::ReceivingData;
-                }
-                CardResponse::DataWrite {
-                    resp0: self.r1(0),
-                    byte_offset,
-                }
-            }
-            cmd::STOP_TRANSMISSION => {
-                self.state = CardState::Transfer;
-                CardResponse::Short {
-                    resp0: self.r1(0),
-                    busy: true,
-                }
-            }
-            cmd::SEND_STATUS => CardResponse::Short {
-                resp0: self.r1(0),
-                busy: false,
-            },
-            _ => CardResponse::Short {
-                resp0: self.r1(R1_ILLEGAL_COMMAND),
-                busy: false,
-            },
+            _ => self
+                .core
+                .command(&mut self.faults, cmd_idx, arg, block_count, block_size),
         }
     }
 
     fn handle_acmd(&mut self, cmd_idx: u8, arg: u32, now_ns: u64) -> CardResponse {
         match cmd_idx {
             cmd::SD_APP_SEND_OP_COND => {
-                if self.state != CardState::Idle {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                if self.core.state != CardState::Idle {
+                    return self.core.state_violation();
                 }
                 // Inquiry ACMD41 (SD Physical Layer §4.2.3.1): arg[23:0] == 0 queries OCR
                 // without starting initialization or transitioning to Ready.
@@ -618,18 +679,14 @@ impl SdCard {
                         busy: false,
                     };
                 }
-                let first_ns = *self.ocr_first_poll_ns.get_or_insert(now_ns);
-                self.ocr_poll_count = self.ocr_poll_count.saturating_add(1);
-                let elapsed = now_ns.saturating_sub(first_ns);
-                let ready = self.ocr_poll_count > self.faults.ocr_busy_polls
-                    && elapsed >= self.faults.ocr_ready_delay_ns;
+                let ready = self.core.poll_power_up(&self.faults, now_ns);
                 let mut ocr = OCR_VDD_2V7_3V6;
                 if ready {
                     ocr |= OCR_BUSY;
-                    if self.high_capacity && (arg & OCR_HCS) != 0 {
+                    if self.core.high_capacity && (arg & OCR_HCS) != 0 {
                         ocr |= OCR_HCS;
                     }
-                    self.state = CardState::Ready;
+                    self.core.state = CardState::Ready;
                 }
                 CardResponse::Short {
                     resp0: ocr,
@@ -638,67 +695,33 @@ impl SdCard {
             }
             cmd::SWITCH_FUNC => {
                 // ACMD6: SET_BUS_WIDTH (0 = 1-bit, 2 = 4-bit)
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                if self.core.state != CardState::Transfer {
+                    return self.core.state_violation();
                 }
                 match arg & 0x3 {
-                    0 => self.bus_width = 1,
-                    2 => self.bus_width = 4,
+                    0 => self.core.bus_width = 1,
+                    2 => self.core.bus_width = 4,
                     _ => {}
                 }
                 CardResponse::Short {
-                    resp0: self.r1(R1_APP_CMD),
+                    resp0: self.core.r1(R1_APP_CMD),
                     busy: false,
                 }
             }
             _ => CardResponse::Short {
-                resp0: self.r1(R1_ILLEGAL_COMMAND),
+                resp0: self.core.r1(R1_ILLEGAL_COMMAND),
                 busy: false,
             },
-        }
-    }
-
-    fn commit_write(&mut self, byte_offset: u64, payload: &[u8]) {
-        let start = byte_offset as usize;
-        let end = start.saturating_add(payload.len());
-        if end > self.data.len() {
-            self.data.resize(end, 0);
-        }
-        self.data[start..end].copy_from_slice(payload);
-        self.writes
-            .set(self.writes.get() + (payload.len().div_ceil(512) as u64));
-    }
-
-    fn finish_auto_cmd12(&mut self) {
-        if matches!(
-            self.state,
-            CardState::SendingData | CardState::ReceivingData
-        ) {
-            self.state = CardState::Transfer;
         }
     }
 }
 
 /// eMMC device model (JEDEC eMMC 4.5+/5.1).
 pub struct EmmcCard {
-    data: Vec<u8>,
-    reported_blocks: u64,
-    high_capacity: bool,
-    state: CardState,
-    rca: u16,
-    block_len: u32,
-    bus_width: u8,
+    core: CardCore,
     hs_timing: u8,
-    cid: [u32; 4],
-    csd: [u32; 4],
     ext_csd: Box<ExtCsd>,
-    ocr_poll_count: u32,
-    ocr_first_poll_ns: Option<u64>,
     pub faults: CardFaults,
-    reads: Rc<Cell<u64>>,
-    writes: Rc<Cell<u64>>,
 }
 
 impl EmmcCard {
@@ -719,44 +742,38 @@ impl EmmcCard {
             .set(u32::try_from(num_blocks).unwrap_or(u32::MAX));
 
         Self {
-            data,
-            reported_blocks: num_blocks,
-            high_capacity: true,
-            state: CardState::Idle,
-            rca: 0,
-            block_len: 512,
-            bus_width: 1,
+            core: CardCore::new(
+                data,
+                num_blocks,
+                true,
+                [0x1501_0045, 0x4d4d_4330, 0x3801_2345, 0x6789_ab01],
+                csd,
+            ),
             hs_timing: 0,
-            cid: [0x1501_0045, 0x4d4d_4330, 0x3801_2345, 0x6789_ab01],
-            csd,
             ext_csd,
-            ocr_poll_count: 0,
-            ocr_first_poll_ns: None,
             faults: CardFaults {
                 ocr_busy_polls: 3,
                 ocr_ready_delay_ns: 3_000_000,
                 supports_high_speed: true,
                 ..CardFaults::default()
             },
-            reads: Rc::new(Cell::new(0)),
-            writes: Rc::new(Cell::new(0)),
         }
     }
 
     pub fn reads_counter(&self) -> Rc<Cell<u64>> {
-        self.reads.clone()
+        self.core.reads.clone()
     }
 
     pub fn writes_counter(&self) -> Rc<Cell<u64>> {
-        self.writes.clone()
+        self.core.writes.clone()
     }
 
     pub fn state(&self) -> CardState {
-        self.state
+        self.core.state
     }
 
     pub fn bus_width(&self) -> u8 {
-        self.bus_width
+        self.core.bus_width
     }
 
     pub fn hs_timing(&self) -> u8 {
@@ -764,66 +781,11 @@ impl EmmcCard {
     }
 
     pub fn reported_blocks(&self) -> u64 {
-        self.reported_blocks
+        self.core.reported_blocks
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data
-    }
-
-    fn r1(&self, extra: u32) -> u32 {
-        (self.state.r1_code() << 9) | R1_READY_FOR_DATA | extra
-    }
-
-    fn effective_block_len(&self, block_size: u32) -> u32 {
-        if self.high_capacity {
-            block_size
-        } else {
-            self.block_len.max(1)
-        }
-    }
-
-    fn read_blocks(&self, arg: u32, block_count: u32, block_size: u32) -> Option<Vec<u8>> {
-        let eff_blk = self.effective_block_len(block_size);
-        let byte_offset = if self.high_capacity {
-            u64::from(arg).checked_mul(512)?
-        } else {
-            if !u64::from(arg).is_multiple_of(u64::from(eff_blk)) {
-                return None;
-            }
-            u64::from(arg)
-        };
-        let total =
-            usize::try_from(u64::from(block_count).checked_mul(u64::from(eff_blk))?).ok()?;
-        let end_lba = byte_offset.checked_add(total as u64)?.div_ceil(512);
-        if end_lba > self.reported_blocks {
-            return None;
-        }
-        let mut out = vec![0u8; total];
-        let start = byte_offset as usize;
-        if start < self.data.len() {
-            let avail = (self.data.len() - start).min(total);
-            out[..avail].copy_from_slice(&self.data[start..start + avail]);
-        }
-        Some(out)
-    }
-
-    fn write_offset(&self, arg: u32, block_count: u32, block_size: u32) -> Option<u64> {
-        let eff_blk = self.effective_block_len(block_size);
-        let byte_offset = if self.high_capacity {
-            u64::from(arg).checked_mul(512)?
-        } else {
-            if !u64::from(arg).is_multiple_of(u64::from(eff_blk)) {
-                return None;
-            }
-            u64::from(arg)
-        };
-        let total = u64::from(block_count).checked_mul(u64::from(eff_blk))?;
-        let end_lba = byte_offset.checked_add(total)?.div_ceil(512);
-        if end_lba > self.reported_blocks {
-            return None;
-        }
-        Some(byte_offset)
+        &self.core.data
     }
 
     fn handle_command(
@@ -836,119 +798,55 @@ impl EmmcCard {
     ) -> CardResponse {
         match cmd_idx {
             cmd::GO_IDLE_STATE => {
-                self.state = CardState::Idle;
-                self.rca = 0;
-                self.bus_width = 1;
+                self.core.go_idle();
+                self.core.rca = 0;
                 self.hs_timing = 0;
-                self.ocr_poll_count = 0;
-                self.ocr_first_poll_ns = None;
                 CardResponse::None
             }
             cmd::SEND_OP_COND => {
-                if self.state != CardState::Idle {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                if self.core.state != CardState::Idle {
+                    return self.core.state_violation();
                 }
-                let first_ns = *self.ocr_first_poll_ns.get_or_insert(now_ns);
-                self.ocr_poll_count = self.ocr_poll_count.saturating_add(1);
-                let elapsed = now_ns.saturating_sub(first_ns);
-                let ready = self.ocr_poll_count > self.faults.ocr_busy_polls
-                    && elapsed >= self.faults.ocr_ready_delay_ns;
+                let ready = self.core.poll_power_up(&self.faults, now_ns);
                 let mut ocr = OCR_VDD_1V8 | OCR_VDD_2V7_3V6;
                 if ready {
                     ocr |= OCR_BUSY;
-                    if self.high_capacity {
+                    if self.core.high_capacity {
                         ocr |= OCR_HCS;
                     }
-                    self.state = CardState::Ready;
+                    self.core.state = CardState::Ready;
                 }
                 CardResponse::Short {
                     resp0: ocr,
                     busy: false,
                 }
             }
-            cmd::ALL_SEND_CID => {
-                if self.state != CardState::Ready {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                self.state = CardState::Ident;
-                CardResponse::Long(encode_sdhci_r2(self.cid))
-            }
             cmd::SEND_RELATIVE_ADDR => {
                 // eMMC CMD3 = SET_RELATIVE_ADDR: host assigns RCA in arg[31:16].
-                if self.state != CardState::Ident {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                if self.core.state != CardState::Ident {
+                    return self.core.state_violation();
                 }
-                self.rca = (arg >> 16) as u16;
-                self.state = CardState::Standby;
+                self.core.rca = (arg >> 16) as u16;
+                self.core.state = CardState::Standby;
                 CardResponse::Short {
-                    resp0: self.r1(0),
-                    busy: false,
-                }
-            }
-            cmd::SEND_CSD => {
-                if self.state != CardState::Standby {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                if (arg >> 16) as u16 != self.rca {
-                    return CardResponse::Timeout;
-                }
-                CardResponse::Long(encode_sdhci_r2(self.csd))
-            }
-            cmd::SELECT_CARD => {
-                let req_rca = (arg >> 16) as u16;
-                if req_rca == 0 {
-                    self.state = CardState::Standby;
-                    CardResponse::None
-                } else if req_rca == self.rca {
-                    let prev = self.r1(0);
-                    self.state = CardState::Transfer;
-                    CardResponse::Short {
-                        resp0: prev,
-                        busy: true,
-                    }
-                } else {
-                    self.state = CardState::Standby;
-                    CardResponse::Timeout
-                }
-            }
-            cmd::SET_BLOCKLEN => {
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                self.block_len = arg;
-                CardResponse::Short {
-                    resp0: self.r1(0),
+                    resp0: self.core.r1(0),
                     busy: false,
                 }
             }
             cmd::SEND_IF_COND_OR_EXT_CSD => {
                 // eMMC CMD8 = SEND_EXT_CSD (512-byte data transfer)
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                if self.core.state != CardState::Transfer {
+                    return self.core.state_violation();
                 }
                 CardResponse::DataRead {
-                    resp0: self.r1(0),
+                    resp0: self.core.r1(0),
                     data: self.ext_csd.as_bytes().to_vec(),
                 }
             }
             cmd::SWITCH_FUNC => {
                 // eMMC CMD6 = SWITCH: [25:24]=Access, [23:16]=Index, [15:8]=Value
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
+                if self.core.state != CardState::Transfer {
+                    return self.core.state_violation();
                 }
                 let access = (arg >> 24) & 0x3;
                 let index = ((arg >> 16) & 0xff) as usize;
@@ -967,111 +865,24 @@ impl EmmcCard {
                     };
                     bytes[index] = next;
                     if index == std::mem::offset_of!(ExtCsd, bus_width) {
-                        self.bus_width = match next & 0x0f {
+                        self.core.bus_width = match next & 0x0f {
                             0 => 1,
                             1 | 5 => 4,
                             2 | 6 => 8,
-                            _ => self.bus_width,
+                            _ => self.core.bus_width,
                         };
                     } else if index == std::mem::offset_of!(ExtCsd, hs_timing) {
                         self.hs_timing = next;
                     }
                 }
                 CardResponse::Short {
-                    resp0: self.r1(0),
+                    resp0: self.core.r1(0),
                     busy: true,
                 }
             }
-            cmd::READ_SINGLE_BLOCK | cmd::READ_MULTIPLE_BLOCK => {
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                if self.faults.cmd_timeout_on_read > 0 {
-                    self.faults.cmd_timeout_on_read -= 1;
-                    return CardResponse::Timeout;
-                }
-                let count = if cmd_idx == cmd::READ_SINGLE_BLOCK {
-                    1
-                } else {
-                    block_count.max(1)
-                };
-                let Some(data) = self.read_blocks(arg, count, block_size) else {
-                    return CardResponse::Short {
-                        resp0: self.r1(R1_OUT_OF_RANGE),
-                        busy: false,
-                    };
-                };
-                self.reads.set(self.reads.get() + u64::from(count));
-                if cmd_idx == cmd::READ_MULTIPLE_BLOCK {
-                    self.state = CardState::SendingData;
-                }
-                CardResponse::DataRead {
-                    resp0: self.r1(0),
-                    data,
-                }
-            }
-            cmd::WRITE_SINGLE_BLOCK | cmd::WRITE_MULTIPLE_BLOCK => {
-                if self.state != CardState::Transfer {
-                    return CardResponse::StateViolation {
-                        state: self.state.name(),
-                    };
-                }
-                let count = if cmd_idx == cmd::WRITE_SINGLE_BLOCK {
-                    1
-                } else {
-                    block_count.max(1)
-                };
-                let Some(byte_offset) = self.write_offset(arg, count, block_size) else {
-                    return CardResponse::Short {
-                        resp0: self.r1(R1_OUT_OF_RANGE),
-                        busy: false,
-                    };
-                };
-                if cmd_idx == cmd::WRITE_MULTIPLE_BLOCK {
-                    self.state = CardState::ReceivingData;
-                }
-                CardResponse::DataWrite {
-                    resp0: self.r1(0),
-                    byte_offset,
-                }
-            }
-            cmd::STOP_TRANSMISSION => {
-                self.state = CardState::Transfer;
-                CardResponse::Short {
-                    resp0: self.r1(0),
-                    busy: true,
-                }
-            }
-            cmd::SEND_STATUS => CardResponse::Short {
-                resp0: self.r1(0),
-                busy: false,
-            },
-            _ => CardResponse::Short {
-                resp0: self.r1(R1_ILLEGAL_COMMAND),
-                busy: false,
-            },
-        }
-    }
-
-    fn commit_write(&mut self, byte_offset: u64, payload: &[u8]) {
-        let start = byte_offset as usize;
-        let end = start.saturating_add(payload.len());
-        if end > self.data.len() {
-            self.data.resize(end, 0);
-        }
-        self.data[start..end].copy_from_slice(payload);
-        self.writes
-            .set(self.writes.get() + (payload.len().div_ceil(512) as u64));
-    }
-
-    fn finish_auto_cmd12(&mut self) {
-        if matches!(
-            self.state,
-            CardState::SendingData | CardState::ReceivingData
-        ) {
-            self.state = CardState::Transfer;
+            _ => self
+                .core
+                .command(&mut self.faults, cmd_idx, arg, block_count, block_size),
         }
     }
 }
@@ -1083,11 +894,22 @@ pub enum Card {
 }
 
 impl Card {
-    pub fn effective_block_len(&self, block_size: u32) -> u32 {
+    fn core(&self) -> &CardCore {
         match self {
-            Self::Sd(c) => c.effective_block_len(block_size),
-            Self::Emmc(c) => c.effective_block_len(block_size),
+            Self::Sd(card) => &card.core,
+            Self::Emmc(card) => &card.core,
         }
+    }
+
+    fn core_mut(&mut self) -> &mut CardCore {
+        match self {
+            Self::Sd(card) => &mut card.core,
+            Self::Emmc(card) => &mut card.core,
+        }
+    }
+
+    pub fn effective_block_len(&self, block_size: u32) -> u32 {
+        self.core().effective_block_len(block_size)
     }
 
     pub fn handle_command(
@@ -1105,45 +927,25 @@ impl Card {
     }
 
     pub fn commit_write(&mut self, byte_offset: u64, payload: &[u8]) {
-        match self {
-            Self::Sd(c) => c.commit_write(byte_offset, payload),
-            Self::Emmc(c) => c.commit_write(byte_offset, payload),
-        }
+        self.core_mut().commit_write(byte_offset, payload);
     }
 
     /// Finish the data phase and return the stop response for SDHCI RESP3.
     pub fn finish_auto_cmd12(&mut self) -> u32 {
-        match self {
-            Self::Sd(c) => {
-                c.finish_auto_cmd12();
-                c.r1(0)
-            }
-            Self::Emmc(c) => {
-                c.finish_auto_cmd12();
-                c.r1(0)
-            }
-        }
+        self.core_mut().finish_auto_cmd12();
+        self.core().r1(0)
     }
 
     /// Return a card stuck in `SendingData`/`ReceivingData` to `Transfer`.
     pub fn abort_transfer(&mut self) {
-        match self {
-            Self::Sd(c) => c.finish_auto_cmd12(),
-            Self::Emmc(c) => c.finish_auto_cmd12(),
-        }
+        self.core_mut().finish_auto_cmd12();
     }
 
     pub fn reads_counter(&self) -> Rc<Cell<u64>> {
-        match self {
-            Self::Sd(c) => c.reads_counter(),
-            Self::Emmc(c) => c.reads_counter(),
-        }
+        self.core().reads.clone()
     }
 
     pub fn writes_counter(&self) -> Rc<Cell<u64>> {
-        match self {
-            Self::Sd(c) => c.writes_counter(),
-            Self::Emmc(c) => c.writes_counter(),
-        }
+        self.core().writes.clone()
     }
 }
