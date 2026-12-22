@@ -1331,7 +1331,7 @@ impl Am4 {
         let kbc = I8042::new(irq_kbc.clone());
         let pic = Pic::new(isa_irqs.clone());
 
-        let cmos = Cmos::default();
+        let cmos = Cmos::new(clock.clone());
         let gpio = AmdGpio::new(256);
         let pci_intr = PciIntr::default();
         let post = PostPort::default();

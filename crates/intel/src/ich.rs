@@ -720,7 +720,7 @@ impl IchSouthbridge {
             // C610 §12.5.11 / ICH: ELCR2 bits 5 (IRQ13) and 0 (IRQ8) are reserved edge-triggered.
             pic: Pic::with_elcr2_mask(interrupts, 0xde),
             irqs,
-            cmos: Cmos::default(),
+            cmos: Cmos::new(clock.clone()),
             ec: AcpiEc::default(),
             ioapic: IoApic::default(),
             rcba: Latch::default(),

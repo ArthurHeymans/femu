@@ -1524,7 +1524,7 @@ impl Zeppelin {
         let pit = Pit::new(clock.clone(), isa_irqs[0].clone());
         let com1_irq = Line::new();
         let pic = Pic::new(isa_irqs.clone());
-        let cmos = Cmos::default();
+        let cmos = Cmos::new(clock.clone());
         let ioapic = IoApic::with_8bit_id();
         let nbio_ioapic = IoApic::with_8bit_id();
         let com1 = Uart::new(console).with_interrupt(com1_irq.clone());

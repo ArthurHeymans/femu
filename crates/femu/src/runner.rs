@@ -296,7 +296,7 @@ pub(super) trait Reboot: Chipset + Storage {
     fn pending(&self) -> bool;
     fn reset_base(&self) -> u64;
     fn restore_cmos(&mut self, cmos: &[u8; 256]);
-    fn cmos_image(&self) -> [u8; 256];
+    fn cmos_image(&mut self) -> [u8; 256];
     fn flash_image(&self) -> Vec<u8>;
     fn inject_usb_key(&mut self, _usage: u8) {}
 }
@@ -312,7 +312,7 @@ macro_rules! reboot {
             fn restore_cmos(&mut self, cmos: &[u8; 256]) {
                 self.cmos.load(cmos);
             }
-            fn cmos_image(&self) -> [u8; 256] {
+            fn cmos_image(&mut self) -> [u8; 256] {
                 *self.cmos.dump()
             }
             fn flash_image(&self) -> Vec<u8> {
@@ -377,7 +377,7 @@ pub(super) fn rebooting<C: Reboot>(
             m.system.chipset.pending()
         })?;
         report(&mut machine);
-        let board = &machine.system.chipset;
+        let board = &mut machine.system.chipset;
         remaining = remaining.saturating_sub(machine.system.instructions);
         current_cmos = Some(board.cmos_image());
         if matches!(outcome, Outcome::Reset) && boot < MAX_RESETS && remaining > 0 {
