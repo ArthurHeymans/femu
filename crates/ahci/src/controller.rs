@@ -121,6 +121,8 @@ pub struct AhciConfig {
     /// Intel Cougar Point / Panther Point PCS (`0x92`) quirk: ports are gated
     /// off until the driver enables them in PCI config `0x92` after HBA reset.
     pub intel_pcs_quirk: bool,
+    /// `BAR5` (ABAR) MMIO aperture size in bytes (power of two; default [`AHCI_MMIO_LEN`]).
+    pub abar_len: u64,
     /// Virtual time for `GHC.HR` HBA reset to complete.
     pub hba_reset_delay_ns: u64,
     /// Virtual time for `BOHC` BIOS/OS handoff (0 = `CAP2.BOH = 0`).
@@ -158,6 +160,7 @@ impl AhciConfig {
             supports_ahci_only: false,
             decoy_bars: true,
             intel_pcs_quirk: true,
+            abar_len: AHCI_MMIO_LEN,
             hba_reset_delay_ns: 5_000_000,
             bios_handoff_delay_ns: 0,
             stop_delay_ns: 1_000_000,
@@ -207,6 +210,7 @@ pub struct AhciPci {
     pub func: PcieFunction,
     // ICH7-M resets in IDE mode. MAP[7:6] selects the visible PCI function.
     ich7_map: Option<u8>,
+    abar_len: u64,
     pcs: Rc<RefCell<PcsState>>,
 }
 
@@ -220,11 +224,12 @@ impl AhciPci {
             func.header.set_io_bar(3, u32::from(DECOY_IO_LEN));
             func.header.set_io_bar(4, u32::from(DECOY_IO_LEN));
         }
-        func.header.set_mmio_bar(5, AHCI_MMIO_LEN as u32);
+        func.header.set_mmio_bar(5, cfg.abar_len as u32);
         Self {
             func,
             pcs,
             ich7_map: None,
+            abar_len: cfg.abar_len,
         }
     }
 
@@ -232,7 +237,7 @@ impl AhciPci {
         if self.ich7_map.is_some() {
             ICH7_ABAR_LEN
         } else {
-            AHCI_MMIO_LEN
+            self.abar_len
         }
     }
 

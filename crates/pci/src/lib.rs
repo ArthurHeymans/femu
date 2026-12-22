@@ -16,7 +16,15 @@ pub use fabric::{
 use std::fmt;
 
 use femu_bus::block::{Write as BlockWrite, overlap};
-use femu_bus::{Device, Latch, Reg, Width};
+use femu_bus::{Device, Latch, Line, Reg, Width};
+
+/// Drives an endpoint's INTx [`Line`] from its internal pending state and PCI
+/// `COMMAND.INTX_DISABLE` bit.
+pub fn update_intx_line(line: Option<&Line>, pending: bool, command: u16) {
+    if let Some(line) = line {
+        line.set(pending && command & CMD_INTX_DISABLE == 0);
+    }
+}
 
 const HEADER_LEN: u64 = 0x40;
 pub(crate) const BAR_COUNT: usize = 6;
@@ -263,6 +271,11 @@ impl Header {
         }
         header.reset();
         header
+    }
+
+    /// Returns the immutable PCI identity (`vendor`, `device`, `revision`, `class`, `header_type`).
+    pub fn identity(&self) -> Identity {
+        self.identity
     }
 
     /// Configures `bar[index]` as a standard PCI I/O BAR of power-of-two `size`.

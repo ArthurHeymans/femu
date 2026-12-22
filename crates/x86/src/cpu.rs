@@ -169,6 +169,7 @@ pub(crate) const CR0_WP: u64 = 1 << 16;
 pub(crate) const CR0_PG: u64 = 1 << 31;
 pub(crate) const CR4_PSE: u64 = 1 << 4;
 pub(crate) const CR4_PAE: u64 = 1 << 5;
+pub(crate) const CR4_PCE: u64 = 1 << 8;
 pub(crate) const CR4_OSFXSR: u64 = 1 << 9;
 pub(crate) const CR4_FSGSBASE: u64 = 1 << 16;
 pub(crate) const CR4_OSXSAVE: u64 = 1 << 18;
@@ -352,6 +353,8 @@ pub(crate) struct SmmUpper {
     pub gdtr_base_hi: u32,
     pub idtr_base_hi: u32,
     pub cr3_hi: u32,
+    pub ldtr: Segment,
+    pub tr: Segment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

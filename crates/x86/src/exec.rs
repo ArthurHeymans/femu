@@ -10,10 +10,10 @@ use iced_x86::{
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
-    CR0_EM, CR0_PG, CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXSAVE, CR4_SMAP, Cpu, CpuVendor, EFER_LMA,
-    EFER_LME, EFER_SCE, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK, IA32_FS_BASE,
-    IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS, IA32_SYSENTER_EIP,
-    IA32_SYSENTER_ESP, Segment, Table, is_canonical, unimplemented,
+    CR0_EM, CR0_PG, CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXSAVE, CR4_PCE, CR4_SMAP, Cpu, CpuVendor,
+    EFER_LMA, EFER_LME, EFER_SCE, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
+    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
+    IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Segment, Table, is_canonical, unimplemented,
 };
 use crate::isa::{Extension, FeatureSet};
 use crate::system::{RF, VM};
@@ -503,6 +503,18 @@ impl Cpu {
         }
         if instr.mnemonic() == Mnemonic::Lzcnt && !self.features.has(Extension::Lzcnt) {
             return self.bit_scan(env, instr, true);
+        }
+        // On Intel CPUs without CPUID.80000001H:ECX.PREFETCHW or CET,
+        // PREFETCHW (0F 0D /r) and ENDBR32/ENDBR64 (F3 0F 1E FB/FA) are
+        // reserved NOP hints (SDM Vol. 2A/2B), not #UD. Stock Haswell-EP SMM
+        // spinlocks emit PREFETCHW and modern Linux kernels emit ENDBR64.
+        if self.vendor == CpuVendor::Intel
+            && matches!(
+                instr.mnemonic(),
+                Mnemonic::Prefetch | Mnemonic::Prefetchw | Mnemonic::Endbr32 | Mnemonic::Endbr64
+            )
+        {
+            return Ok(());
         }
         if !self.features.supports_instruction(instr) {
             return Err(Fault::InvalidOpcode.into());
@@ -2477,6 +2489,24 @@ impl Cpu {
             }
             M::Rdtsc => {
                 let value = env.rdtsc();
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            M::Rdpmc => {
+                if self.cr4 & CR4_PCE == 0 {
+                    self.require_cpl0()?;
+                }
+                let selector = self.gpr[gpr::CX] as u32;
+                let value = if self.vendor == CpuVendor::Intel {
+                    let msr = if selector & (1 << 30) != 0 {
+                        0x309 + (selector & 0x1f)
+                    } else {
+                        0xc1 + (selector & 0x1f)
+                    };
+                    env.rdmsr(msr).unwrap_or(0)
+                } else {
+                    0
+                };
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
             }

@@ -91,17 +91,26 @@ pub struct Pic {
     pub master: I8259,
     pub slave: I8259,
     inputs: [Line; 16],
+    elcr2_mask: u8,
 }
 
 const CASCADE: u8 = 2;
 
 impl Pic {
-    /// `inputs` are IRQ0 to IRQ15.
+    /// `inputs` are IRQ0 to IRQ15. Uses the 200-series PCH ELCR2 mask (`0xfe`,
+    /// IRQ8 fixed edge-triggered).
     pub fn new(inputs: [Line; 16]) -> Self {
+        Self::with_elcr2_mask(inputs, 0xfe)
+    }
+
+    /// `inputs` are IRQ0 to IRQ15, with chipset-specific writable bits in
+    /// ELCR2 (`0x4d1`).
+    pub fn with_elcr2_mask(inputs: [Line; 16], elcr2_mask: u8) -> Self {
         Self {
             master: I8259::default(),
             slave: I8259::default(),
             inputs,
+            elcr2_mask,
         }
     }
 
@@ -188,10 +197,10 @@ impl Device for Pic {
         match offset {
             0x20 | 0x21 => self.master.write(offset & 1, width, value),
             0xa0 | 0xa1 => self.slave.write(offset & 1, width, value),
-            // 200-series PCH vol. 2 §29.1.15-16: ELCR1 bits 2:0 and ELCR2
-            // bit 0 (IRQ0-2, IRQ8) are reserved.
+            // ELCR1 bits 2:0 (IRQ0-2) are reserved on all ICH/PCH chipsets; ELCR2
+            // writable bits vary by generation (e.g. 0xde on C610/ICH, 0xfe on 200-series).
             0x4d0 => self.master.level_triggered = value as u8 & 0xf8,
-            0x4d1 => self.slave.level_triggered = value as u8 & 0xfe,
+            0x4d1 => self.slave.level_triggered = value as u8 & self.elcr2_mask,
             _ => {}
         }
     }
