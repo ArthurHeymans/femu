@@ -167,3 +167,48 @@ fn a_lock_freezes_registers_until_reset() {
     timer.write(0x18, Width::B1, 0xaa);
     assert_eq!(timer.guarded.get(), 0xaa);
 }
+
+#[derive(Device, Default)]
+struct Lane {
+    #[reg(0x04)]
+    delay: Reg<u16>,
+    #[rest]
+    rest: Latch<0x10>,
+}
+
+#[derive(Device, Default)]
+struct Phy {
+    #[reg(0x02, ro, reset = 0x77)]
+    revision: Reg<u8>,
+    #[block(0x20, len = 0x10)]
+    lanes: [Lane; 3],
+    #[rest]
+    rest: Latch<0x100>,
+}
+
+#[test]
+fn rest_stores_what_no_register_claims() {
+    let mut phy = Phy::default();
+    phy.reset();
+    // The access covers the read-only register and three plain bytes.
+    phy.write(0x00, Width::B4, 0x4433_2211);
+    assert_eq!(phy.read(0x00, Width::B4), 0x4477_2211);
+    assert_eq!(phy.name(0x02).as_deref(), Some("revision"));
+    assert_eq!(phy.name(0x00), None);
+    assert!(!phy.storage_only(0x02));
+    assert!(phy.storage_only(0x00));
+    phy.reset();
+    assert_eq!(phy.read(0x00, Width::B4), 0x0077_0000);
+}
+
+#[test]
+fn arrays_of_blocks_are_laid_out_back_to_back() {
+    let mut phy = Phy::default();
+    phy.write(0x44, Width::B4, 0xbbbb_aaaa);
+    assert_eq!(phy.lanes[2].delay.get(), 0xaaaa);
+    assert_eq!(phy.read(0x44, Width::B4), 0xbbbb_aaaa);
+    assert_eq!(phy.lanes[0].delay.get(), 0);
+    assert_eq!(phy.name(0x44).as_deref(), Some("lanes[2].delay"));
+    assert!(!phy.storage_only(0x44));
+    assert!(phy.storage_only(0x46));
+}

@@ -90,7 +90,8 @@ struct Member {
     constants: Tokens,
     read: Tokens,
     write: Tokens,
-    nested: bool,
+    /// Answers `storage_only` for a nested device. A register never is.
+    storage: Option<Tokens>,
     describe: Tokens,
     reset: Tokens,
 }
@@ -169,7 +170,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
                     }
                 }
             },
-            nested: false,
+            storage: None,
             describe: quote!(return Some(format!("{}[{}]", #label, (offset - #at) / #size));),
             reset: quote! {
                 let value = #reset;
@@ -206,7 +207,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
                 #after_write
             }
         },
-        nested: false,
+        storage: None,
         describe: quote!(return Some(::std::string::String::from(#label));),
         reset: quote! {
             let value = #reset;
@@ -231,6 +232,39 @@ fn block(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
         return Err(Error::new_spanned(field, "a block needs `len = <bytes>`"));
     };
     options.finish()?;
+
+    // An array of blocks is laid out back to back.
+    if let Type::Array(array) = &field.ty {
+        let count = &array.len;
+        let size = quote!(((#length) as u64));
+        let each = quote! {
+            for (index, device) in self.#name.iter_mut().enumerate()
+        };
+        return Ok(Member {
+            constants: quote! {
+                const #at_const: u64 = (#offset) as u64;
+                const #len_const: u64 = #size * (#count) as u64;
+            },
+            read: quote!(#each { access.forward(#at + index as u64 * #size, #size, device); }),
+            write: quote!(#each { access.forward(#at + index as u64 * #size, #size, device); }),
+            storage: Some(quote! {
+                let at = offset - #at;
+                return ::femu_bus::Device::storage_only(
+                    &self.#name[(at / #size) as usize],
+                    at % #size,
+                );
+            }),
+            describe: quote! {
+                let index = (offset - #at) / #size;
+                return ::femu_bus::Device::name(&self.#name[index as usize], (offset - #at) % #size)
+                    .map(|inner| format!("{}[{index}].{inner}", #label));
+            },
+            reset: quote!(#each { ::femu_bus::Device::reset(device); }),
+            name,
+            at: at_const,
+            len: len_const,
+        });
+    }
     Ok(Member {
         constants: quote! {
             const #at_const: u64 = (#offset) as u64;
@@ -238,7 +272,9 @@ fn block(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
         },
         read: quote!(access.forward(#at, #len, &mut self.#name);),
         write: quote!(access.forward(#at, #len, &mut self.#name);),
-        nested: true,
+        storage: Some(quote! {
+            return ::femu_bus::Device::storage_only(&self.#name, offset - #at);
+        }),
         // A byte the nested device has no name for stays unnamed, so the log
         // shows its offset in the outermost device.
         describe: quote! {
@@ -263,7 +299,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         return Err(Error::new_spanned(&input, "Device needs named fields"));
     };
 
-    let mut fill = quote!(0u8);
+    let mut fill = None;
     let mut after_reset = None;
     for attr in input
         .attrs
@@ -272,7 +308,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     {
         let mut options: Options = attr.parse_args()?;
         if let Some(value) = options.value("fill")? {
-            fill = quote!({ let v: u8 = #value; v });
+            fill = Some(value);
         }
         if let Some(hook) = options.value("reset")? {
             after_reset = Some(quote!(#hook(self);));
@@ -281,16 +317,28 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     }
 
     let mut members = Vec::new();
+    let mut rest = None;
     for field in &fields.named {
         for attr in &field.attrs {
             let index = members.len();
-            if attr.path().is_ident("reg") {
+            if attr.path().is_ident("rest") {
+                attr.meta.require_path_only()?;
+                if rest.replace(&field.ident).is_some() {
+                    return Err(Error::new_spanned(field, "only one field can be `#[rest]`"));
+                }
+            } else if attr.path().is_ident("reg") {
                 members.push(register(index, field, attr.parse_args()?)?);
             } else if attr.path().is_ident("block") {
                 members.push(block(index, field, attr.parse_args()?)?);
             }
         }
     }
+
+    if let (Some(fill), Some(_)) = (&fill, &rest) {
+        let message = "`#[rest]` already says what unclaimed bytes read as";
+        return Err(Error::new_spanned(fill, message));
+    }
+    let fill = fill.map_or(quote!(0u8), |value| quote!({ let v: u8 = #value; v }));
 
     let ty = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
@@ -322,12 +370,27 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let reads = members.iter().map(|m| &m.read);
     let writes = members.iter().map(|m| &m.write);
     let resets = members.iter().map(|m| &m.reset);
-    let storage = members.iter().filter(|m| m.nested).map(|m| {
-        let (at, len, name) = (&m.at, &m.len, &m.name);
-        quote!(if offset >= Self::#at && offset - Self::#at < Self::#len {
-            return ::femu_bus::Device::storage_only(&self.#name, offset - Self::#at);
-        })
+    let storage = members.iter().map(|m| {
+        let (at, len) = (&m.at, &m.len);
+        let answer = m.storage.clone().unwrap_or(quote!(return false;));
+        quote!(if offset >= Self::#at && offset - Self::#at < Self::#len { #answer })
     });
+    let (finish, write_rest, rest_storage, rest_name, reset_rest) = match rest {
+        Some(rest) => (
+            quote!(access.finish_over(::femu_bus::Device::read(&mut self.#rest, offset, width))),
+            quote!(::femu_bus::Device::write(&mut self.#rest, offset, width, value);),
+            quote!(::femu_bus::Device::storage_only(&self.#rest, offset)),
+            quote!(::femu_bus::Device::name(&self.#rest, offset)),
+            quote!(::femu_bus::Device::reset(&mut self.#rest);),
+        ),
+        None => (
+            quote!(access.finish(#fill)),
+            quote!(),
+            quote!(false),
+            quote!(None),
+            quote!(),
+        ),
+    };
     let describes = members.iter().map(|m| {
         let (at, len, describe) = (&m.at, &m.len, &m.describe);
         quote!(if offset >= Self::#at && offset - Self::#at < Self::#len { #describe })
@@ -362,26 +425,28 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                     let () = Self::OVERLAP_CHECK;
                     let mut access = ::femu_bus::block::Read::new(offset, width);
                     #(#reads)*
-                    access.finish(#fill)
+                    #finish
                 }
 
                 fn write(&mut self, offset: u64, width: ::femu_bus::Width, value: u64) {
                     let () = Self::OVERLAP_CHECK;
+                    #write_rest
                     let access = ::femu_bus::block::Write::new(offset, width, value);
                     #(#writes)*
                 }
 
                 fn storage_only(&self, offset: u64) -> bool {
                     #(#storage)*
-                    false
+                    #rest_storage
                 }
 
                 fn name(&self, offset: u64) -> Option<::std::string::String> {
                     #(#describes)*
-                    None
+                    #rest_name
                 }
 
                 fn reset(&mut self) {
+                    #reset_rest
                     #(#resets)*
                     #after_reset
                 }
@@ -390,7 +455,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     })
 }
 
-#[proc_macro_derive(Device, attributes(device, reg, block))]
+#[proc_macro_derive(Device, attributes(device, reg, block, rest))]
 pub fn derive_device(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand(input)

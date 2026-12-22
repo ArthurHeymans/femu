@@ -67,7 +67,15 @@
 //! | `read = path` | `fn(&mut self) -> T` supplies the value read |
 //! | `write = path` | `fn(&mut self, old: T)` runs after a write is stored |
 //!
-//! `#[block(offset, len = bytes)]` places another device inside this one.
+//! `#[block(offset, len = bytes)]` places another device inside this one. An
+//! array of devices is laid out back to back, `len` bytes each.
+//!
+//! `#[rest]` names the device behind the bytes no other field claims, at the
+//! same offsets. A [`Latch`] there suits a configuration space with a few
+//! modelled registers among many that firmware only programs. It sees every
+//! access, also to bytes that a register claims, so reads of it must not have
+//! side effects.
+//!
 //! `#[device(fill = byte)]` on the struct sets what unclaimed bytes read as
 //! (default 0), and `#[device(reset = path)]` runs `fn(&mut self)` after the
 //! registers are reset.
@@ -101,6 +109,9 @@ pub use signal::{Clock, Hit, Line};
 mod width;
 pub use width::Width;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 /// A peripheral or memory behind an [`AddressMap`].
 ///
 /// Values are little-endian and occupy the low `width` bits. `read` takes
@@ -128,4 +139,28 @@ pub trait Device {
 
     /// Returns to the state after power-on.
     fn reset(&mut self) {}
+}
+
+/// A device that something besides the bus also holds, such as a UART the
+/// host types into.
+impl<T: Device> Device for Rc<RefCell<T>> {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.borrow_mut().read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.borrow_mut().write(offset, width, value);
+    }
+
+    fn storage_only(&self, offset: u64) -> bool {
+        self.borrow().storage_only(offset)
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        self.borrow().name(offset)
+    }
+
+    fn reset(&mut self) {
+        self.borrow_mut().reset();
+    }
 }
