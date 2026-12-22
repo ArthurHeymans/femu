@@ -153,12 +153,13 @@ fn minimal_cpu_rejects_unfeatured_but_keeps_no_row_unimplemented() {
         cpu.ip = next + instr.len() as u64;
     }
 
-    // RDPMC has no Extension row and executes (not #UD) when invoked at CPL0.
-    cpu.step(&mut env).unwrap();
-    assert_eq!(cpu.gpr[gpr::AX], 0);
-    assert_eq!(cpu.gpr[gpr::DX], 0);
-    cpu.gpr[gpr::AX] = 0xdead_beef;
-    cpu.gpr[gpr::DX] = 0;
+    // RDPMC exists on every processor: a counter that does not is #GP, not #UD.
+    let rdpmc = cpu.ip;
+    assert_eq!(
+        cpu.step(&mut env),
+        Err(Trap::Fault(Fault::GeneralProtection(0)))
+    );
+    cpu.ip = rdpmc + 2;
 
     // TZCNT/LZCNT fall back to BSF/BSR (destination unchanged on zero source).
     cpu.step(&mut env).unwrap();
