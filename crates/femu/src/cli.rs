@@ -75,7 +75,7 @@ options:
                            or K11 primary; --disk selects the first socket
   --save-nvme <slot>=<file> save one socket's disk image
   --nvme-fault <slot>=<fault> no-power, reset, training, x1 or x2
-  --usb-disk <file>        attach a raw USB mass-storage image on port 1 (X60/Phoenix/SP5/Venice)
+  --usb-disk <file>        attach a raw USB mass-storage image on port 1 (X60/MJ11/Phoenix/SP5/Venice)
   --sd <file>              attach a raw SDHC image to the ThinkPad SDHCI reader (x60/x61/x220)
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
   --save-cmos <file>       save 256 bytes of CMOS NVRAM to a file after the run
@@ -324,6 +324,7 @@ impl Board {
                 ..BoardCaps::NONE
             },
             Self::Mj11 => BoardCaps {
+                usb_host: true,
                 name: "mj11",
                 max_cores: 8,
                 custom_nic: true,
@@ -1142,6 +1143,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if !options.keys.is_empty() && !caps.ps2_keys && !caps.usb_host {
         return Err(format!("option --key is not supported on {name}"));
+    }
+    if !options.keys.is_empty() && options.bmc.flash.is_some() {
+        return Err("option --key is not supported together with --bmc-flash".into());
     }
     if options.usb_disk.is_some() && !caps.usb_host {
         return Err(format!("option --usb-disk is not supported on {name}"));

@@ -123,12 +123,14 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
                 options.console.writer(),
                 &opts,
             )?;
+            attach_usb(&chipset, options)?;
             Ok((chipset, cpu()))
         },
         |machine| {
             let cs = &mut machine.system.chipset;
             print_spi100("", &cs.spi, false);
             print_violations("spi100 violation", cs.spi.take_violations());
+            print_violations("xhci violation", cs.xhci.take_violations());
             if let Some(nic) = &mut cs.nic1 {
                 eprintln!(
                     "nic1: {} tx, {} rx, {} resets",
@@ -150,6 +152,11 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
             print_violations("gpio violation", cs.gpio.take_violations());
         },
     )
+}
+
+fn attach_usb(chipset: &Zeppelin, options: &Options) -> Result<(), Box<dyn Error>> {
+    let disk = setup::read_usb_disk(options)?;
+    setup::attach_usb_devices(&chipset.xhci.bus, disk.as_deref(), !options.keys.is_empty())
 }
 
 /// Runs the host in lockstep with its AST2500 BMC.
@@ -195,6 +202,7 @@ fn run_with_bmc(
     let kcs = femu_core::KcsChannel::new(bmc_soc.lpc_irq_line());
     bmc_soc.lpc.attach_kcs3(kcs.bmc_side());
     host_chipset.attach_live_kcs(kcs.host_side());
+    attach_usb(&host_chipset, options)?;
     if options.bmc.headstart > 0 || bmc_ready_flag.is_some() {
         host_chipset.gpio.set_line(149, false);
     }

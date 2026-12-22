@@ -25,6 +25,7 @@ use femu_pci::{
 };
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
+use femu_usb::{XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
@@ -1261,6 +1262,10 @@ impl Device for ZpIommuPci {
     }
 }
 
+/// The bridge to the internal bus with the SoC's USB controller.
+const INTERNAL_BRIDGE_A: Bdf = Bdf::new(0, 0x07, 1);
+const XHCI_FUNCTION: u8 = 3;
+
 /// Standard Zeppelin PCI functions on bus 0 (matching MJ11 `BOARD_MJ11.md` §3.2).
 const DEFAULT_FUNCTIONS: &[(Bdf, Identity)] = &[
     // PCIe Core 0 Dummy Host Bridge + GPP Root Ports 1.1..1.5
@@ -1419,6 +1424,11 @@ pub struct Zeppelin {
     nvme_bridge: Bdf,
     nic1_bridge: Bdf,
     nic2_bridge: Bdf,
+    /// Function 0 of the internal bus behind 00:07.1, which makes the bus
+    /// scan look at the other functions.
+    bus_a_dummy: PcieFunction,
+    /// The SoC's USB 3 controller, function 3 of the same bus.
+    pub xhci: XhciController,
     pub nvme: Option<Nvme>,
     pub nic1: Option<IntelGbE>,
     pub nic2: Option<IntelGbE>,
@@ -1495,6 +1505,13 @@ impl Zeppelin {
             }
             pci_functions.insert(bdf, func);
         }
+
+        let mut usb = XhciConfig::amd_fch(4, 4);
+        usb.pci_identity = Identity::amd(0x145f, 0x00, 0x0c_03_30, 0x80);
+        let mut xhci = XhciController::new(usb, clock.clone());
+        // As lspci shows them on an MJ11.
+        xhci.pci.header.interrupt_pin.set(4); // INTD#
+        xhci.pci.configure_msi(0xa0);
 
         let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit = Pit::new(clock.clone(), isa_irqs[0].clone());
@@ -1626,6 +1643,8 @@ impl Zeppelin {
             vga_bridge: config.vga_bridge,
             nvme_bridge: config.nvme_bridge,
             nic1_bridge: config.nic1_bridge,
+            bus_a_dummy: PcieFunction::new(Identity::amd(0x145a, 0x00, 0x13_00_00, 0x80)),
+            xhci,
             nic2_bridge: config.nic2_bridge,
             nvme: None,
             nic1: None,
@@ -1691,6 +1710,12 @@ impl Zeppelin {
         (self.mmconf_enabled && offset < self.mmconf_len).then_some(offset)
     }
 
+    /// The requester ID of the USB controller, once its bus has a number.
+    fn xhci_dev_id(&mut self) -> Option<u16> {
+        let bus = self.bridge_secondary_bus(INTERNAL_BRIDGE_A)?;
+        Some(u16::from(bus) << 8 | u16::from(XHCI_FUNCTION))
+    }
+
     fn pci_device(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
         // Peer dies (00:19..1F.0..7 -> peer_fabric nodes 0..7; <die_bus>:00.0/.2 -> peer RBs).
         // Never forward Die 0's own 00:18.x DF node to peer_fabric.
@@ -1728,6 +1753,16 @@ impl Zeppelin {
                 reg,
                 "df",
             ));
+        }
+        if bdf.device == 0
+            && bdf.bus != 0
+            && self.bridge_secondary_bus(INTERNAL_BRIDGE_A) == Some(bdf.bus)
+        {
+            return match bdf.function {
+                0 => Some(Hit::new(&mut self.bus_a_dummy, reg, "zp_dummy")),
+                XHCI_FUNCTION => Some(Hit::new(&mut self.xhci.pci, reg, "xhci_pci")),
+                _ => None,
+            };
         }
         // Check downstream devices behind GPP root ports.
         if bdf.device == 0 && bdf.function == 0 {
@@ -2054,6 +2089,11 @@ impl Chipset for Zeppelin {
                 .as_mut()
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
         }
+        if let Some((base, len)) = self.xhci.mmio_window()
+            && let Some(offset) = addr.checked_sub(base).filter(|&offset| offset < len)
+        {
+            return Some(Hit::new(&mut self.xhci, offset, "xhci"));
+        }
         // Intel GbE NIC1 BAR0 MMIO
         if let Some((bar0, len)) = self.nic1.as_ref().and_then(PciEndpoint::mmio_window)
             && (bar0..bar0 + len).contains(&addr)
@@ -2187,6 +2227,13 @@ impl Chipset for Zeppelin {
             };
             nvme.process_dma(&mut self.ram, &xlat);
         }
+        if let Some(dev_id) = self.xhci_dev_id() {
+            let command = self.xhci.pci.header.command.get();
+            self.xhci.set_dma_bme_enabled(command & CMD_BUS_MASTER != 0);
+            let iommu = &self.iommu;
+            self.xhci
+                .process_dma(&mut self.ram, &IommuTranslator { iommu, dev_id });
+        }
         if let Some(nic) = &mut self.nic1 {
             Self::process_nic(nic, &mut self.ram);
         }
@@ -2200,6 +2247,7 @@ impl Chipset for Zeppelin {
             self.pit.next_event_ns(),
             self.hpet.next_event_ns(),
             self.spi.next_event_ns(),
+            self.xhci.next_event_ns(),
         ]
         .into_iter()
         .flatten()
@@ -2232,6 +2280,23 @@ impl Chipset for Zeppelin {
             }
         }
         self.peer_fabric.drain_released_cores(out);
+    }
+
+    fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
+        if !self.xhci.msi_pending() {
+            return None;
+        }
+        let dev_id = self.xhci_dev_id()?;
+        let iommu = &self.iommu;
+        let vector = crate::iommu::resolve_pci_msi(
+            &self.xhci.pci,
+            &mut self.ram,
+            dev_id,
+            apic_id,
+            |ram, dev_id, rte, apic_id| iommu.resolve_ioapic_vector_for(ram, dev_id, rte, apic_id),
+        )?;
+        self.xhci.msi_delivered();
+        Some(vector)
     }
 
     fn interrupt_held_back(&self) -> bool {
