@@ -6,6 +6,8 @@ use femu_aspeed::Ast2500;
 use femu_bus::Clock;
 use femu_pc::Trace;
 
+use femu::mj11_sensors::Sensors;
+
 use crate::cli::Options;
 use crate::runner;
 
@@ -33,6 +35,8 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         None,
         None,
     );
+    let mut sensors = Sensors::attach(&mut soc, clock.clone());
+    // After the board's parts, which an option may replace.
     attach_devices(&mut soc, options, clock.clone())?;
     if let Some((n, fraction)) = options.bmc.flash_cut {
         soc.fmc.plan_power_cut(n, fraction);
@@ -43,6 +47,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         femu_aspeed::snapshot::load(&mut machine, path)?;
     }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
+        sensors.tick(&mut m.soc);
         if m.soc.uart5.rx_empty()
             && let Some(byte) = options.console.next_input()
         {

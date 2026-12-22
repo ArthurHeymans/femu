@@ -1419,7 +1419,8 @@ pub struct Zeppelin {
     fch_mmio_view: SharedFchMmioView,
     i2c: [DesignWareI2c; 6],
     ipmi_kcs: KcsPort,
-    ast2500_vga: AstVga,
+    /// The display side of the board's AST2500.
+    pub ast2500_vga: AstVga,
     vga_bridge: Bdf,
     nvme_bridge: Bdf,
     nic1_bridge: Bdf,
@@ -1439,14 +1440,43 @@ pub struct Zeppelin {
 
 impl Zeppelin {
     pub fn with_config(
-        flash_bytes: Vec<u8>,
+        flash: Vec<u8>,
+        boot: PspBootImage,
+        clock: Clock,
+        console: Box<dyn Write>,
+        config: ZeppelinConfig,
+    ) -> Self {
+        Self::on_flash(Self::flash_part(flash), None, boot, clock, console, config)
+    }
+
+    /// The flash part a board has for an image of this size.
+    pub fn flash_part(image: Vec<u8>) -> NorFlash {
+        let config = if image.len() > 16 * 1024 * 1024 {
+            NorFlashConfig::w25q256jv()
+        } else {
+            NorFlashConfig::w25q128jv()
+        };
+        NorFlash::from_bytes(image, config)
+    }
+
+    /// Powers on with a flash part that others may share. `recycled` is the
+    /// memory of an earlier machine, which saves allocating it again.
+    pub fn on_flash(
+        flash: NorFlash,
+        recycled: Option<Ram>,
         boot: PspBootImage,
         clock: Clock,
         console: Box<dyn Write>,
         config: ZeppelinConfig,
     ) -> Self {
         let cores = config.cores.get();
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
+        let mut ram = match recycled {
+            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
+                ram.clear();
+                ram
+            }
+            _ => Ram::new(DEFAULT_TOM as usize),
+        };
 
         // 1. Copy BIOS reset image (entry 0x62) into DRAM at reset_dst.
         write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
@@ -1463,12 +1493,6 @@ impl Zeppelin {
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
-        let flash_cfg = if flash_bytes.len() > 16 * 1024 * 1024 {
-            NorFlashConfig::w25q256jv()
-        } else {
-            NorFlashConfig::w25q128jv()
-        };
-        let flash = NorFlash::from_bytes(flash_bytes, flash_cfg);
         let flash_mmap = FlashMmapView(flash.clone());
         let spi = AmdSpi100Controller::new(config.spi.clone(), flash.clone(), clock.clone());
 

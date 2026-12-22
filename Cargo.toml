@@ -24,6 +24,7 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
+femu = { path = "crates/femu" }
 femu-ahci = { path = "crates/ahci" }
 femu-amd = { path = "crates/amd" }
 femu-arc600 = { path = "crates/arc600" }

@@ -26,7 +26,7 @@ pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController};
 pub use fault::{FaultEvent, FaultScript};
 pub use hid::{
     HidKeyboard, HidMouse, KeyboardProfile, KeyboardReportMode, MouseProfile, MouseReportMode,
-    ps2_set1_to_hid_usage,
+    ps2_extended_to_hid_usage, ps2_set1_to_hid_usage,
 };
 pub use hub::{Hub, HubKind};
 pub use mass_storage::{MassStorage, StorageFaults};

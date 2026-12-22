@@ -5,13 +5,12 @@ mod ast2500;
 mod b450;
 mod cli;
 mod drives;
-mod dual;
 mod fw16;
 mod k11;
 mod leopard;
 mod linux;
 mod md25_cg0;
-mod mj11;
+mod mj11_run;
 mod pch;
 mod phoenix;
 mod report;
@@ -432,7 +431,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         ),
         Board::T480Ec => t480_ec::run(options, flash, trace),
         Board::Ast2500 => ast2500::run(options, flash, trace),
-        Board::Mj11 => mj11::run(options, flash, trace),
+        Board::Mj11 => mj11_run::run(options, flash, trace),
         Board::S8030Rome => s8030::run(options, flash, trace, Sp3Gen::Rome),
         Board::S8030Milan => s8030::run(options, flash, trace, Sp3Gen::Milan),
         Board::Md25Cg0 => md25_cg0::run(options, flash, trace, &spds),

@@ -69,6 +69,9 @@ the DIMMs' SPD images.
 - `crates/arm`: ARMv6 (`ARM1176JZF-S`) instruction interpreter, CP15, v6 MMU,
   and SoC machine loop.
 - `crates/aspeed`: ASPEED AST2500 BMC SoC model implementing `femu_arm::Soc`.
+- `crates/web`: the MJ11 as a WebAssembly module, its host alone or with its
+  BMC. The page calls `run` from a worker and moves consoles, pixels, keys and
+  TCP bytes. CI builds it for `wasm32-unknown-unknown`.
 - `crates/pc`: what every PC has: the machine around a chipset, the 8259
   pair, the 8254, the I/O APIC and local APIC registers, 16550 UART, 8042
   keyboard controller, CMOS/RTC, ACPI EC, Super I/O, ATA/IDE PIO channel,
