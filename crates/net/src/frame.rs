@@ -1,15 +1,20 @@
 //! Shared Ethernet / IPv4 / UDP wire headers (via `zerocopy`) and checksum helpers.
 
 use zerocopy::{
-    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::network_endian::U16,
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    byteorder::network_endian::{U16, U32},
 };
 
 pub const MIN_FRAME: usize = 60;
 
 pub const ETH_TYPE_IPV4: u16 = 0x0800;
 pub const ETH_TYPE_ARP: u16 = 0x0806;
+pub const ETH_TYPE_IPV6: u16 = 0x86dd;
+pub const ETH_TYPE_VLAN: u16 = 0x8100;
 
+pub const IP_PROTO_HOPOPTS: u8 = 0;
 pub const IP_PROTO_UDP: u8 = 17;
+pub const IP_PROTO_ICMPV6: u8 = 58;
 
 /// IEEE 802.3 Ethernet header (without optional 802.1Q tag or FCS).
 #[derive(
@@ -19,6 +24,17 @@ pub const IP_PROTO_UDP: u8 = 17;
 pub struct EthHdr {
     pub dst: [u8; 6],
     pub src: [u8; 6],
+    pub ethertype: U16,
+}
+
+/// IEEE 802.1Q tag control information and the EtherType it covers, after an [`EthHdr`]
+/// whose EtherType is [`ETH_TYPE_VLAN`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct VlanTag {
+    pub tci: U16,
     pub ethertype: U16,
 }
 
@@ -40,6 +56,27 @@ pub struct Ipv4Hdr {
     pub dst: [u8; 4],
 }
 
+impl Ipv4Hdr {
+    /// The header length in bytes, options included.
+    pub fn header_len(&self) -> usize {
+        usize::from(self.ver_ihl & 0x0f) * 4
+    }
+}
+
+/// RFC 8200 IPv6 fixed header.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct Ipv6Hdr {
+    pub ver_tc_flow: U32,
+    pub payload_len: U16,
+    pub next_header: u8,
+    pub hop_limit: u8,
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+}
+
 /// RFC 768 UDP header.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
@@ -50,6 +87,39 @@ pub struct UdpHdr {
     pub dst_port: U16,
     pub len: U16,
     pub checksum: U16,
+}
+
+/// The transport protocol and payload of an IPv4 or IPv6 packet, after the IPv4 options or the
+/// IPv6 Hop-by-Hop Options header.
+pub fn transport(ethertype: u16, packet: &[u8]) -> Option<(u8, &[u8])> {
+    match ethertype {
+        ETH_TYPE_IPV4 => {
+            let (ip, _) = Ipv4Hdr::ref_from_prefix(packet).ok()?;
+            Some((ip.proto, packet.get(ip.header_len()..)?))
+        }
+        ETH_TYPE_IPV6 => {
+            let (ip, rest) = Ipv6Hdr::ref_from_prefix(packet).ok()?;
+            if ip.next_header != IP_PROTO_HOPOPTS {
+                return Some((ip.next_header, rest));
+            }
+            // RFC 8200 4.3: next header, then the length in 8-byte units after the first.
+            let &[next, len, ..] = rest else {
+                return None;
+            };
+            Some((next, rest.get((usize::from(len) + 1) * 8..)?))
+        }
+        _ => None,
+    }
+}
+
+/// The UDP destination port of an IPv4 or IPv6 packet, if it is UDP.
+pub fn udp_dst_port(ethertype: u16, packet: &[u8]) -> Option<u16> {
+    let (proto, payload) = transport(ethertype, packet)?;
+    if proto != IP_PROTO_UDP {
+        return None;
+    }
+    let (udp, _) = UdpHdr::ref_from_prefix(payload).ok()?;
+    Some(udp.dst_port.get())
 }
 
 /// Accumulates big-endian 16-bit words into a one's-complement sum, including
