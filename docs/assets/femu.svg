@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="468" viewBox="0 0 128 156" role="img">
+  <title>femu</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #wordmark { fill: #fff4e8; }
+    }
+  </style>
+  <g transform="translate(4 2)">
+    <mask id="drill9" maskUnits="userSpaceOnUse" x="0" y="0" width="120" height="112">
+      <rect width="120" height="112" fill="white" />
+      <g fill="black">
+        <circle cx="12" cy="68" r="3.02" />
+        <circle cx="22" cy="101" r="3.02" />
+        <circle cx="86" cy="101" r="3.02" />
+      </g>
+    </mask>
+    <g fill="#cc4726" mask="url(#drill9)">
+      <path d="M12 68L29 42H63L74 31V19L84 9H97L110 22H94L87 29V55L66 76H33L18 61M43 76V90L32 101H22M64 76V90L75 101H86" fill="none" stroke="#cc4726" stroke-width="6" stroke-linejoin="round" stroke-linecap="round" />
+      <path d="M39 67V58L46 51H65M40 60H57" fill="none" stroke="#cc4726" stroke-width="5.2" stroke-linejoin="round" stroke-linecap="round" />
+      <circle cx="12" cy="68" r="6.9" />
+      <circle cx="22" cy="101" r="6.9" />
+      <circle cx="86" cy="101" r="6.9" />
+      <circle cx="90" cy="16" r="2.75" />
+    </g>
+  </g>
+  <g transform="translate(15.36 125) scale(.76)">
+    <path id="wordmark" fill="#2b2724" fill-rule="evenodd" d="M6 32V17H1V11H6V10Q6 0 17 0H24V7H18Q14 7 14 11H23V17H14V32ZM51 23H33Q34 27 40 27Q44 27 47 24L51 28Q47 33 39 33C30 33 25 28 25 21C25 14 30 9 38 9Q52 9 51 23ZM33 19H44C43 13 34 13 33 19ZM56 32V10H63V13C66 8 76 8 79 13C85 6 98 8 98 19V32H90V20C90 14 81 14 81 20V32H73V20C73 14 64 14 64 20V32ZM103 10H111V21C111 28 120 27 120 21V10H128V32H120V29C115 36 103 33 103 23Z" />
+  </g>
+</svg>
