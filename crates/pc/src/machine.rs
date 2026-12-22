@@ -134,6 +134,8 @@ pub struct System<C: Chipset> {
     fast_forward: bool,
     idle_time_reads: u32,
     fetched_unmapped: Option<u64>,
+    /// WRMSR wrote `SMM_BASE`, which the processor holds a copy of.
+    smbase_written: bool,
     trace_error: Option<io::Error>,
 }
 
@@ -207,6 +209,7 @@ impl<C: Chipset> Machine<C> {
                 fast_forward: false,
                 idle_time_reads: 0,
                 fetched_unmapped: None,
+                smbase_written: false,
                 trace_error: None,
             },
         }
@@ -411,19 +414,14 @@ impl<C: Chipset> Machine<C> {
         }
         let is_amd_smm = cpu.smm_format == femu_x86::SmmFormat::Amd64;
         let prev_smbase = cpu.smbase;
-        let prev_msr_smbase = if is_amd_smm {
-            system.msrs.read(index, AMD_SMM_BASE)
-        } else {
-            None
-        };
         let outcome = cpu.step_cached(system, &mut self.decode_cache);
         if is_amd_smm {
             if cpu.smbase != prev_smbase {
                 system.msrs.set_raw(index, AMD_SMM_BASE, cpu.smbase);
-            } else if let Some(msr_val) = system.msrs.read(index, AMD_SMM_BASE)
-                && Some(msr_val) != prev_msr_smbase
+            } else if std::mem::take(&mut system.smbase_written)
+                && let Some(base) = system.msrs.read(index, AMD_SMM_BASE)
             {
-                cpu.smbase = msr_val & 0xffff_ffff;
+                cpu.smbase = base & 0xffff_ffff;
             }
         }
         // Checked first: what was fetched there is not an instruction, so
@@ -1057,6 +1055,7 @@ impl<C: Chipset> Env for System<C> {
             self.cores[self.current].tsc_offset = value.wrapping_sub(self.clock_ticks());
             MsrWrite::Written
         } else {
+            self.smbase_written |= index == AMD_SMM_BASE;
             self.msrs.write(self.current, index, value)
         };
         let (coverage, note) = match result {
