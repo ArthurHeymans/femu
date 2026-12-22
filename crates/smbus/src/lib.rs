@@ -246,29 +246,31 @@ mod tests {
         assert!(bus.slave(0x51).is_none());
     }
 
+    /// An SK hynix HMA42GR7MFR4N-TF. Cleared: the manufacturing location and
+    /// date, serial number, lot and end user bytes.
+    const DDR4_SPD: &[u8] = include_bytes!("../testdata/hma42gr7mfr4n-tf.spd");
+
     #[test]
     fn ee1004_modules_share_the_selected_page() {
-        // Byte n of page p holds n ^ p.
-        let contents: Vec<u8> = (0..=255).chain((0..=255).map(|n| n ^ 1)).collect();
         let mut bus = Bus::default();
-        Ee1004::attach_all(&mut bus, [(0x50, contents.clone()), (0x51, contents)]);
-        let read = |bus: &mut Bus| {
-            [0x50, 0x51].map(|address| bus.slave(address).unwrap().read_byte_data(0x10))
-        };
-        assert_eq!(read(&mut bus), [Some(0x10); 2]);
+        Ee1004::attach_all(&mut bus, [0x50, 0x51].map(|at| (at, DDR4_SPD.to_vec())));
+        // The manufacturer: SK hynix, in page 1.
+        let read =
+            |bus: &mut Bus| [0x50, 0x51].map(|at| bus.slave(at).unwrap().read_word_data(0x40));
+        assert_eq!(read(&mut bus), [Some(0x0b0b); 2]);
         assert_eq!(bus.slave(0x36).unwrap().receive_byte(), Some(0));
-
-        assert!(bus.slave(0x37).unwrap().write_byte_data(0, 0));
-        assert_eq!(read(&mut bus), [Some(0x11); 2]);
-        // Only 36h reports the page.
-        assert_eq!(bus.slave(0x36).unwrap().receive_byte(), None);
-        assert_eq!(bus.slave(0x37).unwrap().receive_byte(), None);
 
         // A word at the end of the page wraps to its start, and the address
         // pointer follows.
         let module = bus.slave(0x50).unwrap();
-        assert_eq!(module.read_word_data(0xff), Some(0x01fe));
-        assert_eq!(module.receive_byte(), Some(0x00));
+        assert_eq!(module.read_word_data(0xff), Some(0x23ed));
+        assert_eq!(module.receive_byte(), Some(0x10));
         assert!(!module.write_byte_data(0, 0xaa));
+
+        assert!(bus.slave(0x37).unwrap().write_byte_data(0, 0));
+        assert_eq!(read(&mut bus), [Some(0xad80); 2]);
+        // Only 36h reports the page.
+        assert_eq!(bus.slave(0x36).unwrap().receive_byte(), None);
+        assert_eq!(bus.slave(0x37).unwrap().receive_byte(), None);
     }
 }
