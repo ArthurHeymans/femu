@@ -37,7 +37,7 @@ use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
-use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, WireBackend};
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, UserWire, WireBackend};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
@@ -47,22 +47,41 @@ use setup::SpdEntry;
 /// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
 ///
 /// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
-fn bmc_wire(net: cli::BmcNet) -> Box<dyn WireBackend> {
-    match net {
+fn bmc_wire(net: &cli::BmcNet, clock: Clock) -> Result<Box<dyn WireBackend>, String> {
+    Ok(match net {
         cli::BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
+        cli::BmcNet::User(forwards) => {
+            let cfg = PxeConfig::new("", Vec::new());
+            let guest = std::net::Ipv4Addr::from(cfg.client_ip);
+            let wire =
+                UserWire::new(cfg, clock, forwards).map_err(|e| format!("--bmc-hostfwd: {e}"))?;
+            for f in forwards {
+                eprintln!(
+                    "femu: forwarding host {} to BMC {guest}:{}",
+                    f.bind, f.guest_port
+                );
+            }
+            Box::new(wire)
+        }
         cli::BmcNet::Loopback => Box::new(LoopbackWire::new()),
         cli::BmcNet::None => {
             let mut wire = LoopbackWire::new();
             wire.set_link_up(false);
             Box::new(wire)
         }
-    }
+    })
 }
 
 /// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default).
-fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
-    soc.mac2
-        .attach_wire(bmc_wire(options.bmc.net.unwrap_or_default()));
+fn attach_bmc_net(
+    soc: &mut femu_aspeed::Ast2500,
+    options: &Options,
+    clock: Clock,
+) -> Result<(), Box<dyn Error>> {
+    let default = cli::BmcNet::default();
+    let net = options.bmc.net.as_ref().unwrap_or(&default);
+    soc.mac2.attach_wire(bmc_wire(net, clock)?);
+    Ok(())
 }
 
 fn read_spds(entries: &[(u8, std::path::PathBuf)]) -> Result<Vec<SpdEntry>, Box<dyn Error>> {

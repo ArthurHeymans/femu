@@ -191,7 +191,7 @@ fn run_with_bmc(
         None,
         None,
     );
-    ast2500::attach_devices(&mut bmc_soc, options)?;
+    ast2500::attach_devices(&mut bmc_soc, options, clock.clone())?;
     let kcs = femu_core::KcsChannel::new(bmc_soc.lpc_irq_line());
     bmc_soc.lpc.attach_kcs3(kcs.bmc_side());
     host_chipset.attach_live_kcs(kcs.host_side());

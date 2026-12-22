@@ -10,8 +10,12 @@ use crate::cli::Options;
 use crate::runner;
 
 /// Cables MAC2 and fits the `--bmc-eeprom` parts.
-pub fn attach_devices(soc: &mut Ast2500, options: &Options) -> Result<(), Box<dyn Error>> {
-    crate::attach_bmc_net(soc, options);
+pub fn attach_devices(
+    soc: &mut Ast2500,
+    options: &Options,
+    clock: Clock,
+) -> Result<(), Box<dyn Error>> {
+    crate::attach_bmc_net(soc, options, clock)?;
     for (bus, addr, path) in &options.bmc.eeproms {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         soc.i2c.attach_eeprom(*bus, *addr, data);
@@ -29,7 +33,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         None,
         None,
     );
-    attach_devices(&mut soc, options)?;
+    attach_devices(&mut soc, options, clock.clone())?;
     if let Some((n, fraction)) = options.bmc.flash_cut {
         soc.fmc.plan_power_cut(n, fraction);
     }
