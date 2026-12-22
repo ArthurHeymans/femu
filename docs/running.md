@@ -1,0 +1,124 @@
+# Run and compare firmware
+
+Run these commands from the repository root. For a first run without local
+images, follow the [reset ROM example](../README.md#try-it-without-a-firmware-image).
+
+## Trace a ThinkPad X60 boot
+
+Use an X60 fstart flash image and a dump of the DIMM's serial presence
+detect (SPD) data. This run fails if the firmware never prints the marker:
+
+```sh
+cargo run --release -- x60-fstart.rom --machine x60 --spd 50=dimm.bin \
+    --no-trace --expect-serial 'postcar: entered'
+```
+
+The default is a ThinkPad X60. The image is its flash part. Omit `--no-trace`
+to log device accesses other than quiet mappings such as RAM. By default
+an access nothing decodes is logged too and answered as an undriven bus would
+(all ones on a read). What firmware prints on the serial port goes to stderr.
+
+```
+[f000:00009b4a] IO  writew 0cfc <= 1000  pci 00:1f.0 pmbase
+[f000:00009be3] IO  writel 1180 <= 18481140  gpio +0
+[f000:0000b010] IO  writeb 1104 <= b9  smbus slave_address
+[f000:00009c91] IO  readb  1680 => ff  (unmapped)
+```
+
+Cache-as-RAM is modelled: bytes written inside a write-back memory type
+range are kept while the cache is on, wherever the bus has no RAM to write
+them back to. The log notes each time that area changes (`CAR ...`).
+
+The run stops at an instruction limit, a HLT, a fault, code fetched from
+unmapped memory, or an instruction the interpreter has no semantics for.
+
+## Comparing firmware
+
+Use the same hardware options for each image. Here both runs stop after the
+first instruction that writes `0x48` to the SMBus control register. This
+aligns a controller operation, not necessarily the same slave or boot stage.
+
+```sh
+cargo build --release
+run() {
+    target/release/femu "$@" --machine x60 --x60-tpm --spd 50=dimm.bin \
+        --no-trace --coverage --expect-write 'smbus+00000002/1=48'
+}
+run vendor.rom --snapshot vendor.tsv
+run fstart.rom --snapshot fstart.tsv --compare vendor.tsv
+```
+
+A snapshot stores the last **attempted write** at each device label, relative
+hex offset and width in bytes. Values are hexadecimal. For unmapped addresses
+the label is `IO` or `MEM` and the offset is absolute. MSRs include the CPU.
+The report does not reconstruct final state, merge partial writes or distinguish
+instances sharing a label. FIFO traffic, timers and write-one-to-clear registers
+need the full trace. Differences go to stderr and do not fail a run.
+
+`--expect-write` and `--expect-serial` are mutually exclusive. Missing the
+milestone fails even on HLT or budget exhaustion. Without an expectation,
+those two stops end exploration normally. Interpreter errors still fail.
+Snapshots include partial runs, so check the exit code before comparing them.
+
+`--coverage` counts uncompressed accesses including unmapped probes, passive
+latches, unmodelled MSRs, ignored MSR writes and selected assumed mailbox
+replies. `--strict` rejects any reported gap. `--allow-gaps path` implies
+strict mode and accepts exact keys, one per line without the count, for example
+`Unmapped write IO+00000080/1`. It does not check every device's internal
+violations. A decoded access alone does not establish hardware fidelity.
+On AMD, an unanswered 16- or 32-bit read of the vendor ID in an enabled
+ECAM window is a PCI enumeration probe. It still returns all ones. The
+trace labels it `(absent PCI function)` and coverage counts probes separately
+from gaps. Writes and reads of other registers still count as unmapped.
+
+Only `--snapshot` and `--compare` retain the last write at each address.
+`--expect-write` matches the live access even without a snapshot. Reports
+stop accepting new data at 65,536 combined entries and fail if truncated.
+
+## Board assumptions
+
+Run `target/release/femu --help` for the full list of machines and options.
+These examples show where execution starts and what a passing test can tell you.
+
+| Machine | Initial state and limits |
+| --- | --- |
+| `x60` | Yonah reset vector. Single-density DDR2 at `50` and `51`. The synthetic receive window moves with `--x60-preamble`. RAM is capped by installed capacity, not proof of JEDEC initialization. HPET timer 0 supports legacy IRQ0 replacement. Use `--x60-ahci` with `--disk` for native SATA. |
+| `x61`, `x220` | Merom or Sandy Bridge reset vector. Legacy TIS. The X220 uses calibrated DDR3 training. |
+| `k11`, `fw16`, `s8040`, `s4056-genoa`, `s4056-turin` | PSP handoff with preinitialized memory and synthetic platform data. Coverage counts assumed SMU, MPIO and PSP replies across both sockets. |
+| `mj11`, `s8030-rome`, `s8030-milan` | PSP handoff. Selected SMU and PSP acknowledgements appear as `AssumedSuccess` in coverage. |
+| `md25-cg0` | Venice model with a separate mailbox log. |
+
+For example, `AssumedSuccess SMU(RS) 0x03` means femu acknowledged
+`EnableSmuFeatures` on Siena or Genoa without applying the feature mask.
+Use `--event-log` to see the arguments. For SMU writes outside the SoC's
+primary mailbox, `SMU.nonprimary` groups assumed replies by register address
+rather than message ID.
+
+[ThinkWiki lists the X60 under Atmel 97SC3203](https://www.thinkwiki.org/wiki/Embedded_Security_Subsystem).
+A probe at `fed40000` does not identify a particular machine's configuration.
+Use `--x60-tpm` for a partial TPM 1.2 TIS with static PCRs or omit it to test
+an absent TPM. The direct kernel boot path bypasses firmware raminit.
+
+`bash tests/boot.sh` assembles a small public reset ROM with GNU binutils.
+`bash tests/x60.sh roms` runs local `x60-fstart.rom`, `x60-vendor-full.rom`
+and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
+postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
+
+## Testing Intel flash writes
+
+A BIOS-only build padded with `ff` has no Intel Flash Descriptor. On an X61
+or X220 the controller reports `FDV=0`, so firmware can boot but may refuse
+writes such as saving memory training. Prefer a complete image from your
+board. If you have only a padded build, the `with-ifd` example can supply
+an **emulation-only** descriptor. Give the BIOS offset in hex, for example
+`280000` on a stock 4 MiB X61, or `500000` on an 8 MiB X220.
+
+```sh
+cargo run --release -p femu-spi --example with-ifd -- \
+    lenovo-x61-4m.pflash 280000 > x61-test.rom
+```
+
+The example requires erased padding and describes only the descriptor and
+BIOS regions. It does not reproduce the board's ME, GbE, straps or access
+permissions. Never flash this image. Use `--save-flash after.rom` and boot
+`after.rom` in a new process to test whether firmware reuses its data.
