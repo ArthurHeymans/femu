@@ -13,7 +13,7 @@ use crate::cpu::{
     CR0_EM, CR0_PG, CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXSAVE, CR4_SMAP, Cpu, CpuVendor, EFER_LMA,
     EFER_LME, EFER_SCE, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK, IA32_FS_BASE,
     IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS, IA32_SYSENTER_EIP,
-    IA32_SYSENTER_ESP, Table, is_canonical, unimplemented,
+    IA32_SYSENTER_ESP, Segment, Table, is_canonical, unimplemented,
 };
 use crate::isa::{Extension, FeatureSet};
 use crate::system::{RF, VM};
@@ -2138,20 +2138,8 @@ impl Cpu {
                 self.flags = (self.flags & !(self.fmask as u32)) | 2;
                 let cs_sel = ((self.star >> 32) as u16) & !3;
                 let ss_sel = cs_sel.wrapping_add(8);
-                self.seg[seg::CS] = crate::Segment {
-                    selector: cs_sel,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: false,
-                    long: true,
-                };
-                self.seg[seg::SS] = crate::Segment {
-                    selector: ss_sel,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: true,
-                    long: false,
-                };
+                self.seg[seg::CS] = Segment::flat_code(cs_sel, true);
+                self.seg[seg::SS] = Segment::flat_stack(ss_sel);
             }
             // AMD has no SYSENTER or SYSEXIT in long mode (APM vol. 3).
             M::Sysenter | M::Sysexit | M::Sysexitq
@@ -2166,20 +2154,8 @@ impl Cpu {
                 }
                 let long = self.efer & EFER_LMA != 0;
                 self.flags &= !(IF | VM | RF);
-                self.seg[seg::CS] = crate::Segment {
-                    selector: cs,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: !long,
-                    long,
-                };
-                self.seg[seg::SS] = crate::Segment {
-                    selector: cs.wrapping_add(8),
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: true,
-                    long: false,
-                };
+                self.seg[seg::CS] = Segment::flat_code(cs, long);
+                self.seg[seg::SS] = Segment::flat_stack(cs.wrapping_add(8));
                 if long {
                     self.gpr[gpr::SP] = self.sysenter_esp;
                     self.ip = self.sysenter_eip;
@@ -2195,20 +2171,8 @@ impl Cpu {
                 }
                 let long = instr.mnemonic() == M::Sysexitq;
                 let (code, stack) = if long { (32, 40) } else { (16, 24) };
-                self.seg[seg::CS] = crate::Segment {
-                    selector: cs.wrapping_add(code) | 3,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: !long,
-                    long,
-                };
-                self.seg[seg::SS] = crate::Segment {
-                    selector: cs.wrapping_add(stack) | 3,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: true,
-                    long: false,
-                };
+                self.seg[seg::CS] = Segment::flat_code(cs.wrapping_add(code) | 3, long);
+                self.seg[seg::SS] = Segment::flat_stack(cs.wrapping_add(stack) | 3);
                 if long {
                     self.gpr[gpr::SP] = self.gpr[gpr::CX];
                     self.ip = self.gpr[gpr::DX];
@@ -2247,20 +2211,8 @@ impl Cpu {
                     base_sel | USER_RPL
                 };
                 let ss_sel = base_sel.wrapping_add(8) | 3;
-                self.seg[seg::CS] = crate::Segment {
-                    selector: cs_sel,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: !long,
-                    long,
-                };
-                self.seg[seg::SS] = crate::Segment {
-                    selector: ss_sel,
-                    base: 0,
-                    limit: 0xffff_ffff,
-                    big: true,
-                    long: false,
-                };
+                self.seg[seg::CS] = Segment::flat_code(cs_sel, long);
+                self.seg[seg::SS] = Segment::flat_stack(ss_sel);
             }
             M::Enter => {
                 if instr.immediate8_2nd() != 0 {

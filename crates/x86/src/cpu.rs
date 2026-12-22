@@ -64,6 +64,31 @@ pub struct Segment {
     pub long: bool,
 }
 
+impl Segment {
+    /// The code segment that SYSCALL, SYSENTER and their returns load without
+    /// reading a descriptor.
+    pub(crate) const fn flat_code(selector: u16, long: bool) -> Self {
+        Self {
+            selector,
+            base: 0,
+            limit: 0xffff_ffff,
+            big: !long,
+            long,
+        }
+    }
+
+    /// The stack segment that goes with [`Segment::flat_code`].
+    pub(crate) const fn flat_stack(selector: u16) -> Self {
+        Self {
+            selector,
+            base: 0,
+            limit: 0xffff_ffff,
+            big: true,
+            long: false,
+        }
+    }
+}
+
 /// GDTR or IDTR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Table {
