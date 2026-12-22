@@ -6,7 +6,7 @@ use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::Am4Cpu;
 use femu_amd::smn::AmdSoc;
 use femu_amd::{am4, phoenix, sp3, venice, zeppelin};
-use femu_intel::{merom, model_206ax, yonah};
+use femu_intel::{merom, model_206ax, model_306fx, yonah};
 use femu_pc::CpuModel;
 
 fn models() -> Vec<(String, CpuModel)> {
@@ -15,6 +15,7 @@ fn models() -> Vec<(String, CpuModel)> {
         ("yonah t2400".into(), yonah::t2400()),
         ("merom t7300".into(), merom::t7300()),
         ("sandy bridge i5-2540m".into(), model_206ax::i5_2540m()),
+        ("haswell-ep e5-2620 v3".into(), model_306fx::e5_2620_v3(6)),
         (
             "coreboot test model".into(),
             femu_pc::coreboot::test_cpu_model(),

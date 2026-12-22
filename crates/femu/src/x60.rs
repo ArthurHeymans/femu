@@ -106,7 +106,9 @@ fn attach_usb(chipset: &mut I945Ich7, clock: Clock) {
     use femu_usb::{EhciConfig, EhciController, PortOwner, UhciController};
     let mut cfg = EhciConfig::intel_ich9(8, 4);
     cfg.pci_identity = Identity::intel(0x27cc, 2, 0x0c_03_20, 0);
-    let mut ehci = EhciController::new(cfg, clock.clone());
+    let ehci_bdf = Bdf::new(0, 0x1d, 7);
+    let mut ehci =
+        EhciController::new(cfg, clock.clone()).with_irq_line(chipset.endpoint_irq_line(ehci_bdf));
     for &(bdf, id) in FUNCTIONS
         .iter()
         .filter(|(bdf, _)| bdf.device == 0x1d && bdf.function < 4)
@@ -118,12 +120,13 @@ fn attach_usb(chipset: &mut I945Ich7, clock: Clock) {
             ehci.bus.clone(),
             PortOwner::Companion(idx),
             idx * 2,
-        );
+        )
+        .with_irq_line(chipset.endpoint_irq_line(bdf));
         uhci.pci.header.interrupt_pin.set(bdf.function + 1);
         chipset.attach_pci_endpoint(bdf, Box::new(uhci));
     }
     ehci.pci.header.interrupt_pin.set(4);
-    chipset.attach_pci_endpoint(Bdf::new(0, 0x1d, 7), Box::new(ehci));
+    chipset.attach_pci_endpoint(ehci_bdf, Box::new(ehci));
 }
 
 pub fn attach_ahci(ich: &mut femu_intel::ich::IchSouthbridge, clock: Clock, disk: Option<Vec<u8>>) {

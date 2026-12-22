@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
 use femu_pci::{Function, Identity};
 
 use crate::bus::{
@@ -30,6 +30,7 @@ pub struct UhciController {
     port_offset: usize,
     clock: Clock,
     dma: DmaBus,
+    irq_line: Option<Line>,
     violations: Vec<Violation>,
 
     usbcmd: u16,
@@ -65,6 +66,7 @@ impl UhciController {
             port_offset,
             clock,
             dma: DmaBus::new(DmaConfig::BIT32),
+            irq_line: None,
             violations: Vec::new(),
             usbcmd: 0,
             usbsts_w1c: 0,
@@ -75,6 +77,28 @@ impl UhciController {
             last_frame_ns: 0,
             pipes: BTreeMap::new(),
         }
+    }
+
+    /// Connects a PCI INTx interrupt line driven by `USBSTS` masked by `USBINTR`.
+    pub fn with_irq_line(mut self, line: Line) -> Self {
+        self.irq_line = Some(line);
+        self.update_irq();
+        self
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
+        let int_ok = (self.usbsts_w1c & 1 != 0) && (self.usbintr & 0x0c != 0);
+        let err_ok = (self.usbsts_w1c & 2 != 0) && (self.usbintr & 0x01 != 0);
+        let res_ok = (self.usbsts_w1c & 4 != 0) && (self.usbintr & 0x02 != 0);
+        int_ok || err_ok || res_ok
+    }
+
+    pub(crate) fn update_irq(&self) {
+        femu_pci::update_intx_line(
+            self.irq_line.as_ref(),
+            self.interrupt_pending(),
+            self.pci.header.command.get(),
+        );
     }
 
     pub fn intel_ich9(clock: Clock) -> Self {
@@ -223,6 +247,7 @@ impl UhciController {
         self.frbaseadd = 0;
         self.sofmod = 0x40;
         self.pipes.clear();
+        self.update_irq();
         let mut bus = self.bus.borrow_mut();
         for i in 0..2 {
             if let Some(port) = bus.ports.get_mut(self.port_offset + i)
@@ -286,6 +311,7 @@ impl UhciController {
                 link = next_link;
             }
         }
+        self.update_irq();
     }
 
     /// Returns `(next_link_pointer, retired)`.
@@ -465,8 +491,14 @@ impl Device for UhciController {
                     self.usbcmd = v;
                 }
             }
-            0x02 => self.usbsts_w1c &= !((value as u16) & 0x1f),
-            0x04 => self.usbintr = (value as u16) & 0x0f,
+            0x02 => {
+                self.usbsts_w1c &= !((value as u16) & 0x1f);
+                self.update_irq();
+            }
+            0x04 => {
+                self.usbintr = (value as u16) & 0x0f;
+                self.update_irq();
+            }
             0x06 => self.frnum = (value as u16) & 0x7ff,
             0x08 => self.frbaseadd = (value as u32) & !0xfff,
             0x0c => self.sofmod = value as u8,

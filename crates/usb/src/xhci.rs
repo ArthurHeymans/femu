@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
 use femu_pci::{Identity, PcieFunction};
 
 use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus};
@@ -243,6 +243,7 @@ pub struct XhciController {
     config: XhciConfig,
     clock: Clock,
     dma: DmaBus,
+    irq_line: Option<Line>,
     violations: Vec<Violation>,
 
     usbcmd: u32,
@@ -318,6 +319,7 @@ impl XhciController {
             config,
             clock,
             dma,
+            irq_line: None,
             violations: Vec::new(),
             usbcmd: 0,
             usbsts_w1c: 0,
@@ -359,6 +361,21 @@ impl XhciController {
 
     pub fn set_dma_bme_enabled(&mut self, enabled: bool) {
         self.dma.set_bme_enabled(enabled);
+    }
+
+    /// Connects a PCI INTx interrupt line driven by `USBCMD.INTE && IMAN.IE && IMAN.IP`.
+    pub fn with_irq_line(mut self, line: Line) -> Self {
+        self.irq_line = Some(line);
+        self.update_irq();
+        self
+    }
+
+    pub(crate) fn update_irq(&self) {
+        femu_pci::update_intx_line(
+            self.irq_line.as_ref(),
+            self.interrupt_pending(),
+            self.pci.header.command.get(),
+        );
     }
 
     /// True when Interrupter 0 has a pending, enabled interrupt (`IMAN.IP & IMAN.IE`)
@@ -530,6 +547,7 @@ impl XhciController {
         self.next_usb_addr = 1;
         self.pending_cmd_doorbell = false;
         self.scratchpad_checked = false;
+        self.update_irq();
         self.sync_intel_routing();
         let usb2_ports = usize::from(self.config.usb2_ports);
         let mut bus = self.bus.borrow_mut();
@@ -676,6 +694,7 @@ impl XhciController {
         }
         self.usbsts_w1c |= 1 << 3;
         self.iman |= 1;
+        self.update_irq();
     }
 
     /// Halts the endpoint and reports why. The dequeue pointer stays on the failed
@@ -1426,6 +1445,7 @@ impl Device for XhciController {
                     self.hcrst();
                 } else {
                     self.usbcmd = val;
+                    self.update_irq();
                 }
             }
             0x24 => self.usbsts_w1c &= !(val & 0x0c),
@@ -1463,6 +1483,7 @@ impl Device for XhciController {
                 // IP (bit 0) is W1C; IE (bit 1) is RW.
                 let ip = if val & 1 != 0 { 0 } else { self.iman & 1 };
                 self.iman = ip | (val & 2);
+                self.update_irq();
             }
             r if r == RTS_OFFSET + 0x24 => self.imod = val,
             r if r == RTS_OFFSET + 0x28 => self.erstsz = val & 0xffff,
@@ -1512,5 +1533,46 @@ impl Device for XhciController {
 
     fn reset(&mut self) {
         self.hcrst();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intx_line_tracks_inte_iman_cmd_disable_and_reset() {
+        let irq = Line::new();
+        let mut xhci = XhciController::new(XhciConfig::intel_pch(4, 2), Clock::new())
+            .with_irq_line(irq.clone());
+        assert!(!irq.level());
+
+        // Enable USBCMD.INTE and IMAN.IE, then latch IMAN.IP.
+        xhci.write(0x20, Width::B4, 1 << 2);
+        xhci.write(RTS_OFFSET + 0x20, Width::B4, 0b10);
+        assert!(!irq.level());
+        xhci.iman |= 1;
+        xhci.update_irq();
+        assert!(irq.level());
+
+        // PCI COMMAND.INTX_DISABLE suppresses the line without clearing IMAN.IP.
+        xhci.pci
+            .write(0x04, Width::B2, u64::from(femu_pci::CMD_INTX_DISABLE));
+        xhci.update_irq();
+        assert!(!irq.level());
+        xhci.pci.write(0x04, Width::B2, 0);
+        xhci.update_irq();
+        assert!(irq.level());
+
+        // W1C clears IMAN.IP and deasserts INTx.
+        xhci.write(RTS_OFFSET + 0x20, Width::B4, 0b11);
+        assert!(!irq.level());
+
+        // HCRST also drops a latched interrupt line.
+        xhci.iman = 0b11;
+        xhci.update_irq();
+        assert!(irq.level());
+        xhci.write(0x20, Width::B4, 1 << 1);
+        assert!(!irq.level());
     }
 }

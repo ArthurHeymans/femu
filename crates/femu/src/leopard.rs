@@ -270,23 +270,26 @@ pub fn chipset(
     chipset.attach_pci_endpoint(sata_bdf, Box::new(ahci));
 
     // Wellsburg C610 USB controllers: xHCI (00:14.0), EHCI #2 (00:1a.0), EHCI #1 (00:1d.0).
+    let xhci_bdf = Bdf::new(0, 0x14, 0);
     let mut xhci_cfg = XhciConfig::intel_pch(14, 6);
     xhci_cfg.pci_identity = intel(0x8d31, PCH_REV, 0x0c_03_30, 0x00);
-    chipset.attach_pci_endpoint(
-        Bdf::new(0, 0x14, 0),
-        Box::new(XhciController::new(xhci_cfg, clock.clone())),
-    );
+    let mut xhci = XhciController::new(xhci_cfg, clock.clone())
+        .with_irq_line(chipset.endpoint_irq_line(xhci_bdf));
+    xhci.pci.header.interrupt_pin.set(1); // INTA#
+    chipset.attach_pci_endpoint(xhci_bdf, Box::new(xhci));
+    let ehci2_bdf = Bdf::new(0, 0x1a, 0);
     let mut ehci2_cfg = EhciConfig::intel_pch(6);
     ehci2_cfg.pci_identity = intel(0x8d2d, PCH_REV, 0x0c_03_20, 0x00);
-    chipset.attach_pci_endpoint(
-        Bdf::new(0, 0x1a, 0),
-        Box::new(EhciController::new(ehci2_cfg, clock.clone())),
-    );
+    let mut ehci2 = EhciController::new(ehci2_cfg, clock.clone())
+        .with_irq_line(chipset.endpoint_irq_line(ehci2_bdf));
+    ehci2.pci.header.interrupt_pin.set(1); // INTA#
+    chipset.attach_pci_endpoint(ehci2_bdf, Box::new(ehci2));
+    let ehci1_bdf = Bdf::new(0, 0x1d, 0);
     let mut ehci1_cfg = EhciConfig::intel_pch(8);
     ehci1_cfg.pci_identity = intel(0x8d26, PCH_REV, 0x0c_03_20, 0x00);
-    chipset.attach_pci_endpoint(
-        Bdf::new(0, 0x1d, 0),
-        Box::new(EhciController::new(ehci1_cfg, clock)),
-    );
+    let mut ehci1 =
+        EhciController::new(ehci1_cfg, clock).with_irq_line(chipset.endpoint_irq_line(ehci1_bdf));
+    ehci1.pci.header.interrupt_pin.set(1); // INTA#
+    chipset.attach_pci_endpoint(ehci1_bdf, Box::new(ehci1));
     (chipset, uart1)
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
 use femu_pci::{Function, Identity};
 
 use crate::bus::{
@@ -98,6 +98,7 @@ pub struct EhciController {
     config: EhciConfig,
     clock: Clock,
     dma: DmaBus,
+    irq_line: Option<Line>,
     violations: Vec<Violation>,
 
     usbcmd: u32,
@@ -144,6 +145,7 @@ impl EhciController {
             config,
             clock,
             dma,
+            irq_line: None,
             violations: Vec::new(),
             usbcmd: 0x0008_0000,
             usbsts_w1c: 0,
@@ -167,6 +169,25 @@ impl EhciController {
                     .min(usize::from(self.config.companions - 1)),
             )
         }
+    }
+
+    /// Connects a PCI INTx interrupt line driven by `USBSTS & USBINTR`.
+    pub fn with_irq_line(mut self, line: Line) -> Self {
+        self.irq_line = Some(line);
+        self.update_irq();
+        self
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
+        (self.usbsts_w1c & self.usbintr & 0x3f) != 0
+    }
+
+    pub(crate) fn update_irq(&self) {
+        femu_pci::update_intx_line(
+            self.irq_line.as_ref(),
+            self.interrupt_pending(),
+            self.pci.header.command.get(),
+        );
     }
 
     pub fn violations(&self) -> &[Violation] {
@@ -341,6 +362,7 @@ impl EhciController {
         self.asynclistaddr = 0;
         self.configflag = 0;
         self.pipes.clear();
+        self.update_irq();
         let num = usize::from(self.config.num_ports);
         let has_companions = self.config.companions > 0;
         let ppc = self.config.port_power_control;
@@ -390,6 +412,7 @@ impl EhciController {
         if self.usbcmd & (1 << 4) != 0 && (self.periodiclistbase & !0xfff) != 0 {
             self.process_periodic_schedule(ram);
         }
+        self.update_irq();
     }
 
     fn seg_addr(&self, lo: u32) -> u64 {
@@ -802,8 +825,14 @@ impl Device for EhciController {
                     self.usbcmd = val;
                 }
             }
-            0x24 => self.usbsts_w1c &= !(val & 0x3f),
-            0x28 => self.usbintr = val & 0x3f,
+            0x24 => {
+                self.usbsts_w1c &= !(val & 0x3f);
+                self.update_irq();
+            }
+            0x28 => {
+                self.usbintr = val & 0x3f;
+                self.update_irq();
+            }
             0x2c => self.frindex = val & 0x3fff,
             0x30 => self.ctrldssegment = val,
             0x34 => self.periodiclistbase = val & !0xfff,
@@ -833,5 +862,42 @@ impl Device for EhciController {
 
     fn reset(&mut self) {
         self.hcreset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intx_line_tracks_usbsts_usbintr_cmd_disable_and_reset() {
+        let irq = Line::new();
+        let mut ehci =
+            EhciController::new(EhciConfig::intel_pch(6), Clock::new()).with_irq_line(irq.clone());
+        assert!(!irq.level());
+
+        ehci.write(0x28, Width::B4, 0x01); // USBINT enable
+        ehci.usbsts_w1c |= 0x01;
+        ehci.update_irq();
+        assert!(irq.level());
+
+        ehci.pci
+            .write(0x04, Width::B2, u64::from(femu_pci::CMD_INTX_DISABLE));
+        ehci.update_irq();
+        assert!(!irq.level());
+        ehci.pci.write(0x04, Width::B2, 0);
+        ehci.update_irq();
+        assert!(irq.level());
+
+        // W1C clears USBSTS.USBINT.
+        ehci.write(0x24, Width::B4, 0x01);
+        assert!(!irq.level());
+
+        // HCRESET drops a latched interrupt line.
+        ehci.usbsts_w1c |= 0x01;
+        ehci.update_irq();
+        assert!(irq.level());
+        ehci.write(0x20, Width::B4, 0x02);
+        assert!(!irq.level());
     }
 }
