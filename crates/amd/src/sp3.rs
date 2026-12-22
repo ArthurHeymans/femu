@@ -1,12 +1,13 @@
 //! AMD SP3 (EPYC 7002 Rome / Family 17h Model 31h, EPYC 7003 Milan / Family 19h Model 01h)
 //! processor, Data Fabric (DF3), SMN/SMU v11/DXIO/PSP mailboxes, SPI100 flash,
-//! AST2500 BMC (Super I/O + IPMI KCS), and SoC chipset model.
+//! AST2500 BMC (VGA, Super I/O and IPMI KCS), and SoC chipset model.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
+use femu_aspeed::host::AstVga;
 use femu_bus::{AddressMap, Clock, Device, DmaBus, DmaContext, Hit, Latch, Line, Ram, Width};
 use femu_net::IntelGbE;
 use femu_nvme::Nvme;
@@ -17,6 +18,7 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
+use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{Bdf, ConfigAddress, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
@@ -1112,6 +1114,10 @@ pub struct Sp3Config {
 }
 
 impl Sp3Config {
+    // S8030 lane 72 is the BMC display link. Model the downstream path
+    // with an AST1150 bridge as on SP5; its revision is not board-verified.
+    const BMC_PORT: Bdf = Bdf::new(0, 3, 1);
+
     pub fn s8030(generation: Sp3Gen, cores: CoreCount) -> Self {
         Self {
             generation,
@@ -1163,6 +1169,8 @@ pub struct Sp3 {
     pub mmio: AddressMap,
     pub io: AddressMap,
     pub extra_events: Rc<RefCell<Vec<String>>>,
+    vga_bridge: PcieFunction,
+    vga: AstVga,
     nvme_bridge: Bdf,
     pub nvme: Option<Nvme>,
     nic_bridge: Bdf,
@@ -1324,7 +1332,7 @@ impl Sp3 {
             Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
         );
         add_fn(
-            Bdf::new(0, 0x03, 1),
+            Sp3Config::BMC_PORT,
             Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
         );
         add_fn(
@@ -1391,6 +1399,8 @@ impl Sp3 {
             mmio: AddressMap::new(),
             io: AddressMap::new(),
             extra_events: Rc::new(RefCell::new(Vec::new())),
+            vga_bridge: AstVga::ast1150_bridge(),
+            vga: AstVga::new(0x41),
             nvme_bridge: config.nvme_bridge,
             nvme: None,
             nic_bridge: config.nic_bridge,
@@ -1425,14 +1435,8 @@ impl Sp3 {
         out
     }
 
-    fn nvme_bus(&mut self) -> Option<u8> {
-        let rp = self.pci_functions.get_mut(&self.nvme_bridge)?;
-        let sec = rp.read(0x19, Width::B1) as u8;
-        (sec != 0).then_some(sec)
-    }
-
-    fn nic_bus(&mut self) -> Option<u8> {
-        let rp = self.pci_functions.get_mut(&self.nic_bridge)?;
+    fn secondary_bus(&mut self, port: Bdf) -> Option<u8> {
+        let rp = self.pci_functions.get_mut(&port)?;
         let sec = rp.read(0x19, Width::B1) as u8;
         (sec != 0).then_some(sec)
     }
@@ -1482,11 +1486,25 @@ impl Sp3 {
             return None;
         }
         if bdf.bus != 0 && bdf.device == 0 && bdf.function == 0 {
-            if self.nvme_bus() == Some(bdf.bus) {
+            if let Some(port) = self.pci_functions.get_mut(&Sp3Config::BMC_PORT) {
+                let secondary = port.read(0x19, Width::B1);
+                let bus = u64::from(bdf.bus);
+                if secondary != 0 && (secondary..=port.read(0x1a, Width::B1)).contains(&bus) {
+                    if bus == secondary {
+                        return Some(Hit::new(&mut self.vga_bridge, offset, "ast1150_bridge"));
+                    }
+                    if bus == self.vga_bridge.read(0x19, Width::B1)
+                        && bus <= self.vga_bridge.read(0x1a, Width::B1)
+                    {
+                        return Some(Hit::new(self.vga.config_mut(), offset, "ast2500_vga"));
+                    }
+                }
+            }
+            if self.secondary_bus(self.nvme_bridge) == Some(bdf.bus) {
                 let nvme = self.nvme.as_mut()?;
                 return Some(Hit::new(&mut nvme.pci, offset, "nvme_pci"));
             }
-            if self.nic_bus() == Some(bdf.bus) {
+            if self.secondary_bus(self.nic_bridge) == Some(bdf.bus) {
                 let nic = self.nic.as_mut()?;
                 return Some(Hit::new(nic.config_mut(), offset, "nic_pci"));
             }
@@ -1671,6 +1689,25 @@ impl Chipset for Sp3 {
             && let Some((dev, off)) = self.uarts.memory(address)
         {
             return Some(Hit::new(dev, off, "fch_uart"));
+        }
+        if let Some(port) = self.pci_functions.get(&Sp3Config::BMC_PORT)
+            && bridge_forwards_mmio(&port.header, address)
+            && bridge_forwards_mmio(&self.vga_bridge.header, address)
+            && let Some((bar, base, _)) = self
+                .vga
+                .mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| (base..base + len).contains(&address))
+        {
+            let label = if bar == 0 {
+                "ast2500_fb"
+            } else {
+                "ast2500_mmio"
+            };
+            return self
+                .vga
+                .bar_device_for(bar)
+                .map(|dev| Hit::new(dev, address - base, label));
         }
         // NVMe BAR0
         if let Some(nvme) = self.nvme.as_mut()
@@ -2019,6 +2056,35 @@ mod tests {
         let events = sp3.take_trace_events();
         assert!(events.iter().any(|e| e.contains("ArmorEnterSmmMode")));
         assert!(events.iter().any(|e| e.contains("BLOCKED (restricted)")));
+    }
+
+    #[test]
+    fn s8030_display_follows_both_bridges() {
+        let mut sp3 = Sp3::new(
+            vec![0xff; 16 * 1024 * 1024],
+            dummy_boot(0),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            Sp3Config::s8030(Sp3Gen::Rome, CoreCount::ONE),
+        );
+        let root = DEFAULT_MMCONF_BASE + (3 << 15) + (1 << 12);
+        let bridge = DEFAULT_MMCONF_BASE + (1 << 20);
+        let vga = DEFAULT_MMCONF_BASE + (2 << 20);
+        mem_write(&mut sp3, root + 0x18, Width::B4, 0x020100);
+        assert_eq!(mem_read(&mut sp3, bridge, Width::B4), 0x1150_1a03);
+        mem_write(&mut sp3, bridge + 0x18, Width::B4, 0x020201);
+        assert_eq!(mem_read(&mut sp3, vga, Width::B4), 0x2000_1a03);
+        for dev in [root, bridge, vga] {
+            mem_write(&mut sp3, dev + 4, Width::B2, CMD_MEM_ENABLE.into());
+        }
+        mem_write(&mut sp3, vga + 0x14, Width::B4, 0xc000_0000);
+        mem_write(&mut sp3, root + 0x20, Width::B4, 0xc000_c000);
+        assert!(sp3.memory(0xc000_f004, Access::default()).is_none());
+        mem_write(&mut sp3, bridge + 0x20, Width::B4, 0xc000_c000);
+        mem_write(&mut sp3, 0xc000_0054, Width::B1, 0xaa);
+        assert_eq!(mem_read(&mut sp3, 0xc000_0054, Width::B1), 0xaa);
+        mem_write(&mut sp3, root + 0x1a, Width::B1, 1);
+        assert!(sp3.pci_device(Bdf::new(2, 0, 0), 0).is_none());
     }
 
     #[test]
