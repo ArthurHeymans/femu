@@ -1209,17 +1209,7 @@ impl PciEndpoint for IntelGbE {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        IntelGbE::take_violations(self)
-            .into_iter()
-            .map(|v| match v {
-                NetViolation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
-                other => EndpointViolation::Device {
-                    bdf,
-                    label: "intel-gbe",
-                    detail: Box::new(other),
-                },
-            })
-            .collect()
+        EndpointViolation::from_device(bdf, "intel-gbe", IntelGbE::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -1227,17 +1217,7 @@ impl PciEndpoint for IntelGbE {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        match IntelGbE::check_quiesced(self) {
-            Ok(()) => Vec::new(),
-            Err(issues) => issues
-                .into_iter()
-                .map(|detail| QuiesceIssue::ControllerStillRunning {
-                    bdf,
-                    label: "intel-gbe",
-                    detail: detail.to_owned(),
-                })
-                .collect(),
-        }
+        QuiesceIssue::still_running(bdf, "intel-gbe", IntelGbE::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {

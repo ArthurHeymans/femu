@@ -1531,17 +1531,7 @@ impl PciEndpoint for SdhciController {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        SdhciController::take_violations(self)
-            .into_iter()
-            .map(|v| match v {
-                Violation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
-                other => EndpointViolation::Device {
-                    bdf,
-                    label: "sdhci",
-                    detail: Box::new(other),
-                },
-            })
-            .collect()
+        EndpointViolation::from_device(bdf, "sdhci", SdhciController::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -1549,17 +1539,7 @@ impl PciEndpoint for SdhciController {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        match SdhciController::check_quiesced(self) {
-            Ok(()) => Vec::new(),
-            Err(list) => list
-                .into_iter()
-                .map(|detail| QuiesceIssue::ControllerStillRunning {
-                    bdf,
-                    label: "sdhci",
-                    detail,
-                })
-                .collect(),
-        }
+        QuiesceIssue::still_running(bdf, "sdhci", SdhciController::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {

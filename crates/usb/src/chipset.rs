@@ -19,39 +19,7 @@ pub use femu_pc::test_board::{SerialCapture, TestBoard};
 use crate::ehci::{EHCI_MMIO_LEN, EhciController};
 use crate::ohci::{OHCI_MMIO_LEN, OhciController};
 use crate::uhci::{UHCI_IO_LEN, UhciController};
-use crate::violation::Violation;
 use crate::xhci::{XHCI_MMIO_LEN, XhciController};
-
-fn map_violations(
-    bdf: Bdf,
-    label: &'static str,
-    violations: Vec<Violation>,
-) -> Vec<EndpointViolation> {
-    violations
-        .into_iter()
-        .map(|v| match v {
-            Violation::Dma(dma) => EndpointViolation::Dma {
-                bdf,
-                violation: dma,
-            },
-            other => EndpointViolation::Device {
-                bdf,
-                label,
-                detail: Box::new(other),
-            },
-        })
-        .collect()
-}
-
-fn map_quiesce(bdf: Bdf, label: &'static str, res: Result<(), Vec<String>>) -> Vec<QuiesceIssue> {
-    match res {
-        Ok(()) => Vec::new(),
-        Err(list) => list
-            .into_iter()
-            .map(|detail| QuiesceIssue::ControllerStillRunning { bdf, label, detail })
-            .collect(),
-    }
-}
 
 impl PciEndpoint for XhciController {
     fn label(&self) -> &'static str {
@@ -98,7 +66,7 @@ impl PciEndpoint for XhciController {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        map_violations(bdf, "xhci", XhciController::take_violations(self))
+        EndpointViolation::from_device(bdf, "xhci", XhciController::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -106,7 +74,7 @@ impl PciEndpoint for XhciController {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        map_quiesce(bdf, "xhci", XhciController::check_quiesced(self))
+        QuiesceIssue::still_running(bdf, "xhci", XhciController::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -160,7 +128,7 @@ impl PciEndpoint for EhciController {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        map_violations(bdf, "ehci", EhciController::take_violations(self))
+        EndpointViolation::from_device(bdf, "ehci", EhciController::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -168,7 +136,7 @@ impl PciEndpoint for EhciController {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        map_quiesce(bdf, "ehci", EhciController::check_quiesced(self))
+        QuiesceIssue::still_running(bdf, "ehci", EhciController::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -255,7 +223,7 @@ impl PciEndpoint for OhciController {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        map_violations(bdf, "ohci", OhciController::take_violations(self))
+        EndpointViolation::from_device(bdf, "ohci", OhciController::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -263,7 +231,7 @@ impl PciEndpoint for OhciController {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        map_quiesce(bdf, "ohci", OhciController::check_quiesced(self))
+        QuiesceIssue::still_running(bdf, "ohci", OhciController::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -317,7 +285,7 @@ impl PciEndpoint for UhciController {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        map_violations(bdf, "uhci", UhciController::take_violations(self))
+        EndpointViolation::from_device(bdf, "uhci", UhciController::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -325,7 +293,7 @@ impl PciEndpoint for UhciController {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        map_quiesce(bdf, "uhci", UhciController::check_quiesced(self))
+        QuiesceIssue::still_running(bdf, "uhci", UhciController::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {
