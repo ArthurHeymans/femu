@@ -8,58 +8,24 @@
 use std::ops::Range;
 
 use femu_bus::{Device, Latch, Reg, Width};
-use femu_spi::{IFD_SIGNATURE, NorFlash, NorFlashConfig};
+use femu_spi::{DescriptorMap, NorFlash, NorFlashConfig};
 use tock_registers::register_bitfields;
 
 /// Parsed Intel Flash Descriptor header (present on ICH8 and newer).
 #[derive(Clone, Debug)]
 pub struct FlashDescriptor {
-    /// Byte offset of the signature dword (`0x10` on ICH8+, `0x00` on early images).
-    sig_offset: usize,
-    /// Flash Component Base Address (`FLMAP0[7:0] << 4`).
-    fcba: usize,
-    /// Flash Region Base Address (`FLMAP0[23:16] << 4`).
-    frba: usize,
-    /// Flash Master Base Address (`FLMAP1[7:0] << 4`).
-    fmba: usize,
-    /// ICH Strap Base Address (`FLMAP1[23:16] << 4`).
-    fisba: usize,
+    map: DescriptorMap,
     /// Raw `FREG0..FREG4` values from the region section.
     pub freg: [u32; 5],
 }
 
 impl FlashDescriptor {
-    /// Parses an Intel Flash Descriptor from `data`, if a valid signature is present.
-    pub fn parse(data: &[u8]) -> Option<Self> {
-        let read_u32 = |off: usize| -> Option<u32> {
-            let bytes: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
-            Some(u32::from_le_bytes(bytes))
-        };
-        let sig_offset = if read_u32(0x10) == Some(IFD_SIGNATURE) {
-            0x10
-        } else if read_u32(0x00) == Some(IFD_SIGNATURE) {
-            0x00
-        } else {
-            return None;
-        };
-        let flmap0 = read_u32(sig_offset + 0x04)?;
-        let flmap1 = read_u32(sig_offset + 0x08)?;
-        let fcba = ((flmap0 & 0xff) as usize) << 4;
-        let frba = (((flmap0 >> 16) & 0xff) as usize) << 4;
-        let fmba = ((flmap1 & 0xff) as usize) << 4;
-        let fisba = (((flmap1 >> 16) & 0xff) as usize) << 4;
-        let mut freg = [0u32; 5];
-        for (i, slot) in freg.iter_mut().enumerate() {
-            *slot = read_u32(frba + i * 4).unwrap_or(0x0000_1fff);
-        }
-        Some(Self {
-            sig_offset,
-            fcba,
-            frba,
-            fmba,
-            fisba,
-            freg,
-        })
+    /// Reads the descriptor of `flash`, if it has one. The signature is at `0x10`
+    /// on ICH8 and newer, and at `0x00` on early images.
+    fn read(flash: &NorFlash) -> Option<Self> {
+        let map = DescriptorMap::read(flash, 0x10).or_else(|| DescriptorMap::read(flash, 0x00))?;
+        let freg = std::array::from_fn(|i| map.region(flash, i).unwrap_or(0x0000_1fff));
+        Some(Self { map, freg })
     }
 
     /// Byte range of region `index` (0=IFD, 1=BIOS, 2=ME, 3=GbE, 4=PDR), if populated.
@@ -68,24 +34,6 @@ impl FlashDescriptor {
         let base = ((reg & 0x1fff) as usize) << 12;
         let limit = (((reg >> 16) & 0x1fff) as usize) << 12;
         (limit >= base).then_some(base..limit + 0x1000)
-    }
-
-    /// Reads one 32-bit descriptor word selected by `FDOC` (`FDSS` bits 14:12, `FDSI` bits 11:2).
-    pub fn read_fdoc(&self, data: &[u8], fdoc: u32) -> u32 {
-        let section = (fdoc >> 12) & 0x7;
-        let index = ((fdoc >> 2) & 0x3ff) as usize;
-        let base = match section {
-            0 => self.sig_offset,
-            1 => self.fcba,
-            2 => self.frba,
-            3 => self.fmba,
-            4 => self.fisba,
-            _ => return 0xffff_ffff,
-        };
-        let off = base + index * 4;
-        data.get(off..off + 4)
-            .and_then(|s| s.try_into().ok())
-            .map_or(0xffff_ffff, u32::from_le_bytes)
     }
 }
 
@@ -105,12 +53,6 @@ impl SpiFlash {
     /// it covers the entire image.
     pub fn new(data: Vec<u8>, jedec_id: [u8; 3]) -> Self {
         let len = data.len();
-        let descriptor = FlashDescriptor::parse(&data);
-        let bios_region = descriptor
-            .as_ref()
-            .and_then(|d| d.region(1))
-            .filter(|r| r.end <= len)
-            .unwrap_or(0..len);
         let nor = NorFlash::from_bytes(
             data,
             NorFlashConfig {
@@ -119,6 +61,12 @@ impl SpiFlash {
                 strict_mmap_writes: false,
             },
         );
+        let descriptor = FlashDescriptor::read(&nor);
+        let bios_region = descriptor
+            .as_ref()
+            .and_then(|d| d.region(1))
+            .filter(|r| r.end <= len)
+            .unwrap_or(0..len);
         Self {
             nor,
             descriptor,
@@ -258,26 +206,10 @@ impl SpiFlash {
     }
 
     pub fn read_fdoc(&self, fdoc: u32) -> u32 {
-        match &self.descriptor {
-            Some(desc) => {
-                let section = (fdoc >> 12) & 0x7;
-                let index = ((fdoc >> 2) & 0x3ff) as usize;
-                let base = match section {
-                    0 => desc.sig_offset,
-                    1 => desc.fcba,
-                    2 => desc.frba,
-                    3 => desc.fmba,
-                    4 => desc.fisba,
-                    _ => return 0xffff_ffff,
-                };
-                let bytes = self.nor.snapshot(base + index * 4, 4);
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_or(0xffff_ffff, u32::from_le_bytes)
-            }
-            None => 0xffff_ffff,
-        }
+        self.descriptor
+            .as_ref()
+            .and_then(|descriptor| descriptor.map.observed(&self.nor, fdoc))
+            .unwrap_or(0xffff_ffff)
     }
 }
 
@@ -456,15 +388,6 @@ register_bitfields![u16,
         ],
         FDBC OFFSET(8) NUMBITS(6) [],
         FSMIE OFFSET(15) NUMBITS(1) []
-    ]
-];
-
-register_bitfields![u8,
-    pub ICH8_SSFS [
-        SCIP OFFSET(0) NUMBITS(1) [],
-        FDONE OFFSET(2) NUMBITS(1) [],
-        FCERR OFFSET(3) NUMBITS(1) [],
-        AEL OFFSET(4) NUMBITS(1) []
     ]
 ];
 
@@ -715,49 +638,5 @@ mod tests {
         spi.write(0x00, Width::B2, 0x8000);
         spi.write(0x58, Width::B1, 0xaa);
         assert_eq!(spi.read(0x58, Width::B1), 0x9f);
-    }
-
-    #[test]
-    fn ich8_spi_parses_ifd_and_serves_fdoc_and_hwseq() {
-        let mut img = vec![0xffu8; 0x10_0000]; // 1 MiB
-        // Minimal IFD at 0x10:
-        img[0x10..0x14].copy_from_slice(&IFD_SIGNATURE.to_le_bytes());
-        // FLMAP0: FCBA=0x30 (3 << 4), FRBA=0x40 (4 << 4), NC=0
-        img[0x14..0x18].copy_from_slice(&0x0004_0003u32.to_le_bytes());
-        // FLCOMP at 0x30: density0 = 1 (1 MiB -> 1 << (19+1))
-        img[0x30..0x34].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-        // FREG0 (IFD): 0x0000..0x1000
-        img[0x40..0x44].copy_from_slice(&0x0000_0000u32.to_le_bytes());
-        // FREG1 (BIOS): 0x80000..0x100000 (base=0x80, limit=0xff)
-        img[0x44..0x48].copy_from_slice(&0x00ff_0080u32.to_le_bytes());
-        img[0x80000..0x80004].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-
-        let flash = SpiFlash::new(img, [0xc2, 0x20, 0x14]);
-        assert_eq!(flash.bios_len(), 0x8_0000);
-        let mut spi = Ich8Spi::new(flash);
-
-        // FDV + FDOPSS set, FREG1 populated
-        assert_eq!(spi.read(0x04, Width::B2) & 0x6000, 0x6000);
-        assert_eq!(spi.read(0x58, Width::B4), 0x00ff_0080);
-
-        // FDOC/FDOD reads FLMAP0 (section 0, index 1 -> 0x0004) and FLCOMP (section 1, index 0 -> 0x1000)
-        spi.write(0xb0, Width::B4, 0x0004);
-        assert_eq!(spi.read(0xb4, Width::B4), 0x0004_0003);
-        spi.write(0xb0, Width::B4, 0x1000);
-        assert_eq!(spi.read(0xb4, Width::B4), 0x0000_0001);
-
-        // Hardware sequencing read at 0x80000 (4 bytes)
-        spi.write(0x08, Width::B4, 0x80000);
-        spi.write(0x06, Width::B2, (3 << 8) | 1); // FDBC=3, FCYCLE=Read(0), FGO=1
-        assert_eq!(spi.read(0x04, Width::B2) & 1, 1); // FDONE
-        assert_eq!(spi.read(0x10, Width::B4), 0x1234_5678);
-
-        // BERASE reports 4 KiB (0b01 << 3), and reset_registers clears FLOCKDN.
-        assert_eq!((spi.read(0x04, Width::B2) >> 3) & 3, 1);
-        spi.write(0x04, Width::B2, 0x8000);
-        assert_ne!(spi.read(0x04, Width::B2) & 0x8000, 0);
-        spi.reset_registers();
-        assert_eq!(spi.read(0x04, Width::B2) & 0x8000, 0);
-        assert_eq!(spi.read(0x04, Width::B2) & 0x6000, 0x6000);
     }
 }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_aspeed::host::{IpmiKcs, KcsUnknownPolicy};
+use femu_aspeed::host::{AstVga, IpmiKcs, KcsUnknownPolicy};
 use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Width};
 use femu_core::KcsHostSide;
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
@@ -21,16 +21,16 @@ use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::{
-    Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PciDma, PciEndpoint,
-    PcieFunction,
+    Bdf, CMD_BUS_MASTER, ConfigAddress, Header, Identity, PciDma, PciEndpoint, PcieFunction,
 };
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
-    CoreCount, DfNode, EcamAddr, HostBridge as FabricHostBridge, IommuPci as FabricIommuPci,
-    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
+    IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode,
+    SocketCount, SocketTopology, acknowledge_fch_or_nbio,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -1023,167 +1023,6 @@ impl Device for ZpPspBarProxy {
     }
 }
 
-/// AST2500 PCIe VGA controller (`1a03:2000`) behind `00:01.1`.
-///
-/// Supports `0x80` SSID unlock (`0xaa1a_03aa`), 16 MiB framebuffer BAR0, and
-/// 128 KiB MMIO BAR1 with VGA CRTC/Sequencer/RAMDAC registers so `fstart`'s
-/// native ASPEED display driver (`gfx::initialize`) and vendor VGA init work.
-pub struct Ast2500Vga {
-    pub pci: PcieFunction,
-    ssid_unlocked: bool,
-    mmio: Latch<0x2_0000>,
-    crtc_idx: u8,
-    crtc: [u8; 256],
-    seq_idx: u8,
-    seq: [u8; 256],
-    fb: Vec<u8>,
-}
-
-impl Ast2500Vga {
-    pub fn new() -> Self {
-        let mut pci = PcieFunction::new(Identity {
-            vendor: 0x1a03,
-            device: 0x2000,
-            revision: 0x41, // AST2500 A1
-            class: 0x03_00_00,
-            header_type: 0x00,
-        });
-        pci.header.set_mmio_bar(0, 16 * 1024 * 1024); // 16 MiB framebuffer
-        pci.header.set_mmio_bar(1, 128 * 1024); // 128 KiB MMIO
-        pci.header.interrupt_pin.set(1);
-
-        let mut crtc = [0u8; 256];
-        // Scratchpad registers indicating BMC initialized DRAM (16 MiB VGA window).
-        crtc[0x80] = 0xa8; // unlocked
-        crtc[0xaa] = 0x01; // VRAM size = 8 MiB << 1 = 16 MiB
-        crtc[0xab] = 0x00;
-        crtc[0xd0] = 0xc0; // BMC (bit 7) + READY (bit 6)
-        crtc[0xd1] = 0x01; // DRAM init done
-
-        Self {
-            pci,
-            ssid_unlocked: false,
-            mmio: Latch::default(),
-            crtc_idx: 0,
-            crtc,
-            seq_idx: 0,
-            seq: [0; 256],
-            fb: vec![0; 4 * 1024 * 1024], // 4 MiB backing for 1024x768x4 (3 MiB)
-        }
-    }
-
-    pub fn bar0(&self) -> Option<u64> {
-        if self.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let base = u64::from(self.pci.header.bar[0].get() & !0xf);
-        (base != 0).then_some(base)
-    }
-
-    pub fn bar1(&self) -> Option<u64> {
-        if self.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
-            return None;
-        }
-        let base = u64::from(self.pci.header.bar[1].get() & !0xf);
-        (base != 0).then_some(base)
-    }
-}
-
-impl Default for Ast2500Vga {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-struct Ast2500PciView(Rc<RefCell<Ast2500Vga>>);
-
-impl Device for Ast2500PciView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.borrow_mut().pci.read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut vga = self.0.borrow_mut();
-        if offset == 0x80 {
-            vga.ssid_unlocked = value as u32 == 0xaa1a_03aa;
-        }
-        if offset == 0x2c && vga.ssid_unlocked {
-            vga.pci.header.subsystem.set(value as u32);
-            return;
-        }
-        vga.pci.write(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("ast2500_vga_cfg[{offset:#x}]"))
-    }
-}
-
-struct Ast2500MmioView(Rc<RefCell<Ast2500Vga>>);
-
-impl Device for Ast2500MmioView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let mut vga = self.0.borrow_mut();
-        match offset {
-            0x44 | 0x3c4 => u64::from(vga.seq_idx),
-            0x45 | 0x3c5 => u64::from(vga.seq[vga.seq_idx as usize]),
-            0x54 | 0x3d4 => u64::from(vga.crtc_idx),
-            0x55 | 0x3d5 => u64::from(vga.crtc[vga.crtc_idx as usize]),
-            0x5a | 0x3da => 0x08,
-            0xf004 => 0x0401_0303,
-            _ => vga.mmio.read(offset, width),
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut vga = self.0.borrow_mut();
-        match offset {
-            0x44 | 0x3c4 => vga.seq_idx = value as u8,
-            0x45 | 0x3c5 => {
-                let idx = vga.seq_idx as usize;
-                vga.seq[idx] = value as u8;
-            }
-            0x54 | 0x3d4 => vga.crtc_idx = value as u8,
-            0x55 | 0x3d5 => {
-                let idx = vga.crtc_idx as usize;
-                vga.crtc[idx] = value as u8;
-            }
-            _ => vga.mmio.write(offset, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("ast2500_mmio[{offset:#x}]"))
-    }
-}
-
-struct Ast2500FbView(Rc<RefCell<Ast2500Vga>>);
-
-impl Device for Ast2500FbView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let vga = self.0.borrow();
-        let mut out = 0u64;
-        for i in 0..width.bytes() {
-            let b = vga.fb.get((offset + i) as usize).copied().unwrap_or(0);
-            out |= u64::from(b) << (8 * i);
-        }
-        out
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let mut vga = self.0.borrow_mut();
-        for i in 0..width.bytes() {
-            if let Some(slot) = vga.fb.get_mut((offset + i) as usize) {
-                *slot = (value >> (8 * i)) as u8;
-            }
-        }
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("ast2500_fb".into())
-    }
-}
-
 /// Zeppelin / Naples Data Fabric (`00:18..1F.0..7`) with FICAA (`F4x5C`) / FICAD (`F4x98`).
 pub struct DataFabric {
     funcs: [PcieFunction; 8],
@@ -1301,9 +1140,9 @@ impl DfNode for DataFabric {
         Some(format!("df_f{func}[{offset:#x}]"))
     }
 
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> Option<Option<(u16, u8)>> {
+    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
         if seg != 0 {
-            return Some(None);
+            return DfRoute::MasterAbort;
         }
         for i in 0..8u64 {
             let val = self.read_fn(0, 0x0a0 + i * 4, Width::B4) as u32;
@@ -1314,13 +1153,13 @@ impl DfNode for DataFabric {
             let limit = ((val >> 24) & 0xff) as u8;
             if bus >= base && bus <= limit {
                 let dst = ((val >> 4) & 0xff) as u16;
-                return Some(Some((dst, base)));
+                return DfRoute::Target((dst, base));
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 
-    fn route_mmio(&mut self, addr: u64) -> Option<Option<u16>> {
+    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
         for i in 0..16u64 {
             let ctrl = self.read_fn(0, 0x208 + i * 16, Width::B4) as u32;
             if (ctrl & 3) == 0 {
@@ -1330,10 +1169,10 @@ impl DfNode for DataFabric {
             let limit = (self.read_fn(0, 0x204 + i * 16, Width::B4) << 16) | 0xffff;
             if addr >= base && addr <= limit {
                 let dst = ((ctrl >> 4) & 0xff) as u16;
-                return Some(Some(dst));
+                return DfRoute::Target(dst);
             }
         }
-        Some(None)
+        DfRoute::MasterAbort
     }
 }
 
@@ -1599,10 +1438,7 @@ pub struct Zeppelin {
     fch_mmio_view: SharedFchMmioView,
     i2c: [DesignWareI2c; 6],
     ipmi_kcs: KcsPort,
-    ast2500_vga: Rc<RefCell<Ast2500Vga>>,
-    ast2500_pci_view: Ast2500PciView,
-    ast2500_mmio_view: Ast2500MmioView,
-    ast2500_fb_view: Ast2500FbView,
+    ast2500_vga: AstVga,
     vga_bridge: Bdf,
     nvme_bridge: Bdf,
     nic1_bridge: Bdf,
@@ -1761,10 +1597,7 @@ impl Zeppelin {
                 );
             }
         }
-        let ast2500_vga = Rc::new(RefCell::new(Ast2500Vga::new()));
-        let ast2500_pci_view = Ast2500PciView(Rc::clone(&ast2500_vga));
-        let ast2500_mmio_view = Ast2500MmioView(Rc::clone(&ast2500_vga));
-        let ast2500_fb_view = Ast2500FbView(Rc::clone(&ast2500_vga));
+        let ast2500_vga = AstVga::new(0x41); // AST2500 A1
 
         let fch_mmio = Rc::new(RefCell::new(SharedFchMmio::new()));
         let fch_mmio_view = SharedFchMmioView(Rc::clone(&fch_mmio));
@@ -1814,9 +1647,6 @@ impl Zeppelin {
                 KcsUnknownPolicy::RejectInvalid,
             )),
             ast2500_vga,
-            ast2500_pci_view,
-            ast2500_mmio_view,
-            ast2500_fb_view,
             vga_bridge: config.vga_bridge,
             nvme_bridge: config.nvme_bridge,
             nic1_bridge: config.nic1_bridge,
@@ -1844,10 +1674,6 @@ impl Zeppelin {
 
     pub fn reset_pending(&self) -> bool {
         self.cf9.triggered
-    }
-
-    pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.triggered)
     }
 
     /// Replaces the stub IPMI KCS port with a live hardware link to an emulated BMC.
@@ -1882,6 +1708,11 @@ impl Zeppelin {
         } else {
             None
         }
+    }
+
+    fn ecam_offset(&self, addr: u64) -> Option<u64> {
+        let offset = addr.checked_sub(self.mmconf_base)?;
+        (self.mmconf_enabled && offset < self.mmconf_len).then_some(offset)
     }
 
     fn pci_device(&mut self, bdf: Bdf, reg: u64) -> Option<Hit<'_>> {
@@ -1929,7 +1760,7 @@ impl Zeppelin {
             let nic1_bus = self.bridge_secondary_bus(self.nic1_bridge);
             let nic2_bus = self.bridge_secondary_bus(self.nic2_bridge);
             if vga_bus == Some(bdf.bus) {
-                return Some(Hit::new(&mut self.ast2500_pci_view, reg, "ast2500_vga"));
+                return Some(Hit::new(self.ast2500_vga.config_mut(), reg, "ast2500_vga"));
             }
             if nvme_bus == Some(bdf.bus) {
                 return self
@@ -2088,8 +1919,8 @@ impl Zeppelin {
             status = 1;
             "invalid_buf".into()
         };
-        // Write header.status = status at buf + 4
-        if status == 0 && buf_has(8) {
+        // Write header.status = status at buf + 4 (including errors).
+        if buf_has(8) {
             self.ram.write(buf_addr + 4, Width::B4, u64::from(status));
         }
         let mut smn = self.host_bridge.smn.borrow_mut();
@@ -2108,18 +1939,7 @@ impl Zeppelin {
     }
 }
 
-fn write_ram(ram: &mut Ram, base: u64, data: &[u8]) {
-    let ram_len = ram.len() as u64;
-    for (i, &b) in data.iter().enumerate() {
-        let Some(addr) = base.checked_add(i as u64) else {
-            break;
-        };
-        if addr >= ram_len {
-            break;
-        }
-        ram.write(addr, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
     let ram_len = ram.len() as u64;
@@ -2135,17 +1955,17 @@ fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
 }
 
 impl Chipset for Zeppelin {
+    fn is_ecam_vendor_id(&self, addr: u64) -> bool {
+        self.ecam_offset(addr).is_some_and(|off| off & 0xfff == 0)
+    }
+
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
         if addr < self.ram.len() as u64 {
             return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
         }
         // ECAM / MMCONF
-        if self.mmconf_enabled
-            && addr >= self.mmconf_base
-            && addr < self.mmconf_base + self.mmconf_len
-        {
-            let rel = addr - self.mmconf_base;
+        if let Some(rel) = self.ecam_offset(addr) {
             let bus = ((rel >> 20) & 0xff) as u8;
             let dev = ((rel >> 15) & 0x1f) as u8;
             let fun = ((rel >> 12) & 0x07) as u8;
@@ -2226,25 +2046,21 @@ impl Chipset for Zeppelin {
             ));
         }
         // AST2500 VGA BAR0 (framebuffer) & BAR1 (MMIO)
-        let vga_bar0 = self.ast2500_vga.borrow().bar0();
-        if let Some(bar0) = vga_bar0
-            && (bar0..bar0 + 16 * 1024 * 1024).contains(&addr)
-        {
-            return Some(Hit::new(
-                &mut self.ast2500_fb_view,
-                addr - bar0,
-                "ast2500_fb",
-            ));
-        }
-        let vga_bar1 = self.ast2500_vga.borrow().bar1();
-        if let Some(bar1) = vga_bar1
-            && (bar1..bar1 + 0x2_0000).contains(&addr)
-        {
-            return Some(Hit::new(
-                &mut self.ast2500_mmio_view,
-                addr - bar1,
-                "ast2500_mmio",
-            ));
+        let vga_hit = self
+            .ast2500_vga
+            .mmio_windows()
+            .into_iter()
+            .find(|&(_, base, len)| (base..base + len).contains(&addr));
+        if let Some((bar, base, _len)) = vga_hit {
+            let label = if bar == 0 {
+                "ast2500_fb"
+            } else {
+                "ast2500_mmio"
+            };
+            return self
+                .ast2500_vga
+                .bar_device_for(bar)
+                .map(|dev| Hit::new(dev, addr - base, label));
         }
         // PCIe NVMe BAR0 MMIO
         if let Some(bar0) = self.nvme.as_ref().and_then(Nvme::bar0)
@@ -2402,10 +2218,15 @@ impl Chipset for Zeppelin {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        [self.hpet.next_event_ns(), self.spi.next_event_ns()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.pit.next_event_ns(),
+            self.hpet.next_event_ns(),
+            self.spi.next_event_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.i2c.iter().filter_map(DesignWareI2c::next_event_ns))
+        .min()
     }
 
     fn report_gaps(&self, audit: &mut femu_pc::Audit) {
@@ -2455,32 +2276,12 @@ impl Chipset for Zeppelin {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let iommu = &self.iommu;
-        let ram = &mut self.ram;
-        let fch_vec = self
-            .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
-        let nbio_vec = self
-            .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
-        match (fch_vec, nbio_vec) {
-            (Some(fch), Some(nbio)) if nbio > fch => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .unwrap(),
-            (Some(_), _) => self
-                .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
-                .unwrap(),
-            (None, Some(_)) => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .unwrap(),
-            (None, None) => self
-                .peer_fabric
-                .acknowledge_interrupt(&mut self.ram)
-                .unwrap_or_else(|| self.pic.acknowledge()),
-        }
+        let (iommu, ram) = (&self.iommu, &mut self.ram);
+        acknowledge_fch_or_nbio(&mut self.ioapic, &mut self.nbio_ioapic, |device, rte| {
+            iommu.resolve_ioapic_vector(ram, device, rte)
+        })
+        .or_else(|| self.peer_fabric.acknowledge_interrupt(ram))
+        .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
@@ -2495,10 +2296,10 @@ impl Chipset for Zeppelin {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = ((value >> 2) & 0xf).min(8);
-            self.mmconf_len = 1u64 << (20 + bus_bits);
-            self.mmconf_base = value & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Zeppelin);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
         }
     }
 }

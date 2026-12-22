@@ -290,7 +290,19 @@ impl AmdIommu {
             }
             let next_level = ((pte >> 9) & 7) as u32;
             if next_level == 0 || next_level == 7 || level == 1 {
-                let page_mask = (1u64 << shift) - 1;
+                // AMD-Vi size-encoded leaf: low address ones followed by a
+                // zero encode the offset width. The queue page can span
+                // multiple entries even at the last level (e.g. 16 KiB).
+                let offset_bits = if next_level == 7 {
+                    let bits = 13 + ((pte & 0x000f_ffff_ffff_f000) >> 12).trailing_ones();
+                    if bits <= shift || bits >= shift + 9 || bits > 51 {
+                        return None;
+                    }
+                    bits
+                } else {
+                    shift
+                };
+                let page_mask = (1u64 << offset_bits) - 1;
                 return Some((pte & 0x000f_ffff_ffff_f000 & !page_mask) | (iova & page_mask));
             }
             table = pte & 0x000f_ffff_ffff_f000;

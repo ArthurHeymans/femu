@@ -12,15 +12,21 @@ repository = "https://github.com/ArthurHeymans/femu"
 
 [workspace.lints.rust]
 unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)'] }
 
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }
+# A suppression is `#[expect(lint, reason = "...")]`: it states why, and
+# fails once the code no longer needs it, so stale ones cannot spread.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
 femu-ahci = { path = "crates/ahci" }
 femu-amd = { path = "crates/amd" }
+femu-arc600 = { path = "crates/arc600" }
 femu-arm = { path = "crates/arm" }
 femu-aspeed = { path = "crates/aspeed" }
 femu-bus = { path = "crates/bus" }
@@ -29,6 +35,7 @@ femu-derive = { path = "crates/derive" }
 femu-i2c = { path = "crates/i2c" }
 femu-i40e = { path = "crates/i40e" }
 femu-intel = { path = "crates/intel" }
+femu-mec1653 = { path = "crates/mec1653" }
 femu-net = { path = "crates/net" }
 femu-nvme = { path = "crates/nvme" }
 femu-pc = { path = "crates/pc" }

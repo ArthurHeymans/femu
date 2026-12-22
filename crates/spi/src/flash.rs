@@ -187,6 +187,12 @@ impl NorFlash {
         inner.data[offset..end].to_vec()
     }
 
+    /// The little-endian dword at `offset`, without counting as a flash read.
+    pub(crate) fn read_u32(&self, offset: usize) -> Option<u32> {
+        let bytes: [u8; 4] = self.snapshot(offset, 4).try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
     /// Copies bytes from `start..end` (clamped to flash length) into `buf` without
     /// incrementing the guest read counter.
     pub fn peek_range(&self, start: usize, end: usize, buf: &mut [u8]) -> usize {

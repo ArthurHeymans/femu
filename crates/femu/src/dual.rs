@@ -2,8 +2,6 @@
 //! and live hardware links (LPC KCS, GPIO `BMC_READY`, host SPI flash).
 
 use std::cell::Cell;
-use std::collections::VecDeque;
-use std::io::{self, Write};
 use std::rc::Rc;
 
 use femu_amd::zeppelin::Zeppelin;
@@ -11,48 +9,6 @@ use femu_arm::{Machine as ArmMachine, Soc};
 use femu_aspeed::Ast2500;
 use femu_core::{Pc, Runnable, StopReason, Trace};
 use femu_pc::Machine as PcMachine;
-
-/// Watches BMC UART output for a readiness substring (e.g. `"kcs"` or `"login:"`)
-/// while forwarding all bytes to the underlying sink.
-pub struct ReadyWatcher {
-    inner: Box<dyn Write>,
-    needle: Vec<u8>,
-    tail: VecDeque<u8>,
-    ready: Rc<Cell<bool>>,
-}
-
-impl ReadyWatcher {
-    pub fn new(inner: Box<dyn Write>, needle: String, ready: Rc<Cell<bool>>) -> Self {
-        Self {
-            inner,
-            needle: needle.into_bytes(),
-            tail: VecDeque::new(),
-            ready,
-        }
-    }
-}
-
-impl Write for ReadyWatcher {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        if !self.needle.is_empty() && !self.ready.get() {
-            for &b in &buf[..n] {
-                if self.tail.len() == self.needle.len() {
-                    self.tail.pop_front();
-                }
-                self.tail.push_back(b);
-                if self.tail == self.needle {
-                    self.ready.set(true);
-                }
-            }
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
 
 /// Co-simulated MJ11 system: Zeppelin x86 host + AST2500 ARM BMC on one shared clock.
 pub struct DualMachine {

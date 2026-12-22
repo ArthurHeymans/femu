@@ -1,6 +1,6 @@
 //! Stable, sorted device-relative write sets. Never read a register to
 //! construct a snapshot: even a read can acknowledge a pending interrupt.
-use femu_core::Trace;
+use femu_core::{Audit, Trace};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -20,12 +20,14 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub fn enabled(&self) -> bool {
-        self.checkpoint.is_some()
-            || self.coverage
-            || self.strict
-            || self.snapshot.is_some()
-            || self.compare.is_some()
+    pub fn audit(&self) -> Option<Audit> {
+        if self.snapshot.is_some() || self.compare.is_some() {
+            Some(Audit::new(self.checkpoint.clone()))
+        } else if self.coverage || self.strict || self.checkpoint.is_some() {
+            Some(Audit::without_snapshot(self.checkpoint.clone()))
+        } else {
+            None
+        }
     }
 
     pub fn finish(&self, trace: &Trace) -> Result<(), Box<dyn Error>> {
@@ -37,6 +39,9 @@ impl Report {
         }
         let mut unexpected = 0;
         if self.coverage || self.strict {
+            if audit.absent_pci_probes != 0 {
+                eprintln!("absent PCI function probes: {}", audit.absent_pci_probes);
+            }
             let allowed = self
                 .allow
                 .as_ref()
@@ -87,5 +92,37 @@ impl Report {
             return Err(format!("{unexpected} unexpected model gaps").into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femu_bus::Width;
+    use femu_core::{AccessEvent, Coverage};
+
+    #[test]
+    fn coverage_does_not_spend_its_budget_on_framebuffer_writes() {
+        let report = Report {
+            coverage: true,
+            checkpoint: Some(("ast_vga+00040000/4".into(), 1)),
+            ..Report::default()
+        };
+        let mut audit = report.audit().unwrap();
+        for offset in (0..=0x40000).step_by(4) {
+            audit.record(AccessEvent {
+                target: "ast_vga",
+                offset,
+                width: Width::B4,
+                write: true,
+                value: 1,
+                coverage: Coverage::Decoded,
+            });
+        }
+        audit.msr(0, 0x1234, true, 1, Coverage::Unmodelled);
+        assert!(audit.reached());
+        assert!(audit.writes.is_empty());
+        assert!(!audit.truncated);
+        assert_eq!(audit.gaps.len(), 1);
     }
 }

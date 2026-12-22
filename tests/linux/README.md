@@ -93,3 +93,148 @@ SeaBIOS can report an AHCI sequencing violation in FEMU: it clears FRE and
 ST together while stopping the command engine. The emulator records this
 rather than suppressing it. This test does not cover MSI, NCQ or writes to
 the root filesystem.
+
+## Framework 16 lid
+
+Use a Lotus ROM and a local EFI disk with its FAT partition at 1 MiB. The
+bootloader must load `/vmlinuz` and `/initramfs.cpio` and send kernel
+messages to the Lotus UART. The tested GRUB entry uses:
+
+```text
+linux /vmlinuz earlycon=uart8250,mmio32,0xfedc9000,115200n8 console=uart8250,mmio32,0xfedc9000,115200n8 rdinit=/init nokaslr
+initrd /initramfs.cpio
+```
+
+The boot test disk used for PCIe checks may lack evdev. The configuration
+below builds ACPI button, evdev, devtmpfs, sysfs and AMD interrupt remapping
+into Linux 7.3. It is for emulation only. Use a clean kernel source tree,
+the kernel build dependencies, LZ4, musl-gcc with Linux UAPI headers, cpio
+and mtools. Set `CC` to override musl-gcc.
+
+```sh
+linux=/path/to/linux-7.3
+build=$(mktemp -d)
+cp tests/linux/fw16_defconfig "$build/.config"
+make -C "$linux" ARCH=x86_64 O="$build" olddefconfig
+make -C "$linux" ARCH=x86_64 O="$build" -j8 bzImage
+cp LINUX.img "$build/lid.img"
+mcopy -o -i "$build/lid.img@@1M" "$build/arch/x86/boot/bzImage" ::/vmlinuz
+cargo build --release
+bash tests/linux/fw16-lid.sh framework-lotus.rom "$build/lid.img"
+```
+
+For vendor 4.05, pass the flash saved at the first reset instead of the
+fstart ROM and the matching CMOS file as argument three. `FEMU` selects
+another binary. The script replaces the initramfs on a temporary disk copy.
+
+PID 1 opens the evdev device that advertises `SW_LID` before it prints the
+first marker. It requires close and open reports, then masks GPE 0x0b via
+sysfs. The last close must set the chipset status bit without delivering a
+switch event during the next 500 ms of guest time.
+
+## Framework 16 power and suspend
+
+Use the disk prepared above. If you built it before the suspend test was
+added, rebuild the kernel with the current `fw16_defconfig`. The guest
+needs `CONFIG_SUSPEND` and `CONFIG_PM_SLEEP_DEBUG` as well as ACPI battery,
+AC adapter and thermal support. The test turns on PM debug messages and
+keeps the console active while devices are suspended.
+
+```sh
+bash tests/linux/fw16-power.sh framework-lotus.rom "$build/lid.img"
+```
+
+The vendor flash and CMOS arguments work as in the lid test. PID 1 opens
+the lid input device before suspend. Otherwise the Linux button driver
+ignores the wake notification. On each of two cycles it waits for a close,
+writes `freeze` to `/sys/power/state` and checks for the open on return.
+The script opens the lid 250 ms after Linux reports `PM: suspend-to-idle`.
+It checks for two IRQ 9 wakeups and two suspend exits.
+
+After resume the guest checks the charger and battery via `power_supply`,
+including a discharge below the low threshold and a return to charging.
+It requires the EC GPE counter to advance on each change. The final check
+reads the ACPI die temperature again after the next EC sampling interval.
+The kernel boots from an initramfs. This test does not check SSD power
+loss, PCIe retraining, touchpad or USB recovery, or AMD S0i3 residency.
+
+## Framework 16 S0i3
+
+This test needs a GPT disk with the same bootloader and UART setup as the
+lid test. Enable storage, the AMD PMC and the I2C controller in its kernel.
+The commands below assume Linux 7.3 and the tools listed above.
+
+```sh
+linux=/path/to/linux-7.3
+build=$(mktemp -d)
+cp tests/linux/fw16_defconfig "$build/.config"
+"$linux/scripts/config" --file "$build/.config" -e BLOCK -e BLK_DEV_NVME \
+    -e X86_PLATFORM_DEVICES -e AMD_PMC -d AMD_MP2_STB -e I2C_CHARDEV \
+    -e I2C_DESIGNWARE_CORE -e I2C_DESIGNWARE_PLATFORM -e PINCTRL_AMD \
+    -e HID_MULTITOUCH -e I2C_HID_ACPI -e DEBUG_FS
+make -C "$linux" ARCH=x86_64 O="$build" olddefconfig
+make -C "$linux" ARCH=x86_64 O="$build" -j8 bzImage
+cp LINUX.img "$build/pm.img"
+mcopy -o -i "$build/pm.img@@1M" "$build/arch/x86/boot/bzImage" ::/vmlinuz
+cargo build --release
+bash tests/linux/fw16-s0i3.sh framework-lotus.rom "$build/pm.img"
+```
+
+PID 1 reads the GPT header with `O_DIRECT` before suspend and after each
+wake. It reads IOMUX 19 and 20 through the host bridge's SMN index and
+data ports, then waits for a tap on the same evdev file descriptor. It
+checks the PixArt I2C ID, both axis ranges, three distinct coordinate pairs
+and contact press and release. Reporting the old coordinates or leaving a
+stale input device registered cannot pass. The script requires the kernel's
+`hid-multitouch` driver and the I2C and GPIO options above.
+
+To check the archived images from unit 00516, run the same test with the
+corresponding expected failure. `EXPECT` changes the test assertions only.
+
+```sh
+EXPECT=ec bash tests/linux/fw16-s0i3.sh cleanup.rom "$build/pm.img"
+EXPECT=mux bash tests/linux/fw16-s0i3.sh exp1.rom "$build/pm.img"
+EXPECT=retrain bash tests/linux/fw16-s0i3.sh iomux-fix.rom "$build/pm.img"
+bash tests/linux/fw16-s0i3.sh per_port.rom "$build/pm.img"
+```
+
+The first ROM loses both ACPI EC ports when eSPI window 0 moves and Linux
+cannot complete the wake query. The second keeps the EC but restores both
+I2C pins to function zero. Linux must report `-121` on the PixArt resume,
+as it did on unit 00516. The third fixes the pins but tries to retrain
+an SSD still in reset. Disk reads must succeed in that case, just as on the
+board. The final image uses MPIO action 3 for this link and skips the wait.
+
+The default check requires an actual reset on both cycles. Vendor 4.05's
+`PWDI` saves link settings without asserting GPIO78. `PWEN` only restores
+the link when it sees that pin low. The model infers that power firmware
+asserts reset on entry from the uploaded GPIO policy, MPIO command 0x25
+and the endpoint and root port PMCSR values. The event log distinguishes
+this case with `S0i3 PMFW`. A wrong wrapper, local port, function or PMCSR
+offset does not qualify. fstart asserts reset directly in `_OFF`.
+
+The virtual drive supports single-vector MSI and legacy INTA. With MSI
+disabled the vendor AML selected NBIO input 18 while the bridge routed
+INTA to 14. The legacy mismatch remains open.
+
+The timing model covers the retrain penalty only. An idle interval in
+femu is not a measurement of silicon residency or power consumption.
+
+## Framework 16 USB-C PD and UCSI
+
+Use the disk prepared above with `CONFIG_USB_SUPPORT`, `CONFIG_TYPEC`,
+`CONFIG_TYPEC_UCSI`, `CONFIG_UCSI_ACPI` and `CONFIG_USB_ROLE_SWITCH`
+enabled in Linux 7.3.
+
+```sh
+bash tests/linux/fw16-ucsi.sh framework-lotus.rom "$build/ucsi.img"
+```
+
+The vendor flash and CMOS arguments work as in the lid test. The test
+boots with a 20 V / 5 A USB-PD charger on connector 1 and verifies all
+four Type-C ports, the negotiated `ucsi-source-psy` voltage and current,
+and AC online state. It then hotplugs a reverse-oriented USB-C device on
+connector 2, completes one suspend-to-idle and lid-wake cycle (verifying
+`ucsi_resume_work` re-enables notifications without error), unplugs
+connector 1 (requiring AC offline), and plugs a 15 V / 3 A charger into
+connector 4, requiring an EC GPE 0x0b interrupt for each change.

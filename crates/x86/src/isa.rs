@@ -460,3 +460,187 @@ pub fn mismatches(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Vec<Mismatch> 
     }
     found
 }
+
+/// iced instruction classes that no [`Extension`] row covers: the base
+/// architecture, which has no CPUID flag, and instructions of other vendors,
+/// other eras or other modes that no CPU model in femu advertises.
+pub const NO_ROW: &[F] = {
+    use F::*;
+    &[
+        // The base architecture.
+        INTEL8086,
+        INTEL8086_ONLY,
+        INTEL186,
+        INTEL286,
+        INTEL286_ONLY,
+        INTEL386,
+        INTEL386_ONLY,
+        INTEL386_A0_ONLY,
+        INTEL486,
+        INTEL486_A_ONLY,
+        X64,
+        CPUID,
+        PAUSE,
+        MULTIBYTENOP,
+        SMM,
+        RDPMC,
+        FPU287XL_ONLY,
+        FPU387SL_ONLY,
+        UMOV,
+        MOV_TR,
+        // Other vendors, eras and modes.
+        IA64,
+        KNC,
+        UDBG,
+        OSS,
+        CENTAUR_AIS,
+        CL1INVMB,
+        PCOMMIT,
+        CYRIX_D3NOW,
+        CYRIX_DDI,
+        CYRIX_DMI,
+        CYRIX_EMMI,
+        CYRIX_FPU,
+        CYRIX_SHR,
+        CYRIX_SMINT,
+        CYRIX_SMINT_0F7E,
+        CYRIX_SMM,
+        PADLOCK_ACE,
+        PADLOCK_GMI,
+        PADLOCK_PHE,
+        PADLOCK_PMM,
+        PADLOCK_RNG,
+        PADLOCK_UNDOC,
+        SGX1,
+        TDX,
+        TSE,
+        // Recent Intel extensions no femu CPU model has.
+        AMX_COMPLEX,
+        AMX_FP16,
+        AVX_VNNI_INT16,
+        FRED,
+        LKGS,
+        MSRLIST,
+        PREFETCHITI,
+        PTWRITE,
+        RAO_INT,
+        SHA512,
+        SM3,
+        SM4,
+        WRMSRNS,
+    ]
+};
+
+/// Compact runtime feature mask derived from [`Extension::ALL`] and
+/// `CPUID.8000_0001:EDX.LM` for enforcing `#UD` on unadvertised instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureSet {
+    /// Bit `ext as usize` is set when `ext` is enabled.
+    extensions: u128,
+    /// Precomputed bitmask indexed by `iced_x86::CpuidFeature as usize`.
+    /// Classes with no [`Extension`] row stay set so unimplemented base/misc
+    /// instructions still report `Trap::Unimplemented` rather than `#UD`.
+    cpuid_features: [u64; 4],
+}
+
+impl Default for FeatureSet {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl FeatureSet {
+    /// Enables every extension and long mode (default for standalone `Cpu::reset`).
+    pub const fn all() -> Self {
+        Self {
+            extensions: u128::MAX,
+            cpuid_features: [u64::MAX; 4],
+        }
+    }
+
+    /// Derives the enabled feature set from a `CPUID(leaf, subleaf)` closure.
+    pub fn from_cpuid(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Self {
+        const { assert!(Extension::ALL.len() <= 128) };
+        let mut extensions = 0u128;
+        // Start with all bits set so features with no Extension row remain allowed
+        // (and hit Trap::Unimplemented if unmodeled).
+        let mut cpuid_features = [u64::MAX; 4];
+        for &ext in Extension::ALL {
+            for &feat in ext.instructions() {
+                let idx = feat as usize;
+                cpuid_features[idx / 64] &= !(1u64 << (idx % 64));
+            }
+        }
+        for &ext in Extension::ALL {
+            if ext.advertised(&mut cpuid) {
+                extensions |= 1u128 << (ext as usize);
+                for &feat in ext.instructions() {
+                    let idx = feat as usize;
+                    cpuid_features[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+        }
+        let long_mode =
+            cpuid(0x8000_0000, 0)[0] >= 0x8000_0001 && cpuid(0x8000_0001, 0)[3] & (1 << 29) != 0;
+        let x64_idx = F::X64 as usize;
+        if long_mode {
+            cpuid_features[x64_idx / 64] |= 1u64 << (x64_idx % 64);
+        } else {
+            cpuid_features[x64_idx / 64] &= !(1u64 << (x64_idx % 64));
+        }
+        Self {
+            extensions,
+            cpuid_features,
+        }
+    }
+
+    pub const fn has(self, ext: Extension) -> bool {
+        self.extensions & (1u128 << (ext as usize)) != 0
+    }
+
+    /// Returns `true` if every [`iced_x86::CpuidFeature`] required by `instr`
+    /// is enabled on this processor.
+    pub fn supports_instruction(self, instr: &iced_x86::Instruction) -> bool {
+        instr
+            .cpuid_features()
+            .iter()
+            .all(|&f| self.supports_feature(f))
+    }
+
+    pub const fn supports_feature(self, feature: F) -> bool {
+        let idx = feature as usize;
+        if idx >= 256 {
+            return true;
+        }
+        self.cpuid_features[idx / 64] & (1u64 << (idx % 64)) != 0
+    }
+
+    /// True if `instr` uses SSE vector/scalar register state (`XMM`/`YMM` or
+    /// `MXCSR`) that requires `CR4.OSFXSR` (and `CR0.EM == 0`). Fences,
+    /// prefetches, `CRC32`, `MOVNTI`, and MMX-only SSE forms are excluded.
+    pub fn requires_sse_state(instr: &iced_x86::Instruction) -> bool {
+        use iced_x86::{Mnemonic as M, OpKind};
+        if matches!(instr.mnemonic(), M::Ldmxcsr | M::Stmxcsr) {
+            return true;
+        }
+        let has_xmm_or_ymm = (0..instr.op_count()).any(|i| {
+            instr.op_kind(i) == OpKind::Register
+                && (instr.op_register(i).is_xmm() || instr.op_register(i).is_ymm())
+        });
+        has_xmm_or_ymm
+            && instr.cpuid_features().iter().any(|f| {
+                matches!(
+                    f,
+                    F::SSE
+                        | F::SSE2
+                        | F::SSE3
+                        | F::SSSE3
+                        | F::SSE4_1
+                        | F::SSE4_2
+                        | F::AES
+                        | F::PCLMULQDQ
+                        | F::SHA
+                )
+            })
+    }
+}

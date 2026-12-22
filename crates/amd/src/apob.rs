@@ -5,12 +5,93 @@
 //! and fabric/memory PEIMs) read the system memory map, CCX topology, and root
 //! bridge order from it.
 
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{Immutable, IntoBytes, KnownLayout};
+
 use crate::smn::AmdSoc;
 
-const APOB_SIGNATURE: &[u8; 4] = b"APOB";
+const APOB_SIGNATURE: [u8; 4] = *b"APOB";
 const APOB_VERSION: u32 = 0x0018;
 const APOB_HEADER_SIZE: usize = 0x10;
 const APOB_ENTRY_HEADER_SIZE: usize = 0x30;
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ApobHeader {
+    signature: [u8; 4],
+    version: U32,
+    size: U32,
+    first_entry_offset: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ApobEntryHeader {
+    group: U32,
+    kind: U32,
+    instance: U32,
+    size: U32,
+    hmac: [u8; APOB_ENTRY_HEADER_SIZE - 0x10],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct SysMemMapHeader {
+    top_of_system_memory: U64,
+    number_of_holes: U32,
+    reserved: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct MemHoleDesc {
+    base: U64,
+    size: U64,
+    kind: U32,
+    pad: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct CxlApobRegionV2 {
+    base: U64,
+    size: U64,
+    status: U16,
+    pad0: [u8; 2],
+    socket: u8,
+    pad1: u8,
+    phys_nbio_map: u8,
+    interleave_ways: u8,
+    interleave_granularity: u8,
+    tail: [u8; 39],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ActDbSubHeader {
+    ver: U16,
+    kind: U16,
+    size: U32,
+    count: U32,
+    reserved: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ActDbPayload {
+    version: U32,
+    u8_table_offset: U32,
+    u16_table_offset: U32,
+    u32_table_offset: U32,
+    tables: [ActDbSubHeader; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ApcbItem32 {
+    token: U32,
+    value: U32,
+}
 
 pub const GROUP_MEMORY: u32 = 1;
 pub const GROUP_CCX: u32 = 3;
@@ -42,15 +123,19 @@ impl CxlApobRegion {
     /// consumed by `ApobV2GetCxlDevice` (`status: u16 = 0` at `+0x10`,
     /// `socket: u8` at `+0x14`, `phys_nbio_map: u8` at `+0x16`).
     pub fn to_v2_bytes(&self) -> [u8; 64] {
-        let mut out = [0u8; 64];
-        out[0x00..0x08].copy_from_slice(&self.base.to_le_bytes());
-        out[0x08..0x10].copy_from_slice(&self.size.to_le_bytes());
-        out[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // status = 0 (success)
-        out[0x14] = self.socket;
-        out[0x16] = self.phys_nbio_map;
-        out[0x17] = self.interleave_ways;
-        out[0x18] = self.interleave_granularity;
-        out
+        let raw = CxlApobRegionV2 {
+            base: U64::new(self.base),
+            size: U64::new(self.size),
+            status: U16::new(0),
+            pad0: [0; 2],
+            socket: self.socket,
+            pad1: 0,
+            phys_nbio_map: self.phys_nbio_map,
+            interleave_ways: self.interleave_ways,
+            interleave_granularity: self.interleave_granularity,
+            tail: [0; 39],
+        };
+        raw.as_bytes().try_into().unwrap()
     }
 }
 
@@ -100,6 +185,42 @@ pub fn build_apob_for_soc(
     build_apob_for_soc_with_sockets(soc, top_of_system_memory, holes, cores, 1)
 }
 
+/// The populated Phoenix topology is always one CCD and one CCX. The
+/// dimensions reserved by the ABL in record 3/3 vary independently.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PhoenixMap {
+    #[default]
+    Compact,
+    Lotus,
+}
+
+impl PhoenixMap {
+    fn encode(self, cores: usize) -> Vec<u8> {
+        // Unit 516's saved APOB v24, entry 3/3: 0x1c8 bytes including
+        // the 0x30-byte header. Inactive IDs are ff, thread enables zero.
+        let (ccds, complexes) = match self {
+            Self::Compact => (1, 1),
+            Self::Lotus => (8, 2),
+        };
+        let mut map = Vec::new();
+        for ccd in 0..ccds {
+            map.push(if ccd == 0 { 0 } else { 0xff });
+            for ccx in 0..complexes {
+                let active = ccd == 0 && ccx == 0;
+                map.push(if active { 0 } else { 0xff });
+                for core in 0..8 {
+                    if active && core < cores {
+                        map.extend_from_slice(&[core as u8, 1, 0]);
+                    } else {
+                        map.extend_from_slice(&[0xff, 0, 0]);
+                    }
+                }
+            }
+        }
+        map
+    }
+}
+
 /// Multi-socket variant of [`build_apob_for_soc`] emitting per-socket CCX
 /// core maps (`instance = socket << 8`) and Turin RB order entries.
 pub fn build_apob_for_soc_with_sockets(
@@ -109,54 +230,31 @@ pub fn build_apob_for_soc_with_sockets(
     cores: usize,
     sockets: u8,
 ) -> Vec<u8> {
+    build_for_board(
+        soc,
+        top_of_system_memory,
+        holes,
+        cores,
+        sockets,
+        PhoenixMap::Compact,
+    )
+}
+
+pub(crate) fn build_for_board(
+    soc: AmdSoc,
+    top_of_system_memory: u64,
+    holes: &[MemoryHole],
+    cores: usize,
+    sockets: u8,
+    phoenix_map: PhoenixMap,
+) -> Vec<u8> {
     let sockets = sockets.max(1);
-    let mut out = Vec::new();
-    // Header placeholder: signature, version, size, first_entry_offset.
-    out.extend_from_slice(APOB_SIGNATURE);
-    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
-    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
-
-    // Entry: Group 9 (FABRIC), Type 9 (SYS_MEM_MAP), Instance 0.
-    //   +0x00..+0x30: APOB_TYPE_HEADER (group, type, instance, size, 32-byte HMAC)
-    //   +0x30: TopOfSystemMemory (u64)
-    //   +0x38: NumberOfHoles (u32)
-    //   +0x3c: reserved (u32)
-    //   +0x40 + i*0x18: MEMORY_HOLE_DESCRIPTOR { base: u64, size: u64, type: u32, pad: u32 }
-    let entry_size = (0x40 + holes.len() * 0x18) as u32;
-    out.extend_from_slice(&GROUP_FABRIC.to_le_bytes());
-    out.extend_from_slice(&TYPE_SYS_MEM_MAP.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // instance 0
-    out.extend_from_slice(&entry_size.to_le_bytes());
-    out.extend_from_slice(&[0u8; APOB_ENTRY_HEADER_SIZE - 0x10]); // HMAC
-
-    out.extend_from_slice(&top_of_system_memory.to_le_bytes());
-    out.extend_from_slice(&(holes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for hole in holes {
-        out.extend_from_slice(&hole.base.to_le_bytes());
-        out.extend_from_slice(&hole.size.to_le_bytes());
-        out.extend_from_slice(&(hole.kind as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-    }
+    let mut out = new_apob(top_of_system_memory, holes);
 
     // Entry: Group 3 (CCX), Type 3, Instance 0: CCD logical-to-physical map.
     let core_count = cores.clamp(1, 8);
     let map = match soc {
-        // Phoenix ABL emits one CCD, not a server-sized array padded with
-        // absent CCDs. The next record immediately follows the 26-byte map.
-        AmdSoc::Phoenix => {
-            let mut map = vec![0xffu8; 1 + 1 + 8 * 3];
-            map[0] = 0; // CCD 0
-            map[1] = 0; // Complex 0
-            for core in 0..core_count {
-                let off = 2 + core * 3;
-                map[off] = core as u8;
-                map[off + 1] = 1; // Thread 0 present
-                map[off + 2] = 0; // Thread 1 absent (no SMT)
-            }
-            map
-        }
+        AmdSoc::Phoenix => phoenix_map.encode(core_count),
         // RS (Siena/Genoa): 12 CCD slots × 0x33 bytes (1 CCD id + 2 complexes × (1 id + 8 cores × 3)).
         AmdSoc::Siena | AmdSoc::Genoa => {
             let mut map = vec![0xffu8; 12 * 0x33];
@@ -249,17 +347,21 @@ pub fn build_apob_for_soc_with_sockets(
         //   +0x08: U16TableOffset (u32 = 0x20)
         //   +0x0c: U32TableOffset (u32 = 0x30)
         // Each sub-table header (0x10 bytes): { ver: u16=1, type: u16=(1|2|3), size: u32=0x10, count: u32=0, rsvd: u32=0 }
-        let mut actdb = vec![0u8; 0x40];
-        actdb[0x00..0x04].copy_from_slice(&1u32.to_le_bytes());
-        actdb[0x04..0x08].copy_from_slice(&0x10u32.to_le_bytes());
-        actdb[0x08..0x0c].copy_from_slice(&0x20u32.to_le_bytes());
-        actdb[0x0c..0x10].copy_from_slice(&0x30u32.to_le_bytes());
-        for (i, kind) in [(0x10usize, 1u16), (0x20, 2), (0x30, 3)] {
-            actdb[i..i + 2].copy_from_slice(&1u16.to_le_bytes());
-            actdb[i + 2..i + 4].copy_from_slice(&kind.to_le_bytes());
-            actdb[i + 4..i + 8].copy_from_slice(&0x10u32.to_le_bytes());
-        }
-        push_entry(&mut out, GROUP_GENERAL, 0x1a, 0, &actdb);
+        let sub = |kind| ActDbSubHeader {
+            ver: U16::new(1),
+            kind: U16::new(kind),
+            size: U32::new(0x10),
+            count: U32::new(0),
+            reserved: U32::new(0),
+        };
+        let actdb = ActDbPayload {
+            version: U32::new(1),
+            u8_table_offset: U32::new(0x10),
+            u16_table_offset: U32::new(0x20),
+            u32_table_offset: U32::new(0x30),
+            tables: [sub(1), sub(2), sub(3)],
+        };
+        push_entry(&mut out, GROUP_GENERAL, 0x1a, 0, actdb.as_bytes());
     }
 
     // Entry: Group 10 (APCB), Type 120 (APOB_APCB_UPDATES_STRUCT_TYPE), Instance 0 (Turin BRH).
@@ -288,12 +390,15 @@ pub fn build_apob_for_soc_with_sockets(
             (0xd926_5ef2, 0x0000_00ff),
         ];
         // Layout: u32 NumItems, [u8; 4] Reserved, [APCB_ITEM32; 32] Item
-        let mut apcb = vec![0u8; 8 + 32 * 8];
+        let mut apcb = vec![0u8; 8 + 32 * size_of::<ApcbItem32>()];
         apcb[0..4].copy_from_slice(&(items.len() as u32).to_le_bytes());
         for (i, (token, value)) in items.into_iter().enumerate() {
-            let off = 8 + i * 8;
-            apcb[off..off + 4].copy_from_slice(&token.to_le_bytes());
-            apcb[off + 4..off + 8].copy_from_slice(&value.to_le_bytes());
+            let item = ApcbItem32 {
+                token: U32::new(token),
+                value: U32::new(value),
+            };
+            let off = 8 + i * size_of::<ApcbItem32>();
+            apcb[off..off + size_of::<ApcbItem32>()].copy_from_slice(item.as_bytes());
         }
         push_entry(&mut out, GROUP_APCB, TYPE_APCB_UPDATES, 0, &apcb);
     }
@@ -329,29 +434,7 @@ pub fn build_sp3_apob_with_sockets(
     sockets: u8,
 ) -> Vec<u8> {
     let sockets = sockets.max(1);
-    let mut out = Vec::new();
-    out.extend_from_slice(APOB_SIGNATURE);
-    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
-    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
-
-    // Group 9 / Type 9: System memory map
-    let entry_size = (0x40 + holes.len() * 0x18) as u32;
-    out.extend_from_slice(&GROUP_FABRIC.to_le_bytes());
-    out.extend_from_slice(&TYPE_SYS_MEM_MAP.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&entry_size.to_le_bytes());
-    out.extend_from_slice(&[0u8; APOB_ENTRY_HEADER_SIZE - 0x10]);
-
-    out.extend_from_slice(&top_of_system_memory.to_le_bytes());
-    out.extend_from_slice(&(holes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for hole in holes {
-        out.extend_from_slice(&hole.base.to_le_bytes());
-        out.extend_from_slice(&hole.size.to_le_bytes());
-        out.extend_from_slice(&(hole.kind as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-    }
+    let mut out = new_apob(top_of_system_memory, holes);
 
     // Group 3 / Type 3: 8 CCDs × { id; 2 CCXs × { id; N cores × { id, thr[2] } } } per socket
     let per_ccx = match generation {
@@ -397,24 +480,7 @@ pub fn build_sp3_apob_with_sockets(
 /// queried by `AmdMemAm4Pei`, `AmdFabricZpPei`, `AmdMemSmbiosV2Pei`,
 /// `AmdNbioSmuV9Dxe`, `AmdPspPeiV2/DxeV2`, and `fstart`.
 pub fn build_zeppelin_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(APOB_SIGNATURE);
-    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
-    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
-
-    // Group 9 / Type 9 (Instance 0): System memory map.
-    let mut mem_map = Vec::with_capacity(0x10 + holes.len() * 0x18);
-    mem_map.extend_from_slice(&top_of_system_memory.to_le_bytes());
-    mem_map.extend_from_slice(&(holes.len() as u32).to_le_bytes());
-    mem_map.extend_from_slice(&0u32.to_le_bytes());
-    for hole in holes {
-        mem_map.extend_from_slice(&hole.base.to_le_bytes());
-        mem_map.extend_from_slice(&hole.size.to_le_bytes());
-        mem_map.extend_from_slice(&(hole.kind as u32).to_le_bytes());
-        mem_map.extend_from_slice(&0u32.to_le_bytes());
-    }
-    push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_MEM_MAP, 0, &mem_map);
+    let mut out = new_apob(top_of_system_memory, holes);
 
     // Group 1 / Type 2 (Instance 0): Memory general config (memclk = 1333 MHz DDR4-2667).
     let mut mem_cfg = vec![0u8; 0x100];
@@ -457,24 +523,7 @@ pub fn build_am4_apob(
 ) -> Vec<u8> {
     use crate::psp_boot::Am4Cpu;
 
-    let mut out = Vec::new();
-    out.extend_from_slice(APOB_SIGNATURE);
-    out.extend_from_slice(&APOB_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // patched at end
-    out.extend_from_slice(&(APOB_HEADER_SIZE as u32).to_le_bytes());
-
-    // Group 9 / Type 9 (Instance 0): System memory map.
-    let mut mem_map = Vec::with_capacity(0x10 + holes.len() * 0x18);
-    mem_map.extend_from_slice(&top_of_system_memory.to_le_bytes());
-    mem_map.extend_from_slice(&(holes.len() as u32).to_le_bytes());
-    mem_map.extend_from_slice(&0u32.to_le_bytes());
-    for hole in holes {
-        mem_map.extend_from_slice(&hole.base.to_le_bytes());
-        mem_map.extend_from_slice(&hole.size.to_le_bytes());
-        mem_map.extend_from_slice(&(hole.kind as u32).to_le_bytes());
-        mem_map.extend_from_slice(&0u32.to_le_bytes());
-    }
-    push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_MEM_MAP, 0, &mem_map);
+    let mut out = new_apob(top_of_system_memory, holes);
 
     // Group 1 / Type 2 (Instance 0): Memory general config (DDR4 memclk +
     // populated channel row at entry+0xd4 / payload+0xa4 for ApobGetMemGeneralParameterSsp/Rn).
@@ -562,21 +611,56 @@ pub fn build_am4_apob(
     out
 }
 
+fn new_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> Vec<u8> {
+    let header = ApobHeader {
+        signature: APOB_SIGNATURE,
+        version: U32::new(APOB_VERSION),
+        size: U32::new(0),
+        first_entry_offset: U32::new(APOB_HEADER_SIZE as u32),
+    };
+    let mut out = header.as_bytes().to_vec();
+    let mut mem_map = SysMemMapHeader {
+        top_of_system_memory: U64::new(top_of_system_memory),
+        number_of_holes: U32::new(holes.len() as u32),
+        reserved: U32::new(0),
+    }
+    .as_bytes()
+    .to_vec();
+    for hole in holes {
+        let desc = MemHoleDesc {
+            base: U64::new(hole.base),
+            size: U64::new(hole.size),
+            kind: U32::new(hole.kind as u32),
+            pad: U32::new(0),
+        };
+        mem_map.extend_from_slice(desc.as_bytes());
+    }
+    push_entry(&mut out, GROUP_FABRIC, TYPE_SYS_MEM_MAP, 0, &mem_map);
+    out
+}
+
 fn push_entry(out: &mut Vec<u8>, group: u32, kind: u32, instance: u32, data: &[u8]) {
     let total_size = (APOB_ENTRY_HEADER_SIZE + data.len()) as u32;
-    out.extend_from_slice(&group.to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&instance.to_le_bytes());
-    out.extend_from_slice(&total_size.to_le_bytes());
-    out.resize(out.len() + APOB_ENTRY_HEADER_SIZE - 0x10, 0);
+    let hdr = ApobEntryHeader {
+        group: U32::new(group),
+        kind: U32::new(kind),
+        instance: U32::new(instance),
+        size: U32::new(total_size),
+        hmac: [0; APOB_ENTRY_HEADER_SIZE - 0x10],
+    };
+    out.extend_from_slice(hdr.as_bytes());
     out.extend_from_slice(data);
 }
 
 fn push_zero_entry(out: &mut Vec<u8>, group: u32, kind: u32, instance: u32, total_size: u32) {
     assert!(total_size as usize >= APOB_ENTRY_HEADER_SIZE);
-    out.extend_from_slice(&group.to_le_bytes());
-    out.extend_from_slice(&kind.to_le_bytes());
-    out.extend_from_slice(&instance.to_le_bytes());
-    out.extend_from_slice(&total_size.to_le_bytes());
-    out.resize(out.len() + total_size as usize - 0x10, 0);
+    let hdr = ApobEntryHeader {
+        group: U32::new(group),
+        kind: U32::new(kind),
+        instance: U32::new(instance),
+        size: U32::new(total_size),
+        hmac: [0; APOB_ENTRY_HEADER_SIZE - 0x10],
+    };
+    out.extend_from_slice(hdr.as_bytes());
+    out.resize(out.len() + total_size as usize - APOB_ENTRY_HEADER_SIZE, 0);
 }

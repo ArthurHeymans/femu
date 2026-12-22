@@ -6,9 +6,22 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use std::ops::Range;
+
+use femu_bus::block::overlap;
 use femu_bus::{Clock, Device, DmaBus, DmaViolation, Hit, Ram, Width};
 
-use crate::{Bdf, ConfigAddress, Header, Identity, PcieFunction};
+use crate::{BAR_BYTES, BAR_COUNT, Bdf, ConfigAddress, Header, Identity, PcieFunction};
+
+const COMMAND_RANGE: Range<u64> = 0x04..0x06;
+const BAR_OFFSET: u64 = 0x10;
+const BAR_RANGE: Range<u64> = BAR_OFFSET..BAR_OFFSET + (BAR_COUNT as u64) * BAR_BYTES;
+const BROKEN_BAR5_INDEX: usize = 5;
+const BROKEN_BAR5_VALUE: u32 = 0x0000_0004;
+const CARDBUS_CIS_RANGE: Range<u64> = 0x28..0x2c;
+const CARDBUS_CIS_TRAP_VALUE: u32 = 0xdead_bee0;
+const CONFIG_SPACE_LEN: u64 = 0x1000;
+const ECAM_BUS_STRIDE: u64 = 1024 * 1024;
 
 /// PCI Status register W1C bit mask (bits 15, 14, 13, 12, 11, 8).
 pub const STATUS_W1C_MASK: u16 = 0xf900;
@@ -131,6 +144,31 @@ pub enum EndpointViolation {
     },
 }
 
+impl EndpointViolation {
+    /// Reports what the endpoint at `bdf` recorded, with DMA violations apart
+    /// from the device's own.
+    pub fn from_device<V: DeviceViolation>(
+        bdf: Bdf,
+        label: &'static str,
+        violations: Vec<V>,
+    ) -> Vec<Self> {
+        violations
+            .into_iter()
+            .map(|violation| match violation.dma() {
+                Some(dma) => Self::Dma {
+                    bdf,
+                    violation: dma.clone(),
+                },
+                None => Self::Device {
+                    bdf,
+                    label,
+                    detail: Box::new(violation),
+                },
+            })
+            .collect()
+    }
+}
+
 impl fmt::Display for EndpointViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -181,6 +219,26 @@ pub enum QuiesceIssue {
         label: &'static str,
         detail: String,
     },
+}
+
+impl QuiesceIssue {
+    /// One issue for each reason the controller at `bdf` is not quiet.
+    pub fn still_running<S: Into<String>>(
+        bdf: Bdf,
+        label: &'static str,
+        quiesced: Result<(), Vec<S>>,
+    ) -> Vec<Self> {
+        quiesced
+            .err()
+            .into_iter()
+            .flatten()
+            .map(|detail| Self::ControllerStillRunning {
+                bdf,
+                label,
+                detail: detail.into(),
+            })
+            .collect()
+    }
 }
 
 impl fmt::Display for QuiesceIssue {
@@ -528,6 +586,26 @@ impl StrictPcieFunction {
         issues
     }
 
+    fn quirk_byte(&self, addr: u64, cis_trap: bool) -> Option<u8> {
+        let lane = usize::try_from(addr % BAR_BYTES).unwrap_or(0);
+        if self.config.invalid_command && COMMAND_RANGE.contains(&addr) {
+            return Some(u8::MAX);
+        }
+        if BAR_RANGE.contains(&addr) {
+            let bar_index = usize::try_from((addr - BAR_OFFSET) / BAR_BYTES).ok()?;
+            if self.config.all_ones_bars & (1u8 << bar_index) != 0 {
+                return Some(u8::MAX);
+            }
+            if bar_index == BROKEN_BAR5_INDEX && self.config.broken_bar5_64bit {
+                return Some(BROKEN_BAR5_VALUE.to_le_bytes()[lane]);
+            }
+        }
+        if cis_trap && CARDBUS_CIS_RANGE.contains(&addr) {
+            return Some(CARDBUS_CIS_TRAP_VALUE.to_le_bytes()[lane]);
+        }
+        None
+    }
+
     fn slice_dword(dword: u32, offset: u64, width: Width) -> u64 {
         let shift = (offset & 3) * 8;
         (u64::from(dword) >> shift) & width.mask()
@@ -548,12 +626,15 @@ impl Device for StrictPcieFunction {
                 width,
             });
         }
-        if offset + w > 0x1000 {
+        if offset
+            .checked_add(w)
+            .is_none_or(|end| end > CONFIG_SPACE_LEN)
+        {
             self.violations.push(PciViolation::OutOfBoundsConfigAccess {
                 bdf: self.bdf,
                 offset,
                 width,
-                limit: 0x1000,
+                limit: CONFIG_SPACE_LEN,
             });
             return width.mask();
         }
@@ -571,32 +652,28 @@ impl Device for StrictPcieFunction {
             return Self::slice_dword(PCI_CRS_ID, offset, width);
         }
 
-        // Invalid Command register (0x04..0x06) returns 0xFFFF.
-        if self.config.invalid_command && (0x04..0x06).contains(&offset) {
-            let status = u32::from(self.inner.header.status.get());
-            let dword = (status << 16) | 0xffff;
-            return Self::slice_dword(dword, offset, width);
-        }
-
-        // Ghost / all-ones BARs and broken 64-bit BAR5.
-        if (0x10..0x28).contains(&offset) {
-            let bar_index = ((offset - 0x10) / 4) as usize;
-            if self.config.all_ones_bars & (1u8 << bar_index) != 0 {
-                return width.mask();
-            }
-            if bar_index == 5 && self.config.broken_bar5_64bit {
-                return Self::slice_dword(0x0000_0004, offset, width);
-            }
-        }
-
-        // Trap reads of CardBus CIS (0x28) when broken_bar5_64bit is armed.
-        if self.config.broken_bar5_64bit && (0x28..0x2c).contains(&offset) {
+        let cis_trap = self.config.broken_bar5_64bit
+            && overlap(
+                offset,
+                width,
+                CARDBUS_CIS_RANGE.start,
+                CARDBUS_CIS_RANGE.end - CARDBUS_CIS_RANGE.start,
+            )
+            .is_some();
+        if cis_trap {
             self.violations
                 .push(PciViolation::CardbusCisReadAsBar { bdf: self.bdf });
-            return Self::slice_dword(0xdead_bee0, offset, width);
         }
 
-        self.inner.read(offset, width)
+        // Overlay per-byte quirks so multi-dword/unaligned reads (e.g. B8 at BAR4)
+        // cannot bypass invalid Command, all-ones BARs, broken BAR5, or CIS traps.
+        let mut bytes = self.inner.read(offset, width).to_le_bytes();
+        for (slot, addr) in bytes[..width as usize].iter_mut().zip(offset..) {
+            if let Some(replacement) = self.quirk_byte(addr, cis_trap) {
+                *slot = replacement;
+            }
+        }
+        u64::from_le_bytes(bytes)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
@@ -612,18 +689,28 @@ impl Device for StrictPcieFunction {
                 width,
             });
         }
-        if offset + w > 0x1000 {
+        if offset
+            .checked_add(w)
+            .is_none_or(|end| end > CONFIG_SPACE_LEN)
+        {
             self.violations.push(PciViolation::OutOfBoundsConfigAccess {
                 bdf: self.bdf,
                 offset,
                 width,
-                limit: 0x1000,
+                limit: CONFIG_SPACE_LEN,
             });
             return;
         }
 
-        // Reject writes to invalid (0xFFFF) Command register.
-        if self.config.invalid_command && (0x04..0x06).contains(&offset) {
+        // Reject writes overlapping invalid (0xFFFF) Command register.
+        let hits_command = overlap(
+            offset,
+            width,
+            COMMAND_RANGE.start,
+            COMMAND_RANGE.end - COMMAND_RANGE.start,
+        )
+        .is_some();
+        if self.config.invalid_command && hits_command {
             self.violations.push(PciViolation::InvalidCommandWrite {
                 bdf: self.bdf,
                 offset,
@@ -733,7 +820,11 @@ impl EcamWindow {
     }
 
     pub const fn byte_len(&self) -> u64 {
-        (self.bus_end as u64 - self.bus_start as u64 + 1) << 20
+        match self.bus_end.checked_sub(self.bus_start) {
+            // `From::from` is not yet stable in `const fn`; widening u8 -> u64 is lossless.
+            Some(span) => (span as u64 + 1) * ECAM_BUS_STRIDE,
+            None => 0,
+        }
     }
 
     /// Decodes a physical MMIO address inside this ECAM window into `(Bdf, reg_offset)`.

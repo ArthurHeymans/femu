@@ -70,23 +70,23 @@ impl<S: Soc> Machine<S> {
             }
         }
 
-        // If halted in WFI with interrupts masked and no pending wake, check if fast-forwarding helps.
-        if self.cpu.halted && !self.soc.irq_pending() && !self.soc.fiq_pending() {
-            if self.cpu.cpsr & crate::cpu::CPSR_I != 0 && self.cpu.cpsr & crate::cpu::CPSR_F != 0 {
-                return Err(StopReason::Halted);
-            }
-            if self.fast_forward {
-                let now = self.clock.now();
-                let target = self
-                    .soc
-                    .next_event_ns()
-                    .filter(|&t| t > now)
-                    .unwrap_or(now + 100_000);
-                self.clock.advance(target - now);
-                self.soc.tick();
-                self.instructions += 1;
-                return Ok(());
-            }
+        // On ARMv6, WFI wakes on masked or unmasked pending IRQ/FIQ, and some
+        // SoCs (e.g. AST2500 WDT) omit wake sources from `next_event_ns()`.
+        if self.cpu.halted
+            && !self.soc.irq_pending()
+            && !self.soc.fiq_pending()
+            && self.fast_forward
+        {
+            let now = self.clock.now();
+            let target = self
+                .soc
+                .next_event_ns()
+                .filter(|&t| t > now)
+                .unwrap_or(now + 100_000);
+            self.clock.advance(target - now);
+            self.soc.tick();
+            self.instructions += 1;
+            return Ok(());
         }
 
         self.trace.at = Pc::Flat(u64::from(self.cpu.r[15]));
@@ -208,9 +208,10 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                 return match width {
                     Width::B1 => u32::from(ram[off]),
                     Width::B2 => u32::from(u16::from_le_bytes([ram[off], ram[off + 1]])),
-                    Width::B4 | Width::B8 => {
+                    Width::B4 => {
                         u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]])
                     }
+                    Width::B8 => unreachable!("ARMv6 Env::read_phys is 32-bit"),
                 };
             }
         }
@@ -248,9 +249,8 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                 match width {
                     Width::B1 => ram[off] = value as u8,
                     Width::B2 => ram[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes()),
-                    Width::B4 | Width::B8 => {
-                        ram[off..off + 4].copy_from_slice(&value.to_le_bytes())
-                    }
+                    Width::B4 => ram[off..off + 4].copy_from_slice(&value.to_le_bytes()),
+                    Width::B8 => unreachable!("ARMv6 Env::write_phys is 32-bit"),
                 }
                 return;
             }
@@ -312,6 +312,10 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         }
     }
 
+    fn global_exclusive_monitor(&self) -> bool {
+        self.soc.global_exclusive_monitor()
+    }
+
     fn cp15_unmodelled(&mut self, crn: u8, opc1: u8, crm: u8, opc2: u8, write: bool, val: u32) {
         let key = (u32::from(crn) << 12)
             | (u32::from(opc1) << 8)
@@ -365,7 +369,10 @@ impl<S: Soc> Runnable for Machine<S> {
     }
 
     fn peek_memory(&mut self, addr: u64, buf: &mut [u8]) -> usize {
-        self.soc.peek(addr as u32, buf)
+        let Ok(addr) = u32::try_from(addr) else {
+            return 0;
+        };
+        self.soc.peek(addr, buf)
     }
 
     fn report_gaps(&mut self) {

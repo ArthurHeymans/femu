@@ -483,10 +483,33 @@ impl Device for DesignWareI2c {
         (u64::from(word) >> shift) & width.mask()
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
         self.process();
-        let val = value as u32;
-        match offset & !3 {
+        let aligned = offset & !3;
+        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(aligned, 4) else {
+            return;
+        };
+        let val = if aligned == REG_IC_DATA_CMD {
+            part.apply(0, u32::MAX.into(), 0)
+        } else {
+            let cur = match aligned {
+                REG_IC_CON => self.ic_con,
+                REG_IC_TAR => self.ic_tar,
+                REG_IC_SS_SCL_HCNT => self.ss_scl_hcnt,
+                REG_IC_SS_SCL_LCNT => self.ss_scl_lcnt,
+                REG_IC_FS_SCL_HCNT => self.fs_scl_hcnt,
+                REG_IC_FS_SCL_LCNT => self.fs_scl_lcnt,
+                REG_IC_INTR_MASK => self.intr_mask,
+                REG_IC_RX_TL => self.rx_tl,
+                REG_IC_TX_TL => self.tx_tl,
+                REG_IC_ENABLE => self.ic_enable,
+                REG_IC_SDA_HOLD => self.sda_hold,
+                REG_IC_FS_SPKLEN => self.fs_spklen,
+                _ => 0,
+            };
+            part.apply(u64::from(cur), u32::MAX.into(), 0)
+        } as u32;
+        match aligned {
             REG_IC_CON => {
                 if self.check_disabled("IC_CON", offset, val) {
                     let speed_bits = (val >> 1) & 3;
@@ -576,6 +599,12 @@ impl Device for DesignWareI2c {
                         self.enable_status = false;
                         self.tx_fifo.clear();
                         self.in_flight = None;
+                        if self.bus_active {
+                            let now = self.clock.now();
+                            self.bus.borrow_mut().stop(self.target_addr(), now);
+                            self.bus_active = false;
+                            self.current_dir_is_read = None;
+                        }
                     } else if self.disable_complete_ns.is_none() {
                         self.disable_complete_ns = Some(
                             self.clock

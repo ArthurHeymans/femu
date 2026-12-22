@@ -98,49 +98,8 @@ pub use peripheral::{DeviceViolation, DmaContext, IoPeripheral, MmioPeripheral};
 pub use reg::{Reg, Register, Word};
 pub use signal::{Clock, Hit, Line};
 
-/// The size of one bus access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Width {
-    B1 = 1,
-    B2 = 2,
-    B4 = 4,
-    B8 = 8,
-}
-
-impl Width {
-    pub const fn bytes(self) -> u64 {
-        self as u64
-    }
-
-    pub const fn bits(self) -> u32 {
-        self as u32 * 8
-    }
-
-    /// All-ones for this width, which is also what an undriven bus reads as.
-    pub const fn mask(self) -> u64 {
-        u64::MAX >> (64 - self.bits())
-    }
-
-    pub const fn sign_bit(self) -> u64 {
-        1 << (self.bits() - 1)
-    }
-
-    pub const fn from_bytes(bytes: usize) -> Option<Self> {
-        match bytes {
-            1 => Some(Self::B1),
-            2 => Some(Self::B2),
-            4 => Some(Self::B4),
-            8 => Some(Self::B8),
-            _ => None,
-        }
-    }
-
-    /// Sign-extends a value of this width to 64 bits.
-    pub const fn sign_extend(self, value: u64) -> u64 {
-        let shift = 64 - self.bits();
-        (((value << shift) as i64) >> shift) as u64
-    }
-}
+mod width;
+pub use width::Width;
 
 /// A peripheral or memory behind an [`AddressMap`].
 ///

@@ -16,7 +16,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
+  --machine <x60|x61|x220|t480-ec|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
@@ -24,9 +24,11 @@ options:
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
   --save-flash <file>      save the (possibly modified) SPI flash image after the run
+                           (also --machine ast2500: a program or erase still running is cut short)
   --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
+  --ec-button-ms <ms>      assert the ThinkEngine button wake latch at <ms> (t480-ec only)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
@@ -37,6 +39,12 @@ options:
   --compare <file>         show differences against an earlier snapshot
   --expect-write <key=hex> stop at the first matching snapshot write
   --expect-serial <text>   stop successfully only when the console prints text
+  --serial-send <after>=<text>
+                           type text on the console once it printed after;
+                           repeatable, in order (both sides take \\r \\n \\t
+                           \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
+                           --expect-serial then counts only later output
+                           (--machine ast2500)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
@@ -44,7 +52,20 @@ options:
                            example 0x50=dimm.bin; without one the slots are empty
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
                            port 0 on X220, NVMe on AMD boards); writes stay in memory
-  --save-disk <file>       save the (possibly modified) disk image after the run
+  --save-disk <file>       save the (possibly modified) primary disk after the run
+  --fw16-bay <mode>        empty (default), dual-x4, gpu, gpu-timeout
+  --fw16-lid <state>       open or close; append @text or +<ms>ms@text to any EC
+                           input to trigger it on a serial marker (repeatable)
+  --fw16-charger <state>   connected (default) or disconnected
+  --fw16-battery <sample>  absent (default) or percent[:rate-in-mA]
+  --fw16-temp <sensor>=<C> ambient, charger, apu or die, in whole degrees C
+  --fw16-usbc <port>=<spec> port 1..4: unplug, charger[:mV:mA][:rev], device[:alt][:rev]
+  --fw16-touch <x>,<y>@text tap the touchpad on a UART marker (0..3841, 0..2392)
+  --fw16-compact-apob      exercise the 26-byte Phoenix core map instead of Lotus v24
+  --nvme <slot>=<file>     repeat for fw16 2280/2230/bay1/bay2, SP5/SP6 m2-1/m2-2,
+                           or K11 primary; --disk selects the first socket
+  --save-nvme <slot>=<file> save one socket's disk image
+  --nvme-fault <slot>=<fault> no-power, reset, training, x1 or x2
   --usb-disk <file>        attach a raw USB mass-storage image on port 1 (X60/Phoenix/SP5/Venice)
   --sd <file>              attach a raw SDHC image to the ThinkPad SDHCI reader (x60/x61/x220)
   --cmos <file>            preload 256 bytes of CMOS NVRAM from a file
@@ -72,6 +93,11 @@ options:
   --bmc-save <file>        save AST2500 BMC state snapshot after the run
   --bmc-load <file>        restore AST2500 BMC state snapshot before running
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
+  --bmc-net <dhcp|loopback|none>
+                           what AST2500 MAC2 (RTL8211E) is cabled to: an in-process DHCP
+                           server (default), a loopback wire, or an unplugged cable
+  --bmc-flash-cut <n>[:<percent>]  cut the AST2500 BMC's power during its <n>th flash program or
+                           erase, <percent> (default 50) of which is done, and stop there
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -100,6 +126,7 @@ pub enum Board {
     Fw16,
     Mj11,
     Ast2500,
+    T480Ec,
     S8030Rome,
     S8030Milan,
     Md25Cg0,
@@ -132,281 +159,203 @@ pub struct BoardCaps {
     pub sd_slot: bool,
 }
 
+impl BoardCaps {
+    /// A single-core board without any optional hardware.
+    const NONE: Self = Self {
+        name: "",
+        max_cores: 1,
+        direct_kernel: false,
+        ps2_keys: false,
+        routes: false,
+        spd: false,
+        custom_nic: false,
+        i40e_nic: false,
+        integrated_nic: false,
+        pxe: false,
+        boot_slot: false,
+        spi_lock: false,
+        spi_protect: false,
+        cxl: false,
+        tpm: false,
+        mailbox_log: false,
+        x60_options: false,
+        usb_host: false,
+        sd_slot: false,
+    };
+}
+
 impl Board {
+    /// Every machine `--machine` accepts, in the order of the help text.
+    const ALL: [Self; 22] = [
+        Self::X60,
+        Self::X61,
+        Self::X220,
+        Self::T480Ec,
+        Self::K11,
+        Self::Fw16,
+        Self::Mj11,
+        Self::Ast2500,
+        Self::S8030Rome,
+        Self::S8030Milan,
+        Self::Md25Cg0,
+        Self::S8040,
+        Self::S4056Genoa,
+        Self::S4056Turin,
+        Self::B450(Am4Cpu::Summit),
+        Self::B450(Am4Cpu::Pinnacle),
+        Self::B450(Am4Cpu::Raven),
+        Self::B450(Am4Cpu::Picasso),
+        Self::B450(Am4Cpu::Matisse),
+        Self::B450(Am4Cpu::Renoir),
+        Self::B450(Am4Cpu::Vermeer),
+        Self::B450(Am4Cpu::Cezanne),
+    ];
+
+    fn parse(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|board| board.caps().name == name)
+            .ok_or_else(|| {
+                let names = Self::ALL.map(|board| board.caps().name).join(", ");
+                format!("unknown machine {name} (expected one of {names})")
+            })
+    }
+
     pub const fn caps(self) -> BoardCaps {
         match self {
             Self::X60 => BoardCaps {
                 name: "x60",
-                max_cores: 1,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
                 x60_options: true,
                 usb_host: true,
                 sd_slot: true,
+                ..BoardCaps::NONE
             },
             Self::X61 => BoardCaps {
                 name: "x61",
-                max_cores: 1,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
                 spd: true,
-                custom_nic: false,
-                i40e_nic: false,
                 integrated_nic: true,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
                 sd_slot: true,
+                ..BoardCaps::NONE
             },
             Self::X220 => BoardCaps {
                 name: "x220",
-                max_cores: 1,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
                 spd: true,
-                custom_nic: false,
-                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
                 sd_slot: true,
+                ..BoardCaps::NONE
             },
             Self::K11 => BoardCaps {
                 name: "k11",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::Fw16 => BoardCaps {
                 name: "fw16",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::Mj11 => BoardCaps {
                 name: "mj11",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
                 custom_nic: true,
-                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
+            },
+            Self::T480Ec => BoardCaps {
+                name: "t480-ec",
+                ..BoardCaps::NONE
             },
             Self::Ast2500 => BoardCaps {
                 name: "ast2500",
-                max_cores: 1,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
-                custom_nic: false,
-                i40e_nic: false,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
                 custom_nic: true,
-                i40e_nic: false,
-                integrated_nic: false,
                 pxe: true,
-                boot_slot: false,
                 spi_lock: true,
                 spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S8030Milan => BoardCaps {
                 name: "s8030-milan",
-                max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
-                custom_nic: true,
-                i40e_nic: false,
-                integrated_nic: false,
-                pxe: true,
-                boot_slot: false,
-                spi_lock: true,
-                spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..Self::S8030Rome.caps()
             },
             Self::Md25Cg0 => BoardCaps {
                 name: "md25-cg0",
                 max_cores: 16,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
-                custom_nic: false,
-                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
-                spi_protect: false,
                 cxl: true,
                 tpm: true,
                 mailbox_log: true,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S8040 => BoardCaps {
                 name: "s8040",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
                 cxl: true,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S4056Genoa => BoardCaps {
                 name: "s4056-genoa",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
                 cxl: true,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S4056Turin => BoardCaps {
                 name: "s4056-turin",
-                max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: true,
-                custom_nic: true,
-                i40e_nic: true,
-                integrated_nic: false,
-                pxe: true,
-                boot_slot: true,
-                spi_lock: true,
-                spi_protect: true,
-                cxl: true,
-                tpm: true,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: true,
-                sd_slot: false,
+                ..Self::S4056Genoa.caps()
             },
             Self::B450(cpu) => BoardCaps {
                 name: match cpu {
@@ -420,23 +369,9 @@ impl Board {
                     Am4Cpu::Cezanne => "b450-cezanne",
                 },
                 max_cores: cpu.max_cores(),
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
-                custom_nic: false,
-                i40e_nic: false,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
                 spi_lock: true,
                 spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
         }
     }
@@ -446,6 +381,18 @@ pub enum CliAction {
     Help,
     Version,
     Run(Box<Options>),
+}
+
+/// What the AST2500 BMC's MAC2 is cabled to (`--bmc-net`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BmcNet {
+    /// In-process ARP + DHCP server answering with a fixed lease.
+    #[default]
+    Dhcp,
+    /// Every transmitted frame comes straight back.
+    Loopback,
+    /// No cable: the PHY reports link down.
+    None,
 }
 
 /// AST2500 BMC configuration for `--machine ast2500` or `--machine mj11 --bmc-flash`.
@@ -463,8 +410,13 @@ pub struct BmcOptions {
     pub save: Option<PathBuf>,
     /// Optional path to restore AST2500 BMC state snapshot before running.
     pub load: Option<PathBuf>,
-    /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr_7bit, path)`.
-    pub eeproms: Vec<(usize, u8, PathBuf)>,
+    /// Power cut during the nth flash program or erase of the BMC, and how much
+    /// of it is done: `(n, fraction)`.
+    pub flash_cut: Option<(u32, f64)>,
+    /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr, path)`.
+    pub eeproms: Vec<(femu_aspeed::i2c::I2cBusId, femu_aspeed::i2c::Addr7, PathBuf)>,
+    /// What MAC2 is cabled to; `None` when `--bmc-net` was not given.
+    pub net: Option<BmcNet>,
 }
 
 impl BmcOptions {
@@ -475,7 +427,9 @@ impl BmcOptions {
             || self.wait_serial.is_some()
             || self.save.is_some()
             || self.load.is_some()
+            || self.flash_cut.is_some()
             || !self.eeproms.is_empty()
+            || self.net.is_some()
     }
 }
 
@@ -505,6 +459,10 @@ pub struct Options {
     pub spd: Vec<(u8, PathBuf)>,
     /// Optional raw disk image attached as primary ATA master / AHCI / NVMe.
     pub disk: Option<PathBuf>,
+    pub bay: crate::fw16::Bay,
+    pub ec_script: crate::fw16::EcScript,
+    pub phoenix_map: femu_amd::apob::PhoenixMap,
+    pub drives: Vec<crate::drives::Drive>,
     /// Optional path to save the disk image after the run.
     pub save_disk: Option<PathBuf>,
     /// Optional raw USB mass-storage image attached to root port 1.
@@ -536,6 +494,19 @@ pub struct Options {
     pub tpm: Option<TpmKind>,
     /// AST2500 BMC options (`--bmc-*`).
     pub bmc: BmcOptions,
+    pub ec_button_ms: Option<u32>,
+}
+
+/// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
+fn parse_flash_cut(raw: &str) -> Result<(u32, f64), String> {
+    let usage = || format!("--bmc-flash-cut takes <n>[:<percent>], not {raw}");
+    let (n, percent) = raw.split_once(':').unwrap_or((raw, "50"));
+    let n: u32 = n.parse().map_err(|_| usage())?;
+    let percent: f64 = percent.parse().map_err(|_| usage())?;
+    if n == 0 || !(0.0..=100.0).contains(&percent) {
+        return Err(usage());
+    }
+    Ok((n, percent / 100.0))
 }
 
 pub(crate) fn strip_hex(v: &str) -> &str {
@@ -596,6 +567,52 @@ pub(crate) fn parse_nic_link(arg: &str) -> Result<LinkMode, String> {
             "unknown --nic-link {other} (expected down, 10, 100, or 1000)"
         )),
     }
+}
+
+/// Parses `<after>=<text>` for `--serial-send`. Both sides take the escapes
+/// \\r \\n \\t \\\\ and \\xNN, so a trigger can pin the start of a line and an
+/// `=` in it is written \\x3d.
+pub(crate) fn parse_serial_send(arg: &str) -> Result<runner::SerialStep, String> {
+    let (after, text) = arg
+        .split_once('=')
+        .ok_or("--serial-send takes <after>=<text>")?;
+    Ok(runner::SerialStep {
+        after: unescape(after)?,
+        send: unescape(text)?,
+    })
+}
+
+fn unescape(text: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('r') => bytes.push(b'\r'),
+            Some('n') => bytes.push(b'\n'),
+            Some('t') => bytes.push(b'\t'),
+            Some('\\') => bytes.push(b'\\'),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                let byte = u8::from_str_radix(&hex, 16)
+                    .ok()
+                    .filter(|_| hex.len() == 2)
+                    .ok_or_else(|| format!("--serial-send: bad escape \\x{hex}"))?;
+                bytes.push(byte);
+            }
+            other => {
+                return Err(format!(
+                    "--serial-send: unknown escape \\{}",
+                    other.map(String::from).unwrap_or_default()
+                ));
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn parse_key(arg: &str) -> Result<(u64, u8), String> {
@@ -659,12 +676,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut no_trace = false;
     let mut report = report::Report::default();
     let mut expect = None;
+    let mut sends = Vec::new();
     let mut x60_tpm = false;
     let mut x60_ahci = false;
     let mut x60_preamble = None;
     let mut instructions = false;
     let mut spd = Vec::new();
     let mut disk = None;
+    let mut bay = None;
+    let mut ec_script = crate::fw16::EcScript::default();
+    let mut phoenix_map = femu_amd::apob::PhoenixMap::Lotus;
+    let mut placement = crate::drives::Placement::default();
     let mut save_disk = None;
     let mut usb_disk = None;
     let mut sd = None;
@@ -683,6 +705,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut cxl = false;
     let mut tpm = None;
     let mut bmc = BmcOptions::default();
+    let mut ec_button_ms = None;
 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -690,34 +713,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             "--machine" => {
-                board = match value()?.as_str() {
-                    "x60" => Board::X60,
-                    "x61" => Board::X61,
-                    "x220" => Board::X220,
-                    "k11" => Board::K11,
-                    "fw16" => Board::Fw16,
-                    "mj11" => Board::Mj11,
-                    "ast2500" => Board::Ast2500,
-                    "s8030-rome" => Board::S8030Rome,
-                    "s8030-milan" => Board::S8030Milan,
-                    "md25-cg0" => Board::Md25Cg0,
-                    "s8040" => Board::S8040,
-                    "s4056-genoa" => Board::S4056Genoa,
-                    "s4056-turin" => Board::S4056Turin,
-                    "b450-summit" => Board::B450(Am4Cpu::Summit),
-                    "b450-pinnacle" => Board::B450(Am4Cpu::Pinnacle),
-                    "b450-raven" => Board::B450(Am4Cpu::Raven),
-                    "b450-picasso" => Board::B450(Am4Cpu::Picasso),
-                    "b450-matisse" => Board::B450(Am4Cpu::Matisse),
-                    "b450-renoir" => Board::B450(Am4Cpu::Renoir),
-                    "b450-vermeer" => Board::B450(Am4Cpu::Vermeer),
-                    "b450-cezanne" => Board::B450(Am4Cpu::Cezanne),
-                    other => {
-                        return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, s4056-turin, or b450-<summit|pinnacle|raven|picasso|matisse|renoir|vermeer|cezanne>)"
-                        ));
-                    }
-                };
+                board = Board::parse(&value()?)?;
             }
             "--slot" => {
                 boot_slot = match value()?.as_str() {
@@ -760,6 +756,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 mmconf_base =
                     Some(u64::from_str_radix(trimmed, 16).map_err(|e| format!("{arg}: {e}"))?);
             }
+            "--ec-button-ms" => {
+                ec_button_ms = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
+            }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
@@ -781,6 +780,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 report.checkpoint = Some((key.to_owned(), n));
             }
             "--expect-serial" => expect = Some(value()?),
+            "--serial-send" => sends.push(parse_serial_send(&value()?)?),
             "--x60-tpm" => x60_tpm = true,
             "--x60-ahci" => x60_ahci = true,
             "--x60-preamble" => {
@@ -795,7 +795,30 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--instructions" => instructions = true,
             "--routes" => routes = true,
             "--spd" => spd.push(parse_spd(&value()?)?),
-            "--disk" => disk = Some(PathBuf::from(value()?)),
+            "--disk" => {
+                if disk.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("duplicate --disk".into());
+                }
+            }
+            "--fw16-compact-apob" => phoenix_map = femu_amd::apob::PhoenixMap::Compact,
+            "--fw16-lid" | "--fw16-battery" | "--fw16-charger" | "--fw16-temp" | "--fw16-usbc"
+            | "--fw16-touch" => {
+                ec_script.parse(&arg, &value()?)?;
+            }
+            "--fw16-bay" => {
+                use crate::fw16::Bay;
+                if bay.is_some() {
+                    return Err("duplicate --fw16-bay".into());
+                }
+                bay = Some(match value()?.as_str() {
+                    "empty" => Bay::Empty,
+                    "dual-x4" => Bay::DualX4,
+                    "gpu" => Bay::Gpu,
+                    "gpu-timeout" => Bay::GpuTimeout,
+                    other => return Err(format!("unknown --fw16-bay {other}")),
+                });
+            }
+            "--nvme" | "--save-nvme" | "--nvme-fault" => placement.parse(&arg, &value()?)?,
             "--save-disk" => save_disk = Some(PathBuf::from(value()?)),
             "--usb-disk" => usb_disk = Some(PathBuf::from(value()?)),
             "--sd" => sd = Some(PathBuf::from(value()?)),
@@ -833,6 +856,19 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--bmc-wait-serial" => bmc.wait_serial = Some(value()?),
             "--bmc-save" => bmc.save = Some(PathBuf::from(value()?)),
             "--bmc-load" => bmc.load = Some(PathBuf::from(value()?)),
+            "--bmc-net" => {
+                bmc.net = Some(match value()?.as_str() {
+                    "dhcp" => BmcNet::Dhcp,
+                    "loopback" => BmcNet::Loopback,
+                    "none" => BmcNet::None,
+                    other => {
+                        return Err(format!(
+                            "unknown --bmc-net {other} (expected dhcp, loopback or none)"
+                        ));
+                    }
+                });
+            }
+            "--bmc-flash-cut" => bmc.flash_cut = Some(parse_flash_cut(&value()?)?),
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -841,11 +877,15 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 let (bus_s, addr_s) = loc
                     .split_once(':')
                     .ok_or("--bmc-eeprom takes <bus>:<hex_addr>=<file>")?;
-                let bus: usize = bus_s
+                let bus_raw: usize = bus_s
                     .parse()
                     .map_err(|_| format!("invalid I2C bus in --bmc-eeprom {raw}"))?;
-                let addr = u8::from_str_radix(strip_hex(addr_s), 16)
+                let bus = femu_aspeed::i2c::I2cBusId::try_from(bus_raw)
+                    .map_err(|e| format!("--bmc-eeprom {raw}: {e}"))?;
+                let addr_raw = u8::from_str_radix(strip_hex(addr_s), 16)
                     .map_err(|_| format!("invalid hex addr in --bmc-eeprom {raw}"))?;
+                let addr = femu_aspeed::i2c::Addr7::try_from(addr_raw)
+                    .map_err(|e| format!("--bmc-eeprom {raw}: {e}"))?;
                 bmc.eeproms.push((bus, addr, PathBuf::from(path)));
             }
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
@@ -869,9 +909,24 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         None => None,
     };
 
+    if !ec_script.is_empty() && board != Board::Fw16 {
+        return Err("Lotus EC inputs require --machine fw16".into());
+    }
+    if bay.is_some() && board != Board::Fw16 {
+        return Err("--fw16-bay requires --machine fw16".into());
+    }
+    if matches!(phoenix_map, femu_amd::apob::PhoenixMap::Compact) && board != Board::Fw16 {
+        return Err("--fw16-compact-apob requires --machine fw16".into());
+    }
+    let bay = bay.unwrap_or_default();
+    let drives = placement.resolve(board, bay, disk.clone(), save_disk.clone())?;
     let options = Options {
+        bay,
+        ec_script,
+        phoenix_map,
+        drives,
         report,
-        console: runner::Console::new(expect)?,
+        console: runner::Console::new(expect, sends)?,
         board,
         cores,
         sockets,
@@ -909,6 +964,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         cxl,
         tpm,
         bmc,
+        ec_button_ms,
     };
     validate(&options, nic_link.is_some())?;
     Ok(CliAction::Run(Box::new(options)))
@@ -916,6 +972,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
 
 fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     let caps = options.board.caps();
+    if options.ec_button_ms.is_some() && options.board != Board::T480Ec {
+        return Err("--ec-button-ms requires --machine t480-ec".into());
+    }
     let name = caps.name;
 
     if options.cores > caps.max_cores {
@@ -965,6 +1024,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if matches!(options.nic, Some(NicSpec::I40e)) && !caps.i40e_nic {
         return Err(format!("option --nic i40e is not supported on {name}"));
     }
+    if options.console.scripted() && !matches!(options.board, Board::Ast2500) {
+        return Err(format!("option --serial-send is not supported on {name}"));
+    }
     if options.routes && !caps.routes {
         return Err(format!("option --routes is not supported on {name}"));
     }
@@ -1008,13 +1070,16 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     {
         return Err("X60 options require --machine x60".into());
     }
-    if options.save_disk.is_some() && options.disk.is_none() {
+    if options.save_disk.is_some() && options.disk.is_none() && options.drives.is_empty() {
         return Err("option --save-disk requires --disk".into());
     }
     if options.bmc.flash.is_some() && !matches!(options.board, Board::Mj11) {
         return Err("option --bmc-flash is only supported on --machine mj11".into());
     }
     let has_bmc = matches!(options.board, Board::Ast2500) || options.bmc.flash.is_some();
+    if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
+        return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
+    }
     if !has_bmc && options.bmc.has_any_flag() {
         return Err(
             "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),
@@ -1043,6 +1108,52 @@ mod tests {
             Ok(_) => panic!("expected parse error for {list:?}"),
             Err(e) => e,
         }
+    }
+
+    #[test]
+    fn lotus_disk_aliases_and_bay_selection_are_order_independent() {
+        let opts = parse_ok(&[
+            "--nvme",
+            "bay2=boot.img",
+            "--disk",
+            "main.img",
+            "--save-nvme",
+            "2280=main.out",
+            "--nvme-fault",
+            "bay2=x2",
+            "--fw16-bay",
+            "dual-x4",
+            "--machine",
+            "fw16",
+            "rom",
+        ]);
+        assert_eq!(opts.drives[0].name, "2280");
+        assert_eq!(opts.drives[0].save, Some("main.out".into()));
+        assert_eq!(opts.drives[1].name, "bay2");
+        assert_eq!(opts.drives[1].fault, femu_amd::phoenix::pcie::LinkFault::X2);
+        for extra in [
+            ["--nvme", "bay1=orphan.img"],
+            ["--nvme", "2280=duplicate.img"],
+            ["--nvme-fault", "2230=reset"],
+            ["--save-nvme", "2230=missing.img"],
+        ] {
+            parse_err(&[
+                "--machine",
+                "fw16",
+                "--disk",
+                "drive.img",
+                extra[0],
+                extra[1],
+                "rom",
+            ]);
+        }
+        parse_err(&["--machine", "s8040", "--fw16-bay", "dual-x4", "rom"]);
+    }
+
+    #[test]
+    fn help_lists_every_machine() {
+        let names = Board::ALL.map(|board| board.caps().name).join("|");
+        assert!(USAGE.contains(&format!("--machine <{names}>")), "{names}");
     }
 
     #[test]
@@ -1098,6 +1209,17 @@ mod tests {
             }
         );
         assert!(parse_nic("bogus", false).unwrap_err().contains("i40e"));
+    }
+
+    #[test]
+    fn bmc_flash_cut_takes_a_count_and_a_percentage() {
+        let cut = |arg: &str| parse_ok(&["--machine", "ast2500", "--bmc-flash-cut", arg, "b.bin"]);
+        assert_eq!(cut("3").bmc.flash_cut, Some((3, 0.5)));
+        assert_eq!(cut("7:25").bmc.flash_cut, Some((7, 0.25)));
+        for bad in ["0", "x", "3:101", "3:x", ""] {
+            let err = parse_err(&["--machine", "ast2500", "--bmc-flash-cut", bad, "b.bin"]);
+            assert!(err.contains("--bmc-flash-cut"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -1219,5 +1341,61 @@ mod tests {
             Some(PathBuf::from("card.img"))
         );
         assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
+        assert!(
+            parse_err(&[
+                "--machine",
+                "ast2500",
+                "--bmc-eeprom",
+                "0:a0=f.bin",
+                "rom.bin"
+            ])
+            .contains("7-bit")
+        );
+        assert!(
+            parse_err(&[
+                "--machine",
+                "ast2500",
+                "--bmc-eeprom",
+                "14:50=f.bin",
+                "rom.bin"
+            ])
+            .contains("out of range")
+        );
+    }
+
+    #[test]
+    fn serial_send_unescapes_and_validates_board() {
+        let step = parse_serial_send(r"cairn#=help\r\x03\\").unwrap();
+        assert_eq!(step.after, b"cairn#");
+        assert_eq!(step.send, b"help\r\x03\\");
+        let eq = parse_serial_send("a=b=c").unwrap();
+        assert_eq!(eq.after, b"a");
+        assert_eq!(eq.send, b"b=c");
+        let raw = parse_serial_send(r"\xff=ok").unwrap();
+        assert_eq!(raw.after, [0xff]);
+        assert_eq!(raw.send, b"ok");
+        assert!(parse_serial_send("no-equals").is_err());
+        assert!(parse_serial_send(r"a=\q").is_err());
+        assert!(parse_serial_send(r"a=\x4").is_err());
+        parse_ok(&["--machine", "ast2500", "--serial-send", "#=x", "f.bin"]);
+        assert!(
+            parse_err(&["--machine", "x60", "--serial-send", "#=x", "f.bin"])
+                .contains("--serial-send")
+        );
+    }
+
+    #[test]
+    fn bmc_net_unset_uses_default_dhcp_and_needs_a_bmc() {
+        let opts = parse_ok(&["--machine", "ast2500", "bmc.bin"]);
+        assert_eq!(opts.bmc.net, None);
+        assert_eq!(opts.bmc.net.unwrap_or_default(), BmcNet::Dhcp);
+        let opts = parse_ok(&["--machine", "ast2500", "--bmc-net", "loopback", "bmc.bin"]);
+        assert_eq!(opts.bmc.net, Some(BmcNet::Loopback));
+        assert!(
+            parse_err(&["--machine", "ast2500", "--bmc-net", "tap", "bmc.bin"]).contains("tap")
+        );
+        assert!(
+            parse_err(&["--machine", "x220", "--bmc-net", "none", "rom.bin"]).contains("--bmc")
+        );
     }
 }

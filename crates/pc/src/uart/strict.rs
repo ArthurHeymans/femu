@@ -7,11 +7,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::Write;
 
-use femu_bus::{Clock, Device, Line, Width};
+use femu_bus::{Clock, Device, IoPeripheral, Line, MmioPeripheral, Width};
 use femu_pci::{DeviceViolation, PciDma};
-
-pub use crate::test_board::SerialCapture;
-use crate::test_board::{IoPeripheral, MmioPeripheral};
 
 /// LSR bit 0: Data Ready.
 pub const LSR_DR: u8 = 1 << 0;

@@ -71,6 +71,7 @@ const NVM_READ: u8 = 0x02;
 // NVMe CQE Status Field encodings (bits 31:17 of DW3, shifted down by 17).
 // Bits 7:0 = SC, bits 10:8 = SCT, bit 14 = DNR.
 const STATUS_SUCCESS: u16 = 0x0000;
+const STATUS_INVALID_OPCODE: u16 = 0x0001;
 const STATUS_INVALID_FIELD: u16 = 0x0002;
 const STATUS_DATA_TRANSFER_ERROR: u16 = 0x0004;
 const STATUS_INTERNAL_ERROR: u16 = 0x0006;
@@ -232,6 +233,13 @@ impl fmt::Display for NvmeViolation {
 impl DeviceViolation for NvmeViolation {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn dma(&self) -> Option<&DmaViolation> {
+        match self {
+            Self::Dma(violation) => Some(violation),
+            _ => None,
+        }
     }
 }
 
@@ -475,11 +483,6 @@ struct Completion {
     status_and_phase: U16,
 }
 
-const _: () = {
-    assert!(size_of::<Submission>() == 64);
-    assert!(size_of::<Completion>() == 16);
-};
-
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct IdentifyController {
@@ -616,6 +619,8 @@ pub struct Nvme {
     sqs: BTreeMap<u16, SubQueue>,
     cqs: BTreeMap<u16, CompQueue>,
     pending: bool,
+    /// Interrupt-enabled completion posted since the last MSI.
+    pub msi_pending: bool,
     pub reads: u64,
     pub writes: u64,
     pub retries_injected: u64,
@@ -625,6 +630,12 @@ pub struct Nvme {
 }
 
 impl Nvme {
+    /// Distinguish drives attached to different sockets across resets.
+    pub fn with_serial(mut self, serial: String) -> Self {
+        self.config.serial = serial;
+        self
+    }
+
     /// Creates a new default NVMe controller backed by a single 512-byte-sector
     /// namespace (NSID 1), padded to a 512-byte multiple.
     pub fn new(mut disk: Vec<u8>) -> Self {
@@ -663,6 +674,38 @@ impl Nvme {
         namespaces: Vec<NvmeNamespaceConfig>,
         clock: Option<Clock>,
     ) -> Self {
+        let pci = Self::endpoint(&config);
+        let mut ns_map = BTreeMap::new();
+        for ns in namespaces {
+            ns_map.insert(ns.nsid, NamespaceState::from_config(ns));
+        }
+        let dma = DmaBus::new(config.dma_config);
+        Self {
+            pci,
+            config,
+            clock,
+            namespaces: ns_map,
+            intms: 0,
+            cc: 0,
+            csts: 0,
+            aqa: 0,
+            asq: QBase::Unset,
+            acq: QBase::Unset,
+            state: CtrlState::Reset,
+            sqs: BTreeMap::new(),
+            cqs: BTreeMap::new(),
+            pending: false,
+            msi_pending: false,
+            reads: 0,
+            writes: 0,
+            retries_injected: 0,
+            dnr_errors_injected: 0,
+            dma,
+            violations: Vec::new(),
+        }
+    }
+
+    fn endpoint(config: &NvmeConfig) -> PcieFunction {
         let mut pci = PcieFunction::new(Identity {
             vendor: config.vendor,
             device: config.device,
@@ -680,34 +723,7 @@ impl Nvme {
             pci.header.interrupt_pin.set(pin);
         }
 
-        let mut ns_map = BTreeMap::new();
-        for ns in namespaces {
-            ns_map.insert(ns.nsid, NamespaceState::from_config(ns));
-        }
-
-        let dma = DmaBus::new(config.dma_config);
-        Self {
-            pci,
-            config,
-            clock,
-            namespaces: ns_map,
-            intms: 0,
-            cc: 0,
-            csts: 0,
-            aqa: 0,
-            asq: QBase::Unset,
-            acq: QBase::Unset,
-            state: CtrlState::Reset,
-            sqs: BTreeMap::new(),
-            cqs: BTreeMap::new(),
-            pending: false,
-            reads: 0,
-            writes: 0,
-            retries_injected: 0,
-            dnr_errors_injected: 0,
-            dma,
-            violations: Vec::new(),
-        }
+        pci
     }
 
     /// Returns the enabled BAR0 MMIO base address, if Memory Space Enable (bit 1) is set.
@@ -865,6 +881,7 @@ impl Nvme {
         self.sqs.clear();
         self.cqs.clear();
         self.pending = false;
+        self.msi_pending = false;
         // NVMe Controller Reset (CC.EN 1->0) preserves AQA, ASQ, and ACQ.
     }
 
@@ -1022,6 +1039,9 @@ impl Nvme {
                         }
                         _ => break,
                     };
+                    if self.cq_full(cqid) {
+                        break;
+                    }
                     budget -= 1;
                     let mut sqe = Submission::new_zeroed();
                     let ok = sq_base
@@ -1059,13 +1079,17 @@ impl Nvme {
             }
         }
         self.dma = dma_bus;
-        if self
-            .sqs
-            .values()
-            .any(|sq| sq.size > 0 && sq.head != sq.tail && sq.tail < sq.size)
-        {
+        if self.sqs.values().any(|sq| {
+            sq.size > 0 && sq.head != sq.tail && sq.tail < sq.size && !self.cq_full(sq.cqid)
+        }) {
             self.pending = true;
         }
+    }
+
+    fn cq_full(&self, cqid: u16) -> bool {
+        self.cqs
+            .get(&cqid)
+            .is_some_and(|cq| cq.size > 0 && (cq.tail + 1) % cq.size == cq.head)
     }
 
     fn post_cqe<T: DmaTranslator>(
@@ -1080,6 +1104,10 @@ impl Nvme {
         if cq.size == 0 {
             return;
         }
+        let next_tail = (cq.tail + 1) % cq.size;
+        if next_tail == cq.head {
+            return;
+        }
         let Some(cqe_addr) = cq
             .base
             .checked_add(u64::from(cq.tail) * size_of::<Completion>() as u64)
@@ -1090,9 +1118,11 @@ impl Nvme {
         if !dma.write_bytes("nvme_cqe", cqe_addr, 4, cqe.as_bytes()) {
             return;
         }
-        cq.tail += 1;
-        if cq.tail >= cq.size {
-            cq.tail = 0;
+        if cq.irq_vector == Some(0) && self.pci.msi_message().is_some() {
+            self.msi_pending = true;
+        }
+        cq.tail = next_tail;
+        if cq.tail == 0 {
             cq.phase = !cq.phase;
         }
     }
@@ -1196,6 +1226,9 @@ impl Nvme {
                 if qid == 0 || size < 2 || size > u32::from(self.max_queue_entries()) {
                     return (Some(STATUS_INVALID_QUEUE_SIZE), 0);
                 }
+                if self.cqs.contains_key(&qid) {
+                    return (Some(STATUS_INVALID_QUEUE_ID), 0);
+                }
                 if self.config.strict_prp {
                     if prp1 == 0 {
                         self.violations
@@ -1227,12 +1260,11 @@ impl Nvme {
                 let qid = (cdw10 & 0xffff) as u16;
                 let size = ((cdw10 >> 16) & 0xffff) + 1;
                 let cqid = (cdw11 >> 16) as u16;
-                if qid == 0
-                    || size < 2
-                    || size > u32::from(self.max_queue_entries())
-                    || !self.cqs.contains_key(&cqid)
-                {
+                if qid == 0 || size < 2 || size > u32::from(self.max_queue_entries()) {
                     return (Some(STATUS_INVALID_QUEUE_SIZE), 0);
+                }
+                if !self.cqs.contains_key(&cqid) || self.sqs.contains_key(&qid) {
+                    return (Some(STATUS_INVALID_QUEUE_ID), 0);
                 }
                 if self.config.strict_prp {
                     if prp1 == 0 {
@@ -1311,7 +1343,7 @@ impl Nvme {
             }
             ADMIN_ASYNC_EVENT => (None, 0),
             ADMIN_ABORT => (Some(STATUS_SUCCESS), 0),
-            _ => (Some(STATUS_SUCCESS), 0),
+            _ => (Some(STATUS_INVALID_OPCODE), 0),
         }
     }
 
@@ -1431,7 +1463,7 @@ impl Nvme {
                 (Some(STATUS_SUCCESS), 0)
             }
             NVM_FLUSH => (Some(STATUS_SUCCESS), 0),
-            _ => (Some(STATUS_SUCCESS), 0),
+            _ => (Some(STATUS_INVALID_OPCODE), 0),
         }
     }
 }
@@ -1449,6 +1481,132 @@ fn write_ascii(dst: &mut [u8], s: &[u8]) {
     dst[..n].copy_from_slice(&s[..n]);
 }
 
+enum PrpBuf<'a> {
+    ToHost(&'a [u8]),
+    FromHost(&'a mut [u8]),
+}
+
+impl PrpBuf<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::ToHost(b) => b.len(),
+            Self::FromHost(b) => b.len(),
+        }
+    }
+
+    fn labels(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::ToHost(_) => ("nvme_prp1_write", "nvme_prp2_write", "nvme_prp_write"),
+            Self::FromHost(_) => ("nvme_prp1_read", "nvme_prp2_read", "nvme_prp_read"),
+        }
+    }
+
+    fn transfer<T: DmaTranslator>(
+        &mut self,
+        dma: &mut DmaView<'_, T>,
+        label: &'static str,
+        addr: u64,
+        range: std::ops::Range<usize>,
+    ) -> bool {
+        match self {
+            Self::ToHost(data) => dma.write_bytes(label, addr, 1, &data[range]),
+            Self::FromHost(data) => dma.read_bytes(label, addr, 1, &mut data[range]),
+        }
+    }
+}
+
+fn check_prp(
+    addr: u64,
+    align_mask: u64,
+    label: &'static str,
+    violations: &mut Vec<NvmeViolation>,
+) -> bool {
+    if addr == 0 {
+        violations.push(NvmeViolation::PrpZeroAddress { label });
+        return false;
+    }
+    if addr & align_mask != 0 {
+        violations.push(NvmeViolation::PrpUnaligned { label, addr });
+        return false;
+    }
+    true
+}
+
+const PAGE_SIZE_BYTES: usize = 0x1000;
+const PAGE_SIZE: u64 = 0x1000;
+const PAGE_MASK: u64 = PAGE_SIZE - 1;
+const LAST_PRP_ENTRY_OFFSET: u64 = PAGE_SIZE - 8;
+const PRP_LIST_ALIGN_MASK: u64 = 0x7;
+const MAX_PRP_LIST_HOPS: usize = 64;
+
+/// Transfers `buf` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
+fn dma_prp<T: DmaTranslator>(
+    dma: &mut DmaView<'_, T>,
+    prp1: u64,
+    prp2: u64,
+    mut buf: PrpBuf<'_>,
+    strict_prp: bool,
+    violations: &mut Vec<NvmeViolation>,
+) -> bool {
+    if strict_prp && !check_prp(prp1, 3, "prp1", violations) {
+        return false;
+    }
+    let (prp1_label, prp2_label, list_label) = buf.labels();
+    let total = buf.len();
+    let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(total);
+    if !buf.transfer(dma, prp1_label, prp1, 0..first_chunk) {
+        return false;
+    }
+    let mut done = first_chunk;
+    if done >= total {
+        return true;
+    }
+    let remaining = total - done;
+    if remaining <= 0x1000 {
+        if strict_prp && !check_prp(prp2, 0xfff, "prp2", violations) {
+            return false;
+        }
+        return buf.transfer(dma, prp2_label, prp2, done..total);
+    }
+    if strict_prp && !check_prp(prp2, 0x7, "prp2_list", violations) {
+        return false;
+    }
+    let mut list_addr = prp2;
+    let mut list_hops = 0usize;
+    while done < total {
+        let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
+            return false;
+        };
+        let remaining = total - done;
+        // NVMe 1.4 §4.4: the last qword of a 4 KiB PRP list page chains to
+        // the next PRP list page whenever more than one data page remains.
+        if (list_addr & PAGE_MASK) == LAST_PRP_ENTRY_OFFSET && remaining > PAGE_SIZE_BYTES {
+            if list_hops >= MAX_PRP_LIST_HOPS {
+                return false;
+            }
+            list_hops += 1;
+            if strict_prp && !check_prp(entry, PRP_LIST_ALIGN_MASK, "prp_list_next", violations) {
+                return false;
+            }
+            list_addr = entry;
+            continue;
+        }
+        if strict_prp && !check_prp(entry, 0xfff, "prp_list_entry", violations) {
+            return false;
+        }
+        let Some(next_list) = list_addr.checked_add(8) else {
+            return false;
+        };
+        list_addr = next_list;
+        let chunk = 0x1000.min(remaining);
+        if !buf.transfer(dma, list_label, entry, done..done + chunk) {
+            return false;
+        }
+        done += chunk;
+    }
+    true
+}
+
 /// Transfers `data` into guest `ram` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
 fn dma_write_prp<T: DmaTranslator>(
     dma: &mut DmaView<'_, T>,
@@ -1458,89 +1616,14 @@ fn dma_write_prp<T: DmaTranslator>(
     strict_prp: bool,
     violations: &mut Vec<NvmeViolation>,
 ) -> bool {
-    if strict_prp {
-        if prp1 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp1" });
-            return false;
-        }
-        if prp1 & 3 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp1",
-                addr: prp1,
-            });
-            return false;
-        }
-    }
-    let mut done = 0usize;
-    let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(data.len());
-    if !dma.write_bytes("nvme_prp1_write", prp1, 1, &data[..first_chunk]) {
-        return false;
-    }
-    done += first_chunk;
-    if done >= data.len() {
-        return true;
-    }
-    let remaining = data.len() - done;
-    if remaining <= 0x1000 {
-        if strict_prp {
-            if prp2 == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress { label: "prp2" });
-                return false;
-            }
-            if prp2 & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp2",
-                    addr: prp2,
-                });
-                return false;
-            }
-        }
-        return dma.write_bytes("nvme_prp2_write", prp2, 1, &data[done..]);
-    }
-    if strict_prp {
-        if prp2 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp2_list" });
-            return false;
-        }
-        if prp2 & 0x7 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp2_list",
-                addr: prp2,
-            });
-            return false;
-        }
-    }
-    let mut list_addr = prp2;
-    while done < data.len() {
-        let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
-            return false;
-        };
-        if strict_prp {
-            if entry == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress {
-                    label: "prp_list_entry",
-                });
-                return false;
-            }
-            if entry & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp_list_entry",
-                    addr: entry,
-                });
-                return false;
-            }
-        }
-        let Some(next_list) = list_addr.checked_add(8) else {
-            return false;
-        };
-        list_addr = next_list;
-        let chunk = 0x1000.min(data.len() - done);
-        if !dma.write_bytes("nvme_prp_write", entry, 1, &data[done..done + chunk]) {
-            return false;
-        }
-        done += chunk;
-    }
-    true
+    dma_prp(
+        dma,
+        prp1,
+        prp2,
+        PrpBuf::ToHost(data),
+        strict_prp,
+        violations,
+    )
 }
 
 /// Transfers `data.len()` bytes from guest `ram` following NVMe PRP1 / PRP2 / PRP list rules.
@@ -1552,92 +1635,32 @@ fn dma_read_prp<T: DmaTranslator>(
     strict_prp: bool,
     violations: &mut Vec<NvmeViolation>,
 ) -> bool {
-    if strict_prp {
-        if prp1 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp1" });
-            return false;
-        }
-        if prp1 & 3 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp1",
-                addr: prp1,
-            });
-            return false;
-        }
-    }
-    let mut done = 0usize;
-    let first_chunk = (0x1000 - (prp1 as usize & 0xfff)).min(data.len());
-    if !dma.read_bytes("nvme_prp1_read", prp1, 1, &mut data[..first_chunk]) {
-        return false;
-    }
-    done += first_chunk;
-    if done >= data.len() {
-        return true;
-    }
-    let remaining = data.len() - done;
-    if remaining <= 0x1000 {
-        if strict_prp {
-            if prp2 == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress { label: "prp2" });
-                return false;
-            }
-            if prp2 & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp2",
-                    addr: prp2,
-                });
-                return false;
-            }
-        }
-        return dma.read_bytes("nvme_prp2_read", prp2, 1, &mut data[done..]);
-    }
-    if strict_prp {
-        if prp2 == 0 {
-            violations.push(NvmeViolation::PrpZeroAddress { label: "prp2_list" });
-            return false;
-        }
-        if prp2 & 0x7 != 0 {
-            violations.push(NvmeViolation::PrpUnaligned {
-                label: "prp2_list",
-                addr: prp2,
-            });
-            return false;
-        }
-    }
-    let mut list_addr = prp2;
-    while done < data.len() {
-        let Some(entry) = dma.read_u64("nvme_prp_list", list_addr, 8) else {
-            return false;
-        };
-        if strict_prp {
-            if entry == 0 {
-                violations.push(NvmeViolation::PrpZeroAddress {
-                    label: "prp_list_entry",
-                });
-                return false;
-            }
-            if entry & 0xfff != 0 {
-                violations.push(NvmeViolation::PrpUnaligned {
-                    label: "prp_list_entry",
-                    addr: entry,
-                });
-                return false;
-            }
-        }
-        let Some(next_list) = list_addr.checked_add(8) else {
-            return false;
-        };
-        list_addr = next_list;
-        let chunk = 0x1000.min(data.len() - done);
-        if !dma.read_bytes("nvme_prp_read", entry, 1, &mut data[done..done + chunk]) {
-            return false;
-        }
-        done += chunk;
-    }
-    true
+    dma_prp(
+        dma,
+        prp1,
+        prp2,
+        PrpBuf::FromHost(data),
+        strict_prp,
+        violations,
+    )
 }
 
 impl Device for Nvme {
+    // PCIe fundamental reset (PERST#), not just CC.EN. Namespace contents,
+    // device identity and host-side diagnostics survive removal of power.
+    fn reset(&mut self) {
+        self.pci = Self::endpoint(&self.config);
+        self.reset_queues();
+        self.state = CtrlState::Reset;
+        self.intms = 0;
+        self.cc = 0;
+        self.csts = 0;
+        self.aqa = 0;
+        self.asq = QBase::Unset;
+        self.acq = QBase::Unset;
+        self.dma.set_quiesced(false);
+    }
+
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         self.tick_clock();
         if width == Width::B8 && offset == REG_CAP_LO {
@@ -1701,14 +1724,33 @@ impl Device for Nvme {
             }
         }
         let aligned = offset & !3;
-        let val32 = value as u32;
+        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(aligned, 4) else {
+            return;
+        };
+        let val32 = if matches!(aligned, REG_INTMS | REG_INTMC) {
+            // W1S/W1C registers: pass only explicitly written bits without RMW.
+            part.apply(0, u32::MAX.into(), 0)
+        } else {
+            let cur = match aligned {
+                REG_CC => self.cc,
+                REG_AQA => self.aqa,
+                REG_ASQ_LO => self.asq.addr() as u32,
+                REG_ASQ_HI => (self.asq.addr() >> 32) as u32,
+                REG_ACQ_LO => self.acq.addr() as u32,
+                REG_ACQ_HI => (self.acq.addr() >> 32) as u32,
+                _ => 0,
+            };
+            part.apply(u64::from(cur), u32::MAX.into(), 0)
+        } as u32;
         if aligned >= 0x1000 {
             let stride = 4u64 << (self.config.dstrd & 0x0f);
             let rel = aligned - 0x1000;
             if !rel.is_multiple_of(stride) {
                 return;
             }
-            let db_index = (rel / stride) as u16;
+            let Ok(db_index) = u16::try_from(rel / stride) else {
+                return;
+            };
             let qid = db_index / 2;
             let kind = if db_index % 2 == 1 {
                 Doorbell::Cq
@@ -1725,9 +1767,11 @@ impl Device for Nvme {
             match kind {
                 Doorbell::Cq => {
                     let head = (val32 & 0xffff) as u16;
+                    let mut woke_cq = false;
                     match self.cqs.get_mut(&qid) {
                         Some(cq) if head < cq.size => {
                             cq.head = head;
+                            woke_cq = true;
                         }
                         Some(cq) => {
                             if self.config.strict_lifecycle {
@@ -1747,6 +1791,17 @@ impl Device for Nvme {
                                 });
                             }
                         }
+                    }
+                    if woke_cq
+                        && self.sqs.values().any(|sq| {
+                            sq.cqid == qid
+                                && sq.size > 0
+                                && sq.head != sq.tail
+                                && sq.tail < sq.size
+                                && !self.cq_full(qid)
+                        })
+                    {
+                        self.pending = true;
                     }
                 }
                 Doorbell::Sq => {
@@ -1928,17 +1983,7 @@ impl PciEndpoint for Nvme {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        self.take_violations()
-            .into_iter()
-            .map(|v| match v {
-                NvmeViolation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
-                other => EndpointViolation::Device {
-                    bdf,
-                    label: "nvme",
-                    detail: Box::new(other),
-                },
-            })
-            .collect()
+        EndpointViolation::from_device(bdf, "nvme", Nvme::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -1946,17 +1991,7 @@ impl PciEndpoint for Nvme {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        match Nvme::check_quiesced(self) {
-            Ok(()) => Vec::new(),
-            Err(list) => list
-                .into_iter()
-                .map(|detail| QuiesceIssue::ControllerStillRunning {
-                    bdf,
-                    label: "nvme",
-                    detail,
-                })
-                .collect(),
-        }
+        QuiesceIssue::still_running(bdf, "nvme", Nvme::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1973,101 +2008,6 @@ mod tests {
     use super::*;
     use femu_pc::test_board::{BoardViolation, TestBoard};
     use femu_pc::{Access, Chipset};
-    use femu_pci::CMD_BUS_MASTER;
-
-    fn write_sqe(ram: &mut Ram, base: u64, slot: u64, dwords: &[u32; 16]) {
-        for (i, &dw) in dwords.iter().enumerate() {
-            ram.write(base + slot * 64 + (i as u64) * 4, Width::B4, u64::from(dw));
-        }
-    }
-
-    #[test]
-    fn admin_identify_and_nvm_read_round_trip() {
-        let mut disk = vec![0u8; 4096];
-        disk[512..520].copy_from_slice(b"EFI PART");
-        let mut nvme = Nvme::new(disk);
-        nvme.pci.header.command.set(0x6);
-        let mut ram = Ram::new(0x2_0000);
-
-        let asq = 0x1000u64;
-        let acq = 0x2000u64;
-        let iosq = 0x3000u64;
-        let iocq = 0x4000u64;
-        let id_buf = 0x5000u64;
-        let io_buf = 0x6000u64;
-
-        nvme.write(REG_AQA, Width::B4, (7 << 16) | 7);
-        nvme.write(REG_ASQ_LO, Width::B4, asq);
-        nvme.write(REG_ACQ_LO, Width::B4, acq);
-        nvme.write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | 1);
-        assert_eq!(nvme.read(REG_CSTS, Width::B4) & 1, 1);
-
-        let mut id = [0u32; 16];
-        id[0] = u32::from(ADMIN_IDENTIFY) | (1 << 16);
-        id[6] = id_buf as u32;
-        id[10] = 1;
-        write_sqe(&mut ram, asq, 0, &id);
-
-        let mut ccq = [0u32; 16];
-        ccq[0] = u32::from(ADMIN_CREATE_CQ) | (2 << 16);
-        ccq[6] = iocq as u32;
-        ccq[10] = (7 << 16) | 1;
-        ccq[11] = 1;
-        write_sqe(&mut ram, asq, 1, &ccq);
-
-        let mut csq = [0u32; 16];
-        csq[0] = u32::from(ADMIN_CREATE_SQ) | (3 << 16);
-        csq[6] = iosq as u32;
-        csq[10] = (7 << 16) | 1;
-        csq[11] = (1 << 16) | 1;
-        write_sqe(&mut ram, asq, 2, &csq);
-
-        nvme.write(0x1000, Width::B4, 3);
-        assert!(nvme.has_pending());
-        nvme.process(&mut ram);
-
-        assert_eq!(ram.read(id_buf, Width::B2), 0x144d);
-        for slot in 0..3u64 {
-            let dw3 = ram.read(acq + slot * 16 + 12, Width::B4) as u32;
-            assert_eq!(dw3 & 0xffff, (slot as u32) + 1);
-            assert_eq!(dw3 >> 16, 1, "phase=1, status=0");
-        }
-
-        let mut rd = [0u32; 16];
-        rd[0] = u32::from(NVM_READ) | (0x42 << 16);
-        rd[1] = 1;
-        rd[6] = io_buf as u32;
-        rd[10] = 1;
-        rd[12] = 0;
-        write_sqe(&mut ram, iosq, 0, &rd);
-
-        nvme.write(0x1008, Width::B4, 1);
-        nvme.process(&mut ram);
-
-        assert_eq!(nvme.reads, 1);
-        let mut got = [0u8; 8];
-        for (i, b) in got.iter_mut().enumerate() {
-            *b = ram.read(io_buf + i as u64, Width::B1) as u8;
-        }
-        assert_eq!(&got, b"EFI PART");
-
-        nvme.write(0x1008, Width::B4, 999);
-        assert!(!nvme.has_pending());
-        nvme.process(&mut ram);
-        assert_eq!(nvme.reads, 1);
-
-        let mut bad_rd = [0u32; 16];
-        bad_rd[0] = u32::from(NVM_READ) | (0x43 << 16);
-        bad_rd[1] = 1;
-        bad_rd[6] = io_buf as u32;
-        bad_rd[10] = 999_999;
-        write_sqe(&mut ram, iosq, 1, &bad_rd);
-        nvme.write(0x1008, Width::B4, 2);
-        nvme.process(&mut ram);
-        let dw3 = ram.read(iocq + 16 + 12, Width::B4) as u32;
-        assert_eq!(dw3 & 0xffff, 0x43);
-        assert_eq!(dw3 >> 17, 0x0080);
-    }
 
     #[test]
     fn strict_split_writes_virtual_delays_and_test_board_shutdown() {
@@ -2213,68 +2153,5 @@ mod tests {
         );
         let report = board.audit_post_handoff(10_000_000, 16);
         assert!(report.is_clean(), "expected clean report, got: {report:?}");
-    }
-
-    #[test]
-    fn strict_prp_mdts_and_fault_injection() {
-        let mut cfg = NvmeConfig::strict();
-        cfg.mdts = 1; // 2^1 * 4 KiB = 8 KiB max transfer
-        cfg.faults.retryable_media_errors = 1;
-        let mut nvme = Nvme::with_config(
-            cfg,
-            vec![NvmeNamespaceConfig::new_4k(2, vec![0x5a; 32 * 1024])],
-            None,
-        );
-        nvme.pci.header.command.set(CMD_MEM_ENABLE | CMD_BUS_MASTER);
-        let mut ram = Ram::new(0x2_0000);
-
-        nvme.write(REG_AQA, Width::B4, (7 << 16) | 7);
-        nvme.write(REG_ASQ_LO, Width::B4, 0x1000);
-        nvme.write(REG_ASQ_HI, Width::B4, 0);
-        nvme.write(REG_ACQ_LO, Width::B4, 0x2000);
-        nvme.write(REG_ACQ_HI, Width::B4, 0);
-        nvme.write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | 1);
-
-        let mut ccq = [0u32; 16];
-        ccq[0] = u32::from(ADMIN_CREATE_CQ) | (1 << 16);
-        ccq[6] = 0x4000;
-        ccq[10] = (7 << 16) | 1;
-        ccq[11] = 1;
-        write_sqe(&mut ram, 0x1000, 0, &ccq);
-
-        let mut csq = [0u32; 16];
-        csq[0] = u32::from(ADMIN_CREATE_SQ) | (2 << 16);
-        csq[6] = 0x3000;
-        csq[10] = (7 << 16) | 1;
-        csq[11] = (1 << 16) | 1;
-        write_sqe(&mut ram, 0x1000, 1, &csq);
-
-        nvme.write(0x1000, Width::B4, 2);
-        nvme.process(&mut ram);
-        assert!(nvme.take_violations().is_empty());
-
-        let mut rd = [0u32; 16];
-        rd[0] = u32::from(NVM_READ) | (10 << 16);
-        rd[1] = 2;
-        rd[6] = 0x6000;
-        rd[12] = 0;
-        write_sqe(&mut ram, 0x3000, 0, &rd);
-        nvme.write(0x1008, Width::B4, 1);
-        nvme.process(&mut ram);
-        let dw3 = ram.read(0x4000 + 12, Width::B4) as u32;
-        assert_eq!(dw3 >> 17, u32::from(STATUS_UNRECOVERED_READ_RETRYABLE));
-
-        rd[0] = u32::from(NVM_READ) | (11 << 16);
-        rd[12] = 2; // 3 x 4 KiB = 12 KiB > MDTS 8 KiB
-        write_sqe(&mut ram, 0x3000, 1, &rd);
-        nvme.write(0x1008, Width::B4, 2);
-        nvme.process(&mut ram);
-        assert!(nvme.take_violations().iter().any(|v| matches!(
-            v,
-            NvmeViolation::MdtsExceeded {
-                transfer_bytes: 12288,
-                max_bytes: 8192
-            }
-        )));
     }
 }

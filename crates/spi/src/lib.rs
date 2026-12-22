@@ -18,8 +18,8 @@ pub use intel::{
     IntelSpiController, IntelSpiPersonality, IntelSpiStats, ProtectedRange,
 };
 pub use layout::{
-    AmdPspAbLayout, FmapAreaSpec, IFD_SIGNATURE, build_amd_ish, fletcher32, write_amd_psp_ab,
-    write_fmap, write_intel_ifd,
+    AmdPspAbLayout, DescriptorMap, FmapAreaSpec, IFD_SIGNATURE, build_amd_ish, fletcher32,
+    write_amd_psp_ab, write_fmap, write_intel_ifd,
 };
 pub use violation::SpiViolation;
 
@@ -185,11 +185,10 @@ mod tests {
         spi.write(0x47, Width::B1, 0x80);
         clock.advance(500);
         spi.tick();
-        assert!(
-            spi.take_violations()
-                .iter()
-                .any(|v| matches!(v, SpiViolation::SlotBoundsViolation { .. }))
-        );
+        assert!(spi.take_violations().iter().any(|v| matches!(
+            v,
+            SpiViolation::SlotBoundsViolation { range, .. } if range == "COREBOOT_A"
+        )));
     }
 
     #[test]

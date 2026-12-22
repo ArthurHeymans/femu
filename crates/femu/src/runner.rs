@@ -1,10 +1,10 @@
 //! Execution policy is independent of board construction and diagnostics.
-use crate::cli::Options;
+use crate::{cli::Options, drives::Drive};
 use femu_bus::Clock;
 use femu_core::{Audit, Runnable, StopReason, Trace};
 use femu_pc::{Chipset, CpuModel, Machine};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     error::Error,
     io::{self, Write},
@@ -24,52 +24,140 @@ pub(super) fn read_cmos_file(path: &Path) -> Result<[u8; 256], Box<dyn Error>> {
     })
 }
 
+pub(super) struct SerialStep {
+    pub after: Vec<u8>,
+    pub send: Vec<u8>,
+}
+
 pub(super) struct Console {
     expected: Option<String>,
     seen: Rc<Cell<bool>>,
+    steps: Vec<SerialStep>,
+    input: Rc<RefCell<VecDeque<u8>>>,
 }
 impl Console {
-    pub fn new(expected: Option<String>) -> Result<Self, String> {
+    pub fn new(expected: Option<String>, steps: Vec<SerialStep>) -> Result<Self, String> {
         if expected.as_deref() == Some("") {
             return Err("--expect-serial needs nonempty text".into());
+        }
+        if steps.iter().any(|s| s.after.is_empty()) {
+            return Err("--serial-send needs nonempty trigger text".into());
         }
         Ok(Self {
             expected,
             seen: Rc::default(),
+            steps,
+            input: Rc::default(),
         })
     }
     pub fn writer(&self) -> Box<dyn Write> {
-        match &self.expected {
-            None => Box::new(io::stderr()),
-            Some(text) => Box::new(Matcher {
-                needle: text.as_bytes().to_vec(),
-                seen: self.seen.clone(),
-                tail: VecDeque::new(),
-            }),
+        enum Action {
+            Send(Vec<u8>),
+            Expect,
         }
+        let mut actions: Vec<(Action, Vec<u8>)> = self
+            .steps
+            .iter()
+            .map(|s| (Action::Send(s.send.clone()), s.after.clone()))
+            .collect();
+        if let Some(text) = &self.expected {
+            actions.push((Action::Expect, text.as_bytes().to_vec()));
+        }
+        if actions.is_empty() {
+            return Box::new(io::stderr());
+        }
+        let seen = self.seen.clone();
+        let input = self.input.clone();
+        let ready = self.input.clone();
+        on_serial_bytes(
+            Box::new(io::stderr()),
+            actions,
+            move || ready.borrow().is_empty(),
+            move |action| match action {
+                Action::Send(bytes) => input.borrow_mut().extend(bytes),
+                Action::Expect => seen.set(true),
+            },
+        )
+    }
+    /// Whether `--serial-send` steps were given.
+    pub fn scripted(&self) -> bool {
+        !self.steps.is_empty()
+    }
+    /// The next byte of console input that is due, if any.
+    pub fn next_input(&self) -> Option<u8> {
+        self.input.borrow_mut().pop_front()
     }
 }
-struct Matcher {
-    needle: Vec<u8>,
-    seen: Rc<Cell<bool>>,
+
+/// Match markers in script order. A later action cannot consume earlier
+/// output, even when two actions wait for the same text.
+pub(super) fn on_serial<T: 'static>(
+    inner: Box<dyn Write>,
+    actions: impl IntoIterator<Item = (T, String)>,
+    apply: impl FnMut(T) + 'static,
+) -> Box<dyn Write> {
+    on_serial_bytes(
+        inner,
+        actions
+            .into_iter()
+            .map(|(action, needle)| (action, needle.into_bytes())),
+        || true,
+        apply,
+    )
+}
+
+/// Like [`on_serial`], with raw byte needles and a `ready` gate that pauses
+/// matching while queued input from a previous action is still draining.
+pub(super) fn on_serial_bytes<T: 'static>(
+    inner: Box<dyn Write>,
+    actions: impl IntoIterator<Item = (T, Vec<u8>)>,
+    ready: impl Fn() -> bool + 'static,
+    apply: impl FnMut(T) + 'static,
+) -> Box<dyn Write> {
+    let pending: VecDeque<_> = actions.into_iter().collect();
+    if pending.is_empty() {
+        return inner;
+    }
+    Box::new(Matcher {
+        inner,
+        pending,
+        ready,
+        apply,
+        tail: VecDeque::new(),
+    })
+}
+
+struct Matcher<T, R, F> {
+    inner: Box<dyn Write>,
+    pending: VecDeque<(T, Vec<u8>)>,
+    ready: R,
+    apply: F,
     tail: VecDeque<u8>,
 }
-impl Write for Matcher {
+impl<T, R: Fn() -> bool, F: FnMut(T)> Write for Matcher<T, R, F> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = io::stderr().write(buf)?;
+        let n = self.inner.write(buf)?;
         for &byte in &buf[..n] {
-            if self.tail.len() == self.needle.len() {
+            if !(self.ready)() {
+                continue;
+            }
+            let Some((_, needle)) = self.pending.front() else {
+                break;
+            };
+            self.tail.push_back(byte);
+            while self.tail.len() > needle.len() {
                 self.tail.pop_front();
             }
-            self.tail.push_back(byte);
-            if self.tail == self.needle {
-                self.seen.set(true);
+            if self.tail == *needle {
+                let (action, _) = self.pending.pop_front().unwrap();
+                self.tail.clear();
+                (self.apply)(action);
             }
         }
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
+        self.inner.flush()
     }
 }
 
@@ -168,14 +256,47 @@ pub(super) fn execute<M: Runnable>(
     Ok(stop)
 }
 
+pub(super) trait Storage {
+    fn attach(&mut self, drive: &Drive, data: Vec<u8>) -> Result<(), String>;
+    fn image(&self, drive: &Drive) -> Option<Vec<u8>>;
+}
+
+impl Storage for femu_amd::phoenix::Phoenix {
+    fn attach(&mut self, drive: &Drive, data: Vec<u8>) -> Result<(), String> {
+        self.populate_m2(drive.name, data, drive.fault)
+    }
+    fn image(&self, drive: &Drive) -> Option<Vec<u8>> {
+        self.drives()
+            .find(|(name, _)| *name == drive.name)
+            .map(|(_, disk)| disk.disk_bytes())
+    }
+}
+
+macro_rules! single_disk {
+    ($($ty:ty),+) => {$(
+        impl Storage for $ty {
+            fn attach(&mut self, _: &Drive, data: Vec<u8>) -> Result<(), String> {
+                self.attach_nvme(data);
+                Ok(())
+            }
+            fn image(&self, _: &Drive) -> Option<Vec<u8>> { self.nvme_disk_bytes() }
+        }
+    )+};
+}
+single_disk!(
+    femu_amd::zeppelin::Zeppelin,
+    femu_amd::sp3::Sp3,
+    femu_amd::venice::Venice,
+    femu_amd::am4::Am4
+);
+
 /// These boards restart via the PSP boot path. Only flash, battery-backed CMOS
 /// and NVMe survive. CPU-only resets remain inside Machine.
-pub(super) trait Reboot: Chipset {
+pub(super) trait Reboot: Chipset + Storage {
     fn pending(&self) -> bool;
     fn reset_base(&self) -> u64;
-    fn restore(&mut self, cmos: Option<&[u8; 256]>, disk: Option<Vec<u8>>);
+    fn restore_cmos(&mut self, cmos: &[u8; 256]);
     fn cmos_image(&self) -> [u8; 256];
-    fn disk_image(&self) -> Option<Vec<u8>>;
     fn flash_image(&self) -> Vec<u8>;
     fn inject_usb_key(&mut self, _usage: u8) {}
 }
@@ -188,19 +309,11 @@ macro_rules! reboot {
             fn reset_base(&self) -> u64 {
                 self.boot.reset_cs_base
             }
-            fn restore(&mut self, cmos: Option<&[u8; 256]>, disk: Option<Vec<u8>>) {
-                if let Some(data) = cmos {
-                    self.cmos.load(data);
-                }
-                if let Some(data) = disk {
-                    self.attach_nvme(data);
-                }
+            fn restore_cmos(&mut self, cmos: &[u8; 256]) {
+                self.cmos.load(cmos);
             }
             fn cmos_image(&self) -> [u8; 256] {
                 *self.cmos.dump()
-            }
-            fn disk_image(&self) -> Option<Vec<u8>> {
-                self.nvme_disk_bytes()
             }
             fn flash_image(&self) -> Vec<u8> {
                 self.flash_bytes()
@@ -229,10 +342,12 @@ pub(super) fn rebooting<C: Reboot>(
     mut create: impl FnMut(Vec<u8>, Clock) -> Result<(C, CpuModel), Box<dyn Error>>,
     mut report: impl FnMut(&mut Machine<C>),
 ) -> Result<(), Box<dyn Error>> {
-    let mut disk_data = match &options.disk {
-        Some(path) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
-        None => None,
-    };
+    let mut disks = Vec::new();
+    for drive in &options.drives {
+        let data =
+            std::fs::read(&drive.image).map_err(|e| format!("{}: {e}", drive.image.display()))?;
+        disks.push((drive, data));
+    }
     let mut current_cmos: Option<[u8; 256]> =
         options.cmos.as_deref().map(read_cmos_file).transpose()?;
     const MAX_RESETS: u32 = 4;
@@ -240,7 +355,12 @@ pub(super) fn rebooting<C: Reboot>(
     for boot in 0..=MAX_RESETS {
         let clock = Clock::new();
         let (mut chipset, cpu) = create(flash, clock.clone())?;
-        chipset.restore(current_cmos.as_ref(), disk_data.take());
+        if let Some(cmos) = &current_cmos {
+            chipset.restore_cmos(cmos);
+        }
+        for (drive, data) in disks.drain(..) {
+            chipset.attach(drive, data)?;
+        }
         let base = chipset.reset_base();
         let mut machine = Machine::new(chipset, cpu, clock, trace);
         machine.set_reset_cs_base(base);
@@ -262,7 +382,14 @@ pub(super) fn rebooting<C: Reboot>(
         current_cmos = Some(board.cmos_image());
         if matches!(outcome, Outcome::Reset) && boot < MAX_RESETS && remaining > 0 {
             flash = board.flash_image();
-            disk_data = board.disk_image();
+            for drive in &options.drives {
+                disks.push((
+                    drive,
+                    board
+                        .image(drive)
+                        .ok_or_else(|| format!("lost NVMe drive {} at reset", drive.name))?,
+                ));
+            }
             trace = machine.system.trace;
             eprintln!("[reset] 0xcf9 system reset (boot #{})", boot + 1);
             continue;
@@ -273,10 +400,13 @@ pub(super) fn rebooting<C: Reboot>(
         if let Some(path) = &options.save_cmos {
             std::fs::write(path, board.cmos_image())?;
         }
-        if let Some(path) = &options.save_disk
-            && let Some(bytes) = board.disk_image()
-        {
-            std::fs::write(path, bytes)?;
+        for drive in &options.drives {
+            if let Some(path) = &drive.save {
+                let bytes = board
+                    .image(drive)
+                    .ok_or_else(|| format!("lost NVMe drive {}", drive.name))?;
+                std::fs::write(path, bytes)?;
+            }
         }
         if matches!(outcome, Outcome::Reset) && remaining == 0 {
             return Err("instruction budget exhausted at reset".into());
@@ -284,4 +414,39 @@ pub(super) fn rebooting<C: Reboot>(
         return outcome.check(options, &machine.system.trace);
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_send_waits_for_drain_before_arming_next_trigger_or_expect() {
+        let console = Console::new(
+            Some("prompt#".into()),
+            vec![
+                SerialStep {
+                    after: b"login:".to_vec(),
+                    send: b"root\r".to_vec(),
+                },
+                SerialStep {
+                    after: b"prompt#".to_vec(),
+                    send: b"reboot\r".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+        let mut w = console.writer();
+        w.write_all(b"login:prompt#").unwrap();
+        let drained: Vec<u8> = std::iter::from_fn(|| console.next_input()).collect();
+        assert_eq!(drained, b"root\r");
+        assert!(!console.seen.get());
+        w.write_all(b"prompt#prompt#").unwrap();
+        assert!(!console.seen.get(), "expect waits until reboot\\r drains");
+        let drained: Vec<u8> = std::iter::from_fn(|| console.next_input()).collect();
+        assert_eq!(drained, b"reboot\r");
+        w.write_all(b"prompt#").unwrap();
+        assert!(console.seen.get());
+        assert!(console.scripted());
+    }
 }

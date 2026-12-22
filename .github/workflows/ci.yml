@@ -8,13 +8,75 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: sudo apt-get update && sudo apt-get install -y llvm
+      - uses: bnjbvr/cargo-machete@v0.10.1
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
       - run: cargo test --workspace
       - run: cargo build -p femu && bash tests/boot.sh target/debug/femu
+
+  verus:
+    name: Verus proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      VERUS_VERSION: '0.2026.12.13.c2ee748'
+      VERUS_SHA256: '89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Verus and its Rust compiler
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          curl -fsSL --retry 3 "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip" -o verus.zip
+          echo "$VERUS_SHA256  verus.zip" | sha256sum -c -
+          unzip -q verus.zip
+          echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+      - name: Run Verus proofs
+        run: |
+          out="$RUNNER_TEMP/femu-verus"
+          mkdir -p "$out"
+          verus --crate-type=lib --edition=2024 --no-external-by-default --no-cheating --cfg verus_only \
+            --crate-name=femu_bus --compile --export="$out/femu_bus.vir" -o "$out/libfemu_bus.rlib" crates/bus/verus.rs
+          verus --crate-type=lib --edition=2024 --no-external-by-default --no-cheating --cfg verus_only \
+            --import femu_bus="$out/femu_bus.vir" --extern femu_bus="$out/libfemu_bus.rlib" crates/arm/verus.rs
+          verus --crate-type=lib --edition=2024 --no-external-by-default --no-cheating --cfg verus_only \
+            --import femu_bus="$out/femu_bus.vir" --extern femu_bus="$out/libfemu_bus.rlib" crates/x86/verus.rs
+
+  kani:
+    name: Kani proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore cached Kani
+        id: kani-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Link cached Kani toolchain
+        if: steps.kani-cache.outputs.cache-hit == 'true'
+        run: |
+          tc="$(cat ~/.kani/kani-0.68.0/rust-toolchain-version)"
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          ln -sfn "$(rustc +"$tc" --print sysroot)" ~/.kani/kani-0.68.0/toolchain
+      - name: Run femu-arm Kani proofs
+        run: cargo kani -p femu-arm -Z stubbing -Z unstable-options -j --harness-timeout 180s --output-format terse
+      - name: Run femu-x86 Kani proofs
+        run: cargo kani -p femu-x86 -Z unstable-options -j --harness-timeout 180s --output-format terse

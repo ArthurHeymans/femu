@@ -13,7 +13,6 @@ femu-ahci = { workspace = true }
 femu-aspeed = { workspace = true }
 femu-bus = { workspace = true }
 femu-core = { workspace = true }
-femu-derive = { workspace = true }
 femu-i2c = { workspace = true }
 femu-net = { workspace = true }
 femu-nvme = { workspace = true }
@@ -24,3 +23,7 @@ femu-spi = { workspace = true }
 femu-usb = { workspace = true }
 miniz_oxide = { workspace = true }
 tock-registers = { workspace = true }
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+femu-x86.workspace = true

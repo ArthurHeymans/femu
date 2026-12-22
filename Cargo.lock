@@ -62,8 +62,10 @@ dependencies = [
  "femu-aspeed",
  "femu-bus",
  "femu-core",
+ "femu-i2c",
  "femu-i40e",
  "femu-intel",
+ "femu-mec1653",
  "femu-net",
  "femu-pc",
  "femu-pci",
@@ -93,7 +95,6 @@ dependencies = [
  "femu-aspeed",
  "femu-bus",
  "femu-core",
- "femu-derive",
  "femu-i2c",
  "femu-net",
  "femu-nvme",
@@ -102,9 +103,15 @@ dependencies = [
  "femu-smbus",
  "femu-spi",
  "femu-usb",
+ "femu-x86",
  "miniz_oxide",
  "tock-registers",
+ "zerocopy",
 ]
+
+[[package]]
+name = "femu-arc600"
+version = "0.1.0"
 
 [[package]]
 name = "femu-arm"
@@ -121,9 +128,11 @@ dependencies = [
  "femu-arm",
  "femu-bus",
  "femu-core",
+ "femu-net",
  "femu-pci",
  "femu-spi",
  "miniz_oxide",
+ "zerocopy",
 ]
 
 [[package]]
@@ -164,6 +173,7 @@ dependencies = [
  "femu-bus",
  "femu-net",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]
@@ -175,7 +185,23 @@ dependencies = [
  "femu-pci",
  "femu-smbus",
  "femu-spi",
+ "femu-x86",
  "tock-registers",
+]
+
+[[package]]
+name = "femu-mec1653"
+version = "0.1.0"
+dependencies = [
+ "femu-arc600",
+ "femu-bus",
+ "femu-core",
+ "femu-pc",
+ "femu-smbus",
+ "femu-x86",
+ "sha2",
+ "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
@@ -185,6 +211,7 @@ dependencies = [
  "femu-bus",
  "femu-pci",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
@@ -256,7 +283,6 @@ dependencies = [
  "femu-pc",
  "femu-pci",
  "femu-storage",
- "tock-registers",
  "zerocopy",
 ]
 

@@ -64,6 +64,11 @@ where
     if bzimage.len() <= setup_size {
         return Err("bzImage truncated before protected-mode payload".into());
     }
+    if ram_bytes < KERNEL_ADDR {
+        return Err(format!(
+            "configured RAM ({ram_bytes} bytes) is smaller than kernel load address ({KERNEL_ADDR:#x})"
+        ));
+    }
 
     let ich: &mut IchSouthbridge = &mut machine.system.chipset;
     ich.ram.grow(ram_bytes as usize);

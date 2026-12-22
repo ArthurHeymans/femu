@@ -142,6 +142,7 @@ impl Ring {
                             engine: self.engine.name(),
                             base: u64::from(val) | (u64::from(self.dbah) << 32),
                         });
+                    return;
                 }
                 self.dbal = val;
             }
@@ -415,6 +416,7 @@ impl RxEngine {
         if self.backlog.is_empty() {
             return res;
         }
+        let buf_size = buf_size.max(1);
         let (base, entries) = match ring.validate() {
             Ok(g) => g,
             Err(v) => {
@@ -424,7 +426,7 @@ impl RxEngine {
         };
 
         while let Some(frame) = self.backlog.front() {
-            let needed = frame.len().div_ceil(buf_size.max(1)) as u32;
+            let needed = u32::try_from(frame.len().div_ceil(buf_size)).unwrap_or(u32::MAX);
             let available = if ring.dt >= ring.dh {
                 ring.dt - ring.dh
             } else {
@@ -494,7 +496,10 @@ impl RxEngine {
                     }
                 };
                 let encoded = wb.encode(raw);
-                let _ = dma.write_bytes(ram, "rx-desc-wb", desc_addr, 16, &encoded);
+                if !dma.write_bytes(ram, "rx-desc-wb", desc_addr, 16, &encoded) {
+                    truncated = true;
+                    break;
+                }
                 ring.dh = (ring.dh + 1) % entries;
 
                 if is_trunc_last {

@@ -139,6 +139,22 @@ impl Pit {
         }
     }
 
+    /// When [`Pit::tick`] next changes the timer interrupt, if counter 0 runs.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        let channel = &self.channels[0];
+        let started = channel.started?;
+        let periods = if channel.periodic() {
+            self.signalled + 1
+        } else if channel.output(self.clock.now()) {
+            return None;
+        } else {
+            1
+        };
+        // The first nanosecond by which that many input clocks have elapsed.
+        let delay = (periods * channel.period() * 1_000_000_000).div_ceil(HERTZ);
+        Some(started.saturating_add(u64::try_from(delay).unwrap_or(u64::MAX)))
+    }
+
     fn control(&mut self, value: u8) {
         let now = self.clock.now();
         let select = usize::from(value >> 6);
@@ -255,6 +271,31 @@ mod tests {
         clock.advance(10_000_000);
         pit.tick();
         assert!(interrupt.take_edge());
+    }
+
+    /// Fast-forward jumps a halted processor to the reported time, so the
+    /// interrupt must fire exactly there and not a nanosecond before.
+    #[test]
+    fn counter_0_interrupts_at_the_reported_event() {
+        for (mode, events) in [(0x30, 1), (0x34, 3), (0x36, 3)] {
+            let (clock, interrupt) = (Clock::new(), Line::new());
+            let mut pit = Pit::new(clock.clone(), interrupt.clone());
+            assert_eq!(pit.next_event_ns(), None, "counter not loaded");
+            clock.advance(12_345);
+            pit.write(3, Width::B1, mode);
+            pit.write(0, Width::B1, 0x9c);
+            pit.write(0, Width::B1, 0x2e);
+            for _ in 0..events {
+                let event = pit.next_event_ns().unwrap();
+                clock.advance(event - clock.now() - 1);
+                pit.tick();
+                assert!(!interrupt.take_edge(), "early in mode {mode:#x}");
+                clock.advance(1);
+                pit.tick();
+                assert!(interrupt.take_edge(), "late in mode {mode:#x}");
+            }
+            assert_eq!(pit.next_event_ns().is_some(), mode != 0x30);
+        }
     }
 
     /// How firmware measures time without interrupts: counter 2 as a

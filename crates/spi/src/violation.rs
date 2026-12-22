@@ -32,12 +32,8 @@ pub enum SpiViolation {
     AmdWriteWithoutWren { opcode: u8, addr: u32 },
     /// CPU attempted a direct MMIO write to the read-only SPI flash memory-mapped window.
     AliasedMmapWrite { addr: u64 },
-    /// Firmware write/erase violated AMD PSP A/B slot bounds.
-    SlotBoundsViolation {
-        slot: &'static str,
-        addr: u32,
-        len: u32,
-    },
+    /// Firmware write/erase violated a protected flash range.
+    SlotBoundsViolation { range: String, addr: u32, len: u32 },
 }
 
 impl DeviceViolation for SpiViolation {
@@ -89,9 +85,9 @@ impl fmt::Display for SpiViolation {
             Self::AliasedMmapWrite { addr } => {
                 write!(f, "write to read-only SPI mmap window at {addr:#x}")
             }
-            Self::SlotBoundsViolation { slot, addr, len } => write!(
+            Self::SlotBoundsViolation { range, addr, len } => write!(
                 f,
-                "PSP A/B slot '{slot}' bounds violation: addr={addr:#x} len={len:#x}"
+                "protected flash range '{range}' bounds violation: addr={addr:#x} len={len:#x}"
             ),
         }
     }

@@ -11,9 +11,13 @@ use crate::Ast2500;
 const MAGIC_V1: &[u8; 8] = b"FEMUBMC1";
 const MAGIC_V2: &[u8; 8] = b"FEMUBMC2";
 const MAGIC_V3: &[u8; 8] = b"FEMUBMC3";
+const MAGIC_V4: &[u8; 8] = b"FEMUBMC4";
+const MAGIC_V5: &[u8; 8] = b"FEMUBMC5";
+const MAGIC_V6: &[u8; 8] = b"FEMUBMC6";
+const MAGIC_V7: &[u8; 8] = b"FEMUBMC7";
 const PAGE: usize = 4096;
 
-fn w32(out: &mut Vec<u8>, v: u32) {
+pub(crate) fn w32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -21,7 +25,7 @@ fn w64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn r32(d: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn r32(d: &mut &[u8]) -> Result<u32, String> {
     if d.len() < 4 {
         return Err("truncated snapshot (u32)".into());
     }
@@ -146,10 +150,21 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
             None => raw.push(0),
         }
     }
+    // V4: CP15 Vector Base Address Register (appended to keep V1..V3 CPU layout intact).
+    w32(&mut raw, machine.cpu.cp15.vbar);
+    // V5: Ethernet MACs (registers, ring pointers, PHY).
+    soc.mac1.save_state(&mut raw);
+    soc.mac2.save_state(&mut raw);
+
+    // V6: extended FMC registers (seg12, write filters, lock, flag status).
+    soc.fmc.save_ext_regs(&mut raw);
+    // V7: high-priority TX ring assembly state.
+    soc.mac1.save_hp_tx(&mut raw);
+    soc.mac2.save_hp_tx(&mut raw);
 
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-    let mut file_bytes = Vec::with_capacity(MAGIC_V3.len() + compressed.len());
-    file_bytes.extend_from_slice(MAGIC_V3);
+    let mut file_bytes = Vec::with_capacity(MAGIC_V7.len() + compressed.len());
+    file_bytes.extend_from_slice(MAGIC_V7);
     file_bytes.extend_from_slice(&compressed);
     fs::write(path, file_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -157,10 +172,14 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
 /// Restores a previously saved ARM1176 + AST2500 BMC machine state from `path`.
 pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < MAGIC_V3.len() {
+    if bytes.len() < MAGIC_V6.len() {
         return Err(format!("{}: invalid BMC snapshot magic", path.display()));
     }
     let version: u8 = match &bytes[..8] {
+        m if m == MAGIC_V7 => 7,
+        m if m == MAGIC_V6 => 6,
+        m if m == MAGIC_V5 => 5,
+        m if m == MAGIC_V4 => 4,
         m if m == MAGIC_V3 => 3,
         m if m == MAGIC_V2 => 2,
         m if m == MAGIC_V1 => 1,
@@ -172,6 +191,12 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
 
     let clock_ns = r64(&mut d)?;
     let now = machine.clock.now();
+    if clock_ns < now {
+        return Err(format!(
+            "{}: snapshot clock ({clock_ns} ns) is behind machine clock ({now} ns)",
+            path.display()
+        ));
+    }
     if clock_ns > now {
         machine.clock.advance(clock_ns - now);
     }
@@ -235,8 +260,14 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
         return Err("truncated sram in snapshot".into());
     }
     let sram_dst = soc.sram.as_mut_slice();
-    let n = sram_len.min(sram_dst.len());
-    sram_dst[..n].copy_from_slice(&d[..n]);
+    if sram_len > sram_dst.len() {
+        return Err(format!(
+            "{}: snapshot SRAM length ({sram_len}) exceeds target SRAM size ({})",
+            path.display(),
+            sram_dst.len()
+        ));
+    }
+    sram_dst[..sram_len].copy_from_slice(&d[..sram_len]);
     d = &d[sram_len..];
 
     let page_count = r32(&mut d)? as usize;
@@ -247,8 +278,10 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
         if d.len() < PAGE {
             return Err("truncated sdram page in snapshot".into());
         }
-        let off = idx * PAGE;
-        if off + PAGE <= sdram.len() {
+        let off = idx.checked_mul(PAGE);
+        if let Some(off) = off
+            && off.checked_add(PAGE).is_some_and(|end| end <= sdram.len())
+        {
             sdram[off..off + PAGE].copy_from_slice(&d[..PAGE]);
         }
         d = &d[PAGE..];
@@ -277,6 +310,20 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
                 }
             }
         }
+    }
+    if version >= 4 {
+        machine.cpu.cp15.vbar = r32(&mut d)?;
+    }
+    if version >= 5 {
+        soc.mac1.load_state(&mut d)?;
+        soc.mac2.load_state(&mut d)?;
+    }
+    if version >= 6 {
+        soc.fmc.load_ext_regs(&mut d)?;
+    }
+    if version >= 7 {
+        soc.mac1.load_hp_tx(&mut d)?;
+        soc.mac2.load_hp_tx(&mut d)?;
     }
     if !d.is_empty() {
         return Err(format!(
@@ -316,6 +363,7 @@ mod tests {
         m1.soc.lpc.write(0x08, Width::B4, 0x08); // HICR2 IBFIE3
         m1.soc.sdram.as_mut_slice()[0x2000] = 0x5a;
         m1.cpu.r[0] = 0x1234_5678;
+        m1.cpu.cp15.vbar = 0x8001_0000;
 
         let path = std::env::temp_dir().join(format!("femu-snap-test-{}.snap", std::process::id()));
         save(&m1, &path).expect("save");
@@ -337,6 +385,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         assert_eq!(m2.cpu.r[0], 0x1234_5678);
+        assert_eq!(m2.cpu.cp15.vbar, 0x8001_0000);
         assert_eq!(m2.soc.sdram.as_mut_slice()[0x2000], 0x5a);
         assert_eq!(m2.soc.uart5.read(4, Width::B1), 0x03);
         assert_eq!(m2.soc.i2c.read(0x30c, Width::B4), 0x1f);

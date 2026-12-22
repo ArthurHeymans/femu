@@ -3,114 +3,27 @@
 use femu_bus::Width;
 
 use crate::cp15::Cp15Effect;
-use crate::cpu::{CPSR_C, CPSR_E, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu, Exception};
+use crate::cpu::{
+    CPSR_C, CPSR_E, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu, Exception, Stop,
+};
 use crate::{Env, Trap};
 
-fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
-    let c = u64::from(carry_in);
-    let unsigned = u64::from(a) + u64::from(b) + c;
-    let res = unsigned as u32;
-    let carry = unsigned > 0xffff_ffff;
-    let signed = (a as i32 as i64) + (b as i32 as i64) + (carry_in as i64);
-    let overflow = signed != (res as i32 as i64);
-    (res, carry, overflow)
+use crate::arith::{add_with_carry, shift_imm, shift_reg};
+
+pub(crate) fn rev16(val: u32) -> u32 {
+    let [b0, b1, b2, b3] = val.to_le_bytes();
+    u32::from_le_bytes([b1, b0, b3, b2])
 }
 
-fn shift_imm(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
-    match shift_type & 3 {
-        // LSL
-        0 => {
-            if amount == 0 {
-                (val, c_in)
-            } else {
-                (val << amount, (val >> (32 - amount)) & 1 != 0)
-            }
-        }
-        // LSR
-        1 => {
-            if amount == 0 {
-                (0, (val >> 31) != 0)
-            } else {
-                (val >> amount, (val >> (amount - 1)) & 1 != 0)
-            }
-        }
-        // ASR
-        2 => {
-            if amount == 0 {
-                let sign = (val >> 31) != 0;
-                (if sign { u32::MAX } else { 0 }, sign)
-            } else {
-                (
-                    ((val as i32) >> amount) as u32,
-                    (val >> (amount - 1)) & 1 != 0,
-                )
-            }
-        }
-        // ROR / RRX
-        3 => {
-            if amount == 0 {
-                // RRX
-                ((u32::from(c_in) << 31) | (val >> 1), (val & 1) != 0)
-            } else {
-                (val.rotate_right(amount), (val >> (amount - 1)) & 1 != 0)
-            }
-        }
-        _ => unreachable!(),
-    }
+pub(crate) fn revsh(val: u32) -> u32 {
+    let [b0, b1, ..] = val.to_le_bytes();
+    i32::from(i16::from_be_bytes([b0, b1])).cast_unsigned()
 }
 
-fn shift_reg(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
-    let s = amount & 0xff;
-    if s == 0 {
-        return (val, c_in);
-    }
-    match shift_type & 3 {
-        // LSL
-        0 => {
-            if s < 32 {
-                (val << s, (val >> (32 - s)) & 1 != 0)
-            } else if s == 32 {
-                (0, (val & 1) != 0)
-            } else {
-                (0, false)
-            }
-        }
-        // LSR
-        1 => {
-            if s < 32 {
-                (val >> s, (val >> (s - 1)) & 1 != 0)
-            } else if s == 32 {
-                (0, (val >> 31) != 0)
-            } else {
-                (0, false)
-            }
-        }
-        // ASR
-        2 => {
-            if s < 32 {
-                (((val as i32) >> s) as u32, (val >> (s - 1)) & 1 != 0)
-            } else {
-                let sign = (val >> 31) != 0;
-                (if sign { u32::MAX } else { 0 }, sign)
-            }
-        }
-        // ROR
-        3 => {
-            let r = s & 31;
-            if r == 0 {
-                (val, (val >> 31) != 0)
-            } else {
-                (val.rotate_right(r), (val >> (r - 1)) & 1 != 0)
-            }
-        }
-        _ => unreachable!(),
-    }
-}
-
-pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let cond = instr >> 28;
     if cond == 0xf {
-        return exec_unconditional(cpu, env, instr);
+        return Ok(exec_unconditional(cpu, env, instr)?);
     }
     if !cpu.cond_passed(cond) {
         return Ok(());
@@ -118,20 +31,21 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
 
     let op1 = (instr >> 25) & 0x7;
     match op1 {
-        0 => exec_group0(cpu, env, instr),
-        1 => exec_group1(cpu, instr),
+        0 => exec_group0(cpu, env, instr)?,
+        1 => exec_group1(cpu, instr)?,
         2 | 3 => {
             if op1 == 3 && (instr & (1 << 4)) != 0 {
-                exec_media(cpu, instr)
+                exec_media(cpu, instr)?;
             } else {
-                exec_load_store(cpu, env, instr)
+                exec_load_store(cpu, env, instr)?;
             }
         }
-        4 => exec_ldm_stm(cpu, env, instr),
-        5 => exec_branch(cpu, instr),
-        6 | 7 => exec_coproc_or_svc(cpu, env, instr),
+        4 => exec_ldm_stm(cpu, env, instr)?,
+        5 => exec_branch(cpu, instr)?,
+        6 | 7 => exec_coproc_or_svc(cpu, env, instr)?,
         _ => unreachable!(),
     }
+    Ok(())
 }
 
 fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<(), Trap> {
@@ -187,10 +101,10 @@ fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<
         // DSB / DMB / ISB -> NOP
         return Ok(());
     }
-    Err(Trap::Unimplemented(format!("ARM uncond {instr:#010x}")))
+    Err(crate::unimplemented_trap!("ARM uncond {instr:#010x}"))
 }
 
-fn exec_group0(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+fn exec_group0(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let bits74 = (instr >> 4) & 0xf;
     let bit4 = instr & (1 << 4) != 0;
     let bit7 = instr & (1 << 7) != 0;
@@ -205,11 +119,11 @@ fn exec_group0(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap
 
     // Misc instructions: bits[24:23] == 2 && bit20 == 0
     if (instr & 0x0190_0000) == 0x0100_0000 {
-        return exec_misc(cpu, instr);
+        return Ok(exec_misc(cpu, instr)?);
     }
 
     // Data processing (register or register-shifted register)
-    exec_data_proc(cpu, instr, false)
+    Ok(exec_data_proc(cpu, instr, false)?)
 }
 
 fn exec_group1(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
@@ -303,7 +217,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
                 cpu.set_reg(rd, val);
                 Ok(())
             } else {
-                Err(Trap::Unimplemented(format!("ARM misc op2=1 {instr:#010x}")))
+                Err(crate::unimplemented_trap!("ARM misc op2=1 {instr:#010x}"))
             }
         }
         3 => {
@@ -315,7 +229,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
                 cpu.branch_exchange(target);
                 Ok(())
             } else {
-                Err(Trap::Unimplemented(format!("ARM misc op2=3 {instr:#010x}")))
+                Err(crate::unimplemented_trap!("ARM misc op2=3 {instr:#010x}"))
             }
         }
         5 => {
@@ -348,16 +262,31 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             cpu.set_reg(rd, res as u32);
             Ok(())
         }
-        7 => {
-            // BKPT -> PrefetchAbort
-            cpu.take_exception(Exception::PrefetchAbort);
-            Ok(())
-        }
+        7 => match op1 {
+            1 => {
+                // BKPT -> PrefetchAbort
+                cpu.take_exception(Exception::PrefetchAbort);
+                Ok(())
+            }
+            3 => {
+                // SMC is UNDEFINED in User mode; privileged SMC needs Monitor mode.
+                if cpu.privileged() {
+                    Err(crate::unimplemented_trap!("SMC: Monitor mode not modelled"))
+                } else {
+                    cpu.take_exception(Exception::Undef);
+                    Ok(())
+                }
+            }
+            _ => {
+                cpu.take_exception(Exception::Undef);
+                Ok(())
+            }
+        },
         8 | 10 | 12 | 14 => {
             // Signed halfword multiply (SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy)
             exec_signed_halfword_mul(cpu, instr)
         }
-        _ => Err(Trap::Unimplemented(format!("ARM misc {instr:#010x}"))),
+        _ => Err(crate::unimplemented_trap!("ARM misc {instr:#010x}")),
     }
 }
 
@@ -530,7 +459,7 @@ fn exec_data_proc(cpu: &mut Cpu, instr: u32, imm_form: bool) -> Result<(), Trap>
     Ok(())
 }
 
-fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let op = (instr >> 20) & 0x1f;
     // Synchronization primitives: bit24 == 1
     if op & 0x10 != 0 {
@@ -542,27 +471,15 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             // SWP / SWPB
             0x10 | 0x14 => {
                 let width = if op == 0x14 { Width::B1 } else { Width::B4 };
-                let old = match cpu.read_mem(env, addr, width, false) {
-                    Ok(v) => v,
-                    Err(f) => {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
-                };
-                if let Err(f) = cpu.write_mem(env, addr, width, cpu.reg(rm), false) {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
+                let old = cpu.read_mem(env, addr, width, false)?;
+                cpu.write_mem(env, addr, width, cpu.reg(rm), false)?;
                 cpu.set_reg(rd, old);
                 Ok(())
             }
             // STREX
             0x18 => {
-                if cpu.exclusive_addr == Some(addr) {
-                    if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false) {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
+                if cpu.exclusive_monitor_ok(env, addr) {
+                    cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false)?;
                     cpu.exclusive_addr = None;
                     cpu.set_reg(rd, 0);
                 } else {
@@ -572,28 +489,21 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // LDREX
             0x19 => {
-                match cpu.read_mem(env, addr, Width::B4, false) {
-                    Ok(v) => {
-                        cpu.exclusive_addr = Some(addr);
-                        cpu.set_reg(rd, v);
-                    }
-                    Err(f) => cpu.data_abort(f),
-                }
+                let v = cpu.read_mem(env, addr, Width::B4, false)?;
+                cpu.exclusive_addr = Some(addr);
+                cpu.set_reg(rd, v);
                 Ok(())
             }
             // STREXD (ARMv6K)
             0x1a => {
-                if cpu.exclusive_addr == Some(addr) {
-                    if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false) {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
-                    if let Err(f) =
-                        cpu.write_mem(env, addr.wrapping_add(4), Width::B4, cpu.reg(rm + 1), false)
-                    {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
+                // Pair register must be even and < 14 (r14 pairs with PC, r15 overflows r[16]).
+                if rm & 1 != 0 || rm >= 14 {
+                    cpu.take_exception(Exception::Undef);
+                    return Ok(());
+                }
+                if cpu.exclusive_monitor_ok(env, addr) {
+                    cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false)?;
+                    cpu.write_mem(env, addr.wrapping_add(4), Width::B4, cpu.reg(rm + 1), false)?;
                     cpu.exclusive_addr = None;
                     cpu.set_reg(rd, 0);
                 } else {
@@ -603,20 +513,12 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // LDREXD (ARMv6K)
             0x1b => {
-                let lo = match cpu.read_mem(env, addr, Width::B4, false) {
-                    Ok(v) => v,
-                    Err(f) => {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
-                };
-                let hi = match cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false) {
-                    Ok(v) => v,
-                    Err(f) => {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
-                };
+                if rd & 1 != 0 || rd >= 14 {
+                    cpu.take_exception(Exception::Undef);
+                    return Ok(());
+                }
+                let lo = cpu.read_mem(env, addr, Width::B4, false)?;
+                let hi = cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false)?;
                 cpu.exclusive_addr = Some(addr);
                 cpu.set_reg(rd, lo);
                 cpu.set_reg(rd + 1, hi);
@@ -624,11 +526,8 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // STREXB (ARMv6K)
             0x1c => {
-                if cpu.exclusive_addr == Some(addr) {
-                    if let Err(f) = cpu.write_mem(env, addr, Width::B1, cpu.reg(rm) & 0xff, false) {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
+                if cpu.exclusive_monitor_ok(env, addr) {
+                    cpu.write_mem(env, addr, Width::B1, cpu.reg(rm) & 0xff, false)?;
                     cpu.exclusive_addr = None;
                     cpu.set_reg(rd, 0);
                 } else {
@@ -638,23 +537,15 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // LDREXB (ARMv6K)
             0x1d => {
-                match cpu.read_mem(env, addr, Width::B1, false) {
-                    Ok(v) => {
-                        cpu.exclusive_addr = Some(addr);
-                        cpu.set_reg(rd, v & 0xff);
-                    }
-                    Err(f) => cpu.data_abort(f),
-                }
+                let v = cpu.read_mem(env, addr, Width::B1, false)?;
+                cpu.exclusive_addr = Some(addr);
+                cpu.set_reg(rd, v & 0xff);
                 Ok(())
             }
             // STREXH (ARMv6K)
             0x1e => {
-                if cpu.exclusive_addr == Some(addr) {
-                    if let Err(f) = cpu.write_mem(env, addr, Width::B2, cpu.reg(rm) & 0xffff, false)
-                    {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
+                if cpu.exclusive_monitor_ok(env, addr) {
+                    cpu.write_mem(env, addr, Width::B2, cpu.reg(rm) & 0xffff, false)?;
                     cpu.exclusive_addr = None;
                     cpu.set_reg(rd, 0);
                 } else {
@@ -664,16 +555,12 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // LDREXH (ARMv6K)
             0x1f => {
-                match cpu.read_mem(env, addr, Width::B2, false) {
-                    Ok(v) => {
-                        cpu.exclusive_addr = Some(addr);
-                        cpu.set_reg(rd, v & 0xffff);
-                    }
-                    Err(f) => cpu.data_abort(f),
-                }
+                let v = cpu.read_mem(env, addr, Width::B2, false)?;
+                cpu.exclusive_addr = Some(addr);
+                cpu.set_reg(rd, v & 0xffff);
                 Ok(())
             }
-            _ => Err(Trap::Unimplemented(format!("ARM sync {instr:#010x}"))),
+            _ => Err(crate::unimplemented_trap!("ARM sync {instr:#010x}").into()),
         };
     }
 
@@ -704,14 +591,15 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
                 cpu.set_nz(res);
             }
         }
-        2 => {
-            // UMAAL (s == 0)
+        2 if !s => {
+            // UMAAL (s == 0 only; op == 5 / s == 1 is undefined on ARMv6)
             let res = u64::from(cpu.reg(rm)) * u64::from(cpu.reg(rs))
                 + u64::from(cpu.reg(rn))
                 + u64::from(cpu.reg(rd));
             cpu.set_reg(rn, res as u32);
             cpu.set_reg(rd, (res >> 32) as u32);
         }
+        2 => cpu.take_exception(Exception::Undef),
         4 => {
             // UMULL
             let res = u64::from(cpu.reg(rm)) * u64::from(cpu.reg(rs));
@@ -752,7 +640,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
                 set_nz64(cpu, res);
             }
         }
-        _ => return Err(Trap::Unimplemented(format!("ARM mul {instr:#010x}"))),
+        _ => return Err(crate::unimplemented_trap!("ARM mul {instr:#010x}").into()),
     }
     Ok(())
 }
@@ -768,7 +656,7 @@ fn set_nz64(cpu: &mut Cpu, val: u64) {
     cpu.cpsr = cpsr;
 }
 
-fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let p = (instr >> 24) & 1 != 0;
     let u = (instr >> 23) & 1 != 0;
     let i = (instr >> 22) & 1 != 0;
@@ -795,30 +683,19 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
     match (l, op) {
         // STRH
         (false, 1) => {
-            if let Err(f) = cpu.write_mem(env, addr, Width::B2, cpu.reg(rd_idx) & 0xffff, false) {
-                cpu.data_abort(f);
-                return Ok(());
-            }
+            cpu.write_mem(env, addr, Width::B2, cpu.reg(rd_idx) & 0xffff, false)?;
             if writeback {
                 cpu.set_reg(rn_idx, offset_addr);
             }
         }
         // LDRD
         (false, 2) => {
-            let lo = match cpu.read_mem(env, addr, Width::B4, false) {
-                Ok(v) => v,
-                Err(f) => {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
-            };
-            let hi = match cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false) {
-                Ok(v) => v,
-                Err(f) => {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
-            };
+            if rd_idx & 1 != 0 || rd_idx >= 14 {
+                cpu.take_exception(Exception::Undef);
+                return Ok(());
+            }
+            let lo = cpu.read_mem(env, addr, Width::B4, false)?;
+            let hi = cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false)?;
             if writeback {
                 cpu.set_reg(rn_idx, offset_addr);
             }
@@ -827,33 +704,25 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
         }
         // STRD
         (false, 3) => {
-            if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rd_idx), false) {
-                cpu.data_abort(f);
+            if rd_idx & 1 != 0 || rd_idx >= 14 {
+                cpu.take_exception(Exception::Undef);
                 return Ok(());
             }
-            if let Err(f) = cpu.write_mem(
+            cpu.write_mem(env, addr, Width::B4, cpu.reg(rd_idx), false)?;
+            cpu.write_mem(
                 env,
                 addr.wrapping_add(4),
                 Width::B4,
                 cpu.reg(rd_idx + 1),
                 false,
-            ) {
-                cpu.data_abort(f);
-                return Ok(());
-            }
+            )?;
             if writeback {
                 cpu.set_reg(rn_idx, offset_addr);
             }
         }
         // LDRH
         (true, 1) => {
-            let val = match cpu.read_mem(env, addr, Width::B2, false) {
-                Ok(v) => v & 0xffff,
-                Err(f) => {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
-            };
+            let val = cpu.read_mem(env, addr, Width::B2, false)? & 0xffff;
             if writeback {
                 cpu.set_reg(rn_idx, offset_addr);
             }
@@ -861,13 +730,7 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
         }
         // LDRSB
         (true, 2) => {
-            let val = match cpu.read_mem(env, addr, Width::B1, false) {
-                Ok(v) => (v as i8) as i32 as u32,
-                Err(f) => {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
-            };
+            let val = (cpu.read_mem(env, addr, Width::B1, false)? as i8) as i32 as u32;
             if writeback {
                 cpu.set_reg(rn_idx, offset_addr);
             }
@@ -875,28 +738,20 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
         }
         // LDRSH
         (true, 3) => {
-            let val = match cpu.read_mem(env, addr, Width::B2, false) {
-                Ok(v) => (v as i16) as i32 as u32,
-                Err(f) => {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
-            };
+            let val = (cpu.read_mem(env, addr, Width::B2, false)? as i16) as i32 as u32;
             if writeback {
                 cpu.set_reg(rn_idx, offset_addr);
             }
             cpu.set_reg(rd_idx, val);
         }
         _ => {
-            return Err(Trap::Unimplemented(format!(
-                "ARM extra ld/st {instr:#010x}"
-            )));
+            return Err(crate::unimplemented_trap!("ARM extra ld/st {instr:#010x}").into());
         }
     }
     Ok(())
 }
 
-fn exec_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+fn exec_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let reg_offset = (instr >> 25) & 1 != 0;
     let p = (instr >> 24) & 1 != 0;
     let u = (instr >> 23) & 1 != 0;
@@ -928,13 +783,7 @@ fn exec_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
     let width = if b { Width::B1 } else { Width::B4 };
 
     if l {
-        let val = match cpu.read_mem(env, addr, width, force_user) {
-            Ok(v) => v,
-            Err(f) => {
-                cpu.data_abort(f);
-                return Ok(());
-            }
-        };
+        let val = cpu.read_mem(env, addr, width, force_user)?;
         if writeback {
             cpu.set_reg(rn_idx, offset_addr);
         }
@@ -949,10 +798,7 @@ fn exec_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
         } else {
             cpu.reg(rd_idx)
         };
-        if let Err(f) = cpu.write_mem(env, addr, width, val, force_user) {
-            cpu.data_abort(f);
-            return Ok(());
-        }
+        cpu.write_mem(env, addr, width, val, force_user)?;
         if writeback {
             cpu.set_reg(rn_idx, offset_addr);
         }
@@ -960,7 +806,7 @@ fn exec_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
     Ok(())
 }
 
-fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let p = (instr >> 24) & 1 != 0;
     let u = (instr >> 23) & 1 != 0;
     let s = (instr >> 22) & 1 != 0;
@@ -987,13 +833,7 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Tra
         let mut loaded = [0u32; 16];
         for (i, slot) in loaded.iter_mut().enumerate() {
             if reg_list & (1 << i) != 0 {
-                match cpu.read_mem(env, addr, Width::B4, false) {
-                    Ok(v) => *slot = v,
-                    Err(f) => {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
-                }
+                *slot = cpu.read_mem(env, addr, Width::B4, false)?;
                 addr = addr.wrapping_add(4);
             }
         }
@@ -1033,10 +873,7 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Tra
                 } else {
                     cpu.reg(i)
                 };
-                if let Err(f) = cpu.write_mem(env, addr, Width::B4, val, false) {
-                    cpu.data_abort(f);
-                    return Ok(());
-                }
+                cpu.write_mem(env, addr, Width::B4, val, false)?;
                 addr = addr.wrapping_add(4);
             }
         }
@@ -1121,15 +958,12 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             }
             // REV16
             (0x0b, 5) => {
-                let lo = (rm_val as u16).swap_bytes();
-                let hi = ((rm_val >> 16) as u16).swap_bytes();
-                cpu.set_reg(rd, u32::from(lo) | (u32::from(hi) << 16));
+                cpu.set_reg(rd, rev16(rm_val));
                 return Ok(());
             }
             // REVSH
             (0x0f, 5) => {
-                let lo = (rm_val as u16).swap_bytes() as i16 as i32 as u32;
-                cpu.set_reg(rd, lo);
+                cpu.set_reg(rd, revsh(rm_val));
                 return Ok(());
             }
             // SEL
@@ -1152,24 +986,23 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         }
     }
 
-    // SSAT / USAT (op1 in 0x0a..=0x0f with op2 bit 0 == 0)
-    if ((op1 & 0x1c) == 0x0c || (op1 & 0x1e) == 0x0a || (op1 & 0x1e) == 0x0e)
-        && (op2 & 1) == 0
-        && (op1 & 0x1a) == 0x0a
-    {
+    // SSAT / USAT (op1 in {0x0a, 0x0b, 0x0e, 0x0f} with op2 bit 0 == 0)
+    if (op1 & 0x1a) == 0x0a && (op2 & 1) == 0 {
         let unsigned = (op1 & 4) != 0;
         let sat_imm = (instr >> 16) & 0x1f;
         let sh = (instr >> 6) & 1 != 0;
         let shift = (instr >> 7) & 0x1f;
         let raw = cpu.reg(rm) as i32;
         let val = if sh {
-            if shift == 0 { raw >> 31 } else { raw >> shift }
+            i64::from(if shift == 0 { raw >> 31 } else { raw >> shift })
         } else {
-            raw.wrapping_shl(shift)
+            // Shift is 32-bit (ARMv6/v7 Shift(R[n], SRType_LSL, shift_n, ...));
+            // bits shifted past bit 31 are discarded before saturating.
+            i64::from(raw.wrapping_shl(shift))
         };
         let res = if unsigned {
             let max = (1i64 << sat_imm) - 1;
-            if i64::from(val) > max {
+            if val > max {
                 cpu.cpsr |= CPSR_Q;
                 max as u32
             } else if val < 0 {
@@ -1181,10 +1014,10 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         } else {
             let max = (1i64 << sat_imm) - 1;
             let min = -(1i64 << sat_imm);
-            if i64::from(val) > max {
+            if val > max {
                 cpu.cpsr |= CPSR_Q;
                 max as u32
-            } else if i64::from(val) < min {
+            } else if val < min {
                 cpu.cpsr |= CPSR_Q;
                 min as u32
             } else {
@@ -1201,7 +1034,7 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         return Ok(());
     }
 
-    Err(Trap::Unimplemented(format!("ARM media {instr:#010x}")))
+    Err(crate::unimplemented_trap!("ARM media {instr:#010x}"))
 }
 
 fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
@@ -1258,5 +1091,5 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
         return Ok(());
     }
 
-    Err(Trap::Unimplemented(format!("ARM cp15 {instr:#010x}")))
+    Err(crate::unimplemented_trap!("ARM cp15 {instr:#010x}"))
 }

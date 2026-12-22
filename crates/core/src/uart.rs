@@ -74,6 +74,8 @@ impl DesignWare {
     const USR: u64 = 0x7c;
     const RFL: u64 = 0x84;
     const SRR: u64 = 0x88;
+    const SRR_UART_RESET: u8 = 1;
+    const SRR_RX_FIFO_RESET: u8 = 2;
     const CPR: u64 = 0xf4;
     const UCV: u64 = 0xf8;
     const CTR: u64 = 0xfc;
@@ -187,6 +189,11 @@ impl Uart {
             self.push_rx(byte);
         }
         self.update_interrupt();
+    }
+
+    /// Whether the receive FIFO (or holding register) is empty.
+    pub fn rx_empty(&self) -> bool {
+        self.rx.is_empty()
     }
 
     fn push_rx(&mut self, byte: u8) {
@@ -337,11 +344,15 @@ impl Uart {
         }
     }
 
-    fn write_designware(&mut self, offset: u64, value: u32) {
-        if offset == DesignWare::SRR {
-            if value & 1 != 0 {
+    fn write_designware(&mut self, offset: u64, width: Width, value: u64) {
+        // SRR (0x88) bits 0 and 1 live in byte 0 of the register.
+        if let Some(part) =
+            femu_bus::block::Write::new(offset, width, value).part(DesignWare::SRR, 1)
+        {
+            let srr_byte = part.apply(0, u64::MAX, 0);
+            if srr_byte & u64::from(DesignWare::SRR_UART_RESET) != 0 {
                 self.reset();
-            } else if value & 2 != 0 {
+            } else if srr_byte & u64::from(DesignWare::SRR_RX_FIFO_RESET) != 0 {
                 self.rx.clear();
             }
         }
@@ -361,10 +372,10 @@ impl Device for Uart {
         value & width.mask()
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
         match self.designware {
             Some(_) if offset >= Self::LEN << self.shift => {
-                self.write_designware(offset & !3, (value << (offset % 4 * 8)) as u32);
+                self.write_designware(offset, width, value);
             }
             _ if !offset.is_multiple_of(1 << self.shift) => {}
             _ => self.write_register(offset >> self.shift, value as u8),

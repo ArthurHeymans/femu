@@ -8,7 +8,9 @@ femu=${3:-target/release/femu}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-if ! "$femu" "$rom" --machine fw16 --cores 4 --disk "$disk" --no-trace \
+# Also catch parsers that require more than the populated CCD. The full
+# Lotus v24 layout is exercised separately by fw16-pcie.sh.
+if ! "$femu" "$rom" --machine fw16 --fw16-compact-apob --cores 4 --disk "$disk" --no-trace \
     --coverage --event-log "$tmp/events" --max-instructions 500000000 \
     --expect-serial 'starting the payload' 2>"$tmp/log"; then
     grep -E 'ERROR|stopped:|femu:|FirmwareGap' "$tmp/log" >&2 || tail -20 "$tmp/log" >&2

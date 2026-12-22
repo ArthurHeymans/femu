@@ -90,6 +90,12 @@ pub struct AmdSpi100Stats {
     pub illegal_accesses: u64,
 }
 
+const REG_SPI_CNTRL0_BYTE2: usize = 0x02;
+const REG_SPI_CNTRL0_BYTE3: usize = 0x03;
+const SPI_CNTRL0_ILLEGAL_ACCESS: u8 = 0x20;
+const SPI_CNTRL0_BUSY: u8 = 0x80;
+const REG_SPI_STATUS_RANGE: std::ops::RangeInclusive<usize> = 0x4c..=0x4f;
+
 struct PendingAmdCmd {
     complete_at_ns: u64,
     rx_offset: usize,
@@ -179,6 +185,30 @@ impl AmdSpi100State {
         opcode != 0 && self.regs[0x04..0x0c].contains(&opcode)
     }
 
+    /// Returns the name and bounds of the first protected flash range overlapping
+    /// `[addr, addr + len)` modulo flash size.
+    fn protected_hit(&self, addr: u64, len: u64) -> Option<(&str, &Range<u32>)> {
+        let flash_len = self.flash.len() as u64;
+        if len == 0 || flash_len == 0 {
+            return None;
+        }
+        // NorFlash wraps addresses modulo flash_len; check the effective wrapped spans.
+        let eff_len = len.min(flash_len);
+        let start = addr % flash_len;
+        let first_end = (start + eff_len).min(flash_len);
+        let wrap_end = (start + eff_len).saturating_sub(flash_len);
+        self.config
+            .protected_ranges
+            .iter()
+            .find(|(_, range)| {
+                let r_start = u64::from(range.start);
+                let r_end = u64::from(range.end);
+                (start < r_end && first_end > r_start)
+                    || (wrap_end > 0 && 0 < r_end && wrap_end > r_start)
+            })
+            .map(|(name, range)| (name.as_str(), range))
+    }
+
     fn check_write_bounds(&mut self, addr: u32, len: u32) -> bool {
         if self.config.write_protected {
             self.regs[0x02] |= 1 << 5; // ILLEGAL_ACCESS (bit 21 = byte 2 bit 5)
@@ -186,39 +216,32 @@ impl AmdSpi100State {
             self.trace_events.push(format!(
                 "SPI100 BLOCKED (write_protected) addr={addr:#x} len={len:#x}"
             ));
+            self.violations.push(SpiViolation::WriteWhileProtected {
+                addr,
+                reason: "SPI100 write_protected / ROM Armor",
+            });
             return false;
         }
         if len == 0 {
             return true;
         }
-        let flash_len = self.flash.len() as u64;
-        if flash_len == 0 {
+        if self.flash.is_empty() {
             return false;
         }
-        // NorFlash wraps addresses modulo flash_len; check the effective wrapped spans.
-        let eff_len = u64::from(len).min(flash_len);
-        let start = u64::from(addr) % flash_len;
-        let first_end = (start + eff_len).min(flash_len);
-        let wrap_end = (start + eff_len).saturating_sub(flash_len);
-        for (slot_name, range) in &self.config.protected_ranges {
-            let r_start = u64::from(range.start);
-            let r_end = u64::from(range.end);
-            let hit_first = start < r_end && first_end > r_start;
-            let hit_wrap = wrap_end > 0 && 0 < r_end && wrap_end > r_start;
-            if hit_first || hit_wrap {
-                self.regs[0x02] |= 1 << 5;
-                self.stats.illegal_accesses += 1;
-                self.trace_events.push(format!(
-                    "SPI100 BLOCKED ({slot_name} {:#x}..{:#x}) addr={addr:#x} len={len:#x}",
-                    range.start, range.end
-                ));
-                self.violations.push(SpiViolation::SlotBoundsViolation {
-                    slot: if slot_name.contains('B') { "B" } else { "A" },
-                    addr,
-                    len,
-                });
-                return false;
-            }
+        if let Some((range_name, range)) = self.protected_hit(u64::from(addr), u64::from(len)) {
+            let range_name = range_name.to_owned();
+            let (r_start, r_end) = (range.start, range.end);
+            self.regs[0x02] |= 1 << 5;
+            self.stats.illegal_accesses += 1;
+            self.trace_events.push(format!(
+                "SPI100 BLOCKED ({range_name} {r_start:#x}..{r_end:#x}) addr={addr:#x} len={len:#x}"
+            ));
+            self.violations.push(SpiViolation::SlotBoundsViolation {
+                range: range_name,
+                addr,
+                len,
+            });
+            return false;
         }
         true
     }
@@ -230,6 +253,8 @@ impl AmdSpi100State {
         self.stats.commands += 1;
 
         if tx + rx > AMD_SPI100_FIFO_SIZE {
+            self.regs[REG_SPI_CNTRL0_BYTE2] |= SPI_CNTRL0_ILLEGAL_ACCESS;
+            self.stats.illegal_accesses += 1;
             self.violations.push(SpiViolation::AmdFifoOverflow {
                 tx,
                 rx,
@@ -491,28 +516,10 @@ impl AmdSpi100Controller {
 
     /// Returns the name of the first protected flash range overlapping `[addr, addr + len)`.
     pub fn check_protected_range(&self, addr: usize, len: usize) -> Option<String> {
-        if len == 0 {
-            return None;
-        }
-        let s = self.state.borrow();
-        let flash_len = s.flash.len();
-        if flash_len == 0 {
-            return None;
-        }
-        let eff_len = len.min(flash_len);
-        let start = addr % flash_len;
-        let first_end = (start + eff_len).min(flash_len);
-        let wrap_end = (start + eff_len).saturating_sub(flash_len);
-        for (slot_name, range) in &s.config.protected_ranges {
-            let r_start = range.start as usize;
-            let r_end = range.end as usize;
-            let hit_first = start < r_end && first_end > r_start;
-            let hit_wrap = wrap_end > 0 && 0 < r_end && wrap_end > r_start;
-            if hit_first || hit_wrap {
-                return Some(slot_name.clone());
-            }
-        }
-        None
+        self.state
+            .borrow()
+            .protected_hit(addr as u64, len as u64)
+            .map(|(name, _)| name.to_owned())
     }
 
     pub fn flash(&self) -> NorFlash {
@@ -591,6 +598,12 @@ impl Device for AmdSpi100Controller {
                     // SpiHostAccessRomEn (bit 7) are write-0-only lockdown bits.
                     s.regs[0x02] &= !(b & (1 << 5));
                     s.regs[0x02] &= b | 0x3f;
+                } else if off == REG_SPI_CNTRL0_BYTE3 {
+                    // Bit 7 (SPI_CNTRL0.BUSY) is read-only.
+                    s.regs[REG_SPI_CNTRL0_BYTE3] =
+                        (s.regs[REG_SPI_CNTRL0_BYTE3] & SPI_CNTRL0_BUSY) | (b & !SPI_CNTRL0_BUSY);
+                } else if REG_SPI_STATUS_RANGE.contains(&off) {
+                    // SPI_STATUS (0x4c..=0x4f) is read-only.
                 } else if (0x04..0x0c).contains(&off) && s.config.write_protected {
                     // Restricted opcode table is locked once SPI write protection is active.
                 } else {

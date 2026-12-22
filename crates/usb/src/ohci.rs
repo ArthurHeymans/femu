@@ -15,6 +15,9 @@ use crate::violation::Violation;
 pub const OHCI_MMIO_LEN: u64 = 0x1000;
 
 const FRAME_NS: u64 = 1_000_000;
+const TD_CC_DEVICE_NOT_RESPONDING: u32 = 5;
+const TD_CC_SHIFT: u32 = 28;
+const TD_CTRL_PRESERVE_MASK: u32 = 0x0fff_ffff;
 
 /// Strict OHCI host controller attached to a [`SharedBus`].
 pub struct OhciController {
@@ -275,12 +278,11 @@ impl OhciController {
             }
         }
 
-        let mut retired_any = false;
         if self.control & (1 << 4) != 0 && self.ctrl_head_ed != 0 {
-            retired_any |= self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
+            self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
         }
         if self.control & (1 << 5) != 0 && self.bulk_head_ed != 0 {
-            retired_any |= self.process_ed_list(ram, u64::from(self.bulk_head_ed));
+            self.process_ed_list(ram, u64::from(self.bulk_head_ed));
         }
         if new_frame && self.control & (1 << 2) != 0 && self.hcca != 0 {
             let slot = u64::from(self.fm_number & 31);
@@ -289,13 +291,12 @@ impl OhciController {
                     .read_u32(ram, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
                 && head != 0
             {
-                retired_any |= self.process_ed_list(ram, u64::from(head));
+                self.process_ed_list(ram, u64::from(head));
             }
         }
 
         // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9),
         // including any TDs that retired while WDH was previously latched.
-        let _ = retired_any;
         if self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0 {
             self.dma.write_u32(
                 ram,
@@ -309,8 +310,7 @@ impl OhciController {
         }
     }
 
-    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) -> bool {
-        let mut retired_any = false;
+    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) {
         for _ in 0..32 {
             if ed_addr == 0 {
                 break;
@@ -350,7 +350,6 @@ impl OhciController {
                     self.dma
                         .write_u32(ram, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
                     self.done_head = td_addr as u32;
-                    retired_any = true;
 
                     head_p = (next_td & !0xf) | (head_p & 2) | u32::from(halt);
                     self.dma
@@ -362,7 +361,6 @@ impl OhciController {
             }
             ed_addr = u64::from(next_ed & !0xf);
         }
-        retired_any
     }
 
     /// Computes OHCI 1.0a §4.3.1.3.1 two-page buffer segments for `(cbp, be)`.
@@ -423,8 +421,18 @@ impl OhciController {
                             break;
                         }
                         let take = seg_len.min(copied - done);
-                        self.dma
-                            .write_bytes(ram, "ohci_td_in", addr, 1, &data[done..done + take]);
+                        if !self.dma.write_bytes(
+                            ram,
+                            "ohci_td_in",
+                            addr,
+                            1,
+                            &data[done..done + take],
+                        ) {
+                            let new_ctrl = (ctrl & TD_CTRL_PRESERVE_MASK)
+                                | (TD_CC_DEVICE_NOT_RESPONDING << TD_CC_SHIFT);
+                            self.dma.write_u32(ram, "ohci_td_err", td_addr, 4, new_ctrl);
+                            return Some((next_td, true));
+                        }
                         done += take;
                     }
                     if copied == total_len {
@@ -456,18 +464,27 @@ impl OhciController {
         }
     }
 
-    fn read_segments(&mut self, ram: &mut Ram, segs: &[(u64, usize); 2], total: usize) -> Vec<u8> {
+    fn read_segments(
+        &mut self,
+        ram: &mut Ram,
+        segs: &[(u64, usize); 2],
+        total: usize,
+    ) -> Option<Vec<u8>> {
         let mut out = vec![0u8; total];
         let mut done = 0;
         for &(addr, seg_len) in segs {
             if seg_len == 0 {
                 continue;
             }
-            self.dma
-                .read_bytes(ram, "ohci_out", addr, 1, &mut out[done..done + seg_len]);
+            if !self
+                .dma
+                .read_bytes(ram, "ohci_out", addr, 1, &mut out[done..done + seg_len])
+            {
+                return None;
+            }
             done += seg_len;
         }
-        out
+        Some(out)
     }
 
     fn dispatch_td(
@@ -483,7 +500,9 @@ impl OhciController {
             if total_len != 8 {
                 return TransferResult::TransactionError;
             }
-            let raw = self.read_segments(ram, segs, 8);
+            let Some(raw) = self.read_segments(ram, segs, 8) else {
+                return TransferResult::TransactionError;
+            };
             let Some(setup) = SetupPacket::from_bytes(&raw) else {
                 return TransferResult::TransactionError;
             };
@@ -491,7 +510,10 @@ impl OhciController {
         }
 
         let out_buf = if dp == 1 && total_len > 0 {
-            self.read_segments(ram, segs, total_len)
+            let Some(out) = self.read_segments(ram, segs, total_len) else {
+                return TransferResult::TransactionError;
+            };
+            out
         } else {
             Vec::new()
         };
@@ -543,7 +565,9 @@ impl Device for OhciController {
             }
             _ => 0,
         };
-        u64::from(val) & width.mask()
+        let mut r = femu_bus::block::Read::new(offset, width);
+        r.supply(offset & !3, 4, u64::from(val));
+        r.finish(0)
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {

@@ -26,6 +26,7 @@ pub mod superio;
 pub mod test_board;
 pub mod tpm;
 pub mod uart;
+pub mod ucsi;
 
 use femu_bus::{Hit, Width};
 
@@ -70,6 +71,12 @@ pub trait Chipset {
     /// processor mode, which matter for shadowed ROM and SMRAM windows.
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>>;
 
+    /// Is this address the vendor ID register in an enabled PCIe configuration
+    /// window? Only consulted for unanswered word and dword memory reads.
+    fn is_ecam_vendor_id(&self, _addr: u64) -> bool {
+        false
+    }
+
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>>;
 
     /// Copies plain memory at `addr` for an instruction fetch or cache fill
@@ -79,9 +86,26 @@ pub trait Chipset {
     /// Lets devices catch up with the clock. Called every few instructions.
     fn tick(&mut self) {}
 
+    /// Whether a deep AMD C-state request should park its issuing CPU.
+    fn cc6_requested(&self) -> bool {
+        false
+    }
+
+    /// All released processors have halted with at least one wakeable core.
+    /// Devices may see repeated calls before the first interrupt.
+    fn package_idle(&mut self, _now_ns: u64) {}
+
+    /// Restore package state before a halted processor takes an interrupt.
+    fn wake_cpu(&mut self, _clock: &femu_bus::Clock) {}
+
     /// Earliest machine timestamp in nanoseconds at which a device has a
     /// scheduled event. Used when clock fast-forwarding is enabled.
     fn next_event_ns(&self) -> Option<u64> {
+        None
+    }
+
+    /// Consume a message-signalled interrupt targeting this local APIC.
+    fn take_msi(&mut self, _apic_id: u32) -> Option<u8> {
         None
     }
 
@@ -97,6 +121,9 @@ pub trait Chipset {
     }
 
     /// Returns the kind of reset requested by the chipset since the last call, if any.
+    /// [`Machine`] then resets in place through [`Chipset::warm_reset`]. A chipset
+    /// that its board rebuilds instead keeps the default and reports a pending
+    /// reset to the board runner.
     fn take_reset(&mut self) -> Option<ResetKind> {
         None
     }

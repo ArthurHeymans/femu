@@ -12,7 +12,7 @@ use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
 use crate::bd82x6x::{Hpet, MEI, Mei, MeiMmio};
-use crate::ich::{GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, PEG, SMRAMC, within};
+use crate::ich::{GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, MIB, PEG, SMRAMC, within};
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
 
@@ -317,7 +317,7 @@ impl SandyBridge {
             dmibar: Latch::default(),
             epbar: Latch::default(),
             mei: Mei::new(mei),
-            hpet: Hpet::new(clock.clone()),
+            hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
             mei_mmio: MeiMmio::new(),
             reset_control: ResetControl::default(),
@@ -343,7 +343,8 @@ impl SandyBridge {
     /// Pre-programs the memory map for a direct kernel boot without running
     /// firmware raminit: `ram_mb` of DRAM on channel 0, PAM0..6 to DRAM.
     pub fn enable_direct_ram(&mut self, ram_mb: u16) {
-        let size = u32::from(ram_mb);
+        let clamped_mb = ram_mb.min(4095);
+        let size = u32::from(clamped_mb);
         self.mchbar
             .dram
             .store(Mchbar::MAD_DIMM_CH0, Width::B4, u64::from(size / 256));
@@ -359,7 +360,7 @@ impl SandyBridge {
         for pam in &mut self.host.pam {
             pam.set(0x33);
         }
-        self.ich.ram.grow(usize::from(ram_mb) << 20);
+        self.ich.ram.grow(usize::from(clamped_mb) * MIB);
     }
 
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
@@ -545,7 +546,14 @@ impl Chipset for SandyBridge {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
         }
 
-        self.ich.decode_mmio(addr)
+        // SPI checks SMM_BWP when starting a cycle. The previous access
+        // may have come from another processor or before an SMI or RSM.
+        if let crate::ich::IchSpi::Pch(spi) = &self.ich.spi {
+            spi.set_in_smm(access.smm);
+        }
+        // Sandy Bridge owns IGD (00:02.0) directly; never fall through to
+        // IchSouthbridge's legacy GMA950 decoder when DEVEN.D2EN is clear.
+        self.ich.decode_mmio_without_igd(addr)
     }
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
@@ -577,7 +585,7 @@ impl Chipset for SandyBridge {
                 }
             }
         }
-        self.ich.decode_port(port)
+        self.ich.decode_port_without_igd(port)
     }
 }
 
@@ -605,6 +613,43 @@ mod tests {
             [(IGD, id(0x0126, 0x03_00_00))],
             Clock::new(),
         )
+    }
+
+    #[test]
+    fn lpc_bios_control_gates_pch_flash_cycles() {
+        use crate::ich::LPC;
+        use femu_spi::{BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP};
+
+        let mut sb = chipset();
+        sb.ich.lpc.rcba.set(0xfed1_c001);
+        // HSFC: one-byte program or sector erase with FGO set.
+        const PROGRAM: u64 = 5;
+        const ERASE: u64 = 7;
+        let smm_only = BIOS_CNTL_BWE | BIOS_CNTL_SMM_BWP;
+        for (control, smm, cycle, expected) in [
+            (0, false, ERASE, 0),
+            (BIOS_CNTL_BWE, false, ERASE, 0xff),
+            (smm_only, false, PROGRAM, 0xff),
+            (smm_only, true, PROGRAM, 0),
+            (smm_only, false, ERASE, 0),
+        ] {
+            let hit = sb.config(LPC, 0xdc);
+            hit.device.write(hit.offset, Width::B1, control.into());
+            let write = Access {
+                write: true,
+                fetch: false,
+                smm,
+            };
+            for (addr, width, value) in [
+                (0xfed1_f808, Width::B4, 0),
+                (0xfed1_f810, Width::B1, 0),
+                (0xfed1_f806, Width::B2, cycle),
+            ] {
+                let hit = sb.memory(addr, write).unwrap();
+                hit.device.write(hit.offset, width, value);
+            }
+            assert_eq!(sb.ich.flash.read(0, Width::B1), expected);
+        }
     }
 
     #[test]

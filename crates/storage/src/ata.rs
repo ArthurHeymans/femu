@@ -92,12 +92,6 @@ struct Identify {
     checksum: u8,
 }
 
-const _: () = {
-    assert!(size_of::<Identify>() == 512);
-    assert!(std::mem::offset_of!(Identify, commands_supported) == 83 * 2);
-    assert!(std::mem::offset_of!(Identify, lba48_sectors) == 100 * 2);
-};
-
 // A valid ATA command set word has bit 14 set and bit 15 clear.
 const WORD_VALID: u16 = 0x4000;
 

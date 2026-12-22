@@ -1,8 +1,11 @@
 //! ASPEED AST2500 64-source Vector Interrupt Controller (`0x1e6c_0000`).
 
+use femu_bus::block::{Part, Read, Write};
 use femu_bus::{Device, Line, Width};
 
 /// AST2500 VIC IRQ numbers.
+pub const IRQ_MAC1: u32 = 2;
+pub const IRQ_MAC2: u32 = 3;
 pub const IRQ_LPC: u32 = 8;
 pub const IRQ_UART1: u32 = 9;
 pub const IRQ_UART5: u32 = 10;
@@ -58,6 +61,10 @@ impl Vic {
     }
 
     pub fn line(&self, irq: u32) -> Line {
+        assert!(
+            (irq as usize) < self.lines.len(),
+            "AST2500 VIC IRQ {irq} out of range (expected 0..64)"
+        );
         self.lines[irq as usize].clone()
     }
 
@@ -89,9 +96,10 @@ impl Vic {
 }
 
 impl Device for Vic {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let aligned = offset & !3;
         let raw = self.raw_status();
-        let val = match offset {
+        let val = match aligned {
             // AST2500 VIC new mapping (base +0x80, low at +0, high at +4) + legacy aliases (+0x00..+0x38).
             0x00 | 0x80 => (raw & self.enable & !self.select) as u32,
             0x84 => ((raw & self.enable & !self.select) >> 32) as u32,
@@ -115,38 +123,55 @@ impl Device for Vic {
             0xe4 => (self.edge_latched >> 32) as u32,
             _ => 0,
         };
-        u64::from(val)
+        let mut read = Read::new(offset, width);
+        read.supply(aligned, 4, u64::from(val));
+        read.finish(0)
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let v = value as u32;
-        match offset {
-            0x0c | 0x98 => self.select = (self.select & 0xffff_ffff_0000_0000) | u64::from(v),
-            0x9c => self.select = (self.select & 0x0000_0000_ffff_ffff) | (u64::from(v) << 32),
-            0x10 | 0xa0 => self.enable |= u64::from(v),
-            0xa4 => self.enable |= u64::from(v) << 32,
-            0x14 | 0xa8 => self.enable &= !u64::from(v),
-            0xac => self.enable &= !(u64::from(v) << 32),
-            0x18 | 0xb0 => self.soft |= u64::from(v),
-            0xb4 => self.soft |= u64::from(v) << 32,
-            0x1c | 0xb8 => self.soft &= !u64::from(v),
-            0xbc => self.soft &= !(u64::from(v) << 32),
-            0x24 | 0xc0 => self.sense = (self.sense & 0xffff_ffff_0000_0000) | u64::from(v),
-            0xc4 => self.sense = (self.sense & 0x0000_0000_ffff_ffff) | (u64::from(v) << 32),
-            0x28 | 0xc8 => self.dual_edge = (self.dual_edge & 0xffff_ffff_0000_0000) | u64::from(v),
-            0xcc => {
-                self.dual_edge = (self.dual_edge & 0x0000_0000_ffff_ffff) | (u64::from(v) << 32)
-            }
-            0x2c | 0xd0 => self.event = (self.event & 0xffff_ffff_0000_0000) | u64::from(v),
-            0xd4 => self.event = (self.event & 0x0000_0000_ffff_ffff) | (u64::from(v) << 32),
-            0x38 | 0xd8 => self.edge_latched &= !u64::from(v),
-            0xdc => self.edge_latched &= !(u64::from(v) << 32),
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let aligned = offset & !3;
+        let Some(part) = Write::new(offset, width, value).part(aligned, 4) else {
+            return;
+        };
+        let write_mask = |part: &Part| part.apply(0, u64::from(u32::MAX), 0);
+        let apply_lo = |reg: &mut u64| {
+            let next = part.apply(*reg & u64::from(u32::MAX), u64::from(u32::MAX), 0);
+            let mut bytes = reg.to_le_bytes();
+            bytes[0..4].copy_from_slice(&u32::try_from(next).unwrap_or(0).to_le_bytes());
+            *reg = u64::from_le_bytes(bytes);
+        };
+        let apply_hi = |reg: &mut u64| {
+            let mut bytes = reg.to_le_bytes();
+            let cur = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            let next = part.apply(u64::from(cur), u64::from(u32::MAX), 0);
+            bytes[4..8].copy_from_slice(&u32::try_from(next).unwrap_or(0).to_le_bytes());
+            *reg = u64::from_le_bytes(bytes);
+        };
+        match aligned {
+            0x0c | 0x98 => apply_lo(&mut self.select),
+            0x9c => apply_hi(&mut self.select),
+            0x10 | 0xa0 => self.enable |= write_mask(&part),
+            0xa4 => self.enable |= write_mask(&part) << 32,
+            0x14 | 0xa8 => self.enable &= !write_mask(&part),
+            0xac => self.enable &= !(write_mask(&part) << 32),
+            0x18 | 0xb0 => self.soft |= write_mask(&part),
+            0xb4 => self.soft |= write_mask(&part) << 32,
+            0x1c | 0xb8 => self.soft &= !write_mask(&part),
+            0xbc => self.soft &= !(write_mask(&part) << 32),
+            0x24 | 0xc0 => apply_lo(&mut self.sense),
+            0xc4 => apply_hi(&mut self.sense),
+            0x28 | 0xc8 => apply_lo(&mut self.dual_edge),
+            0xcc => apply_hi(&mut self.dual_edge),
+            0x2c | 0xd0 => apply_lo(&mut self.event),
+            0xd4 => apply_hi(&mut self.event),
+            0x38 | 0xd8 => self.edge_latched &= !write_mask(&part),
+            0xdc => self.edge_latched &= !(write_mask(&part) << 32),
             _ => {}
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        let name = match offset {
+        let name = match offset & !3 {
             0x80 => "irq_status_lo",
             0x84 => "irq_status_hi",
             0x90 => "raw_status_lo",

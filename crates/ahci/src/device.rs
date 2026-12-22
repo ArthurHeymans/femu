@@ -293,6 +293,21 @@ impl SataDisk {
         }
     }
 
+    pub(crate) fn write_byte_len(&self, fis: &RegisterH2d) -> usize {
+        if matches!(
+            fis.command,
+            ATA_CMD_WRITE_DMA_EXT
+                | ATA_CMD_WRITE_DMA
+                | ATA_CMD_WRITE_SECTORS_EXT
+                | ATA_CMD_WRITE_SECTORS
+        ) {
+            let (lba, count) = decode_ata_lba_count(fis);
+            self.byte_range(lba, count).map_or(0, |(_, len)| len)
+        } else {
+            0
+        }
+    }
+
     fn byte_range(&self, lba: u64, count: u32) -> Option<(usize, usize)> {
         let end_lba = lba.checked_add(u64::from(count))?;
         if end_lba > self.sector_count() {
@@ -494,8 +509,24 @@ impl AtapiDrive {
                 if end_lba > self.sector_count() {
                     return self.check_condition(0x05, 0x21, 0x00);
                 }
-                let byte_off = (lba * u64::from(self.sector_size)) as usize;
-                let byte_len = (u64::from(count) * u64::from(self.sector_size)) as usize;
+                let Some(byte_off) = lba
+                    .checked_mul(u64::from(self.sector_size))
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return self.check_condition(0x05, 0x21, 0x00);
+                };
+                let Some(byte_len) = u64::from(count)
+                    .checked_mul(u64::from(self.sector_size))
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return self.check_condition(0x05, 0x21, 0x00);
+                };
+                if byte_off
+                    .checked_add(byte_len)
+                    .is_none_or(|end| end > self.data.len())
+                {
+                    return self.check_condition(0x05, 0x21, 0x00);
+                }
                 self.reads.set(self.reads.get() + 1);
                 self.sense = (0, 0, 0);
                 CommandOutcome::Success {

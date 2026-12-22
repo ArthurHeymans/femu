@@ -2,11 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod arith;
 mod arm;
 pub mod cp15;
 pub mod cpu;
 pub mod machine;
 pub mod mmu;
+#[cfg(kani)]
+mod proofs;
 mod thumb;
 
 use femu_bus::{Hit, Width};
@@ -22,6 +25,22 @@ pub enum Trap {
     FetchedUnmapped(u32),
 }
 
+/// Builds [`Trap::Unimplemented`] without pulling `core::fmt` and allocation
+/// into Kani CBMC harnesses.
+#[cfg(not(kani))]
+macro_rules! unimplemented_trap {
+    ($($arg:tt)*) => {
+        crate::Trap::Unimplemented(format!($($arg)*))
+    };
+}
+#[cfg(kani)]
+macro_rules! unimplemented_trap {
+    ($($arg:tt)*) => {
+        crate::Trap::Unimplemented(String::new())
+    };
+}
+pub(crate) use unimplemented_trap;
+
 /// Physical memory and interrupt environment provided to [`Cpu`].
 pub trait Env {
     fn read_phys(&mut self, addr: u32, width: Width) -> u32;
@@ -34,6 +53,11 @@ pub trait Env {
         false
     }
     fn on_wfi(&mut self) {}
+    /// Whether the system has a global exclusive monitor, which store-exclusives
+    /// to strongly ordered (MMU off) or shareable memory depend on.
+    fn global_exclusive_monitor(&self) -> bool {
+        true
+    }
     fn cp15_unmodelled(
         &mut self,
         _crn: u8,
@@ -63,6 +87,9 @@ pub trait Soc {
         None
     }
     fn tick(&mut self) {}
+    fn global_exclusive_monitor(&self) -> bool {
+        true
+    }
     fn next_event_ns(&self) -> Option<u64> {
         None
     }

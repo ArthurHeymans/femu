@@ -117,15 +117,6 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
     };
     options.finish()?;
 
-    let writable = match (read_only, mask) {
-        (true, Some(mask)) => return Err(Error::new_spanned(mask, "`ro` and `mask` conflict")),
-        (true, None) => quote!(0u64),
-        (false, Some(mask)) => quote!((#mask) as u64),
-        (false, None) => quote!(u64::MAX),
-    };
-    let w1c = w1c.map_or(quote!(0u64), |bits| quote!((#bits) as u64));
-    let reset = reset.map_or(quote!(0u64), |value| quote!((#value) as u64));
-
     // An array of registers is laid out back to back.
     let (element, count) = match &field.ty {
         Type::Array(array) => (&*array.elem, Some(&array.len)),
@@ -133,6 +124,22 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
     };
     let size = quote!(<<#element as ::femu_bus::Register>::Value as ::femu_bus::Word>::BYTES);
     let value = quote!(<<#element as ::femu_bus::Register>::Value as ::femu_bus::Word>);
+    let word_ty = quote!(<#element as ::femu_bus::Register>::Value);
+
+    let writable = match (read_only, mask) {
+        (true, Some(mask)) => return Err(Error::new_spanned(mask, "`ro` and `mask` conflict")),
+        (true, None) => quote!(0u64),
+        (false, Some(mask)) => quote!(::femu_bus::Word::to_u64({ let v: #word_ty = #mask; v })),
+        (false, None) => quote!(u64::MAX),
+    };
+    let w1c = w1c.map_or(
+        quote!(0u64),
+        |bits| quote!(::femu_bus::Word::to_u64({ let v: #word_ty = #bits; v })),
+    );
+    let reset = reset.map_or(
+        quote!(0u64),
+        |val| quote!(::femu_bus::Word::to_u64({ let v: #word_ty = #val; v })),
+    );
 
     if let Some(count) = count {
         if let Some(hook) = read_hook.or(write_hook) {
@@ -265,7 +272,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     {
         let mut options: Options = attr.parse_args()?;
         if let Some(value) = options.value("fill")? {
-            fill = quote!((#value) as u8);
+            fill = quote!({ let v: u8 = #value; v });
         }
         if let Some(hook) = options.value("reset")? {
             after_reset = Some(quote!(#hook(self);));
@@ -327,14 +334,29 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     });
     Ok(quote! {
         const _: () = {
-            #[allow(clippy::identity_op)]
+            #[allow(
+                clippy::identity_op,
+                reason = "generated register offsets include base + 0 terms"
+            )]
+            #[expect(
+                clippy::allow_attributes,
+                reason = "proc-macro output may not trigger identity_op on every caller"
+            )]
             impl #impl_generics #ty #ty_generics #where_clause {
                 #(#constants)*
                 const OVERLAP_CHECK: () = { #(#overlaps)* };
             }
             #eager_check
 
-            #[allow(clippy::identity_op, unused_variables)]
+            #[allow(
+                clippy::identity_op,
+                unused_variables,
+                reason = "generated Device methods may have zero offsets or empty field lists"
+            )]
+            #[expect(
+                clippy::allow_attributes,
+                reason = "proc-macro output varies per caller struct"
+            )]
             impl #impl_generics ::femu_bus::Device for #ty #ty_generics #where_clause {
                 fn read(&mut self, offset: u64, width: ::femu_bus::Width) -> u64 {
                     let () = Self::OVERLAP_CHECK;
@@ -344,6 +366,7 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 }
 
                 fn write(&mut self, offset: u64, width: ::femu_bus::Width, value: u64) {
+                    let () = Self::OVERLAP_CHECK;
                     let access = ::femu_bus::block::Write::new(offset, width, value);
                     #(#writes)*
                 }

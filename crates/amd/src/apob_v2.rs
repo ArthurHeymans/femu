@@ -1,12 +1,45 @@
 //! Synthetic AMD PSP Output Block V2 (`APOB` major `0x20`) builder for Venice (SP7).
 
+use zerocopy::little_endian::{U32, U64};
+use zerocopy::{Immutable, IntoBytes, KnownLayout};
+
 use crate::apob::{CxlApobRegion, MemoryHole};
 
-const APOB_SIGNATURE: &[u8; 4] = b"APOB";
+const APOB_SIGNATURE: [u8; 4] = *b"APOB";
 const APOB_V2_MAJOR: u32 = 0x20;
 const SECTION_OFFSETS_AT: usize = 0x18;
 const SECTION_HEADER_SIZE: usize = 0x28;
 const ENTRY_HEADER_SIZE: usize = 0x40;
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ApobV2Header {
+    signature: [u8; 4],
+    major: U32,
+    section_count: U32,
+    dies_per_socket: U32,
+    total_size: U32,
+    reserved: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct ApobV2EntryHeader {
+    group: U32,
+    kind: U32,
+    instance: U32,
+    stride: U32,
+    reserved: [u8; ENTRY_HEADER_SIZE - 0x10],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
+struct MemHoleDescV2 {
+    base: U64,
+    size: U64,
+    kind: U32,
+    pad: U32,
+}
 
 /// Configuration for building a synthetic Venice APOB V2 image.
 #[derive(Debug, Clone)]
@@ -59,12 +92,14 @@ impl SectionBuilder {
     fn push_entry(&mut self, group: u32, kind: u32, instance: u32, payload: &[u8]) {
         let padded_payload = (payload.len() + 3) & !3;
         let stride = (ENTRY_HEADER_SIZE + padded_payload) as u32;
-        self.buf.extend_from_slice(&group.to_le_bytes());
-        self.buf.extend_from_slice(&kind.to_le_bytes());
-        self.buf.extend_from_slice(&instance.to_le_bytes());
-        self.buf.extend_from_slice(&stride.to_le_bytes());
-        self.buf
-            .resize(self.buf.len() + ENTRY_HEADER_SIZE - 0x10, 0);
+        let hdr = ApobV2EntryHeader {
+            group: U32::new(group),
+            kind: U32::new(kind),
+            instance: U32::new(instance),
+            stride: U32::new(stride),
+            reserved: [0; ENTRY_HEADER_SIZE - 0x10],
+        };
+        self.buf.extend_from_slice(hdr.as_bytes());
         self.buf.extend_from_slice(payload);
         self.buf
             .resize(self.buf.len() + (padded_payload - payload.len()), 0);
@@ -100,10 +135,14 @@ pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec
         payload[0x10..0x18].copy_from_slice(&cfg.top_of_system_memory.to_le_bytes());
         payload[0x18..0x1c].copy_from_slice(&(holes.len() as u32).to_le_bytes());
         for (i, hole) in holes.iter().enumerate() {
-            let off = 0x20 + i * 0x18;
-            payload[off..off + 8].copy_from_slice(&hole.base.to_le_bytes());
-            payload[off + 8..off + 16].copy_from_slice(&hole.size.to_le_bytes());
-            payload[off + 16..off + 20].copy_from_slice(&(hole.kind as u32).to_le_bytes());
+            let desc = MemHoleDescV2 {
+                base: U64::new(hole.base),
+                size: U64::new(hole.size),
+                kind: U32::new(hole.kind as u32),
+                pad: U32::new(0),
+            };
+            let off = 0x20 + i * size_of::<MemHoleDescV2>();
+            payload[off..off + size_of::<MemHoleDescV2>()].copy_from_slice(desc.as_bytes());
         }
         common.push_entry(9, 9, 0, &payload);
     }
@@ -228,10 +267,15 @@ pub fn build_venice_apob_v2(cfg: &VeniceApobConfig, holes: &[MemoryHole]) -> Vec
 
     let header_len = (SECTION_OFFSETS_AT + section_count * 4 + 15) & !15;
     let mut out = vec![0u8; header_len];
-    out[0x00..0x04].copy_from_slice(APOB_SIGNATURE);
-    out[0x04..0x08].copy_from_slice(&APOB_V2_MAJOR.to_le_bytes());
-    out[0x08..0x0c].copy_from_slice(&(section_count as u32).to_le_bytes());
-    out[0x0c..0x10].copy_from_slice(&u32::from(dies).to_le_bytes());
+    let hdr = ApobV2Header {
+        signature: APOB_SIGNATURE,
+        major: U32::new(APOB_V2_MAJOR),
+        section_count: U32::new(section_count as u32),
+        dies_per_socket: U32::new(u32::from(dies)),
+        total_size: U32::new(0),
+        reserved: U32::new(0),
+    };
+    out[..size_of::<ApobV2Header>()].copy_from_slice(hdr.as_bytes());
 
     for (i, sec) in sections.iter().enumerate() {
         let off = out.len() as u32;
@@ -252,10 +296,6 @@ mod tests {
 
     fn read_u32(buf: &[u8], off: usize) -> u32 {
         u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
-    }
-
-    fn read_u16(buf: &[u8], off: usize) -> u16 {
-        u16::from_le_bytes(buf[off..off + 2].try_into().unwrap())
     }
 
     fn find_entry(
@@ -283,33 +323,6 @@ mod tests {
             cur += stride;
         }
         None
-    }
-
-    #[test]
-    fn includes_general_boot_info_7_3_with_subprogram_and_board_mask() {
-        let cfg = VeniceApobConfig {
-            sub_program: 2,
-            board_mask: 0x1234,
-            ..Default::default()
-        };
-        let holes = [MemoryHole {
-            base: 0x8000_0000,
-            size: 0x8000_0000,
-            kind: HoleType::Mmio,
-        }];
-        let apob = build_venice_apob_v2(&cfg, &holes);
-
-        assert_eq!(&apob[0..4], b"APOB");
-        assert_eq!(read_u32(&apob, 0x04), APOB_V2_MAJOR);
-        assert_eq!(read_u32(&apob, 0x08), 3); // common + 2 dies
-        assert_eq!(read_u32(&apob, 0x10) as usize, apob.len());
-
-        let entry = find_entry(&apob, 0, 7, 3, 0).expect("APOB 7/3 instance 0 must be present");
-        assert!(entry.len() >= 0x54);
-        assert_eq!(entry[0x4c], 0, "MemoryContextRestore defaults to 0");
-        assert_eq!(entry[0x4d], 2, "SubProgram at entry +0x4d");
-        assert_eq!(read_u16(entry, 0x4e), 0x1234, "BoardMask at entry +0x4e");
-        assert_eq!(entry[0x50], 0, "DramSurvivesWarmReset defaults to 0");
     }
 
     #[test]

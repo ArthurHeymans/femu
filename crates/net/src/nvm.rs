@@ -220,6 +220,11 @@ impl GbeFlash {
             (0x10, Width::B2) => {
                 self.fdata0 = (self.fdata0 & 0xFFFF_0000) | (value as u32 & 0xFFFF);
             }
+            (0x12, Width::B2) => {
+                let mut bytes = self.fdata0.to_le_bytes();
+                bytes[2..4].copy_from_slice(&value.to_le_bytes()[..2]);
+                self.fdata0 = u32::from_le_bytes(bytes);
+            }
             _ => {}
         }
     }

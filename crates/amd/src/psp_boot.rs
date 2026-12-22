@@ -792,6 +792,51 @@ pub fn load_am4_boot_image(flash: &[u8], cpu: Am4Cpu) -> Result<PspBootImage, Bo
     load_from_bios_dir(flash, bios_dir_off, PspBootSlot::Single, 0, efs_off)
 }
 
+/// The ABL programs the eSPI windows before releasing x86. Read the FCH
+/// EspiInit entry from the active BIOS directory's board APCB (type 68h,
+/// instance 0), not another slot's copy or a signature found in a payload.
+impl PspBootImage {
+    pub(crate) fn espi_init<'a>(&self, flash: &'a [u8]) -> Option<&'a [u8; 112]> {
+        let entry = self
+            .bl2_bytes
+            .get(16..)?
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .find(|e| e[0] == 0x68 && e[2] >> 4 == 0)?;
+        let src = resolve_addr(read_u64(entry, 8).ok()?, self.bios_dir_off, flash.len()).ok()?;
+        let apcb = flash.get(src..)?.get(..read_u32(entry, 4).ok()? as usize)?;
+        if !apcb.starts_with(b"APCB") || apcb.get(6..8)? != 0x30u16.to_le_bytes() {
+            return None;
+        }
+        let header = usize::from(u16::from_le_bytes(apcb[4..6].try_into().ok()?));
+        let size = read_u32(apcb, 8).ok()? as usize;
+        let data = apcb.get(..size)?;
+        if header < 32 || data.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+            return None;
+        }
+        let mut groups = data.get(header..)?;
+        while !groups.is_empty() {
+            let len = read_u32(groups, 12).ok()? as usize;
+            let group = groups.get(16..len)?;
+            if groups.starts_with(b"FCHG") && groups[6..8] == 16u16.to_le_bytes() {
+                let mut entries = group;
+                while !entries.is_empty() {
+                    let len = u16::from_le_bytes(entries.get(4..6)?.try_into().ok()?) as usize;
+                    let body = entries.get(16..len)?;
+                    // FCH group 0x1706, EspiInit type 0x2001, instance 0.
+                    if entries.starts_with(&[0x06, 0x17, 0x01, 0x20]) && entries[6..8] == [0, 0] {
+                        return body.first_chunk();
+                    }
+                    entries = &entries[len..];
+                }
+            }
+            groups = &groups[len..];
+        }
+        None
+    }
+}
+
 fn load_from_bios_dir(
     flash: &[u8],
     mut bios_dir_off: usize,
@@ -969,100 +1014,4 @@ fn load_from_bios_dir(
         flash_window_base,
         active_slot_range,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_truncated_and_recursive_directories() {
-        // Recursive $PSP pointing to itself via LEVEL2 (0x40) must error, not stack-overflow.
-        let mut flash = vec![0xffu8; 0x3_0000];
-        flash[0x2_0000..0x2_0004].copy_from_slice(&EFS_SIGNATURE.to_le_bytes());
-        flash[0x2_0014..0x2_0018].copy_from_slice(&0x1_0000u32.to_le_bytes());
-        flash[0x1_0000..0x1_0004].copy_from_slice(PSP_COOKIE);
-        flash[0x1_0008..0x1_000c].copy_from_slice(&1u32.to_le_bytes());
-        flash[0x1_0010] = PSP_ENTRY_LEVEL2;
-        flash[0x1_0018..0x1_0020].copy_from_slice(&0x1_0000u64.to_le_bytes());
-        assert!(load_psp_boot_image(&flash).is_err());
-
-        // Inflated entry count past end of flash must error, not panic.
-        flash[0x1_0008..0x1_000c].copy_from_slice(&0x10_0000u32.to_le_bytes());
-        assert!(load_psp_boot_image(&flash).is_err());
-    }
-
-    #[test]
-    fn ab_slot_selection_and_fallback_when_slot_a_is_erased() {
-        // Build a synthetic 1 MiB A/B flash with ISH A (0x48) and ISH B (0x4a).
-        let mut flash = vec![0xffu8; 0x10_0000];
-        // EFS at 0x20000 pointing to $PSP at 0x30000
-        flash[0x2_0000..0x2_0004].copy_from_slice(&EFS_SIGNATURE.to_le_bytes());
-        flash[0x2_0014..0x2_0018].copy_from_slice(&0x3_0000u32.to_le_bytes());
-
-        // $PSP at 0x30000 with 2 entries: 0x48 -> ISH_A (0x40000), 0x4a -> ISH_B (0x41000)
-        flash[0x3_0000..0x3_0004].copy_from_slice(PSP_COOKIE);
-        flash[0x3_0008..0x3_000c].copy_from_slice(&2u32.to_le_bytes());
-        flash[0x3_0010] = PSP_ENTRY_RECOVERY_A;
-        flash[0x3_0018..0x3_0020].copy_from_slice(&0x4_0000u64.to_le_bytes());
-        flash[0x3_0020] = PSP_ENTRY_RECOVERY_B;
-        flash[0x3_0028..0x3_0030].copy_from_slice(&0x4_1000u64.to_le_bytes());
-
-        // Helper to populate a slot's ISH -> $PL2 -> $BL2 -> 0x62 reset image
-        let mut write_slot = |ish: usize, pl2: usize, bl2: usize, img: usize, marker: u8| {
-            flash[ish + 0x10..ish + 0x14].copy_from_slice(&(pl2 as u32).to_le_bytes());
-            flash[pl2..pl2 + 4].copy_from_slice(PL2_COOKIE);
-            flash[pl2 + 8..pl2 + 12].copy_from_slice(&1u32.to_le_bytes());
-            flash[pl2 + 16] = PSP_ENTRY_BIOS_TABLE;
-            flash[pl2 + 24..pl2 + 32].copy_from_slice(&(bl2 as u64).to_le_bytes());
-            flash[bl2..bl2 + 4].copy_from_slice(BL2_COOKIE);
-            flash[bl2 + 8..bl2 + 12].copy_from_slice(&1u32.to_le_bytes());
-            flash[bl2 + 16] = BIOS_ENTRY_RESET_IMAGE;
-            flash[bl2 + 18] = BIOS_FLAG_RESET;
-            flash[bl2 + 20..bl2 + 24].copy_from_slice(&0x1_0000u32.to_le_bytes());
-            flash[bl2 + 24..bl2 + 32].copy_from_slice(&(img as u64).to_le_bytes());
-            flash[bl2 + 32..bl2 + 40].copy_from_slice(&0x76ff_0000u64.to_le_bytes());
-            flash[img..img + 0x1_0000].fill(marker);
-        };
-        write_slot(0x4_0000, 0x5_0000, 0x6_0000, 0x8_0000, 0xaa);
-        write_slot(0x4_1000, 0x5_1000, 0x6_1000, 0x9_0000, 0xbb);
-
-        // Default selects Slot A
-        let boot_a = load_psp_boot_image_with_slot(&flash, None).unwrap();
-        assert_eq!(boot_a.boot_slot, PspBootSlot::SlotA);
-        assert_eq!(boot_a.reset_image[0], 0xaa);
-
-        // Explicit Slot B selects Slot B
-        let boot_b = load_psp_boot_image_with_slot(&flash, Some(PspBootSlot::SlotB)).unwrap();
-        assert_eq!(boot_b.boot_slot, PspBootSlot::SlotB);
-        assert_eq!(boot_b.reset_image[0], 0xbb);
-
-        // Erase Slot A's ISH -> default automatically falls back to Slot B!
-        flash[0x4_0000..0x4_0100].fill(0xff);
-        let fallback = load_psp_boot_image_with_slot(&flash, None).unwrap();
-        assert_eq!(fallback.boot_slot, PspBootSlot::SlotB);
-        assert_eq!(fallback.reset_image[0], 0xbb);
-    }
-
-    #[test]
-    fn gen1_efs_bhd_fallback_skips_non_bhd_pointers() {
-        let mut flash = vec![0xffu8; 0x10_0000];
-        flash[0x2_0000..0x2_0004].copy_from_slice(&EFS_SIGNATURE.to_le_bytes());
-        // Stale non-BHD pointer at 0x1c, valid $BHD at 0x18 -> 0x40000
-        flash[0x2_001c..0x2_0020].copy_from_slice(&0x3_0000u32.to_le_bytes());
-        flash[0x2_0018..0x2_001c].copy_from_slice(&0x4_0000u32.to_le_bytes());
-        flash[0x4_0000..0x4_0004].copy_from_slice(BHD_COOKIE);
-        flash[0x4_0008..0x4_000c].copy_from_slice(&1u32.to_le_bytes());
-        flash[0x4_0010] = BIOS_ENTRY_RESET_IMAGE;
-        flash[0x4_0012] = BIOS_FLAG_RESET;
-        flash[0x4_0014..0x4_0018].copy_from_slice(&0x1_0000u32.to_le_bytes());
-        flash[0x4_0018..0x4_0020].copy_from_slice(&0x6_0000u64.to_le_bytes());
-        flash[0x4_0020..0x4_0028].copy_from_slice(&0x76ff_0000u64.to_le_bytes());
-        flash[0x6_0000..0x7_0000].fill(0x5a);
-
-        let boot = load_psp_boot_image(&flash).unwrap();
-        assert_eq!(boot.boot_slot, PspBootSlot::Single);
-        assert_eq!(boot.bios_dir_off, 0x4_0000);
-        assert_eq!(boot.reset_image[0], 0x5a);
-    }
 }

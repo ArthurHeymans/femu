@@ -2,20 +2,12 @@
 
 use femu_bus::Width;
 
-use crate::cpu::{CPSR_C, CPSR_E, Cpu, Exception};
+use crate::arith::{add_with_carry, shift_imm, shift_reg};
+use crate::arm::{rev16, revsh};
+use crate::cpu::{CPSR_C, CPSR_E, Cpu, Exception, Stop};
 use crate::{Env, Trap};
 
-fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
-    let c = u64::from(carry_in);
-    let unsigned = u64::from(a) + u64::from(b) + c;
-    let res = unsigned as u32;
-    let carry = unsigned > 0xffff_ffff;
-    let signed = (a as i32 as i64) + (b as i32 as i64) + (carry_in as i64);
-    let overflow = signed != (res as i32 as i64);
-    (res, carry, overflow)
-}
-
-pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
+pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Stop> {
     let top3 = instr >> 13;
     match top3 {
         // Shift by immediate / Add / Sub (000)
@@ -45,31 +37,7 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let imm5 = ((instr >> 6) & 0x1f) as u32;
                 let val = cpu.reg(rm);
                 let c_in = cpu.cpsr & CPSR_C != 0;
-                let (res, c) = match op {
-                    0 => {
-                        if imm5 == 0 {
-                            (val, c_in)
-                        } else {
-                            (val << imm5, (val >> (32 - imm5)) & 1 != 0)
-                        }
-                    }
-                    1 => {
-                        if imm5 == 0 {
-                            (0, val >> 31 != 0)
-                        } else {
-                            (val >> imm5, (val >> (imm5 - 1)) & 1 != 0)
-                        }
-                    }
-                    2 => {
-                        if imm5 == 0 {
-                            let s = val >> 31 != 0;
-                            (if s { u32::MAX } else { 0 }, s)
-                        } else {
-                            (((val as i32) >> imm5) as u32, (val >> (imm5 - 1)) & 1 != 0)
-                        }
-                    }
-                    _ => unreachable!(),
-                };
+                let (res, c) = shift_imm(val, u32::from(op), imm5, c_in);
                 cpu.set_reg(rd, res);
                 cpu.set_nzc(res, c);
             }
@@ -106,17 +74,17 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
         // ALU / Hi-reg / PC-rel LDR / Reg-offset LDR/STR (010)
         2 => {
             if (instr & 0xfc00) == 0x4000 {
-                exec_alu(cpu, instr)
+                Ok(exec_alu(cpu, instr)?)
             } else if (instr & 0xfc00) == 0x4400 {
-                exec_hi_reg(cpu, instr)
+                Ok(exec_hi_reg(cpu, instr)?)
             } else if (instr & 0xf800) == 0x4800 {
                 // LDR Rd, [PC, #imm8*4]
                 let rd = ((instr >> 8) & 7) as usize;
                 let off = u32::from(instr & 0xff) << 2;
                 let addr = (cpu.reg(15) & !3).wrapping_add(off);
-                match cpu.read_mem(env, addr, Width::B4, false) {
-                    Ok(v) => cpu.set_reg(rd, v),
-                    Err(f) => cpu.data_abort(f),
+                {
+                    let v = cpu.read_mem(env, addr, Width::B4, false)?;
+                    cpu.set_reg(rd, v);
                 }
                 Ok(())
             } else {
@@ -128,40 +96,34 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let addr = cpu.reg(rn).wrapping_add(cpu.reg(rm));
                 match op {
                     0 => {
-                        if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rd), false) {
-                            cpu.data_abort(f);
-                        }
+                        cpu.write_mem(env, addr, Width::B4, cpu.reg(rd), false)?;
                     }
                     1 => {
-                        if let Err(f) = cpu.write_mem(env, addr, Width::B2, cpu.reg(rd), false) {
-                            cpu.data_abort(f);
-                        }
+                        cpu.write_mem(env, addr, Width::B2, cpu.reg(rd), false)?;
                     }
                     2 => {
-                        if let Err(f) = cpu.write_mem(env, addr, Width::B1, cpu.reg(rd), false) {
-                            cpu.data_abort(f);
-                        }
+                        cpu.write_mem(env, addr, Width::B1, cpu.reg(rd), false)?;
                     }
-                    3 => match cpu.read_mem(env, addr, Width::B1, false) {
-                        Ok(v) => cpu.set_reg(rd, (v as i8) as i32 as u32),
-                        Err(f) => cpu.data_abort(f),
-                    },
-                    4 => match cpu.read_mem(env, addr, Width::B4, false) {
-                        Ok(v) => cpu.set_reg(rd, v),
-                        Err(f) => cpu.data_abort(f),
-                    },
-                    5 => match cpu.read_mem(env, addr, Width::B2, false) {
-                        Ok(v) => cpu.set_reg(rd, v & 0xffff),
-                        Err(f) => cpu.data_abort(f),
-                    },
-                    6 => match cpu.read_mem(env, addr, Width::B1, false) {
-                        Ok(v) => cpu.set_reg(rd, v & 0xff),
-                        Err(f) => cpu.data_abort(f),
-                    },
-                    7 => match cpu.read_mem(env, addr, Width::B2, false) {
-                        Ok(v) => cpu.set_reg(rd, (v as i16) as i32 as u32),
-                        Err(f) => cpu.data_abort(f),
-                    },
+                    3 => {
+                        let v = cpu.read_mem(env, addr, Width::B1, false)?;
+                        cpu.set_reg(rd, (v as i8) as i32 as u32);
+                    }
+                    4 => {
+                        let v = cpu.read_mem(env, addr, Width::B4, false)?;
+                        cpu.set_reg(rd, v);
+                    }
+                    5 => {
+                        let v = cpu.read_mem(env, addr, Width::B2, false)?;
+                        cpu.set_reg(rd, v & 0xffff);
+                    }
+                    6 => {
+                        let v = cpu.read_mem(env, addr, Width::B1, false)?;
+                        cpu.set_reg(rd, v & 0xff);
+                    }
+                    7 => {
+                        let v = cpu.read_mem(env, addr, Width::B2, false)?;
+                        cpu.set_reg(rd, (v as i16) as i32 as u32);
+                    }
                     _ => unreachable!(),
                 }
                 Ok(())
@@ -181,12 +143,12 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
             };
             let addr = cpu.reg(rn).wrapping_add(off);
             if l {
-                match cpu.read_mem(env, addr, width, false) {
-                    Ok(v) => cpu.set_reg(rd, v),
-                    Err(f) => cpu.data_abort(f),
+                {
+                    let v = cpu.read_mem(env, addr, width, false)?;
+                    cpu.set_reg(rd, v);
                 }
-            } else if let Err(f) = cpu.write_mem(env, addr, width, cpu.reg(rd), false) {
-                cpu.data_abort(f);
+            } else {
+                cpu.write_mem(env, addr, width, cpu.reg(rd), false)?;
             }
             Ok(())
         }
@@ -199,12 +161,12 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let rd = (instr & 7) as usize;
                 let addr = cpu.reg(rn).wrapping_add(off);
                 if l {
-                    match cpu.read_mem(env, addr, Width::B2, false) {
-                        Ok(v) => cpu.set_reg(rd, v & 0xffff),
-                        Err(f) => cpu.data_abort(f),
+                    {
+                        let v = cpu.read_mem(env, addr, Width::B2, false)?;
+                        cpu.set_reg(rd, v & 0xffff);
                     }
-                } else if let Err(f) = cpu.write_mem(env, addr, Width::B2, cpu.reg(rd), false) {
-                    cpu.data_abort(f);
+                } else {
+                    cpu.write_mem(env, addr, Width::B2, cpu.reg(rd), false)?;
                 }
             } else {
                 let l = (instr >> 11) & 1 != 0;
@@ -212,12 +174,12 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let off = u32::from(instr & 0xff) << 2;
                 let addr = cpu.reg(13).wrapping_add(off);
                 if l {
-                    match cpu.read_mem(env, addr, Width::B4, false) {
-                        Ok(v) => cpu.set_reg(rd, v),
-                        Err(f) => cpu.data_abort(f),
+                    {
+                        let v = cpu.read_mem(env, addr, Width::B4, false)?;
+                        cpu.set_reg(rd, v);
                     }
-                } else if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rd), false) {
-                    cpu.data_abort(f);
+                } else {
+                    cpu.write_mem(env, addr, Width::B4, cpu.reg(rd), false)?;
                 }
             }
             Ok(())
@@ -243,16 +205,16 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 let list = instr & 0xff;
                 let mut addr = cpu.reg(rn);
                 if l {
-                    for i in 0..8 {
+                    let mut loaded = [0u32; 8];
+                    for (i, slot) in loaded.iter_mut().enumerate() {
                         if list & (1 << i) != 0 {
-                            match cpu.read_mem(env, addr, Width::B4, false) {
-                                Ok(v) => cpu.set_reg(i, v),
-                                Err(f) => {
-                                    cpu.data_abort(f);
-                                    return Ok(());
-                                }
-                            }
+                            *slot = cpu.read_mem(env, addr, Width::B4, false)?;
                             addr = addr.wrapping_add(4);
+                        }
+                    }
+                    for (i, &val) in loaded.iter().enumerate() {
+                        if list & (1 << i) != 0 {
+                            cpu.set_reg(i, val);
                         }
                     }
                     if list & (1 << rn) == 0 {
@@ -261,10 +223,7 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
                 } else {
                     for i in 0..8 {
                         if list & (1 << i) != 0 {
-                            if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(i), false) {
-                                cpu.data_abort(f);
-                                return Ok(());
-                            }
+                            cpu.write_mem(env, addr, Width::B4, cpu.reg(i), false)?;
                             addr = addr.wrapping_add(4);
                         }
                     }
@@ -342,43 +301,17 @@ fn exec_alu(cpu: &mut Cpu, instr: u16) -> Result<(), Trap> {
             cpu.set_nz(r);
         }
         2 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if s < 32 {
-                (a << s, (a >> (32 - s)) & 1 != 0)
-            } else if s == 32 {
-                (0, a & 1 != 0)
-            } else {
-                (0, false)
-            };
+            let (r, c) = shift_reg(a, 0, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
         3 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if s < 32 {
-                (a >> s, (a >> (s - 1)) & 1 != 0)
-            } else if s == 32 {
-                (0, a >> 31 != 0)
-            } else {
-                (0, false)
-            };
+            let (r, c) = shift_reg(a, 1, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
         4 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if s < 32 {
-                (((a as i32) >> s) as u32, (a >> (s - 1)) & 1 != 0)
-            } else {
-                let sign = a >> 31 != 0;
-                (if sign { u32::MAX } else { 0 }, sign)
-            };
+            let (r, c) = shift_reg(a, 2, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
@@ -393,14 +326,7 @@ fn exec_alu(cpu: &mut Cpu, instr: u16) -> Result<(), Trap> {
             cpu.set_nzcv(r, c, v);
         }
         7 => {
-            let s = b & 0xff;
-            let (r, c) = if s == 0 {
-                (a, c_in)
-            } else if (s & 31) == 0 {
-                (a, a >> 31 != 0)
-            } else {
-                (a.rotate_right(s & 31), (a >> ((s & 31) - 1)) & 1 != 0)
-            };
+            let (r, c) = shift_reg(a, 3, b, c_in);
             cpu.set_reg(rd, r);
             cpu.set_nzc(r, c);
         }
@@ -473,7 +399,7 @@ fn exec_hi_reg(cpu: &mut Cpu, instr: u16) -> Result<(), Trap> {
     Ok(())
 }
 
-fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> {
+fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Stop> {
     if (instr & 0xff00) == 0xb000 {
         let imm = u32::from(instr & 0x7f) << 2;
         let sp = cpu.reg(13);
@@ -509,13 +435,9 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
         let v = cpu.reg(rm);
         let res = match op {
             0 => v.swap_bytes(),
-            1 => {
-                let lo = (v as u16).swap_bytes();
-                let hi = ((v >> 16) as u16).swap_bytes();
-                u32::from(lo) | (u32::from(hi) << 16)
-            }
-            3 => (v as u16).swap_bytes() as i16 as i32 as u32,
-            _ => return Err(Trap::Unimplemented(format!("Thumb rev {instr:#06x}"))),
+            1 => rev16(v),
+            3 => revsh(v),
+            _ => return Err(crate::unimplemented_trap!("Thumb rev {instr:#06x}").into()),
         };
         cpu.set_reg(rd, res);
         return Ok(());
@@ -527,48 +449,41 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
         let list = instr & 0xff;
         if pop {
             let mut sp = cpu.reg(13);
-            for i in 0..8 {
+            let mut loaded = [0u32; 8];
+            for (i, slot) in loaded.iter_mut().enumerate() {
                 if list & (1 << i) != 0 {
-                    match cpu.read_mem(env, sp, Width::B4, false) {
-                        Ok(v) => cpu.set_reg(i, v),
-                        Err(f) => {
-                            cpu.data_abort(f);
-                            return Ok(());
-                        }
-                    }
+                    *slot = cpu.read_mem(env, sp, Width::B4, false)?;
                     sp = sp.wrapping_add(4);
                 }
             }
-            if pc_lr {
-                match cpu.read_mem(env, sp, Width::B4, false) {
-                    Ok(v) => {
-                        cpu.set_reg(13, sp.wrapping_add(4));
-                        cpu.branch_exchange(v);
-                        return Ok(());
-                    }
-                    Err(f) => {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
+            let pc_val = if pc_lr {
+                let v = cpu.read_mem(env, sp, Width::B4, false)?;
+                sp = sp.wrapping_add(4);
+                Some(v)
+            } else {
+                None
+            };
+            for (i, &val) in loaded.iter().enumerate() {
+                if list & (1 << i) != 0 {
+                    cpu.set_reg(i, val);
                 }
             }
             cpu.set_reg(13, sp);
+            if let Some(v) = pc_val {
+                cpu.branch_exchange(v);
+            }
         } else {
             let count = list.count_ones() + u32::from(pc_lr);
             let new_sp = cpu.reg(13).wrapping_sub(count * 4);
             let mut addr = new_sp;
             for i in 0..8 {
                 if list & (1 << i) != 0 {
-                    if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(i), false) {
-                        cpu.data_abort(f);
-                        return Ok(());
-                    }
+                    cpu.write_mem(env, addr, Width::B4, cpu.reg(i), false)?;
                     addr = addr.wrapping_add(4);
                 }
             }
-            if pc_lr && let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(14), false) {
-                cpu.data_abort(f);
-                return Ok(());
+            if pc_lr {
+                cpu.write_mem(env, addr, Width::B4, cpu.reg(14), false)?;
             }
             cpu.set_reg(13, new_sp);
         }
@@ -601,5 +516,5 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Trap> 
         cpu.take_exception(Exception::PrefetchAbort);
         return Ok(());
     }
-    Err(Trap::Unimplemented(format!("Thumb misc {instr:#06x}")))
+    Err(crate::unimplemented_trap!("Thumb misc {instr:#06x}").into())
 }

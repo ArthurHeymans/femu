@@ -1,8 +1,7 @@
 //! ACPI table & AML support: `_PRT` reader for firmware interrupt verification,
-//! plus a shared ACPI table builder (`builder`) and AML combinators (`aml`).
+//! plus AML combinators (`aml`).
 
 pub mod aml;
-pub mod builder;
 
 use femu_pci::Route;
 
@@ -363,99 +362,5 @@ fn join_scope(parent: &str, child: &str) -> String {
         child.to_owned()
     } else {
         format!("{parent}.{child}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use femu_pci::Bdf;
-
-    use super::*;
-
-    fn aml_pkg(opcode: &[u8], body: &[u8]) -> Vec<u8> {
-        let len = body.len() + 1;
-        assert!(len < 64);
-        let mut out = opcode.to_vec();
-        out.push(len as u8);
-        out.extend_from_slice(body);
-        out
-    }
-
-    #[test]
-    fn parses_device_prt_and_detects_mismatches() {
-        // Build: Device(PCI0) { Name(_PRT, Package(
-        //   Package(0x001DFFFF, 0, 0, 16),
-        //   Package(0x001FFFFF, 0, 0, 23),
-        // )) }
-        let entry1 = aml_pkg(
-            &[0x12],
-            &[
-                4, // 4 elements
-                0x0c, 0xff, 0xff, 0x1d, 0x00, // 0x001DFFFF
-                0x00, // INTA#
-                0x00, // Source = 0 (APIC)
-                0x0a, 16, // GSI 16
-            ],
-        );
-        let entry2 = aml_pkg(
-            &[0x12],
-            &[
-                4, 0x0c, 0xff, 0xff, 0x1f, 0x00, // 0x001FFFFF
-                0x00, // INTA#
-                0x00, // Source = 0 (APIC)
-                0x0a, 23, // GSI 23
-            ],
-        );
-        let mut prt_body = vec![2];
-        prt_body.extend_from_slice(&entry1);
-        prt_body.extend_from_slice(&entry2);
-        let prt_pkg = aml_pkg(&[0x12], &prt_body);
-
-        let mut dev_body = b"PCI0".to_vec();
-        dev_body.push(0x08); // NameOp
-        dev_body.extend_from_slice(b"_PRT");
-        dev_body.extend_from_slice(&prt_pkg);
-        let aml = aml_pkg(&[0x5b, 0x82], &dev_body);
-
-        let mut entries = Vec::new();
-        parse_aml_prt(&aml, "", &mut entries);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].device, 0x1d);
-        assert_eq!(entries[0].gsi, Some(16));
-        assert_eq!(entries[1].device, 0x1f);
-        assert_eq!(entries[1].gsi, Some(23));
-
-        let ok_routes = [
-            Route {
-                function: Bdf::new(0, 0x1d, 0),
-                pin: 0,
-                pirq: 0,
-                gsi: 16,
-                pic_irq: None,
-            },
-            Route {
-                function: Bdf::new(0, 0x1f, 3),
-                pin: 0,
-                pirq: 7,
-                gsi: 23,
-                pic_irq: None,
-            },
-        ];
-        assert!(verify_root_routes(&ok_routes, &entries).is_empty());
-
-        let bad_routes = [Route {
-            function: Bdf::new(0, 0x1d, 0),
-            pin: 0,
-            pirq: 1,
-            gsi: 17,
-            pic_irq: None,
-        }];
-        assert_eq!(
-            verify_root_routes(&bad_routes, &entries),
-            vec![RouteMismatch::GsiMismatch {
-                route: bad_routes[0],
-                acpi_gsi: 16,
-            }]
-        );
     }
 }

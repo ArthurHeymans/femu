@@ -1,6 +1,10 @@
 //! PF Admin Send Queue. One command is consumed per PCI tick.
 use crate::{Fault, I40e, Result};
 use femu_bus::Ram;
+use zerocopy::{
+    FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
+    byteorder::little_endian::{U16, U32},
+};
 
 pub(crate) const ENABLE: u32 = 1 << 31;
 const BUF: u16 = 1 << 12;
@@ -22,6 +26,31 @@ pub(crate) struct Admin {
     pub station: Option<[u8; 6]>,
     pub promisc: u16,
     pub stalled: bool,
+}
+
+/// Fixed 32-byte i40e Admin Queue descriptor (XL710 `struct i40e_aq_desc`).
+#[derive(FromBytes, IntoBytes, Unaligned, KnownLayout, Immutable)]
+#[repr(C)]
+struct AqDesc {
+    flags: U16,
+    opcode: U16,
+    datalen: U16,
+    retval: U16,
+    cookie: [u8; 8],
+    params: [u8; 8],
+    addr_high: U32,
+    addr_low: U32,
+}
+
+impl AqDesc {
+    fn param_u16(&self, index: usize) -> u16 {
+        let words: [U16; 4] = zerocopy::transmute!(self.params);
+        words[index].get()
+    }
+
+    fn buf_addr(&self) -> u64 {
+        (u64::from(self.addr_high.get()) << 32) | u64::from(self.addr_low.get())
+    }
 }
 
 fn word(bytes: &[u8], i: usize) -> u16 {
@@ -48,13 +77,16 @@ impl I40e {
         let addr = base
             .checked_add(u64::from(aq.head) * 32)
             .ok_or("ATQ address overflow")?;
-        let mut d = [0u8; 32];
-        if !self.dma.read_bytes(ram, "ATQ", addr, 32, &mut d) {
+        let mut desc = AqDesc::new_zeroed();
+        if !self
+            .dma
+            .read_bytes(ram, "ATQ", addr, 32, desc.as_mut_bytes())
+        {
             return Err("ATQ descriptor read failed");
         }
-        let flags = word(&d, 0);
-        let opcode = word(&d, 2);
-        let len = usize::from(word(&d, 4));
+        let flags = desc.flags.get();
+        let opcode = desc.opcode.get();
+        let len = usize::from(desc.datalen.get());
         if flags & 7 != 0
             || len > 4096
             || (flags & BUF != 0) != (len != 0)
@@ -63,8 +95,7 @@ impl I40e {
             return Err("invalid ATQ buffer or completion flags");
         }
         let input = flags & RD != 0;
-        let buf = (u64::from(u32::from_le_bytes(d[24..28].try_into().unwrap())) << 32)
-            | u64::from(u32::from_le_bytes(d[28..32].try_into().unwrap()));
+        let buf = desc.buf_addr();
         let mut data = vec![0; len];
         if len != 0 && buf == 0 {
             return Err("indirect AQ command has no buffer");
@@ -73,7 +104,7 @@ impl I40e {
             return Err("AQ input DMA failed");
         }
         self.stats.commands += 1;
-        let seid = word(&d, 16);
+        let seid = desc.param_u16(0);
         let mut retval = 0;
         match opcode {
             0x0003 | 0x0110 if len == 0 => {}
@@ -120,7 +151,7 @@ impl I40e {
                     self.pf.aq.mapped = true;
                 }
             }
-            0x0250 if input && seid == 1 && word(&d, 18) == (0x8000 | VSI) && len == 16 => {
+            0x0250 if input && seid == 1 && desc.param_u16(1) == (0x8000 | VSI) && len == 16 => {
                 if self.inject(Fault::NoFilterSpace) {
                     data[12] = 0xff;
                 } else {
@@ -128,25 +159,25 @@ impl I40e {
                     data[12] = 0;
                 }
             }
-            0x0254 if len == 0 && word(&d, 20) == VSI => {
+            0x0254 if len == 0 && desc.param_u16(2) == VSI => {
                 if self.inject(Fault::RejectPromisc) {
                     retval = 5;
                 } else {
-                    let mask = word(&d, 18);
+                    let mask = desc.param_u16(1);
                     self.pf.aq.promisc = (self.pf.aq.promisc & !mask) | (seid & mask);
                 }
             }
             0x0607 if len == 0 => {
                 if self.wire.link_up() && !self.inject(Fault::NoLink) {
-                    d[19] = match self.pci.device.get() {
+                    desc.params[3] = match self.pci.device.get() {
                         0x1583..=0x1585 => 16,
                         0x158a | 0x158b | 0xd58 => 64,
                         0xdd2 | 0x37d1 => 4,
                         0x101f => 128,
                         _ => 8,
                     };
-                    d[20] = 0x41;
-                    d[21] = 1;
+                    desc.params[4] = 0x41;
+                    desc.params[5] = 1;
                 }
             }
             _ => return Err("unsupported AQ opcode, buffer direction, length or SEID"),
@@ -158,13 +189,12 @@ impl I40e {
         {
             return Err("AQ response DMA failed");
         }
-        put(&mut d, 6, retval);
-        put(
-            &mut d,
-            0,
-            flags | DD_CMP | if retval != 0 { ERR } else { 0 },
-        );
-        if !self.dma.write_bytes(ram, "ATQ completion", addr, 32, &d) {
+        desc.retval = U16::new(retval);
+        desc.flags = U16::new(flags | DD_CMP | if retval != 0 { ERR } else { 0 });
+        if !self
+            .dma
+            .write_bytes(ram, "ATQ completion", addr, 32, desc.as_bytes())
+        {
             return Err("ATQ completion failed");
         }
         self.pf.aq.head = (self.pf.aq.head + 1) % count;

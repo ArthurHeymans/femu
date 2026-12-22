@@ -6,9 +6,25 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
+use tock_registers::register_bitfields;
+
 use crate::bd82x6x::Hpet;
 pub use crate::ich::{ESMRAMC, HOST_BRIDGE, IGD, LPC, PEG, SATA, SMBUS, SMRAMC};
-use crate::ich::{IchGeneration, IchSouthbridge, within};
+use crate::ich::{IchGeneration, IchSouthbridge, MIB, MIB_U64, decode_pciexbar, within};
+
+register_bitfields![u8,
+    /// 945GM TOLUD (0x9c): top of low usable DRAM in 128 MiB units (bits 7:3).
+    pub I945_TOLUD [
+        LIMIT OFFSET(3) NUMBITS(5) []
+    ]
+];
+
+/// Maximum direct-boot RAM that fits in 945GM's 5-bit 128 MiB TOLUD field (31 * 128 MiB).
+const DIRECT_RAM_MAX_MIB: u16 = 31 * 128;
+const I945_TOLUD_UNIT_MIB: u16 = 128;
+const I945_RANK_UNIT_MIB: u16 = 32;
+const I945_TOLUD_MAX_UNITS: u8 = 0x1f;
+const I945_PCIEXBAR_ADDR_MASK: u64 = 0xf000_0000;
 
 /// What one count of a rank boundary register stands for. The datasheet says
 /// 128 MiB; firmware that boots the real machine programs 32 MiB units.
@@ -37,7 +53,7 @@ pub struct HostBridge {
     pub specific_97: Latch<5>,
     /// Top of low usable RAM, in bits 7:3 as address bits 31:27.
     #[reg(0x9c, mask = 0xf8, reset = 0x08)]
-    pub tolud: Reg<u8>,
+    pub tolud: Reg<u8, I945_TOLUD::Register>,
     /// System management RAM control. D_LCK freezes this register and ESMRAMC
     /// until reset and clears D_OPEN.
     #[reg(0x9d, mask = 0x78, reset = 0x02, lock = self.smram_locked(), write = Self::smramc_written)]
@@ -58,6 +74,10 @@ impl HostBridge {
         if self.smramc.is_set(SMRAMC::D_LCK) {
             self.smramc.modify(SMRAMC::D_OPEN::CLEAR);
         }
+    }
+
+    fn tolud_bytes(&self) -> u64 {
+        u64::from(self.tolud.read(I945_TOLUD::LIMIT)) * u64::from(I945_TOLUD_UNIT_MIB) * MIB_U64
     }
 
     fn tseg_size(&self) -> u64 {
@@ -212,13 +232,19 @@ impl I945Ich7 {
     /// Pre-programs DRAM rank boundaries, TOLUD, and PAM0..6 for direct kernel
     /// boot without running firmware raminit.
     pub fn enable_direct_ram(&mut self, ram_mb: u16) {
-        let ranks = (ram_mb / 32).max(1) as u8;
+        let clamped_mb = ram_mb.min(DIRECT_RAM_MAX_MIB);
+        let ranks = u8::try_from((clamped_mb / I945_RANK_UNIT_MIB).max(1)).unwrap_or(u8::MAX);
+        // 945GM TOLUD (0x9c) holds address bits 31:27 in bits 7:3 (128 MiB units).
+        let tolud_units = u8::try_from(
+            (clamped_mb / I945_TOLUD_UNIT_MIB).clamp(1, u16::from(I945_TOLUD_MAX_UNITS)),
+        )
+        .unwrap_or(I945_TOLUD_MAX_UNITS);
         self.mchbar.c0drb[0].set(ranks);
-        self.host.tolud.set(((ram_mb / 64) as u8) << 3);
+        self.host.tolud.write(I945_TOLUD::LIMIT.val(tolud_units));
         for p in &mut self.host.pam {
             p.set(0x33);
         }
-        self.ich.ram.grow(usize::from(ram_mb) << 20);
+        self.ich.ram.grow(usize::from(clamped_mb) * MIB);
     }
 
     fn config(&mut self, bdf: Bdf, register: u64) -> Hit<'_> {
@@ -249,7 +275,7 @@ impl I945Ich7 {
         } else {
             channel0.max(channel1)
         };
-        let tolud = u64::from(self.host.tolud.get() & 0xf8) << 24;
+        let tolud = self.host.tolud_bytes();
         let installed = self
             .mchbar
             .channels
@@ -264,7 +290,7 @@ impl I945Ich7 {
         if size == 0 {
             return None;
         }
-        let tolud = u64::from(self.host.tolud.get() & 0xf8) << 24;
+        let tolud = self.host.tolud_bytes();
         let bsm = self.ich.igd_bsm();
         let top = if bsm != 0 && bsm < tolud { bsm } else { tolud };
         let base = top.checked_sub(size)?;
@@ -342,18 +368,12 @@ impl Chipset for I945Ich7 {
             return Some(Hit::new(&mut self.dmibar, offset, "dmibar"));
         }
 
-        let pciexbar = self.host.pciexbar.get();
-        let size = 0x1000_0000u64 >> (pciexbar >> 1 & 3);
-        let base = u64::from(pciexbar) & !(size - 1) & 0xf000_0000;
-        if enabled(pciexbar)
-            && let Some(offset) = within(addr, base, size)
-        {
-            let bdf = Bdf::new(
-                (offset >> 20) as u8,
-                (offset >> 15 & 0x1f) as u8,
-                (offset >> 12 & 7) as u8,
-            );
-            return Some(self.config(bdf, offset & 0xfff));
+        if let Some((bdf, register)) = decode_pciexbar(
+            addr,
+            u64::from(self.host.pciexbar.get()),
+            I945_PCIEXBAR_ADDR_MASK,
+        ) {
+            return Some(self.config(bdf, register));
         }
 
         let hptc = self.ich.rcba.read(0x3404, Width::B1);
