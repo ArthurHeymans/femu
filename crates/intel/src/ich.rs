@@ -10,6 +10,7 @@ use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
 use femu_pc::cmos::Cmos;
 use femu_pc::ec::AcpiEc;
+use femu_pc::hpet::Hpet;
 use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
 use femu_pc::pic::Pic;
@@ -68,6 +69,9 @@ pub const PCI_BRIDGE: Bdf = Bdf::new(0, 0x1e, 0);
 pub const LPC: Bdf = Bdf::new(0, 0x1f, 0);
 pub const SATA: Bdf = Bdf::new(0, 0x1f, 2);
 pub const SMBUS: Bdf = Bdf::new(0, 0x1f, 3);
+/// Wellsburg's second AHCI controller.
+pub const SSATA: Bdf = Bdf::new(0, 0x11, 4);
+pub const XHCI: Bdf = Bdf::new(0, 0x14, 0);
 
 pub const GIB4: u64 = 1 << 32;
 pub const MIB: usize = 1024 * 1024;
@@ -113,13 +117,17 @@ pub(crate) fn decode_pciexbar(addr: u64, pciexbar: u64, addr_mask: u64) -> Optio
         Some(PCIEXBAR::LENGTH::Value::Reserved) | None => return None,
     };
     let base = pciexbar & !(size - 1) & addr_mask;
-    let offset = within(addr, base, size)?;
+    within(addr, base, size).map(decode_ecam)
+}
+
+/// The function and register at `offset` in an ECAM window.
+pub(crate) fn decode_ecam(offset: u64) -> (Bdf, u64) {
     let bdf = Bdf::new(
-        u8::try_from(ECAM_OFFSET::BUS.read(offset)).ok()?,
-        u8::try_from(ECAM_OFFSET::DEV.read(offset)).ok()?,
-        u8::try_from(ECAM_OFFSET::FUNC.read(offset)).ok()?,
+        ECAM_OFFSET::BUS.read(offset) as u8,
+        ECAM_OFFSET::DEV.read(offset) as u8,
+        ECAM_OFFSET::FUNC.read(offset) as u8,
     );
-    Some((bdf, ECAM_OFFSET::REG.read(offset)))
+    (bdf, ECAM_OFFSET::REG.read(offset))
 }
 
 /// The offset of `addr` in a window of `len` bytes at `base`.
@@ -135,8 +143,9 @@ pub enum IchGeneration {
     Ich7,
     /// ICH8 (82801HBM): ICH8 SPI at RCBA+0x3020.
     Ich8,
-    /// 6-series PCH (Cougar Point): ICH9-style SPI at RCBA+0x3800, 128-byte
-    /// GPIO block, EHCI-only USB at function 0 of devices 1Ah and 1Dh.
+    /// 6-series PCH (Cougar Point) and C610 (Wellsburg): ICH9-style SPI at
+    /// RCBA+0x3800, 128-byte GPIO block, EHCI-only USB at function 0 of
+    /// devices 1Ah and 1Dh.
     Pch6,
 }
 
@@ -892,6 +901,14 @@ impl IchSouthbridge {
             .or_else(|| Some(within(addr, (1 << 20) - legacy, legacy)? + len - legacy))
     }
 
+    /// The HPET register `addr` reaches. HPTC (RCBA 3404h) enables the HPET
+    /// with bit 7 and picks one of four 4 KiB slots with bits 1:0.
+    pub(crate) fn hpet_offset(&mut self, addr: u64) -> Option<u64> {
+        let hptc = self.rcba.read(0x3404, Width::B1);
+        let base = Hpet::BASE + ((hptc & 3) << 12);
+        within(addr, base, Hpet::LEN).filter(|_| hptc & 0x80 != 0)
+    }
+
     /// Backing RAM bytes currently allocated by the memory controller.
     pub fn ram_bytes(&self) -> &[u8] {
         self.ram.bytes().unwrap_or(&[])
@@ -979,9 +996,9 @@ impl IchSouthbridge {
                 pic_irq: self.pirq_pic_irq(0),
             });
         }
-        // Wellsburg C610 sSATA (00:11.4) has no D17IP/D17IR pair; C610 §15.1.21
-        // marks the pin read-only, and the F06 DSDT routes it to PIRQA..PIRQD (GSI 16..19).
-        if self.generation == IchGeneration::Pch6 && bdf == Bdf::new(0, 0x11, 4) {
+        // sSATA has no D17IP/D17IR pair. C610 §15.1.21 marks its pin
+        // read-only, and the F06 DSDT routes it to PIRQA..PIRQD (GSI 16..19).
+        if bdf == SSATA {
             let pin = self
                 .pci_header(bdf)
                 .map(|h| u64::from(h.interrupt_pin.get()))
@@ -1017,10 +1034,11 @@ impl IchSouthbridge {
     /// as the root complex and LPC PIRQ registers are programmed now.
     pub fn interrupt_routes(&mut self) -> Vec<Route> {
         let mut routes = Vec::new();
-        if let Some(route) = self.route_pci_function(IGD) {
-            routes.push(route);
+        // Their pins are fixed.
+        for bdf in [IGD, SSATA] {
+            routes.extend(self.route_pci_function(bdf));
         }
-        for device in 25..=31u8 {
+        for device in std::iter::once(XHCI.device).chain(0x19..=0x1f) {
             for function in 0..8u8 {
                 let bdf = Bdf::new(0, device, function);
                 if !self.has_pci_function(bdf) {

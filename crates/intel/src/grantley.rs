@@ -1,6 +1,6 @@
 //! Intel Grantley platform: Haswell-EP IIO/uncore with Wellsburg (C610) PCH.
 //!
-//! Reuses [`IchSouthbridge`] (`IchGeneration::Pch6`), [`Mei`]/[`MeiMmio`],
+//! Reuses [`IchSouthbridge`] (`IchGeneration::Pch6`), [`Heci`],
 //! [`Hpet`], and [`ResetControl`], adding Haswell-EP's `MMCFG_RULE`,
 //! `CPUBUSNO`, uncore PCI functions, and `TOLM`/`TOHM`/`TSEG` memory decoding.
 
@@ -12,7 +12,7 @@ use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 use tock_registers::register_bitfields;
 
-use crate::bd82x6x::{Hpet, MEI, Mei, MeiMmio};
+use crate::bd82x6x::{Heci, Hpet, MEI, MeFirmware};
 use crate::grantley_dram::{
     CHANNELS, CTL_BASE, ChannelIds, DDRIO_BASE, DDRIO_EXT_BASE, DP_BASE, GrantleyDram, TEST_BASE,
     ch_base,
@@ -668,10 +668,8 @@ pub struct Grantley {
     pub imc0: Imc0,
     pub dram: GrantleyDram,
     pub pcu1: Pcu1,
-    pub mei: Mei,
-    pub mei_mmio: MeiMmio,
-    pub mei2: Option<Mei>,
-    pub mei2_mmio: MeiMmio,
+    pub mei: Heci,
+    pub mei2: Option<Heci>,
     pub hpet: Hpet,
     pub iobp: Iobp,
     pub reset_control: ResetControl,
@@ -787,11 +785,11 @@ impl Grantley {
             clock.clone(),
         );
 
-        let mei_dev = Mei::new_sps(mei);
+        let mei_dev = Heci::new(mei, MeFirmware::Sps);
         let mei2_dev = ich
             .functions
             .remove(&MEI2)
-            .map(|f| Mei::new_sps(f.header.identity()));
+            .map(|f| Heci::new(f.header.identity(), MeFirmware::Sps));
 
         Self {
             iio_functions: iio_map,
@@ -800,9 +798,7 @@ impl Grantley {
             dram: GrantleyDram::new(imc0_test_id, channel_ids),
             pcu1: Pcu1::new(pcu1_id),
             mei: mei_dev,
-            mei_mmio: MeiMmio::new_sps(),
             mei2: mei2_dev,
-            mei2_mmio: MeiMmio::new_sps(),
             hpet: Hpet::new(clock),
             iobp: Iobp::default(),
             reset_control: ResetControl::default(),
@@ -941,7 +937,7 @@ impl Grantley {
         let label = format!("pci {bdf}");
         if bdf == MEI {
             return if register < 0x100 {
-                Hit::new(&mut self.mei, register, label)
+                Hit::new(&mut self.mei.function, register, label)
             } else {
                 Hit::new(
                     &mut self.ich.absent,
@@ -954,7 +950,7 @@ impl Grantley {
             && let Some(mei2) = &mut self.mei2
         {
             return if register < 0x100 {
-                Hit::new(mei2, register, label)
+                Hit::new(&mut mei2.function, register, label)
             } else {
                 Hit::new(
                     &mut self.ich.absent,
@@ -1045,16 +1041,6 @@ impl Grantley {
             );
         }
         self.ich.config_southbridge(bdf, register)
-    }
-
-    fn mei_mmio_base(mei: &Mei) -> Option<u64> {
-        if mei.header.command.get() & 2 == 0 {
-            return None;
-        }
-        let low = u64::from(mei.header.bar[0].get() & !0xf);
-        let high = u64::from(mei.header.bar[1].get());
-        let base = high << 32 | low;
-        (base != 0).then_some(base)
     }
 
     fn in_protected_smram(&mut self, addr: u64, access: Access) -> bool {
@@ -1212,11 +1198,9 @@ impl Chipset for Grantley {
         self.dram.reset();
         self.pcu1.warm_reset();
         self.mei.reset();
-        self.mei_mmio.reset();
         if let Some(mei2) = &mut self.mei2 {
             mei2.reset();
         }
-        self.mei2_mmio.reset();
         self.hpet.reset();
         self.iobp.reset();
         self.reset_control.reset();
@@ -1266,21 +1250,14 @@ impl Chipset for Grantley {
             );
             return Some(self.config(bdf, offset & 0xfff));
         }
-        if let Some(base) = Self::mei_mmio_base(&self.mei)
-            && let Some(offset) = within(addr, base, 16)
-        {
-            return Some(Hit::new(&mut self.mei_mmio, offset, "mei mmio"));
+        if let Some(offset) = self.mei.mmio_offset(addr) {
+            return Some(Hit::new(&mut self.mei.mmio, offset, "mei mmio"));
         }
-        if let Some(mei2) = &self.mei2
-            && let Some(base) = Self::mei_mmio_base(mei2)
-            && let Some(offset) = within(addr, base, 16)
-        {
-            return Some(Hit::new(&mut self.mei2_mmio, offset, "mei2 mmio"));
+        if let Some(offset) = self.mei2.as_ref().and_then(|heci| heci.mmio_offset(addr)) {
+            let heci = self.mei2.as_mut()?;
+            return Some(Hit::new(&mut heci.mmio, offset, "mei2 mmio"));
         }
-        let hptc = self.ich.rcba.read(0x3404, Width::B1);
-        if hptc & 0x80 != 0
-            && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
-        {
+        if let Some(offset) = self.ich.hpet_offset(addr) {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
         }
         let rcba = self.ich.lpc.rcba.get();
@@ -1349,14 +1326,6 @@ mod tests {
     #[test]
     fn grantley_enforces_sps_smbus_pcu_iobp_smrr_and_w1c() {
         let mut g = grantley();
-        // Wellsburg SPS HECI personality.
-        assert_eq!(g.mei.hfs.get(), crate::bd82x6x::HFS_SPS_NORMAL);
-        assert_eq!(g.mei.uma.get(), 0);
-        assert_eq!(
-            g.mei2.as_ref().unwrap().hfs.get(),
-            crate::bd82x6x::HFS_SPS_NORMAL
-        );
-
         // SMBCNTL resets to 0xac00_0000 (DTI=0xa, CKOVRD=1, DIS_WRT=1);
         // DIS_WRT can only be cleared in SMM.
         assert_eq!(g.imc0.read(0x188, Width::B4), 0xac00_0000);

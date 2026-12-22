@@ -155,14 +155,9 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::package_ro(0x614, 0x0010_01c0_00c0_0118), // MSR_PKG_POWER_SKU
         MsrSpec::rw(0xc000_0080, 0),                       // IA32_EFER
     ];
-    // Fixed-range MTRRs, SMRR, and the variable ranges.
-    msrs.push(MsrSpec::rw(0x250, 0));
-    msrs.push(MsrSpec::rw(0x258, 0));
-    msrs.push(MsrSpec::rw(0x259, 0));
-    msrs.extend((0x268..=0x26f).map(|index| MsrSpec::rw(index, 0)));
     msrs.push(MsrSpec::rw(0x1f2, 0)); // IA32_SMRR_PHYSBASE
     msrs.push(MsrSpec::rw(0x1f3, 0)); // IA32_SMRR_PHYSMASK
-    msrs.extend((0x200..0x200 + 2 * VARIABLE_MTRRS).map(|index| MsrSpec::rw(index, 0)));
+    msrs.extend(MsrSpec::mtrrs(VARIABLE_MTRRS));
     msrs
 }
 

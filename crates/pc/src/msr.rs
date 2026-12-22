@@ -62,6 +62,16 @@ impl MsrSpec {
         }
     }
 
+    /// The fixed-range MTRRs and `variable` base and mask pairs, all zero after
+    /// reset.
+    pub fn mtrrs(variable: u32) -> impl Iterator<Item = Self> {
+        [0x250, 0x258, 0x259]
+            .into_iter()
+            .chain(0x268..=0x26f)
+            .chain(0x200..0x200 + 2 * variable)
+            .map(|index| Self::rw(index, 0))
+    }
+
     pub const fn with_mask(mut self, writable: u64) -> Self {
         self.writable = writable;
         self

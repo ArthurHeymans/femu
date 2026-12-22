@@ -11,8 +11,11 @@ use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
 use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
-use crate::bd82x6x::{Hpet, MEI, Mei, MeiMmio};
-use crate::ich::{GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, MIB, PEG, SMRAMC, within};
+use crate::bd82x6x::{Heci, Hpet, MEI, MeFirmware};
+use crate::ich::{
+    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, MIB, PEG, SMRAMC, decode_pciexbar,
+    within,
+};
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
 
@@ -277,12 +280,10 @@ pub struct SandyBridge {
     pub mchbar: Mchbar,
     pub dmibar: Latch<0x1000>,
     pub epbar: Latch<0x1000>,
-    pub mei: Mei,
+    pub mei: Heci,
     pub hpet: Hpet,
     /// Graphics MMIO and GTT (GTTMMADR, 4 MiB).
     pub igd_mmio: SnbIgd,
-    /// HECI MMIO registers (H_CB_WW, H_CSR, ME_CB_RW, ME_CSR_HA).
-    pub mei_mmio: MeiMmio,
     pub reset_control: ResetControl,
     pub ich: IchSouthbridge,
 }
@@ -320,10 +321,9 @@ impl SandyBridge {
             mchbar: Mchbar::new(),
             dmibar: Latch::default(),
             epbar: Latch::default(),
-            mei: Mei::new(mei),
+            mei: Heci::new(mei, MeFirmware::Me7),
             hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
-            mei_mmio: MeiMmio::new(),
             reset_control: ResetControl::default(),
             ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Pch6, clock),
         };
@@ -375,7 +375,7 @@ impl SandyBridge {
         }
         match bdf {
             HOST_BRIDGE => Hit::new(&mut self.host, register, label),
-            MEI => Hit::new(&mut self.mei, register, label),
+            MEI => Hit::new(&mut self.mei.function, register, label),
             // PEG ports are fused off on this processor.
             PEG => Hit::new(&mut self.ich.absent, register, format!("{label} (absent)")),
             IGD if !self.host.igd_enabled() => Hit::new(
@@ -420,23 +420,7 @@ impl SandyBridge {
             return None;
         }
         let igd = self.ich.functions.get(&IGD)?;
-        if igd.header.command.get() & 2 == 0 {
-            return None;
-        }
-        let low = u64::from(igd.header.bar[0].get() & !0xf);
-        let high = u64::from(igd.header.bar[1].get());
-        let base = high << 32 | low;
-        (base != 0).then_some(base)
-    }
-
-    fn mei_mmio_base(&self) -> Option<u64> {
-        if self.mei.header.command.get() & 2 == 0 {
-            return None;
-        }
-        let low = u64::from(self.mei.header.bar[0].get() & !0xf);
-        let high = u64::from(self.mei.header.bar[1].get());
-        let base = high << 32 | low;
-        (base != 0).then_some(base)
+        igd.header.mmio64_base(0)
     }
 }
 
@@ -467,10 +451,9 @@ impl Chipset for SandyBridge {
     }
 
     fn take_reset(&mut self) -> Option<ResetKind> {
-        if let Some(kind) = self.reset_control.requested.take() {
-            return Some(kind);
-        }
-        self.ich.take_reset()
+        self.reset_control
+            .take_reset()
+            .or_else(|| self.ich.take_reset())
     }
 
     fn warm_reset(&mut self) {
@@ -483,7 +466,6 @@ impl Chipset for SandyBridge {
         self.mei.reset();
         self.hpet.reset();
         self.igd_mmio.reset();
-        self.mei_mmio.reset();
         self.reset_control.reset();
         self.ich.warm_reset();
         self.configure();
@@ -512,19 +494,10 @@ impl Chipset for SandyBridge {
             return Some(Hit::new(&mut self.epbar, offset, "epbar"));
         }
 
-        let pciexbar = self.host.pciexbar.get();
-        let length = pciexbar >> 1 & 3;
-        if enabled(pciexbar) && length != 3 {
-            let size = 0x1000_0000u64 >> length;
-            let base = pciexbar & !(size - 1) & 0x7f_ffff_ffff;
-            if let Some(offset) = within(addr, base, size) {
-                let bdf = Bdf::new(
-                    (offset >> 20) as u8,
-                    (offset >> 15 & 0x1f) as u8,
-                    (offset >> 12 & 7) as u8,
-                );
-                return Some(self.config(bdf, offset & 0xfff));
-            }
+        if let Some((bdf, register)) =
+            decode_pciexbar(addr, self.host.pciexbar.get(), 0x7f_ffff_ffff)
+        {
+            return Some(self.config(bdf, register));
         }
 
         if let Some(base) = self.igd_mmio_base()
@@ -532,17 +505,10 @@ impl Chipset for SandyBridge {
         {
             return Some(Hit::new(&mut self.igd_mmio, offset, "igd"));
         }
-        if let Some(base) = self.mei_mmio_base()
-            && let Some(offset) = within(addr, base, 16)
-        {
-            return Some(Hit::new(&mut self.mei_mmio, offset, "mei mmio"));
+        if let Some(offset) = self.mei.mmio_offset(addr) {
+            return Some(Hit::new(&mut self.mei.mmio, offset, "mei mmio"));
         }
-        // HPTC (RCBA 3404h): bit 7 enables the HPET; bits 1:0 select one of
-        // the four 4 KiB slots starting at 0xFED0_0000.
-        let hptc = self.ich.rcba.read(0x3404, Width::B1);
-        if hptc & 0x80 != 0
-            && let Some(offset) = within(addr, Hpet::BASE + ((hptc & 3) << 12), Hpet::LEN)
-        {
+        if let Some(offset) = self.ich.hpet_offset(addr) {
             return Some(Hit::new(&mut self.hpet, offset, "hpet"));
         }
 

@@ -12,6 +12,8 @@ use femu_bus::{Clock, Device, Latch, Reg, Width};
 use femu_pci::{Bdf, Header, Identity};
 use tock_registers::register_bitfields;
 
+use crate::ich::within;
+
 /// Intel HPET wrapper around [`femu_pc::hpet::Hpet`] preserving the Intel PCH
 /// defaults (`0x8086`, 8 timers) on [`Hpet::new`].
 #[derive(Debug)]
@@ -113,18 +115,52 @@ register_bitfields![u32,
     ]
 ];
 
-/// HFS of an ME 7 firmware in its normal working state with initialisation
-/// complete and no errors.
-const HFS_NORMAL: u32 = 0x0000_0245;
-/// HFS of a Wellsburg SPS firmware in operational SPS mode (`OPERATION_MODE = 0xf`, guess — no cited source).
-pub const HFS_SPS_NORMAL: u32 = 0x000f_0245;
+/// The firmware running on the Management Engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeFirmware {
+    /// The client firmware of a 6-series PCH.
+    #[default]
+    Me7,
+    /// Server Platform Services on a C610 PCH.
+    Sps,
+}
+
+impl MeFirmware {
+    /// Host Firmware Status in the normal working state, with initialisation
+    /// complete and no errors.
+    const fn hfs(self) -> u32 {
+        match self {
+            Self::Me7 => 0x0000_0245,
+            // guess: SPS reports operation mode 0xf; no cited source.
+            Self::Sps => 0x000f_0245,
+        }
+    }
+
+    /// The memory the firmware asks the BIOS to reserve: bit 31 always set,
+    /// bit 16 valid, bits 5:0 size in MiB.
+    const fn uma(self) -> u32 {
+        match self {
+            Self::Me7 => 1 << 31 | 1 << 16 | 32,
+            Self::Sps => 0,
+        }
+    }
+
+    /// Code and recovery versions, as MKHI reports them.
+    const fn versions(self) -> [u16; 8] {
+        match self {
+            // 7.1.21.1134.
+            Self::Me7 => [1, 7, 1134, 21, 1, 7, 1134, 21],
+            // guess: a 3.0 placeholder; no cited source.
+            Self::Sps => [0, 3, 0, 0, 0, 3, 0, 0],
+        }
+    }
+}
+
 /// GMES as the X220's firmware reports it before DRAM init done (ICC
 /// programmed, power-on PM event, progress code 3, CPU-replaced not valid).
 const GMES_BEFORE_DID: u32 = 0x3900_0006;
 /// The current-state the firmware moves to once DRAM init done arrived.
 const GMES_STATE_AFTER_DID: u32 = 0x0b;
-/// UMA the ME firmware asks the BIOS to reserve, in MiB.
-const UMA_MIB: u32 = 32;
 
 /// Management Engine Interface #1 configuration space.
 ///
@@ -133,14 +169,12 @@ const UMA_MIB: u32 = 32;
 /// the DRAM init done acknowledgement. The extend registers report no
 /// measurement, so the BIOS does not go on to MKHI messaging.
 #[derive(Device)]
-#[device(reset = Self::reset_state)]
 pub struct Mei {
     #[block(0x00, len = 0x40)]
     pub header: Header,
-    #[reg(0x40, ro, reset = HFS_NORMAL)]
+    #[reg(0x40, ro, reset = self.firmware.hfs())]
     pub hfs: Reg<u32, ME_HFS::Register>,
-    /// UMA request: bit 31 always set, bit 16 valid, bits 5:0 size in MiB.
-    #[reg(0x44, ro, reset = 1 << 31 | 1 << 16 | UMA_MIB)]
+    #[reg(0x44, ro, reset = self.firmware.uma())]
     pub uma: Reg<u32>,
     #[reg(0x48, ro, reset = GMES_BEFORE_DID)]
     pub gmes: Reg<u32, ME_GMES::Register>,
@@ -148,22 +182,13 @@ pub struct Mei {
     pub h_gs: Reg<u32, ME_H_GS::Register>,
     #[block(0x50, len = 0xb0)]
     pub specific: Latch<0xb0>,
-    sps: bool,
+    firmware: MeFirmware,
 }
 
 impl Mei {
-    pub fn new(identity: Identity) -> Self {
-        Self::with_personality(identity, false)
-    }
-
-    /// Creates a Wellsburg SPS HECI personality (`OPERATION_MODE = 0xf`, no UMA request).
-    pub fn new_sps(identity: Identity) -> Self {
-        Self::with_personality(identity, true)
-    }
-
-    fn with_personality(identity: Identity, sps: bool) -> Self {
+    fn new(identity: Identity, firmware: MeFirmware) -> Self {
         let mut header = Header::new(identity);
-        header.set_mmio64_bar(0, 16, false);
+        header.set_mmio64_bar(0, HECI_MMIO_LEN as u32, false);
         let mut mei = Self {
             header,
             hfs: Reg::default(),
@@ -171,17 +196,10 @@ impl Mei {
             gmes: Reg::default(),
             h_gs: Reg::default(),
             specific: Latch::default(),
-            sps,
+            firmware,
         };
         mei.reset();
         mei
-    }
-
-    fn reset_state(&mut self) {
-        if self.sps {
-            self.hfs.set(HFS_SPS_NORMAL);
-            self.uma.set(0);
-        }
     }
 
     fn h_gs_written(&mut self, _old: u32) {
@@ -197,7 +215,7 @@ impl Mei {
 
 /// HECI MMIO circular buffer interface (MEI BAR0, 16 bytes):
 /// `H_CB_WW` (+0x00), `H_CSR` (+0x04), `ME_CB_RW` (+0x08), `ME_CSR_HA` (+0x0c).
-#[derive(Device)]
+#[derive(Device, Default)]
 #[device(reset = Self::reset_state)]
 pub struct MeiMmio {
     #[reg(0x00, write = Self::h_cb_ww_written)]
@@ -219,13 +237,7 @@ pub struct MeiMmio {
     me_cbwp: u8,
     rx_buf: Vec<u32>,
     tx_buf: VecDeque<u32>,
-    sps: bool,
-}
-
-impl Default for MeiMmio {
-    fn default() -> Self {
-        Self::new()
-    }
+    firmware: MeFirmware,
 }
 
 impl MeiMmio {
@@ -236,35 +248,6 @@ impl MeiMmio {
     const MKHI_FWCAPS_GET_RULE: u8 = 0x02;
     const MKHI_GEN_GET_FW_VERSION: u8 = 0x02;
     const MKHI_GEN_END_OF_POST: u8 = 0x0c;
-
-    pub fn new() -> Self {
-        let mut mmio = Self {
-            h_cb_ww: Reg::default(),
-            h_csr: Reg::default(),
-            me_cb_rw: Reg::default(),
-            me_csr_ha: Reg::default(),
-            host_ie: false,
-            host_is: false,
-            host_rdy: false,
-            host_rst: false,
-            h_cbrp: 0,
-            h_cbwp: 0,
-            me_cbrp: 0,
-            me_cbwp: 0,
-            rx_buf: Vec::new(),
-            tx_buf: VecDeque::new(),
-            sps: false,
-        };
-        mmio.reset();
-        mmio
-    }
-
-    /// Creates an SPS HECI MMIO endpoint (Wellsburg C610 / SPS 3.x).
-    pub fn new_sps() -> Self {
-        let mut mmio = Self::new();
-        mmio.sps = true;
-        mmio
-    }
 
     fn reset_state(&mut self) {
         self.host_ie = false;
@@ -388,14 +371,7 @@ impl MeiMmio {
 
             match (group_id, command) {
                 (Self::MKHI_GROUP_GEN, Self::MKHI_GEN_GET_FW_VERSION) => {
-                    let vals = if self.sps {
-                        // guess: SPS 3.0.x operational/recovery placeholder version (no cited source).
-                        [0u16, 3, 0, 0, 0, 3, 0, 0]
-                    } else {
-                        // ME 7.1.21.1134 (code + recovery versions, 16 bytes).
-                        [1u16, 7, 1134, 21, 1, 7, 1134, 21]
-                    };
-                    for val in vals {
+                    for val in self.firmware.versions() {
                         payload.extend_from_slice(&val.to_le_bytes());
                     }
                 }
@@ -420,6 +396,38 @@ impl MeiMmio {
     }
 }
 
+/// Bytes behind BAR0.
+const HECI_MMIO_LEN: u64 = 16;
+
+/// One Host Embedded Controller Interface: its PCI function and the message
+/// buffers behind BAR0.
+pub struct Heci {
+    pub function: Mei,
+    pub mmio: MeiMmio,
+}
+
+impl Heci {
+    pub fn new(identity: Identity, firmware: MeFirmware) -> Self {
+        Self {
+            function: Mei::new(identity, firmware),
+            mmio: MeiMmio {
+                firmware,
+                ..MeiMmio::default()
+            },
+        }
+    }
+
+    /// The register in [`Self::mmio`] that `addr` reaches.
+    pub fn mmio_offset(&self, addr: u64) -> Option<u64> {
+        within(addr, self.function.header.mmio64_base(0)?, HECI_MMIO_LEN)
+    }
+
+    pub fn reset(&mut self) {
+        self.function.reset();
+        self.mmio.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,13 +435,8 @@ mod tests {
 
     #[test]
     fn mei_acknowledges_dram_init_done() {
-        let mut mei = Mei::new(Identity {
-            vendor: 0x8086,
-            device: 0x1c3a,
-            revision: 4,
-            class: 0x07_80_00,
-            header_type: 0x80,
-        });
+        let id = Identity::intel(0x1c3a, 4, 0x07_80_00, 0x80);
+        let mut mei = Mei::new(id, MeFirmware::Me7);
         assert_eq!(mei.read(0x40, Width::B4) & 0xf, 5);
         assert_ne!(mei.read(0x44, Width::B4) & 1 << 16, 0);
         mei.write(0x4c, Width::B4, 1 << 28 | 0x1fe0);
@@ -448,7 +451,7 @@ mod tests {
 
     #[test]
     fn mei_mmio_serves_mkhi_get_fw_version_and_end_of_post() {
-        let mut mmio = MeiMmio::new();
+        let mut mmio = MeiMmio::default();
         // ME_CSR_HA reports ME_RDY_HRA = 1 and depth = 0x80.
         let me_csr = mmio.read(0x0c, Width::B4) as u32;
         assert_ne!(me_csr & (1 << 3), 0);

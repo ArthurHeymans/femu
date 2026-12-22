@@ -93,12 +93,7 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0x2ff, 0),                            // IA32_MTRR_DEF_TYPE
         MsrSpec::rw(0xc000_0080, 0),                      // IA32_EFER
     ];
-    // Fixed-range MTRRs + 8 variable ranges.
-    msrs.push(MsrSpec::rw(0x250, 0));
-    msrs.push(MsrSpec::rw(0x258, 0));
-    msrs.push(MsrSpec::rw(0x259, 0));
-    msrs.extend((0x268..=0x26f).map(|index| MsrSpec::rw(index, 0)));
-    msrs.extend((0x200..0x210).map(|index| MsrSpec::rw(index, 0)));
+    msrs.extend(MsrSpec::mtrrs(8));
     msrs
 }
 

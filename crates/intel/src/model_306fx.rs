@@ -162,12 +162,7 @@ fn msrs(cores: usize) -> Vec<MsrSpec> {
         MsrSpec::ro(0x619, 0),                             // MSR_DRAM_ENERGY_STATUS
         MsrSpec::rw(0xc000_0080, 0),                       // IA32_EFER
     ];
-    // Fixed-range MTRRs and variable-range MTRR pairs.
-    msrs.push(MsrSpec::rw(0x250, 0));
-    msrs.push(MsrSpec::rw(0x258, 0));
-    msrs.push(MsrSpec::rw(0x259, 0));
-    msrs.extend((0x268..=0x26f).map(|index| MsrSpec::rw(index, 0)));
-    msrs.extend((0x200..0x200 + 2 * VARIABLE_MTRRS).map(|index| MsrSpec::rw(index, 0)));
+    msrs.extend(MsrSpec::mtrrs(VARIABLE_MTRRS));
     msrs
 }
 
