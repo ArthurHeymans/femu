@@ -94,8 +94,6 @@ struct Connection {
     handle: SocketHandle,
     /// Bytes the guest sent that the host socket did not take yet.
     to_host: Vec<u8>,
-    /// The guest accepted the connection at some point.
-    established: bool,
     host_closed: bool,
     shut_host_write: bool,
 }
@@ -182,7 +180,6 @@ impl UserWire {
                     stream,
                     handle,
                     to_host: Vec::new(),
-                    established: false,
                     host_closed: false,
                     shut_host_write: false,
                 });
@@ -199,7 +196,6 @@ impl UserWire {
             let c = &mut self.connections[i];
             let sock = self.sockets.get_mut::<tcp::Socket>(c.handle);
             let mut broken = false;
-            c.established |= sock.state() == tcp::State::Established;
 
             // Guest to host.
             while sock.can_recv() && c.to_host.len() < BUFFER {
@@ -222,12 +218,16 @@ impl UserWire {
                     }
                 }
             }
-            if c.established
-                && !sock.may_recv()
-                && !sock.can_recv()
-                && c.to_host.is_empty()
-                && !c.shut_host_write
-            {
+            let guest_finished = matches!(
+                sock.state(),
+                tcp::State::CloseWait
+                    | tcp::State::Closing
+                    | tcp::State::LastAck
+                    | tcp::State::TimeWait
+                    | tcp::State::Closed
+            );
+            let drained = !sock.can_recv() && c.to_host.is_empty();
+            if guest_finished && drained && !c.shut_host_write {
                 c.shut_host_write = true;
                 let _ = c.stream.shutdown(std::net::Shutdown::Write);
             }
@@ -256,12 +256,15 @@ impl UserWire {
                 }
             }
 
-            let done = sock.state() == tcp::State::Closed && c.to_host.is_empty();
-            if broken {
-                sock.abort();
-            }
+            // Nothing is lost on this wire, so TIME-WAIT has no late segments to wait for.
+            let done = drained && matches!(sock.state(), tcp::State::TimeWait | tcp::State::Closed);
             if broken || done {
                 let handle = c.handle;
+                if broken {
+                    // The stack sends the reset when it is polled, so poll before removing.
+                    sock.abort();
+                    self.step();
+                }
                 self.connections.swap_remove(i);
                 self.sockets.remove(handle);
             } else {
@@ -333,6 +336,8 @@ mod tests {
         sockets: SocketSet<'static>,
         handle: SocketHandle,
         clock: Clock,
+        /// Sent as soon as a peer connects, and followed by a close.
+        greeting: Option<&'static [u8]>,
     }
 
     impl Guest {
@@ -360,7 +365,12 @@ mod tests {
                 sockets,
                 handle,
                 clock,
+                greeting: None,
             }
+        }
+
+        fn state(&self) -> tcp::State {
+            self.sockets.get::<tcp::Socket>(self.handle).state()
         }
 
         /// Echoes what arrived, and closes when the peer did.
@@ -369,6 +379,12 @@ mod tests {
                 self.iface
                     .poll(now(&self.clock), &mut self.frames, &mut self.sockets);
             let s = self.sockets.get_mut::<tcp::Socket>(self.handle);
+            if s.may_send()
+                && let Some(greeting) = self.greeting.take()
+            {
+                s.send_slice(greeting).unwrap();
+                s.close();
+            }
             let mut buf = [0u8; 4096];
             while s.can_recv() && s.can_send() {
                 let n = s.recv_slice(&mut buf).unwrap();
@@ -466,7 +482,56 @@ mod tests {
     }
 
     #[test]
-    fn answers_ping_and_arp_for_the_server_address() {
+    fn a_host_reset_reaches_an_idle_guest() {
+        let clock = Clock::new();
+        let mut wire = user_wire(&clock, &[loopback_forward(4433)]);
+        let host = wire.listeners[0].0.local_addr().unwrap();
+        let mut guest = Guest::new(clock.clone(), 4433);
+        let mut client = TcpStream::connect(host).unwrap();
+        client.write_all(b"ping").unwrap();
+        run(&mut wire, &mut guest, &clock, |_, _| {
+            client.set_nonblocking(true).unwrap();
+            client.peek(&mut [0; 4]).is_ok_and(|n| n == 4)
+        });
+        // Closing with the echo unread makes the host kernel send a reset.
+        drop(client);
+        run(&mut wire, &mut guest, &clock, |w, g| {
+            w.open_connections() == 0 && g.state() == tcp::State::Closed
+        });
+    }
+
+    #[test]
+    fn a_guest_that_greets_and_closes_at_once_ends_the_host_stream() {
+        let clock = Clock::new();
+        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
+        let host = wire.listeners[0].0.local_addr().unwrap();
+        let mut guest = Guest::new(clock.clone(), 22);
+        guest.greeting = Some(b"busy");
+        let mut client = TcpStream::connect(host).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        run(&mut wire, &mut guest, &clock, |_, _| {
+            client.read_to_end(&mut got).is_ok()
+        });
+        assert_eq!(got, b"busy");
+    }
+
+    #[test]
+    fn closed_connections_free_their_slots_at_once() {
+        let clock = Clock::new();
+        let mut wire = user_wire(&clock, &[loopback_forward(4433)]);
+        let host = wire.listeners[0].0.local_addr().unwrap();
+        let mut guest = Guest::new(clock.clone(), 4433);
+        drop(TcpStream::connect(host).unwrap());
+        run(&mut wire, &mut guest, &clock, |w, g| {
+            w.open_connections() == 0 && g.state() == tcp::State::Closed
+        });
+        // Well below the 10 s smoltcp stays in TIME-WAIT.
+        assert!(clock.now() < 1_000_000_000, "{} ns", clock.now());
+    }
+
+    #[test]
+    fn answers_arp_for_the_server_address() {
         let clock = Clock::new();
         let mut wire = user_wire(&clock, &[]);
         // ARP who-has 10.0.2.2 from the guest.
