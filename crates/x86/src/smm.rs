@@ -218,6 +218,7 @@ impl Cpu {
         self.efer &= !EFER_LMA;
         self.dr[7] = 0x400;
         self.halted = false;
+        self.monitor = None;
         self.interrupt_shadow = false;
         self.smm = true;
         env.cr0_written(self.cr0);
@@ -261,7 +262,7 @@ impl Cpu {
         area.put(slots.rcx, slots.width, io.rcx);
         area.put(slots.rsi, slots.width, io.rsi);
         area.put(intel::IO_RESTART, Width::B2, 0u32);
-        area.put(intel::AUTO_HALT_RESTART, Width::B2, self.halted);
+        area.put(intel::AUTO_HALT_RESTART, Width::B2, self.in_hlt());
         area.put(intel::SMBASE, Width::B4, area.base);
         area.put(intel::REVISION, Width::B4, revision);
         for (offset, segment) in (intel::SELECTORS..).step_by(4).zip(&self.seg) {
@@ -424,7 +425,7 @@ impl Cpu {
             area.put(offset + 8, Width::B8, table.base);
         }
         area.put(amd64::IO_RESTART, Width::B1, 0u32);
-        area.put(amd64::AUTO_HALT_RESTART, Width::B1, self.halted);
+        area.put(amd64::AUTO_HALT_RESTART, Width::B1, self.in_hlt());
         area.put(amd64::EFER, Width::B8, self.efer);
         area.put(amd64::REVISION, Width::B4, amd64::REVISION_ID);
         area.put(amd64::SMBASE, Width::B4, area.base);

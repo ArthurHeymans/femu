@@ -28,6 +28,13 @@ pub trait Env {
         false
     }
 
+    /// Reads memory without side effects or logging, for a processor asleep in
+    /// MWAIT. False when the machine cannot watch `addr`; MWAIT then returns at
+    /// once, which software has to expect anyway.
+    fn peek(&mut self, _addr: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
+
     fn io_read(&mut self, port: u16, width: Width) -> u64;
 
     fn io_write(&mut self, port: u16, width: Width, value: u64);
@@ -49,6 +56,38 @@ pub trait Env {
 
     /// INVD or WBINVD ran: the cache drops what it holds.
     fn cache_invalidated(&mut self) {}
+}
+
+/// The cache line MONITOR armed, and a digest of what it held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonitoredLine {
+    addr: u64,
+    digest: u64,
+}
+
+impl MonitoredLine {
+    const LEN: usize = 64;
+
+    pub(crate) fn arm(env: &mut impl Env, addr: u64) -> Option<Self> {
+        let addr = addr & !(Self::LEN as u64 - 1);
+        let mut line = [0u8; Self::LEN];
+        env.peek(addr, &mut line).then(|| Self {
+            addr,
+            // FNV-1a over quadwords. Each step is a bijection, so a change to
+            // any single quadword always shows.
+            digest: line
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325, |hash, quad| {
+                    (hash ^ u64::from_le_bytes(*quad)).wrapping_mul(0x0100_0000_01b3)
+                }),
+        })
+    }
+
+    pub(crate) fn unchanged(self, env: &mut impl Env) -> bool {
+        Self::arm(env, self.addr) == Some(self)
+    }
 }
 
 pub(crate) fn is_canonical(addr: u64) -> bool {
@@ -312,6 +351,8 @@ pub struct Cpu {
     /// The counters RDPMC reads. None by default.
     pub counters: PerfCounters,
     pub halted: bool,
+    /// Armed by MONITOR. While `halted`, the processor sleeps in MWAIT.
+    pub(crate) monitor: Option<MonitoredLine>,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
     pub interrupt_shadow: bool,
@@ -471,6 +512,7 @@ impl Cpu {
             features: FeatureSet::all(),
             counters: PerfCounters::default(),
             halted: false,
+            monitor: None,
             interrupt_shadow: false,
             last_io: None,
             smm_hidden: None,
@@ -1069,10 +1111,39 @@ impl Cpu {
         self.flags & IF != 0 && !self.interrupt_shadow
     }
 
+    /// Asleep in MWAIT, which a store by another processor or a device ends.
+    pub fn in_mwait(&self) -> bool {
+        self.halted && self.monitor.is_some()
+    }
+
+    /// Asleep in HLT. RSM returns into an interrupted HLT, but behind an MWAIT.
+    pub(crate) fn in_hlt(&self) -> bool {
+        self.halted && self.monitor.is_none()
+    }
+
+    /// Ends MWAIT for no particular reason, which the architecture allows.
+    pub fn end_mwait(&mut self) {
+        if self.in_mwait() {
+            self.halted = false;
+            self.monitor = None;
+        }
+    }
+
+    /// Ends MWAIT if the monitored line changed.
+    pub fn poll_monitor(&mut self, env: &mut impl Env) {
+        if self.halted
+            && let Some(line) = self.monitor
+            && !line.unchanged(env)
+        {
+            self.end_mwait();
+        }
+    }
+
     /// Takes a maskable external interrupt and leaves the halted state.
     pub fn interrupt(&mut self, env: &mut impl Env, vector: u8) -> Result<(), Trap> {
         let before = self.clone();
         self.halted = false;
+        self.monitor = None;
         self.enter_handler(env, vector, None, false)
             .inspect_err(|_| *self = before)
             .map_err(Trap::from)
