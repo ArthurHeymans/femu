@@ -201,14 +201,67 @@ impl Device for IpmiKcs {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SioLock {
+    #[default]
+    Locked,
+    /// The first `0xa5` of two has arrived.
+    HalfOpen,
+    Unlocked,
+}
+
+/// The index port of an ASPEED Super I/O and its password lock: `0xa5` twice
+/// unlocks, `0xaa` locks.
+#[derive(Default)]
+struct SioPort {
+    lock: SioLock,
+    index: u8,
+    ldn: u8,
+}
+
+/// What the data port of an unlocked Super I/O reaches.
+enum SioReg {
+    /// The logical device number, index 7.
+    Ldn,
+    /// Below index 0x30, shared by all logical devices.
+    Global(u8),
+    Device {
+        ldn: u8,
+        index: u8,
+    },
+}
+
+impl SioPort {
+    fn write_index(&mut self, byte: u8) {
+        self.lock = match (self.lock, byte) {
+            (SioLock::Locked, 0xa5) => SioLock::HalfOpen,
+            (SioLock::HalfOpen, 0xa5) => SioLock::Unlocked,
+            (SioLock::Locked | SioLock::HalfOpen, _) | (SioLock::Unlocked, 0xaa) => SioLock::Locked,
+            (SioLock::Unlocked, index) => {
+                self.index = index;
+                SioLock::Unlocked
+            }
+        };
+    }
+
+    /// The selected register, or `None` while locked.
+    fn selected(&self) -> Option<SioReg> {
+        (self.lock == SioLock::Unlocked).then_some(match self.index {
+            0x07 => SioReg::Ldn,
+            index @ ..0x30 => SioReg::Global(index),
+            index => SioReg::Device {
+                ldn: self.ldn,
+                index,
+            },
+        })
+    }
+}
+
 /// ASPEED AST2700 Super I/O configuration port (`0x2E`/`0x2F` or `0x4E`/`0x4F`).
 ///
 /// Unlock sequence: write `0xA5` twice to the index port; lock with `0xAA`.
 pub struct Ast2700Sio {
-    unlocked: bool,
-    unlock_step: u8,
-    index: u8,
-    ldn: u8,
+    port: SioPort,
     global: [u8; 0x30],
     ldn_regs: [[u8; 0x100]; 0x20],
 }
@@ -238,10 +291,7 @@ impl Default for Ast2700Sio {
         ldn_regs[0x11][0x63] = 0xa3;
 
         Self {
-            unlocked: false,
-            unlock_step: 0,
-            index: 0,
-            ldn: 0,
+            port: SioPort::default(),
             global,
             ldn_regs,
         }
@@ -250,64 +300,37 @@ impl Default for Ast2700Sio {
 
 impl Device for Ast2700Sio {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => {
-                if !self.unlocked {
-                    return 0xff;
-                }
-                let reg = self.index as usize;
-                let val = if reg == 0x07 {
-                    self.ldn
-                } else if reg < 0x30 {
-                    self.global[reg]
-                } else if let Some(slot) = self.ldn_regs.get(usize::from(self.ldn)) {
-                    slot[reg]
-                } else {
-                    0xff
-                };
-                u64::from(val)
-            }
+        let value = match offset {
+            0 => self.port.index,
+            1 => match self.port.selected() {
+                Some(SioReg::Ldn) => self.port.ldn,
+                Some(SioReg::Global(index)) => self.global[usize::from(index)],
+                Some(SioReg::Device { ldn, index }) => self
+                    .ldn_regs
+                    .get(usize::from(ldn))
+                    .map_or(0xff, |regs| regs[usize::from(index)]),
+                None => 0xff,
+            },
             _ => 0xff,
-        }
+        };
+        u64::from(value)
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let byte = value as u8;
         match offset {
-            0 => {
-                if !self.unlocked {
-                    if byte == 0xa5 {
-                        self.unlock_step += 1;
-                        if self.unlock_step >= 2 {
-                            self.unlocked = true;
-                            self.unlock_step = 0;
-                        }
-                    } else {
-                        self.unlock_step = 0;
+            0 => self.port.write_index(byte),
+            1 => match self.port.selected() {
+                Some(SioReg::Ldn) => self.port.ldn = byte,
+                // The chip ID is read-only.
+                Some(SioReg::Global(0x20 | 0x21)) | None => {}
+                Some(SioReg::Global(index)) => self.global[usize::from(index)] = byte,
+                Some(SioReg::Device { ldn, index }) => {
+                    if let Some(regs) = self.ldn_regs.get_mut(usize::from(ldn)) {
+                        regs[usize::from(index)] = byte;
                     }
-                } else if byte == 0xaa {
-                    self.unlocked = false;
-                    self.unlock_step = 0;
-                } else {
-                    self.index = byte;
                 }
-            }
-            1 => {
-                if !self.unlocked {
-                    return;
-                }
-                let reg = self.index as usize;
-                if reg == 0x07 {
-                    self.ldn = byte;
-                } else if reg < 0x30 {
-                    if reg != 0x20 && reg != 0x21 {
-                        self.global[reg] = byte;
-                    }
-                } else if let Some(slot) = self.ldn_regs.get_mut(usize::from(self.ldn)) {
-                    slot[reg] = byte;
-                }
-            }
+            },
             _ => {}
         }
     }
@@ -315,7 +338,10 @@ impl Device for Ast2700Sio {
     fn name(&self, offset: u64) -> Option<String> {
         Some(match offset {
             0 => "ast2700_sio_idx".into(),
-            1 => format!("ast2700_sio_ldn{:#04x}[{:#04x}]", self.ldn, self.index),
+            1 => format!(
+                "ast2700_sio_ldn{:#04x}[{:#04x}]",
+                self.port.ldn, self.port.index
+            ),
             _ => return None,
         })
     }
@@ -800,10 +826,7 @@ impl Device for Ast2600Kcs {
 /// ASPEED AST2500 Super I/O (`0x2e`/`0x2f`) supporting unlock (`0xa5, 0xa5`),
 /// lock (`0xaa`), LDN 2 (SUART1), and LDN `0x0d` (iLPC2AHB).
 pub struct Ast2500SuperIo {
-    unlocked: bool,
-    unlock_stage: u8,
-    index: u8,
-    ldn: u8,
+    port: SioPort,
     regs: BTreeMap<(u8, u8), u8>,
     ahb: BTreeMap<u32, u32>,
 }
@@ -824,10 +847,7 @@ impl Default for Ast2500SuperIo {
         ahb.insert(0x1e6e_2000, 0x0000_0001);
         ahb.insert(0x1e6e_207c, 0x0401_0303);
         Self {
-            unlocked: false,
-            unlock_stage: 0,
-            index: 0,
-            ldn: 0,
+            port: SioPort::default(),
             regs,
             ahb,
         }
@@ -862,58 +882,44 @@ impl Ast2500SuperIo {
 impl Device for Ast2500SuperIo {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         if offset == 0 {
-            return u64::from(self.index);
+            return u64::from(self.port.index);
         }
-        if !self.unlocked {
-            return 0xff;
-        }
-        if self.index == 0x07 {
-            return u64::from(self.ldn);
-        }
-        if self.index == 0x20 {
-            return 0x25;
-        }
-        if self.ldn == 0x0d && self.index == 0xfe {
-            let addr = self.ilpc2ahb_addr();
-            let val = self.ahb.get(&addr).copied().unwrap_or(0);
-            self.set_ilpc2ahb_data(val);
-            return 0;
-        }
-        let ldn = if self.index < 0x30 { 0 } else { self.ldn };
-        u64::from(self.regs.get(&(ldn, self.index)).copied().unwrap_or(0))
+        let key = match self.port.selected() {
+            None => return 0xff,
+            Some(SioReg::Ldn) => return u64::from(self.port.ldn),
+            Some(SioReg::Global(0x20)) => return 0x25,
+            Some(SioReg::Device {
+                ldn: 0x0d,
+                index: 0xfe,
+            }) => {
+                let addr = self.ilpc2ahb_addr();
+                let val = self.ahb.get(&addr).copied().unwrap_or(0);
+                self.set_ilpc2ahb_data(val);
+                return 0;
+            }
+            Some(SioReg::Global(index)) => (0, index),
+            Some(SioReg::Device { ldn, index }) => (ldn, index),
+        };
+        u64::from(self.regs.get(&key).copied().unwrap_or(0))
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let b = value as u8;
         if offset == 0 {
-            if !self.unlocked {
-                if b == 0xa5 {
-                    self.unlock_stage += 1;
-                    if self.unlock_stage >= 2 {
-                        self.unlocked = true;
-                        self.unlock_stage = 0;
-                    }
-                } else {
-                    self.unlock_stage = 0;
-                }
-            } else if b == 0xaa {
-                self.unlocked = false;
-                self.unlock_stage = 0;
-            } else {
-                self.index = b;
+            self.port.write_index(b);
+            return;
+        }
+        let key = match self.port.selected() {
+            None => return,
+            Some(SioReg::Ldn) => {
+                self.port.ldn = b;
+                return;
             }
-            return;
-        }
-        if !self.unlocked {
-            return;
-        }
-        if self.index == 0x07 {
-            self.ldn = b;
-            return;
-        }
-        let ldn = if self.index < 0x30 { 0 } else { self.ldn };
-        self.regs.insert((ldn, self.index), b);
-        if self.ldn == 0x0d && self.index == 0xfe && b == 0xcf {
+            Some(SioReg::Global(index)) => (0, index),
+            Some(SioReg::Device { ldn, index }) => (ldn, index),
+        };
+        self.regs.insert(key, b);
+        if key == (0x0d, 0xfe) && b == 0xcf {
             let addr = self.ilpc2ahb_addr();
             let val = self.ilpc2ahb_data();
             self.ahb.insert(addr, val);
@@ -924,17 +930,17 @@ impl Device for Ast2500SuperIo {
         Some(if offset == 0 {
             "ast2500_sio_idx".into()
         } else {
-            format!("ast2500_sio[ldn={:#x},reg={:#04x}]", self.ldn, self.index)
+            format!(
+                "ast2500_sio[ldn={:#x},reg={:#04x}]",
+                self.port.ldn, self.port.index
+            )
         })
     }
 }
 
 /// ASPEED AST2600 Super I/O (`0x2E`/`0x2F`) for COM1/KCS decode configuration.
 pub struct Ast2600SuperIo {
-    unlocked: bool,
-    unlock_stage: u8,
-    index: u8,
-    ldn: u8,
+    port: SioPort,
     global: [u8; 256],
     ldns: [[u8; 256]; 32],
 }
@@ -942,10 +948,7 @@ pub struct Ast2600SuperIo {
 impl Default for Ast2600SuperIo {
     fn default() -> Self {
         let mut sio = Self {
-            unlocked: false,
-            unlock_stage: 0,
-            index: 0,
-            ldn: 0,
+            port: SioPort::default(),
             global: [0; 256],
             ldns: [[0; 256]; 32],
         };
@@ -964,51 +967,34 @@ impl Default for Ast2600SuperIo {
 impl Device for Ast2600SuperIo {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         if offset == 0 {
-            return u64::from(self.index);
+            return u64::from(self.port.index);
         }
-        if !self.unlocked {
-            return 0xff;
-        }
-        let idx = usize::from(self.index);
-        let val = if idx == 0x07 {
-            self.ldn
-        } else if idx < 0x30 {
-            self.global[idx]
-        } else if let Some(slot) = self.ldns.get(usize::from(self.ldn)) {
-            slot[idx]
-        } else {
-            0xff
-        };
-        u64::from(val)
+        u64::from(match self.port.selected() {
+            Some(SioReg::Ldn) => self.port.ldn,
+            Some(SioReg::Global(index)) => self.global[usize::from(index)],
+            Some(SioReg::Device { ldn, index }) => self
+                .ldns
+                .get(usize::from(ldn))
+                .map_or(0xff, |regs| regs[usize::from(index)]),
+            None => 0xff,
+        })
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let b = value as u8;
         if offset == 0 {
-            if !self.unlocked {
-                if b == 0xa5 {
-                    self.unlock_stage += 1;
-                    if self.unlock_stage >= 2 {
-                        self.unlocked = true;
-                        self.unlock_stage = 0;
-                    }
-                } else {
-                    self.unlock_stage = 0;
+            self.port.write_index(b);
+            return;
+        }
+        match self.port.selected() {
+            Some(SioReg::Ldn) => self.port.ldn = b,
+            Some(SioReg::Global(index)) => self.global[usize::from(index)] = b,
+            Some(SioReg::Device { ldn, index }) => {
+                if let Some(regs) = self.ldns.get_mut(usize::from(ldn)) {
+                    regs[usize::from(index)] = b;
                 }
-            } else if b == 0xaa {
-                self.unlocked = false;
-            } else {
-                self.index = b;
             }
-        } else if self.unlocked {
-            let idx = usize::from(self.index);
-            if idx == 0x07 {
-                self.ldn = b;
-            } else if idx < 0x30 {
-                self.global[idx] = b;
-            } else if let Some(slot) = self.ldns.get_mut(usize::from(self.ldn)) {
-                slot[idx] = b;
-            }
+            None => {}
         }
     }
 
