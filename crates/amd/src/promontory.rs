@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use femu_ahci::{AhciConfig, AhciController, AhciDevice};
-use femu_bus::{Clock, Device, Line, Ram, Width};
+use femu_bus::{Clock, Device, DmaTranslator, Line, Ram, Width};
 use femu_pci::{
     CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction,
 };
@@ -340,7 +340,7 @@ impl PromontoryXhci {
 
     /// Drives the xHCI command/transfer rings against `ram` and updates PCI `Status.IS`.
     /// Returns `(intx_pin_zero_based, irq_active)` for NBIO IOAPIC delivery.
-    pub fn tick(&mut self, ram: &mut Ram) -> (u8, bool) {
+    pub fn tick(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) -> (u8, bool) {
         let mut xhci = self.xhci.borrow_mut();
         let cmd = xhci.pci.header.command.get();
         let mem_en = cmd & CMD_MEM_ENABLE != 0;
@@ -349,7 +349,7 @@ impl PromontoryXhci {
         let base = lo | (hi << 32);
         if mem_en && base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000 {
             xhci.set_dma_bme_enabled(cmd & CMD_BUS_MASTER != 0);
-            xhci.process(ram);
+            xhci.process_dma(ram, xlat);
         }
         let int_pending = xhci.interrupt_pending();
         let status = xhci.pci.header.status.get();

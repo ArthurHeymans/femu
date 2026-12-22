@@ -474,6 +474,23 @@ impl<S: SmnNode> IommuPci<S> {
         }
     }
 
+    /// Links an MSI capability at `0x64` behind the IOMMU capability at `0x40`,
+    /// as `lspci` shows it on Starship/Matisse (`1022:1481`). Linux gives the
+    /// IOMMU up without it unless it runs in x2APIC mode.
+    pub fn with_msi(mut self) -> Self {
+        const MSI: u8 = 0x64;
+        let iommu_cap = self.func.header.capabilities_ptr.get();
+        self.func.header.capabilities_ptr.set(0);
+        self.func.configure_msi(MSI);
+        self.func.header.capabilities_ptr.set(iommu_cap);
+        let header = self.smn_base + 0x40;
+        let mut smn = self.smn.borrow_mut();
+        let value = smn.read(header);
+        smn.write(header, (value & !0xff00) | (u32::from(MSI) << 8));
+        drop(smn);
+        self
+    }
+
     pub fn mmio_base(&self) -> Option<u64> {
         let mut s = self.smn.borrow_mut();
         let lo = s.read(self.smn_base + 0x44);

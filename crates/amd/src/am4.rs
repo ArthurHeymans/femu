@@ -1296,7 +1296,8 @@ impl Am4 {
         let smn = Rc::new(RefCell::new(Am4Smn::new(topology)));
         let (rc_did, iommu_did, dummy_did, gpp_did, int_did, _) = cpu.pci_ids();
         let host_bridge = HostBridge::new(rc_did, smn.clone(), 0);
-        let iommu_pci = IommuPci::new(iommu_did, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN);
+        let iommu_pci =
+            IommuPci::new(iommu_did, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN).with_msi();
 
         let df = Rc::new(RefCell::new(Am4Df::new(topology)));
         let df_views = std::array::from_fn(|f| Am4DfView {
@@ -1992,13 +1993,24 @@ impl Chipset for Am4 {
         self.iommu.process_commands(&mut self.ram);
 
         let mut nbio_pins_active = 0u32;
-        let smn = &self.smn;
         let sblink_devfn = (self.sblink_bridge.device << 3) | self.sblink_bridge.function;
         let nvme_devfn = (self.nvme_bridge.device << 3) | self.nvme_bridge.function;
 
+        let chipset_bus = self.bridge_secondary_bus(self.sblink_bridge);
+        let bus_a = self.bridge_secondary_bus(Bdf::new(0, 8, 1));
+        let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
+        // The requester ID of a function on a bus firmware may not have numbered yet.
+        let xlat = |iommu, bus: Option<u8>, function: u16| IommuTranslator {
+            iommu,
+            dev_id: u16::from(bus.unwrap_or(0)) << 8 | function,
+        };
+        let smn = &self.smn;
+
         // Promontory xHCI + SATA behind sblink_bridge (when attached by the board).
         if let Some(ref mut pt) = self.promontory {
-            let (pt_xhci_pin, pt_xhci_irq) = pt.xhci.tick(&mut self.ram);
+            let (pt_xhci_pin, pt_xhci_irq) = pt
+                .xhci
+                .tick(&mut self.ram, &xlat(&self.iommu, chipset_bus, 0));
             if pt_xhci_irq
                 && let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin))
                 && pin < 32
@@ -2041,7 +2053,8 @@ impl Chipset for Am4 {
         if self.xhci_bar0().is_some() {
             self.xhci
                 .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
-            self.xhci.process(&mut self.ram);
+            self.xhci
+                .process_dma(&mut self.ram, &xlat(&self.iommu, bus_a, 3));
         }
         let xhci_int_pending = self.xhci.interrupt_pending();
         update_pci_intx(
@@ -2053,14 +2066,9 @@ impl Chipset for Am4 {
         );
 
         // NVMe behind nvme_bridge (DMA via IOMMU + INTx delivery).
-        let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
         if let Some(nvme) = &mut self.nvme {
             if nvme.has_pending() {
-                let xlat = IommuTranslator {
-                    iommu: &self.iommu,
-                    dev_id: u16::from(nvme_bus.unwrap_or(0)) << 8,
-                };
-                nvme.process_dma(&mut self.ram, &xlat);
+                nvme.process_dma(&mut self.ram, &xlat(&self.iommu, nvme_bus, 0));
             }
             let nvme_int_pending = nvme.interrupt_pending();
             update_pci_intx(
@@ -2263,9 +2271,12 @@ mod tests {
         let smn = Rc::new(RefCell::new(Am4Smn::new(
             Am4Topology::new(Am4Cpu::Vermeer, 4, false).unwrap(),
         )));
-        let mut iommu = IommuPci::new(0x1481, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN);
+        let mut iommu =
+            IommuPci::new(0x1481, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN).with_msi();
         assert_eq!(iommu.read(0x06, Width::B2) & 0x10, 0x10);
         assert_eq!(iommu.read(0x34, Width::B1), 0x40);
+        assert_eq!(iommu.read(0x41, Width::B1), 0x64);
+        assert_eq!(iommu.read(0x64, Width::B2), 0x05, "MSI ends the list");
         // Writing IOMMU BAR via SMN is visible via PCI config 0x44 and mmio_base().
         smn.borrow_mut()
             .write(IOMMU_CAP_SMN_BASE + 0x44, 0xfeb0_0001, None);
