@@ -251,6 +251,7 @@ dependencies = [
  "femu-pc",
  "femu-smbus",
  "femu-x86",
+ "sha2",
  "tock-registers",
  "zerocopy",
 ]
