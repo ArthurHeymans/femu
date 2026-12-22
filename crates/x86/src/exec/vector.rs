@@ -219,7 +219,7 @@ impl Cpu {
             }
             M::Pshufb => {
                 let (dst, a, b) = self.packed(env, instr)?;
-                self.set_packed(dst, simd::pshufb_n(a, b, dst.bytes()));
+                self.set_packed(dst, simd::pshufb(a, b, dst.bytes()));
             }
             // MMX and SSE2.
             M::Punpcklbw
