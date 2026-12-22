@@ -6,106 +6,7 @@ use crate::cp15::Cp15Effect;
 use crate::cpu::{CPSR_C, CPSR_E, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu, Exception};
 use crate::{Env, Trap};
 
-pub(crate) fn add_with_carry(a: u32, b: u32, carry_in: bool) -> (u32, bool, bool) {
-    let c = u64::from(carry_in);
-    let unsigned = u64::from(a) + u64::from(b) + c;
-    let res = unsigned as u32;
-    let carry = unsigned > 0xffff_ffff;
-    let signed = (a as i32 as i64) + (b as i32 as i64) + (carry_in as i64);
-    let overflow = signed != (res as i32 as i64);
-    (res, carry, overflow)
-}
-
-pub(crate) fn shift_imm(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
-    match shift_type & 3 {
-        // LSL
-        0 => {
-            if amount == 0 {
-                (val, c_in)
-            } else {
-                (val << amount, (val >> (32 - amount)) & 1 != 0)
-            }
-        }
-        // LSR
-        1 => {
-            if amount == 0 {
-                (0, (val >> 31) != 0)
-            } else {
-                (val >> amount, (val >> (amount - 1)) & 1 != 0)
-            }
-        }
-        // ASR
-        2 => {
-            if amount == 0 {
-                let sign = (val >> 31) != 0;
-                (if sign { u32::MAX } else { 0 }, sign)
-            } else {
-                (
-                    ((val as i32) >> amount) as u32,
-                    (val >> (amount - 1)) & 1 != 0,
-                )
-            }
-        }
-        // ROR / RRX
-        3 => {
-            if amount == 0 {
-                // RRX
-                ((u32::from(c_in) << 31) | (val >> 1), (val & 1) != 0)
-            } else {
-                (val.rotate_right(amount), (val >> (amount - 1)) & 1 != 0)
-            }
-        }
-        _ => unreachable!(),
-    }
-}
-
-pub(crate) fn shift_reg(val: u32, shift_type: u32, amount: u32, c_in: bool) -> (u32, bool) {
-    let s = amount & 0xff;
-    if s == 0 {
-        return (val, c_in);
-    }
-    match shift_type & 3 {
-        // LSL
-        0 => {
-            if s < 32 {
-                (val << s, (val >> (32 - s)) & 1 != 0)
-            } else if s == 32 {
-                (0, (val & 1) != 0)
-            } else {
-                (0, false)
-            }
-        }
-        // LSR
-        1 => {
-            if s < 32 {
-                (val >> s, (val >> (s - 1)) & 1 != 0)
-            } else if s == 32 {
-                (0, (val >> 31) != 0)
-            } else {
-                (0, false)
-            }
-        }
-        // ASR
-        2 => {
-            if s < 32 {
-                (((val as i32) >> s) as u32, (val >> (s - 1)) & 1 != 0)
-            } else {
-                let sign = (val >> 31) != 0;
-                (if sign { u32::MAX } else { 0 }, sign)
-            }
-        }
-        // ROR
-        3 => {
-            let r = s & 31;
-            if r == 0 {
-                (val, (val >> 31) != 0)
-            } else {
-                (val.rotate_right(r), (val >> (r - 1)) & 1 != 0)
-            }
-        }
-        _ => unreachable!(),
-    }
-}
+use crate::arith::{add_with_carry, shift_imm, shift_reg};
 
 pub(crate) fn rev16(val: u32) -> u32 {
     let [b0, b1, b2, b3] = val.to_le_bytes();
@@ -197,7 +98,7 @@ fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<
         // DSB / DMB / ISB -> NOP
         return Ok(());
     }
-    Err(Trap::Unimplemented(format!("ARM uncond {instr:#010x}")))
+    Err(crate::unimplemented_trap!("ARM uncond {instr:#010x}"))
 }
 
 fn exec_group0(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
@@ -313,7 +214,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
                 cpu.set_reg(rd, val);
                 Ok(())
             } else {
-                Err(Trap::Unimplemented(format!("ARM misc op2=1 {instr:#010x}")))
+                Err(crate::unimplemented_trap!("ARM misc op2=1 {instr:#010x}"))
             }
         }
         3 => {
@@ -325,7 +226,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
                 cpu.branch_exchange(target);
                 Ok(())
             } else {
-                Err(Trap::Unimplemented(format!("ARM misc op2=3 {instr:#010x}")))
+                Err(crate::unimplemented_trap!("ARM misc op2=3 {instr:#010x}"))
             }
         }
         5 => {
@@ -367,7 +268,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             3 => {
                 // SMC is UNDEFINED in User mode; privileged SMC needs Monitor mode.
                 if cpu.privileged() {
-                    Err(Trap::Unimplemented("SMC: Monitor mode not modelled".into()))
+                    Err(crate::unimplemented_trap!("SMC: Monitor mode not modelled"))
                 } else {
                     cpu.take_exception(Exception::Undef);
                     Ok(())
@@ -382,7 +283,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             // Signed halfword multiply (SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy)
             exec_signed_halfword_mul(cpu, instr)
         }
-        _ => Err(Trap::Unimplemented(format!("ARM misc {instr:#010x}"))),
+        _ => Err(crate::unimplemented_trap!("ARM misc {instr:#010x}")),
     }
 }
 
@@ -707,7 +608,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
                 }
                 Ok(())
             }
-            _ => Err(Trap::Unimplemented(format!("ARM sync {instr:#010x}"))),
+            _ => Err(crate::unimplemented_trap!("ARM sync {instr:#010x}")),
         };
     }
 
@@ -787,7 +688,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
                 set_nz64(cpu, res);
             }
         }
-        _ => return Err(Trap::Unimplemented(format!("ARM mul {instr:#010x}"))),
+        _ => return Err(crate::unimplemented_trap!("ARM mul {instr:#010x}")),
     }
     Ok(())
 }
@@ -931,9 +832,7 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
             cpu.set_reg(rd_idx, val);
         }
         _ => {
-            return Err(Trap::Unimplemented(format!(
-                "ARM extra ld/st {instr:#010x}"
-            )));
+            return Err(crate::unimplemented_trap!("ARM extra ld/st {instr:#010x}"));
         }
     }
     Ok(())
@@ -1240,7 +1139,7 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         return Ok(());
     }
 
-    Err(Trap::Unimplemented(format!("ARM media {instr:#010x}")))
+    Err(crate::unimplemented_trap!("ARM media {instr:#010x}"))
 }
 
 fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
@@ -1297,5 +1196,5 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
         return Ok(());
     }
 
-    Err(Trap::Unimplemented(format!("ARM cp15 {instr:#010x}")))
+    Err(crate::unimplemented_trap!("ARM cp15 {instr:#010x}"))
 }
