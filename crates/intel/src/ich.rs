@@ -1388,6 +1388,21 @@ impl IchSouthbridge {
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
+    /// The RAM behind the GM965 graphics aperture (GMADR, BAR2) at `addr`.
+    fn gm965_aperture(&self, addr: u64) -> Option<u64> {
+        const LEN: u64 = 256 << 20;
+        let igd = self.functions.get(&IGD)?;
+        if self.generation == IchGeneration::Ich7 || igd.header.command.get() & 2 == 0 {
+            return None;
+        }
+        let low = u64::from(igd.header.bar[2].get() & 0xf000_0000);
+        let base = u64::from(igd.header.bar[3].get()) << 32 | low;
+        if base == 0 {
+            return None;
+        }
+        self.gma.gm965_translate(within(addr, base, LEN)?)
+    }
+
     /// Decodes southbridge MMIO windows (VRAM, flash, RCBA+SPI, IOAPIC, GMA, HDA, board MMIO).
     pub fn decode_mmio(&mut self, addr: u64) -> Option<Hit<'_>> {
         self.decode_mmio_inner(addr, true)
@@ -1454,6 +1469,10 @@ impl IchSouthbridge {
             {
                 return Some(Hit::new(&mut self.gma, offset, "gma950"));
             }
+        }
+
+        if decode_igd && let Some(offset) = self.gm965_aperture(addr) {
+            return Some(Hit::new(&mut self.ram, offset, "gmadr").quiet());
         }
 
         if let Some(hda) = self.functions.get(&HDA)

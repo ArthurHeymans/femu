@@ -300,6 +300,21 @@ impl Gm965Ich8 {
         if bdf == crate::ich::IGD && (0x52..0x56).contains(&register) {
             return Hit::new(&mut self.host, register, label).rom();
         }
+        if bdf == crate::ich::IGD && (0x5c..0x60).contains(&register) {
+            // The hardware derives BSM from TOLUD and GGC.
+            let stolen = self.gms_bytes();
+            let bsm = match stolen {
+                0 => 0,
+                _ => self.host.tolud_bytes().saturating_sub(stolen),
+            };
+            return match self.ich.functions.get_mut(&bdf) {
+                Some(igd) => {
+                    igd.specific.write(0x1c, Width::B4, bsm);
+                    Hit::new(&mut igd.specific, register - 0x40, label).rom()
+                }
+                None => Hit::new(&mut self.ich.absent, register, label),
+            };
+        }
         self.ich.config_southbridge(bdf, register)
     }
 
@@ -480,6 +495,43 @@ mod tests {
             class: 0,
             header_type: 0,
         }
+    }
+
+    /// fstart maps its framebuffer through the aperture to the address BSM
+    /// reports. A base of zero would put the pixels over low memory.
+    #[test]
+    fn aperture_reaches_the_stolen_memory_ggc_reserves() {
+        let mut chipset = Gm965Ich8::new(
+            vec![0; 0x1000],
+            id(0x2a00),
+            id(0x2815),
+            [(crate::ich::IGD, id(0x2a02))],
+            Clock::new(),
+        );
+        chipset.enable_direct_ram(256);
+        chipset.host.specific_50.write(2, Width::B2, 0x50); // GGC: 32 MiB
+        let igd = crate::ich::IGD;
+        let bsm = chipset.config(igd, 0x5c);
+        assert_eq!(bsm.device.read(bsm.offset, Width::B4), 224 << 20);
+
+        chipset
+            .config(igd, 0x10)
+            .device
+            .write(0x10, Width::B4, 0xd000_0000);
+        chipset
+            .config(igd, 0x18)
+            .device
+            .write(0x18, Width::B4, 0xe000_0000);
+        chipset.config(igd, 0x04).device.write(0x04, Width::B2, 2);
+        let access = Access {
+            write: true,
+            fetch: false,
+            smm: false,
+        };
+        let pte = chipset.memory(0xd008_0004, access).unwrap();
+        pte.device.write(pte.offset, Width::B4, (224 << 20) | 1);
+        let pixel = chipset.memory(0xe000_1010, access).unwrap();
+        assert_eq!(pixel.offset, (224 << 20) + 0x10);
     }
 
     #[test]
