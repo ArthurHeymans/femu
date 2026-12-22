@@ -181,6 +181,7 @@ dependencies = [
  "femu-arm",
  "femu-bus",
  "femu-core",
+ "femu-i2c",
  "femu-net",
  "femu-pci",
  "femu-spi",

@@ -15,6 +15,7 @@ const MAGIC_V4: &[u8; 8] = b"FEMUBMC4";
 const MAGIC_V5: &[u8; 8] = b"FEMUBMC5";
 const MAGIC_V6: &[u8; 8] = b"FEMUBMC6";
 const MAGIC_V7: &[u8; 8] = b"FEMUBMC7";
+const MAGIC_V8: &[u8; 8] = b"FEMUBMC8";
 const PAGE: usize = 4096;
 
 pub(crate) fn w32(out: &mut Vec<u8>, v: u32) {
@@ -110,7 +111,7 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
         w32(&mut raw, r);
     }
     for r in &soc.gpio.regs {
-        w32(&mut raw, r.get());
+        w32(&mut raw, *r);
     }
     soc.fmc.save_regs(&mut raw);
     // SRAM
@@ -161,10 +162,15 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     // V7: high-priority TX ring assembly state.
     soc.mac1.save_hp_tx(&mut raw);
     soc.mac2.save_hp_tx(&mut raw);
+    // V8: ADC and fan controller registers, and the parts on the I2C buses.
+    for register in soc.adc.regs.iter().chain(&soc.fans.regs) {
+        w32(&mut raw, *register);
+    }
+    soc.i2c.save_parts(&mut raw);
 
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-    let mut file_bytes = Vec::with_capacity(MAGIC_V7.len() + compressed.len());
-    file_bytes.extend_from_slice(MAGIC_V7);
+    let mut file_bytes = Vec::with_capacity(MAGIC_V8.len() + compressed.len());
+    file_bytes.extend_from_slice(MAGIC_V8);
     file_bytes.extend_from_slice(&compressed);
     fs::write(path, file_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -172,10 +178,16 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
 /// Restores a previously saved ARM1176 + AST2500 BMC machine state from `path`.
 pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    restore(machine, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Restores a machine from the bytes of a snapshot file.
+pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < MAGIC_V6.len() {
-        return Err(format!("{}: invalid BMC snapshot magic", path.display()));
+        return Err("invalid BMC snapshot magic".into());
     }
     let version: u8 = match &bytes[..8] {
+        m if m == MAGIC_V8 => 8,
         m if m == MAGIC_V7 => 7,
         m if m == MAGIC_V6 => 6,
         m if m == MAGIC_V5 => 5,
@@ -183,18 +195,17 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
         m if m == MAGIC_V3 => 3,
         m if m == MAGIC_V2 => 2,
         m if m == MAGIC_V1 => 1,
-        _ => return Err(format!("{}: invalid BMC snapshot magic", path.display())),
+        _ => return Err("invalid BMC snapshot magic".into()),
     };
     let raw = miniz_oxide::inflate::decompress_to_vec(&bytes[8..])
-        .map_err(|e| format!("{}: inflate failed: {e:?}", path.display()))?;
+        .map_err(|e| format!("inflate failed: {e:?}"))?;
     let mut d = raw.as_slice();
 
     let clock_ns = r64(&mut d)?;
     let now = machine.clock.now();
     if clock_ns < now {
         return Err(format!(
-            "{}: snapshot clock ({clock_ns} ns) is behind machine clock ({now} ns)",
-            path.display()
+            "snapshot clock ({clock_ns} ns) is behind machine clock ({now} ns)"
         ));
     }
     if clock_ns > now {
@@ -251,7 +262,7 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     soc.lpc.regs[0x84 / 4] &= !0x3; // Clear any stale W1C HICR6 snoop status bits
     soc.lpc.sync_kcs_irq_enables();
     for r in &mut soc.gpio.regs {
-        r.set(r32(&mut d)?);
+        *r = r32(&mut d)?;
     }
     soc.fmc.load_regs(&mut d)?;
 
@@ -262,8 +273,7 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let sram_dst = soc.sram.as_mut_slice();
     if sram_len > sram_dst.len() {
         return Err(format!(
-            "{}: snapshot SRAM length ({sram_len}) exceeds target SRAM size ({})",
-            path.display(),
+            "snapshot SRAM length ({sram_len}) exceeds target SRAM size ({})",
             sram_dst.len()
         ));
     }
@@ -325,12 +335,14 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
         soc.mac1.load_hp_tx(&mut d)?;
         soc.mac2.load_hp_tx(&mut d)?;
     }
+    if version >= 8 {
+        for register in soc.adc.regs.iter_mut().chain(&mut soc.fans.regs) {
+            *register = r32(&mut d)?;
+        }
+        soc.i2c.load_parts(&mut d)?;
+    }
     if !d.is_empty() {
-        return Err(format!(
-            "{}: {} trailing bytes after snapshot decode",
-            path.display(),
-            d.len()
-        ));
+        return Err(format!("{} trailing bytes after snapshot decode", d.len()));
     }
     Ok(())
 }
@@ -340,9 +352,19 @@ mod tests {
     use super::*;
     use femu_bus::{Clock, Width};
     use femu_core::{KcsChannel, Trace};
+    use femu_i2c::I2cBus;
+    use femu_i2c::server::{RegisterSlave, Tmp75, reading};
 
     #[test]
-    fn snapshot_v3_roundtrip_preserves_uart_i2c_kcs_and_dirty_flash() {
+    fn a_snapshot_keeps_the_devices_a_driver_set_up() {
+        // A sensor behind a switch, as the driver last selected it.
+        let sensor_bus = |soc: &mut Ast2500| {
+            let mut channel = I2cBus::new();
+            let sensor = Tmp75::new(reading(30_000));
+            channel.attach(Box::new(RegisterSlave::new(0x4c, sensor)));
+            let bus = soc.i2c.bus(4.try_into().unwrap());
+            bus.attach_switch(0x71, vec![I2cBus::new(), channel]);
+        };
         let clock = Clock::new();
         let bmc_flash = vec![0xffu8; 8192];
         let mut soc = Ast2500::mj11(
@@ -355,6 +377,7 @@ mod tests {
         );
         let kcs_ch = KcsChannel::new(soc.lpc_irq_line());
         soc.lpc.attach_kcs3(kcs_ch.bmc_side());
+        sensor_bus(&mut soc);
         let mut m1 = Machine::new(soc, clock, Trace::discard());
 
         // Mutate UART5, I2C, LPC HICR2, KCS3, and SDRAM.
@@ -362,6 +385,15 @@ mod tests {
         m1.soc.i2c.write(0x30c, Width::B4, 0x1f); // bus 7 intr_ctrl
         m1.soc.lpc.write(0x08, Width::B4, 0x08); // HICR2 IBFIE3
         m1.soc.sdram.as_mut_slice()[0x2000] = 0x5a;
+        m1.soc.adc.write(0, Width::B4, 0xffff_000f);
+        let bus = m1.soc.i2c.bus(4.try_into().unwrap());
+        bus.start(0x71, false, 0).unwrap();
+        bus.write_byte(0x71, 1 << 1, 0).unwrap();
+        bus.stop(0x71, 0);
+        bus.start(0x4c, false, 0).unwrap();
+        bus.write_byte(0x4c, 1, 0).unwrap(); // configuration
+        bus.write_byte(0x4c, 0x60, 0).unwrap();
+        bus.stop(0x4c, 0);
         m1.cpu.r[0] = 0x1234_5678;
         m1.cpu.cp15.vbar = 0x8001_0000;
 
@@ -379,6 +411,7 @@ mod tests {
         );
         let kcs_ch2 = KcsChannel::new(soc2.lpc_irq_line());
         soc2.lpc.attach_kcs3(kcs_ch2.bmc_side());
+        sensor_bus(&mut soc2);
         let mut m2 = Machine::new(soc2, clock2, Trace::discard());
 
         load(&mut m2, &path).expect("load");
@@ -390,5 +423,11 @@ mod tests {
         assert_eq!(m2.soc.uart5.read(4, Width::B1), 0x03);
         assert_eq!(m2.soc.i2c.read(0x30c, Width::B4), 0x1f);
         assert_eq!(m2.soc.lpc.read(0x08, Width::B4), 0x08);
+        assert_eq!(m2.soc.adc.read(0, Width::B4), 0xffff_010f);
+        let bus = m2.soc.i2c.bus(4.try_into().unwrap());
+        bus.start(0x4c, false, 0).unwrap();
+        bus.write_byte(0x4c, 1, 0).unwrap();
+        assert_eq!(bus.start(0x4c, true, 0), Ok(0));
+        assert_eq!(bus.read_byte(0x4c, 0), Ok((0x60, 0)));
     }
 }
