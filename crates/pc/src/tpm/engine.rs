@@ -50,6 +50,15 @@ struct HierarchyControlArgs {
     state: u8,
 }
 
+/// Argument block for `TPM2_GetCapability`.
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct GetCapabilityArgs {
+    cap: U32,
+    prop: U32,
+    count: U32,
+}
+
 /// Bounds-checked big-endian TPM wire cursor.
 struct Reader<'a> {
     rest: &'a [u8],
@@ -273,6 +282,21 @@ impl Tpm2Engine {
         .to_vec()
     }
 
+    fn ok_response(body: &[u8]) -> Vec<u8> {
+        let total = (size_of::<RespHeader>() + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(
+            RespHeader {
+                tag: U16::new(TPM_ST_NO_SESSIONS),
+                size: U32::new(total),
+                rc: U32::new(TPM_RC_SUCCESS),
+            }
+            .as_bytes(),
+        );
+        out.extend_from_slice(body);
+        out
+    }
+
     /// Execute one TPM 2.0 command frame and return the response bytes.
     pub fn execute(&mut self, cmd: &[u8]) -> Vec<u8> {
         self.command_count += 1;
@@ -329,7 +353,10 @@ impl Tpm2Engine {
         }
 
         if cc == TPM2_CC_STARTUP {
-            return self.cmd_startup(cmd);
+            return match self.cmd_startup(body) {
+                Ok(()) => Self::error_response(TPM_RC_SUCCESS),
+                Err(rc) => Self::error_response(rc),
+            };
         }
         if !self.started
             && matches!(
@@ -355,11 +382,26 @@ impl Tpm2Engine {
                 Ok(()) => Self::session_ok_response(),
                 Err(rc) => Self::error_response(rc),
             },
-            TPM2_CC_SELF_TEST => self.cmd_self_test(cmd),
-            TPM2_CC_GET_CAPABILITY => self.cmd_get_capability(cmd),
-            TPM2_CC_PCR_EXTEND => self.cmd_pcr_extend(tag, cmd),
-            TPM2_CC_PCR_READ => self.cmd_pcr_read(cmd),
-            TPM2_CC_GET_RANDOM => self.cmd_get_random(cmd),
+            TPM2_CC_SELF_TEST => match self.cmd_self_test(body) {
+                Ok(rc) => Self::error_response(rc),
+                Err(rc) => Self::error_response(rc),
+            },
+            TPM2_CC_GET_CAPABILITY => match self.cmd_get_capability(body) {
+                Ok(resp) => Self::ok_response(&resp),
+                Err(rc) => Self::error_response(rc),
+            },
+            TPM2_CC_PCR_EXTEND => match self.cmd_pcr_extend(tag, body) {
+                Ok(()) => Self::session_ok_response(),
+                Err(rc) => Self::error_response(rc),
+            },
+            TPM2_CC_PCR_READ => match self.cmd_pcr_read(body) {
+                Ok(resp) => Self::ok_response(&resp),
+                Err(rc) => Self::error_response(rc),
+            },
+            TPM2_CC_GET_RANDOM => match self.cmd_get_random(body) {
+                Ok(resp) => Self::ok_response(&resp),
+                Err(rc) => Self::error_response(rc),
+            },
             _ => Self::error_response(TPM_RC_COMMAND_CODE),
         }
     }
@@ -445,48 +487,43 @@ impl Tpm2Engine {
         Ok(())
     }
 
-    fn cmd_startup(&mut self, cmd: &[u8]) -> Vec<u8> {
-        if cmd.len() < 12 {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
-        }
-        let startup_type = u16::from_be_bytes([cmd[10], cmd[11]]);
+    fn cmd_startup(&mut self, body: &[u8]) -> Result<(), u32> {
+        let mut r = Reader::new(body);
+        let startup_type = r.take::<U16>(TPM_RC_COMMAND_SIZE)?.get();
         if startup_type != 0x0000 && startup_type != 0x0001 {
-            return Self::error_response(TPM_RC_VALUE);
+            return Err(TPM_RC_VALUE);
         }
         if self.started {
-            return Self::error_response(TPM_RC_INITIALIZE);
+            return Err(TPM_RC_INITIALIZE);
         }
         self.started = true;
-        Self::error_response(TPM_RC_SUCCESS)
+        Ok(())
     }
 
-    fn cmd_self_test(&mut self, cmd: &[u8]) -> Vec<u8> {
-        if cmd.len() < 11 {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
-        }
-        let rc = self.faults.self_test_rc.unwrap_or(TPM_RC_SUCCESS);
-        Self::error_response(rc)
+    fn cmd_self_test(&mut self, body: &[u8]) -> Result<u32, u32> {
+        let mut r = Reader::new(body);
+        let _full_test = r.take::<u8>(TPM_RC_COMMAND_SIZE)?;
+        Ok(self.faults.self_test_rc.unwrap_or(TPM_RC_SUCCESS))
     }
 
-    fn cmd_get_capability(&self, cmd: &[u8]) -> Vec<u8> {
-        if cmd.len() < 22 {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
-        }
-        let cap = u32::from_be_bytes([cmd[10], cmd[11], cmd[12], cmd[13]]);
-        let prop = u32::from_be_bytes([cmd[14], cmd[15], cmd[16], cmd[17]]);
-        let count = u32::from_be_bytes([cmd[18], cmd[19], cmd[20], cmd[21]]);
+    fn cmd_get_capability(&self, body: &[u8]) -> Result<Vec<u8>, u32> {
+        let mut r = Reader::new(body);
+        let args = r.take::<GetCapabilityArgs>(TPM_RC_COMMAND_SIZE)?;
+        let cap = args.cap.get();
+        let prop = args.prop.get();
+        let count = args.count.get() as usize;
 
-        let mut body = Vec::new();
+        let mut out = Vec::new();
         match cap {
             TPM_CAP_PCRS => {
-                body.push(0); // moreData = NO
-                body.extend_from_slice(&TPM_CAP_PCRS.to_be_bytes());
-                let n = self.config.active_banks.len().min(count as usize);
-                body.extend_from_slice(&(n as u32).to_be_bytes());
+                out.push(0); // moreData = NO
+                out.extend_from_slice(&TPM_CAP_PCRS.to_be_bytes());
+                let n = self.config.active_banks.len().min(count);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
                 for &alg in self.config.active_banks.iter().take(n) {
-                    body.extend_from_slice(&alg.to_be_bytes());
-                    body.push(3); // sizeOfSelect = 3 (24 PCRs)
-                    body.extend_from_slice(&[0xff, 0xff, 0xff]);
+                    out.extend_from_slice(&alg.to_be_bytes());
+                    out.push(3); // sizeOfSelect = 3 (24 PCRs)
+                    out.extend_from_slice(&[0xff, 0xff, 0xff]);
                 }
             }
             TPM_CAP_TPM_PROPERTIES => {
@@ -504,49 +541,32 @@ impl Tpm2Engine {
                     .copied()
                     .filter(|(p, _)| *p >= prop)
                     .collect();
-                let take = matching.len().min(count as usize);
-                let more = u8::from(matching.len() > take);
-                body.push(more);
-                body.extend_from_slice(&TPM_CAP_TPM_PROPERTIES.to_be_bytes());
-                body.extend_from_slice(&(take as u32).to_be_bytes());
+                let take = matching.len().min(count);
+                out.push(u8::from(matching.len() > take));
+                out.extend_from_slice(&TPM_CAP_TPM_PROPERTIES.to_be_bytes());
+                out.extend_from_slice(&(take as u32).to_be_bytes());
                 for (p, v) in matching.into_iter().take(take) {
-                    body.extend_from_slice(&p.to_be_bytes());
-                    body.extend_from_slice(&v.to_be_bytes());
+                    out.extend_from_slice(&p.to_be_bytes());
+                    out.extend_from_slice(&v.to_be_bytes());
                 }
             }
-            _ => return Self::error_response(TPM_RC_VALUE),
+            _ => return Err(TPM_RC_VALUE),
         }
-
-        let total = (10 + body.len()) as u32;
-        let mut out = Vec::with_capacity(total as usize);
-        out.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        out.extend_from_slice(&total.to_be_bytes());
-        out.extend_from_slice(&TPM_RC_SUCCESS.to_be_bytes());
-        out.extend_from_slice(&body);
-        out
+        Ok(out)
     }
 
-    fn cmd_pcr_extend(&mut self, tag: u16, cmd: &[u8]) -> Vec<u8> {
-        if tag != TPM_ST_SESSIONS || cmd.len() < 22 {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
+    fn cmd_pcr_extend(&mut self, tag: u16, body: &[u8]) -> Result<(), u32> {
+        if tag != TPM_ST_SESSIONS {
+            return Err(TPM_RC_COMMAND_SIZE);
         }
-        let pcr_index = u32::from_be_bytes([cmd[10], cmd[11], cmd[12], cmd[13]]);
+        let mut r = Reader::new(body);
+        let prefix = r.take::<AuthPrefix>(TPM_RC_COMMAND_SIZE)?;
+        let pcr_index = prefix.handle.get();
         if pcr_index as usize >= PCR_COUNT {
-            return Self::error_response(TPM_RC_VALUE);
+            return Err(TPM_RC_VALUE);
         }
-        let auth_size = u32::from_be_bytes([cmd[14], cmd[15], cmd[16], cmd[17]]) as usize;
-        let Some(mut off) = 18usize.checked_add(auth_size) else {
-            return Self::error_response(TPM_RC_AUTH_SIZE);
-        };
-        if off > cmd.len() {
-            return Self::error_response(TPM_RC_AUTH_SIZE);
-        }
-        if off + 4 > cmd.len() {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
-        }
-        let digest_count =
-            u32::from_be_bytes([cmd[off], cmd[off + 1], cmd[off + 2], cmd[off + 3]]) as usize;
-        off += 4;
+        let _auth_area = r.take_slice(prefix.auth_size.get() as usize, TPM_RC_AUTH_SIZE)?;
+        let digest_count = r.take::<U32>(TPM_RC_COMMAND_SIZE)?.get() as usize;
 
         let mut rec = PcrExtendRecord {
             pcr_index,
@@ -555,31 +575,16 @@ impl Tpm2Engine {
         };
         // Validate every digest before mutating any PCR so failed commands leave state untouched.
         for _ in 0..digest_count {
-            if off + 2 > cmd.len() {
-                return Self::error_response(TPM_RC_COMMAND_SIZE);
-            }
-            let alg = u16::from_be_bytes([cmd[off], cmd[off + 1]]);
-            off += 2;
-            match alg {
+            match r.take::<U16>(TPM_RC_COMMAND_SIZE)?.get() {
                 TPM_ALG_SHA256 => {
-                    if off + 32 > cmd.len() {
-                        return Self::error_response(TPM_RC_COMMAND_SIZE);
-                    }
-                    let mut d = [0u8; 32];
-                    d.copy_from_slice(&cmd[off..off + 32]);
-                    off += 32;
-                    rec.sha256 = Some(d);
+                    let bytes = r.take_slice(32, TPM_RC_COMMAND_SIZE)?;
+                    rec.sha256 = Some(bytes.try_into().expect("32-byte slice"));
                 }
                 TPM_ALG_SHA1 => {
-                    if off + 20 > cmd.len() {
-                        return Self::error_response(TPM_RC_COMMAND_SIZE);
-                    }
-                    let mut d = [0u8; 20];
-                    d.copy_from_slice(&cmd[off..off + 20]);
-                    off += 20;
-                    rec.sha1 = Some(d);
+                    let bytes = r.take_slice(20, TPM_RC_COMMAND_SIZE)?;
+                    rec.sha1 = Some(bytes.try_into().expect("20-byte slice"));
                 }
-                _ => return Self::error_response(TPM_RC_VALUE),
+                _ => return Err(TPM_RC_VALUE),
             }
         }
         if let Some(d) = rec.sha256
@@ -593,44 +598,31 @@ impl Tpm2Engine {
             self.pre_extend_sha1(pcr_index as usize, &d);
         }
         self.extends.push(rec);
-
-        // Spec-compliant TPM_ST_SESSIONS response:
-        // header(10) + paramSize(4, =0) + authSession(nonceSize=0(2) + attrs=0(1) + hmacSize=0(2)) = 19 bytes.
-        Self::session_ok_response()
+        Ok(())
     }
 
-    fn cmd_pcr_read(&self, cmd: &[u8]) -> Vec<u8> {
-        if cmd.len() < 14 {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
-        }
-        let sel_count = u32::from_be_bytes([cmd[10], cmd[11], cmd[12], cmd[13]]) as usize;
-        let mut off = 14usize;
+    fn cmd_pcr_read(&self, body: &[u8]) -> Result<Vec<u8>, u32> {
+        let mut r = Reader::new(body);
+        let sel_count = r.take::<U32>(TPM_RC_COMMAND_SIZE)?.get() as usize;
         let mut sel_out = Vec::new();
         let mut digests_out = Vec::new();
         let mut num_digests = 0u32;
 
         sel_out.extend_from_slice(&(sel_count as u32).to_be_bytes());
         for _ in 0..sel_count {
-            if off + 3 > cmd.len() {
-                return Self::error_response(TPM_RC_COMMAND_SIZE);
-            }
-            let alg = u16::from_be_bytes([cmd[off], cmd[off + 1]]);
-            let size_of_sel = cmd[off + 2] as usize;
-            off += 3;
-            if off + size_of_sel > cmd.len() {
-                return Self::error_response(TPM_RC_COMMAND_SIZE);
-            }
-            let bitmap = &cmd[off..off + size_of_sel];
-            off += size_of_sel;
+            let alg = r.take::<U16>(TPM_RC_COMMAND_SIZE)?.get();
+            let size_of_sel = r.take::<u8>(TPM_RC_COMMAND_SIZE)?;
+            let bitmap = r.take_slice(usize::from(size_of_sel), TPM_RC_COMMAND_SIZE)?;
 
             sel_out.extend_from_slice(&alg.to_be_bytes());
-            sel_out.push(size_of_sel as u8);
+            sel_out.push(size_of_sel);
             sel_out.extend_from_slice(bitmap);
 
             for pcr in 0..PCR_COUNT {
-                let byte_idx = pcr / 8;
-                let bit = 1u8 << (pcr % 8);
-                if byte_idx < bitmap.len() && (bitmap[byte_idx] & bit) != 0 {
+                let selected = bitmap
+                    .get(pcr / 8)
+                    .is_some_and(|&byte| (byte & (1u8 << (pcr % 8))) != 0);
+                if selected {
                     match alg {
                         TPM_ALG_SHA256 if self.config.active_banks.contains(&TPM_ALG_SHA256) => {
                             digests_out.extend_from_slice(&32u16.to_be_bytes());
@@ -648,44 +640,28 @@ impl Tpm2Engine {
             }
         }
 
-        let mut body = Vec::new();
-        body.extend_from_slice(&self.pcr_update_counter.to_be_bytes());
-        body.extend_from_slice(&sel_out);
-        body.extend_from_slice(&num_digests.to_be_bytes());
-        body.extend_from_slice(&digests_out);
-
-        let total = (10 + body.len()) as u32;
-        let mut out = Vec::with_capacity(total as usize);
-        out.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        out.extend_from_slice(&total.to_be_bytes());
-        out.extend_from_slice(&TPM_RC_SUCCESS.to_be_bytes());
-        out.extend_from_slice(&body);
-        out
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.pcr_update_counter.to_be_bytes());
+        out.extend_from_slice(&sel_out);
+        out.extend_from_slice(&num_digests.to_be_bytes());
+        out.extend_from_slice(&digests_out);
+        Ok(out)
     }
 
-    fn cmd_get_random(&mut self, cmd: &[u8]) -> Vec<u8> {
-        if cmd.len() < 12 {
-            return Self::error_response(TPM_RC_COMMAND_SIZE);
-        }
-        let requested = u16::from_be_bytes([cmd[10], cmd[11]]) as usize;
+    fn cmd_get_random(&mut self, body: &[u8]) -> Result<Vec<u8>, u32> {
+        let mut r = Reader::new(body);
+        let requested = usize::from(r.take::<U16>(TPM_RC_COMMAND_SIZE)?.get());
         let count = requested.min(48);
-        let mut bytes = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(2 + count);
+        out.extend_from_slice(&(count as u16).to_be_bytes());
         for _ in 0..count {
             self.rng_state ^= self.rng_state >> 12;
             self.rng_state ^= self.rng_state << 25;
             self.rng_state ^= self.rng_state >> 27;
             let v = self.rng_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-            bytes.push((v >> 56) as u8);
+            out.push((v >> 56) as u8);
         }
-
-        let total = (12 + count) as u32;
-        let mut out = Vec::with_capacity(total as usize);
-        out.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        out.extend_from_slice(&total.to_be_bytes());
-        out.extend_from_slice(&TPM_RC_SUCCESS.to_be_bytes());
-        out.extend_from_slice(&(count as u16).to_be_bytes());
-        out.extend_from_slice(&bytes);
-        out
+        Ok(out)
     }
 }
 

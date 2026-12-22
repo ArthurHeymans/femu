@@ -15,11 +15,11 @@ use crate::violation::Violation;
 #[path = "xhci_wire.rs"]
 mod wire;
 use wire::{
-    CompletionCode, Dci, EndpointContext, EpCtx0, EpUpdate, EventTrb, SlotContext, SlotCtx0,
+    CompletionCode, Dci, EndpointContext, EpCtx0, EpUpdate, EventTrb, Iman, SlotContext, SlotCtx0,
     SlotCtx1, SlotCtx2, SlotCtx3, TRB_ADDRESS_DEVICE, TRB_CONFIGURE_EP, TRB_DATA, TRB_DISABLE_SLOT,
     TRB_ENABLE_SLOT, TRB_EVALUATE_CTX, TRB_LINK, TRB_NOOP_CMD, TRB_NORMAL, TRB_RESET_DEVICE,
     TRB_RESET_EP, TRB_SET_TR_DEQ, TRB_SETUP, TRB_STATUS, TRB_STOP_EP, Trb, TrbControl, TrbStatus,
-    parent_route_string, with_context_entries,
+    UsbCmd, UsbSts, parent_route_string, with_context_entries,
 };
 
 /// xHCI MMIO register window size (64 KiB BAR 0).
@@ -258,8 +258,8 @@ pub struct XhciController {
     irq_line: Option<Line>,
     violations: Vec<Violation>,
 
-    usbcmd: u32,
-    usbsts_w1c: u32,
+    usbcmd: Reg<u32, UsbCmd::Register>,
+    usbsts_w1c: Reg<u32, UsbSts::Register>,
     dnctrl: u32,
     crcr: u64,
     cmd_dequeue: u64,
@@ -269,7 +269,7 @@ pub struct XhciController {
 
     /// Root ports whose current change bit has already emitted a PSC event.
     psc_reported: BTreeSet<usize>,
-    iman: u32,
+    iman: Reg<u32, Iman::Register>,
     imod: u32,
     erstsz: u32,
     erstba: u64,
@@ -335,8 +335,8 @@ impl XhciController {
             dma,
             irq_line: None,
             violations: Vec::new(),
-            usbcmd: 0,
-            usbsts_w1c: 0,
+            usbcmd: Reg::new(0),
+            usbsts_w1c: Reg::new(0),
             dnctrl: 0,
             crcr: 0,
             cmd_dequeue: 0,
@@ -344,7 +344,7 @@ impl XhciController {
             dcbaap: 0,
             max_slots_en: 0,
             psc_reported: BTreeSet::new(),
-            iman: 0,
+            iman: Reg::new(0),
             imod: 0,
             erstsz: 0,
             erstba: 0,
@@ -393,6 +393,27 @@ impl XhciController {
         );
     }
 
+    fn set_usbcmd(&mut self, value: u32) {
+        self.usbcmd.set(value);
+        self.update_irq();
+    }
+
+    fn set_iman(&mut self, value: u32) {
+        self.iman.set(value);
+        self.update_irq();
+    }
+
+    fn clear_iman_ip(&mut self) {
+        self.iman.modify(Iman::IP::CLEAR);
+        self.update_irq();
+    }
+
+    fn latch_event_irq(&mut self) {
+        self.usbsts_w1c.modify(UsbSts::EINT::SET);
+        self.iman.modify(Iman::IP::SET);
+        self.update_irq();
+    }
+
     /// True when an enabled interrupt is pending and PCI MSI is configured.
     pub fn msi_pending(&self) -> bool {
         self.interrupt_pending() && self.pci.msi_message().is_some()
@@ -400,13 +421,13 @@ impl XhciController {
 
     /// Clears `IMAN.IP` after an MSI is delivered (xHCI `ip_autoclear`).
     pub fn msi_delivered(&mut self) {
-        self.iman &= !1;
-        self.update_irq();
+        self.clear_iman_ip();
     }
+
     /// True when Interrupter 0 has a pending, enabled interrupt (`IMAN.IP & IMAN.IE`)
     /// and controller-wide interrupts are enabled (`USBCMD.INTE`).
     pub fn interrupt_pending(&self) -> bool {
-        (self.usbcmd & (1 << 2)) != 0 && (self.iman & 0b11) == 0b11
+        self.usbcmd.is_set(UsbCmd::INTE) && self.iman.is_set(Iman::IP) && self.iman.is_set(Iman::IE)
     }
 
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
@@ -415,10 +436,10 @@ impl XhciController {
 
     pub fn check_quiesced(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        if self.usbcmd & 1 != 0 {
+        if self.usbcmd.is_set(UsbCmd::RS) {
             errs.push("xHCI USBCMD.RS is still set after handoff".into());
         }
-        if self.usbcmd & (1 << 2) != 0 {
+        if self.usbcmd.is_set(UsbCmd::INTE) {
             errs.push("xHCI USBCMD.INTE is still set after handoff".into());
         }
         for v in self.violations() {
@@ -554,8 +575,8 @@ impl XhciController {
     }
 
     fn hcrst(&mut self) {
-        self.usbcmd = 0;
-        self.usbsts_w1c = 0;
+        self.usbcmd.set(0);
+        self.usbsts_w1c.set(0);
         self.dnctrl = 0;
         self.crcr = 0;
         self.cmd_dequeue = 0;
@@ -563,7 +584,7 @@ impl XhciController {
         self.dcbaap = 0;
         self.max_slots_en = 0;
         self.psc_reported.clear();
-        self.iman = 0;
+        self.iman.set(0);
         self.erstsz = 0;
         self.erstba = 0;
         self.erdp = 0;
@@ -622,7 +643,7 @@ impl XhciController {
             self.event_cycle = true;
         }
 
-        if self.usbcmd & 1 == 0 {
+        if !self.usbcmd.is_set(UsbCmd::RS) {
             return;
         }
 
@@ -787,9 +808,7 @@ impl XhciController {
             self.event_enqueue = 0;
             self.event_cycle = !self.event_cycle;
         }
-        self.usbsts_w1c |= 1 << 3;
-        self.iman |= 1;
-        self.update_irq();
+        self.latch_event_irq();
         true
     }
 
@@ -1672,13 +1691,20 @@ impl Device for XhciController {
             }
             0x14 => DB_OFFSET as u32,
             0x18 => RTS_OFFSET as u32,
-            0x20 => self.usbcmd,
+            0x20 => self.usbcmd.get(),
             0x24 => {
                 let pcd = self.bus.borrow().ports.iter().any(|p| {
                     p.owner == PortOwner::Xhci
                         && (p.connect_change || p.enable_change || p.reset_change)
                 });
-                (self.usbsts_w1c & 0x0c) | (u32::from(pcd) << 4) | u32::from(self.usbcmd & 1 == 0)
+                let mut sts = Reg::<u32, UsbSts::Register>::new(
+                    self.usbsts_w1c.get() & (UsbSts::HSE::SET.value | UsbSts::EINT::SET.value),
+                );
+                sts.modify(
+                    UsbSts::PCD.val(u32::from(pcd))
+                        + UsbSts::HCH.val(u32::from(!self.usbcmd.is_set(UsbCmd::RS))),
+                );
+                sts.get()
             }
             0x28 => 1,
             0x34 => self.dnctrl,
@@ -1698,7 +1724,7 @@ impl Device for XhciController {
                 }
             }
             r if (XECP_OFFSET..XECP_OFFSET + 0x40).contains(&r) => self.read_xecp(r - XECP_OFFSET),
-            r if r == RTS_OFFSET + 0x20 => self.iman,
+            r if r == RTS_OFFSET + 0x20 => self.iman.get(),
             r if r == RTS_OFFSET + 0x24 => self.imod,
             r if r == RTS_OFFSET + 0x28 => self.erstsz,
             r if r == RTS_OFFSET + 0x30 => self.erstba as u32,
@@ -1719,14 +1745,17 @@ impl Device for XhciController {
         let val = value as u32;
         match offset {
             0x20 => {
-                if val & 2 != 0 {
+                if Reg::<u32, UsbCmd::Register>::new(val).is_set(UsbCmd::HCRST) {
                     self.hcrst();
                 } else {
-                    self.usbcmd = val;
-                    self.update_irq();
+                    self.set_usbcmd(val);
                 }
             }
-            0x24 => self.usbsts_w1c &= !(val & 0x0c),
+            0x24 => {
+                let w1c = val & (UsbSts::HSE::SET.value | UsbSts::EINT::SET.value);
+                let next = self.usbsts_w1c.get() & !w1c;
+                self.usbsts_w1c.set(next);
+            }
             0x34 => self.dnctrl = val,
             0x38 => {
                 self.crcr = (self.crcr & 0xffff_ffff_0000_0000) | u64::from(val);
@@ -1759,9 +1788,11 @@ impl Device for XhciController {
             }
             r if r == RTS_OFFSET + 0x20 => {
                 // IP (bit 0) is W1C; IE (bit 1) is RW.
-                let ip = if val & 1 != 0 { 0 } else { self.iman & 1 };
-                self.iman = ip | (val & 2);
-                self.update_irq();
+                let next = Reg::<u32, Iman::Register>::new(val);
+                let keep_ip = self.iman.is_set(Iman::IP) && !next.is_set(Iman::IP);
+                self.set_iman(
+                    (Iman::IP.val(u32::from(keep_ip)) + Iman::IE.val(next.read(Iman::IE))).value,
+                );
             }
             r if r == RTS_OFFSET + 0x24 => self.imod = val,
             r if r == RTS_OFFSET + 0x28 => self.erstsz = val & 0xffff,
@@ -1791,7 +1822,7 @@ impl Device for XhciController {
             r if (DB_OFFSET..DB_OFFSET + 0x400).contains(&r) => {
                 let slot_id = ((r - DB_OFFSET) / 4) as u8;
                 let target = (val & 0xff) as u8;
-                if self.usbcmd & 1 == 0 {
+                if !self.usbcmd.is_set(UsbCmd::RS) {
                     self.violations
                         .push(Violation::XhciDoorbellWhileHalted { slot_id, target });
                 } else if slot_id == 0 {
@@ -1831,8 +1862,7 @@ mod tests {
         xhci.write(0x20, Width::B4, 1 << 2);
         xhci.write(RTS_OFFSET + 0x20, Width::B4, 0b10);
         assert!(!irq.level());
-        xhci.iman |= 1;
-        xhci.update_irq();
+        xhci.latch_event_irq();
         assert!(irq.level());
 
         // PCI COMMAND.INTX_DISABLE suppresses the line without clearing IMAN.IP.
@@ -1849,8 +1879,7 @@ mod tests {
         assert!(!irq.level());
 
         // HCRST also drops a latched interrupt line.
-        xhci.iman = 0b11;
-        xhci.update_irq();
+        xhci.set_iman(0b11);
         assert!(irq.level());
         xhci.write(0x20, Width::B4, 1 << 1);
         assert!(!irq.level());

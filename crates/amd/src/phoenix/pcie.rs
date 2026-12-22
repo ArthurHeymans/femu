@@ -313,20 +313,18 @@ impl Port {
         }
         let bus = self.bus()?;
         let drive = self.drive.as_mut()?;
-        if !drive.pci.in_d0()
-            || drive.pci.header.command.get() & CMD_BUS_MASTER == 0
-            || !drive.interrupt_pending()
-        {
-            return None;
-        }
-        let (addr, data) = drive.pci.msi_message()?;
-        if addr >> 20 != 0xfee {
+        if !drive.pci.in_d0() || !drive.interrupt_pending() {
             return None;
         }
         // AMD uses the same interrupt table index in MSI data and an
         // IOAPIC redirection entry. Keep the destination for pass-through.
-        let rte = crate::iommu::msi_rte(addr, data);
-        let vector = iommu.resolve_ioapic_vector_for(ram, u16::from(bus) << 8, rte, apic_id)?;
+        let vector = crate::iommu::resolve_pci_msi(
+            &drive.pci,
+            ram,
+            u16::from(bus) << 8,
+            apic_id,
+            |ram, dev_id, rte, apic_id| iommu.resolve_ioapic_vector_for(ram, dev_id, rte, apic_id),
+        )?;
         drive.msi_pending = false;
         Some(vector)
     }

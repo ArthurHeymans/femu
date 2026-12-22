@@ -22,6 +22,11 @@ register_bitfields![u64,
         GA_EN OFFSET(17) NUMBITS(1) [],
         XT_EN OFFSET(50) NUMBITS(1) [],
     ],
+    Status [
+        COM_WAIT_INT OFFSET(2) NUMBITS(1) [],
+        EVT_LOG_RUN OFFSET(3) NUMBITS(1) [],
+        CMD_BUF_RUN OFFSET(4) NUMBITS(1) [],
+    ],
     Dte0 [
         VALID OFFSET(0) NUMBITS(1) [],
         TV OFFSET(1) NUMBITS(1) [],
@@ -58,11 +63,6 @@ register_bitfields![u32,
     ],
 ];
 
-/// Status register (`0x2020`) bit definitions.
-const STATUS_COM_WAIT_INT: u64 = 1 << 2;
-const STATUS_EVT_LOG_RUN: u64 = 1 << 3;
-const STATUS_CMD_BUF_RUN: u64 = 1 << 4;
-
 /// Legacy Extended Feature Register (`0x0030`) default: `IASup=1` (bit 6,
 /// `INVALIDATE_IOMMU_ALL`), `HATS=0` (4-level host page tables), `GATS=0`
 /// (4-level guest page tables).
@@ -77,6 +77,24 @@ pub const EFR_X2APIC: u64 =
 /// format expected by [`AmdIommu::resolve_ioapic_vector_for`].
 pub(crate) fn msi_rte(addr: u64, data: u16) -> u64 {
     ((addr >> 12) & 0xff) << 56 | (addr & 4) << 9 | u64::from(data & 0x7ff)
+}
+
+/// Resolves an endpoint's pending PCI MSI vector through an IOMMU lookup callback.
+pub(crate) fn resolve_pci_msi(
+    pci: &femu_pci::PcieFunction,
+    ram: &mut Ram,
+    dev_id: u16,
+    apic_id: u32,
+    resolve: impl FnOnce(&mut Ram, u16, u64, u32) -> Option<u8>,
+) -> Option<u8> {
+    if pci.header.command.get() & femu_pci::CMD_BUS_MASTER == 0 {
+        return None;
+    }
+    let (addr, data) = pci.msi_message()?;
+    if addr >> 20 != 0xfee {
+        return None;
+    }
+    resolve(ram, dev_id, msi_rte(addr, data), apic_id)
 }
 
 /// Interrupt Remapping Table Entry format selected by Control `GAEn` (bit 17)
@@ -296,7 +314,7 @@ impl AmdIommu {
                     ram.write(store_addr + 4, Width::B4, u64::from(dw3));
                 }
                 if dw0 & 2 != 0 {
-                    self.status |= STATUS_COM_WAIT_INT;
+                    self.status |= Status::COM_WAIT_INT::SET.value;
                 }
             }
             self.cmd_head = (head + 16) & buf_mask;
@@ -352,11 +370,10 @@ impl AmdIommu {
         let dw0_raw = ram.read(dte_base + u64::from(dev_id) * 32, Width::B8);
         let dw0 = Reg::<u64, Dte0::Register>::new(dw0_raw);
         let mode = dw0.read(Dte0::MODE) as u32;
-        if !dw0.is_set(Dte0::VALID) {
-            return None;
-        }
-        // Valid DTE with TV=0 or Mode=0 explicitly bypasses address translation.
-        if !dw0.is_set(Dte0::TV) || mode == 0 {
+        // AMD IOMMU spec (Pub #48882) §2.2.2.1: when V=0, bits [127:1] are invalid
+        // and non-interrupt memory transactions pass through untranslated; TV=0 or
+        // Mode=0 on a valid DTE likewise bypasses address translation.
+        if !dw0.is_set(Dte0::VALID) || !dw0.is_set(Dte0::TV) || mode == 0 {
             return Some(iova);
         }
         if mode > 6 {
@@ -414,17 +431,17 @@ impl Device for AmdIommu {
         let val = match aligned {
             0x0030 => self.efr,
             0x2020 => {
-                let mut st = self.status;
+                let mut st = Reg::<u64, Status::Register>::new(self.status);
                 if self.iommu_enabled() {
                     let ctrl = self.control();
                     if ctrl.is_set(Control::EVT_LOG_EN) {
-                        st |= STATUS_EVT_LOG_RUN;
+                        st.modify(Status::EVT_LOG_RUN::SET);
                     }
                     if ctrl.is_set(Control::CMD_BUF_EN) {
-                        st |= STATUS_CMD_BUF_RUN;
+                        st.modify(Status::CMD_BUF_RUN::SET);
                     }
                 }
-                st
+                st.get()
             }
             _ => self.reg_mut(aligned).map_or(0, |r| *r),
         };
@@ -481,7 +498,10 @@ mod tests {
         iommu.write(0x0000, Width::B8, 0x1000);
         iommu.write(0x0008, Width::B8, 0x4000 | (8u64 << 56));
         iommu.write(0x0018, Width::B8, Control::CMD_BUF_EN::SET.value); // IommuEn=0
-        assert_eq!(iommu.read(0x2020, Width::B4) & STATUS_CMD_BUF_RUN, 0);
+        assert_eq!(
+            iommu.read(0x2020, Width::B4) & Status::CMD_BUF_RUN::SET.value,
+            0
+        );
 
         // Queue a COMPLETION_WAIT targeting 0x6000; must not run while IommuEn=0.
         ram.write(0x4000, Width::B4, 0x6000 | 1);
@@ -500,13 +520,17 @@ mod tests {
         );
         assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x1_2123));
         assert_eq!(iommu.translate(&mut ram, dev_id, 0x6000), None);
-        assert_eq!(iommu.translate(&mut ram, 0x0200, 0x5123), None);
+        // AMD-Vi spec §2.2.2.1: an invalid DTE (V=0) passes DMA through untranslated.
+        assert_eq!(iommu.translate(&mut ram, 0x0200, 0x5123), Some(0x5123));
 
         iommu.process_commands(&mut ram);
         assert_eq!(iommu.read(0x2000, Width::B8), 16);
         assert_eq!(ram.read(0x6000, Width::B4), 0xdead_beef);
         assert_eq!(ram.read(0x6004, Width::B4), 0x1234_5678);
-        assert_ne!(iommu.read(0x2020, Width::B4) & STATUS_CMD_BUF_RUN, 0);
+        assert_ne!(
+            iommu.read(0x2020, Width::B4) & Status::CMD_BUF_RUN::SET.value,
+            0
+        );
         assert_eq!(iommu.read(0x0030, Width::B8), EFR_DEFAULT);
 
         // Legacy 32-bit IRTE for FCH IOAPIC (dev_id=0x00a0): IntCtl=10b (Remap).
