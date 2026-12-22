@@ -37,7 +37,7 @@ pub struct IpmiKcs {
     tx_idx: usize,
     product_id: u16,
     unknown_policy: KcsUnknownPolicy,
-    trace_events: Vec<String>,
+    events: Rc<RefCell<Vec<String>>>,
 }
 
 impl Default for IpmiKcs {
@@ -49,7 +49,7 @@ impl Default for IpmiKcs {
             tx_idx: 0,
             product_id: 0x0001,
             unknown_policy: KcsUnknownPolicy::AcceptEmpty,
-            trace_events: Vec::new(),
+            events: Rc::default(),
         }
     }
 }
@@ -64,6 +64,13 @@ impl IpmiKcs {
         }
     }
 
+    /// Logs decoded requests to `events` instead of a list of its own, for a
+    /// board whose chipset cannot reach the interface to drain it.
+    pub fn with_events(mut self, events: Rc<RefCell<Vec<String>>>) -> Self {
+        self.events = events;
+        self
+    }
+
     fn process_request(&mut self) {
         if self.rx_buf.len() < 2 {
             self.tx_buf = vec![0x00, 0x00, 0xc7];
@@ -75,7 +82,7 @@ impl IpmiKcs {
         let lun = self.rx_buf[0] & 3;
         let cmd = self.rx_buf[1];
         let payload = &self.rx_buf[2..];
-        self.trace_events.push(format!(
+        self.events.borrow_mut().push(format!(
             "IPMI KCS req netfn={netfn:#04x} cmd={cmd:#04x} len={}",
             payload.len()
         ));
@@ -113,7 +120,7 @@ impl IpmiKcs {
     }
 
     pub fn take_trace_events(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.trace_events)
+        self.events.take()
     }
 }
 

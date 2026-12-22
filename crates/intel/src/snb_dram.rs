@@ -42,8 +42,8 @@ pub const RANKS: usize = 4;
 /// Eight data lanes and the ECC lane.
 pub const LANES: usize = 9;
 /// PI ticks per QCLK; a DCLK (one DQS or CK period) is two QCLKs.
-const QCLK_PI: i32 = 64;
-const DCLK_PI: i32 = 2 * QCLK_PI;
+pub(crate) const QCLK_PI: i32 = 64;
+pub(crate) const DCLK_PI: i32 = 2 * QCLK_PI;
 
 /// MCHBAR offset of each lane's PHY registers (lane 8 is ECC).
 const LANE_BASE: [u64; LANES] = [
@@ -189,8 +189,13 @@ impl Default for Dram {
 }
 
 /// Whether `value` is within `window` of `centre`.
-fn near(value: i32, centre: i32, window: i32) -> bool {
+pub(crate) fn near(value: i32, centre: i32, window: i32) -> bool {
     (value - centre).abs() <= window
+}
+
+/// How far `value` is from the nearest strobe edge in phase with `edge`.
+pub(crate) fn phase_error(value: i32, edge: i32) -> i32 {
+    (value - edge + DCLK_PI / 2).rem_euclid(DCLK_PI) - DCLK_PI / 2
 }
 
 impl Dram {
@@ -451,9 +456,8 @@ impl Dram {
         let (tx_dqs, tx_dq) = self.tx_dqs(channel, rank, lane);
         // A whole DCLK off only shifts the burst; the patterns that rely on
         // it are caught by the flyby check.
-        let phase = (tx_dqs - truth.tx_dqs + DCLK_PI / 2).rem_euclid(DCLK_PI) - DCLK_PI / 2;
         self.command_ok(channel, rank)
-            && phase.abs() <= TX_DQS_WINDOW
+            && phase_error(tx_dqs, truth.tx_dqs).abs() <= TX_DQS_WINDOW
             && near(tx_dq, truth.tx_dq, TX_DQ_WINDOW)
     }
 
