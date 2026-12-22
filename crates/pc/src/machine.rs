@@ -652,7 +652,9 @@ impl<C: Chipset> System<C> {
                 Target::Device(h) => (
                     h.label.as_ref(),
                     h.offset,
-                    if h.device.storage_only(h.offset) {
+                    // A gap in any byte is a gap, also next to a register
+                    // with a model.
+                    if (0..width.bytes()).any(|byte| h.device.storage_only(h.offset + byte)) {
                         Coverage::StorageOnly
                     } else {
                         Coverage::Decoded
@@ -1054,6 +1056,15 @@ mod tests {
     const CAR: u64 = 0xfef0_0000;
     const FLASH: u64 = 0xfffe_0000;
 
+    /// A register with a model, and one that only stores.
+    #[derive(Device, Default)]
+    struct HalfModelled {
+        #[reg(0)]
+        modelled: femu_bus::Reg<u16>,
+        #[block(2, len = 2)]
+        stored: femu_bus::Latch<2>,
+    }
+
     /// Flash below 4 GiB, low RAM, and the timer on the interrupt
     /// controller: the least a PC can be.
     struct Minimal {
@@ -1061,6 +1072,7 @@ mod tests {
         ram: femu_bus::Ram,
         pic: Pic,
         pit: Pit,
+        half_modelled: HalfModelled,
     }
 
     impl Minimal {
@@ -1087,6 +1099,7 @@ mod tests {
             match port {
                 0x20..0x22 => Some(Hit::new(&mut self.pic.master, offset, "pic")),
                 0x40..0x44 => Some(Hit::new(&mut self.pit, offset, "pit")),
+                0x80..0x84 => Some(Hit::new(&mut self.half_modelled, offset, "half")),
                 _ => None,
             }
         }
@@ -1134,6 +1147,7 @@ mod tests {
             ram: femu_bus::Ram::new(0x1_0000),
             pic: Pic::new(lines),
             pit: Pit::new(clock.clone(), irq0),
+            half_modelled: HalfModelled::default(),
         };
         let mut msrs: Vec<_> = (0x200..0x210)
             .chain([0x2ff])
@@ -1155,6 +1169,22 @@ mod tests {
 
     fn machine(code: &[(u16, &[u8])]) -> Machine<Minimal> {
         machine_with_cores(code, 1)
+    }
+
+    #[test]
+    fn an_access_that_reaches_a_storage_only_byte_is_a_gap() {
+        let mut system = machine(&[]).system;
+        system.trace.audit = Some(crate::Audit::new(None));
+        system.io_read(0x80, Width::B2);
+        system.io_read(0x80, Width::B4);
+        system.io_read(0x82, Width::B2);
+        let gaps = system.trace.audit.unwrap().gaps;
+        let gaps: Vec<&str> = gaps.keys().map(String::as_str).collect();
+        let expected = [
+            "StorageOnly read half+00000000/4",
+            "StorageOnly read half+00000002/2",
+        ];
+        assert_eq!(gaps, expected);
     }
 
     #[test]
