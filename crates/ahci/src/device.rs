@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use femu_storage::tcg::SecuritySubsystem;
+use femu_storage::tcg::{Direction, SecuritySubsystem};
 use femu_storage::{ata, scsi};
 
 use crate::wire::RegisterH2d;
@@ -270,7 +270,14 @@ impl SataDisk {
             }
             ATA_CMD_TRUSTED_NON_DATA => {
                 if let Some(security) = &self.security {
-                    let _rejected = security.non_data(fis.features, decode_trusted(fis).0);
+                    // No TCG command goes without data. LBA bit 24, bit 0 of
+                    // the device register, selects the direction.
+                    let direction = if fis.device & 1 == 0 {
+                        Direction::Send
+                    } else {
+                        Direction::Receive
+                    };
+                    security.refuse(direction, fis.features, decode_trusted(fis).0, 0);
                 }
                 trusted_outcome(None, TransferKind::NonData)
             }
@@ -290,7 +297,10 @@ impl SataDisk {
             ATA_CMD_TRUSTED_SEND | ATA_CMD_TRUSTED_SEND_DMA => {
                 let (sp_specific, length) = decode_trusted(fis);
                 let accepted = self.security.as_ref().and_then(|security| {
-                    let data = write_data?.get(..length)?;
+                    let Some(data) = write_data.and_then(|data| data.get(..length)) else {
+                        security.refuse(Direction::Send, fis.features, sp_specific, length);
+                        return None;
+                    };
                     security.send(fis.features, sp_specific, data).ok()
                 });
                 let transfer = if cmd == ATA_CMD_TRUSTED_SEND {
@@ -659,5 +669,78 @@ impl AhciDevice {
             Self::Sata(d) => d.hot_plug,
             Self::Atapi(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_commands_take_length_and_com_id_from_the_acs3_registers() {
+        let security = SecuritySubsystem::with_tper_reset();
+        let mut disk = SataDisk::new("OPAL", vec![0; 4096]);
+        disk.security = Some(security.clone());
+        let mut run = |command, lba: [u8; 3], device, count, data: Option<&[u8]>| {
+            let mut fis = [0; 20];
+            fis[..8].copy_from_slice(&[0x27, 0x80, command, 1, lba[0], lba[1], lba[2], device]);
+            if data.is_some() {
+                fis[3] = 2;
+            }
+            fis[12] = count;
+            matches!(disk.execute_ata(&fis, data), CommandOutcome::Success { .. })
+        };
+        assert!(run(ATA_CMD_TRUSTED_RECEIVE, [0, 0x34, 0x12], 0x40, 1, None));
+        // Length bits 15:8 are in LBA 7:0.
+        assert!(run(
+            ATA_CMD_TRUSTED_RECEIVE_DMA,
+            [1, 0x34, 0x12],
+            0x40,
+            0,
+            None
+        ));
+        // Byte-swapped ComID, a send with too little data, and non-data
+        // commands in both directions.
+        assert!(!run(
+            ATA_CMD_TRUSTED_RECEIVE,
+            [0, 0x12, 0x34],
+            0x40,
+            1,
+            None
+        ));
+        assert!(run(
+            ATA_CMD_TRUSTED_SEND,
+            [0, 4, 0],
+            0x40,
+            1,
+            Some(&[0; 512])
+        ));
+        assert!(!run(
+            ATA_CMD_TRUSTED_SEND,
+            [0, 4, 0],
+            0x40,
+            2,
+            Some(&[0; 512])
+        ));
+        assert!(!run(ATA_CMD_TRUSTED_NON_DATA, [0, 4, 0], 0x40, 0, None));
+        assert!(!run(ATA_CMD_TRUSTED_NON_DATA, [0, 4, 0], 0x41, 0, None));
+        let seen: Vec<_> = security
+            .commands()
+            .iter()
+            .map(|c| (c.direction, c.sp_specific, c.length, c.accepted))
+            .collect();
+        use Direction::{Receive, Send};
+        assert_eq!(
+            seen,
+            [
+                (Receive, 0x1234, 512, true),
+                (Receive, 0x1234, 131072, true),
+                (Receive, 0x3412, 512, false),
+                (Send, 4, 512, true),
+                (Send, 4, 1024, false),
+                (Send, 4, 0, false),
+                (Receive, 4, 0, false),
+            ]
+        );
     }
 }

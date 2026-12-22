@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use femu_storage::tcg::{Rejected, SecuritySubsystem};
+use femu_storage::tcg::{Direction, Rejected, SecuritySubsystem};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -76,6 +76,7 @@ const NVM_READ: u8 = 0x02;
 const STATUS_SUCCESS: u16 = 0x0000;
 const STATUS_INVALID_OPCODE: u16 = 0x0001;
 const STATUS_INVALID_FIELD: u16 = 0x0002;
+const STATUS_INVALID_FIELD_DNR: u16 = (1 << 14) | STATUS_INVALID_FIELD;
 const STATUS_DATA_TRANSFER_ERROR: u16 = 0x0004;
 const STATUS_INTERNAL_ERROR: u16 = 0x0006;
 const STATUS_INVALID_NAMESPACE: u16 = 0x000b;
@@ -1360,8 +1361,14 @@ impl Nvme {
                 let [_nssf, sp_low, sp_high, protocol] = cdw10.to_le_bytes();
                 let sp_specific = u16::from_le_bytes([sp_low, sp_high]);
                 let length = cdw11 as usize;
+                let direction = if opcode == ADMIN_SECURITY_SEND {
+                    Direction::Send
+                } else {
+                    Direction::Receive
+                };
                 if self.config.mdts > 0 && length > mdts_max_bytes(self.config.mdts) {
-                    return (Some(STATUS_INVALID_FIELD), 0);
+                    security.refuse(direction, protocol, sp_specific, length);
+                    return (Some(STATUS_INVALID_FIELD_DNR), 0);
                 }
                 let (accepted, transferred) = if opcode == ADMIN_SECURITY_SEND {
                     let mut data = vec![0; length];
@@ -1373,7 +1380,12 @@ impl Nvme {
                         self.config.strict_prp,
                         &mut self.violations,
                     );
-                    let accepted = read && security.send(protocol, sp_specific, &data).is_ok();
+                    let accepted = if read {
+                        security.send(protocol, sp_specific, &data).is_ok()
+                    } else {
+                        security.refuse(direction, protocol, sp_specific, length);
+                        false
+                    };
                     (accepted || !read, read)
                 } else {
                     match security.receive(protocol, sp_specific, length) {
@@ -1393,7 +1405,7 @@ impl Nvme {
                 };
                 let status = match (accepted, transferred) {
                     (_, false) => STATUS_DATA_TRANSFER_ERROR,
-                    (false, true) => STATUS_INVALID_FIELD,
+                    (false, true) => STATUS_INVALID_FIELD_DNR,
                     (true, true) => STATUS_SUCCESS,
                 };
                 (Some(status), 0)
@@ -2065,6 +2077,59 @@ mod tests {
     use super::*;
     use femu_pc::test_board::{BoardViolation, TestBoard};
     use femu_pc::{Access, Chipset};
+
+    #[test]
+    fn security_commands_carry_the_com_id_in_cdw10_bits_23_to_8() {
+        let security = SecuritySubsystem::default();
+        let mut nvme = Nvme::with_config(
+            NvmeConfig {
+                security: Some(security.clone()),
+                ..NvmeConfig::default()
+            },
+            vec![NvmeNamespaceConfig::new_512(1, vec![0; 4096])],
+            None,
+        );
+        nvme.pci.write(4, Width::B2, 6); // Memory and bus master
+        nvme.write(REG_AQA, Width::B4, (7 << 16) | 7);
+        nvme.write(REG_ASQ_LO, Width::B8, 0x1000);
+        nvme.write(REG_ACQ_LO, Width::B8, 0x2000);
+        nvme.write(REG_CC, Width::B4, (4 << 20) | (6 << 16) | 1);
+        let mut ram = Ram::new(0x1_0000);
+        // Linux nvme_sec_submit() layout, then the ComID byte-swapped, then
+        // eight bits too low.
+        for (slot, cdw10) in [0x0112_3400u32, 0x0134_1200, 0x0100_1234]
+            .into_iter()
+            .enumerate()
+        {
+            let mut sqe = Submission::new_zeroed();
+            sqe.opcode = ADMIN_SECURITY_RECEIVE;
+            sqe.prp1.set(0x4000);
+            sqe.cdw10.set(cdw10);
+            sqe.cdw11.set(512);
+            for (i, byte) in sqe.as_bytes().iter().enumerate() {
+                ram.write(0x1000 + (slot * 64 + i) as u64, Width::B1, u64::from(*byte));
+            }
+        }
+        nvme.write(0x1000, Width::B4, 3);
+        nvme.process(&mut ram);
+        let seen: Vec<_> = security
+            .commands()
+            .iter()
+            .map(|c| (c.protocol, c.sp_specific, c.length, c.accepted))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (1, 0x1234, 512, true),
+                (1, 0x3412, 512, false),
+                (1, 0x0012, 512, false),
+            ]
+        );
+        // The ComPacket header names the ComID.
+        assert_eq!(ram.read(0x4004, Width::B2), 0x3412);
+        let status = ram.read(0x2000 + 16 + 14, Width::B2) as u16 >> 1;
+        assert_eq!(status, STATUS_INVALID_FIELD_DNR);
+    }
 
     #[test]
     fn strict_split_writes_virtual_delays_and_test_board_shutdown() {
