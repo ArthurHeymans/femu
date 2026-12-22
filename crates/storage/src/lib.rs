@@ -6,6 +6,7 @@ use zerocopy::{FromBytes, IntoBytes, KnownLayout, Unaligned};
 
 pub mod ata;
 pub mod scsi;
+pub mod tcg;
 
 /// Populate the transport's final buffer in place, leaving unused fields zero.
 fn response<T: FromBytes + IntoBytes + KnownLayout + Unaligned>(

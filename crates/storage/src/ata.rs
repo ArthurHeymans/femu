@@ -51,6 +51,7 @@ struct Identify {
     firmware: [U16; 4],
     model: [U16; 20],
     max_multiple: U16,
+    /// Word 48: 32-bit I/O before ATA-8, Trusted Computing since.
     io32: U16,
     capabilities: U16,
     _word50: U16,
@@ -114,9 +115,19 @@ impl Identify {
     }
 }
 
-pub fn sata(model: &str, sectors: u64, lba48: bool, sector_size: u32, udma: Option<u8>) -> Vec<u8> {
+pub fn sata(
+    model: &str,
+    sectors: u64,
+    lba48: bool,
+    sector_size: u32,
+    udma: Option<u8>,
+    trusted_computing: bool,
+) -> Vec<u8> {
     response(|id: &mut Identify| {
         id.identity("FEMUSATA0001", model);
+        if trusted_computing {
+            id.io32.set(WORD_VALID | 1);
+        }
         let mut commands = Commands::FLUSH_CACHE::SET;
         if lba48 {
             commands += Commands::LBA48::SET + Commands::FLUSH_CACHE_EXT::SET;
