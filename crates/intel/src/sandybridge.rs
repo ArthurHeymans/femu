@@ -8,10 +8,11 @@
 use std::ops::{Deref, DerefMut};
 
 use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
+use femu_pc::hpet::Hpet;
 use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
-use crate::bd82x6x::{Heci, Hpet, MEI, MeFirmware};
+use crate::bd82x6x::{Heci, MEI, MeFirmware};
 use crate::ich::{
     GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, MIB, PEG, SMRAMC, decode_pciexbar,
     within,

@@ -3,12 +3,12 @@
 use std::ops::{Deref, DerefMut};
 
 use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
+use femu_pc::hpet::Hpet;
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
 use tock_registers::register_bitfields;
 
-use crate::bd82x6x::Hpet;
 pub use crate::ich::{ESMRAMC, HOST_BRIDGE, IGD, LPC, PEG, SATA, SMBUS, SMRAMC};
 use crate::ich::{IchGeneration, IchSouthbridge, MIB, MIB_U64, decode_pciexbar, within};
 

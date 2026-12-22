@@ -3,63 +3,15 @@
 //!
 //! The rest of the PCH (LPC, RCBA, SPI, SMBus, power management, legacy PC
 //! devices) is [`IchSouthbridge`](crate::ich::IchSouthbridge) with
-//! [`IchGeneration::Pch6`](crate::ich::IchGeneration::Pch6). The HPET wraps
-//! [`femu_pc::hpet::Hpet`] with Intel PCH defaults.
+//! [`IchGeneration::Pch6`](crate::ich::IchGeneration::Pch6). The HPET is
+//! [`femu_pc::hpet::Hpet`] from its `intel_pch` constructor.
 
 use std::any::Any;
 use std::collections::VecDeque;
 
-use femu_bus::{Clock, Device, Latch, Reg, Width};
+use femu_bus::{Device, Latch, Reg};
 use femu_pci::{Bdf, Header, Identity, PciEndpoint};
 use tock_registers::register_bitfields;
-
-/// Intel HPET wrapper around [`femu_pc::hpet::Hpet`] preserving the Intel PCH
-/// defaults (`0x8086`, 8 timers) on [`Hpet::new`].
-#[derive(Debug)]
-pub struct Hpet(femu_pc::hpet::Hpet);
-
-impl Hpet {
-    pub const BASE: u64 = femu_pc::hpet::Hpet::BASE;
-    pub const LEN: u64 = femu_pc::hpet::Hpet::LEN;
-
-    /// Intel 6-series PCH HPET (8 timers, vendor `0x8086`).
-    pub fn new(clock: Clock) -> Self {
-        Self::intel_pch(clock)
-    }
-
-    /// Intel ICH7 HPET (3 timers, vendor `0x8086`).
-    pub fn ich7(clock: Clock) -> Self {
-        Self(femu_pc::hpet::Hpet::ich7(clock))
-    }
-
-    /// Intel 6-series PCH HPET (8 timers, vendor `0x8086`).
-    pub fn intel_pch(clock: Clock) -> Self {
-        Self(femu_pc::hpet::Hpet::intel_pch(clock))
-    }
-
-    /// Legacy replacement poll for Intel ICH/PCH: `None` selects the PIT.
-    pub fn legacy_irq0(&mut self) -> Option<bool> {
-        self.0.legacy_irq0()
-    }
-}
-
-impl Device for Hpet {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.0.write(offset, width, value);
-    }
-
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        self.0.name(offset)
-    }
-}
 
 /// Management Engine Interface #1 (HECI), device 22 function 0.
 pub const MEI: Bdf = Bdf::new(0, 0x16, 0);
