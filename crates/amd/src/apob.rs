@@ -8,6 +8,7 @@
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
+use crate::am4_topology::Am4Topology;
 use crate::smn::AmdSoc;
 
 const APOB_SIGNATURE: [u8; 4] = *b"APOB";
@@ -516,24 +517,29 @@ pub fn build_zeppelin_apob(top_of_system_memory: u64, holes: &[MemoryHole]) -> V
 /// - Summit/Pinnacle/Raven/Picasso: Group 9/9 memory map, Group 1/2 memclk,
 ///   Group 3/1 complex/core topology map, plus Group 1/7/8 records.
 /// - Matisse/Vermeer: Group 9/9 memory map, Group 1/2 memclk, Group 3/3 CCD
-///   topology map (4 cores/CCX on Matisse, 8 cores/CCX on Vermeer), Group 9/0x13 NPS1.
+///   topology map (4 cores/CCX on Matisse, 8 cores/CCX on Vermeer, two CCDs on
+///   the 5950X), Group 9/0x13 NPS1.
 /// - Renoir/Cezanne: Group 9/9 memory map, Group 1/2 memclk, Group 3/3 1-CCD
 ///   topology map (4 cores/CCX on Renoir, 8 cores/CCX on Cezanne), Group 9/0x13 NPS1.
 pub fn build_am4_apob(
-    cpu: crate::psp_boot::Am4Cpu,
+    topology: Am4Topology,
     top_of_system_memory: u64,
     holes: &[MemoryHole],
-    cores: usize,
 ) -> Vec<u8> {
     use crate::psp_boot::Am4Cpu;
 
+    let cpu = topology.cpu();
     let mut out = new_apob(top_of_system_memory, holes);
 
     // Group 1 / Type 2 (Instance 0): Memory general config (DDR4 memclk +
     // populated channel row at entry+0xd4 / payload+0xa4 for ApobGetMemGeneralParameterSsp/Rn).
     let memclk: u16 = match cpu {
         Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => 1333,
-        Am4Cpu::Matisse | Am4Cpu::Renoir | Am4Cpu::Vermeer | Am4Cpu::Cezanne => 1600,
+        Am4Cpu::Matisse
+        | Am4Cpu::Renoir
+        | Am4Cpu::Vermeer
+        | Am4Cpu::Vermeer5950X
+        | Am4Cpu::Cezanne => 1600,
     };
     let mut mem_cfg = vec![0u8; 0x140];
     mem_cfg[0x04..0x06].copy_from_slice(&memclk.to_le_bytes());
@@ -541,13 +547,8 @@ pub fn build_am4_apob(
     mem_cfg[0xa4] = 1; // channel 0 populated (entry+0xd4 != 0)
     push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
 
-    // Fill CCX 0 first so physical core `ccx * cores_per_ccx + slot` matches the
-    // contiguous SMN core-disable fuse and APIC IDs in `am4.rs`.
-    let core_count = cores.clamp(1, cpu.max_cores());
-    let per_ccx = {
-        let ccx0 = core_count.min(cpu.cores_per_ccx());
-        [ccx0, core_count - ccx0]
-    };
+    let per_ccx = topology.cores_per_ccx();
+    let thread1 = u8::from(topology.threads_per_core() > 1);
 
     match cpu {
         Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
@@ -559,7 +560,7 @@ pub fn build_am4_apob(
                     map.push(ccx as u8);
                     for c in 0..4u8 {
                         if usize::from(c) < ccx_cores {
-                            map.extend_from_slice(&[c, 1, 0]);
+                            map.extend_from_slice(&[c, 1, thread1]);
                         } else {
                             map.extend_from_slice(&[0xff, 0, 0]);
                         }
@@ -570,20 +571,24 @@ pub fn build_am4_apob(
             }
             push_entry(&mut out, GROUP_CCX, 1, 0, &map);
         }
-        Am4Cpu::Matisse | Am4Cpu::Vermeer | Am4Cpu::Renoir | Am4Cpu::Cezanne => {
+        Am4Cpu::Matisse
+        | Am4Cpu::Vermeer
+        | Am4Cpu::Vermeer5950X
+        | Am4Cpu::Renoir
+        | Am4Cpu::Cezanne => {
             // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 core slots = 0x198 bytes).
             // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
             const SLOTS_PER_CCX: usize = 8;
             let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + SLOTS_PER_CCX * 3)));
             for ccd in 0..8u8 {
-                let on = ccd == 0;
-                map.push(if on { 0 } else { 0xff });
+                let on = usize::from(ccd) < topology.ccds();
+                map.push(if on { ccd } else { 0xff });
                 for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
                     let ccx_on = on && ccx_cores > 0;
                     map.push(if ccx_on { ccx as u8 } else { 0xff });
                     for slot in 0..SLOTS_PER_CCX {
                         if ccx_on && slot < ccx_cores {
-                            map.extend_from_slice(&[slot as u8, 1, 0]);
+                            map.extend_from_slice(&[slot as u8, 1, thread1]);
                         } else {
                             map.extend_from_slice(&[0xff, 0, 0]);
                         }

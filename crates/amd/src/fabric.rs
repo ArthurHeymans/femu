@@ -185,6 +185,7 @@ impl SocketTopology {
                     out.push(CpuTopology {
                         apic_id: base_apic | (local as u32),
                         cores: total,
+                        threads_per_core: 1,
                         socket,
                         die,
                         sockets: self.sockets.get(),

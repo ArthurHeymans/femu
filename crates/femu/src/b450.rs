@@ -6,7 +6,7 @@ use std::io::Write;
 use std::ops::Range;
 
 use femu_amd::am4::{Am4, Am4Config, am4_cpu};
-use femu_amd::fabric::CoreCount;
+use femu_amd::am4_topology::Am4Topology;
 use femu_amd::promontory::Promontory;
 use femu_amd::psp_boot::{self, Am4Cpu};
 use femu_bus::Clock;
@@ -21,8 +21,7 @@ use crate::summary::{print_nvme, print_spi100, print_violations};
 const ASROCK_SUBSYS_VENDOR: u16 = 0x1849;
 
 pub struct B450Options {
-    pub cpu: Am4Cpu,
-    pub cores: CoreCount,
+    pub topology: Am4Topology,
     pub spi_locked: bool,
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
 }
@@ -67,10 +66,10 @@ pub fn chipset(
     console: Box<dyn Write>,
     opts: &B450Options,
 ) -> Result<Am4, Box<dyn Error>> {
-    let boot = psp_boot::load_am4_boot_image(&flash, opts.cpu)?;
+    let boot = psp_boot::load_am4_boot_image(&flash, opts.topology.cpu())?;
     eprintln!(
-        "b450 ({:?}): EFS@{:#x} loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x} (flash {:#x}), APOB at {:?}, cores={}",
-        opts.cpu,
+        "b450 ({:?}): EFS@{:#x} loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x} (flash {:#x}), APOB at {:?}, {:?}",
+        opts.topology.cpu(),
         boot.efs_off,
         boot.reset_image.len(),
         boot.reset_dst,
@@ -78,10 +77,10 @@ pub fn chipset(
         boot.bl2_ram_addr,
         boot.bios_dir_off,
         boot.apob_dst.map(|a| format!("{a:#010x}")),
-        opts.cores.get(),
+        opts.topology,
     );
 
-    let mut cfg = Am4Config::new(opts.cpu, opts.cores);
+    let mut cfg = Am4Config::new(opts.topology);
     cfg.spi.write_protected = opts.spi_locked;
     cfg.spi.protected_ranges = opts.spi_protected_ranges.clone();
     let mut am4 = Am4::new(flash, boot, clock.clone(), console, cfg);
@@ -113,10 +112,10 @@ pub fn run(
     trace: Trace,
     cpu: Am4Cpu,
 ) -> Result<(), Box<dyn Error>> {
-    let cores = CoreCount::new(options.cores).expect("validated by cli");
+    let topology = Am4Topology::new(cpu, options.cores, options.smt)
+        .ok_or("--cores: both CCDs need the same number of cores")?;
     let opts = B450Options {
-        cpu,
-        cores,
+        topology,
         spi_locked: options.spi_lock,
         spi_protected_ranges: options.spi_protect.clone(),
     };
@@ -131,7 +130,7 @@ pub fn run(
                 options.console.writer(),
                 &opts,
             )?;
-            Ok((chipset, am4_cpu(cpu, cores)))
+            Ok((chipset, am4_cpu(topology)))
         },
         |machine| {
             let cs = &mut machine.system.chipset;

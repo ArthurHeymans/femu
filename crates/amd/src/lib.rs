@@ -12,6 +12,7 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
 pub mod am4;
+pub mod am4_topology;
 pub mod apob;
 pub mod apob_v2;
 pub mod fabric;
