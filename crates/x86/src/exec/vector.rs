@@ -452,7 +452,7 @@ impl Cpu {
                 let value = self.xmm[instr.op_register(1).number()] as u64;
                 self.write(env, instr, 0, value)?;
             }
-            _ => return unimplemented("no semantics"),
+            _ => return self.execute_avx(env, instr),
         }
         Ok(())
     }
