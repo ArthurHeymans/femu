@@ -133,10 +133,8 @@ impl Port {
     pub fn populate(&mut self, disk: Vec<u8>, fault: LinkFault, index: usize) {
         let mut drive =
             Nvme::new_with_intx(disk).with_serial(format!("FEMU-NVME-{:04}", index + 1));
-        if self.slot.reset.is_some() {
-            drive.pci.configure_msi(0x50);
-            drive.pci.configure_pm(0x40, 0xc803);
-        }
+        drive.pci.configure_msi(0x50);
+        drive.pci.configure_pm(0x40, 0xc803);
         self.drive = Some(drive);
         self.fault = fault;
         self.down();
@@ -327,7 +325,7 @@ impl Port {
         }
         // AMD uses the same interrupt table index in MSI data and an
         // IOAPIC redirection entry. Keep the destination for pass-through.
-        let rte = ((addr >> 12) & 0xff) << 56 | (addr & 4) << 9 | u64::from(data & 0x7ff);
+        let rte = crate::iommu::msi_rte(addr, data);
         let vector = iommu.resolve_ioapic_vector_for(ram, u16::from(bus) << 8, rte, apic_id)?;
         drive.msi_pending = false;
         Some(vector)

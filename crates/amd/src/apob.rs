@@ -337,6 +337,10 @@ pub(crate) fn build_for_board(
     }
     // Entry: Group 7 (GENERAL), Type 1 (APOB_GEN_CONFIGURATION_INFO_TYPE), Instance 0.
     push_zero_entry(&mut out, GROUP_GENERAL, 1, 0, 0x200);
+    // Entry: Group 7 (GENERAL), Type 3 (ABL general configuration, byte +0x64 = restore flag).
+    if soc != AmdSoc::Phoenix {
+        push_zero_entry(&mut out, GROUP_GENERAL, 3, 0, 0x100);
+    }
     // Entry: Group 7 (GENERAL), Type 0x1a (APOB_GEN_CONFIG_DATA_TYPE / ActDb), Instance 0.
     // Required by AmdSocSp5RsPei (AgesaInitCfgDb) to initialize the "ACDB" heap buffer
     // before FchSongshanPei/AmdNbioPei/AmdPspPeiV2Rs query ActDb entries.
