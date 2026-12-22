@@ -1786,7 +1786,10 @@ impl Chipset for Sp3 {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.hpet.next_event_ns()
+        [self.pit.next_event_ns(), self.hpet.next_event_ns()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn tick(&mut self) {

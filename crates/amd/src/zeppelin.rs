@@ -2218,10 +2218,15 @@ impl Chipset for Zeppelin {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        [self.hpet.next_event_ns(), self.spi.next_event_ns()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.pit.next_event_ns(),
+            self.hpet.next_event_ns(),
+            self.spi.next_event_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.i2c.iter().filter_map(DesignWareI2c::next_event_ns))
+        .min()
     }
 
     fn report_gaps(&self, audit: &mut femu_pc::Audit) {
