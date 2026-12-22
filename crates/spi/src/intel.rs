@@ -17,7 +17,7 @@ use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width
 use femu_pci::Bdf;
 
 use crate::flash::NorFlash;
-use crate::layout::IFD_SIGNATURE;
+use crate::layout::DescriptorMap;
 use crate::violation::SpiViolation;
 
 /// Intel SPI controller MMIO window size (4 KiB).
@@ -250,36 +250,18 @@ struct IntelSpiState {
     violations: Vec<SpiViolation>,
 }
 
-struct IfdMaps {
-    flmap0: u32,
-    flmap1: u32,
-}
-
-fn read_flash_u32(flash: &NorFlash, offset: usize) -> Option<u32> {
-    let bytes: [u8; 4] = flash.snapshot(offset, 4).try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn read_ifd_maps(flash: &NorFlash) -> Option<IfdMaps> {
-    if read_flash_u32(flash, 0x10)? != IFD_SIGNATURE {
-        return None;
-    }
-    Some(IfdMaps {
-        flmap0: read_flash_u32(flash, 0x14)?,
-        flmap1: read_flash_u32(flash, 0x18)?,
-    })
-}
+/// `FLVALSIG` of a PCH descriptor.
+const DESCRIPTOR: usize = 0x10;
 
 impl IntelSpiState {
     fn new(config: IntelSpiConfig, flash: NorFlash, clock: Clock) -> Self {
         let mut freg = [0x0000_7fffu32; 5];
         let mut fdv = false;
         // Parse IFD if present at 0x10
-        if let Some(maps) = read_ifd_maps(&flash) {
+        if let Some(map) = DescriptorMap::read(&flash, DESCRIPTOR) {
             fdv = true;
-            let frba = (((maps.flmap0 >> 16) & 0xff) as usize) << 4;
             for (i, slot) in freg.iter_mut().enumerate() {
-                if let Some(val) = read_flash_u32(&flash, frba + i * 4) {
+                if let Some(val) = map.region(&flash, i) {
                     *slot = val;
                 }
             }
@@ -472,20 +454,9 @@ impl IntelSpiState {
     }
 
     fn read_fdod(&self) -> u32 {
-        let Some(maps) = read_ifd_maps(&self.flash) else {
-            return 0xffff_ffff;
-        };
-        let section = (self.fdoc >> 12) & 0x7;
-        let index = ((self.fdoc >> 2) & 0x3ff) as usize;
-        let base = match section {
-            0 => 0x10usize,
-            1 => ((maps.flmap0 & 0xff) as usize) << 4,
-            2 => (((maps.flmap0 >> 16) & 0xff) as usize) << 4,
-            3 => ((maps.flmap1 & 0xff) as usize) << 4,
-            4 => (((maps.flmap1 >> 16) & 0xff) as usize) << 4,
-            _ => return 0xffff_ffff,
-        };
-        read_flash_u32(&self.flash, base + index * 4).unwrap_or(0xffff_ffff)
+        DescriptorMap::read(&self.flash, DESCRIPTOR)
+            .and_then(|map| map.observed(&self.flash, self.fdoc))
+            .unwrap_or(0xffff_ffff)
     }
 
     fn schedule_cycle(

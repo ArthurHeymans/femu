@@ -8,58 +8,24 @@
 use std::ops::Range;
 
 use femu_bus::{Device, Latch, Reg, Width};
-use femu_spi::{IFD_SIGNATURE, NorFlash, NorFlashConfig};
+use femu_spi::{DescriptorMap, NorFlash, NorFlashConfig};
 use tock_registers::register_bitfields;
 
 /// Parsed Intel Flash Descriptor header (present on ICH8 and newer).
 #[derive(Clone, Debug)]
 pub struct FlashDescriptor {
-    /// Byte offset of the signature dword (`0x10` on ICH8+, `0x00` on early images).
-    sig_offset: usize,
-    /// Flash Component Base Address (`FLMAP0[7:0] << 4`).
-    fcba: usize,
-    /// Flash Region Base Address (`FLMAP0[23:16] << 4`).
-    frba: usize,
-    /// Flash Master Base Address (`FLMAP1[7:0] << 4`).
-    fmba: usize,
-    /// ICH Strap Base Address (`FLMAP1[23:16] << 4`).
-    fisba: usize,
+    map: DescriptorMap,
     /// Raw `FREG0..FREG4` values from the region section.
     pub freg: [u32; 5],
 }
 
 impl FlashDescriptor {
-    /// Parses an Intel Flash Descriptor from `data`, if a valid signature is present.
-    pub fn parse(data: &[u8]) -> Option<Self> {
-        let read_u32 = |off: usize| -> Option<u32> {
-            let bytes: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
-            Some(u32::from_le_bytes(bytes))
-        };
-        let sig_offset = if read_u32(0x10) == Some(IFD_SIGNATURE) {
-            0x10
-        } else if read_u32(0x00) == Some(IFD_SIGNATURE) {
-            0x00
-        } else {
-            return None;
-        };
-        let flmap0 = read_u32(sig_offset + 0x04)?;
-        let flmap1 = read_u32(sig_offset + 0x08)?;
-        let fcba = ((flmap0 & 0xff) as usize) << 4;
-        let frba = (((flmap0 >> 16) & 0xff) as usize) << 4;
-        let fmba = ((flmap1 & 0xff) as usize) << 4;
-        let fisba = (((flmap1 >> 16) & 0xff) as usize) << 4;
-        let mut freg = [0u32; 5];
-        for (i, slot) in freg.iter_mut().enumerate() {
-            *slot = read_u32(frba + i * 4).unwrap_or(0x0000_1fff);
-        }
-        Some(Self {
-            sig_offset,
-            fcba,
-            frba,
-            fmba,
-            fisba,
-            freg,
-        })
+    /// Reads the descriptor of `flash`, if it has one. The signature is at `0x10`
+    /// on ICH8 and newer, and at `0x00` on early images.
+    fn read(flash: &NorFlash) -> Option<Self> {
+        let map = DescriptorMap::read(flash, 0x10).or_else(|| DescriptorMap::read(flash, 0x00))?;
+        let freg = std::array::from_fn(|i| map.region(flash, i).unwrap_or(0x0000_1fff));
+        Some(Self { map, freg })
     }
 
     /// Byte range of region `index` (0=IFD, 1=BIOS, 2=ME, 3=GbE, 4=PDR), if populated.
@@ -87,12 +53,6 @@ impl SpiFlash {
     /// it covers the entire image.
     pub fn new(data: Vec<u8>, jedec_id: [u8; 3]) -> Self {
         let len = data.len();
-        let descriptor = FlashDescriptor::parse(&data);
-        let bios_region = descriptor
-            .as_ref()
-            .and_then(|d| d.region(1))
-            .filter(|r| r.end <= len)
-            .unwrap_or(0..len);
         let nor = NorFlash::from_bytes(
             data,
             NorFlashConfig {
@@ -101,6 +61,12 @@ impl SpiFlash {
                 strict_mmap_writes: false,
             },
         );
+        let descriptor = FlashDescriptor::read(&nor);
+        let bios_region = descriptor
+            .as_ref()
+            .and_then(|d| d.region(1))
+            .filter(|r| r.end <= len)
+            .unwrap_or(0..len);
         Self {
             nor,
             descriptor,
@@ -240,26 +206,10 @@ impl SpiFlash {
     }
 
     pub fn read_fdoc(&self, fdoc: u32) -> u32 {
-        match &self.descriptor {
-            Some(desc) => {
-                let section = (fdoc >> 12) & 0x7;
-                let index = ((fdoc >> 2) & 0x3ff) as usize;
-                let base = match section {
-                    0 => desc.sig_offset,
-                    1 => desc.fcba,
-                    2 => desc.frba,
-                    3 => desc.fmba,
-                    4 => desc.fisba,
-                    _ => return 0xffff_ffff,
-                };
-                let bytes = self.nor.snapshot(base + index * 4, 4);
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_or(0xffff_ffff, u32::from_le_bytes)
-            }
-            None => 0xffff_ffff,
-        }
+        self.descriptor
+            .as_ref()
+            .and_then(|descriptor| descriptor.map.observed(&self.nor, fdoc))
+            .unwrap_or(0xffff_ffff)
     }
 }
 
