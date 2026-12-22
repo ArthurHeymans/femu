@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use femu_storage::tcg::SecuritySubsystem;
 use femu_storage::{ata, scsi};
 
 use crate::wire::RegisterH2d;
@@ -18,6 +19,11 @@ pub const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 pub const ATA_CMD_WRITE_SECTORS: u8 = 0x30;
 pub const ATA_CMD_WRITE_SECTORS_EXT: u8 = 0x34;
 pub const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+pub const ATA_CMD_TRUSTED_NON_DATA: u8 = 0x5b;
+pub const ATA_CMD_TRUSTED_RECEIVE: u8 = 0x5c;
+pub const ATA_CMD_TRUSTED_RECEIVE_DMA: u8 = 0x5d;
+pub const ATA_CMD_TRUSTED_SEND: u8 = 0x5e;
+pub const ATA_CMD_TRUSTED_SEND_DMA: u8 = 0x5f;
 pub const ATA_CMD_INIT_DEV_PARAMS: u8 = 0x91;
 pub const ATA_CMD_PACKET: u8 = 0xa0;
 pub const ATA_CMD_IDENTIFY_PACKET: u8 = 0xa1;
@@ -127,6 +133,8 @@ pub struct SataDisk {
     reads: Rc<Cell<u64>>,
     writes: Rc<Cell<u64>>,
     udma_mode: Option<u8>,
+    /// Opal security subsystem behind TRUSTED SEND/RECEIVE.
+    pub security: Option<SecuritySubsystem>,
     /// External SATA (eSATA) port flag (`PxCMD.ESP`).
     pub esata: bool,
     /// Hot-plug capable port flag (`PxCMD.HPCP`).
@@ -145,6 +153,7 @@ impl SataDisk {
             reads: Rc::new(Cell::new(0)),
             writes: Rc::new(Cell::new(0)),
             udma_mode: None,
+            security: None,
             esata: false,
             hot_plug: false,
         }
@@ -169,6 +178,7 @@ impl SataDisk {
             self.lba48,
             self.sector_size,
             self.udma_mode,
+            self.security.is_some(),
         )
     }
 
@@ -258,6 +268,38 @@ impl SataDisk {
                     sector_count: 0,
                 }
             }
+            ATA_CMD_TRUSTED_NON_DATA => {
+                if let Some(security) = &self.security {
+                    let _rejected = security.non_data(fis.features, decode_trusted(fis).0);
+                }
+                trusted_outcome(None, TransferKind::NonData)
+            }
+            ATA_CMD_TRUSTED_RECEIVE | ATA_CMD_TRUSTED_RECEIVE_DMA => {
+                let (sp_specific, length) = decode_trusted(fis);
+                let reply = self
+                    .security
+                    .as_ref()
+                    .and_then(|security| security.receive(fis.features, sp_specific, length).ok());
+                let transfer = if cmd == ATA_CMD_TRUSTED_RECEIVE {
+                    TransferKind::PioIn
+                } else {
+                    TransferKind::Dma
+                };
+                trusted_outcome(reply, transfer)
+            }
+            ATA_CMD_TRUSTED_SEND | ATA_CMD_TRUSTED_SEND_DMA => {
+                let (sp_specific, length) = decode_trusted(fis);
+                let accepted = self.security.as_ref().and_then(|security| {
+                    let data = write_data?.get(..length)?;
+                    security.send(fis.features, sp_specific, data).ok()
+                });
+                let transfer = if cmd == ATA_CMD_TRUSTED_SEND {
+                    TransferKind::PioOut
+                } else {
+                    TransferKind::Dma
+                };
+                trusted_outcome(accepted.map(|()| Vec::new()), transfer)
+            }
             ATA_CMD_CHECK_POWER_MODE => CommandOutcome::Success {
                 read_data: Vec::new(),
                 status: ATA_STS_DRDY,
@@ -303,6 +345,8 @@ impl SataDisk {
         ) {
             let (lba, count) = decode_ata_lba_count(fis);
             self.byte_range(lba, count).map_or(0, |(_, len)| len)
+        } else if matches!(fis.command, ATA_CMD_TRUSTED_SEND | ATA_CMD_TRUSTED_SEND_DMA) {
+            decode_trusted(fis).1
         } else {
             0
         }
@@ -320,6 +364,33 @@ impl SataDisk {
             return None;
         }
         Some((byte_off, byte_len))
+    }
+}
+
+/// SP Specific and transfer length in bytes of TRUSTED SEND/RECEIVE (ACS-3).
+/// COUNT holds bits 7:0 of the length in 512-byte blocks and LBA 7:0 bits 15:8.
+/// The SP Specific field is LBA 23:8.
+fn decode_trusted(fis: &RegisterH2d) -> (u16, usize) {
+    let [length_high, sp_low, sp_high] = fis.lba;
+    let blocks = u16::from_le_bytes([fis.count.get() as u8, length_high]);
+    (
+        u16::from_le_bytes([sp_low, sp_high]),
+        usize::from(blocks) * 512,
+    )
+}
+
+fn trusted_outcome(reply: Option<Vec<u8>>, transfer: TransferKind) -> CommandOutcome {
+    match reply {
+        Some(read_data) => CommandOutcome::Success {
+            read_data,
+            status: ATA_STS_DRDY,
+            transfer,
+            sector_count: 0,
+        },
+        None => CommandOutcome::TaskFileError {
+            status: ATA_STS_DRDY | ATA_STS_ERR,
+            error: ATA_ERR_ABRT,
+        },
     }
 }
 

@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use femu_storage::scsi;
+use femu_storage::tcg::SecuritySubsystem;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, big_endian as be, little_endian::U32,
 };
@@ -68,6 +69,29 @@ struct BlockCommand10 {
     blocks: be::U16,
     control: u8,
     _padding: [u8; 6],
+}
+
+/// SECURITY PROTOCOL IN and OUT (SPC-4).
+#[derive(FromBytes, Immutable)]
+#[repr(C)]
+struct SecurityCommand12 {
+    opcode: u8,
+    protocol: u8,
+    sp_specific: be::U16,
+    /// Bit 7 is INC_512: `length` counts 512-byte blocks instead of bytes.
+    flags: u8,
+    _reserved5: u8,
+    length: be::U32,
+    _reserved10: u8,
+    control: u8,
+    _padding: [u8; 4],
+}
+
+impl SecurityCommand12 {
+    fn byte_length(&self) -> u64 {
+        let unit = if self.flags & 0x80 != 0 { 512 } else { 1 };
+        u64::from(self.length.get()) * unit
+    }
 }
 
 #[derive(Clone, Copy, IntoBytes, Immutable)]
@@ -140,6 +164,13 @@ enum BotPhase {
         remaining_bytes: usize,
         buf: Vec<u8>,
     },
+    SecurityOut {
+        tag: u32,
+        protocol: u8,
+        sp_specific: u16,
+        remaining_bytes: usize,
+        buf: Vec<u8>,
+    },
     /// BOT §6.7.2: STALL bulk-in on data-in error before returning CSW.
     StallThenStatus {
         csw: CommandStatusWrapper,
@@ -159,6 +190,8 @@ pub struct MassStorage {
     phase: BotPhase,
     sense: (u8, u8, u8),
     pub faults: StorageFaults,
+    /// Opal security subsystem behind SECURITY PROTOCOL IN/OUT.
+    pub security: Option<SecuritySubsystem>,
     reads: Rc<Cell<u64>>,
     writes: Rc<Cell<u64>>,
 }
@@ -180,6 +213,7 @@ impl MassStorage {
             phase: BotPhase::Command,
             sense: (0, 0, 0),
             faults: StorageFaults::default(),
+            security: None,
             reads: Rc::new(Cell::new(0)),
             writes: Rc::new(Cell::new(0)),
         }
@@ -503,6 +537,44 @@ impl MassStorage {
                 }
                 TransferResult::ack()
             }
+            0xa2 | 0xb5 => {
+                let Some(security) = self.security.as_ref().filter(|_| cb_len == 12) else {
+                    return invalid_cmd(self);
+                };
+                let command: &SecurityCommand12 = zerocopy::transmute_ref!(cb);
+                let (protocol, sp_specific) = (command.protocol, command.sp_specific.get());
+                let to_host = cb[0] == 0xa2;
+                let length = command.byte_length();
+                // BOT §6.7: the CBW must provide for the length the command asks for.
+                if length > transfer_len as u64 || to_host != (flags & BOT_DIR_IN != 0) {
+                    let residue = u32::try_from(transfer_len).unwrap_or(u32::MAX);
+                    let csw = Self::make_csw(tag, residue, 2);
+                    self.phase = if flags & BOT_DIR_IN != 0 {
+                        BotPhase::StallThenStatus { csw }
+                    } else {
+                        BotPhase::Status { csw }
+                    };
+                    return TransferResult::ack();
+                }
+                let length = length as usize;
+                if to_host {
+                    let Ok(data) = security.receive(protocol, sp_specific, length) else {
+                        return invalid_cmd(self);
+                    };
+                    self.phase = reply(data);
+                } else if length == 0 {
+                    return invalid_cmd(self);
+                } else {
+                    self.phase = BotPhase::SecurityOut {
+                        tag,
+                        protocol,
+                        sp_specific,
+                        remaining_bytes: length,
+                        buf: Vec::with_capacity(length),
+                    };
+                }
+                TransferResult::ack()
+            }
             _ => invalid_cmd(self),
         }
     }
@@ -617,6 +689,30 @@ impl UsbDevice for MassStorage {
                     let residue = if status == 0 { 0 } else { buf.len() as u32 };
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, residue, status),
+                    };
+                }
+                TransferResult::ack()
+            }
+            BotPhase::SecurityOut {
+                tag,
+                protocol,
+                sp_specific,
+                remaining_bytes,
+                buf,
+            } => {
+                let take = data.len().min(*remaining_bytes);
+                buf.extend_from_slice(&data[..take]);
+                *remaining_bytes -= take;
+                if *remaining_bytes == 0 {
+                    let accepted = self
+                        .security
+                        .as_ref()
+                        .is_some_and(|s| s.send(*protocol, *sp_specific, buf).is_ok());
+                    if !accepted {
+                        self.sense = SENSE_ILLEGAL_REQUEST;
+                    }
+                    self.phase = BotPhase::Status {
+                        csw: Self::make_csw(*tag, 0, u8::from(!accepted)),
                     };
                 }
                 TransferResult::ack()

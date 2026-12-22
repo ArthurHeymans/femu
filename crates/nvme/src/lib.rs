@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+use femu_storage::tcg::{Rejected, SecuritySubsystem};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -62,6 +63,8 @@ const ADMIN_ABORT: u8 = 0x08;
 const ADMIN_SET_FEATURES: u8 = 0x09;
 const ADMIN_GET_FEATURES: u8 = 0x0a;
 const ADMIN_ASYNC_EVENT: u8 = 0x0c;
+const ADMIN_SECURITY_SEND: u8 = 0x81;
+const ADMIN_SECURITY_RECEIVE: u8 = 0x82;
 
 // NVM I/O opcodes.
 const NVM_FLUSH: u8 = 0x00;
@@ -350,6 +353,8 @@ pub struct NvmeConfig {
     pub require_clean_shutdown: bool,
     /// Command error injection settings.
     pub faults: NvmeFaultConfig,
+    /// Opal security subsystem behind Security Send/Receive.
+    pub security: Option<SecuritySubsystem>,
 }
 
 impl Default for NvmeConfig {
@@ -376,6 +381,7 @@ impl Default for NvmeConfig {
             shutdown_delay_ns: 0,
             require_clean_shutdown: false,
             faults: NvmeFaultConfig::default(),
+            security: None,
         }
     }
 }
@@ -495,7 +501,9 @@ struct IdentifyController {
     mdts: u8,
     controller_id: U16,
     version: U32,
-    _unused84: [u8; 512 - 84],
+    _unused84: [u8; 256 - 84],
+    optional_admin_commands: U16,
+    _unused258: [u8; 512 - 258],
     sq_entry_size: u8,
     cq_entry_size: u8,
     _unused514: U16,
@@ -1157,6 +1165,9 @@ impl Nvme {
                         write_ascii(&mut id.firmware, self.config.firmware.as_bytes());
                         id.mdts = self.config.mdts;
                         id.version.set(self.config.version);
+                        // OACS bit 0: Security Send and Receive.
+                        id.optional_admin_commands
+                            .set(u16::from(self.config.security.is_some()));
                         id.sq_entry_size = 0x66; // Required and maximum sizes are 2^6 bytes.
                         id.cq_entry_size = 0x44;
                         id.namespace_count.set(self.max_nsid());
@@ -1340,6 +1351,52 @@ impl Nvme {
                     return (Some(STATUS_DATA_TRANSFER_ERROR), 0);
                 }
                 (Some(STATUS_SUCCESS), 0)
+            }
+            ADMIN_SECURITY_SEND | ADMIN_SECURITY_RECEIVE => {
+                let Some(security) = &self.config.security else {
+                    return (Some(STATUS_INVALID_OPCODE), 0);
+                };
+                // CDW10: SECP 31:24, SPSP 23:8, NSSF 7:0. CDW11: length in bytes.
+                let [_nssf, sp_low, sp_high, protocol] = cdw10.to_le_bytes();
+                let sp_specific = u16::from_le_bytes([sp_low, sp_high]);
+                let length = cdw11 as usize;
+                if self.config.mdts > 0 && length > mdts_max_bytes(self.config.mdts) {
+                    return (Some(STATUS_INVALID_FIELD), 0);
+                }
+                let (accepted, transferred) = if opcode == ADMIN_SECURITY_SEND {
+                    let mut data = vec![0; length];
+                    let read = dma_read_prp(
+                        dma,
+                        prp1,
+                        prp2,
+                        &mut data,
+                        self.config.strict_prp,
+                        &mut self.violations,
+                    );
+                    let accepted = read && security.send(protocol, sp_specific, &data).is_ok();
+                    (accepted || !read, read)
+                } else {
+                    match security.receive(protocol, sp_specific, length) {
+                        Ok(reply) => (
+                            true,
+                            dma_write_prp(
+                                dma,
+                                prp1,
+                                prp2,
+                                &reply,
+                                self.config.strict_prp,
+                                &mut self.violations,
+                            ),
+                        ),
+                        Err(Rejected) => (false, true),
+                    }
+                };
+                let status = match (accepted, transferred) {
+                    (_, false) => STATUS_DATA_TRANSFER_ERROR,
+                    (false, true) => STATUS_INVALID_FIELD,
+                    (true, true) => STATUS_SUCCESS,
+                };
+                (Some(status), 0)
             }
             ADMIN_ASYNC_EVENT => (None, 0),
             ADMIN_ABORT => (Some(STATUS_SUCCESS), 0),
