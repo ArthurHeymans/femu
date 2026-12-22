@@ -185,18 +185,6 @@ pub(crate) fn pmulld(a: u128, b: u128) -> u128 {
     from_dwords(core::array::from_fn(|i| ad[i].wrapping_mul(bd[i])))
 }
 
-pub(crate) fn pshufb(a: u128, ctrl: u128) -> u128 {
-    let ab = a.to_le_bytes();
-    let cb = ctrl.to_le_bytes();
-    u128::from_le_bytes(core::array::from_fn(|i| {
-        if cb[i] & 0x80 != 0 {
-            0
-        } else {
-            ab[(cb[i] & 0x0f) as usize]
-        }
-    }))
-}
-
 pub(crate) fn pshufd(a: u128, imm8: u8) -> u128 {
     let ad = dwords(a);
     from_dwords(core::array::from_fn(|i| {
@@ -286,120 +274,6 @@ pub(crate) fn pshift_dq(a: u128, bytes: u8, left: bool) -> u128 {
     } else {
         a >> n
     }
-}
-
-pub(crate) fn punpck_b(a: u128, b: u128, high: bool) -> u128 {
-    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    let off = if high { 8 } else { 0 };
-    u128::from_le_bytes(core::array::from_fn(|i| {
-        if i % 2 == 0 {
-            ab[off + i / 2]
-        } else {
-            bb[off + i / 2]
-        }
-    }))
-}
-
-pub(crate) fn punpck_w(a: u128, b: u128, high: bool) -> u128 {
-    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    let off = if high { 8 } else { 0 };
-    let mut out = [0u8; 16];
-    for i in 0..4 {
-        out[i * 4..i * 4 + 2].copy_from_slice(&ab[off + i * 2..off + i * 2 + 2]);
-        out[i * 4 + 2..i * 4 + 4].copy_from_slice(&bb[off + i * 2..off + i * 2 + 2]);
-    }
-    u128::from_le_bytes(out)
-}
-
-pub(crate) fn punpck_d(a: u128, b: u128, high: bool) -> u128 {
-    let (ad, bd) = (dwords(a), dwords(b));
-    let off = if high { 2 } else { 0 };
-    from_dwords([ad[off], bd[off], ad[off + 1], bd[off + 1]])
-}
-
-pub(crate) fn punpck_q(a: u128, b: u128, high: bool) -> u128 {
-    let (x, y) = if high {
-        ((a >> 64) as u64, (b >> 64) as u64)
-    } else {
-        (a as u64, b as u64)
-    };
-    u128::from(x) | (u128::from(y) << 64)
-}
-
-pub(crate) fn pcmpeq_b(a: u128, b: u128) -> u128 {
-    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    u128::from_le_bytes(core::array::from_fn(
-        |i| if ab[i] == bb[i] { 0xff } else { 0 },
-    ))
-}
-
-pub(crate) fn pcmpeq_w(a: u128, b: u128) -> u128 {
-    let mut out = [0u8; 16];
-    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    for i in (0..16).step_by(2) {
-        if ab[i..i + 2] == bb[i..i + 2] {
-            out[i] = 0xff;
-            out[i + 1] = 0xff;
-        }
-    }
-    u128::from_le_bytes(out)
-}
-
-pub(crate) fn pcmpeq_d(a: u128, b: u128) -> u128 {
-    let (ad, bd) = (dwords(a), dwords(b));
-    from_dwords(core::array::from_fn(|i| {
-        if ad[i] == bd[i] { u32::MAX } else { 0 }
-    }))
-}
-
-pub(crate) fn pcmpeq_q(a: u128, b: u128) -> u128 {
-    let lo = if (a as u64) == (b as u64) {
-        u64::MAX
-    } else {
-        0
-    };
-    let hi = if ((a >> 64) as u64) == ((b >> 64) as u64) {
-        u64::MAX
-    } else {
-        0
-    };
-    u128::from(lo) | (u128::from(hi) << 64)
-}
-
-pub(crate) fn pcmpgt_b(a: u128, b: u128) -> u128 {
-    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    u128::from_le_bytes(core::array::from_fn(|i| {
-        if (ab[i] as i8) > (bb[i] as i8) {
-            0xff
-        } else {
-            0
-        }
-    }))
-}
-
-pub(crate) fn pcmpgt_w(a: u128, b: u128) -> u128 {
-    let mut out = [0u8; 16];
-    let (ab, bb) = (a.to_le_bytes(), b.to_le_bytes());
-    for i in (0..16).step_by(2) {
-        let x = i16::from_le_bytes([ab[i], ab[i + 1]]);
-        let y = i16::from_le_bytes([bb[i], bb[i + 1]]);
-        if x > y {
-            out[i] = 0xff;
-            out[i + 1] = 0xff;
-        }
-    }
-    u128::from_le_bytes(out)
-}
-
-pub(crate) fn pcmpgt_d(a: u128, b: u128) -> u128 {
-    let (ad, bd) = (dwords(a), dwords(b));
-    from_dwords(core::array::from_fn(|i| {
-        if (ad[i] as i32) > (bd[i] as i32) {
-            u32::MAX
-        } else {
-            0
-        }
-    }))
 }
 
 pub(crate) fn pmovmskb(v: u128) -> u32 {
@@ -627,7 +501,7 @@ pub(crate) fn pmulhrsw(a: u128, b: u128, bytes: usize) -> u128 {
 }
 
 /// `PSHUFB` on `bytes`-wide operands: an index wraps at the operand width.
-pub(crate) fn pshufb_n(a: u128, ctrl: u128, bytes: usize) -> u128 {
+pub(crate) fn pshufb(a: u128, ctrl: u128, bytes: usize) -> u128 {
     map2(a, ctrl, 1, bytes, |a, ctrl, i| {
         let c = lane(ctrl, 1, i);
         if c & 0x80 != 0 {
