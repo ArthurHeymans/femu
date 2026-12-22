@@ -217,6 +217,25 @@ struct SlotState {
     endpoints: BTreeMap<u8, EndpointRing>,
 }
 
+/// The transfer ring of endpoint `dci` (its Device Context Index) in `slot_id`.
+fn endpoint(
+    slots: &mut BTreeMap<u8, SlotState>,
+    slot_id: u8,
+    dci: u8,
+) -> Option<&mut EndpointRing> {
+    slots.get_mut(&slot_id)?.endpoints.get_mut(&dci)
+}
+
+/// A Data Stage, Status Stage or Normal TRB taken from a transfer ring.
+struct TransferTrb {
+    addr: u64,
+    buf: u64,
+    len: usize,
+    kind: u32,
+    /// DW3, with the direction, IOC, ISP and chain bits.
+    flags: u32,
+}
+
 /// Strict xHCI host controller attached to a [`SharedBus`].
 pub struct XhciController {
     pub pci: PcieFunction,
@@ -659,25 +678,24 @@ impl XhciController {
         self.iman |= 1;
     }
 
-    fn halt_ep_xact_err(
+    /// Halts the endpoint and reports why. The dequeue pointer stays on the failed
+    /// TRB: firmware must send Reset Endpoint and Set TR Dequeue Pointer.
+    fn halt_ep(
         &mut self,
         ram: &mut Ram,
         slot_id: u8,
         dci: u8,
         trb_addr: u64,
+        cc: u32,
         residual: u32,
     ) {
-        if let Some(ep) = self
-            .slots
-            .get_mut(&slot_id)
-            .and_then(|s| s.endpoints.get_mut(&dci))
-        {
+        if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
             ep.state = EpState::Halted;
         }
         self.post_event(
             ram,
             trb_addr,
-            (CC_USB_XACT_ERR << TRB_CC_SHIFT) | residual,
+            (cc << TRB_CC_SHIFT) | residual,
             TRB_TRANSFER_EVENT,
             slot_id,
             dci,
@@ -1090,21 +1108,10 @@ impl XhciController {
 
     fn process_transfer_ring(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) {
         for _ in 0..64 {
-            let (trb_addr, cycle, root_port, route_string, state) = {
-                let Some(slot) = self.slots.get(&slot_id) else {
-                    return;
-                };
-                let Some(ep) = slot.endpoints.get(&dci) else {
-                    return;
-                };
-                (
-                    ep.dequeue,
-                    ep.cycle,
-                    slot.root_port,
-                    slot.route_string,
-                    ep.state,
-                )
+            let Some(ep) = endpoint(&mut self.slots, slot_id, dci) else {
+                return;
             };
+            let (trb_addr, cycle, state) = (ep.dequeue, ep.cycle, ep.state);
             if matches!(state, EpState::Stopped | EpState::Halted) || trb_addr == 0 {
                 return;
             }
@@ -1118,11 +1125,7 @@ impl XhciController {
                 return;
             };
             if (dw3 & 1 != 0) != cycle {
-                if let Some(ep) = self
-                    .slots
-                    .get_mut(&slot_id)
-                    .and_then(|s| s.endpoints.get_mut(&dci))
-                {
+                if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
                     ep.state = EpState::Stopped;
                 }
                 return;
@@ -1135,17 +1138,9 @@ impl XhciController {
                 return;
             };
             let trb_type = (dw3 >> 10) & 0x3f;
-            let ioc = dw3 & (1 << 5) != 0;
-            let isp = dw3 & (1 << 2) != 0;
 
             if trb_type == TRB_LINK {
-                let ep = self
-                    .slots
-                    .get_mut(&slot_id)
-                    .unwrap()
-                    .endpoints
-                    .get_mut(&dci)
-                    .unwrap();
+                let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
                 ep.dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
                 if dw3 & (1 << 1) != 0 {
                     ep.cycle = !ep.cycle;
@@ -1153,263 +1148,141 @@ impl XhciController {
                 continue;
             }
 
-            let len = (dw2 & 0x1_ffff) as usize;
-            let buf_addr = (u64::from(dw1) << 32) | u64::from(dw0);
-
             match trb_type {
                 TRB_SETUP => {
                     let mut raw = [0u8; 8];
                     raw[0..4].copy_from_slice(&dw0.to_le_bytes());
                     raw[4..8].copy_from_slice(&dw1.to_le_bytes());
-                    let ep = self
-                        .slots
-                        .get_mut(&slot_id)
-                        .unwrap()
-                        .endpoints
-                        .get_mut(&dci)
-                        .unwrap();
+                    let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
                     if let Some(setup) = SetupPacket::from_bytes(&raw) {
                         ep.pipe.on_setup(setup);
                     }
                     ep.dequeue += 16;
                 }
-                TRB_DATA | TRB_STATUS => {
-                    let dir_in = dw3 & (1 << 16) != 0;
-                    let out_data = if !dir_in && len > 0 {
-                        let mut buf = vec![0u8; len];
-                        if !self
-                            .dma
-                            .read_bytes(ram, "xhci_ep0_out", buf_addr, 1, &mut buf)
-                        {
-                            self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, 0);
-                            return;
-                        }
-                        buf
-                    } else {
-                        Vec::new()
+                TRB_DATA | TRB_STATUS | TRB_NORMAL => {
+                    let trb = TransferTrb {
+                        addr: trb_addr,
+                        buf: (u64::from(dw1) << 32) | u64::from(dw0),
+                        len: (dw2 & 0x1_ffff) as usize,
+                        kind: trb_type,
+                        flags: dw3,
                     };
-                    let res = {
-                        let mut bus = self.bus.borrow_mut();
-                        let ep = self
-                            .slots
-                            .get_mut(&slot_id)
-                            .unwrap()
-                            .endpoints
-                            .get_mut(&dci)
-                            .unwrap();
-                        match bus.find_by_route_for_owner_mut(
-                            PortOwner::Xhci,
-                            root_port,
-                            route_string,
-                        ) {
-                            Some(dev) if dir_in => ep.pipe.on_in(dev, len),
-                            Some(dev) => ep.pipe.on_out(dev, &out_data),
-                            None => TransferResult::TransactionError,
-                        }
-                    };
-                    match res {
-                        TransferResult::Done(data) => {
-                            let residual = if dir_in && trb_type == TRB_DATA {
-                                let copied = data.len().min(len);
-                                if copied > 0
-                                    && !self.dma.write_bytes(
-                                        ram,
-                                        "xhci_ep0_in",
-                                        buf_addr,
-                                        1,
-                                        &data[..copied],
-                                    )
-                                {
-                                    self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, 0);
-                                    return;
-                                }
-                                (len - copied) as u32
-                            } else {
-                                0
-                            };
-                            self.slots
-                                .get_mut(&slot_id)
-                                .unwrap()
-                                .endpoints
-                                .get_mut(&dci)
-                                .unwrap()
-                                .dequeue += 16;
-                            if residual > 0 && (dw3 & (1 << 4)) != 0 {
-                                self.skip_chained_td(ram, slot_id, dci);
-                            }
-                            if ioc || (residual > 0 && isp) {
-                                let cc = if residual > 0 && !self.config.short_tx_reports_success {
-                                    CC_SHORT_PACKET
-                                } else {
-                                    CC_SUCCESS
-                                };
-                                self.post_event(
-                                    ram,
-                                    trb_addr,
-                                    (cc << 24) | residual,
-                                    TRB_TRANSFER_EVENT,
-                                    slot_id,
-                                    dci,
-                                );
-                            }
-                        }
-                        TransferResult::Stall
-                        | TransferResult::Babble
-                        | TransferResult::TransactionError => {
-                            // Do NOT advance dequeue on stall: firmware must Reset Endpoint + Set TR Dequeue.
-                            let ep = self
-                                .slots
-                                .get_mut(&slot_id)
-                                .unwrap()
-                                .endpoints
-                                .get_mut(&dci)
-                                .unwrap();
-                            ep.state = EpState::Halted;
-                            let cc = match res {
-                                TransferResult::Stall => CC_STALL,
-                                TransferResult::Babble => CC_BABBLE,
-                                _ => CC_USB_XACT_ERR,
-                            };
-                            self.post_event(
-                                ram,
-                                trb_addr,
-                                cc << 24,
-                                TRB_TRANSFER_EVENT,
-                                slot_id,
-                                dci,
-                            );
-                            return;
-                        }
-                        TransferResult::Nak => return,
-                    }
-                }
-                TRB_NORMAL => {
-                    let ep_num = dci / 2;
-                    let is_in = (dci & 1) != 0;
-                    let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
-                    let out_data = if !is_in && len > 0 {
-                        let mut buf = vec![0u8; len];
-                        if !self
-                            .dma
-                            .read_bytes(ram, "xhci_norm_out", buf_addr, 1, &mut buf)
-                        {
-                            self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, len_u32);
-                            return;
-                        }
-                        buf
-                    } else {
-                        Vec::new()
-                    };
-                    let res = {
-                        let mut bus = self.bus.borrow_mut();
-                        match bus.find_by_route_for_owner_mut(
-                            PortOwner::Xhci,
-                            root_port,
-                            route_string,
-                        ) {
-                            Some(dev) if is_in => dev.transfer_in(ep_num, len),
-                            Some(dev) => dev.transfer_out(ep_num, &out_data),
-                            None => TransferResult::TransactionError,
-                        }
-                    };
-                    match res {
-                        TransferResult::Nak => return, // Stay EpState::Running for next tick retry!
-                        TransferResult::Done(data) => {
-                            let residual = if is_in {
-                                let copied = data.len().min(len);
-                                if copied > 0
-                                    && !self.dma.write_bytes(
-                                        ram,
-                                        "xhci_norm_in",
-                                        buf_addr,
-                                        1,
-                                        &data[..copied],
-                                    )
-                                {
-                                    self.halt_ep_xact_err(ram, slot_id, dci, trb_addr, len_u32);
-                                    return;
-                                }
-                                (len - copied) as u32
-                            } else {
-                                0
-                            };
-                            self.slots
-                                .get_mut(&slot_id)
-                                .unwrap()
-                                .endpoints
-                                .get_mut(&dci)
-                                .unwrap()
-                                .dequeue += 16;
-                            if residual > 0 && (dw3 & (1 << 4)) != 0 {
-                                self.skip_chained_td(ram, slot_id, dci);
-                            }
-                            let cc = if residual > 0 && !self.config.short_tx_reports_success {
-                                CC_SHORT_PACKET
-                            } else {
-                                CC_SUCCESS
-                            };
-                            if ioc || (residual > 0 && isp) {
-                                self.post_event(
-                                    ram,
-                                    trb_addr,
-                                    (cc << 24) | residual,
-                                    TRB_TRANSFER_EVENT,
-                                    slot_id,
-                                    dci,
-                                );
-                            }
-                        }
-                        TransferResult::Stall
-                        | TransferResult::Babble
-                        | TransferResult::TransactionError => {
-                            let ep = self
-                                .slots
-                                .get_mut(&slot_id)
-                                .unwrap()
-                                .endpoints
-                                .get_mut(&dci)
-                                .unwrap();
-                            ep.state = EpState::Halted;
-                            let cc = match res {
-                                TransferResult::Stall => CC_STALL,
-                                TransferResult::Babble => CC_BABBLE,
-                                _ => CC_USB_XACT_ERR,
-                            };
-                            self.post_event(
-                                ram,
-                                trb_addr,
-                                (cc << 24) | (len as u32),
-                                TRB_TRANSFER_EVENT,
-                                slot_id,
-                                dci,
-                            );
-                            return;
-                        }
+                    if !self.run_transfer_trb(ram, slot_id, dci, &trb) {
+                        return;
                     }
                 }
                 _ => {
-                    self.slots
-                        .get_mut(&slot_id)
-                        .unwrap()
-                        .endpoints
-                        .get_mut(&dci)
-                        .unwrap()
-                        .dequeue += 16;
+                    endpoint(&mut self.slots, slot_id, dci).unwrap().dequeue += 16;
                 }
             }
         }
         // Budget exhausted with TRBs potentially still runnable: stay EpState::Running.
     }
 
+    /// Runs one TRB against the device. Returns whether the ring can go on to the
+    /// next: not after an error, nor after a NAK, which retries on the next tick.
+    fn run_transfer_trb(&mut self, ram: &mut Ram, slot_id: u8, dci: u8, trb: &TransferTrb) -> bool {
+        let control = trb.kind != TRB_NORMAL;
+        let (dir_in, in_label, out_label) = if control {
+            (trb.flags & (1 << 16) != 0, "xhci_ep0_in", "xhci_ep0_out")
+        } else {
+            (dci & 1 != 0, "xhci_norm_in", "xhci_norm_out")
+        };
+        // A failed control TRB reports no residual.
+        let failed = if control { 0 } else { trb.len as u32 };
+
+        let mut out_data = vec![0u8; if dir_in { 0 } else { trb.len }];
+        if !out_data.is_empty()
+            && !self
+                .dma
+                .read_bytes(ram, out_label, trb.buf, 1, &mut out_data)
+        {
+            self.halt_ep(ram, slot_id, dci, trb.addr, CC_USB_XACT_ERR, failed);
+            return false;
+        }
+
+        let result = {
+            let slot = self.slots.get_mut(&slot_id).unwrap();
+            let pipe = &mut slot.endpoints.get_mut(&dci).unwrap().pipe;
+            let mut bus = self.bus.borrow_mut();
+            match bus.find_by_route_for_owner_mut(
+                PortOwner::Xhci,
+                slot.root_port,
+                slot.route_string,
+            ) {
+                None => TransferResult::TransactionError,
+                Some(dev) if control && dir_in => pipe.on_in(dev, trb.len),
+                Some(dev) if control => pipe.on_out(dev, &out_data),
+                Some(dev) if dir_in => dev.transfer_in(dci / 2, trb.len),
+                Some(dev) => dev.transfer_out(dci / 2, &out_data),
+            }
+        };
+        let cc = match result {
+            TransferResult::Nak => return false,
+            TransferResult::Stall => CC_STALL,
+            TransferResult::Babble => CC_BABBLE,
+            TransferResult::TransactionError => CC_USB_XACT_ERR,
+            TransferResult::Done(data) => {
+                // A Status Stage carries no data.
+                let residual = if dir_in && trb.kind != TRB_STATUS {
+                    let copied = data.len().min(trb.len);
+                    if copied > 0
+                        && !self
+                            .dma
+                            .write_bytes(ram, in_label, trb.buf, 1, &data[..copied])
+                    {
+                        self.halt_ep(ram, slot_id, dci, trb.addr, CC_USB_XACT_ERR, failed);
+                        return false;
+                    }
+                    (trb.len - copied) as u32
+                } else {
+                    0
+                };
+                self.complete_trb(ram, slot_id, dci, trb, residual);
+                return true;
+            }
+        };
+        self.halt_ep(ram, slot_id, dci, trb.addr, cc, failed);
+        false
+    }
+
+    /// Moves past a finished TRB and posts its event if it asked for one.
+    fn complete_trb(
+        &mut self,
+        ram: &mut Ram,
+        slot_id: u8,
+        dci: u8,
+        trb: &TransferTrb,
+        residual: u32,
+    ) {
+        let [chain, ioc, isp] = [4, 5, 2].map(|bit| trb.flags & (1 << bit) != 0);
+        let short = residual > 0;
+        endpoint(&mut self.slots, slot_id, dci).unwrap().dequeue += 16;
+        if short && chain {
+            self.skip_chained_td(ram, slot_id, dci);
+        }
+        if ioc || (short && isp) {
+            let cc = if short && !self.config.short_tx_reports_success {
+                CC_SHORT_PACKET
+            } else {
+                CC_SUCCESS
+            };
+            self.post_event(
+                ram,
+                trb.addr,
+                (cc << TRB_CC_SHIFT) | residual,
+                TRB_TRANSFER_EVENT,
+                slot_id,
+                dci,
+            );
+        }
+    }
+
     /// xHCI §4.10.1.1: after a short packet on a chained TRB (CH=1), advance dequeue
     /// past all remaining TRBs of the same TD (including Link TRBs) to the next TD.
     /// Returns `true` once the end of the TD is reached, or `false` if skipping must continue next tick.
     fn skip_chained_td(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) -> bool {
-        if let Some(ep) = self
-            .slots
-            .get_mut(&slot_id)
-            .and_then(|s| s.endpoints.get_mut(&dci))
-        {
+        if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
             ep.state = EpState::SkippingTd;
         }
         for _ in 0..64 {
@@ -1432,13 +1305,7 @@ impl XhciController {
                 return false;
             }
             let trb_type = (dw3 >> 10) & 0x3f;
-            let ep = self
-                .slots
-                .get_mut(&slot_id)
-                .unwrap()
-                .endpoints
-                .get_mut(&dci)
-                .unwrap();
+            let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
             if trb_type == TRB_LINK {
                 ep.dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
                 if dw3 & (1 << 1) != 0 {
