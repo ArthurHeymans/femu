@@ -510,6 +510,17 @@ impl IchGpio {
         self.lvl2_strap = value;
     }
 
+    /// Whether a register holds the byte at `offset`. The rest of the block
+    /// is decoded but reserved: it reads 0 and drops writes. On a PCH with
+    /// GPIOBASE at 480h that includes the ELCR ports at 4D0h, which the block
+    /// hides (seen on an X220).
+    const fn has_register(offset: u64) -> bool {
+        matches!(
+            offset,
+            0x00..=0x07 | 0x0c..=0x0f | 0x18..=0x3b | 0x40..=0x4b | 0x60..=0x6b
+        )
+    }
+
     fn effective_lvl(&mut self, io_sel_off: u64, lvl_off: u64, strap: u32) -> u32 {
         let io_sel = self.regs.read(io_sel_off, Width::B4) as u32;
         let out_latch = self.regs.read(lvl_off, Width::B4) as u32;
@@ -544,7 +555,12 @@ impl Device for IchGpio {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.regs.write(offset, width, value);
+        for i in 0..width.bytes() {
+            if Self::has_register(offset + i) {
+                self.regs
+                    .write(offset + i, Width::B1, value >> (8 * i) & 0xff);
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -1495,7 +1511,13 @@ impl IchSouthbridge {
             && self.lpc.gpio_cntl.get() & 0x10 != 0
             && let Some(offset) = within(port64, gpiobase, gpio_len)
         {
-            return Some(Hit::new(&mut self.gpio, offset, "gpio"));
+            // Named, so a log shows writes that go nowhere.
+            let label = if IchGpio::has_register(offset) {
+                "gpio"
+            } else {
+                "gpio reserved"
+            };
+            return Some(Hit::new(&mut self.gpio, offset, label));
         }
 
         if let Some(function) = self.functions.get_mut(&SMBUS) {
@@ -1761,6 +1783,29 @@ mod tests {
         irq.set(false);
         ich8.tick();
         assert!(!ich8.irqs[11].level());
+    }
+
+    #[test]
+    fn a_pch_gpio_block_at_480_hides_the_elcr() {
+        let elcr_after_write = |generation, gpiobase: u64| {
+            let mut ich = IchSouthbridge::new(
+                vec![0; 0x1000],
+                id(0x1c4f, 0x06_01_00),
+                [],
+                generation,
+                Clock::new(),
+            );
+            ich.lpc.write(0x48, Width::B4, gpiobase | 1);
+            ich.lpc.write(0x4c, Width::B1, 0x10);
+            let hit = ich.decode_port(0x4d1).expect("ELCR2 decodes");
+            hit.device.write(hit.offset, Width::B1, 0x02);
+            let hit = ich.decode_port(0x4d1).expect("ELCR2 decodes");
+            hit.device.read(hit.offset, Width::B1)
+        };
+        assert_eq!(elcr_after_write(IchGeneration::Pch6, 0x480), 0);
+        assert_eq!(elcr_after_write(IchGeneration::Pch6, 0x580), 0x02);
+        // The ICH7 block ends at 4BFh.
+        assert_eq!(elcr_after_write(IchGeneration::Ich7, 0x480), 0x02);
     }
 
     #[test]
