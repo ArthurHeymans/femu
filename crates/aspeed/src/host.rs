@@ -491,81 +491,28 @@ fn ipmi_cmd_name(netfn: u8, cmd: u8) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ast2600KcsPhase {
-    Idle,
-    WriteData,
-    WriteEnd,
-    Read,
-    Error,
-}
-
-/// IPMI 2.0 KCS I/O channel (maps `[base .. base + spacing + 1]`).
-///
-/// Data register is at offset `0`; status/command register is at offset `spacing`.
-pub struct Ast2600Kcs {
-    base_port: u16,
-    spacing: u64,
+/// The BMC firmware behind a KCS channel: its state and its IPMI commands.
+struct BmcCommands {
     identity: BmcIdentity,
     fru: Vec<u8>,
-    phase: Ast2600KcsPhase,
-    obf: bool,
-    data_out: u8,
-    rx_buf: Vec<u8>,
-    tx_queue: VecDeque<u8>,
     watchdog: [u8; 8],
     power_restore_policy: u8,
     sel_record_id: u16,
-    events: Rc<RefCell<Vec<String>>>,
 }
 
-impl Ast2600Kcs {
-    pub fn new(
-        base_port: u16,
-        spacing: u16,
-        identity: BmcIdentity,
-        events: Rc<RefCell<Vec<String>>>,
-    ) -> Self {
-        let fru = build_fru_image(&identity);
+impl BmcCommands {
+    fn new(identity: BmcIdentity) -> Self {
         Self {
-            base_port,
-            spacing: u64::from(spacing),
+            fru: build_fru_image(&identity),
             identity,
-            fru,
-            phase: Ast2600KcsPhase::Idle,
-            obf: false,
-            data_out: 0,
-            rx_buf: Vec::new(),
-            tx_queue: VecDeque::new(),
             watchdog: [0; 8],
             power_restore_policy: 0x02, // always on
             sel_record_id: 1,
-            events,
         }
     }
 
-    fn status(&self) -> u8 {
-        let state = match self.phase {
-            Ast2600KcsPhase::Idle => KCS_STATE_IDLE,
-            Ast2600KcsPhase::WriteData | Ast2600KcsPhase::WriteEnd => KCS_STATE_WRITE,
-            Ast2600KcsPhase::Read => KCS_STATE_READ,
-            Ast2600KcsPhase::Error => KCS_STATE_ERROR,
-        };
-        let obf = if self.obf { KCS_OBF } else { 0 };
-        state | obf
-    }
-
-    fn dispatch_request(&mut self) {
-        if self.rx_buf.len() < 2 {
-            self.phase = Ast2600KcsPhase::Error;
-            return;
-        }
-        let netfn_lun = self.rx_buf[0];
-        let netfn = netfn_lun >> 2;
-        let lun = netfn_lun & 3;
-        let cmd = self.rx_buf[1];
-        let req = &self.rx_buf[2..];
-
+    /// Returns the completion code and the response data.
+    fn execute(&mut self, netfn: u8, cmd: u8, req: &[u8]) -> (u8, Vec<u8>) {
         let mut resp_data = Vec::new();
         let cc: u8 = match (netfn, cmd) {
             // Get Device ID
@@ -718,6 +665,77 @@ impl Ast2600Kcs {
             }
             _ => 0xc1, // invalid command
         };
+        (cc, resp_data)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ast2600KcsPhase {
+    Idle,
+    WriteData,
+    WriteEnd,
+    Read,
+    Error,
+}
+
+/// IPMI 2.0 KCS I/O channel (maps `[base .. base + spacing + 1]`).
+///
+/// Data register is at offset `0`; status/command register is at offset `spacing`.
+pub struct Ast2600Kcs {
+    base_port: u16,
+    spacing: u64,
+    bmc: BmcCommands,
+    phase: Ast2600KcsPhase,
+    obf: bool,
+    data_out: u8,
+    rx_buf: Vec<u8>,
+    tx_queue: VecDeque<u8>,
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl Ast2600Kcs {
+    pub fn new(
+        base_port: u16,
+        spacing: u16,
+        identity: BmcIdentity,
+        events: Rc<RefCell<Vec<String>>>,
+    ) -> Self {
+        Self {
+            base_port,
+            spacing: u64::from(spacing),
+            bmc: BmcCommands::new(identity),
+            phase: Ast2600KcsPhase::Idle,
+            obf: false,
+            data_out: 0,
+            rx_buf: Vec::new(),
+            tx_queue: VecDeque::new(),
+            events,
+        }
+    }
+
+    fn status(&self) -> u8 {
+        let state = match self.phase {
+            Ast2600KcsPhase::Idle => KCS_STATE_IDLE,
+            Ast2600KcsPhase::WriteData | Ast2600KcsPhase::WriteEnd => KCS_STATE_WRITE,
+            Ast2600KcsPhase::Read => KCS_STATE_READ,
+            Ast2600KcsPhase::Error => KCS_STATE_ERROR,
+        };
+        let obf = if self.obf { KCS_OBF } else { 0 };
+        state | obf
+    }
+
+    fn dispatch_request(&mut self) {
+        if self.rx_buf.len() < 2 {
+            self.phase = Ast2600KcsPhase::Error;
+            return;
+        }
+        let netfn_lun = self.rx_buf[0];
+        let netfn = netfn_lun >> 2;
+        let lun = netfn_lun & 3;
+        let cmd = self.rx_buf[1];
+        let req = &self.rx_buf[2..];
+
+        let (cc, resp_data) = self.bmc.execute(netfn, cmd, req);
 
         let name = ipmi_cmd_name(netfn, cmd);
         self.events.borrow_mut().push(format!(
