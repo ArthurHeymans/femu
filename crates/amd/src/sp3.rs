@@ -1277,7 +1277,7 @@ impl Sp3 {
         let isa_irqs = irq_lines.clone();
         let pic = Pic::new(irq_lines);
         let ioapic = IoApic::with_8bit_id();
-        let cmos = Cmos::default();
+        let cmos = Cmos::new(clock.clone());
         // AST2500 SUART1 (COM1 at 0x3f8) is the primary S8030 serial console!
         let com1 = Uart::new(console).with_interrupt(isa_irqs[4].clone());
         let uarts = FchUarts::new_with(|n| {

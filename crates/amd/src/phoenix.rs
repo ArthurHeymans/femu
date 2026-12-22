@@ -1851,7 +1851,7 @@ impl Phoenix {
         let isa_irqs = irq_lines.clone();
         let pic = Pic::new(irq_lines);
         let ioapic = IoApic::with_8bit_id();
-        let cmos = Cmos::default();
+        let cmos = Cmos::new(clock.clone());
         let mut console = Some(console);
         let uarts = FchUarts::new_with(|n| match n {
             0 => console.take().expect("one console"),
@@ -2053,7 +2053,7 @@ impl Phoenix {
         fch_mmio.write(0x364, Width::B2, 0x0808);
         fch_mmio.write(0x36a, Width::B2, 0x00b2);
         // FCH::CMOSRAM (0xfed8_0700..0x7ff): valid BCD RTC date/time (2026-08-01 12:00:00)
-        // and status A/B/D (VRT=1), matching Cmos::default().
+        // and status A/B/D (VRT=1), matching Cmos::new.
         fch_mmio.write(0x704, Width::B1, 0x12);
         fch_mmio.write(0x706, Width::B1, 0x07);
         fch_mmio.write(0x707, Width::B1, 0x01);

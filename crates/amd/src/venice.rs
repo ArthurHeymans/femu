@@ -964,7 +964,7 @@ impl Venice {
         let pit_irq = isa_irqs[0].clone();
         let pit = Pit::new(clock.clone(), pit_irq.clone());
         let pic = Pic::new(isa_irqs.clone());
-        let cmos = Cmos::default();
+        let cmos = Cmos::new(clock.clone());
 
         let mut fch_gpio = AmdGpio::new(256);
         if !config.gpio_default_high {
