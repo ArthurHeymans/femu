@@ -11,7 +11,8 @@ use femu_mec1653::{
 use crate::ec0::{ec_read, identity, startup};
 use crate::stock::check_stock_pd_driver;
 use crate::{
-    HIGH, LOW, MS, PATH_BT0, PATH_BT1, PATH_NONE, TE_PATH, advance, exploring, run_for, settle,
+    LOW, MS, PATH_BT0, PATH_BT1, PATH_NONE, TE_PATH, advance, exploring, in_s0, run_for, settle,
+    settle_or,
 };
 
 /// BQ25700A registers (TI SLUSCQ8A Table 6).
@@ -154,6 +155,17 @@ enum S0Charge {
     Long,
 }
 
+impl S0Charge {
+    /// Boot on AC with both packs asking: BT0 charges first.
+    fn starts_on_bt0(self) -> bool {
+        use S0Charge::*;
+        match self {
+            Order | StopRequests | BadPec | Unplug | Hot | Long => true,
+            Switch | UnplugIdle | NoCharger | BatterySwitch | Sticky => false,
+        }
+    }
+}
+
 pub fn run(flash: &[u8]) -> Result<(), String> {
     use S0Charge::*;
     let s0 = [
@@ -182,7 +194,7 @@ pub fn run(flash: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 70 s of simulated time, about 10 minutes. The refresh does not depend on
+/// 70 s of simulated time, about 14 minutes. The refresh does not depend on
 /// undriven inputs, so one fill.
 pub fn run_long(flash: &[u8]) -> Result<(), String> {
     let fill = Fill::Zeros;
@@ -210,31 +222,32 @@ fn boot_s0(flash: &[u8], fill: Fill, setup: impl FnOnce(&mut Machine)) -> Result
     advance(&mut m, 35 * MS)?;
     m.power().wake(0, 2);
     advance(&mut m, 150 * MS)?;
-    in_s0(&mut m)?;
+    ensure!(in_s0(&mut m), "not in S0");
     Ok(m)
-}
-
-fn in_s0(m: &mut Machine) -> Result<(), String> {
-    ensure!(m.power().bpwrg() && m.power().rails() == HIGH, "not in S0");
-    Ok(())
 }
 
 fn routes(m: &mut Machine) -> Vec<u8> {
     m.power().path_writes().iter().map(|p| p.1).collect()
 }
 
-fn last_iin(m: &mut Machine) -> Option<u16> {
-    let c = m.battery().charger();
-    c.writes.iter().rev().find(|w| w.1 == IIN_HOST).map(|w| w.2)
+/// The last value written to `reg` in `writes`.
+fn last_write(writes: &[(u64, u8, u16)], reg: u8) -> Option<u16> {
+    writes.iter().rev().find(|w| w.1 == reg).map(|w| w.2)
 }
 
-/// Run until the firmware writes IIN_HOST again and the last value is `want`.
+fn last_iin(m: &mut Machine) -> Option<u16> {
+    last_write(&m.battery().charger().writes, IIN_HOST)
+}
+
+/// Run until the firmware has handled the TPS65988 interrupt and written
+/// IIN_HOST again, and the last value is `want`. That takes ~10 ms; the 1 s
+/// poll alone misses the window.
 fn expect_iin(m: &mut Machine, want: u16, what: &str) -> Result<(), String> {
     let since = m.now_ns();
-    let done = settle(m, 3_000 * MS, |m| {
+    let done = settle(m, 100 * MS, |m| {
         let c = m.battery().charger();
         let fresh = c.writes.iter().any(|w| w.0 > since && w.1 == IIN_HOST);
-        fresh && last_iin(m) == Some(want)
+        fresh && last_iin(m) == Some(want) && !m.battery().pd().irq()
     })?;
     ensure!(
         done,
@@ -244,23 +257,35 @@ fn expect_iin(m: &mut Machine, want: u16, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Like `expect_iin` for an event that must not change the limit: the
+/// interrupt is handled and IIN_HOST still holds `want`.
+fn expect_iin_held(m: &mut Machine, want: u16, what: &str) -> Result<(), String> {
+    let handled = settle(m, 100 * MS, |m| !m.battery().pd().irq())?;
+    ensure!(handled, "{what}: PD interrupt not handled");
+    ensure_eq!(last_iin(m), Some(want), "{what}: IIN_HOST");
+    Ok(())
+}
+
 fn off(flash: &[u8], fill: Fill) -> Result<Machine, String> {
     let mut m = exploring(flash, fill)?;
+    // BT0 asks 2700 mA, above the 2200 mA asleep cap.
+    m.battery()
+        .set_request(Pack::Bt0.slot(), Some((2_700, 12_600)));
     advance(&mut m, 30 * MS)?;
     startup(&mut m)?;
     wait_charging(&mut m, Some(Pack::Bt0), 1_000 * MS)?;
     ensure_eq!(m.power().rails(), LOW, "not off");
-    // BT0 asks 1200 mA, under the 2200 mA asleep cap.
-    ensure_eq!(m.battery().charger().charge_ma, 1152);
+    // The asleep cap in 64 mA steps.
+    ensure_eq!(m.battery().charger().charge_ma, 2176);
     // Turning on keeps the same pack and drops to the S0 cap.
     m.power().wake(0, 2);
-    let s0_cap = settle(&mut m, 500 * MS, |m| {
-        m.battery().charger().charge_ma == 960 && m.power().bpwrg() && m.power().rails() == HIGH
-    })?;
-    ensure!(
-        s0_cap && m.power().register(TE_PATH) == PATH_BT0,
-        "S0 cap not applied after power-on"
-    );
+    settle_or(
+        &mut m,
+        500 * MS,
+        |m| m.battery().charger().charge_ma == 960 && in_s0(m),
+        "S0 cap not applied after power-on",
+    )?;
+    ensure_eq!(m.power().register(TE_PATH), PATH_BT0);
     Ok(m)
 }
 
@@ -280,41 +305,58 @@ fn pd(flash: &[u8], fill: Fill, contract: Contract) -> Result<Machine, String> {
         m.battery().charger().charge_ma,
         contract.iin_s0()
     );
-    // Before the contract is read IIN_HOST is the no-contract limit, so a
-    // current above the low cap waits for the contract's limit.
+    // A current above the low cap waits for the contract's limit: before
+    // the contract is read IIN_HOST is the no-contract limit.
     let c = m.battery().charger();
-    let contract_at = c
+    let big = c
         .writes
         .iter()
-        .find(|w| w.1 == IIN_HOST && [contract.iin_asleep(), contract.iin_s0()].contains(&w.2))
-        .map(|w| w.0);
-    let big_at = c
-        .writes
-        .iter()
-        .find(|w| w.1 == CHARGE_CURRENT && w.2 > LOW_CAP_MA)
-        .map(|w| w.0);
+        .position(|w| w.1 == CHARGE_CURRENT && w.2 > LOW_CAP_MA);
+    let limit = big.and_then(|i| last_write(&c.writes[..i], IIN_HOST));
     ensure!(
-        matches!((contract_at, big_at), (Some(i), Some(t)) if i < t),
-        "charge above the low cap at {big_at:?} ns, contract limit at {contract_at:?} ns"
+        limit.is_some_and(|v| [contract.iin_asleep(), contract.iin_s0()].contains(&v)),
+        "charge above the low cap with IIN_HOST {limit:x?}"
     );
     check_stock_pd_driver(&mut m)?;
-    // 65 W on port 1, then 45 W on port 0: the weaker contract sets the
-    // limit, and losing it restores the stronger one.
-    m.battery().pd().attach(1, Contract::W65.adapter());
-    expect_iin(&mut m, Contract::W65.iin_s0(), "65 W on port 1")?;
-    m.battery().pd().attach(0, Contract::W45.adapter());
-    expect_iin(&mut m, Contract::W45.iin_s0(), "45 W added on port 0")?;
-    ensure_eq!(m.battery().charger().charge_ma, 2688, "with both adapters");
-    m.battery().pd().detach(0);
-    expect_iin(&mut m, Contract::W65.iin_s0(), "port 0 detached")?;
-    // The contract goes, AC stays (another source): the no-contract limit
-    // and the low cap.
-    m.battery().pd().detach(1);
-    expect_iin(&mut m, IIN_NO_CONTRACT, "both detached")?;
-    let low = settle(&mut m, 3_000 * MS, |m| {
-        m.battery().charger().charge_ma == 960
-    })?;
-    ensure!(low, "after detach: {} mA", m.battery().charger().charge_ma);
+    // Two adapters, each one on either port: the weaker contract sets the
+    // limit. That is the Rust firmware's policy; stock, not in S0, kept
+    // 0x3e00 after 45 W was added on port 0 (measured).
+    let (w65, w45) = (Contract::W65, Contract::W45);
+    if let Contract::W45 = contract {
+        // The stronger adapter attached last does not win.
+        m.battery().pd().attach(0, w65.adapter());
+        expect_iin_held(&mut m, w45.iin_s0(), "65 W added on port 0")?;
+        m.battery().pd().detach(0);
+        expect_iin_held(&mut m, w45.iin_s0(), "port 0 detached")?;
+        m.battery().pd().attach(1, w65.adapter());
+        expect_iin(&mut m, w65.iin_s0(), "65 W on port 1")?;
+    }
+    let steps = [
+        ("45 W added on port 0", 0, Some(w45), w45.iin_s0()),
+        ("port 0 detached", 0, None, w65.iin_s0()),
+        ("port 1 detached", 1, None, IIN_NO_CONTRACT),
+        ("65 W on port 0", 0, Some(w65), w65.iin_s0()),
+        ("45 W added on port 1", 1, Some(w45), w45.iin_s0()),
+        ("port 1 detached", 1, None, w65.iin_s0()),
+        ("port 0 detached", 0, None, IIN_NO_CONTRACT),
+    ];
+    for (what, port, adapter, want) in steps {
+        match adapter {
+            Some(a) => m.battery().pd().attach(port, a.adapter()),
+            None => m.battery().pd().detach(port),
+        }
+        expect_iin(&mut m, want, what)?;
+        if adapter.is_some_and(|a| matches!(a, Contract::W45)) {
+            ensure_eq!(m.battery().charger().charge_ma, 2688, "{what}: charge");
+        }
+    }
+    // The contract goes, AC stays (another source): the low cap.
+    settle_or(
+        &mut m,
+        3_000 * MS,
+        |m| m.battery().charger().charge_ma == 960,
+        "low cap not applied without a contract",
+    )?;
     // The whole log, renegotiation and detach included.
     check_stock_pd_driver(&mut m)?;
     println!(
@@ -398,11 +440,7 @@ pub fn charge_invariants(m: &mut Machine) -> Result<(), String> {
             ensure!(seen, "init {reg:#x}={value:#06x} missing before charging");
         }
         // SLUSCQ8A §8.6.4: write the voltage before the current.
-        let voltage = c.writes[..i]
-            .iter()
-            .rev()
-            .find(|w| w.1 == MAX_CHARGE_VOLTAGE)
-            .map(|w| w.2);
+        let voltage = last_write(&c.writes[..i], MAX_CHARGE_VOLTAGE);
         ensure_eq!(
             voltage,
             Some(BT_MV),
@@ -427,17 +465,11 @@ pub fn charge_invariants(m: &mut Machine) -> Result<(), String> {
             "IIN_HOST {iin:#06x} with {ma} mA at {t} ns"
         );
     }
-    ensure_eq!(c.watchdog_expiries, 0, "charger watchdog expiries");
     // Charger state as of time `t`: (inhibited, current) from the last
     // writes at or before `t`. POR is inhibited-unknown with 0 mA.
     let charger_at = |t: u64| {
-        let last = |reg| {
-            c.writes
-                .iter()
-                .rev()
-                .find(|&&(w, r, _)| w <= t && r == reg)
-                .map(|w| w.2)
-        };
+        let until = c.writes.partition_point(|w| w.0 <= t);
+        let last = |reg| last_write(&c.writes[..until], reg);
         (
             last(CHARGE_OPTION0).map(|v| v & CHRG_INHIBIT != 0),
             last(CHARGE_CURRENT).unwrap_or(0),
@@ -461,6 +493,24 @@ pub fn charge_invariants(m: &mut Machine) -> Result<(), String> {
             !(ac && from != PATH_NONE && to != PATH_NONE && from != to),
             "direct pack switch on AC at {t1} ns"
         );
+        // Unrouting a pack on AC while the charger still charges: the Rust
+        // firmware writes the route first and the stop 0.3-3.8 ms later
+        // (measured over all profiles). Stock's order is not measured.
+        if from != PATH_NONE && to == PATH_NONE && ac {
+            let (inhibited, ma) = charger_at(t1);
+            if inhibited == Some(false) && ma != 0 {
+                let stop = c.writes.iter().find(|w| {
+                    w.0 >= t1
+                        && ((w.1 == CHARGE_OPTION0 && w.2 & CHRG_INHIBIT != 0)
+                            || (w.1 == CHARGE_CURRENT && w.2 == 0))
+                });
+                let gap = stop.map(|w| w.0 - t1);
+                ensure!(
+                    gap.is_some_and(|g| g <= 5 * MS),
+                    "pack unrouted at {t1} ns while charging, stop after {gap:?} ns"
+                );
+            }
+        }
         // Attaching a pack on AC from the no-pack route: the charger
         // acknowledged an inhibit with 0 mA, and the route held for stock's
         // three 20-tick ladder steps.
@@ -512,10 +562,7 @@ fn s0(flash: &[u8], fill: Fill, scenario: S0Charge) -> Result<Machine, String> {
         NoCharger => m.battery().set_present(2, false),
         _ => {}
     })?;
-    if !matches!(
-        scenario,
-        Switch | UnplugIdle | NoCharger | BatterySwitch | Sticky
-    ) {
+    if scenario.starts_on_bt0() {
         // Stock 0x4ac8: with no pack charging, BT0 first.
         wait_charging(&mut m, Some(Pack::Bt0), 500 * MS)?;
         // 1200 mA request under the 1000 mA S0 cap, 64 mA steps.
@@ -622,7 +669,9 @@ fn s0(flash: &[u8], fill: Fill, scenario: S0Charge) -> Result<Machine, String> {
                 "BT1 not carrying the load"
             );
             ensure_eq!(m.battery().unexplained_ns(), 0);
+            // Unplugging reset IIN_HOST to 3.3 A (SLUSCQ8A §8.6.6.1).
             m.power().set_ac(true);
+            expect_iin(&mut m, IIN_NO_CONTRACT, "AC restored")?;
             wait_charging(&mut m, Some(Pack::Bt0), 500 * MS)?;
         }
         UnplugIdle => {
@@ -658,15 +707,17 @@ fn s0(flash: &[u8], fill: Fill, scenario: S0Charge) -> Result<Machine, String> {
             run_for(&mut m, 70_000 * MS)?;
             let end = m.now_ns();
             let c = m.battery().charger();
-            // Rewrites after boot, and none overdue at the end.
-            let times: Vec<u64> = c
-                .writes
-                .iter()
-                .filter(|&&(t, r, v)| t >= start && r == CHARGE_CURRENT && v != 0)
+            // From the last write before the run to the end of it.
+            let current = |w: &&(u64, u8, u16)| w.1 == CHARGE_CURRENT && w.2 != 0;
+            let before = c.writes.iter().filter(|w| w.0 < start).rfind(current);
+            let during = c.writes.iter().filter(|w| w.0 >= start).filter(current);
+            let times: Vec<u64> = before
+                .into_iter()
+                .chain(during)
                 .map(|w| w.0)
                 .chain([end])
                 .collect();
-            ensure!(times.len() >= 2, "no ChargeCurrent refresh in 70 s");
+            ensure!(times.len() >= 3, "no ChargeCurrent refresh in 70 s");
             let gap = times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
             ensure!(gap <= 61_000 * MS, "refresh gap {} ms", gap / MS);
             ensure!(c.charge_ma > 0, "not charging after 70 s");

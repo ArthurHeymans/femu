@@ -102,6 +102,22 @@ fn settle(
     Ok(done(m))
 }
 
+/// `settle`, failing with `what` when `done` never holds.
+fn settle_or(
+    m: &mut Machine,
+    within_ns: u64,
+    done: impl FnMut(&mut Machine) -> bool,
+    what: &str,
+) -> Result<(), String> {
+    ensure!(settle(m, within_ns, done)?, "{what}");
+    Ok(())
+}
+
+/// The host is in S0: all rails up and the board's power good.
+fn in_s0(m: &mut Machine) -> bool {
+    m.power().bpwrg() && m.power().rails() == HIGH
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [profile, path] = args.as_slice() else {

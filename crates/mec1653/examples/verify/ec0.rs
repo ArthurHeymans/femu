@@ -18,9 +18,7 @@ const QR_EC: u8 = 0x84;
 fn wait_status(m: &mut Machine, bit: u8, high: bool) -> Result<(), String> {
     let end = m.now_ns() + 5 * MS;
     while (m.inb(COMMAND)? & bit != 0) != high {
-        if m.now_ns() >= end {
-            return Err(format!("EC0 status timeout bit {bit:#x}"));
-        }
+        ensure!(m.now_ns() < end, "EC0 status timeout bit {bit:#x}");
         let next = m.now_ns() + 1024;
         advance(m, next)?;
     }
@@ -29,9 +27,8 @@ fn wait_status(m: &mut Machine, bit: u8, high: bool) -> Result<(), String> {
 
 /// A reply left from an earlier transaction would answer this one.
 fn no_stale_output(m: &mut Machine) -> Result<(), String> {
-    if m.inb(COMMAND)? & OBF != 0 {
-        return Err(format!("EC0 output pending: {:#x}", m.inb(DATA)?));
-    }
+    let pending = m.inb(COMMAND)? & OBF != 0;
+    ensure!(!pending, "EC0 output pending: {:#x}", m.inb(DATA)?);
     Ok(())
 }
 
@@ -74,9 +71,16 @@ pub fn identity(m: &mut Machine) -> Result<(), String> {
 pub fn startup(m: &mut Machine) -> Result<(), String> {
     if !m.ec_ready() {
         m.dump_state();
-        return Err("EC0 BAR closed".into());
     }
+    ensure!(m.ec_ready(), "EC0 BAR closed");
     wait_status(m, OBF, true)?;
     ensure_eq!(m.inb(DATA)?, 0x55);
     identity(m)
+}
+
+/// AC and lid as the host sees them: EC RAM 0x46 bit 4 (AC) and bit 2
+/// (lid open).
+pub fn ac_lid(m: &mut Machine) -> Result<(bool, bool), String> {
+    let flags = ec_read(m, 0x46)?;
+    Ok((flags & 0x10 != 0, flags & 0x04 != 0))
 }

@@ -35,9 +35,7 @@ fn strict_stop(flash: &[u8]) -> Result<(), String> {
     ensure_eq!(format!("{:x}", Sha256::digest(flash)), STOCK);
     let mut m = Machine::new(flash.to_owned())?;
     let error = loop {
-        if m.now_ns() >= 80 * MS {
-            return Err("stock observation deadline".into());
-        }
+        ensure!(m.now_ns() < 80 * MS, "stock observation deadline");
         if let Err(e) = m.step_once() {
             break e;
         }
@@ -97,23 +95,19 @@ fn pd_writes(m: &mut Machine) -> Vec<PdWrite> {
 /// itself), and SMB05 released between transfers.
 pub fn check_stock_pd_driver(m: &mut Machine) -> Result<(), String> {
     let writes = pd_writes(m);
-    if !writes.starts_with(&stock_pd_init()) {
-        return Err(format!("PD init {writes:02x?}"));
-    }
-    if let Some(cmd) = m
-        .battery()
-        .pd()
+    ensure!(
+        writes.starts_with(&stock_pd_init()),
+        "PD init {writes:02x?}"
+    );
+    let pd = m.battery().pd();
+    let cmd = pd
         .log()
         .iter()
-        .find(|e| matches!(e, PdEvent::Command { .. }))
-    {
-        return Err(format!("4CC command sent: {cmd:x?}"));
-    }
+        .find(|e| matches!(e, PdEvent::Command { .. }));
+    ensure!(cmd.is_none(), "4CC command sent: {cmd:x?}");
     for pin in [0o141, 0o142] {
         let control = m.pin_control(pin);
-        if control != SMB05_IDLE {
-            return Err(format!("SMB05 pin {pin:o} left at {control:#x}"));
-        }
+        ensure_eq!(control, SMB05_IDLE, "SMB05 pin {pin:o}");
     }
     Ok(())
 }
@@ -128,9 +122,7 @@ pub fn pd(flash: &[u8]) -> Result<(), String> {
         let mut m = exploring(flash, Fill::Ones)?;
         advance(&mut m, 1_000 * MS)?;
         let writes = pd_writes(&mut m);
-        if writes != stock_pd_init() {
-            return Err(format!("stock PD init: {writes:02x?}"));
-        }
+        ensure_eq!(writes, stock_pd_init(), "stock PD init");
         let attach = m.now_ns();
         m.battery().pd().attach(1, Adapter::watts(watts));
         advance(&mut m, attach + 500 * MS)?;
@@ -140,9 +132,7 @@ pub fn pd(flash: &[u8]) -> Result<(), String> {
             .writes
             .iter()
             .find(|&&(t, reg, _)| t > attach && reg == IIN_HOST);
-        if first.map(|w| w.2) != Some(iin) {
-            return Err(format!("{watts} W: IIN_HOST {first:x?}, want {iin:#06x}"));
-        }
+        ensure_eq!(first.map(|w| w.2), Some(iin), "{watts} W: IIN_HOST");
         println!("Stock PD {watts} W: IIN_HOST {iin:#06x} after attach, no 4CC commands");
     }
     Ok(())
