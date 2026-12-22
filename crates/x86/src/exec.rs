@@ -19,6 +19,13 @@ use crate::isa::{Extension, FeatureSet};
 use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
 
+const IA32_PMC0: u32 = 0xc1;
+const IA32_FIXED_CTR0: u32 = 0x309;
+const AMD_PERF_CTR0: u32 = 0xc001_0201;
+/// RDPMC selectors with bit 30 set are Intel's fixed-function counters.
+const RDPMC_FIXED: u32 = 1 << 30;
+const RDPMC_FIXED_END: u32 = RDPMC_FIXED + 4;
+
 /// How many iterations of a repeated string instruction run per step. The
 /// instruction is restarted for the rest, as it is after an interrupt.
 const REP_BATCH: u32 = 4096;
@@ -2495,17 +2502,17 @@ impl Cpu {
                 if self.cr4 & CR4_PCE == 0 {
                     self.require_cpl0()?;
                 }
-                let selector = self.gpr[gpr::CX] as u32;
-                let value = if self.vendor == CpuVendor::Intel {
-                    let msr = if selector & (1 << 30) != 0 {
-                        0x309 + (selector & 0x1f)
-                    } else {
-                        0xc1 + (selector & 0x1f)
-                    };
-                    env.rdmsr(msr).unwrap_or(0)
-                } else {
-                    0
+                // The counters are MSRs too, so the log shows the ones the
+                // machine does not model.
+                let msr = match (self.vendor, self.gpr[gpr::CX] as u32) {
+                    (CpuVendor::Intel, n @ 0..8) => IA32_PMC0 + n,
+                    (CpuVendor::Intel, n @ RDPMC_FIXED..RDPMC_FIXED_END) => {
+                        IA32_FIXED_CTR0 + (n - RDPMC_FIXED)
+                    }
+                    (CpuVendor::Amd, n @ 0..6) => AMD_PERF_CTR0 + 2 * n,
+                    _ => return Err(Fault::GeneralProtection(0).into()),
                 };
+                let value = env.rdmsr(msr).ok_or(Fault::GeneralProtection(0))?;
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
             }
