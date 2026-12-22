@@ -592,26 +592,6 @@ fn resolve_ioapic_vector<S: SmnNode>(
 /// device table with it to find the interrupt remapping table.
 pub const FCH_IOAPIC_DEV_ID: u16 = 0x00a0;
 
-/// PCI function view borrowing one [`DfNode`] function (`0..8`) as a [`Device`].
-pub struct DfFuncView<'a, D: DfNode> {
-    df: &'a mut D,
-    func: u8,
-}
-
-impl<D: DfNode> Device for DfFuncView<'_, D> {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.df.read_func(self.func, offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.df.write_func(self.func, offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        self.df.func_name(self.func, offset)
-    }
-}
-
 enum MmioHit {
     Psp(usize, u64),
     SecondaryFch(usize, u64),
@@ -683,10 +663,6 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
             secondary_fch: Latch::default(),
         });
         index
-    }
-
-    pub fn add_root_bridge(&mut self, seg_bus: PciSegBus, slot: RootBridgeSlot<S>) {
-        self.rbs.insert(seg_bus, slot);
     }
 
     /// Registers a root bridge bound to its DF destination `fabric_id` so live
@@ -780,61 +756,6 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     pub fn mmio_hit(&mut self, addr: u64) -> Option<Hit<'_>> {
         let (label, offset, dev) = self.mmio_device(addr)?;
         Some(Hit::new(dev, offset, label))
-    }
-
-    /// Handles a PCI config read/write for DF nodes (`00:18..1F.0..7`),
-    /// root-bridge Host Bridges (`<seg,bus>:00.0`), or IOMMUs (`<seg,bus>:00.2`).
-    /// Returns `Some((label, value))` if the fabric decoded the address.
-    pub fn pci_access(
-        &mut self,
-        addr: EcamAddr,
-        width: Width,
-        write: Option<u64>,
-    ) -> Option<(&'static str, u64)> {
-        // Data Fabric nodes on segment 0, bus 0, devices 0x18..0x18 + nodes.len().
-        if addr.segment == 0
-            && addr.bus == 0
-            && addr.dev >= 0x18
-            && usize::from(addr.dev - 0x18) < self.nodes.len()
-        {
-            let node = &mut self.nodes[usize::from(addr.dev - 0x18)];
-            let df_func = node.df_funcs.get_mut(usize::from(addr.func))?;
-            let val = match write {
-                Some(v) => {
-                    df_func.write(u64::from(addr.reg), width, v);
-                    v
-                }
-                None => df_func.read(u64::from(addr.reg), width),
-            };
-            return Some(("df", val));
-        }
-
-        let key = self.resolve_rb_key(addr.segment, addr.bus)?;
-        let slot = self.rbs.get_mut(&key)?;
-        match (addr.dev, addr.func) {
-            (0, 0) => {
-                let val = match write {
-                    Some(v) => {
-                        slot.host_bridge.write(u64::from(addr.reg), width, v);
-                        v
-                    }
-                    None => slot.host_bridge.read(u64::from(addr.reg), width),
-                };
-                Some(("host_bridge", val))
-            }
-            (0, 2) => {
-                let iommu = slot.iommu.as_mut()?;
-                let val = match write {
-                    Some(v) => {
-                        iommu.pci.write(u64::from(addr.reg), width, v);
-                        v
-                    }
-                    None => iommu.pci.read(u64::from(addr.reg), width),
-                };
-                Some(("iommu_pci", val))
-            }
-            _ => None,
-        }
     }
 
     fn find_mmio(&self, addr: u64) -> Option<MmioHit> {

@@ -330,8 +330,6 @@ use femu_pci::{CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
 
 /// KCS status register bits (IPMI 2.0 §9.2).
 const KCS_OBF: u8 = 1 << 0;
-const KCS_IBF: u8 = 1 << 1;
-const KCS_CD: u8 = 1 << 3;
 const KCS_STATE_IDLE: u8 = 0 << 6;
 const KCS_STATE_READ: u8 = 1 << 6;
 const KCS_STATE_WRITE: u8 = 2 << 6;
@@ -783,7 +781,6 @@ impl Device for Ast2600Kcs {
                 _ => {}
             }
         }
-        let _ = (KCS_IBF, KCS_CD);
     }
 
     fn name(&self, offset: u64) -> Option<String> {

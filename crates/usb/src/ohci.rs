@@ -278,12 +278,11 @@ impl OhciController {
             }
         }
 
-        let mut retired_any = false;
         if self.control & (1 << 4) != 0 && self.ctrl_head_ed != 0 {
-            retired_any |= self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
+            self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
         }
         if self.control & (1 << 5) != 0 && self.bulk_head_ed != 0 {
-            retired_any |= self.process_ed_list(ram, u64::from(self.bulk_head_ed));
+            self.process_ed_list(ram, u64::from(self.bulk_head_ed));
         }
         if new_frame && self.control & (1 << 2) != 0 && self.hcca != 0 {
             let slot = u64::from(self.fm_number & 31);
@@ -292,13 +291,12 @@ impl OhciController {
                     .read_u32(ram, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
                 && head != 0
             {
-                retired_any |= self.process_ed_list(ram, u64::from(head));
+                self.process_ed_list(ram, u64::from(head));
             }
         }
 
         // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9),
         // including any TDs that retired while WDH was previously latched.
-        let _ = retired_any;
         if self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0 {
             self.dma.write_u32(
                 ram,
@@ -312,8 +310,7 @@ impl OhciController {
         }
     }
 
-    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) -> bool {
-        let mut retired_any = false;
+    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) {
         for _ in 0..32 {
             if ed_addr == 0 {
                 break;
@@ -353,7 +350,6 @@ impl OhciController {
                     self.dma
                         .write_u32(ram, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
                     self.done_head = td_addr as u32;
-                    retired_any = true;
 
                     head_p = (next_td & !0xf) | (head_p & 2) | u32::from(halt);
                     self.dma
@@ -365,7 +361,6 @@ impl OhciController {
             }
             ed_addr = u64::from(next_ed & !0xf);
         }
-        retired_any
     }
 
     /// Computes OHCI 1.0a §4.3.1.3.1 two-page buffer segments for `(cbp, be)`.
