@@ -1627,6 +1627,13 @@ impl Sp3 {
 }
 
 impl Chipset for Sp3 {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        self.spi.flash().revision()
+    }
     fn is_ecam_vendor_id(&self, addr: u64) -> bool {
         self.mmconf_enabled
             && decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
@@ -1636,7 +1643,7 @@ impl Chipset for Sp3 {
     fn memory(&mut self, address: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0..DEFAULT_TOM)
         if address < DEFAULT_TOM {
-            return Some(Hit::new(&mut self.ram, address, "ram").quiet());
+            return Some(Hit::new(&mut self.ram, address, "ram").ram());
         }
         // ECAM / MMCONF (segment-aware)
         if self.mmconf_enabled

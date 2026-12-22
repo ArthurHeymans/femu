@@ -62,6 +62,8 @@ impl NorFlashConfig {
 /// Internal mutable state of a shared SPI NOR flash chip.
 struct NorFlashInner {
     data: Vec<u8>,
+    /// Counts the times `data` changed.
+    revision: u64,
     config: NorFlashConfig,
     status: u8,
     four_byte_mode: bool,
@@ -91,6 +93,7 @@ impl NorFlash {
         Self {
             inner: Rc::new(RefCell::new(NorFlashInner {
                 data,
+                revision: 0,
                 config,
                 status: 0,
                 four_byte_mode: false,
@@ -174,7 +177,13 @@ impl NorFlash {
             "load_slice {offset:#x}..{end:#x} exceeds flash size {:#x}",
             inner.data.len()
         );
+        inner.revision += 1;
         inner.data[offset..end].copy_from_slice(bytes);
+    }
+
+    /// Differs from an earlier value if the contents changed since.
+    pub fn revision(&self) -> u64 {
+        self.inner.borrow().revision
     }
 
     /// Direct host-side snapshot read (does not increment guest read counter).
@@ -236,6 +245,7 @@ impl NorFlash {
         if len == 0 {
             return;
         }
+        inner.revision += 1;
         let strict = inner.config.strict_program_without_erase;
         let mut new_violations = Vec::new();
         for (i, &b) in bytes.iter().enumerate() {
@@ -263,6 +273,7 @@ impl NorFlash {
         }
         let base = ((addr as usize) & !(block_size - 1)) % len;
         let end = (base + block_size).min(len);
+        inner.revision += 1;
         inner.data[base..end].fill(0xff);
     }
 
@@ -270,6 +281,7 @@ impl NorFlash {
     pub fn erase_chip(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.erases += 1;
+        inner.revision += 1;
         inner.data.fill(0xff);
     }
 

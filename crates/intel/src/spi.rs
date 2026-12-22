@@ -79,6 +79,11 @@ impl SpiFlash {
         &self.nor
     }
 
+    /// Differs from an earlier value if the contents changed since.
+    pub fn revision(&self) -> u64 {
+        self.nor.revision()
+    }
+
     /// Returns a copy of the entire flash image.
     pub fn snapshot(&self) -> Vec<u8> {
         self.nor.snapshot(0, self.nor.len())

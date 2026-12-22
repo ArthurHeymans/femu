@@ -2,7 +2,23 @@ use std::rc::Rc;
 
 use crate::{Device, Width};
 
+/// The bytes of an access that is wholly inside the memory.
+fn inside(offset: u64, width: Width, len: usize) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(width.bytes() as usize)?;
+    (end <= len).then_some(start..end)
+}
+
 fn load(bytes: &[u8], offset: u64, width: Width) -> u64 {
+    if let Some(range) = inside(offset, width, bytes.len()) {
+        let bytes = &bytes[range];
+        return match width {
+            Width::B1 => bytes[0].into(),
+            Width::B2 => u16::from_le_bytes(bytes.try_into().unwrap()).into(),
+            Width::B4 => u32::from_le_bytes(bytes.try_into().unwrap()).into(),
+            Width::B8 => u64::from_le_bytes(bytes.try_into().unwrap()),
+        };
+    }
     let mut value = 0;
     for i in 0..width.bytes() {
         let byte = offset
@@ -52,6 +68,16 @@ impl Device for Ram {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if let Some(range) = inside(offset, width, self.0.len()) {
+            let bytes = &mut self.0[range];
+            match width {
+                Width::B1 => bytes[0] = value as u8,
+                Width::B2 => bytes.copy_from_slice(&(value as u16).to_le_bytes()),
+                Width::B4 => bytes.copy_from_slice(&(value as u32).to_le_bytes()),
+                Width::B8 => bytes.copy_from_slice(&value.to_le_bytes()),
+            }
+            return;
+        }
         for i in 0..width.bytes() {
             let at = offset.checked_add(i).and_then(|a| usize::try_from(a).ok());
             if let Some(byte) = at.and_then(|at| self.0.get_mut(at)) {

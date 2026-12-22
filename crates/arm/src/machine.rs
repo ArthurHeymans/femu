@@ -3,7 +3,7 @@
 use std::fmt::Arguments;
 use std::io;
 
-use femu_bus::{Clock, Hit, Width};
+use femu_bus::{Clock, Hit, HitKind, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
 
 use crate::{Cpu, Env, MemAccess, Soc, Trap};
@@ -140,7 +140,7 @@ impl<S: Soc> MachineEnv<'_, S> {
         write: bool,
         value: u32,
     ) {
-        if hit.quiet {
+        if hit.kind != HitKind::Register {
             return;
         }
         if let Some(audit) = &mut trace.audit {
@@ -220,7 +220,8 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             fetch: false,
         };
         if let Some(hit) = self.soc.memory(addr, access) {
-            let is_timer = !hit.quiet && matches!(hit.label.as_ref(), "timers" | "vic");
+            let is_timer =
+                hit.kind == HitKind::Register && matches!(hit.label.as_ref(), "timers" | "vic");
             let val = hit.device.read(hit.offset, width) as u32;
             Self::log_hit(self.trace, self.trace_error, &hit, addr, width, false, val);
             if is_timer && self.fast_forward {
@@ -260,7 +261,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             fetch: false,
         };
         if let Some(hit) = self.soc.memory(addr, access) {
-            if !hit.quiet {
+            if hit.kind == HitKind::Register {
                 *self.idle_timer_reads = 0;
             }
             hit.device.write(hit.offset, width, u64::from(value));

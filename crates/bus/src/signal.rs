@@ -70,10 +70,20 @@ pub struct Hit<'a> {
     pub offset: u64,
     /// What the access log calls the device.
     pub label: std::borrow::Cow<'static, str>,
-    /// Plain memory and plumbing, which the access log leaves out.
-    pub quiet: bool,
+    pub kind: HitKind,
+}
+
+/// What an access reached, apart from which device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitKind {
+    /// A register, which the access log shows.
+    Register,
+    /// Plumbing, which the access log leaves out.
+    Quiet,
     /// Read-only memory: a write goes nowhere.
-    pub rom: bool,
+    Rom,
+    /// Read-write memory, as is all of the 4 KiB page around the address.
+    Ram,
 }
 
 impl<'a> Hit<'a> {
@@ -86,18 +96,24 @@ impl<'a> Hit<'a> {
             device,
             offset,
             label: label.into(),
-            quiet: false,
-            rom: false,
+            kind: HitKind::Register,
         }
     }
 
     pub fn quiet(mut self) -> Self {
-        self.quiet = true;
+        self.kind = HitKind::Quiet;
+        self
+    }
+
+    /// The device is a [`Ram`](crate::Ram) and backs the whole 4 KiB page
+    /// around the address, for the same kind of access.
+    pub fn ram(mut self) -> Self {
+        self.kind = HitKind::Ram;
         self
     }
 
     pub fn rom(mut self) -> Self {
-        self.rom = true;
-        self.quiet()
+        self.kind = HitKind::Rom;
+        self
     }
 }

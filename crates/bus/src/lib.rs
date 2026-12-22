@@ -104,7 +104,7 @@ pub use map::{AddressMap, Overlap, Unmapped};
 pub use mem::{Ram, Rom};
 pub use peripheral::{DeviceViolation, DmaContext, IoPeripheral, MmioPeripheral};
 pub use reg::{Reg, Register, Word};
-pub use signal::{Clock, Hit, Line};
+pub use signal::{Clock, Hit, HitKind, Line};
 
 mod width;
 pub use width::Width;

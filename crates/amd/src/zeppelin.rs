@@ -1955,6 +1955,13 @@ fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
 }
 
 impl Chipset for Zeppelin {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        self.flash.revision()
+    }
     fn is_ecam_vendor_id(&self, addr: u64) -> bool {
         self.ecam_offset(addr).is_some_and(|off| off & 0xfff == 0)
     }
@@ -1962,7 +1969,7 @@ impl Chipset for Zeppelin {
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
         if addr < self.ram.len() as u64 {
-            return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
+            return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
         // ECAM / MMCONF
         if let Some(rel) = self.ecam_offset(addr) {
