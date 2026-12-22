@@ -14,7 +14,12 @@ use femu_amd::smn::AmdSoc;
 use femu_aspeed::host::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_bus::Clock;
 use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
+use femu_pc::Trace;
 use femu_pci::Bdf;
+
+use crate::cli::Options;
+use crate::phoenix;
+use crate::setup::SpdEntry;
 
 // Both S4056 processors wire M.2 to 128..131, but the root complex
 // assignments differ. The S8040 routes M.2 to IOS 3.
@@ -227,4 +232,38 @@ pub fn msi_s4056(
         Box::new(AstVga::ast2600()),
     );
     Ok(soc)
+}
+
+type Board = fn(
+    Vec<u8>,
+    Clock,
+    &dyn Fn() -> Box<dyn Write>,
+    Sp5BoardOptions,
+) -> Result<Phoenix, Box<dyn Error>>;
+
+/// Runs [`tyan_s8040`] or [`msi_s4056`] with `soc` in every socket.
+pub fn run(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+    spds: &[SpdEntry],
+    soc: AmdSoc,
+    board: Board,
+) -> Result<(), Box<dyn Error>> {
+    phoenix::run(options, flash, trace, spds, soc, |flash, clock, cores| {
+        board(
+            flash,
+            clock,
+            &|| options.console.writer(),
+            Sp5BoardOptions {
+                soc,
+                sockets: options.sockets,
+                cores,
+                slot: options.boot_slot,
+                spi_lock: options.spi_lock,
+                spi_protected_ranges: options.spi_protect.clone(),
+                mmconf_base: options.mmconf_base,
+            },
+        )
+    })
 }

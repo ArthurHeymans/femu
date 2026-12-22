@@ -1,0 +1,78 @@
+//! AST2500 BMC of the Gigabyte MJ11, running its flash on its own.
+
+use std::error::Error;
+
+use femu_aspeed::Ast2500;
+use femu_bus::Clock;
+use femu_pc::Trace;
+
+use crate::cli::Options;
+use crate::runner;
+
+/// Cables MAC2 and fits the `--bmc-eeprom` parts.
+pub fn attach_devices(soc: &mut Ast2500, options: &Options) -> Result<(), Box<dyn Error>> {
+    crate::attach_bmc_net(soc, options);
+    for (bus, addr, path) in &options.bmc.eeproms {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        soc.i2c.attach_eeprom(*bus, *addr, data);
+    }
+    Ok(())
+}
+
+pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
+    let clock = Clock::new();
+    let mut soc = Ast2500::mj11(
+        flash,
+        None,
+        clock.clone(),
+        options.console.writer(),
+        None,
+        None,
+    );
+    attach_devices(&mut soc, options)?;
+    if let Some((n, fraction)) = options.bmc.flash_cut {
+        soc.fmc.plan_power_cut(n, fraction);
+    }
+    let fmc = soc.fmc.clone();
+    let mut machine = femu_arm::Machine::new(soc, clock, trace);
+    if let Some(path) = &options.bmc.load {
+        femu_aspeed::snapshot::load(&mut machine, path)?;
+    }
+    let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
+        if m.soc.uart5.rx_empty()
+            && let Some(byte) = options.console.next_input()
+        {
+            m.soc.uart5.receive(&[byte]);
+        }
+        fmc.cut_happened()
+    })?;
+    let cut = fmc.cut_happened();
+    if cut {
+        fmc.power_off();
+    }
+    if let Some(path) = &options.bmc.save
+        && !cut
+    {
+        femu_aspeed::snapshot::save(&machine, path)?;
+        eprintln!("[bmc] saved snapshot to {}", path.display());
+    }
+    // The end of the run is the power going away.
+    fmc.power_off();
+    if let Some(path) = &options.save_flash {
+        std::fs::write(path, fmc.image()).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let violations = fmc.take_violations();
+    for v in &violations {
+        eprintln!("[bmc] flash violation: {v}");
+    }
+    if !violations.is_empty() {
+        options.report.finish(&machine.trace)?;
+        return Err("flash violations".into());
+    }
+    if cut {
+        options.report.finish(&machine.trace)?;
+        eprintln!("[bmc] power cut during the planned flash write");
+        return Ok(());
+    }
+    outcome.check(options, &machine.trace)
+}

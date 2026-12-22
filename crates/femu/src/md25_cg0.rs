@@ -1,14 +1,22 @@
 //! GIGABYTE MD25-CG0 (1P AMD Venice SP7, 2 IODs, AST2700 BMC over eSPI0) board definition.
 
+use std::error::Error;
 use std::io::Write;
+use std::path::Path;
 
 use femu_amd::fabric::SocketCount;
 use femu_amd::psp_boot::{
     IshFormat, PspBootOptions, PspBootSlot, load_psp_boot_image_with_options,
 };
-use femu_amd::venice::{Venice, VeniceConfig};
+use femu_amd::venice::{Venice, VeniceConfig, venice_cpu_with_sockets};
 use femu_bus::Clock;
 use femu_net::LinkMode;
+use femu_pc::Trace;
+
+use crate::cli::Options;
+use crate::runner;
+use crate::setup::{self, PxePayload, SpdEntry};
+use crate::summary::{print_cxl, print_nvme, print_violations};
 
 /// Board-level options for GIGABYTE MD25-CG0.
 pub struct Md25Cg0Options {
@@ -17,7 +25,7 @@ pub struct Md25Cg0Options {
     pub slot: Option<PspBootSlot>,
     pub spi_locked: bool,
     pub nic_link: LinkMode,
-    pub pxe_payload: Option<(String, Vec<u8>)>,
+    pub pxe_payload: Option<PxePayload>,
     pub cxl: bool,
 }
 
@@ -72,4 +80,150 @@ pub fn chipset(
     };
 
     Ok(Venice::new(flash, boot, clock, console, cfg))
+}
+
+pub fn run(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+    spds: &[SpdEntry],
+) -> Result<(), Box<dyn Error>> {
+    let pxe_payload = setup::read_pxe(options, "boot.efi")?;
+    let usb_disk = setup::read_usb_disk(options)?;
+    let mailbox_log_path = options.mailbox_log.clone();
+    runner::rebooting(
+        options,
+        flash,
+        trace,
+        |current_flash, clock| {
+            let mut chipset = chipset(
+                current_flash,
+                clock.clone(),
+                options.console.writer(),
+                &Md25Cg0Options {
+                    sockets: options.sockets,
+                    cores: options.cores,
+                    slot: options.boot_slot,
+                    spi_locked: options.spi_lock,
+                    nic_link: options.nic_link,
+                    pxe_payload: pxe_payload.clone(),
+                    cxl: options.cxl,
+                },
+            )?;
+            if let Some(kind) = options.tpm {
+                chipset.attach_tpm(setup::amd_tpm(kind, clock));
+            }
+            setup::attach_spds(&mut chipset.smbus, spds);
+            setup::attach_usb_devices(
+                &chipset.xhci.bus,
+                usb_disk.as_deref(),
+                !options.keys.is_empty(),
+            )?;
+            Ok((
+                chipset,
+                venice_cpu_with_sockets(options.sockets, options.cores),
+            ))
+        },
+        |machine| {
+            let cs = &mut machine.system.chipset;
+            let spi = cs.spi.stats();
+            let mbox = cs.mailbox_log();
+            let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
+            let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
+            let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
+            let (mm_en, mm_base, mm_len) = cs.mmconf();
+            eprintln!(
+                "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
+                cs.boot.boot_slot,
+                spi.commands,
+                spi.reads,
+                spi.programs,
+                spi.erases_4k,
+                spi.erases_64k,
+                spi.illegal_accesses,
+                cs.spi.is_write_protected(),
+            );
+            print_violations("venice spi100 violation", cs.spi.take_violations());
+            if let Some(ref mut nic) = cs.nic {
+                eprintln!(
+                    "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
+                    nic.tx_frames(),
+                    nic.rx_frames(),
+                    nic.resets(),
+                );
+                print_violations("venice nic violation", nic.take_violations());
+            }
+            if let Some(ref nvme) = cs.nvme {
+                print_nvme(
+                    "venice ",
+                    nvme.reads,
+                    nvme.writes,
+                    nvme.dma_violations().len(),
+                    None,
+                );
+            }
+            if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
+                && (offers | acks | tftp_s | tftp_c) != 0
+            {
+                eprintln!(
+                    "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+                );
+            }
+            if let Some(cxl) = cs.cxl_state() {
+                print_cxl("venice ", cxl);
+            }
+            if let Some(ref path) = mailbox_log_path
+                && let Err(e) = write_mailbox_log(path, cs)
+            {
+                eprintln!("venice mailbox log error: {e}");
+            }
+            print_violations("venice gpio violation", cs.fch_gpio.take_violations());
+            print_violations("venice xhci violation", cs.xhci.take_violations());
+        },
+    )
+}
+
+fn write_mailbox_log(path: &Path, cs: &Venice) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for line in cs.boot_log() {
+        let _ = writeln!(out, "[boot] {line}");
+    }
+    let mbox = cs.mailbox_log();
+    for e in &mbox {
+        let _ = writeln!(
+            out,
+            "[mbox] iod{} {:<6} op={:#05x} ({}) in=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] => resp={:#x} out0={:#x}",
+            e.iod,
+            e.target,
+            e.opcode,
+            e.name,
+            e.args_in[0],
+            e.args_in[1],
+            e.args_in[2],
+            e.args_in[3],
+            e.args_in[4],
+            e.args_in[5],
+            e.response,
+            e.args_out[0],
+        );
+    }
+    if let Some(cxl) = cs.cxl_state() {
+        for line in cxl.borrow().log() {
+            let _ = writeln!(out, "[cxl] {line}");
+        }
+    }
+    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats() {
+        let _ = writeln!(
+            out,
+            "[pxe] dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
+        );
+    }
+    std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!(
+        "venice mailbox log: wrote {} entries to {}",
+        mbox.len(),
+        path.display()
+    );
+    Ok(())
 }

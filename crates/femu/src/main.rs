@@ -1,6 +1,7 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 #![forbid(unsafe_code)]
 
+mod ast2500;
 mod b450;
 mod cli;
 mod drives;
@@ -10,10 +11,14 @@ mod k11;
 mod linux;
 mod md25_cg0;
 mod mj11;
+mod phoenix;
 mod report;
 mod runner;
 mod s8030;
+mod setup;
 mod sp5;
+mod summary;
+mod t480_ec;
 mod thinkpad;
 mod x220;
 mod x60;
@@ -26,19 +31,18 @@ use std::ops::DerefMut;
 use std::path::Path;
 use std::process::ExitCode;
 
-use cli::{Board, CliAction, NicSpec, Options, TpmKind, USAGE};
-use femu_amd::fabric::CoreCount;
+use cli::{Board, CliAction, NicSpec, Options, USAGE};
+use femu_amd::psp_boot::Sp3Gen;
 use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
-use femu_net::{
-    IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
-};
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, WireBackend};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
 use femu_smbus::Eeprom;
+use setup::SpdEntry;
 
 /// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
 ///
@@ -61,17 +65,6 @@ fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
         .attach_wire(bmc_wire(options.bmc.net.unwrap_or_default()));
 }
 
-fn read_pxe_file(path: &Path, default_name: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| default_name.to_owned());
-    Ok((name, data))
-}
-
-type SpdEntry = (u8, Vec<u8>);
-
 fn read_spds(entries: &[(u8, std::path::PathBuf)]) -> Result<Vec<SpdEntry>, Box<dyn Error>> {
     let mut spds = Vec::with_capacity(entries.len());
     for (address, file) in entries {
@@ -82,34 +75,6 @@ fn read_spds(entries: &[(u8, std::path::PathBuf)]) -> Result<Vec<SpdEntry>, Box<
         spds.push((*address, contents));
     }
     Ok(spds)
-}
-
-fn attach_usb_devices(
-    bus: &femu_usb::SharedBus,
-    usb_disk: Option<&[u8]>,
-    attach_kbd: bool,
-) -> Result<(), Box<dyn Error>> {
-    let mut b = bus.borrow_mut();
-    if let Some(data) = usb_disk {
-        b.attach(
-            &femu_usb::PortPath(vec![1]),
-            Box::new(femu_usb::MassStorage::new(
-                femu_usb::UsbSpeed::High,
-                data.to_vec(),
-            )),
-        )
-        .map_err(|e| format!("usb-disk attach: {e}"))?;
-    }
-    if attach_kbd {
-        b.attach(
-            &femu_usb::PortPath(vec![2]),
-            Box::new(femu_usb::HidKeyboard::new(
-                femu_usb::KeyboardProfile::default(),
-            )),
-        )
-        .map_err(|e| format!("usb-kbd attach: {e}"))?;
-    }
-    Ok(())
 }
 
 fn run_machine<C>(
@@ -188,12 +153,8 @@ where
         .and_then(|ep| ep.as_any().downcast_ref::<femu_usb::EhciController>())
         .map(|ehci| ehci.bus.clone());
     if let Some(ref bus) = usb_bus {
-        let usb_disk = options
-            .usb_disk
-            .as_deref()
-            .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
-            .transpose()?;
-        attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
+        let usb_disk = setup::read_usb_disk(options)?;
+        setup::attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
     }
     let mut machine = Machine::new(chipset, cpu, clock, trace);
     if let Some(path) = &options.kernel {
@@ -360,18 +321,13 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
                 None => None,
             };
-            let pxe_payload = options
-                .pxe
-                .as_deref()
-                .map(|p| read_pxe_file(p, "boot.efi"))
-                .transpose()?;
             let mut chipset = x220::chipset(
                 flash,
                 clock.clone(),
                 options.console.writer(),
                 x220::X220Options {
                     disk,
-                    pxe: pxe_payload,
+                    pxe: setup::read_pxe(options, "boot.efi")?,
                     nic_link: options.nic_link,
                 },
             );
@@ -387,697 +343,19 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 options,
             )
         }
-        Board::K11 | Board::Fw16 | Board::S8040 | Board::S4056Genoa | Board::S4056Turin => {
-            let soc_kind = match options.board {
-                Board::K11 | Board::Fw16 => AmdSoc::Phoenix,
-                Board::S8040 => AmdSoc::Siena,
-                Board::S4056Genoa => AmdSoc::Genoa,
-                Board::S4056Turin => AmdSoc::Turin,
-                _ => unreachable!(),
-            };
-            let phoenix_cores = CoreCount::new(options.cores).expect("validated by cli");
-            let pxe_payload = options
-                .pxe
-                .as_deref()
-                .map(|p| read_pxe_file(p, "bootx64.efi"))
-                .transpose()?;
-            let usb_disk = options
-                .usb_disk
-                .as_deref()
-                .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
-                .transpose()?;
-            runner::rebooting(
-                options,
-                flash,
-                trace,
-                |current_flash, clock| {
-                    let console_writer = || options.console.writer();
-                    let mut chipset = match options.board {
-                        Board::K11 => k11::chipset(
-                            current_flash,
-                            clock.clone(),
-                            options.console.writer(),
-                            phoenix_cores,
-                        )?,
-                        Board::Fw16 => fw16::chipset(
-                            current_flash,
-                            clock.clone(),
-                            options.console.writer(),
-                            phoenix_cores,
-                            &options.ec_script,
-                            options.bay,
-                            options.phoenix_map,
-                        )?,
-                        Board::S8040 => sp5::tyan_s8040(
-                            current_flash,
-                            clock.clone(),
-                            &console_writer,
-                            sp5::Sp5BoardOptions {
-                                soc: AmdSoc::Siena,
-                                sockets: femu_amd::fabric::SocketCount::One,
-                                cores: phoenix_cores,
-                                slot: options.boot_slot,
-                                spi_lock: options.spi_lock,
-                                spi_protected_ranges: options.spi_protect.clone(),
-                                mmconf_base: options.mmconf_base,
-                            },
-                        )?,
-                        Board::S4056Genoa | Board::S4056Turin => sp5::msi_s4056(
-                            current_flash,
-                            clock.clone(),
-                            &console_writer,
-                            sp5::Sp5BoardOptions {
-                                soc: soc_kind,
-                                sockets: options.sockets,
-                                cores: phoenix_cores,
-                                slot: options.boot_slot,
-                                spi_lock: options.spi_lock,
-                                spi_protected_ranges: options.spi_protect.clone(),
-                                mmconf_base: options.mmconf_base,
-                            },
-                        )?,
-                        _ => unreachable!(),
-                    };
-                    if options.nic.is_some() || pxe_payload.is_some() {
-                        let wire: Box<dyn WireBackend> = match &pxe_payload {
-                            Some((name, data)) => {
-                                Box::new(PxeWire::new(PxeConfig::new(name.clone(), data.clone())))
-                            }
-                            None => Box::new(LoopbackWire::new()),
-                        };
-                        let mac = [0x00, 0x16, 0x3E, 0x52, 0x54, 0x01];
-                        let nic_spec = options.nic.unwrap_or(NicSpec::IntelGbE {
-                            family: MacFamily::Discrete82574L,
-                            device_id: None,
-                        });
-                        let endpoint: Box<dyn femu_pci::PciEndpoint> = match nic_spec {
-                            NicSpec::IntelGbE { family, device_id } => {
-                                let mut cfg = IntelGbEConfig::new(family)
-                                    .with_mac(mac)
-                                    .with_link(options.nic_link)
-                                    .with_interrupt_line(11);
-                                if let Some(id) = device_id {
-                                    cfg = cfg.with_device_id(id);
-                                }
-                                Box::new(IntelGbE::new(cfg, wire))
-                            }
-                            NicSpec::I40e => Box::new(femu_i40e::I40e::new(0x1572, mac, wire)),
-                        };
-                        chipset.attach_nic(endpoint);
-                    }
-                    if options.cxl {
-                        chipset.attach_cxl(4 * 1024 * 1024 * 1024);
-                    }
-                    if let Some(kind) = options.tpm {
-                        let dev = match kind {
-                            TpmKind::Crb => femu_amd::fch::AmdTpm::crb(clock.clone()),
-                            TpmKind::Tis => femu_amd::fch::AmdTpm::tis(clock.clone()),
-                        };
-                        chipset.attach_tpm(dev);
-                    }
-                    for (addr, data) in &spds {
-                        chipset.smbus.bus.attach(*addr, Eeprom::new(data.clone()));
-                    }
-                    attach_usb_devices(
-                        &chipset.xhci.bus,
-                        usb_disk.as_deref(),
-                        !options.keys.is_empty(),
-                    )?;
-                    Ok((
-                        chipset,
-                        femu_amd::phoenix::cpu_model_for_sockets(
-                            soc_kind,
-                            options.sockets,
-                            phoenix_cores,
-                        ),
-                    ))
-                },
-                |machine| {
-                    let cs = &mut machine.system.chipset;
-                    let spi_stats = cs.spi.stats();
-                    if spi_stats.commands != 0 || cs.spi.is_write_protected() {
-                        print_spi100("", &cs.spi, true);
-                    }
-                    print_violations("spi100 violation", cs.spi.take_violations());
-                    let nic_bdf = cs.nic_bridge();
-                    if let Some(nic) = &mut cs.nic {
-                        print_violations("nic violation", nic.take_violations(nic_bdf));
-                    }
-                    for (slot, nvme) in cs.drives() {
-                        print_nvme(
-                            "",
-                            nvme.reads,
-                            nvme.writes,
-                            nvme.dma_violations().len(),
-                            Some(slot),
-                        );
-                    }
-                    print_violations("gpio violation", cs.gpio.take_violations());
-                    print_violations("xhci violation", cs.xhci.take_violations());
-                    if let Some(cxl) = cs.cxl_state() {
-                        print_cxl("", cxl);
-                    }
-                },
-            )
-        }
-        Board::T480Ec => {
-            let mut ec = femu_mec1653::Machine::with_trace(flash, trace)?;
-            let mut button = options.ec_button_ms.map(|ms| u64::from(ms) * 1_000_000);
-            let outcome = runner::execute(&mut ec, options, options.max_instructions, |ec| {
-                if button.is_some_and(|at| ec.now_ns() >= at) {
-                    ec.power().wake(0, 2);
-                    button = None;
-                }
-                false
-            })?;
-            outcome.check(options, femu_core::Runnable::trace(&ec))
-        }
-        Board::Ast2500 => {
-            let clock = Clock::new();
-            let mut soc = femu_aspeed::Ast2500::mj11(
-                flash,
-                None,
-                clock.clone(),
-                options.console.writer(),
-                None,
-                None,
-            );
-            attach_bmc_net(&mut soc, options);
-            for (bus, addr, path) in &options.bmc.eeproms {
-                let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                soc.i2c.attach_eeprom(*bus, *addr, data);
-            }
-            if let Some((n, fraction)) = options.bmc.flash_cut {
-                soc.fmc.plan_power_cut(n, fraction);
-            }
-            let fmc = soc.fmc.clone();
-            let mut machine = femu_arm::Machine::new(soc, clock, trace);
-            if let Some(path) = &options.bmc.load {
-                femu_aspeed::snapshot::load(&mut machine, path)?;
-            }
-            let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-                if m.soc.uart5.rx_empty()
-                    && let Some(byte) = options.console.next_input()
-                {
-                    m.soc.uart5.receive(&[byte]);
-                }
-                fmc.cut_happened()
-            })?;
-            let cut = fmc.cut_happened();
-            if cut {
-                fmc.power_off();
-            }
-            if let Some(path) = &options.bmc.save
-                && !cut
-            {
-                femu_aspeed::snapshot::save(&machine, path)?;
-                eprintln!("[bmc] saved snapshot to {}", path.display());
-            }
-            // The end of the run is the power going away.
-            fmc.power_off();
-            if let Some(path) = &options.save_flash {
-                std::fs::write(path, fmc.image())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-            let violations = fmc.take_violations();
-            for v in &violations {
-                eprintln!("[bmc] flash violation: {v}");
-            }
-            if !violations.is_empty() {
-                options.report.finish(&machine.trace)?;
-                return Err("flash violations".into());
-            }
-            if cut {
-                options.report.finish(&machine.trace)?;
-                eprintln!("[bmc] power cut during the planned flash write");
-                return Ok(());
-            }
-            outcome.check(options, &machine.trace)
-        }
-        Board::Mj11 => {
-            let pxe_payload = options
-                .pxe
-                .as_deref()
-                .map(|p| read_pxe_file(p, "bootx64.efi"))
-                .transpose()?;
-            let mj11_cores = CoreCount::new(options.cores).expect("validated by cli");
-            let mj11_cpu = || {
-                if options.sockets == femu_amd::fabric::SocketCount::Two {
-                    femu_amd::zeppelin::naples_with_sockets(options.sockets, mj11_cores)
-                } else {
-                    femu_amd::zeppelin::epyc_3151_with_cores(mj11_cores)
-                }
-            };
-            let mj11_opts = mj11::Mj11Options {
-                cores: mj11_cores,
-                sockets: options.sockets,
-                slot: options.boot_slot,
-                spi_locked: options.spi_lock,
-                spi_protected_ranges: options.spi_protect.clone(),
-                nic: match options.nic {
-                    Some(NicSpec::IntelGbE { family, device_id }) => Some((family, device_id)),
-                    _ => None,
-                },
-                nic_link: options.nic_link,
-                pxe_payload,
-            };
-            if let Some(bmc_path) = &options.bmc.flash {
-                let bmc_flash =
-                    std::fs::read(bmc_path).map_err(|e| format!("{}: {e}", bmc_path.display()))?;
-                let clock = Clock::new();
-                let mut host_chipset =
-                    mj11::chipset(flash, clock.clone(), options.console.writer(), &mj11_opts)?;
-                let shared_host_flash = host_chipset.flash.clone();
-                let bmc_out: Box<dyn std::io::Write> = match &options.bmc.console {
-                    Some(p) => {
-                        Box::new(File::create(p).map_err(|e| format!("{}: {e}", p.display()))?)
-                    }
-                    None => Box::new(io::stderr()),
-                };
-                let bmc_ready_flag = options
-                    .bmc
-                    .wait_serial
-                    .as_ref()
-                    .map(|_| std::rc::Rc::new(std::cell::Cell::new(false)));
-                let bmc_writer: Box<dyn std::io::Write> =
-                    match (&options.bmc.wait_serial, &bmc_ready_flag) {
-                        (Some(needle), Some(flag)) if !needle.is_empty() => {
-                            let ready = flag.clone();
-                            runner::on_serial(bmc_out, [((), needle.clone())], move |()| {
-                                ready.set(true);
-                            })
-                        }
-                        _ => bmc_out,
-                    };
-                let mut bmc_soc = femu_aspeed::Ast2500::mj11(
-                    bmc_flash,
-                    Some(shared_host_flash),
-                    clock.clone(),
-                    bmc_writer,
-                    None,
-                    None,
-                );
-                attach_bmc_net(&mut bmc_soc, options);
-                for (bus, addr, path) in &options.bmc.eeproms {
-                    let data =
-                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    bmc_soc.i2c.attach_eeprom(*bus, *addr, data);
-                }
-                let kcs = femu_core::KcsChannel::new(bmc_soc.lpc_irq_line());
-                bmc_soc.lpc.attach_kcs3(kcs.bmc_side());
-                host_chipset.attach_live_kcs(kcs.host_side());
-                if options.bmc.headstart > 0 || bmc_ready_flag.is_some() {
-                    host_chipset.gpio.set_line(149, false);
-                }
-                let reset_base = host_chipset.boot.reset_cs_base;
-                let mut host_machine = Machine::new(host_chipset, mj11_cpu(), clock.clone(), trace);
-                host_machine.set_reset_cs_base(reset_base);
-                let mut bmc_machine = femu_arm::Machine::new(bmc_soc, clock, Trace::discard());
-                if let Some(path) = &options.bmc.load {
-                    femu_aspeed::snapshot::load(&mut bmc_machine, path)?;
-                    eprintln!(
-                        "[dual] loaded BMC snapshot {} (at {} BMC instrs)",
-                        path.display(),
-                        bmc_machine.instructions,
-                    );
-                }
-                let mut dual = dual::DualMachine::new(
-                    host_machine,
-                    bmc_machine,
-                    options.bmc.headstart,
-                    bmc_ready_flag,
-                );
-                let outcome = runner::execute(&mut dual, options, options.max_instructions, |d| {
-                    d.host.system.chipset.reset_pending()
-                })?;
-                if let Some(path) = &options.bmc.save {
-                    femu_aspeed::snapshot::save(&dual.bmc, path)?;
-                    eprintln!("[dual] saved BMC snapshot to {}", path.display());
-                }
-                return outcome.check(options, &dual.host.system.trace);
-            }
-            runner::rebooting(
-                options,
-                flash,
-                trace,
-                |current_flash, clock| {
-                    let chipset = mj11::chipset(
-                        current_flash,
-                        clock.clone(),
-                        options.console.writer(),
-                        &mj11_opts,
-                    )?;
-                    Ok((chipset, mj11_cpu()))
-                },
-                |machine| {
-                    let cs = &mut machine.system.chipset;
-                    print_spi100("", &cs.spi, false);
-                    print_violations("spi100 violation", cs.spi.take_violations());
-                    if let Some(nic) = &mut cs.nic1 {
-                        eprintln!(
-                            "nic1: {} tx, {} rx, {} resets",
-                            nic.tx_frames(),
-                            nic.rx_frames(),
-                            nic.resets(),
-                        );
-                        print_violations("nic1 violation", nic.take_violations());
-                    }
-                    if let Some(nvme) = &cs.nvme {
-                        print_nvme(
-                            "",
-                            nvme.reads,
-                            nvme.writes,
-                            nvme.dma_violations().len(),
-                            None,
-                        );
-                    }
-                    print_violations("gpio violation", cs.gpio.take_violations());
-                },
-            )
-        }
-        Board::S8030Rome | Board::S8030Milan => {
-            let s8030_cores = CoreCount::new(options.cores).expect("validated by cli");
-            let generation = match options.board {
-                Board::S8030Rome => femu_amd::psp_boot::Sp3Gen::Rome,
-                Board::S8030Milan => femu_amd::psp_boot::Sp3Gen::Milan,
-                _ => unreachable!(),
-            };
-            let pxe_payload = options
-                .pxe
-                .as_deref()
-                .map(|p| read_pxe_file(p, "bootx64.efi"))
-                .transpose()?;
-            let s8030_opts = s8030::S8030Options {
-                generation,
-                sockets: options.sockets,
-                cores: s8030_cores,
-                spi_locked: options.spi_lock,
-                spi_protected_ranges: options.spi_protect.clone(),
-                nic: match options.nic {
-                    Some(NicSpec::IntelGbE { family, device_id }) => Some((family, device_id)),
-                    _ => None,
-                },
-                nic_link: options.nic_link,
-                pxe_payload,
-            };
-            runner::rebooting(
-                options,
-                flash,
-                trace,
-                |current_flash, clock| {
-                    let chipset = s8030::chipset(
-                        current_flash,
-                        clock.clone(),
-                        options.console.writer(),
-                        &s8030_opts,
-                    )?;
-                    Ok((
-                        chipset,
-                        match generation {
-                            femu_amd::psp_boot::Sp3Gen::Rome => {
-                                femu_amd::sp3::epyc_7502p_with_sockets(options.sockets, s8030_cores)
-                            }
-                            femu_amd::psp_boot::Sp3Gen::Milan => {
-                                femu_amd::sp3::epyc_7543p_with_sockets(options.sockets, s8030_cores)
-                            }
-                        },
-                    ))
-                },
-                |machine| {
-                    let cs = &mut machine.system.chipset;
-                    print_spi100("", &cs.spi, true);
-                    print_violations("spi100 violation", cs.spi.take_violations());
-                    if let Some(nic) = &mut cs.nic {
-                        eprintln!(
-                            "nic: {} tx, {} rx, {} resets",
-                            nic.tx_frames(),
-                            nic.rx_frames(),
-                            nic.resets(),
-                        );
-                        print_violations("nic violation", nic.take_violations());
-                    }
-                    if let Some(nvme) = &cs.nvme {
-                        print_nvme(
-                            "",
-                            nvme.reads,
-                            nvme.writes,
-                            nvme.dma_violations().len(),
-                            None,
-                        );
-                    }
-                    print_violations("gpio violation", cs.gpio.take_violations());
-                },
-            )
-        }
-        Board::Md25Cg0 => {
-            let pxe_payload = options
-                .pxe
-                .as_deref()
-                .map(|p| read_pxe_file(p, "boot.efi"))
-                .transpose()?;
-            let usb_disk = options
-                .usb_disk
-                .as_deref()
-                .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
-                .transpose()?;
-            let mailbox_log_path = options.mailbox_log.clone();
-            runner::rebooting(
-                options,
-                flash,
-                trace,
-                |current_flash, clock| {
-                    let mut chipset = md25_cg0::chipset(
-                        current_flash,
-                        clock.clone(),
-                        options.console.writer(),
-                        &md25_cg0::Md25Cg0Options {
-                            sockets: options.sockets,
-                            cores: options.cores,
-                            slot: options.boot_slot,
-                            spi_locked: options.spi_lock,
-                            nic_link: options.nic_link,
-                            pxe_payload: pxe_payload.clone(),
-                            cxl: options.cxl,
-                        },
-                    )?;
-                    if let Some(kind) = options.tpm {
-                        let dev = match kind {
-                            TpmKind::Crb => femu_amd::fch::AmdTpm::crb(clock),
-                            TpmKind::Tis => femu_amd::fch::AmdTpm::tis(clock),
-                        };
-                        chipset.attach_tpm(dev);
-                    }
-                    for (addr, data) in &spds {
-                        chipset.smbus.bus.attach(*addr, Eeprom::new(data.clone()));
-                    }
-                    attach_usb_devices(
-                        &chipset.xhci.bus,
-                        usb_disk.as_deref(),
-                        !options.keys.is_empty(),
-                    )?;
-                    Ok((
-                        chipset,
-                        femu_amd::venice::venice_cpu_with_sockets(options.sockets, options.cores),
-                    ))
-                },
-                |machine| {
-                    let cs = &mut machine.system.chipset;
-                    let spi = cs.spi.stats();
-                    let mbox = cs.mailbox_log();
-                    let smu_n = mbox.iter().filter(|e| e.target == "SMU").count();
-                    let mpio_n = mbox.iter().filter(|e| e.target == "MPIO").count();
-                    let psp_n = mbox.iter().filter(|e| e.target.starts_with("PSP")).count();
-                    let (mm_en, mm_base, mm_len) = cs.mmconf();
-                    eprintln!(
-                        "venice: slot={:?} mmconf=({mm_en},{mm_base:#x}+{mm_len:#x}) spi(cmds={},rd={},wr={},e4k={},e64k={},illegal={},locked={}) mbox(smu={smu_n},mpio={mpio_n},psp={psp_n})",
-                        cs.boot.boot_slot,
-                        spi.commands,
-                        spi.reads,
-                        spi.programs,
-                        spi.erases_4k,
-                        spi.erases_64k,
-                        spi.illegal_accesses,
-                        cs.spi.is_write_protected(),
-                    );
-                    print_violations("venice spi100 violation", cs.spi.take_violations());
-                    if let Some(ref mut nic) = cs.nic {
-                        eprintln!(
-                            "venice nic(82574L): tx_frames={} rx_frames={} resets={}",
-                            nic.tx_frames(),
-                            nic.rx_frames(),
-                            nic.resets(),
-                        );
-                        print_violations("venice nic violation", nic.take_violations());
-                    }
-                    if let Some(ref nvme) = cs.nvme {
-                        print_nvme(
-                            "venice ",
-                            nvme.reads,
-                            nvme.writes,
-                            nvme.dma_violations().len(),
-                            None,
-                        );
-                    }
-                    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats()
-                        && (offers | acks | tftp_s | tftp_c) != 0
-                    {
-                        eprintln!(
-                            "venice pxe: dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
-                        );
-                    }
-                    if let Some(cxl) = cs.cxl_state() {
-                        print_cxl("venice ", cxl);
-                    }
-                    if let Some(ref path) = mailbox_log_path
-                        && let Err(e) = write_venice_mailbox_log(path, cs)
-                    {
-                        eprintln!("venice mailbox log error: {e}");
-                    }
-                    print_violations("venice gpio violation", cs.fch_gpio.take_violations());
-                    print_violations("venice xhci violation", cs.xhci.take_violations());
-                },
-            )
-        }
-        Board::B450(cpu) => {
-            let b450_cores = CoreCount::new(options.cores).expect("validated by cli");
-            let b450_opts = b450::B450Options {
-                cpu,
-                cores: b450_cores,
-                spi_locked: options.spi_lock,
-                spi_protected_ranges: options.spi_protect.clone(),
-            };
-            runner::rebooting(
-                options,
-                flash,
-                trace,
-                |current_flash, clock| {
-                    let chipset = b450::chipset(
-                        current_flash,
-                        clock.clone(),
-                        options.console.writer(),
-                        &b450_opts,
-                    )?;
-                    Ok((chipset, femu_amd::am4::am4_cpu(cpu, b450_cores)))
-                },
-                |machine| {
-                    let cs = &mut machine.system.chipset;
-                    print_spi100("b450 ", &cs.spi, false);
-                    if let Some(pt) = &cs.promontory {
-                        eprintln!(
-                            "b450 promontory: fw_loaded={} uploaded_dwords={}",
-                            pt.xhci.fw_loaded(),
-                            pt.xhci.uploaded_dwords(),
-                        );
-                    }
-                    if let Some(ref nvme) = cs.nvme {
-                        print_nvme(
-                            "b450 ",
-                            nvme.reads,
-                            nvme.writes,
-                            nvme.dma_violations().len(),
-                            None,
-                        );
-                    }
-                    print_violations("b450 gpio violation", cs.gpio.take_violations());
-                },
-            )
-        }
+        Board::K11 => k11::run(options, flash, trace, &spds),
+        Board::Fw16 => fw16::run(options, flash, trace, &spds),
+        Board::S8040 => sp5::run(options, flash, trace, &spds, AmdSoc::Siena, sp5::tyan_s8040),
+        Board::S4056Genoa => sp5::run(options, flash, trace, &spds, AmdSoc::Genoa, sp5::msi_s4056),
+        Board::S4056Turin => sp5::run(options, flash, trace, &spds, AmdSoc::Turin, sp5::msi_s4056),
+        Board::T480Ec => t480_ec::run(options, flash, trace),
+        Board::Ast2500 => ast2500::run(options, flash, trace),
+        Board::Mj11 => mj11::run(options, flash, trace),
+        Board::S8030Rome => s8030::run(options, flash, trace, Sp3Gen::Rome),
+        Board::S8030Milan => s8030::run(options, flash, trace, Sp3Gen::Milan),
+        Board::Md25Cg0 => md25_cg0::run(options, flash, trace, &spds),
+        Board::B450(cpu) => b450::run(options, flash, trace, cpu),
     }
-}
-
-fn print_violations<V: std::fmt::Display>(label: &str, violations: impl IntoIterator<Item = V>) {
-    for v in violations {
-        eprintln!("{label}: {v}");
-    }
-}
-
-fn print_spi100(prefix: &str, spi: &femu_spi::AmdSpi100Controller, show_rom_page: bool) {
-    let stats = spi.stats();
-    let page = if show_rom_page {
-        format!("rom_page={}, ", spi.rom_page())
-    } else {
-        String::new()
-    };
-    eprintln!(
-        "{prefix}spi100: {} cmds ({} reads, {} progs, {} 4k-erases, {} 64k-erases, {} illegal, {page}locked={})",
-        stats.commands,
-        stats.reads,
-        stats.programs,
-        stats.erases_4k,
-        stats.erases_64k,
-        stats.illegal_accesses,
-        spi.is_write_protected(),
-    );
-}
-
-fn print_nvme(prefix: &str, reads: u64, writes: u64, dma_violations: usize, slot: Option<&str>) {
-    match slot {
-        Some(slot) => eprintln!(
-            "{prefix}nvme: {reads} reads, {writes} writes ({dma_violations} dma violations) slot={slot}"
-        ),
-        None => eprintln!(
-            "{prefix}nvme: {reads} reads, {writes} writes ({dma_violations} dma violations)"
-        ),
-    }
-}
-
-fn print_cxl(prefix: &str, cxl: &std::rc::Rc<std::cell::RefCell<femu_pci::cxl::CxlType3State>>) {
-    let cxl = cxl.borrow();
-    eprintln!(
-        "{prefix}cxl(T3): dvsec_ctrl={:#06x} hdm0(base={:#x},size={:#x},committed={}) hdm1(base={:#x},size={:#x},committed={})",
-        cxl.dvsec_ctrl,
-        cxl.decoders[0].base,
-        cxl.decoders[0].size,
-        cxl.decoders[0].committed(),
-        cxl.decoders[1].base,
-        cxl.decoders[1].size,
-        cxl.decoders[1].committed(),
-    );
-}
-
-fn write_venice_mailbox_log(path: &Path, cs: &femu_amd::venice::Venice) -> Result<(), String> {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for line in cs.boot_log() {
-        let _ = writeln!(out, "[boot] {line}");
-    }
-    let mbox = cs.mailbox_log();
-    for e in &mbox {
-        let _ = writeln!(
-            out,
-            "[mbox] iod{} {:<6} op={:#05x} ({}) in=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}] => resp={:#x} out0={:#x}",
-            e.iod,
-            e.target,
-            e.opcode,
-            e.name,
-            e.args_in[0],
-            e.args_in[1],
-            e.args_in[2],
-            e.args_in[3],
-            e.args_in[4],
-            e.args_in[5],
-            e.response,
-            e.args_out[0],
-        );
-    }
-    if let Some(cxl) = cs.cxl_state() {
-        for line in cxl.borrow().log() {
-            let _ = writeln!(out, "[cxl] {line}");
-        }
-    }
-    if let Some((offers, acks, tftp_s, tftp_c)) = cs.pxe_stats() {
-        let _ = writeln!(
-            out,
-            "[pxe] dhcp_offers={offers} dhcp_acks={acks} tftp_started={tftp_s} tftp_completed={tftp_c}"
-        );
-    }
-    std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
-    eprintln!(
-        "venice mailbox log: wrote {} entries to {}",
-        mbox.len(),
-        path.display()
-    );
-    Ok(())
 }
 
 fn main() -> ExitCode {
