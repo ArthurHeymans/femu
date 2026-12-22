@@ -26,6 +26,21 @@ pub(crate) const TRB_CMD_COMPLETION: u32 = 33;
 pub(crate) const TRB_PORT_STATUS_CHANGE: u32 = 34;
 
 register_bitfields![u32,
+    pub(crate) UsbCmd [
+        RS OFFSET(0) NUMBITS(1) [],
+        HCRST OFFSET(1) NUMBITS(1) [],
+        INTE OFFSET(2) NUMBITS(1) [],
+    ],
+    pub(crate) UsbSts [
+        HCH OFFSET(0) NUMBITS(1) [],
+        HSE OFFSET(2) NUMBITS(1) [],
+        EINT OFFSET(3) NUMBITS(1) [],
+        PCD OFFSET(4) NUMBITS(1) [],
+    ],
+    pub(crate) Iman [
+        IP OFFSET(0) NUMBITS(1) [],
+        IE OFFSET(1) NUMBITS(1) [],
+    ],
     pub(crate) TrbControl [
         CYCLE OFFSET(0) NUMBITS(1) [],
         TC OFFSET(1) NUMBITS(1) [],

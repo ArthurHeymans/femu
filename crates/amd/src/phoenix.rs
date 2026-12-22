@@ -4052,19 +4052,18 @@ impl Chipset for Phoenix {
         }
         if self.xhci.msi_pending()
             && let Some(bus) = self.internal_bus_a()
-            && self.xhci.pci.header.command.get() & CMD_BUS_MASTER != 0
-            && let Some((addr, data)) = self.xhci.pci.msi_message()
-            && addr >> 20 == 0xfee
             && let Some(iommu) = self.iommus.get(&0)
         {
             let soc = self.host_bridge.smn.borrow().soc();
-            let devfn = u16::from(Self::internal_xhci_fn(soc));
-            let rte = crate::iommu::msi_rte(addr, data);
-            if let Some(vector) = iommu.resolve_ioapic_vector_for(
+            let dev_id = (u16::from(bus) << 8) | u16::from(Self::internal_xhci_fn(soc));
+            if let Some(vector) = crate::iommu::resolve_pci_msi(
+                &self.xhci.pci,
                 &mut self.ram,
-                (u16::from(bus) << 8) | devfn,
-                rte,
+                dev_id,
                 apic_id,
+                |ram, dev_id, rte, apic_id| {
+                    iommu.resolve_ioapic_vector_for(ram, dev_id, rte, apic_id)
+                },
             ) {
                 self.xhci.msi_delivered();
                 return Some(vector);
@@ -4076,28 +4075,28 @@ impl Chipset for Phoenix {
                 continue;
             };
             let ex = &mut self.extra_xhci[idx];
-            if !ex.xhci.msi_pending() || ex.xhci.pci.header.command.get() & CMD_BUS_MASTER == 0 {
+            if !ex.xhci.msi_pending() {
                 continue;
             }
-            let Some((addr, data)) = ex.xhci.pci.msi_message() else {
-                continue;
-            };
-            if addr >> 20 != 0xfee {
-                continue;
-            }
-            let rte = crate::iommu::msi_rte(addr, data);
             let dev_id = (u16::from(bus) << 8) | 4;
-            let vector = if let Some(iommu) = self.iommus.get(&rb_bus) {
-                iommu.resolve_ioapic_vector_for(&mut self.ram, dev_id, rte, apic_id)
-            } else {
-                self.peer_fabric.resolve_rb_msi_vector(
-                    PciSegBus::new(0, rb_bus),
-                    &mut self.ram,
-                    dev_id,
-                    rte,
-                    apic_id,
-                )
-            };
+            let iommu = self.iommus.get(&rb_bus);
+            let peer = &self.peer_fabric;
+            let vector = crate::iommu::resolve_pci_msi(
+                &ex.xhci.pci,
+                &mut self.ram,
+                dev_id,
+                apic_id,
+                |ram, dev_id, rte, apic_id| match iommu {
+                    Some(iommu) => iommu.resolve_ioapic_vector_for(ram, dev_id, rte, apic_id),
+                    None => peer.resolve_rb_msi_vector(
+                        PciSegBus::new(0, rb_bus),
+                        ram,
+                        dev_id,
+                        rte,
+                        apic_id,
+                    ),
+                },
+            );
             if let Some(vector) = vector {
                 ex.xhci.msi_delivered();
                 return Some(vector);
