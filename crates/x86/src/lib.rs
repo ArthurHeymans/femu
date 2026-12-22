@@ -20,6 +20,7 @@ mod pcmpstr;
 #[cfg(kani)]
 mod proofs;
 mod simd;
+mod smm;
 mod system;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};

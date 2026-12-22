@@ -2761,6 +2761,9 @@ impl Cpu {
             if repeat && self.reg(gpr::CX, aw) == 0 {
                 return Ok(());
             }
+            if matches!(op, StringOp::Ins | StringOp::Outs) {
+                self.last_io = Some(self.io_state(instr.ip()));
+            }
             let si = self.linear(source, self.reg(gpr::SI, aw));
             let di = self.linear(seg::ES, self.reg(gpr::DI, aw));
             let (uses_si, uses_di) = match op {
