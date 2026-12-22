@@ -234,6 +234,13 @@ impl DeviceViolation for NvmeViolation {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn dma(&self) -> Option<&DmaViolation> {
+        match self {
+            Self::Dma(violation) => Some(violation),
+            _ => None,
+        }
+    }
 }
 
 /// Configuration for one NVMe namespace.
@@ -1976,17 +1983,7 @@ impl PciEndpoint for Nvme {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        self.take_violations()
-            .into_iter()
-            .map(|v| match v {
-                NvmeViolation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
-                other => EndpointViolation::Device {
-                    bdf,
-                    label: "nvme",
-                    detail: Box::new(other),
-                },
-            })
-            .collect()
+        EndpointViolation::from_device(bdf, "nvme", Nvme::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -1994,17 +1991,7 @@ impl PciEndpoint for Nvme {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        match Nvme::check_quiesced(self) {
-            Ok(()) => Vec::new(),
-            Err(list) => list
-                .into_iter()
-                .map(|detail| QuiesceIssue::ControllerStillRunning {
-                    bdf,
-                    label: "nvme",
-                    detail,
-                })
-                .collect(),
-        }
+        QuiesceIssue::still_running(bdf, "nvme", Nvme::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {

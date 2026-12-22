@@ -144,6 +144,31 @@ pub enum EndpointViolation {
     },
 }
 
+impl EndpointViolation {
+    /// Reports what the endpoint at `bdf` recorded, with DMA violations apart
+    /// from the device's own.
+    pub fn from_device<V: DeviceViolation>(
+        bdf: Bdf,
+        label: &'static str,
+        violations: Vec<V>,
+    ) -> Vec<Self> {
+        violations
+            .into_iter()
+            .map(|violation| match violation.dma() {
+                Some(dma) => Self::Dma {
+                    bdf,
+                    violation: dma.clone(),
+                },
+                None => Self::Device {
+                    bdf,
+                    label,
+                    detail: Box::new(violation),
+                },
+            })
+            .collect()
+    }
+}
+
 impl fmt::Display for EndpointViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -194,6 +219,26 @@ pub enum QuiesceIssue {
         label: &'static str,
         detail: String,
     },
+}
+
+impl QuiesceIssue {
+    /// One issue for each reason the controller at `bdf` is not quiet.
+    pub fn still_running<S: Into<String>>(
+        bdf: Bdf,
+        label: &'static str,
+        quiesced: Result<(), Vec<S>>,
+    ) -> Vec<Self> {
+        quiesced
+            .err()
+            .into_iter()
+            .flatten()
+            .map(|detail| Self::ControllerStillRunning {
+                bdf,
+                label,
+                detail: detail.into(),
+            })
+            .collect()
+    }
 }
 
 impl fmt::Display for QuiesceIssue {

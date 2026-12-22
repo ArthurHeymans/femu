@@ -1825,17 +1825,7 @@ impl PciEndpoint for AhciController {
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
-        self.take_violations()
-            .into_iter()
-            .map(|v| match v {
-                AhciViolation::Dma(violation) => EndpointViolation::Dma { bdf, violation },
-                other => EndpointViolation::Device {
-                    bdf,
-                    label: "ahci",
-                    detail: Box::new(other),
-                },
-            })
-            .collect()
+        EndpointViolation::from_device(bdf, "ahci", AhciController::take_violations(self))
     }
 
     fn arm_handoff(&mut self) {
@@ -1843,17 +1833,7 @@ impl PciEndpoint for AhciController {
     }
 
     fn check_quiesced(&mut self, bdf: Bdf) -> Vec<QuiesceIssue> {
-        match AhciController::check_quiesced(self) {
-            Ok(()) => Vec::new(),
-            Err(list) => list
-                .into_iter()
-                .map(|detail| QuiesceIssue::ControllerStillRunning {
-                    bdf,
-                    label: "ahci",
-                    detail,
-                })
-                .collect(),
-        }
+        QuiesceIssue::still_running(bdf, "ahci", AhciController::check_quiesced(self))
     }
 
     fn as_any(&self) -> &dyn Any {
