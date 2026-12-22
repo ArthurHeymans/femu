@@ -391,13 +391,14 @@ pub enum CliAction {
 }
 
 /// What the AST2500 BMC's MAC2 is cabled to (`--bmc-net`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum BmcNet {
     /// In-process ARP + DHCP server answering with a fixed lease.
     #[default]
     Dhcp,
-    /// The DHCP server plus a TCP/IP stack at its address that forwards host ports to the BMC.
-    User,
+    /// The DHCP server plus a TCP/IP stack at its address that forwards these host ports to the
+    /// BMC (`--bmc-hostfwd`).
+    User(Vec<HostForward>),
     /// Every transmitted frame comes straight back.
     Loopback,
     /// No cable: the PHY reports link down.
@@ -424,10 +425,8 @@ pub struct BmcOptions {
     pub flash_cut: Option<(u32, f64)>,
     /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr, path)`.
     pub eeproms: Vec<(femu_aspeed::i2c::I2cBusId, femu_aspeed::i2c::Addr7, PathBuf)>,
-    /// What MAC2 is cabled to; `None` when `--bmc-net` was not given.
+    /// What MAC2 is cabled to; `None` when neither `--bmc-net` nor `--bmc-hostfwd` was given.
     pub net: Option<BmcNet>,
-    /// Host ports forwarded to the BMC (`--bmc-hostfwd`), for [`BmcNet::User`].
-    pub hostfwd: Vec<HostForward>,
 }
 
 impl BmcOptions {
@@ -441,7 +440,6 @@ impl BmcOptions {
             || self.flash_cut.is_some()
             || !self.eeproms.is_empty()
             || self.net.is_some()
-            || !self.hostfwd.is_empty()
     }
 }
 
@@ -717,6 +715,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut cxl = false;
     let mut tpm = None;
     let mut bmc = BmcOptions::default();
+    let mut hostfwd = Vec::new();
     let mut ec_button_ms = None;
 
     while let Some(arg) = args.next() {
@@ -871,7 +870,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--bmc-net" => {
                 bmc.net = Some(match value()?.as_str() {
                     "dhcp" => BmcNet::Dhcp,
-                    "user" => BmcNet::User,
+                    "user" => BmcNet::User(Vec::new()),
                     "loopback" => BmcNet::Loopback,
                     "none" => BmcNet::None,
                     other => {
@@ -882,7 +881,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 });
             }
             "--bmc-flash-cut" => bmc.flash_cut = Some(parse_flash_cut(&value()?)?),
-            "--bmc-hostfwd" => bmc.hostfwd.push(parse_hostfwd(&value()?)?),
+            "--bmc-hostfwd" => hostfwd.push(parse_hostfwd(&value()?)?),
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -934,6 +933,12 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     }
     let bay = bay.unwrap_or_default();
     let drives = placement.resolve(board, bay, disk.clone(), save_disk.clone())?;
+    if !hostfwd.is_empty() {
+        match bmc.net {
+            None | Some(BmcNet::User(_)) => bmc.net = Some(BmcNet::User(hostfwd)),
+            Some(_) => return Err("--bmc-hostfwd needs --bmc-net user".into()),
+        }
+    }
     let options = Options {
         bay,
         ec_script,
@@ -1094,12 +1099,6 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
         return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
     }
-    if !options.bmc.hostfwd.is_empty() {
-        match options.bmc.net {
-            None | Some(BmcNet::User) => {}
-            Some(_) => return Err("--bmc-hostfwd needs --bmc-net user".into()),
-        }
-    }
     if !has_bmc && options.bmc.has_any_flag() {
         return Err(
             "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),
@@ -1119,6 +1118,8 @@ fn parse_hostfwd(raw: &str) -> Result<HostForward, String> {
     let addr = if addr.is_empty() {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else {
+        let bare = addr.strip_prefix('[').and_then(|a| a.strip_suffix(']'));
+        let addr = bare.unwrap_or(addr);
         addr.parse()
             .map_err(|_| format!("{usage}: bad address {addr:?}"))?
     };
@@ -1455,17 +1456,16 @@ mod tests {
             "--bmc-hostfwd",
             "tcp::8443-:443",
             "--bmc-hostfwd",
-            "tcp:0.0.0.0:8080-:80",
+            "tcp:[::1]:8080-:80",
             "bmc.bin",
         ]);
-        assert_eq!(
-            opts.bmc.net, None,
-            "the user net is chosen when the wire is built"
-        );
-        assert_eq!(opts.bmc.hostfwd.len(), 2);
-        assert_eq!(opts.bmc.hostfwd[0].bind, "127.0.0.1:8443".parse().unwrap());
-        assert_eq!(opts.bmc.hostfwd[0].guest_port, 443);
-        assert_eq!(opts.bmc.hostfwd[1].bind, "0.0.0.0:8080".parse().unwrap());
+        let Some(BmcNet::User(hostfwd)) = opts.bmc.net else {
+            panic!("--bmc-hostfwd implies the user net");
+        };
+        assert_eq!(hostfwd.len(), 2);
+        assert_eq!(hostfwd[0].bind, "127.0.0.1:8443".parse().unwrap());
+        assert_eq!(hostfwd[0].guest_port, 443);
+        assert_eq!(hostfwd[1].bind, "[::1]:8080".parse().unwrap());
         for bad in [
             "8443-:443",
             "tcp:8443:443",

@@ -11,5 +11,8 @@ smoltcp.workspace = true
 tock-registers.workspace = true
 zerocopy.workspace = true
 
+[dev-dependencies]
+smoltcp = { workspace = true, features = ["socket-dhcpv4"] }
+
 [lints]
 workspace = true

@@ -15,7 +15,7 @@ use femu_bus::Clock;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
-use smoltcp::time::Instant;
+use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use zerocopy::FromBytes;
 
@@ -25,8 +25,13 @@ use crate::wire::WireBackend;
 
 /// Wire polls between two looks at the host sockets.
 const HOST_IO_EVERY: u32 = 32;
+/// The first of the dynamic ports (RFC 6335), which the connections to the guest come from.
+const FIRST_PORT: u16 = 49152;
 /// Host connections open at a time; further ones wait in the host's backlog.
 const MAX_CONNECTIONS: usize = 64;
+/// Machine time the guest has to answer a connection, so that a guest without a network does not
+/// keep the slots of hosts that gave up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bytes of buffer per direction of a forwarded connection.
 const BUFFER: usize = 32 * 1024;
 /// Ethernet frame size the stack uses, without the FCS.
@@ -94,8 +99,81 @@ struct Connection {
     handle: SocketHandle,
     /// Bytes the guest sent that the host socket did not take yet.
     to_host: Vec<u8>,
-    host_closed: bool,
+    /// The end of the guest's data was passed on to the host.
     shut_host_write: bool,
+}
+
+/// What becomes of a connection after its bytes were moved.
+enum Fate {
+    Open,
+    /// Both directions are closed and delivered.
+    Finished,
+    /// The host socket failed; the guest is owed a reset.
+    Broken,
+}
+
+impl Connection {
+    /// Moves bytes between the host socket and the stack's socket.
+    fn pump(&mut self, sock: &mut tcp::Socket<'_>) -> Fate {
+        if sock.state() != tcp::State::SynSent {
+            sock.set_timeout(None);
+        }
+        let mut buf = [0u8; 8192];
+
+        // Guest to host.
+        while sock.can_recv() && self.to_host.len() < BUFFER {
+            match sock.recv_slice(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => self.to_host.extend_from_slice(&buf[..n]),
+            }
+        }
+        while !self.to_host.is_empty() {
+            match self.stream.write(&self.to_host) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.to_host.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Fate::Broken,
+            }
+        }
+        let guest_finished = matches!(
+            sock.state(),
+            tcp::State::CloseWait
+                | tcp::State::Closing
+                | tcp::State::LastAck
+                | tcp::State::TimeWait
+                | tcp::State::Closed
+        );
+        let delivered = guest_finished && !sock.can_recv() && self.to_host.is_empty();
+        if delivered && !self.shut_host_write {
+            self.shut_host_write = true;
+            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        }
+
+        // Host to guest; `close` ends `can_send`.
+        while sock.can_send() {
+            let room = sock.send_capacity() - sock.send_queue();
+            let want = room.min(buf.len());
+            match self.stream.read(&mut buf[..want]) {
+                Ok(0) => sock.close(),
+                Ok(n) => {
+                    let _ = sock.send_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Fate::Broken,
+            }
+        }
+
+        // TIME-WAIT is not worth a slot: the stack answers a repeated FIN with a reset.
+        if delivered && matches!(sock.state(), tcp::State::TimeWait | tcp::State::Closed) {
+            Fate::Finished
+        } else {
+            Fate::Open
+        }
+    }
 }
 
 /// The wire of a user-mode network, see the module documentation.
@@ -143,14 +221,24 @@ impl UserWire {
             guest,
             listeners,
             connections: Vec::new(),
-            next_port: 49152,
+            next_port: FIRST_PORT,
             polls: 0,
         })
     }
 
-    /// Forwarded connections that are open.
-    pub fn open_connections(&self) -> usize {
-        self.connections.len()
+    /// The next local port that no open connection uses.
+    fn local_port(&mut self) -> u16 {
+        loop {
+            let port = self.next_port;
+            self.next_port = port.checked_add(1).unwrap_or(FIRST_PORT);
+            let used = self.connections.iter().any(|c| {
+                let sock = self.sockets.get::<tcp::Socket>(c.handle);
+                sock.local_endpoint().is_some_and(|e| e.port == port)
+            });
+            if !used {
+                return port;
+            }
+        }
     }
 
     fn accept(&mut self) {
@@ -169,8 +257,10 @@ impl UserWire {
                     tcp::SocketBuffer::new(vec![0; BUFFER]),
                 );
                 socket.set_nagle_enabled(false);
-                let port = self.next_port;
-                self.next_port = if port == u16::MAX { 49152 } else { port + 1 };
+                // The acknowledgement of the guest's FIN must be out when TIME-WAIT is cut short.
+                socket.set_ack_delay(None);
+                socket.set_timeout(Some(CONNECT_TIMEOUT));
+                let port = self.local_port();
                 let remote = (IpAddress::Ipv4(self.guest), guest_port);
                 if socket.connect(self.iface.context(), remote, port).is_err() {
                     continue;
@@ -180,96 +270,34 @@ impl UserWire {
                     stream,
                     handle,
                     to_host: Vec::new(),
-                    host_closed: false,
                     shut_host_write: false,
                 });
             }
         }
     }
 
-    /// Moves bytes between the host sockets and the stack's sockets, and drops finished ones.
+    /// Takes new host connections, moves the bytes of all and drops the finished ones.
     fn pump(&mut self) {
         self.accept();
-        let mut buf = [0u8; 8192];
         let mut i = 0;
         while i < self.connections.len() {
             let c = &mut self.connections[i];
-            let sock = self.sockets.get_mut::<tcp::Socket>(c.handle);
-            let mut broken = false;
-
-            // Guest to host.
-            while sock.can_recv() && c.to_host.len() < BUFFER {
-                match sock.recv_slice(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => c.to_host.extend_from_slice(&buf[..n]),
+            let handle = c.handle;
+            let sock = self.sockets.get_mut::<tcp::Socket>(handle);
+            match c.pump(sock) {
+                Fate::Open => {
+                    i += 1;
+                    continue;
                 }
-            }
-            while !c.to_host.is_empty() {
-                match c.stream.write(&c.to_host) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        c.to_host.drain(..n);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        broken = true;
-                        break;
-                    }
-                }
-            }
-            let guest_finished = matches!(
-                sock.state(),
-                tcp::State::CloseWait
-                    | tcp::State::Closing
-                    | tcp::State::LastAck
-                    | tcp::State::TimeWait
-                    | tcp::State::Closed
-            );
-            let drained = !sock.can_recv() && c.to_host.is_empty();
-            if guest_finished && drained && !c.shut_host_write {
-                c.shut_host_write = true;
-                let _ = c.stream.shutdown(std::net::Shutdown::Write);
-            }
-
-            // Host to guest.
-            while !c.host_closed && sock.may_send() && sock.can_send() {
-                let room = sock.send_capacity() - sock.send_queue();
-                if room == 0 {
-                    break;
-                }
-                let want = room.min(buf.len());
-                match c.stream.read(&mut buf[..want]) {
-                    Ok(0) => {
-                        c.host_closed = true;
-                        sock.close();
-                    }
-                    Ok(n) => {
-                        let _ = sock.send_slice(&buf[..n]);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        broken = true;
-                        break;
-                    }
-                }
-            }
-
-            // Nothing is lost on this wire, so TIME-WAIT has no late segments to wait for.
-            let done = drained && matches!(sock.state(), tcp::State::TimeWait | tcp::State::Closed);
-            if broken || done {
-                let handle = c.handle;
-                if broken {
+                Fate::Finished => {}
+                Fate::Broken => {
                     // The stack sends the reset when it is polled, so poll before removing.
                     sock.abort();
                     self.step();
                 }
-                self.connections.swap_remove(i);
-                self.sockets.remove(handle);
-            } else {
-                i += 1;
             }
+            self.connections.swap_remove(i);
+            self.sockets.remove(handle);
         }
     }
 
@@ -294,10 +322,6 @@ fn is_dhcp(frame: &[u8]) -> bool {
 }
 
 impl WireBackend for UserWire {
-    fn link_up(&self) -> bool {
-        true
-    }
-
     fn on_tx(&mut self, frame: &[u8]) {
         if is_dhcp(frame) {
             self.dhcp.on_tx(frame);
@@ -327,7 +351,10 @@ impl WireBackend for UserWire {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant as HostInstant};
+    use crate::frame::transport;
+    use smoltcp::socket::dhcpv4;
+    use smoltcp::wire::TcpPacket;
+    use std::time::{Duration as HostDuration, Instant as HostInstant};
 
     /// A guest: a smoltcp stack with the DHCP lease's address that echoes on a port.
     struct Guest {
@@ -338,6 +365,8 @@ mod tests {
         clock: Clock,
         /// Sent as soon as a peer connects, and followed by a close.
         greeting: Option<&'static [u8]>,
+        /// TCP resets the wire sent.
+        resets: usize,
     }
 
     impl Guest {
@@ -366,6 +395,7 @@ mod tests {
                 handle,
                 clock,
                 greeting: None,
+                resets: 0,
             }
         }
 
@@ -399,15 +429,28 @@ mod tests {
         }
     }
 
+    /// How often the AST2500 MAC polls its wire.
+    const WIRE_POLL_NS: u64 = 10_000;
+
+    fn is_reset(frame: &[u8]) -> bool {
+        let Ok((eth, packet)) = EthHdr::ref_from_prefix(frame) else {
+            return false;
+        };
+        let Some((6, segment)) = transport(eth.ethertype.get(), packet) else {
+            return false;
+        };
+        TcpPacket::new_checked(segment).is_ok_and(|t| t.rst())
+    }
+
     /// Runs the wire and the guest against each other until `done` or a time limit, moving the
-    /// machine clock on 1 ms per round.
+    /// machine clock on one poll of the MAC per round.
     fn run(
         wire: &mut UserWire,
         guest: &mut Guest,
         clock: &Clock,
-        mut done: impl FnMut(&UserWire, &Guest) -> bool,
+        mut done: impl FnMut(&UserWire, &mut Guest) -> bool,
     ) {
-        let limit = HostInstant::now() + Duration::from_secs(10);
+        let limit = HostInstant::now() + HostDuration::from_secs(10);
         while !done(wire, guest) {
             assert!(
                 HostInstant::now() < limit,
@@ -419,8 +462,9 @@ mod tests {
                     .collect::<Vec<_>>(),
                 guest.sockets.get::<tcp::Socket>(guest.handle).state()
             );
-            clock.advance(1_000_000);
+            clock.advance(WIRE_POLL_NS);
             while let Some(f) = wire.poll_rx() {
+                guest.resets += usize::from(is_reset(&f));
                 guest.frames.to_stack.push_back(f);
             }
             guest.step();
@@ -451,7 +495,7 @@ mod tests {
 
         let mut client = TcpStream::connect(host).unwrap();
         client
-            .set_read_timeout(Some(Duration::from_millis(1)))
+            .set_read_timeout(Some(HostDuration::from_millis(1)))
             .unwrap();
         // More than one segment, so that windows and acknowledgements are used.
         let payload: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
@@ -470,7 +514,7 @@ mod tests {
         // The host closes, the guest follows, the connection goes away.
         drop(client);
         run(&mut wire, &mut guest, &clock, |w, g| {
-            wire_closed(g) && w.open_connections() == 0
+            wire_closed(g) && w.connections.is_empty()
         });
     }
 
@@ -496,7 +540,7 @@ mod tests {
         // Closing with the echo unread makes the host kernel send a reset.
         drop(client);
         run(&mut wire, &mut guest, &clock, |w, g| {
-            w.open_connections() == 0 && g.state() == tcp::State::Closed
+            w.connections.is_empty() && g.state() == tcp::State::Closed
         });
     }
 
@@ -524,45 +568,84 @@ mod tests {
         let mut guest = Guest::new(clock.clone(), 4433);
         drop(TcpStream::connect(host).unwrap());
         run(&mut wire, &mut guest, &clock, |w, g| {
-            w.open_connections() == 0 && g.state() == tcp::State::Closed
+            w.connections.is_empty() && g.state() == tcp::State::Closed
         });
         // Well below the 10 s smoltcp stays in TIME-WAIT.
         assert!(clock.now() < 1_000_000_000, "{} ns", clock.now());
+        assert_eq!(guest.resets, 0, "the guest's FIN is acknowledged");
     }
 
     #[test]
-    fn answers_arp_for_the_server_address() {
+    fn an_absent_guest_frees_the_slot() {
+        let clock = Clock::new();
+        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
+        let host = wire.listeners[0].0.local_addr().unwrap();
+        let _client = TcpStream::connect(host).unwrap();
+        while wire.connections.is_empty() {
+            wire.poll_rx();
+        }
+        for _ in 0..70 {
+            clock.advance(1_000_000_000);
+            for _ in 0..HOST_IO_EVERY {
+                wire.poll_rx();
+            }
+        }
+        assert!(wire.connections.is_empty());
+    }
+
+    #[test]
+    fn an_idle_connection_outlives_the_connect_timeout() {
+        let clock = Clock::new();
+        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
+        let host = wire.listeners[0].0.local_addr().unwrap();
+        let mut guest = Guest::new(clock.clone(), 22);
+        let mut client = TcpStream::connect(host).unwrap();
+        client.set_nonblocking(true).unwrap();
+        for word in [b"ping", b"pong"] {
+            client.write_all(word).unwrap();
+            let mut got = Vec::new();
+            run(&mut wire, &mut guest, &clock, |_, _| {
+                let mut buf = [0; 4];
+                let n = client.read(&mut buf).unwrap_or(0);
+                got.extend_from_slice(&buf[..n]);
+                got == word
+            });
+            for _ in 0..200 {
+                clock.advance(1_000_000_000);
+                assert!(wire.poll_rx().is_none(), "nothing to say when idle");
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_gets_a_dhcp_lease() {
         let clock = Clock::new();
         let mut wire = user_wire(&clock, &[]);
-        // ARP who-has 10.0.2.2 from the guest.
-        let mut arp = vec![0xff; 6];
-        arp.extend_from_slice(&[2, 0, 0, 0, 0, 9, 0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
-        arp.extend_from_slice(&[
-            2, 0, 0, 0, 0, 9, 10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 10, 0, 2, 2,
-        ]);
-        wire.on_tx(&arp);
-        clock.advance(1_000_000);
-        let reply = std::iter::from_fn(|| wire.poll_rx())
-            .next()
-            .expect("an ARP reply");
-        assert_eq!(&reply[12..14], &[0x08, 0x06]);
-        assert_eq!(&reply[20..22], &[0, 2], "an ARP reply");
-        assert_eq!(&reply[22..28], &[0x52, 0x54, 0x00, 0x12, 0x34, 0x02]);
+        let mut guest = Guest::new(clock.clone(), 22);
+        guest.iface.update_ip_addrs(|a| a.clear());
+        let dhcp = guest.sockets.add(dhcpv4::Socket::new());
+        let mut lease = None;
+        run(&mut wire, &mut guest, &clock, |_, g| {
+            let client = g.sockets.get_mut::<dhcpv4::Socket>(dhcp);
+            if let Some(dhcpv4::Event::Configured(config)) = client.poll() {
+                lease = Some(config.address.to_string());
+            }
+            lease.is_some()
+        });
+        assert_eq!(lease.unwrap(), "10.0.2.15/24");
     }
 
     #[test]
-    fn dhcp_goes_to_the_dhcp_server() {
-        let mut frame = vec![0u8; 14 + 20 + 8 + 4];
-        frame[12..14].copy_from_slice(&[0x08, 0x00]);
-        frame[14] = 0x45;
-        frame[23] = 17;
-        frame[14 + 20 + 2..14 + 20 + 4].copy_from_slice(&67u16.to_be_bytes());
-        assert!(is_dhcp(&frame));
-        frame[14 + 20 + 3] = 68;
-        assert!(!is_dhcp(&frame), "port 68 is the client's");
-        frame[23] = 6;
-        assert!(!is_dhcp(&frame), "TCP is the stack's");
-        assert!(!is_dhcp(&frame[..20]), "a short frame is nobody's");
+    fn a_wrapped_port_skips_a_live_connection() {
+        let clock = Clock::new();
+        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
+        let host = wire.listeners[0].0.local_addr().unwrap();
+        let _live = TcpStream::connect(host).unwrap();
+        while wire.connections.is_empty() {
+            wire.poll_rx();
+        }
+        wire.next_port = FIRST_PORT;
+        assert_eq!(wire.local_port(), FIRST_PORT + 1);
     }
 
     #[test]

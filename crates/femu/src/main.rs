@@ -37,9 +37,7 @@ use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
-use femu_net::{
-    HostForward, IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, UserWire, WireBackend,
-};
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, PxeConfig, PxeWire, UserWire, WireBackend};
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
@@ -49,22 +47,18 @@ use setup::SpdEntry;
 /// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
 ///
 /// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
-fn bmc_wire(
-    net: cli::BmcNet,
-    forwards: &[HostForward],
-    clock: Clock,
-) -> Result<Box<dyn WireBackend>, String> {
+fn bmc_wire(net: &cli::BmcNet, clock: Clock) -> Result<Box<dyn WireBackend>, String> {
     Ok(match net {
         cli::BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
-        cli::BmcNet::User => {
+        cli::BmcNet::User(forwards) => {
             let cfg = PxeConfig::new("", Vec::new());
-            let guest = cfg.client_ip;
+            let guest = std::net::Ipv4Addr::from(cfg.client_ip);
             let wire =
                 UserWire::new(cfg, clock, forwards).map_err(|e| format!("--bmc-hostfwd: {e}"))?;
             for f in forwards {
                 eprintln!(
-                    "femu: forwarding host {} to BMC {}.{}.{}.{}:{}",
-                    f.bind, guest[0], guest[1], guest[2], guest[3], f.guest_port
+                    "femu: forwarding host {} to BMC {guest}:{}",
+                    f.bind, f.guest_port
                 );
             }
             Box::new(wire)
@@ -84,17 +78,9 @@ fn attach_bmc_net(
     options: &Options,
     clock: Clock,
 ) -> Result<(), Box<dyn Error>> {
-    // Forwarded ports need the stack of the user net, which they therefore imply.
-    let net = options
-        .bmc
-        .net
-        .unwrap_or(if options.bmc.hostfwd.is_empty() {
-            cli::BmcNet::default()
-        } else {
-            cli::BmcNet::User
-        });
-    soc.mac2
-        .attach_wire(bmc_wire(net, &options.bmc.hostfwd, clock)?);
+    let default = cli::BmcNet::default();
+    let net = options.bmc.net.as_ref().unwrap_or(&default);
+    soc.mac2.attach_wire(bmc_wire(net, clock)?);
     Ok(())
 }
 
