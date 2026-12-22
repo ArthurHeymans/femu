@@ -147,3 +147,28 @@ pub(crate) fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
     }
     crc
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::gf_mul;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    #[kani::solver(cadical)]
+    fn gf_mul_identities() {
+        let a: u8 = kani::any();
+        assert_eq!(gf_mul(a, 0), 0);
+        assert_eq!(gf_mul(0, a), 0);
+        assert_eq!(gf_mul(a, 1), a);
+        assert_eq!(gf_mul(1, a), a);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    #[kani::solver(cadical)]
+    fn gf_mul_commutative() {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        assert_eq!(gf_mul(a, b), gf_mul(b, a));
+    }
+}
