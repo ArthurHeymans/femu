@@ -4,14 +4,15 @@
 //! AES-NI and PCLMULQDQ in VEX form are in [`super::vector`].
 
 use femu_bus::Width;
-use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind};
+use iced_x86::{EncodingKind, Mnemonic, OpKind};
 
 use crate::alu::{AF, CF, OF, PF, SF, ZF};
 use crate::cpu::{Cpu, Env, Exec, unimplemented};
+use crate::decode::Decoded;
 use crate::simd;
 
 impl Cpu {
-    fn ensure_vex(instr: &Instruction) -> Exec {
+    fn ensure_vex(instr: &Decoded) -> Exec {
         if instr.encoding() != EncodingKind::VEX {
             return unimplemented(format!(
                 "{:?} with {:?} encoding",
@@ -22,7 +23,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn is_ymm_op(instr: &Instruction, op: u32) -> bool {
+    fn is_ymm_op(instr: &Decoded, op: u32) -> bool {
         match instr.op_kind(op) {
             OpKind::Register => instr.op_register(op).is_ymm(),
             OpKind::Memory => instr.memory_size().size() == 32,
@@ -30,7 +31,7 @@ impl Cpu {
         }
     }
 
-    fn read_ymm(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<(u128, u128)> {
+    fn read_ymm(&self, env: &mut impl Env, instr: &Decoded, op: u32) -> Exec<(u128, u128)> {
         match instr.op_kind(op) {
             OpKind::Register => {
                 let r = instr.op_register(op);
@@ -67,7 +68,7 @@ impl Cpu {
     fn write_ymm(
         &mut self,
         env: &mut impl Env,
-        instr: &Instruction,
+        instr: &Decoded,
         op: u32,
         (lo, hi): (u128, u128),
     ) -> Exec {
@@ -104,7 +105,7 @@ impl Cpu {
     }
 
     /// Runs `instr` if it is one of the VEX instructions of this module.
-    pub(super) fn execute_avx(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+    pub(super) fn execute_avx(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec {
         use Mnemonic as M;
         match instr.mnemonic() {
             // State management and moves (VEX only; reject EVEX cleanly)

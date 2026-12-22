@@ -936,10 +936,8 @@ impl Cpu {
         debug_assert_eq!(self.features, cache.features);
         let pc = self.pc();
         if self.cr0 & CR0_PG != 0 && (pc & 0xfff) > (0x1000 - 15) {
-            return Ok(Decoded {
-                instr: self.decode(env)?,
-                effect: Effect::Any,
-            });
+            let instr = self.decode(env)?;
+            return Ok(Decoded::new(instr, Effect::Any, self.bitness()));
         }
         let mut code = [0u8; 15];
         let paddr = self.translate(env, pc, false, true)?;
@@ -962,8 +960,8 @@ impl Cpu {
         if self.halted {
             return Ok(Outcome::Halted);
         }
-        let instr = self.decode(env)?;
-        self.step_instr(env, instr)
+        let instr = Decoded::new(self.decode(env)?, Effect::Any, self.bitness());
+        self.step_instr(env, &instr)
     }
 
     /// Runs one instruction using a caller-owned decode cache.
@@ -975,9 +973,9 @@ impl Cpu {
         if self.halted {
             return Ok(Outcome::Halted);
         }
-        let Decoded { instr, effect } = self.decode_cached(env, cache)?;
-        match effect {
-            Effect::Any => self.step_instr(env, instr),
+        let instr = self.decode_cached(env, cache)?;
+        match instr.effect {
+            Effect::Any => self.step_instr(env, &instr),
             Effect::Integer => self.step_integer(env, &instr),
         }
     }
@@ -993,7 +991,7 @@ impl Cpu {
 
     /// Runs an [`Effect::Integer`] instruction, which needs only the state it
     /// can change put back if it faults.
-    fn step_integer(&mut self, env: &mut impl Env, instr: &Instruction) -> Result<Outcome, Trap> {
+    fn step_integer(&mut self, env: &mut impl Env, instr: &Decoded) -> Result<Outcome, Trap> {
         let before = (self.gpr, self.flags, self.ip, self.tlb.clone());
         self.ip = self.next_ip(instr);
         if let Err(abort) = self.perform(env, instr) {
@@ -1015,12 +1013,12 @@ impl Cpu {
         }
     }
 
-    fn step_instr(&mut self, env: &mut impl Env, instr: Instruction) -> Result<Outcome, Trap> {
+    fn step_instr(&mut self, env: &mut impl Env, instr: &Decoded) -> Result<Outcome, Trap> {
         let before = self.clone();
         self.interrupt_shadow = false;
         self.last_io = None;
-        self.ip = self.next_ip(&instr);
-        match self.execute(env, &instr) {
+        self.ip = self.next_ip(instr);
+        match self.execute(env, instr) {
             Ok(()) if self.halted => Ok(Outcome::Halted),
             Ok(()) => {
                 if matches!(instr.mnemonic(), Mnemonic::In | Mnemonic::Out) {
@@ -1050,7 +1048,7 @@ impl Cpu {
                 } else {
                     *self = before;
                 }
-                Err(Trap::from(trap).named(&instr))
+                Err(Trap::from(trap).named(instr))
             }
         }
     }

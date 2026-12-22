@@ -6,10 +6,11 @@
 //! register.
 
 use femu_bus::Width;
-use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind};
+use iced_x86::{EncodingKind, Mnemonic, OpKind};
 
 use crate::alu::{AF, CF, OF, PF, SF, ZF};
 use crate::cpu::{Cpu, Env, Exec, unimplemented};
+use crate::decode::Decoded;
 use crate::pcmpstr::{self, Lengths};
 use crate::simd::{self, sse_f32, sse_f64};
 use crate::{crypto, gpr};
@@ -34,7 +35,7 @@ impl Packed {
 impl Cpu {
     /// The destination and both operands of an MMX or SSE `op0, op1`
     /// instruction. MMX values occupy the low 64 bits.
-    fn packed(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec<(Packed, u128, u128)> {
+    fn packed(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec<(Packed, u128, u128)> {
         let reg = instr.op_register(0);
         let n = reg.number();
         if reg.is_mm() {
@@ -55,7 +56,7 @@ impl Cpu {
 
     /// An XMM register, or as many bytes of memory as the operand has,
     /// zero-extended.
-    fn read_vector(&mut self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u128> {
+    fn read_vector(&mut self, env: &mut impl Env, instr: &Decoded, op: u32) -> Exec<u128> {
         if instr.op_kind(op) != OpKind::Memory {
             return self.read_xmm(env, instr, op);
         }
@@ -79,7 +80,7 @@ impl Cpu {
     }
 
     /// Rejects the 256-bit VEX forms, which belong to AVX2 and VAES.
-    fn vex128(instr: &Instruction) -> Exec {
+    fn vex128(instr: &Decoded) -> Exec {
         let ymm = (0..instr.op_count()).any(|op| match instr.op_kind(op) {
             OpKind::Register => instr.op_register(op).is_ymm(),
             OpKind::Memory => instr.memory_size().size() == 32,
@@ -92,7 +93,7 @@ impl Cpu {
     }
 
     /// The two sources of `dst, src` (legacy) or `dst, src1, src2` (VEX).
-    fn sources(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec<(u128, u128)> {
+    fn sources(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec<(u128, u128)> {
         if instr.encoding() == EncodingKind::VEX {
             Self::vex128(instr)?;
             Ok((
@@ -108,7 +109,7 @@ impl Cpu {
     }
 
     /// Writes the destination XMM register; a VEX form clears bits 255:128.
-    fn set_result(&mut self, instr: &Instruction, value: u128) {
+    fn set_result(&mut self, instr: &Decoded, value: u128) {
         let n = instr.op_register(0).number();
         self.xmm[n] = value;
         if instr.encoding() == EncodingKind::VEX {
@@ -117,7 +118,7 @@ impl Cpu {
     }
 
     /// Runs `instr` if it belongs to this module's extensions.
-    pub(super) fn execute_vector(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+    pub(super) fn execute_vector(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec {
         use Mnemonic as M;
         let imm = instr.immediate8();
         match instr.mnemonic() {
@@ -461,7 +462,7 @@ impl Cpu {
     fn binary(
         &mut self,
         env: &mut impl Env,
-        instr: &Instruction,
+        instr: &Decoded,
         f: impl Fn(u128, u128) -> u128,
     ) -> Exec {
         let (a, b) = self.sources(env, instr)?;
@@ -470,7 +471,7 @@ impl Cpu {
     }
 
     /// `dst = f(src)` for a one-source SSE instruction.
-    fn unary(&mut self, env: &mut impl Env, instr: &Instruction, f: impl Fn(u128) -> u128) -> Exec {
+    fn unary(&mut self, env: &mut impl Env, instr: &Decoded, f: impl Fn(u128) -> u128) -> Exec {
         if instr.encoding() == EncodingKind::VEX {
             Self::vex128(instr)?;
         }
