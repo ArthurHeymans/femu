@@ -474,30 +474,43 @@ pub struct Promontory {
 }
 
 impl Promontory {
-    pub fn new(clock: Clock, subsys_vendor: u16) -> Self {
+    /// `gpio_levels` are the levels the board's straps and pull resistors give
+    /// the chipset GPIOs, one bit per pin.
+    pub fn new(clock: Clock, subsys_vendor: u16, gpio_levels: u32) -> Self {
         Self {
             xhci: PromontoryXhci::new(clock.clone(), subsys_vendor),
             sata: PromontorySata::new(clock, subsys_vendor),
             switch: PromontorySwitch::new(),
-            gpio: PromontoryGpio::default(),
+            gpio: PromontoryGpio {
+                levels: gpio_levels,
+                direction_out: 0,
+                output: 0,
+            },
         }
     }
 }
 
 /// Promontory DXE GPIO MMIO block (`0xfec3_0000`, 4 KiB).
-#[derive(Default)]
 pub struct PromontoryGpio {
-    dir: u32,
-    input: u32,
+    /// Levels the board drives onto the pins.
+    levels: u32,
+    direction_out: u32,
     output: u32,
+}
+
+impl PromontoryGpio {
+    /// An output pin reads back what it drives, an input pin the board's level.
+    fn input(&self) -> u32 {
+        (self.output & self.direction_out) | (self.levels & !self.direction_out)
+    }
 }
 
 impl Device for PromontoryGpio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let aligned = offset & !3;
         let val = match aligned {
-            0x00 => self.dir,
-            0x04 => self.input,
+            0x00 => self.direction_out,
+            0x04 => self.input(),
             0x08 => self.output,
             _ => 0,
         };
@@ -511,8 +524,7 @@ impl Device for PromontoryGpio {
         let mask = (width.mask() << shift) as u32;
         let bits = ((value & width.mask()) << shift) as u32;
         match aligned {
-            0x00 => self.dir = (self.dir & !mask) | bits,
-            0x04 => self.input = (self.input & !mask) | bits,
+            0x00 => self.direction_out = (self.direction_out & !mask) | bits,
             0x08 => self.output = (self.output & !mask) | bits,
             _ => {}
         }

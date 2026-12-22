@@ -1,5 +1,5 @@
-//! ASRock B450 Pro4: AMD AM4 desktop platform (Summit/Pinnacle, Raven/Picasso,
-//! Matisse, Renoir, Vermeer, Cezanne) + Promontory B450 + NCT6791D Super I/O.
+//! AMD AM4 desktop boards with a Promontory B450 chipset: ASRock B450 Pro4 and
+//! MSI MS-7B90 (B450M-S01, sold at retail as B450M BAZOOKA PLUS).
 
 use std::error::Error;
 use std::io::Write;
@@ -9,19 +9,91 @@ use femu_amd::am4::{Am4, Am4Config, am4_cpu};
 use femu_amd::am4_topology::Am4Topology;
 use femu_amd::promontory::Promontory;
 use femu_amd::psp_boot::{self, Am4Cpu};
+use femu_aspeed::host::AstVga;
 use femu_bus::Clock;
 use femu_pc::Trace;
-use femu_pc::superio::{Nct6791dHwm, SuperIo};
+use femu_pc::superio::{NuvotonHwm, SuperIo};
 
 use crate::cli::Options;
 use crate::runner;
 use crate::summary::{print_nvme, print_spi100, print_violations};
 
-/// ASRock PCI subsystem vendor ID.
-const ASROCK_SUBSYS_VENDOR: u16 = 0x1849;
+/// The motherboard around the AM4 socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum B450Board {
+    /// ASRock B450 Pro4.
+    AsrockPro4,
+    /// MSI MS-7B90 1.0.
+    MsiMs7b90,
+}
+
+/// The Nuvoton Super I/O a board has on LPC.
+struct BoardSuperIo {
+    name: &'static str,
+    /// Configuration index port, selected by the board's strap.
+    config_port: u64,
+    chip_id: u8,
+    revision: u8,
+    /// Hardware monitor I/O base the vendor firmware programs.
+    hwm_base: u64,
+}
+
+impl B450Board {
+    /// PCI subsystem vendor ID the board's firmware gives the chipset.
+    const fn subsystem_vendor(self) -> u16 {
+        match self {
+            Self::AsrockPro4 => 0x1849,
+            Self::MsiMs7b90 => 0x1462,
+        }
+    }
+
+    /// Levels of the Promontory GPIOs the board straps or pulls.
+    const fn chipset_gpio_levels(self) -> u32 {
+        match self {
+            Self::AsrockPro4 => 0,
+            // Board ID on pins 7:5. `FchPromontoryGpioPei` of the MSI BIOS halts
+            // unless it reads 110b; the levels of the other pins are not known.
+            Self::MsiMs7b90 => 0b110 << 5,
+        }
+    }
+
+    /// FCH GPIOs the board holds low. Undriven inputs read high.
+    const fn fch_gpios_low(self) -> &'static [u16] {
+        match self {
+            Self::AsrockPro4 => &[],
+            // USB over-current inputs, active high. The MSI BIOS powers the board
+            // off 15 seconds after it finds one of them high.
+            // Matisse and Vermeer reach the last two through the remote GPIO block at
+            // fed81200, which is not modelled and reads low.
+            Self::MsiMs7b90 => &[16, 17, 18, 24],
+        }
+    }
+
+    const fn super_io(self) -> BoardSuperIo {
+        match self {
+            Self::AsrockPro4 => BoardSuperIo {
+                name: "nct6791d",
+                config_port: 0x2e,
+                chip_id: 0xc8,
+                revision: 0x03,
+                hwm_base: 0x290,
+            },
+            Self::MsiMs7b90 => BoardSuperIo {
+                name: "nct6797d",
+                config_port: 0x4e,
+                chip_id: 0xd4,
+                revision: 0x51,
+                hwm_base: 0xa20,
+            },
+        }
+    }
+}
 
 pub struct B450Options {
+    pub board: B450Board,
     pub topology: Am4Topology,
+    /// Fit a display card in the x16 slot.
+    pub vga: bool,
     pub spi_locked: bool,
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
 }
@@ -85,23 +157,39 @@ pub fn chipset(
     cfg.spi.protected_ranges = opts.spi_protected_ranges.clone();
     let mut am4 = Am4::new(flash, boot, clock.clone(), console, cfg);
 
-    // NCT6791D Super I/O (chip ID 0xc8, rev 0x03) + banked HWM on LPC.
-    am4.io
-        .map(0x2e, SuperIo::LEN, "nct6791d", SuperIo::new(0xc8, 0x03))?;
+    let sio = opts.board.super_io();
     am4.io.map(
-        0x290,
-        Nct6791dHwm::LEN,
-        "nct6791d-hwm",
-        Nct6791dHwm::default(),
+        sio.config_port,
+        SuperIo::LEN,
+        sio.name,
+        SuperIo::new(sio.chip_id, sio.revision),
+    )?;
+    am4.io.map(
+        sio.hwm_base,
+        NuvotonHwm::LEN,
+        format!("{}-hwm", sio.name),
+        NuvotonHwm::default(),
     )?;
 
+    for &pin in opts.board.fch_gpios_low() {
+        am4.gpio.set_line(pin, true);
+    }
+
     // Discrete Promontory B450 chipset behind sb_link.
-    am4.attach_promontory(Promontory::new(clock, ASROCK_SUBSYS_VENDOR));
+    am4.attach_promontory(Promontory::new(
+        clock,
+        opts.board.subsystem_vendor(),
+        opts.board.chipset_gpio_levels(),
+    ));
 
     // Populated DDR4-3200 UDIMM SPD on SMBus0 (0x50).
     am4.smbus0
         .bus
         .attach(0x50, femu_smbus::Eeprom::new(ddr4_spd_256()));
+
+    if opts.vga {
+        am4.attach_vga(AstVga::ast2600());
+    }
 
     Ok(am4)
 }
@@ -110,12 +198,14 @@ pub fn run(
     options: &Options,
     flash: Vec<u8>,
     trace: Trace,
+    board: B450Board,
     cpu: Am4Cpu,
 ) -> Result<(), Box<dyn Error>> {
-    let topology = Am4Topology::new(cpu, options.cores, options.smt)
-        .ok_or("--cores: both CCDs need the same number of cores")?;
+    let topology = Am4Topology::new(cpu, options.cores, options.smt).expect("validated by cli");
     let opts = B450Options {
+        board,
         topology,
+        vga: options.vga,
         spi_locked: options.spi_lock,
         spi_protected_ranges: options.spi_protect.clone(),
     };

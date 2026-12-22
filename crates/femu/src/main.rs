@@ -417,7 +417,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::S8030Rome => s8030::run(options, flash, trace, Sp3Gen::Rome),
         Board::S8030Milan => s8030::run(options, flash, trace, Sp3Gen::Milan),
         Board::Md25Cg0 => md25_cg0::run(options, flash, trace, &spds),
-        Board::B450(cpu) => b450::run(options, flash, trace, cpu),
+        Board::B450(board, cpu) => b450::run(options, flash, trace, board, cpu),
     }
 }
 

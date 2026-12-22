@@ -104,21 +104,21 @@ impl Device for SuperIo {
     }
 }
 
-/// Nuvoton NCT6791D hardware monitor banked I/O ports (typically `0x290..0x2af`:
-/// index at `+5`, data at `+6`).
+/// Banked hardware monitor I/O ports of the Nuvoton NCT6791D and NCT6797D
+/// (index at `+5`, data at `+6`).
 #[derive(Default)]
-pub struct Nct6791dHwm {
+pub struct NuvotonHwm {
     index: u8,
     bank: u8,
     regs: BTreeMap<(u8, u8), u8>,
     aux: [u8; 0x20],
 }
 
-impl Nct6791dHwm {
+impl NuvotonHwm {
     pub const LEN: u64 = 0x20;
 }
 
-impl Device for Nct6791dHwm {
+impl Device for NuvotonHwm {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         match offset {
             5 => u64::from(self.index),
@@ -129,7 +129,7 @@ impl Device for Nct6791dHwm {
                     // Nuvoton vendor ID 0x5ca3 (HBACS bit 7 selects high byte 0x5c vs low byte 0xa3).
                     if self.bank & 0x80 != 0 { 0x5c } else { 0xa3 }
                 } else if self.index == 0x58 && (self.bank & 0x0f) == 0 {
-                    // NCT6791D HWM chip ID.
+                    // HWM chip ID, common to the family.
                     0xc1
                 } else {
                     u64::from(
@@ -167,8 +167,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nct6791d_hwm_reports_nuvoton_vendor_id_across_hbacs() {
-        let mut hwm = Nct6791dHwm::default();
+    fn nuvoton_hwm_reports_nuvoton_vendor_id_across_hbacs() {
+        let mut hwm = NuvotonHwm::default();
         hwm.write(5, Width::B1, 0x4e);
         hwm.write(6, Width::B1, 0x00); // bank 0, HBACS=0 -> low byte 0xa3
         hwm.write(5, Width::B1, 0x4f);

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
+use femu_aspeed::host::AstVga;
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::{self as nvme, Nvme};
@@ -244,6 +245,16 @@ impl Am4Cpu {
             }
             Self::Raven | Self::Picasso => Bdf::new(0, 1, 6),
             Self::Renoir | Self::Cezanne => Bdf::new(0, 2, 2),
+        }
+    }
+
+    /// BDF of the root port the graphics lanes (x16 slot) belong to.
+    pub const fn graphics_bridge(self) -> Bdf {
+        match self {
+            Self::Summit | Self::Pinnacle | Self::Matisse | Self::Vermeer | Self::Vermeer5950X => {
+                Bdf::new(0, 3, 1)
+            }
+            Self::Raven | Self::Picasso | Self::Renoir | Self::Cezanne => Bdf::new(0, 1, 1),
         }
     }
 
@@ -1248,6 +1259,8 @@ pub struct Am4 {
     nvme_bridge: Bdf,
     pub promontory: Option<Promontory>,
     pub nvme: Option<Nvme>,
+    /// Display card in the x16 slot.
+    vga: Option<AstVga>,
     psp_mmio_proxy: PspBarMmio<Am4Smn>,
     /// Board-specific I/O port devices (e.g. Super I/O, hardware monitor, EC).
     pub io: AddressMap,
@@ -1256,6 +1269,12 @@ pub struct Am4 {
 }
 
 use crate::write_ram;
+
+fn configure_root_port(port: &mut PcieFunction, link_up: bool) {
+    port.header.configure_type1_bridge();
+    let link_sts = if link_up { 0x2043 } else { 0x0043 };
+    port.configure_pcie_root_port(0x58, 0x0010_0044, link_sts, 0x0040);
+}
 
 impl Am4 {
     pub fn new(
@@ -1309,9 +1328,7 @@ impl Am4 {
         let mut add_fn = |bdf: Bdf, id: Identity, populated_rp: bool| {
             let mut func = PcieFunction::new(id);
             if id.header_type & 0x7f == 1 {
-                func.header.configure_type1_bridge();
-                let link_sts = if populated_rp { 0x2043 } else { 0x0043 };
-                func.configure_pcie_root_port(0x58, 0x0010_0044, link_sts, 0x0040);
+                configure_root_port(&mut func, populated_rp);
             } else {
                 for i in 0..6 {
                     func.header.set_unused_bar(i);
@@ -1517,6 +1534,7 @@ impl Am4 {
             nvme_bridge,
             promontory: None,
             nvme: None,
+            vga: None,
             psp_mmio_proxy,
             io: AddressMap::new(),
             mmio: AddressMap::new(),
@@ -1529,6 +1547,20 @@ impl Am4 {
 
     pub fn attach_nvme(&mut self, data: Vec<u8>) {
         self.nvme = Some(Nvme::new_with_intx(data));
+    }
+
+    /// Plugs a display card into the x16 slot and trains its root port.
+    pub fn attach_vga(&mut self, card: AstVga) {
+        let mut port = PcieFunction::new(Identity {
+            vendor: AMD_VENDOR,
+            device: self.cpu.pci_ids().3,
+            revision: 0,
+            class: 0x06_04_00,
+            header_type: 0x01,
+        });
+        configure_root_port(&mut port, true);
+        self.pci_functions.insert(self.cpu.graphics_bridge(), port);
+        self.vga = Some(card);
     }
 
     pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
@@ -1674,6 +1706,15 @@ impl Am4 {
         {
             return Some(Hit::new(nvme.config_mut(), reg, "nvme"));
         }
+        if self.vga.is_some()
+            && self.bridge_secondary_bus(self.cpu.graphics_bridge()) == Some(bdf.bus)
+        {
+            return self
+                .vga
+                .as_mut()
+                .filter(|_| bdf.device == 0 && bdf.function == 0)
+                .map(|vga| Hit::new(vga.config_mut(), reg, "vga"));
+        }
         if let Some(sec) = self.bridge_secondary_bus(Bdf::new(0, 8, 1))
             && bdf.bus == sec
             && bdf.device == 0
@@ -1750,6 +1791,18 @@ impl Chipset for Am4 {
                 .nvme
                 .as_mut()
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
+        }
+
+        if let Some((bar, base, _)) = self.vga.as_ref().and_then(|vga| {
+            vga.mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| (base..base + len).contains(&addr))
+        }) {
+            return self
+                .vga
+                .as_mut()
+                .and_then(|vga| vga.bar_device_for(bar))
+                .map(|dev| Hit::new(dev, addr - base, "vga-mmio"));
         }
 
         // 4. PSP BAR MMIO (if programmed and enabled)
