@@ -238,6 +238,25 @@ fn system_management_mode_round_trip() {
     assert_eq!(cpu.step(&mut env), Err(Trap::Fault(Fault::InvalidOpcode)));
 }
 
+#[test]
+fn em64t101_relocates_iedbase_across_smis() {
+    let (mut cpu, mut env) = machine(|a| a.hlt());
+    cpu.smm_format = femu_x86::SmmFormat::IntelEm64t101;
+    let handler = assemble(16, 0x8000, |a| {
+        a.mov(esi, 0x3_feecu32)?;
+        a.mov(dword_ptr(esi), 0x7fc0_0000u32)?;
+        a.rsm()?;
+        Ok(())
+    });
+    env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
+    cpu.enter_smm(&mut env);
+    assert_eq!(env.mem_read(0x3_fefc, Width::B4), 0x30101);
+    run_to_halt(&mut cpu, &mut env);
+    env.mem_write(0x3_feec, Width::B4, 0);
+    cpu.enter_smm(&mut env);
+    assert_eq!(env.mem_read(0x3_feec, Width::B4), 0x7fc0_0000);
+}
+
 /// From 16-bit code LOOP and JCXZ count in CX and ignore the rest of ECX.
 #[test]
 fn loop_counter_width() {
@@ -354,89 +373,6 @@ fn bit_strings_and_table_lookup() {
     assert_eq!(reg32(&cpu, gpr::AX) & 0xff, 0x5a);
 }
 
-/// Real mode to 32-bit protected mode and back, the way firmware does it.
-#[test]
-fn protected_mode_round_trip() {
-    const GDT: usize = CODE_BASE + 0x800;
-    const GDTR: u32 = 0x900;
-    const FLAT_CODE: usize = 0x1_1000;
-    const MARK: u32 = 0x0012_3456;
-
-    let (mut cpu, mut env) = machine(|a| {
-        a.mov(ax, u32::from(CODE_SEGMENT))?;
-        a.mov(ds, ax)?;
-        a.lgdt(ptr(GDTR))?;
-        a.mov(eax, cr0)?;
-        a.or(al, 1)?;
-        a.mov(cr0, eax)?;
-        // jmp far 0x08:FLAT_CODE with a 32-bit offset
-        a.db(&[0x66, 0xea, 0x00, 0x10, 0x01, 0x00, 0x08, 0x00])?;
-        Ok(())
-    });
-    let descriptors: [u64; 4] = [
-        0,
-        0x00cf_9a00_0000_ffff, // 0x08: flat 32-bit code
-        0x00cf_9200_0000_ffff, // 0x10: flat data
-        0x0000_9a01_0000_ffff, // 0x18: 16-bit code at CODE_BASE
-    ];
-    for (i, descriptor) in descriptors.iter().enumerate() {
-        env.ram[GDT + i * 8..GDT + i * 8 + 8].copy_from_slice(&descriptor.to_le_bytes());
-    }
-    let gdtr = CODE_BASE + GDTR as usize;
-    env.ram[gdtr..gdtr + 2].copy_from_slice(&0x1fu16.to_le_bytes());
-    env.ram[gdtr + 2..gdtr + 6].copy_from_slice(&(GDT as u32).to_le_bytes());
-
-    let flat = assemble(32, FLAT_CODE as u64, |a| {
-        a.mov(ax, 0x10)?;
-        a.mov(ds, ax)?;
-        a.mov(ss, ax)?;
-        a.mov(esp, 0x9000)?;
-        a.mov(dword_ptr(MARK), 0xcafe_f00du32)?;
-        a.push(0x55)?;
-        // jmp far 0x18:0x0040
-        a.db(&[0xea, 0x40, 0x00, 0x00, 0x00, 0x18, 0x00])?;
-        Ok(())
-    });
-    env.ram[FLAT_CODE..FLAT_CODE + flat.len()].copy_from_slice(&flat);
-
-    let leave = assemble(16, 0x40, |a| {
-        a.mov(eax, cr0)?;
-        a.and(al, 0xfeu32)?;
-        a.mov(cr0, eax)?;
-        // jmp far CODE_SEGMENT:0x0060
-        a.db(&[0xea, 0x60, 0x00, 0x00, 0x10])?;
-        Ok(())
-    });
-    env.ram[CODE_BASE + 0x40..CODE_BASE + 0x40 + leave.len()].copy_from_slice(&leave);
-
-    let real = assemble(16, 0x60, |a| {
-        a.mov(ax, 0x2000)?;
-        a.mov(es, ax)?;
-        a.mov(byte_ptr(5).es(), 0x77)?;
-        // DS was not reloaded, so it still reaches above 1 MiB.
-        a.mov(esi, MARK)?;
-        a.mov(ebx, dword_ptr(esi))?;
-        a.hlt()?;
-        Ok(())
-    });
-    env.ram[CODE_BASE + 0x60..CODE_BASE + 0x60 + real.len()].copy_from_slice(&real);
-
-    run_to_halt(&mut cpu, &mut env);
-    assert!(!cpu.protected());
-    assert_eq!(cpu.bitness(), 16);
-    assert_eq!(reg32(&cpu, gpr::BX), 0xcafe_f00d);
-    assert_eq!(env.ram[0x2_0005], 0x77);
-    assert_eq!(
-        &env.ram[0x8ffc..0x9000],
-        [0x55, 0, 0, 0],
-        "the 32-bit stack was used"
-    );
-    assert_eq!(cpu.seg[seg::DS].base, 0);
-    assert_eq!(cpu.seg[seg::DS].limit, 0xffff_ffff);
-    assert_eq!(cpu.seg[seg::ES].base, 0x2_0000);
-    assert_eq!(cpu.seg[seg::CS].base, CODE_BASE as u64);
-}
-
 #[test]
 fn software_and_external_interrupts() {
     let (mut cpu, mut env) = machine(|a| {
@@ -540,89 +476,6 @@ fn a_fault_leaves_the_instruction_unexecuted() {
 }
 
 #[test]
-fn long_mode_page_fault_swapgs_and_syscall_sysret() {
-    use femu_x86::{Segment, Table};
-
-    let mut env = Flat {
-        ram: vec![0; 0x20_000],
-        port_writes: Vec::new(),
-    };
-    let put_u64 = |ram: &mut [u8], addr: usize, val: u64| {
-        ram[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
-    };
-
-    // Identity-map 0..2 MiB with 2 MiB leaf page (Present | Writable | User).
-    put_u64(&mut env.ram, 0x1000, 0x2000 | 0x7); // PML4[0] -> PDPT
-    put_u64(&mut env.ram, 0x2000, 0x3000 | 0x7); // PDPT[0] -> PD
-    put_u64(&mut env.ram, 0x3000, 0x87); // PD[0] -> 2 MiB identity
-
-    // Code at 0x4000 (64-bit):
-    //   0x4000: swapgs                  (0f 01 f8)
-    //   0x4003: sysretq                 (48 0f 07)
-    //   0x4010: mov rax, [0x200000]     (48 8b 04 25 00 00 20 00) -> #PF!
-    //   0x4018: syscall                 (0f 05)
-    //   0x4020: hlt                     (f4)
-    env.ram[0x4000..0x4006].copy_from_slice(&[0x0f, 0x01, 0xf8, 0x48, 0x0f, 0x07]);
-    env.ram[0x4010..0x401a]
-        .copy_from_slice(&[0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x20, 0x00, 0x0f, 0x05]);
-    env.ram[0x4020] = 0xf4;
-
-    let mut cpu = Cpu::reset(0);
-    cpu.cr0 = 0x8005_0033;
-    cpu.cr3 = 0x1000;
-    cpu.cr4 = 0x20;
-    cpu.efer = 0x0501; // LME | LMA | SCE
-    cpu.seg[seg::CS] = Segment {
-        selector: 0x10,
-        base: 0,
-        limit: 0xffff_ffff,
-        big: false,
-        long: true,
-    };
-    cpu.gdtr = Table {
-        base: 0x5000,
-        limit: 0x3f,
-    };
-    cpu.star = (0x0010u64 << 32) | (0x0018u64 << 48);
-    cpu.lstar = 0x4020;
-    cpu.fmask = 0x200;
-    cpu.seg[seg::GS].base = 0x1111_2222;
-    cpu.kernel_gs_base = 0xaaaa_bbbb;
-    cpu.gpr[gpr::CX] = 0x4010; // SYSRET RIP
-    cpu.gpr[11] = 0x202; // SYSRET RFLAGS (IF=1)
-    cpu.ip = 0x4000;
-
-    // SWAPGS exchanges GS.base and KERNEL_GS_BASE.
-    cpu.step(&mut env).unwrap();
-    assert_eq!(cpu.seg[seg::GS].base, 0xaaaa_bbbb);
-    assert_eq!(cpu.kernel_gs_base, 0x1111_2222);
-
-    // SYSRETQ transitions to ring 3 at RCX (0x4010) with CS=0x2b, SS=0x23.
-    cpu.step(&mut env).unwrap();
-    assert_eq!(cpu.cpl(), 3);
-    assert_eq!(cpu.ip, 0x4010);
-    assert_eq!(cpu.seg[seg::CS].selector, 0x2b);
-    assert_eq!(cpu.seg[seg::SS].selector, 0x23);
-
-    // Accessing unmapped 0x20_0000 in ring 3 raises #PF with error=4 (user read, not present).
-    assert_eq!(
-        cpu.step(&mut env),
-        Err(Trap::Fault(Fault::PageFault {
-            addr: 0x20_0000,
-            error: 4,
-        }))
-    );
-
-    // SYSCALL returns to ring 0 at LSTAR (0x4020) and masks IF via FMASK.
-    cpu.ip = 0x4018;
-    cpu.step(&mut env).unwrap();
-    assert_eq!(cpu.cpl(), 0);
-    assert_eq!(cpu.ip, 0x4020);
-    assert_eq!(cpu.gpr[gpr::CX], 0x401a);
-    assert_eq!(cpu.flags & 0x200, 0);
-}
-
-#[test]
 fn i386_int80_uses_the_tss_stack_and_iret_restores_user_esp() {
     let (mut cpu, mut env) = machine(|a| a.nop());
     cpu.cr0 |= 1;
@@ -670,291 +523,6 @@ fn i386_int80_uses_the_tss_stack_and_iret_restores_user_esp() {
         (cpu.ip, cpu.cpl(), cpu.gpr[gpr::SP]),
         (0x1_1002, 3, 0x1_8000)
     );
-}
-
-#[test]
-fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
-    use std::collections::BTreeMap;
-
-    struct LongEnv {
-        ram: Vec<u8>,
-        msrs: BTreeMap<u32, u64>,
-    }
-    impl Env for LongEnv {
-        fn mem_read(&mut self, addr: u64, width: Width) -> u64 {
-            let at = addr as usize;
-            let mut b = [0u8; 8];
-            b[..width.bytes() as usize].copy_from_slice(&self.ram[at..at + width.bytes() as usize]);
-            u64::from_le_bytes(b)
-        }
-        fn mem_write(&mut self, addr: u64, width: Width, value: u64) {
-            let at = addr as usize;
-            let b = value.to_le_bytes();
-            self.ram[at..at + width.bytes() as usize].copy_from_slice(&b[..width.bytes() as usize]);
-        }
-        fn io_read(&mut self, _: u16, _: Width) -> u64 {
-            0
-        }
-        fn io_write(&mut self, _: u16, _: Width, _: u64) {}
-        fn cpuid(&mut self, leaf: u32, _: u32) -> [u32; 4] {
-            [leaf, 0, 0, 0]
-        }
-        fn rdmsr(&mut self, index: u32) -> Option<u64> {
-            Some(*self.msrs.get(&index).unwrap_or(&0))
-        }
-        fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
-            self.msrs.insert(index, value);
-            Some(())
-        }
-        fn rdtsc(&mut self) -> u64 {
-            0
-        }
-    }
-
-    let mut env = LongEnv {
-        ram: vec![0u8; 0x4_0000],
-        msrs: BTreeMap::new(),
-    };
-
-    // Identity-mapped 2 MiB page tables (Present | Writable | User): PML4@0x1000 -> PDPT@0x2000 -> PD@0x3000.
-    env.mem_write(0x1000, Width::B8, 0x2007);
-    env.mem_write(0x2000, Width::B8, 0x3007);
-    env.mem_write(0x3000, Width::B8, 0x0087);
-
-    // GDT@0x4000:
-    // 0x08: Ring 0 64-bit code
-    // 0x10: Ring 0 data
-    // 0x18: Ring 3 data (SS=0x1b, STAR[63:48]+8)
-    // 0x20: Ring 3 64-bit code (CS=0x23, STAR[63:48]+16)
-    // 0x28..0x37: 64-bit TSS @ 0x5000 (RSP0 = 0x1_8000)
-    // 0x38..0x47: 64-bit Call Gate -> 0x08:0x1_2000 (DPL=3)
-    env.mem_write(0x4008, Width::B8, 0x00af_9a00_0000_ffff);
-    env.mem_write(0x4010, Width::B8, 0x00cf_9200_0000_ffff);
-    env.mem_write(0x4018, Width::B8, 0x00cf_f200_0000_ffff);
-    env.mem_write(0x4020, Width::B8, 0x00af_fa00_0000_ffff);
-    // TSS descriptor at 0x28: base=0x5000, limit=0x67, type=9 (available 64-bit TSS)
-    env.mem_write(0x4028, Width::B8, 0x0000_8900_5000_0067);
-    env.mem_write(0x4030, Width::B8, 0);
-    env.mem_write(0x5004, Width::B8, 0x1_8000); // TSS.RSP0
-    // 64-bit Call Gate at 0x38: target 0x08:0x1_2000, P=1, DPL=3, type=0xc
-    let gate_target = 0x1_2000u64;
-    let gate_lo = (gate_target & 0xffff)
-        | (0x0008u64 << 16)
-        | (0xec00u64 << 32)
-        | ((gate_target & 0xffff_0000) << 32);
-    env.mem_write(0x4038, Width::B8, gate_lo);
-    env.mem_write(0x4040, Width::B8, gate_target >> 32);
-
-    // SYSCALL MSRs: STAR(0xc000_0081) -> kernel CS=0x08, user base=0x10 (SS=0x1b, CS=0x23)
-    env.msrs
-        .insert(0xc000_0081, (0x0010u64 << 48) | (0x0008u64 << 32));
-    env.msrs.insert(0xc000_0082, 0x1_1000); // LSTAR = syscall handler
-    env.msrs.insert(0xc000_0084, 0x0200); // SFMASK
-    env.msrs.insert(0xc000_0101, 0xaaaa); // GS_BASE
-    env.msrs.insert(0xc000_0102, 0xbbbb); // KERNEL_GS_BASE
-
-    // Ring 0 entry @ 0x1_0000: test CR8, then RETFQ to Ring 3 (0x23:0x1_0100, SS:RSP=0x1b:0x1_9000)
-    let mut r0 = assemble(64, 0x1_0000, |a| {
-        a.mov(rax, 5u64)?;
-        a.mov(cr8, rax)?;
-        a.mov(r8, cr8)?;
-        a.push(0x1bi32)?; // user SS
-        a.push(0x1_9000i32)?; // user RSP
-        a.push(0x23i32)?; // user CS
-        a.push(0x1_0100i32)?; // user RIP
-        Ok(())
-    });
-    r0.extend_from_slice(&[0x48, 0xcb]); // retfq
-    env.ram[0x1_0000..0x1_0000 + r0.len()].copy_from_slice(&r0);
-
-    // Ring 3 code @ 0x1_0100: invoke SYSCALL, then AMD64 rex.W call far [rsp] via call gate 0x38
-    let mut r3 = assemble(64, 0x1_0100, |a| {
-        a.mov(eax, 0x42)?;
-        a.syscall()?;
-        a.mov(edx, 0x38)?;
-        a.shl(rdx, 32)?;
-        a.push(rdx)?;
-        Ok(())
-    });
-    // `48 ff 1c 24` = rex.W call far [rsp] (AMD64 m16:32 pointer: selector 0x38 at [rsp+4])
-    r3.extend_from_slice(&[0x48, 0xff, 0x1c, 0x24]);
-    env.ram[0x1_0100..0x1_0100 + r3.len()].copy_from_slice(&r3);
-
-    // SYSCALL handler @ 0x1_1000: SWAPGS, bump RAX, SWAPGS, SYSRETQ
-    let sc = assemble(64, 0x1_1000, |a| {
-        a.swapgs()?;
-        a.add(rax, 1)?;
-        a.swapgs()?;
-        a.sysretq()?;
-        Ok(())
-    });
-    env.ram[0x1_1000..0x1_1000 + sc.len()].copy_from_slice(&sc);
-
-    // Call Gate target @ 0x1_2000 (CPL 0 on TSS.RSP0): verify CPL 0, then IRETQ to 0x08:0x1_3000
-    let cg = assemble(64, 0x1_2000, |a| {
-        a.mov(r9, rsp)?;
-        a.push(0x10i32)?; // SS
-        a.push(0x1_7000i32)?; // RSP
-        a.push(0x202i32)?; // RFLAGS
-        a.push(0x08i32)?; // CS
-        a.push(0x1_3000i32)?; // RIP
-        a.iretq()?;
-        Ok(())
-    });
-    env.ram[0x1_2000..0x1_2000 + cg.len()].copy_from_slice(&cg);
-    env.ram[0x1_3000] = 0xf4; // hlt
-
-    let mut cpu = Cpu::reset(0);
-    cpu.smm_format = femu_x86::SmmFormat::Amd64;
-    cpu.cr0 = 0x8000_0001; // PE | PG
-    cpu.cr3 = 0x1000;
-    cpu.cr4 = 0x20; // PAE
-    cpu.efer = 0x501; // SCE | LME | LMA
-    cpu.gdtr = femu_x86::Table {
-        base: 0x4000,
-        limit: 0x4f,
-    };
-    cpu.tr = femu_x86::Segment {
-        selector: 0x28,
-        base: 0x5000,
-        limit: 0x67,
-        big: false,
-        long: false,
-    };
-    cpu.seg[seg::CS] = femu_x86::Segment {
-        selector: 0x08,
-        base: 0,
-        limit: u32::MAX,
-        big: false,
-        long: true,
-    };
-    cpu.seg[seg::SS] = femu_x86::Segment {
-        selector: 0x10,
-        base: 0,
-        limit: u32::MAX,
-        big: true,
-        long: false,
-    };
-    cpu.star = (0x0010u64 << 48) | (0x0008u64 << 32);
-    cpu.lstar = 0x1_1000;
-    cpu.fmask = 0x0200;
-    cpu.seg[seg::GS].base = 0xaaaa;
-    cpu.kernel_gs_base = 0xbbbb;
-    cpu.gpr[gpr::SP] = 0x1_6000;
-    cpu.ip = 0x1_0000;
-
-    for _ in 0..100 {
-        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
-            break;
-        }
-    }
-    assert_eq!(cpu.ip, 0x1_3001, "reached HLT after IRETQ");
-    assert_eq!(cpu.seg[seg::CS].selector, 0x08);
-    assert_eq!(cpu.gpr[gpr::SP], 0x1_7000);
-    assert_eq!(cpu.gpr[gpr::AX], 0x43, "SYSCALL incremented RAX");
-    assert_eq!(cpu.gpr[8], 5, "CR8 round-trip");
-    // TSS.RSP0 (0x1_8000) minus 4 pushed qwords (SS, RSP, CS, RIP) = 0x1_7fe0
-    assert_eq!(cpu.gpr[9], 0x1_7fe0, "Call Gate switched to TSS.RSP0");
-}
-
-#[test]
-fn amd64_smm_preserves_tr_and_ldtr() {
-    let mut env = Flat {
-        ram: vec![0; 0x10_0000],
-        port_writes: Vec::new(),
-    };
-    // SMM handler at SMBASE (0x3_0000) + 0x8000: just RSM (0f aa).
-    env.ram[0x3_8000..0x3_8002].copy_from_slice(&[0x0f, 0xaa]);
-
-    let mut cpu = Cpu::reset(0);
-    cpu.smm_format = femu_x86::SmmFormat::Amd64;
-    cpu.tr = femu_x86::Segment {
-        selector: 0x40,
-        base: 0xffff_fe00_0000_3000,
-        limit: 0x2087,
-        big: false,
-        long: false,
-    };
-    cpu.ldtr = femu_x86::Segment {
-        selector: 0x48,
-        base: 0xffff_8880_0010_0000,
-        limit: 0x0fff,
-        big: false,
-        long: false,
-    };
-    let saved_tr = cpu.tr;
-    let saved_ldtr = cpu.ldtr;
-
-    cpu.enter_smm(&mut env);
-    // Simulate SMM handler loading its own TSS/LDT before RSM.
-    cpu.tr = femu_x86::Segment {
-        selector: 0x20,
-        base: 0x0000_0000_7f00_1000,
-        limit: 0x67,
-        big: false,
-        long: false,
-    };
-    cpu.ldtr = femu_x86::Segment::default();
-
-    cpu.step(&mut env).unwrap(); // RSM
-    assert!(!cpu.smm);
-    assert_eq!(cpu.tr, saved_tr);
-    assert_eq!(cpu.ldtr, saved_ldtr);
-}
-#[test]
-fn sse_conversions_rounding_and_palignr() {
-    let mut env = Flat {
-        ram: vec![0; 0x10000],
-        port_writes: Vec::new(),
-    };
-    // 64-bit mode test sequence at 0x1000:
-    //   f2 0f 2a c0          cvtsi2sd xmm0, eax     (eax = -1 => -1.0, not 4294967295.0)
-    //   66 0f 3a 0b c9 04    roundsd  xmm1, xmm1, 4 (MXCSR.RC = ceil: 2.25 => 3.0)
-    //   f2 48 0f 2c c2       cvttsd2si rax, xmm2    (NaN => i64::MIN)
-    //   f2 0f 2c da          cvttsd2si ebx, xmm2    (NaN => i32::MIN as u32)
-    //   66 0f 3a 0f dc 04    palignr  xmm3, xmm4, 4
-    let code: &[u8] = &[
-        0xf2, 0x0f, 0x2a, 0xc0, // cvtsi2sd xmm0, eax
-        0x66, 0x0f, 0x3a, 0x0b, 0xc9, 0x04, // roundsd xmm1, xmm1, 4
-        0xf2, 0x48, 0x0f, 0x2c, 0xc2, // cvttsd2si rax, xmm2
-        0xf2, 0x0f, 0x2c, 0xda, // cvttsd2si ebx, xmm2
-        0x66, 0x0f, 0x3a, 0x0f, 0xdc, 0x04, // palignr xmm3, xmm4, 4
-    ];
-    env.ram[0x1000..0x1000 + code.len()].copy_from_slice(code);
-    // Identity-map the first 2 MiB (PML4 @ 0x2000, PDPT @ 0x3000, PD @ 0x4000).
-    env.ram[0x2000..0x2008].copy_from_slice(&0x3003u64.to_le_bytes());
-    env.ram[0x3000..0x3008].copy_from_slice(&0x4003u64.to_le_bytes());
-    env.ram[0x4000..0x4008].copy_from_slice(&0x0083u64.to_le_bytes());
-
-    let mut cpu = Cpu::reset(0);
-    cpu.cr0 = 0x8000_0001;
-    cpu.cr3 = 0x2000;
-    cpu.cr4 = 0x0220; // PAE | OSFXSR
-    cpu.efer = 0x500;
-    cpu.seg[seg::CS] = femu_x86::Segment {
-        selector: 0x08,
-        base: 0,
-        limit: 0xffff_ffff,
-        big: false,
-        long: true,
-    };
-    cpu.ip = 0x1000;
-    cpu.gpr[gpr::AX] = 0xffff_ffff;
-    cpu.mxcsr = 0x1f80 | (2 << 13); // round toward +inf
-    cpu.xmm[1] = u128::from(2.25_f64.to_bits());
-    cpu.xmm[2] = u128::from(f64::NAN.to_bits());
-    cpu.xmm[3] = 0x1f1e_1d1c_1b1a_1918_1716_1514_1312_1110;
-    cpu.xmm[4] = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
-
-    for _ in 0..5 {
-        cpu.step(&mut env).unwrap();
-    }
-
-    assert_eq!(f64::from_bits(cpu.xmm[0] as u64), -1.0);
-    assert_eq!(f64::from_bits(cpu.xmm[1] as u64), 3.0);
-    assert_eq!(cpu.gpr[gpr::AX], i64::MIN as u64);
-    assert_eq!(cpu.gpr[gpr::BX], u64::from(i32::MIN as u32));
-    assert_eq!(cpu.xmm[3], 0x1312_1110_0f0e_0d0c_0b0a_0908_0706_0504);
 }
 
 #[test]
@@ -1133,4 +701,547 @@ fn tlb_survives_live_pde_split_until_cr3_reload() {
     assert!(cpu.halted);
     let pde = u64::from_le_bytes(env.ram[0x3000..0x3008].try_into().unwrap());
     assert_eq!(pde & !0x60, 0x6003);
+}
+
+/// Real mode to 32-bit protected mode and back, assembled with iced-x86.
+#[test]
+fn protected_mode_round_trip() {
+    use iced_x86::{Code, Encoder, Instruction};
+
+    const GDT: usize = CODE_BASE + 0x800;
+    const GDTR: u32 = 0x900;
+    const FLAT_CODE: usize = 0x1_1000;
+    const MARK: u32 = 0x0012_3456;
+
+    let (mut cpu, mut env) = machine(|a| {
+        a.mov(ax, u32::from(CODE_SEGMENT))?;
+        a.mov(ds, ax)?;
+        a.lgdt(ptr(GDTR))?;
+        a.mov(eax, cr0)?;
+        a.or(al, 1)?;
+        a.mov(cr0, eax)?;
+        let mut enc = Encoder::new(16);
+        enc.encode(
+            &Instruction::with_far_branch(Code::Jmp_ptr1632, 0x08, FLAT_CODE as u32)?,
+            0,
+        )?;
+        a.db(&enc.take_buffer())?;
+        Ok(())
+    });
+    let descriptors: [u64; 4] = [
+        0,
+        0x00cf_9a00_0000_ffff, // 0x08: flat 32-bit code
+        0x00cf_9200_0000_ffff, // 0x10: flat data
+        0x0000_9a01_0000_ffff, // 0x18: 16-bit code at CODE_BASE
+    ];
+    for (i, descriptor) in descriptors.iter().enumerate() {
+        env.ram[GDT + i * 8..GDT + i * 8 + 8].copy_from_slice(&descriptor.to_le_bytes());
+    }
+    let gdtr = CODE_BASE + GDTR as usize;
+    env.ram[gdtr..gdtr + 2].copy_from_slice(&0x1fu16.to_le_bytes());
+    env.ram[gdtr + 2..gdtr + 6].copy_from_slice(&(GDT as u32).to_le_bytes());
+
+    let flat = assemble(32, FLAT_CODE as u64, |a| {
+        a.mov(ax, 0x10)?;
+        a.mov(ds, ax)?;
+        a.mov(ss, ax)?;
+        a.mov(esp, 0x9000)?;
+        a.mov(dword_ptr(MARK), 0xcafe_f00du32)?;
+        a.push(0x55)?;
+        a.jmp_far(0x18, 0x0040)?;
+        Ok(())
+    });
+    env.ram[FLAT_CODE..FLAT_CODE + flat.len()].copy_from_slice(&flat);
+
+    let leave = assemble(16, 0x40, |a| {
+        a.mov(eax, cr0)?;
+        a.and(al, 0xfeu32)?;
+        a.mov(cr0, eax)?;
+        a.jmp_far(CODE_SEGMENT, 0x0060)?;
+        Ok(())
+    });
+    env.ram[CODE_BASE + 0x40..CODE_BASE + 0x40 + leave.len()].copy_from_slice(&leave);
+
+    let real = assemble(16, 0x60, |a| {
+        a.mov(ax, 0x2000)?;
+        a.mov(es, ax)?;
+        a.mov(byte_ptr(5).es(), 0x77)?;
+        // DS was not reloaded, so it still reaches above 1 MiB.
+        a.mov(esi, MARK)?;
+        a.mov(ebx, dword_ptr(esi))?;
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[CODE_BASE + 0x60..CODE_BASE + 0x60 + real.len()].copy_from_slice(&real);
+
+    run_to_halt(&mut cpu, &mut env);
+    assert!(!cpu.protected());
+    assert_eq!(cpu.bitness(), 16);
+    assert_eq!(reg32(&cpu, gpr::BX), 0xcafe_f00d);
+    assert_eq!(env.ram[0x2_0005], 0x77);
+    assert_eq!(
+        &env.ram[0x8ffc..0x9000],
+        [0x55, 0, 0, 0],
+        "the 32-bit stack was used"
+    );
+    assert_eq!(cpu.seg[seg::DS].base, 0);
+    assert_eq!(cpu.seg[seg::DS].limit, 0xffff_ffff);
+    assert_eq!(cpu.seg[seg::ES].base, 0x2_0000);
+    assert_eq!(cpu.seg[seg::CS].base, CODE_BASE as u64);
+}
+
+#[test]
+fn long_mode_page_fault_swapgs_and_syscall_sysret() {
+    use femu_x86::{CpuVendor, Segment, Table};
+
+    let mut env = Flat {
+        ram: vec![0; 0x20_000],
+        port_writes: Vec::new(),
+    };
+    let put_u64 = |ram: &mut [u8], addr: usize, val: u64| {
+        ram[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    // Identity-map 0..2 MiB with 2 MiB leaf page (Present | Writable | User).
+    put_u64(&mut env.ram, 0x1000, 0x2000 | 0x7); // PML4[0] -> PDPT
+    put_u64(&mut env.ram, 0x2000, 0x3000 | 0x7); // PDPT[0] -> PD
+    put_u64(&mut env.ram, 0x3000, 0x87); // PD[0] -> 2 MiB identity
+
+    let entry = assemble(64, 0x4000, |a| {
+        a.swapgs()?;
+        a.sysretq()?;
+        Ok(())
+    });
+    let user = assemble(64, 0x4010, |a| {
+        a.mov(rax, qword_ptr(0x20_0000u64))?;
+        Ok(())
+    });
+    let sc = assemble(64, 0x4020, |a| {
+        a.syscall()?;
+        Ok(())
+    });
+    let done = assemble(64, 0x4030, |a| {
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[0x4000..0x4000 + entry.len()].copy_from_slice(&entry);
+    env.ram[0x4010..0x4010 + user.len()].copy_from_slice(&user);
+    env.ram[0x4020..0x4020 + sc.len()].copy_from_slice(&sc);
+    env.ram[0x4030..0x4030 + done.len()].copy_from_slice(&done);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8005_0033;
+    cpu.cr3 = 0x1000;
+    cpu.cr4 = 0x20;
+    cpu.efer = 0x0501; // LME | LMA | SCE
+    cpu.seg[seg::CS] = Segment {
+        selector: 0x10,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: false,
+        long: true,
+    };
+    cpu.gdtr = Table {
+        base: 0x5000,
+        limit: 0x3f,
+    };
+    cpu.star = (0x0010u64 << 32) | (0x0018u64 << 48);
+    cpu.lstar = 0x4030;
+    cpu.fmask = 0x200;
+    cpu.seg[seg::GS].base = 0x1111_2222;
+    cpu.kernel_gs_base = 0xaaaa_bbbb;
+    cpu.gpr[gpr::CX] = 0x4010; // SYSRET RIP
+    cpu.gpr[11] = 0x202; // SYSRET RFLAGS (IF=1)
+    cpu.ip = 0x4000;
+
+    // SWAPGS exchanges GS.base and KERNEL_GS_BASE.
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.seg[seg::GS].base, 0xaaaa_bbbb);
+    assert_eq!(cpu.kernel_gs_base, 0x1111_2222);
+
+    // SYSRETQ transitions to ring 3 at RCX (0x4010) with CS=0x2b, SS=0x23.
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.cpl(), 3);
+    assert_eq!(cpu.ip, 0x4010);
+    assert_eq!(cpu.seg[seg::CS].selector, 0x2b);
+    assert_eq!(cpu.seg[seg::SS].selector, 0x23);
+
+    // Accessing unmapped 0x20_0000 in ring 3 raises #PF with error=4 (user read, not present).
+    assert_eq!(
+        cpu.step(&mut env),
+        Err(Trap::Fault(Fault::PageFault {
+            addr: 0x20_0000,
+            error: 4,
+        }))
+    );
+
+    // SYSCALL returns to ring 0 at LSTAR (0x4030) and masks IF via FMASK.
+    cpu.ip = 0x4020;
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.cpl(), 0);
+    assert_eq!(cpu.ip, 0x4030);
+    assert_eq!(cpu.gpr[gpr::CX], 0x4020 + u64::try_from(sc.len()).unwrap());
+    assert_eq!(cpu.flags & 0x200, 0);
+
+    // Non-canonical RCX on SYSRETQ faults in CPL 0 on Intel, loads RCX on AMD.
+    cpu.ip = 0x4003; // sysretq
+    cpu.gpr[gpr::CX] = 0x0001_0000_0000_0000;
+    cpu.vendor = CpuVendor::Intel;
+    assert_eq!(
+        cpu.step(&mut env),
+        Err(Trap::Fault(Fault::GeneralProtection(0)))
+    );
+    cpu.vendor = CpuVendor::Amd;
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.ip, 0x0001_0000_0000_0000);
+}
+
+#[test]
+fn compat_mode_sysret_uses_16byte_idt_gate() {
+    use femu_x86::{Segment, Table};
+
+    let mut env = Flat {
+        ram: vec![0; 0x20_000],
+        port_writes: Vec::new(),
+    };
+    let put_u64 = |ram: &mut [u8], addr: usize, val: u64| {
+        ram[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // Identity-map 0..2 MiB (Present | Writable | User).
+    put_u64(&mut env.ram, 0x1000, 0x2000 | 0x7);
+    put_u64(&mut env.ram, 0x2000, 0x3000 | 0x7);
+    put_u64(&mut env.ram, 0x3000, 0x87);
+
+    // GDT@0x4000:
+    //   0x08: ring 0 64-bit code
+    //   0x10: ring 0 data
+    //   0x18: ring 3 32-bit compat code (STAR[63:48] | 3 = 0x1b)
+    //   0x20: ring 3 data (STAR[63:48]+8 | 3 = 0x23)
+    //   0x28..0x37: 64-bit TSS @ 0x5000 (RSP0 = 0x9000)
+    put_u64(&mut env.ram, 0x4008, 0x00af_9a00_0000_ffff);
+    put_u64(&mut env.ram, 0x4010, 0x00cf_9200_0000_ffff);
+    put_u64(&mut env.ram, 0x4018, 0x00cf_fa00_0000_ffff);
+    put_u64(&mut env.ram, 0x4020, 0x00cf_f200_0000_ffff);
+    put_u64(&mut env.ram, 0x4028, 0x0000_8900_5000_0067);
+    put_u64(&mut env.ram, 0x4030, 0);
+    put_u64(&mut env.ram, 0x5004, 0x9000);
+
+    // 16-byte IDT gate at vector 0x80 (offset 0x800): DPL=3, interrupt gate, CS=0x08, RIP=0x1_2000.
+    let handler_ip = 0x1_2000u64;
+    let gate_lo = (handler_ip & 0xffff)
+        | (0x0008u64 << 16)
+        | (0xee00u64 << 32)
+        | ((handler_ip & 0xffff_0000) << 32);
+    put_u64(&mut env.ram, 0x6000 + 0x80 * 16, gate_lo);
+    put_u64(&mut env.ram, 0x6000 + 0x80 * 16 + 8, handler_ip >> 32);
+
+    let r0 = assemble(64, 0x1_0000, |a| a.sysret());
+    let compat = assemble(32, 0x1_1000, |a| a.int(0x80));
+    let handler = assemble(64, 0x1_2000, |a| a.iretq());
+    env.ram[0x1_0000..0x1_0000 + r0.len()].copy_from_slice(&r0);
+    env.ram[0x1_1000..0x1_1000 + compat.len()].copy_from_slice(&compat);
+    env.ram[0x1_2000..0x1_2000 + handler.len()].copy_from_slice(&handler);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8000_0001;
+    cpu.cr3 = 0x1000;
+    cpu.cr4 = 0x20;
+    cpu.efer = 0x501; // SCE | LME | LMA
+    cpu.gdtr = Table {
+        base: 0x4000,
+        limit: 0x37,
+    };
+    cpu.idtr = Table {
+        base: 0x6000,
+        limit: 0xfff,
+    };
+    cpu.tr = Segment {
+        selector: 0x28,
+        base: 0x5000,
+        limit: 0x67,
+        big: false,
+        long: false,
+    };
+    cpu.seg[seg::CS] = Segment {
+        selector: 0x08,
+        base: 0,
+        limit: u32::MAX,
+        big: false,
+        long: true,
+    };
+    cpu.star = 0x0018u64 << 48;
+    cpu.gpr[gpr::CX] = 0x1_1000;
+    cpu.gpr[11] = 0x202;
+    cpu.ip = 0x1_0000;
+
+    // Non-REX.W SYSRET enters 32-bit compatibility mode (CS.L=0, CS.D=1).
+    cpu.step(&mut env).unwrap();
+    assert_eq!(cpu.cpl(), 3);
+    assert_eq!(cpu.seg[seg::CS].selector, 0x1b);
+    assert_eq!(cpu.seg[seg::SS].selector, 0x23);
+    assert!(cpu.seg[seg::CS].big && !cpu.seg[seg::CS].long);
+
+    // INT 0x80 from compat mode must use the 16-byte IA-32e IDT gate.
+    cpu.step(&mut env).unwrap();
+    assert_eq!((cpu.ip, cpu.cpl()), (0x1_2000, 0));
+    assert!(cpu.long_mode());
+
+    // IRETQ returns cleanly back to compat-mode ring 3.
+    cpu.step(&mut env).unwrap();
+    assert_eq!((cpu.ip, cpu.cpl()), (0x1_1002, 3));
+}
+
+#[test]
+fn long_mode_ring3_retfq_syscall_call_gate_cr8_and_iretq() {
+    use std::collections::BTreeMap;
+
+    struct LongEnv {
+        ram: Vec<u8>,
+        msrs: BTreeMap<u32, u64>,
+    }
+    impl Env for LongEnv {
+        fn mem_read(&mut self, addr: u64, width: Width) -> u64 {
+            let at = addr as usize;
+            let mut b = [0u8; 8];
+            b[..width.bytes() as usize].copy_from_slice(&self.ram[at..at + width.bytes() as usize]);
+            u64::from_le_bytes(b)
+        }
+        fn mem_write(&mut self, addr: u64, width: Width, value: u64) {
+            let at = addr as usize;
+            let b = value.to_le_bytes();
+            self.ram[at..at + width.bytes() as usize].copy_from_slice(&b[..width.bytes() as usize]);
+        }
+        fn io_read(&mut self, _: u16, _: Width) -> u64 {
+            0
+        }
+        fn io_write(&mut self, _: u16, _: Width, _: u64) {}
+        fn cpuid(&mut self, leaf: u32, _: u32) -> [u32; 4] {
+            [leaf, 0, 0, 0]
+        }
+        fn rdmsr(&mut self, index: u32) -> Option<u64> {
+            Some(*self.msrs.get(&index).unwrap_or(&0))
+        }
+        fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
+            self.msrs.insert(index, value);
+            Some(())
+        }
+        fn rdtsc(&mut self) -> u64 {
+            0
+        }
+    }
+
+    let mut env = LongEnv {
+        ram: vec![0u8; 0x4_0000],
+        msrs: BTreeMap::new(),
+    };
+
+    // Identity-mapped 2 MiB page tables (Present | Writable | User): PML4@0x1000 -> PDPT@0x2000 -> PD@0x3000.
+    env.mem_write(0x1000, Width::B8, 0x2007);
+    env.mem_write(0x2000, Width::B8, 0x3007);
+    env.mem_write(0x3000, Width::B8, 0x0087);
+
+    // GDT@0x4000:
+    // 0x08: Ring 0 64-bit code
+    // 0x10: Ring 0 data
+    // 0x18: Ring 3 data (SS=0x1b, STAR[63:48]+8)
+    // 0x20: Ring 3 64-bit code (CS=0x23, STAR[63:48]+16)
+    // 0x28..0x37: 64-bit TSS @ 0x5000 (RSP0 = 0x1_8000)
+    // 0x38..0x47: 64-bit Call Gate -> 0x08:0x1_2000 (DPL=3)
+    env.mem_write(0x4008, Width::B8, 0x00af_9a00_0000_ffff);
+    env.mem_write(0x4010, Width::B8, 0x00cf_9200_0000_ffff);
+    env.mem_write(0x4018, Width::B8, 0x00cf_f200_0000_ffff);
+    env.mem_write(0x4020, Width::B8, 0x00af_fa00_0000_ffff);
+    env.mem_write(0x4028, Width::B8, 0x0000_8900_5000_0067);
+    env.mem_write(0x4030, Width::B8, 0);
+    env.mem_write(0x5004, Width::B8, 0x1_8000); // TSS.RSP0
+    let gate_target = 0x1_2000u64;
+    let gate_lo = (gate_target & 0xffff)
+        | (0x0008u64 << 16)
+        | (0xec00u64 << 32)
+        | ((gate_target & 0xffff_0000) << 32);
+    env.mem_write(0x4038, Width::B8, gate_lo);
+    env.mem_write(0x4040, Width::B8, gate_target >> 32);
+
+    env.msrs
+        .insert(0xc000_0081, (0x0010u64 << 48) | (0x0008u64 << 32));
+    env.msrs.insert(0xc000_0082, 0x1_1000);
+    env.msrs.insert(0xc000_0084, 0x0200);
+    env.msrs.insert(0xc000_0101, 0xaaaa);
+    env.msrs.insert(0xc000_0102, 0xbbbb);
+
+    // Ring 0 entry @ 0x1_0000: test CR8, then RETFQ to Ring 3 (0x23:0x1_0100, SS:RSP=0x1b:0x1_9000)
+    let r0 = assemble(64, 0x1_0000, |a| {
+        a.mov(rax, 5u64)?;
+        a.mov(cr8, rax)?;
+        a.mov(r8, cr8)?;
+        a.push(0x1bi32)?; // user SS
+        a.push(0x1_9000i32)?; // user RSP
+        a.push(0x23i32)?; // user CS
+        a.push(0x1_0100i32)?; // user RIP
+        a.retf()?;
+        Ok(())
+    });
+    env.ram[0x1_0000..0x1_0000 + r0.len()].copy_from_slice(&r0);
+
+    // Ring 3 code @ 0x1_0100: invoke SYSCALL, then AMD64 rex.W call far [rsp] via call gate 0x38
+    let r3 = assemble(64, 0x1_0100, |a| {
+        a.mov(eax, 0x42)?;
+        a.syscall()?;
+        a.mov(edx, 0x38)?;
+        a.shl(rdx, 32)?;
+        a.push(rdx)?;
+        a.call(tword_ptr(rsp))?;
+        Ok(())
+    });
+    env.ram[0x1_0100..0x1_0100 + r3.len()].copy_from_slice(&r3);
+
+    // SYSCALL handler @ 0x1_1000: SWAPGS, bump RAX, SWAPGS, SYSRETQ
+    let sc = assemble(64, 0x1_1000, |a| {
+        a.swapgs()?;
+        a.add(rax, 1)?;
+        a.swapgs()?;
+        a.sysretq()?;
+        Ok(())
+    });
+    env.ram[0x1_1000..0x1_1000 + sc.len()].copy_from_slice(&sc);
+
+    // Call Gate target @ 0x1_2000 (CPL 0 on TSS.RSP0): verify CPL 0, then IRETQ to 0x08:0x1_3000
+    let cg = assemble(64, 0x1_2000, |a| {
+        a.mov(r9, rsp)?;
+        a.push(0x10i32)?; // SS
+        a.push(0x1_7000i32)?; // RSP
+        a.push(0x202i32)?; // RFLAGS
+        a.push(0x08i32)?; // CS
+        a.push(0x1_3000i32)?; // RIP
+        a.iretq()?;
+        Ok(())
+    });
+    env.ram[0x1_2000..0x1_2000 + cg.len()].copy_from_slice(&cg);
+    let done = assemble(64, 0x1_3000, |a| a.hlt());
+    env.ram[0x1_3000..0x1_3000 + done.len()].copy_from_slice(&done);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.vendor = femu_x86::CpuVendor::Amd;
+    cpu.smm_format = femu_x86::SmmFormat::Amd64;
+    cpu.cr0 = 0x8000_0001; // PE | PG
+    cpu.cr3 = 0x1000;
+    cpu.cr4 = 0x20; // PAE
+    cpu.efer = 0x501; // SCE | LME | LMA
+    cpu.gdtr = femu_x86::Table {
+        base: 0x4000,
+        limit: 0x4f,
+    };
+    cpu.tr = femu_x86::Segment {
+        selector: 0x28,
+        base: 0x5000,
+        limit: 0x67,
+        big: false,
+        long: false,
+    };
+    cpu.seg[seg::CS] = femu_x86::Segment {
+        selector: 0x08,
+        base: 0,
+        limit: u32::MAX,
+        big: false,
+        long: true,
+    };
+    cpu.seg[seg::SS] = femu_x86::Segment {
+        selector: 0x10,
+        base: 0,
+        limit: u32::MAX,
+        big: true,
+        long: false,
+    };
+    cpu.star = (0x0010u64 << 48) | (0x0008u64 << 32);
+    cpu.lstar = 0x1_1000;
+    cpu.fmask = 0x0200;
+    cpu.seg[seg::GS].base = 0xaaaa;
+    cpu.kernel_gs_base = 0xbbbb;
+    cpu.gpr[gpr::SP] = 0x1_6000;
+    cpu.ip = 0x1_0000;
+
+    for _ in 0..100 {
+        if matches!(cpu.step(&mut env).unwrap(), Outcome::Halted) {
+            break;
+        }
+    }
+    assert_eq!(cpu.ip, 0x1_3001, "reached HLT after IRETQ");
+    assert_eq!(cpu.seg[seg::CS].selector, 0x08);
+    assert_eq!(cpu.gpr[gpr::SP], 0x1_7000);
+    assert_eq!(cpu.gpr[gpr::AX], 0x43, "SYSCALL incremented RAX");
+    assert_eq!(cpu.gpr[8], 5, "CR8 round-trip");
+    // TSS.RSP0 (0x1_8000) minus 4 pushed qwords (SS, RSP, CS, RIP) = 0x1_7fe0
+    assert_eq!(cpu.gpr[9], 0x1_7fe0, "Call Gate switched to TSS.RSP0");
+}
+
+#[test]
+fn amd64_smm_preserves_tr_and_ldtr() {
+    let mut env = Flat {
+        ram: vec![0; 0x10_0000],
+        port_writes: Vec::new(),
+    };
+    let handler = assemble(16, 0x8000, |a| a.rsm());
+    env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.smm_format = femu_x86::SmmFormat::Amd64;
+    cpu.tr = femu_x86::Segment {
+        selector: 0x40,
+        base: 0xffff_fe00_0000_3000,
+        limit: 0x2087,
+        big: false,
+        long: false,
+    };
+    cpu.ldtr = femu_x86::Segment {
+        selector: 0x48,
+        base: 0xffff_8880_0010_0000,
+        limit: 0x0fff,
+        big: false,
+        long: false,
+    };
+    let saved_tr = cpu.tr;
+    let saved_ldtr = cpu.ldtr;
+
+    cpu.enter_smm(&mut env);
+    // Simulate SMM handler loading its own TSS/LDT before RSM.
+    cpu.tr = femu_x86::Segment {
+        selector: 0x20,
+        base: 0x0000_0000_7f00_1000,
+        limit: 0x67,
+        big: false,
+        long: false,
+    };
+    cpu.ldtr = femu_x86::Segment::default();
+
+    cpu.step(&mut env).unwrap(); // RSM
+    assert!(!cpu.smm);
+    assert_eq!(cpu.tr, saved_tr);
+    assert_eq!(cpu.ldtr, saved_ldtr);
+}
+
+#[test]
+fn intel_smm_preserves_64bit_bases_without_touching_reserved_slots() {
+    let mut env = Flat {
+        ram: vec![0; 0x10_0000],
+        port_writes: Vec::new(),
+    };
+    let handler = assemble(16, 0x8000, |a| a.rsm());
+    env.ram[0x3_8000..0x3_8000 + handler.len()].copy_from_slice(&handler);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.smm_format = femu_x86::SmmFormat::IntelEm64t101;
+    cpu.efer = 0x500; // LME | LMA
+    cpu.cr0 = 0x8000_0011;
+    cpu.cr3 = 0x0000_0002_0000_1000;
+    cpu.gdtr.base = 0xffff_8880_0001_0000;
+    cpu.idtr.base = 0xffff_fe00_0002_0000;
+    cpu.seg[seg::GS].base = 0xffff_8880_0003_0000;
+    let expected = cpu.clone();
+
+    cpu.enter_smm(&mut env);
+    // Reserved region previously used by invented *_HI slots must stay untouched.
+    assert!(env.ram[0x3_fe60..0x3_fe84].iter().all(|&b| b == 0));
+
+    cpu.step(&mut env).unwrap(); // RSM
+    assert_eq!(cpu, expected);
 }

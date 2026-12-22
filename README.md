@@ -102,6 +102,25 @@ an absent TPM. The direct kernel boot path bypasses firmware raminit.
 and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
 postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
 
+### Testing Intel flash writes
+
+A BIOS-only build padded with `ff` has no Intel Flash Descriptor. On an X61
+or X220 the controller reports `FDV=0`, so firmware can boot but may refuse
+writes such as saving memory training. Prefer a complete image from your
+board. If you have only a padded build, the `with-ifd` example can supply
+an **emulation-only** descriptor. Give the BIOS offset in hex, for example
+`280000` on a stock 4 MiB X61, or `500000` on an 8 MiB X220.
+
+```sh
+cargo run --locked --release -p femu-spi --example with-ifd -- \
+    lenovo-x61-4m.pflash 280000 > x61-test.rom
+```
+
+The example requires erased padding and describes only the descriptor and
+BIOS regions. It does not reproduce the board's ME, GbE, straps or access
+permissions. Never flash this image. Use `--save-flash after.rom` and boot
+`after.rom` in a new process to test whether firmware reuses its data.
+
 ### M.2 sockets and the Framework 16 expansion bay
 
 `--disk` still populates the primary socket. Use `--nvme slot=file` for a
@@ -270,6 +289,58 @@ It requires the chipset to latch the event without a third input report.
 suspend and lid wake cycles, then checks the power supplies and thermal
 zones. See [the Linux test instructions](tests/linux/README.md#framework-16-lid).
 
+## ThinkPad T480 embedded controller
+
+`t480-ec` is a standalone ARC600 machine. It takes the **raw EC flash payload**,
+not the BIOS image, an FL2 update container, or an ELF. It starts at the flash
+reset vector and does not implement the silicon boot ROM. The Rust execution
+path needs no external emulator or scripting runtime. Use locally obtained
+images; no firmware is distributed with femu.
+
+```sh
+cargo run --release -p femu -- --machine t480-ec --no-trace --coverage \
+    --max-instructions 5000000 "$STOCK_EC"
+cargo run --release -p femu -- --machine t480-ec --ec-button-ms 35 \
+    --no-trace --max-instructions 10000000 "$RUST_EC"
+cargo run --release -p femu-mec1653 --example verify -- stock "$STOCK_EC"
+cargo run --release -p femu-mec1653 --example verify -- release "$RUST_EC"
+rustup target add x86_64-unknown-none
+cargo run --release -p femu-mec1653 --example ec0_host_exercise -- \
+    --flash "$RUST_EC" --expect-build-id T480RS01
+```
+
+The last example compiles a bare-metal Rust host guest and runs it in femu's
+x86-64 TestBoard alongside the ARC600. Port accesses advance the EC to the
+host clock with a sub-instruction remainder. The guest polls the real EC0
+mailbox, reads the H8 identity, writes and reads back USB control, and issues
+burst and query commands. This is not a complete T480 x86 chipset or a boot
+of fstart. The built-in guest also receives EC SCI (IRQ9) and keyboard (IRQ1) interrupts through a latched GPE and the 8259 PICs.
+
+For the optional instruction tests, set `ARC_GNU_ROOT` to a cross-toolchain
+directory containing `bin/arc-elf32-{as,ld,objcopy}` and run
+`cargo test -p femu-arc600 -- --include-ignored`.
+
+The stock checkpoint test requires N24HT37W and expects an unsupported VCI
+latch-reset read. It checks the firmware's startup sum loop, timer interrupts,
+ThinkEngine and EEPROM activity before that stop. Further cases run separately
+with bounded VCI readback hypotheses. A checkpoint is **not** a boot pass.
+The release test exercises the hardware-layout `T480RS01` button-wake image
+through host ports, modeled board signals and reset events. No PC or image
+hash selects a peripheral response. These tests are not flash approval.
+
+The checks compare completed MMIO transactions with frozen reference hashes
+for N24HT37W and a specific `T480RS01` build, not a transcript that supplies
+register values. The test hashes each `read|write 0xaddr/width 0xvalue` line
+in order, in lowercase hex with a trailing newline. The Rust reference uses
+40 C and no host input through 35,157,968 ns. Other firmware hashes still run
+the live scenarios but do not claim a bit-exact reference match.
+
+The EC uses a deterministic 16 ns per instruction, not a measured frequency.
+Memory accesses outside modeled flash, SRAM or documented peripheral subsets
+stop the run. `--coverage` also records partial models that do respond, including
+pin storage, erased EEPROM and assumed board inputs. MMIO offsets in this
+machine's snapshots are absolute. Use the full trace for FIFO and W1C order.
+
 ## Writing a device
 
 A device is a struct whose registers are fields; `#[derive(Device)]` supplies
@@ -328,21 +399,34 @@ the DIMMs' SPD images.
 ## Layout
 
 - `crates/bus`: `Device`, `Reg`, `Latch`, `Line`, `Clock`, RAM and ROM.
+- `crates/core`: architecture-agnostic runtime primitives: access tracing,
+  coverage auditing, generic runnable machine interface, 16550A UART, and
+  host-BMC links.
 - `crates/derive`: the `Device` derive macro.
+- `crates/arc600`: the ARCompact processor, independent of board devices.
+- `crates/mec1653`: the T480 EC machine, peripherals and board signals.
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait.
+- `crates/arm`: ARMv6 (`ARM1176JZF-S`) instruction interpreter, CP15, v6 MMU,
+  and SoC machine loop.
+- `crates/aspeed`: ASPEED AST2500 BMC SoC model implementing `femu_arm::Soc`.
 - `crates/pc`: what every PC has: the machine around a chipset, the 8259
   pair, the 8254, the I/O APIC and local APIC registers, 16550 UART, 8042
   keyboard controller, CMOS/RTC, ACPI EC, Super I/O, ATA/IDE PIO channel,
   and ACPI `_PRT` verification.
 - `crates/pci`: configuration header, BAR sizing, generic function, mechanism #1.
 - `crates/smbus`: the bus at protocol level and a serial EEPROM.
+- `crates/i2c`: DesignWare APB I2C controller, virtual `I2cBus`, HID-over-I2C
+  slave, and native ELAN touchpad models.
 - `crates/intel`: 945GM and GM965 with ICH7/ICH8, GMA950 display/GMBUS EDID,
   the ICH SMBus host, Yonah and Merom; Sandy Bridge (`sandybridge.rs`) with a
   6-series PCH (`bd82x6x.rs`: ME interface, HPET), its DRAM controller with a
   memory-training model (`snb_dram.rs`), graphics MMIO (`snb_igd.rs`) and the
   i5-2540M (`model_206ax.rs`).
 - `crates/amd`: PSP image loading, SMN, FCH, BMC and Zen chipsets.
+- `crates/storage`: storage command responses shared by IDE, AHCI and USB mass
+  storage.
+- `crates/i40e`: polled Intel 700-series PF model for firmware boot.
 - `crates/nvme`, `ahci`, `sdhci`, `net`, `spi`, `usb`: peripheral models.
 - `crates/femu`: board wiring, CLI, execution policy in `runner.rs` and comparison in `report.rs`.
 

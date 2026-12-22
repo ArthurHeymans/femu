@@ -130,4 +130,11 @@ impl DeviceViolation for NetViolation {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn dma(&self) -> Option<&DmaViolation> {
+        match self {
+            Self::Dma(violation) => Some(violation),
+            _ => None,
+        }
+    }
 }

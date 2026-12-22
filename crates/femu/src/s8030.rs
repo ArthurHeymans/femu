@@ -7,12 +7,16 @@ use std::rc::Rc;
 
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::{self, Sp3Gen};
-use femu_amd::sp3::{Sp3, Sp3Config};
+use femu_amd::sp3::{self, Sp3, Sp3Config};
 use femu_aspeed::host::{Ast2500SuperIo, Ast2600Kcs, BmcIdentity};
 use femu_bus::Clock;
-use femu_net::{
-    IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
-};
+use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily};
+use femu_pc::Trace;
+
+use crate::cli::Options;
+use crate::runner;
+use crate::setup::{self, PxePayload};
+use crate::summary::{print_nvme, print_spi100, print_violations};
 
 pub struct S8030Options {
     pub generation: Sp3Gen,
@@ -22,7 +26,7 @@ pub struct S8030Options {
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
     pub nic: Option<(MacFamily, Option<u16>)>,
     pub nic_link: LinkMode,
-    pub pxe_payload: Option<(String, Vec<u8>)>,
+    pub pxe_payload: Option<PxePayload>,
 }
 
 pub fn chipset(
@@ -95,13 +99,72 @@ pub fn chipset(
         if let Some(id) = dev_id {
             nic_cfg = nic_cfg.with_device_id(id);
         }
-        let wire: Box<dyn WireBackend> = match &opts.pxe_payload {
-            Some((name, data)) => {
-                Box::new(PxeWire::new(PxeConfig::new(name.clone(), data.clone())))
-            }
-            None => Box::new(LoopbackWire::new()),
-        };
+        let wire = setup::wire(opts.pxe_payload.as_ref());
         sp3.attach_nic(IntelGbE::new(nic_cfg, wire));
     }
     Ok(sp3)
+}
+
+pub fn run(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+    generation: Sp3Gen,
+) -> Result<(), Box<dyn Error>> {
+    let cores = CoreCount::new(options.cores).expect("validated by cli");
+    let pxe_payload = setup::read_pxe(options, "bootx64.efi")?;
+    let opts = S8030Options {
+        generation,
+        sockets: options.sockets,
+        cores,
+        spi_locked: options.spi_lock,
+        spi_protected_ranges: options.spi_protect.clone(),
+        nic: setup::intel_nic(options),
+        nic_link: options.nic_link,
+        pxe_payload,
+    };
+    runner::rebooting(
+        options,
+        flash,
+        trace,
+        |current_flash, clock| {
+            let chipset = chipset(
+                current_flash,
+                clock.clone(),
+                options.console.writer(),
+                &opts,
+            )?;
+            Ok((
+                chipset,
+                match generation {
+                    Sp3Gen::Rome => sp3::epyc_7502p_with_sockets(options.sockets, cores),
+                    Sp3Gen::Milan => sp3::epyc_7543p_with_sockets(options.sockets, cores),
+                },
+            ))
+        },
+        |machine| {
+            let cs = &mut machine.system.chipset;
+            print_spi100("", &cs.spi, true);
+            print_violations("spi100 violation", cs.spi.take_violations());
+            if let Some(nic) = &mut cs.nic {
+                eprintln!(
+                    "nic: {} tx, {} rx, {} resets",
+                    nic.tx_frames(),
+                    nic.rx_frames(),
+                    nic.resets(),
+                );
+                print_violations("nic violation", nic.take_violations());
+            }
+            if let Some(nvme) = &cs.nvme {
+                print_nvme(
+                    "",
+                    nvme.reads,
+                    nvme.writes,
+                    nvme.dma_violations().len(),
+                    None,
+                );
+            }
+            print_violations("gpio violation", cs.gpio.take_violations());
+        },
+    )
 }

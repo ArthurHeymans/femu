@@ -3,12 +3,17 @@
 use std::any::Any;
 use std::fmt;
 
-use crate::{Device, DmaBus, Ram};
+use crate::{Device, DmaBus, DmaViolation, Ram};
 
 /// Trait implemented by device-specific typed violations (e.g. `femu_usb::Violation`)
 /// so violations stay typed through fabric and board sinks instead of stringifying early.
 pub trait DeviceViolation: fmt::Debug + fmt::Display + Any + 'static {
     fn as_any(&self) -> &dyn Any;
+
+    /// The DMA contract violation inside, if that is what this is.
+    fn dma(&self) -> Option<&DmaViolation> {
+        None
+    }
 }
 
 /// DMA context passed to peripheral and PCI endpoint `tick` hooks, enforcing

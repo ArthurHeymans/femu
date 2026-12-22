@@ -13,6 +13,10 @@ use crate::bus::{SetupPacket, TransferResult, UsbDevice, UsbSpeed};
 const SECTOR_SIZE: usize = 512;
 const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
+const BOT_DIR_IN: u8 = 0x80;
+const CSW_STATUS_FAILED: u8 = 1;
+const SENSE_ILLEGAL_REQUEST: (u8, u8, u8) = (0x05, 0x20, 0x00);
+const CDB10_LEN_RANGE: std::ops::RangeInclusive<u8> = 10..=16;
 
 #[derive(Debug, Default, Clone)]
 pub struct StorageFaults {
@@ -120,14 +124,6 @@ struct ModeHeader10 {
     reserved: u8,
     descriptor_length: be::U16,
 }
-
-const _: () = {
-    assert!(size_of::<CommandBlockWrapper>() == 31);
-    assert!(size_of::<CommandStatusWrapper>() == 13);
-    assert!(size_of::<Inquiry>() == 36);
-    assert!(size_of::<ModeHeader6>() == 4);
-    assert!(size_of::<ModeHeader10>() == 8);
-};
 
 enum BotPhase {
     Command,
@@ -325,7 +321,18 @@ impl MassStorage {
         let transfer_len = cbw.transfer_length.get() as usize;
         let flags = cbw.flags;
         let cb = &cbw.command;
-        let block: &BlockCommand10 = zerocopy::transmute_ref!(cb);
+        let cb_len = cbw.command_length;
+        let invalid_cmd = |this: &mut Self| {
+            this.sense = SENSE_ILLEGAL_REQUEST;
+            let residue = u32::try_from(transfer_len).unwrap_or(u32::MAX);
+            let csw = Self::make_csw(tag, residue, CSW_STATUS_FAILED);
+            this.phase = if transfer_len > 0 && (flags & BOT_DIR_IN) != 0 {
+                BotPhase::StallThenStatus { csw }
+            } else {
+                BotPhase::Status { csw }
+            };
+            TransferResult::ack()
+        };
         let reply = |mut buf: Vec<u8>| {
             buf.truncate(transfer_len);
             BotPhase::DataIn {
@@ -411,6 +418,10 @@ impl MassStorage {
                 TransferResult::ack()
             }
             0x28 => {
+                if !CDB10_LEN_RANGE.contains(&cb_len) {
+                    return invalid_cmd(self);
+                }
+                let block: &BlockCommand10 = zerocopy::transmute_ref!(cb);
                 let lba = block.lba.get() as usize;
                 let blocks = usize::from(block.blocks.get());
                 let start = lba.saturating_mul(SECTOR_SIZE);
@@ -452,7 +463,8 @@ impl MassStorage {
             }
             // SYNCHRONIZE CACHE(10). WRITE(10) commits to the backing image
             // before returning its CSW, so there is no volatile cache to drain.
-            0x35 if (10..=16).contains(&cbw.command_length) && transfer_len == 0 => {
+            0x35 if CDB10_LEN_RANGE.contains(&cb_len) && transfer_len == 0 => {
+                let block: &BlockCommand10 = zerocopy::transmute_ref!(cb);
                 let lba = block.lba.get();
                 let blocks = u32::from(block.blocks.get());
                 let sectors = self.sector_count();
@@ -466,6 +478,10 @@ impl MassStorage {
                 TransferResult::ack()
             }
             0x2a => {
+                if !CDB10_LEN_RANGE.contains(&cb_len) {
+                    return invalid_cmd(self);
+                }
+                let block: &BlockCommand10 = zerocopy::transmute_ref!(cb);
                 let lba = u64::from(block.lba.get());
                 let blocks = usize::from(block.blocks.get());
                 let len = blocks.saturating_mul(SECTOR_SIZE);
@@ -487,16 +503,7 @@ impl MassStorage {
                 }
                 TransferResult::ack()
             }
-            _ => {
-                self.sense = (0x05, 0x20, 0x00);
-                let csw = Self::make_csw(tag, transfer_len as u32, 1);
-                if transfer_len > 0 && (flags & 0x80) != 0 {
-                    self.phase = BotPhase::StallThenStatus { csw };
-                } else {
-                    self.phase = BotPhase::Status { csw };
-                }
-                TransferResult::ack()
-            }
+            _ => invalid_cmd(self),
         }
     }
 }

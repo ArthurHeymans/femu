@@ -138,4 +138,11 @@ impl DeviceViolation for AhciViolation {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn dma(&self) -> Option<&DmaViolation> {
+        match self {
+            Self::Dma(violation) => Some(violation),
+            _ => None,
+        }
+    }
 }

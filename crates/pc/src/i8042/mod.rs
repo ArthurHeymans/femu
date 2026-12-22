@@ -579,7 +579,7 @@ impl I8042 {
                     self.queue_kbd_raw(bat, delay_ns);
                 }
             }
-            _ => self.queue_kbd_raw(0xfa, 0),
+            _ => self.queue_kbd_raw(0xfe, 0),
         }
     }
 }

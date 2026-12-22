@@ -17,7 +17,7 @@ use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width
 use femu_pci::Bdf;
 
 use crate::flash::NorFlash;
-use crate::layout::IFD_SIGNATURE;
+use crate::layout::DescriptorMap;
 use crate::violation::SpiViolation;
 
 /// Intel SPI controller MMIO window size (4 KiB).
@@ -196,6 +196,14 @@ pub struct IntelSpiStats {
     pub hidden_pci_probes: u64,
 }
 
+const HSFS_SCIP: u16 = 0x0020;
+const SSFS_SCIP: u8 = 0x01;
+const OP_PAGE_PROGRAM: u8 = 0x02;
+const OP_SECTOR_ERASE_4K: u8 = 0x20;
+const OP_BLOCK_ERASE_64K: u8 = 0xd8;
+const ERASE_4K_BYTES: u32 = 4 * 1024;
+const ERASE_64K_BYTES: u32 = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CycleKind {
     Hw,
@@ -242,36 +250,18 @@ struct IntelSpiState {
     violations: Vec<SpiViolation>,
 }
 
-struct IfdMaps {
-    flmap0: u32,
-    flmap1: u32,
-}
-
-fn read_flash_u32(flash: &NorFlash, offset: usize) -> Option<u32> {
-    let bytes: [u8; 4] = flash.snapshot(offset, 4).try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn read_ifd_maps(flash: &NorFlash) -> Option<IfdMaps> {
-    if read_flash_u32(flash, 0x10)? != IFD_SIGNATURE {
-        return None;
-    }
-    Some(IfdMaps {
-        flmap0: read_flash_u32(flash, 0x14)?,
-        flmap1: read_flash_u32(flash, 0x18)?,
-    })
-}
+/// `FLVALSIG` of a PCH descriptor.
+const DESCRIPTOR: usize = 0x10;
 
 impl IntelSpiState {
     fn new(config: IntelSpiConfig, flash: NorFlash, clock: Clock) -> Self {
         let mut freg = [0x0000_7fffu32; 5];
         let mut fdv = false;
         // Parse IFD if present at 0x10
-        if let Some(maps) = read_ifd_maps(&flash) {
+        if let Some(map) = DescriptorMap::read(&flash, DESCRIPTOR) {
             fdv = true;
-            let frba = (((maps.flmap0 >> 16) & 0xff) as usize) << 4;
             for (i, slot) in freg.iter_mut().enumerate() {
-                if let Some(val) = read_flash_u32(&flash, frba + i * 4) {
+                if let Some(val) = map.region(&flash, i) {
                     *slot = val;
                 }
             }
@@ -394,7 +384,8 @@ impl IntelSpiState {
         if limit >= base {
             base..limit.saturating_add(1)
         } else {
-            0..self.flash.len() as u32
+            // In Intel IFD, limit < base marks the region unused/disabled.
+            0..0
         }
     }
 
@@ -463,20 +454,9 @@ impl IntelSpiState {
     }
 
     fn read_fdod(&self) -> u32 {
-        let Some(maps) = read_ifd_maps(&self.flash) else {
-            return 0xffff_ffff;
-        };
-        let section = (self.fdoc >> 12) & 0x7;
-        let index = ((self.fdoc >> 2) & 0x3ff) as usize;
-        let base = match section {
-            0 => 0x10usize,
-            1 => ((maps.flmap0 & 0xff) as usize) << 4,
-            2 => (((maps.flmap0 >> 16) & 0xff) as usize) << 4,
-            3 => ((maps.flmap1 & 0xff) as usize) << 4,
-            4 => (((maps.flmap1 >> 16) & 0xff) as usize) << 4,
-            _ => return 0xffff_ffff,
-        };
-        read_flash_u32(&self.flash, base + index * 4).unwrap_or(0xffff_ffff)
+        DescriptorMap::read(&self.flash, DESCRIPTOR)
+            .and_then(|map| map.observed(&self.flash, self.fdoc))
+            .unwrap_or(0xffff_ffff)
     }
 
     fn schedule_cycle(
@@ -500,6 +480,9 @@ impl IntelSpiState {
     }
 
     fn start_hw_cycle(&mut self) {
+        if self.hsfs & HSFS_SCIP != 0 {
+            return;
+        }
         let addr_mask = if self.config.personality.is_pch100() {
             0x07ff_ffff
         } else {
@@ -635,6 +618,9 @@ impl IntelSpiState {
     }
 
     fn start_sw_cycle(&mut self) {
+        if self.ssfs & SSFS_SCIP != 0 {
+            return;
+        }
         let ssfc = self.ssfc;
         let acs = ssfc & (1 << 2) != 0;
         let spop = ssfc & (1 << 3) != 0;
@@ -714,8 +700,12 @@ impl IntelSpiState {
                 self.flash.read_sfdp(addr, &mut buf);
                 read_data = Some(buf);
             }
-            0x02 => {
-                if let Err((e, a)) = self.check_write_allowed(addr, count as u32) {
+            OP_PAGE_PROGRAM => {
+                if !self.flash.wel() {
+                    fcerr = true;
+                } else if let Err((e, a)) =
+                    self.check_write_allowed(addr, u32::try_from(count).unwrap_or(u32::MAX))
+                {
                     fcerr = e;
                     ael = a;
                 } else {
@@ -723,21 +713,31 @@ impl IntelSpiState {
                 }
                 self.flash.set_wel(false);
             }
-            0x20 | 0xd8 => {
-                let block_size = if opcode == 0x20 { 4 * 1024 } else { 64 * 1024 };
-                if !addr.is_multiple_of(block_size) {
-                    self.violations.push(SpiViolation::UnalignedErase {
-                        addr,
-                        size: block_size,
-                        granularity: block_size,
-                    });
-                }
-                if let Err((e, a)) = self.check_write_allowed(addr & !(block_size - 1), block_size)
-                {
-                    fcerr = e;
-                    ael = a;
+            OP_SECTOR_ERASE_4K | OP_BLOCK_ERASE_64K => {
+                let block_size = if opcode == OP_SECTOR_ERASE_4K {
+                    ERASE_4K_BYTES
                 } else {
-                    self.flash.erase_raw(addr, block_size as usize);
+                    ERASE_64K_BYTES
+                };
+                if !self.flash.wel() {
+                    fcerr = true;
+                } else {
+                    if !addr.is_multiple_of(block_size) {
+                        self.violations.push(SpiViolation::UnalignedErase {
+                            addr,
+                            size: block_size,
+                            granularity: block_size,
+                        });
+                    }
+                    if let Err((e, a)) =
+                        self.check_write_allowed(addr & !(block_size - 1), block_size)
+                    {
+                        fcerr = e;
+                        ael = a;
+                    } else {
+                        self.flash
+                            .erase_raw(addr, usize::try_from(block_size).unwrap_or(0));
+                    }
                 }
                 self.flash.set_wel(false);
             }

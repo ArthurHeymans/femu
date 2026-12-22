@@ -1,12 +1,13 @@
 //! AMD SP3 (EPYC 7002 Rome / Family 17h Model 31h, EPYC 7003 Milan / Family 19h Model 01h)
 //! processor, Data Fabric (DF3), SMN/SMU v11/DXIO/PSP mailboxes, SPI100 flash,
-//! AST2500 BMC (Super I/O + IPMI KCS), and SoC chipset model.
+//! AST2500 BMC (VGA, Super I/O and IPMI KCS), and SoC chipset model.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
+use femu_aspeed::host::AstVga;
 use femu_bus::{AddressMap, Clock, Device, DmaBus, DmaContext, Hit, Latch, Line, Ram, Width};
 use femu_net::IntelGbE;
 use femu_nvme::Nvme;
@@ -17,6 +18,7 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
+use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{Bdf, ConfigAddress, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
@@ -1013,13 +1015,27 @@ impl FchAcpiMmio {
 
 impl Device for FchAcpiMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        // ACPI PM timer at 0xfed8_0808 (3.579545 MHz)
-        if offset == 0x808 {
-            let ticks = (self.clock.now().saturating_mul(3_579_545)) / 1_000_000_000;
-            return (ticks & 0x00ff_ffff) & width.mask();
+        const FCH_PM_TMR_BASE: u64 = 0x808;
+        const FCH_PM_TMR_LEN: u64 = 4;
+        const FCH_SMI_PTR_BASE: u64 = 0x294;
+        const FCH_SMI_PTR_LEN: u64 = 2;
+        const PM_TMR_HZ: u128 = 3_579_545;
+        const NS_PER_SEC: u128 = 1_000_000_000;
+        const PM_TMR_MASK_24: u128 = 0x00ff_ffff;
+
+        // ACPI PM timer at 0xfed8_0808..0x80c (3.579545 MHz, 24-bit).
+        if (FCH_PM_TMR_BASE..FCH_PM_TMR_BASE + FCH_PM_TMR_LEN).contains(&offset) {
+            let ticks = ((u128::from(self.clock.now()) * PM_TMR_HZ) / NS_PER_SEC) & PM_TMR_MASK_24;
+            let mut read = femu_bus::block::Read::new(offset, width);
+            read.supply(
+                FCH_PM_TMR_BASE,
+                FCH_PM_TMR_LEN,
+                u64::try_from(ticks).unwrap_or(0),
+            );
+            return read.finish(0);
         }
         // SMIx94 SmiPointer: bit 0 = SCI, bits 1..=5 = SmiStatus0..4 non-zero.
-        if offset == 0x294 {
+        if (FCH_SMI_PTR_BASE..FCH_SMI_PTR_BASE + FCH_SMI_PTR_LEN).contains(&offset) {
             let mut ptr = 0u16;
             for k in 0..5usize {
                 let base = 0x280 + k * 4;
@@ -1027,7 +1043,9 @@ impl Device for FchAcpiMmio {
                     ptr |= 1 << (1 + k);
                 }
             }
-            return u64::from(ptr) & width.mask();
+            let mut read = femu_bus::block::Read::new(offset, width);
+            read.supply(FCH_SMI_PTR_BASE, FCH_SMI_PTR_LEN, u64::from(ptr));
+            return read.finish(0);
         }
         let mut val = 0u64;
         for i in 0..width.bytes() as usize {
@@ -1096,6 +1114,10 @@ pub struct Sp3Config {
 }
 
 impl Sp3Config {
+    // S8030 lane 72 is the BMC display link. Model the downstream path
+    // with an AST1150 bridge as on SP5; its revision is not board-verified.
+    const BMC_PORT: Bdf = Bdf::new(0, 3, 1);
+
     pub fn s8030(generation: Sp3Gen, cores: CoreCount) -> Self {
         Self {
             generation,
@@ -1147,6 +1169,8 @@ pub struct Sp3 {
     pub mmio: AddressMap,
     pub io: AddressMap,
     pub extra_events: Rc<RefCell<Vec<String>>>,
+    vga_bridge: PcieFunction,
+    vga: AstVga,
     nvme_bridge: Bdf,
     pub nvme: Option<Nvme>,
     nic_bridge: Bdf,
@@ -1308,7 +1332,7 @@ impl Sp3 {
             Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
         );
         add_fn(
-            Bdf::new(0, 0x03, 1),
+            Sp3Config::BMC_PORT,
             Identity::amd(0x1483, 0x00, 0x06_04_00, 0x01),
         );
         add_fn(
@@ -1375,6 +1399,8 @@ impl Sp3 {
             mmio: AddressMap::new(),
             io: AddressMap::new(),
             extra_events: Rc::new(RefCell::new(Vec::new())),
+            vga_bridge: AstVga::ast1150_bridge(),
+            vga: AstVga::new(0x41),
             nvme_bridge: config.nvme_bridge,
             nvme: None,
             nic_bridge: config.nic_bridge,
@@ -1402,10 +1428,6 @@ impl Sp3 {
         self.cf9.triggered
     }
 
-    pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.triggered)
-    }
-
     pub fn flash_bytes(&self) -> Vec<u8> {
         let flash = self.spi.flash();
         let mut out = vec![0xffu8; flash.len()];
@@ -1413,14 +1435,8 @@ impl Sp3 {
         out
     }
 
-    fn nvme_bus(&mut self) -> Option<u8> {
-        let rp = self.pci_functions.get_mut(&self.nvme_bridge)?;
-        let sec = rp.read(0x19, Width::B1) as u8;
-        (sec != 0).then_some(sec)
-    }
-
-    fn nic_bus(&mut self) -> Option<u8> {
-        let rp = self.pci_functions.get_mut(&self.nic_bridge)?;
+    fn secondary_bus(&mut self, port: Bdf) -> Option<u8> {
+        let rp = self.pci_functions.get_mut(&port)?;
         let sec = rp.read(0x19, Width::B1) as u8;
         (sec != 0).then_some(sec)
     }
@@ -1470,11 +1486,25 @@ impl Sp3 {
             return None;
         }
         if bdf.bus != 0 && bdf.device == 0 && bdf.function == 0 {
-            if self.nvme_bus() == Some(bdf.bus) {
+            if let Some(port) = self.pci_functions.get_mut(&Sp3Config::BMC_PORT) {
+                let secondary = port.read(0x19, Width::B1);
+                let bus = u64::from(bdf.bus);
+                if secondary != 0 && (secondary..=port.read(0x1a, Width::B1)).contains(&bus) {
+                    if bus == secondary {
+                        return Some(Hit::new(&mut self.vga_bridge, offset, "ast1150_bridge"));
+                    }
+                    if bus == self.vga_bridge.read(0x19, Width::B1)
+                        && bus <= self.vga_bridge.read(0x1a, Width::B1)
+                    {
+                        return Some(Hit::new(self.vga.config_mut(), offset, "ast2500_vga"));
+                    }
+                }
+            }
+            if self.secondary_bus(self.nvme_bridge) == Some(bdf.bus) {
                 let nvme = self.nvme.as_mut()?;
                 return Some(Hit::new(&mut nvme.pci, offset, "nvme_pci"));
             }
-            if self.nic_bus() == Some(bdf.bus) {
+            if self.secondary_bus(self.nic_bridge) == Some(bdf.bus) {
                 let nic = self.nic.as_mut()?;
                 return Some(Hit::new(nic.config_mut(), offset, "nic_pci"));
             }
@@ -1560,52 +1590,17 @@ impl Sp3 {
                 0x51 => {
                     // MBOX_BIOS_CMD_ARMOR_SPI_TRANSACTION: requires prior 0x50 enable
                     // and validated command/RAM/flash bounds.
-                    if !self.rom_armor_active
-                        || !valid_buf
-                        || total_size < 28
-                        || buf.checked_add(28).is_none_or(|e| e > ram_len)
-                    {
-                        status = MBOX_PSP_INVALID_PARAMETER;
-                        "bad_armor_buf".into()
-                    } else {
-                        let tx = self.ram.read(buf + 8, Width::B4) as u32;
-                        let ptr = self.ram.read(buf + 12, Width::B8);
-                        let off = self.ram.read(buf + 20, Width::B4) as u32;
-                        let len = self.ram.read(buf + 24, Width::B4) as usize;
-                        let flash = self.spi.flash();
-                        let flash_len = flash.len();
-                        let flash_ok = (off as usize)
-                            .checked_add(len)
-                            .is_some_and(|e| e <= flash_len);
-                        let ram_ok = ptr.checked_add(len as u64).is_some_and(|e| e <= ram_len);
-                        let op = match tx {
-                            1 if flash_ok && ram_ok => {
-                                let mut tmp = vec![0xffu8; len];
-                                flash.read_raw(off, &mut tmp);
-                                for (i, &b) in tmp.iter().enumerate() {
-                                    self.ram.write(ptr + i as u64, Width::B1, u64::from(b));
-                                }
-                                "READ"
-                            }
-                            2 if flash_ok && ram_ok => {
-                                let mut tmp = vec![0u8; len];
-                                for (i, slot) in tmp.iter_mut().enumerate() {
-                                    *slot = self.ram.read(ptr + i as u64, Width::B1) as u8;
-                                }
-                                flash.program_raw(off, &tmp);
-                                "WRITE"
-                            }
-                            3 if flash_ok && matches!(len, 4096 | 65536) => {
-                                flash.erase_raw(off, len);
-                                "ERASE"
-                            }
-                            _ => {
-                                status = MBOX_PSP_INVALID_PARAMETER;
-                                "INVALID"
-                            }
-                        };
-                        format!("op={op} off={off:#x} len={len:#x} ptr={ptr:#x}")
-                    }
+                    let (st, msg) = crate::exec_armor_spi_tx(
+                        &mut self.ram,
+                        &self.spi.flash(),
+                        &self.spi,
+                        self.rom_armor_active,
+                        buf,
+                        28,
+                        true,
+                    );
+                    status = st;
+                    msg
                 }
                 _ => {
                     self.fabric.nodes[node_idx]
@@ -1694,6 +1689,25 @@ impl Chipset for Sp3 {
             && let Some((dev, off)) = self.uarts.memory(address)
         {
             return Some(Hit::new(dev, off, "fch_uart"));
+        }
+        if let Some(port) = self.pci_functions.get(&Sp3Config::BMC_PORT)
+            && bridge_forwards_mmio(&port.header, address)
+            && bridge_forwards_mmio(&self.vga_bridge.header, address)
+            && let Some((bar, base, _)) = self
+                .vga
+                .mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| (base..base + len).contains(&address))
+        {
+            let label = if bar == 0 {
+                "ast2500_fb"
+            } else {
+                "ast2500_mmio"
+            };
+            return self
+                .vga
+                .bar_device_for(bar)
+                .map(|dev| Hit::new(dev, address - base, label));
         }
         // NVMe BAR0
         if let Some(nvme) = self.nvme.as_mut()
@@ -1796,11 +1810,11 @@ impl Chipset for Sp3 {
 
     fn msr_written(&mut self, msr: u32, value: u64) {
         if msr == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = (value & 1) != 0;
-            let bits = ((value >> 2) & 0xf).min(12) as u8;
-            self.mmconf_bus_bits = if bits == 0 { 8 } else { bits };
-            self.mmconf_len = 1u64 << (u32::from(self.mmconf_bus_bits) + 20);
-            self.mmconf_base = value & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Sp3);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_bus_bits = cfg.bus_bits;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
             self.extra_trace.push(format!(
                 "MSR MMIO_CONF_BASE <= {value:#x} (en={} base={:#x} len={:#x})",
                 self.mmconf_enabled, self.mmconf_base, self.mmconf_len
@@ -1809,7 +1823,10 @@ impl Chipset for Sp3 {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.hpet.next_event_ns()
+        [self.pit.next_event_ns(), self.hpet.next_event_ns()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn tick(&mut self) {
@@ -1908,11 +1925,7 @@ impl Chipset for Sp3 {
     }
 }
 
-fn write_ram(ram: &mut Ram, addr: u64, bytes: &[u8]) {
-    for (i, &b) in bytes.iter().enumerate() {
-        ram.write(addr + i as u64, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 #[cfg(test)]
 mod tests {
@@ -2043,6 +2056,35 @@ mod tests {
         let events = sp3.take_trace_events();
         assert!(events.iter().any(|e| e.contains("ArmorEnterSmmMode")));
         assert!(events.iter().any(|e| e.contains("BLOCKED (restricted)")));
+    }
+
+    #[test]
+    fn s8030_display_follows_both_bridges() {
+        let mut sp3 = Sp3::new(
+            vec![0xff; 16 * 1024 * 1024],
+            dummy_boot(0),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            Sp3Config::s8030(Sp3Gen::Rome, CoreCount::ONE),
+        );
+        let root = DEFAULT_MMCONF_BASE + (3 << 15) + (1 << 12);
+        let bridge = DEFAULT_MMCONF_BASE + (1 << 20);
+        let vga = DEFAULT_MMCONF_BASE + (2 << 20);
+        mem_write(&mut sp3, root + 0x18, Width::B4, 0x020100);
+        assert_eq!(mem_read(&mut sp3, bridge, Width::B4), 0x1150_1a03);
+        mem_write(&mut sp3, bridge + 0x18, Width::B4, 0x020201);
+        assert_eq!(mem_read(&mut sp3, vga, Width::B4), 0x2000_1a03);
+        for dev in [root, bridge, vga] {
+            mem_write(&mut sp3, dev + 4, Width::B2, CMD_MEM_ENABLE.into());
+        }
+        mem_write(&mut sp3, vga + 0x14, Width::B4, 0xc000_0000);
+        mem_write(&mut sp3, root + 0x20, Width::B4, 0xc000_c000);
+        assert!(sp3.memory(0xc000_f004, Access::default()).is_none());
+        mem_write(&mut sp3, bridge + 0x20, Width::B4, 0xc000_c000);
+        mem_write(&mut sp3, 0xc000_0054, Width::B1, 0xaa);
+        assert_eq!(mem_read(&mut sp3, 0xc000_0054, Width::B1), 0xaa);
+        mem_write(&mut sp3, root + 0x1a, Width::B1, 1);
+        assert!(sp3.pci_device(Bdf::new(2, 0, 0), 0).is_none());
     }
 
     #[test]

@@ -9,6 +9,17 @@ use crate::seg;
 const NT: u32 = 1 << 14;
 pub(crate) const RF: u32 = 1 << 16;
 pub(crate) const VM: u32 = 1 << 17;
+const RPL_MASK: u16 = 0b11;
+const SELECTOR_INDEX_MASK: u16 = !RPL_MASK;
+const TSS64_RSP0_OFFSET: u64 = 4;
+const TSS64_IST1_OFFSET: u64 = 0x24;
+const TSS64_ENTRY_SIZE: u64 = 8;
+
+fn gate_selector(lo: u32) -> u16 {
+    let [_, _, sel_lo, sel_hi] = lo.to_le_bytes();
+    u16::from_le_bytes([sel_lo, sel_hi])
+}
+
 /// Flags a ring 0 POPF or IRET may change: the status and control flags, IOPL,
 /// NT, AC and ID.
 const WRITABLE: u32 = 0x0024_7fd5;
@@ -289,17 +300,51 @@ impl Cpu {
         Ok(())
     }
 
+    fn check_return_target(
+        &self,
+        env: &mut impl Env,
+        selector: u16,
+        old_cpl: u16,
+    ) -> Exec<Segment> {
+        let target = self.code_descriptor(env, selector)?;
+        let level = selector & RPL_MASK;
+        if level < old_cpl
+            || target.dpl() > level
+            || (!target.conforming() && target.dpl() != level)
+        {
+            return Err(Fault::GeneralProtection(selector & SELECTOR_INDEX_MASK).into());
+        }
+        Ok(target.segment(selector))
+    }
+
+    fn check_return_stack(&self, env: &mut impl Env, selector: u16, level: u16) -> Exec {
+        let index = selector & SELECTOR_INDEX_MASK;
+        if index == 0
+            || selector & RPL_MASK != level
+            || self.descriptor(env, selector)?.dpl() != level
+        {
+            return Err(Fault::GeneralProtection(index).into());
+        }
+        Ok(())
+    }
+
     /// RETF, releasing `release` further bytes of arguments.
     pub(crate) fn far_return(&mut self, env: &mut impl Env, width: Width, release: u64) -> Exec {
-        let old_cpl = self.seg[seg::CS].selector & 3;
+        let old_cpl = u16::from(self.cpl());
         let offset = self.pop(env, width)?;
         let selector = self.pop(env, width)? as u16;
-        let cs = self.code_segment(env, selector)?;
+        let cs = if self.protected() {
+            self.check_return_target(env, selector, old_cpl)?
+        } else {
+            self.code_segment(env, selector)?
+        };
         let sw = self.stack_width();
         self.set_stack_pointer(self.reg(crate::gpr::SP, sw).wrapping_add(release));
-        if self.protected() && (selector & 3) > old_cpl {
+        let level = selector & RPL_MASK;
+        if self.protected() && level > old_cpl {
             let new_sp = self.pop(env, width)?;
             let new_ss = self.pop(env, width)? as u16;
+            self.check_return_stack(env, new_ss, level)?;
             self.load_segment(env, seg::SS, new_ss)?;
             self.enter(cs, offset, width);
             let new_sw = self.stack_width();
@@ -388,7 +433,9 @@ impl Cpu {
         // Bit 0 (EXT) marks an event the program did not ask for; bit 1 says
         // the selector index refers to the IDT.
         let bad_gate = u16::from(vector) << 3 | 2 | u16::from(!software);
-        if self.long_mode() {
+        // In IA-32e mode (including compatibility mode where CS.L == 0), IDT
+        // gates are always 16 bytes and use the 64-bit interrupt frame.
+        if self.efer & crate::cpu::EFER_LMA != 0 {
             let entry = u64::from(vector) * 16;
             if entry + 15 > u64::from(self.idtr.limit) {
                 return Err(Fault::GeneralProtection(bad_gate).into());
@@ -404,23 +451,43 @@ impl Cpu {
             if hi & 1 << 15 == 0 {
                 return Err(Fault::NotPresent(bad_gate).into());
             }
+            let gate = Descriptor { lo, hi };
+            let old_cpl = u16::from(self.cpl());
+            if software && old_cpl > gate.dpl() {
+                return Err(Fault::GeneralProtection(bad_gate).into());
+            }
+            let selector = gate_selector(lo);
+            let target = self.code_descriptor(env, selector)?;
+            if target.dpl() > old_cpl {
+                return Err(Fault::GeneralProtection(selector & SELECTOR_INDEX_MASK).into());
+            }
+            let new_cpl = if target.conforming() {
+                old_cpl
+            } else {
+                target.dpl()
+            };
+            let cs = target.segment((selector & SELECTOR_INDEX_MASK) | new_cpl);
             let offset = u64::from(lo & 0xffff | hi & 0xffff_0000) | (hi64 << 32);
-            let cs = self.code_segment(env, (lo >> 16) as u16)?;
             let old_sp = self.gpr[crate::gpr::SP];
             let old_ss = u64::from(self.seg[seg::SS].selector);
             let old_cs = u64::from(self.seg[seg::CS].selector);
             let old_ip = self.ip;
             let old_flags = u64::from(self.flags);
-            let old_cpl = self.cpl();
-            let new_cpl = (cs.selector & 3) as u8;
-            let ist = (hi & 7) as u64;
-            if ist != 0 {
-                let ist_addr = self.tr.base.wrapping_add(0x24 + (ist - 1) * 8);
-                self.gpr[crate::gpr::SP] = self.read_supervisor_linear(env, ist_addr, Width::B8)?;
-                self.seg[seg::SS] = Segment::default();
+            let ist = u64::from(hi & 7);
+            let tss_slot = if ist != 0 {
+                Some(TSS64_IST1_OFFSET + (ist - 1) * TSS64_ENTRY_SIZE)
             } else if new_cpl < old_cpl {
-                let rsp_addr = self.tr.base.wrapping_add(4 + u64::from(new_cpl) * 8);
-                self.gpr[crate::gpr::SP] = self.read_supervisor_linear(env, rsp_addr, Width::B8)?;
+                Some(TSS64_RSP0_OFFSET + u64::from(new_cpl) * TSS64_ENTRY_SIZE)
+            } else {
+                None
+            };
+            if let Some(slot_off) = tss_slot {
+                let last_byte = slot_off.saturating_add(TSS64_ENTRY_SIZE - 1);
+                if last_byte > u64::from(self.tr.limit) {
+                    return Err(Fault::InvalidTss(self.tr.selector & SELECTOR_INDEX_MASK).into());
+                }
+                let sp_addr = self.tr.base.wrapping_add(slot_off);
+                self.gpr[crate::gpr::SP] = self.read_supervisor_linear(env, sp_addr, Width::B8)?;
                 self.seg[seg::SS] = Segment::default();
             }
             // Switch to target CS (entering CPL 0) before pushing the frame.
@@ -538,21 +605,26 @@ impl Cpu {
         }
         let old_cpl = self.cpl();
         let writable = self.writable_flags(old_cpl);
-        if self.long_mode() {
+        // In IA-32e mode (including compatibility mode), IRET always pops SS:RSP.
+        if self.efer & crate::cpu::EFER_LMA != 0 {
             let new_sp = self.pop(env, width)?;
             let new_ss = self.pop(env, width)? as u16;
-            let cs = self.code_segment(env, selector)?;
-            self.enter(cs, offset, width);
-            self.set_flags(flags, width, writable | RF);
-            self.gpr[crate::gpr::SP] = new_sp;
-            if new_ss & !3 != 0 {
+            let cs = self.check_return_target(env, selector, u16::from(old_cpl))?;
+            let level = selector & RPL_MASK;
+            if new_ss & SELECTOR_INDEX_MASK != 0 {
+                self.check_return_stack(env, new_ss, level)?;
                 self.load_segment(env, seg::SS, new_ss)?;
+            } else if level == RPL_MASK {
+                return Err(Fault::GeneralProtection(0).into());
             } else {
                 self.seg[seg::SS] = Segment {
                     selector: new_ss,
                     ..Segment::default()
                 };
             }
+            self.enter(cs, offset, width);
+            self.set_flags(flags, width, writable | RF);
+            self.gpr[crate::gpr::SP] = new_sp;
             return Ok(());
         }
         let cs = if self.protected() {
@@ -615,6 +687,8 @@ impl Cpu {
 /// sit in the area the documentation leaves reserved, in this model's own
 /// layout: a handler has no business there.
 mod save {
+    use super::{Env, Width};
+
     pub const GPR64: u64 = 0xfd00;
     pub const RIP64: u64 = 0xfd80;
     pub const HIDDEN_SEGMENTS: u64 = 0xfe00;
@@ -622,6 +696,35 @@ mod save {
     pub const IDTR: u64 = 0xfe50;
     pub const CR4: u64 = 0xfe58;
     pub const EFER: u64 = 0xfe5c;
+    pub const IEDBASE: u64 = 0xfeec;
+
+    pub const SEG_FLAG_BIG: u64 = 1;
+    pub const SEG_FLAG_LONG: u64 = 2;
+
+    pub fn lo_u32(value: u64) -> u32 {
+        let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+
+    pub fn hi_u32(value: u64) -> u32 {
+        let [_, _, _, _, b4, b5, b6, b7] = value.to_le_bytes();
+        u32::from_le_bytes([b4, b5, b6, b7])
+    }
+
+    pub fn join_u64(lo: u32, hi: u32) -> u64 {
+        let [l0, l1, l2, l3] = lo.to_le_bytes();
+        let [h0, h1, h2, h3] = hi.to_le_bytes();
+        u64::from_le_bytes([l0, l1, l2, l3, h0, h1, h2, h3])
+    }
+
+    pub fn read_u32(env: &mut impl Env, addr: u64) -> u32 {
+        lo_u32(env.mem_read(addr, Width::B4))
+    }
+
+    pub fn read_u16(env: &mut impl Env, addr: u64) -> u16 {
+        let [b0, b1, ..] = env.mem_read(addr, Width::B4).to_le_bytes();
+        u16::from_le_bytes([b0, b1])
+    }
     pub const SMBASE: u64 = 0xfef8;
     pub const REVISION: u64 = 0xfefc;
     pub const IO_RESTART: u64 = 0xff00;
@@ -643,8 +746,8 @@ mod save {
 /// Revision 2 of the legacy 32-bit save map (P6 / Pentium M / Yonah), with
 /// I/O restart (bit 16) and SMBASE relocation (bit 17).
 const SMM_REVISION_LEGACY: u64 = 0x0003_0002;
-/// Intel EM64T100 save map revision (Core 2 / Merom and newer 64-bit CPUs).
-const SMM_REVISION_EM64T: u64 = 0x0003_0100;
+const SMM_REVISION_EM64T100: u64 = 0x0003_0100;
+const SMM_REVISION_EM64T101: u64 = 0x0003_0101;
 
 impl Cpu {
     /// Takes a system management interrupt: saves the processor state below
@@ -696,34 +799,46 @@ impl Cpu {
                     env.mem_write(base + 0xfff8 - 8 * index as u64, Width::B8, *value);
                 }
             }
-            crate::SmmFormat::Intel => {
+            crate::SmmFormat::Intel | crate::SmmFormat::IntelEm64t101 => {
                 for (index, value) in self.gpr.iter().enumerate() {
                     env.mem_write(base + save::GPR64 + 8 * index as u64, Width::B8, *value);
                 }
                 env.mem_write(base + save::RIP64, Width::B8, self.ip);
+                self.smm_upper = Some(crate::cpu::SmmUpper {
+                    seg_base_hi: self.seg.map(|s| save::hi_u32(s.base)),
+                    gdtr_base_hi: save::hi_u32(self.gdtr.base),
+                    idtr_base_hi: save::hi_u32(self.idtr.base),
+                    cr3_hi: save::hi_u32(self.cr3),
+                });
                 let mut put =
                     |offset: u64, value: u64| env.mem_write(base + offset, Width::B4, value);
                 for (index, value) in self.gpr[..8].iter().enumerate() {
-                    put(save::GENERAL + 4 * index as u64, *value);
-                }
-                for (index, segment) in self.seg.iter().enumerate() {
-                    let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
-                    put(save::SELECTORS + 4 * index as u64, segment.selector.into());
-                    put(hidden, segment.base);
-                    put(hidden + 4, segment.limit.into());
                     put(
-                        hidden + 8,
-                        u64::from(segment.big) | (u64::from(segment.long) << 1),
+                        save::GENERAL + 4 * u64::try_from(index).unwrap_or(0),
+                        *value,
                     );
                 }
-                put(save::GDTR, self.gdtr.base);
+                for (index, segment) in self.seg.iter().enumerate() {
+                    let idx = u64::try_from(index).unwrap_or(0);
+                    let hidden = save::HIDDEN_SEGMENTS + 12 * idx;
+                    put(save::SELECTORS + 4 * idx, segment.selector.into());
+                    put(hidden, u64::from(save::lo_u32(segment.base)));
+                    put(hidden + 4, segment.limit.into());
+                    let flags_bits = if segment.big { save::SEG_FLAG_BIG } else { 0 }
+                        | if segment.long { save::SEG_FLAG_LONG } else { 0 };
+                    put(hidden + 8, flags_bits);
+                }
+                put(save::GDTR, u64::from(save::lo_u32(self.gdtr.base)));
                 put(save::GDTR + 4, self.gdtr.limit.into());
-                put(save::IDTR, self.idtr.base);
+                put(save::IDTR, u64::from(save::lo_u32(self.idtr.base)));
                 put(save::IDTR + 4, self.idtr.limit.into());
                 put(save::CR4, self.cr4);
                 put(save::EFER, self.efer);
-                let revision = if self.efer & crate::cpu::EFER_LME != 0 {
-                    SMM_REVISION_EM64T
+                let revision = if self.smm_format == crate::SmmFormat::IntelEm64t101 {
+                    put(save::IEDBASE, self.iedbase.into());
+                    SMM_REVISION_EM64T101
+                } else if self.efer & crate::cpu::EFER_LME != 0 {
+                    SMM_REVISION_EM64T100
                 } else {
                     SMM_REVISION_LEGACY
                 };
@@ -733,7 +848,7 @@ impl Cpu {
                 put(save::DR6, self.dr[6]);
                 put(save::EIP, self.ip);
                 put(save::EFLAGS, self.flags.into());
-                put(save::CR3, self.cr3);
+                put(save::CR3, u64::from(save::lo_u32(self.cr3)));
                 put(save::CR0, self.cr0);
                 let (io_edi, io_ecx, io_esi, io_eip) = match self.last_io {
                     Some(io) => (io.edi, io.ecx, io.esi, io.ip),
@@ -846,35 +961,55 @@ impl Cpu {
         for (index, reg) in self.gpr.iter_mut().enumerate() {
             *reg = env.mem_read(base + save::GPR64 + 8 * index as u64, Width::B8);
         }
+        let upper = self.smm_upper.take();
+        for (index, seg) in self.seg.iter_mut().enumerate() {
+            let idx = u64::try_from(index).unwrap_or(0);
+            let hidden = save::HIDDEN_SEGMENTS + 12 * idx;
+            let flags_bits = env.mem_read(base + hidden + 8, Width::B4);
+            let base_lo = save::read_u32(env, base + hidden);
+            let base_hi = upper.map_or(0, |u| u.seg_base_hi[index]);
+            *seg = Segment {
+                selector: save::read_u16(env, base + save::SELECTORS + 4 * idx),
+                base: save::join_u64(base_lo, base_hi),
+                limit: save::read_u32(env, base + hidden + 4),
+                big: flags_bits & save::SEG_FLAG_BIG != 0,
+                long: flags_bits & save::SEG_FLAG_LONG != 0,
+            };
+        }
+        let gdtr_base = save::join_u64(
+            save::read_u32(env, base + save::GDTR),
+            upper.map_or(0, |u| u.gdtr_base_hi),
+        );
+        let idtr_base = save::join_u64(
+            save::read_u32(env, base + save::IDTR),
+            upper.map_or(0, |u| u.idtr_base_hi),
+        );
+        let cr3 = save::join_u64(
+            save::read_u32(env, base + save::CR3),
+            upper.map_or(0, |u| u.cr3_hi),
+        );
+        let gdtr_limit = save::read_u16(env, base + save::GDTR + 4);
+        let idtr_limit = save::read_u16(env, base + save::IDTR + 4);
         let mut get = |offset: u64| env.mem_read(base + offset, Width::B4);
         self.efer = get(save::EFER);
         if self.efer & crate::cpu::EFER_LME == 0 {
             for (index, reg) in self.gpr[..8].iter_mut().enumerate() {
-                *reg = get(save::GENERAL + 4 * index as u64);
+                *reg = get(save::GENERAL + 4 * u64::try_from(index).unwrap_or(0));
             }
         }
-        for (index, seg) in self.seg.iter_mut().enumerate() {
-            let hidden = save::HIDDEN_SEGMENTS + 12 * index as u64;
-            let flags_bits = get(hidden + 8);
-            *seg = Segment {
-                selector: get(save::SELECTORS + 4 * index as u64) as u16,
-                base: get(hidden),
-                limit: get(hidden + 4) as u32,
-                big: flags_bits & 1 != 0,
-                long: flags_bits & 2 != 0,
-            };
-        }
         self.gdtr = crate::Table {
-            base: get(save::GDTR),
-            limit: get(save::GDTR + 4) as u16,
+            base: gdtr_base,
+            limit: gdtr_limit,
         };
         self.idtr = crate::Table {
-            base: get(save::IDTR),
-            limit: get(save::IDTR + 4) as u16,
+            base: idtr_base,
+            limit: idtr_limit,
         };
         self.cr4 = get(save::CR4);
-        self.efer = get(save::EFER);
         self.smbase = get(save::SMBASE);
+        if self.smm_format == crate::SmmFormat::IntelEm64t101 {
+            self.iedbase = get(save::IEDBASE) as u32;
+        }
         self.dr[7] = get(save::DR7);
         self.dr[6] = get(save::DR6);
         let eip = if self.efer & crate::cpu::EFER_LME != 0 {
@@ -884,7 +1019,7 @@ impl Cpu {
         };
         let io_eip = get(save::IO_EIP);
         self.flags = get(save::EFLAGS) as u32 | 2;
-        self.cr3 = get(save::CR3);
+        self.cr3 = cr3;
         self.cr0 = get(save::CR0);
         if self.cr0 & crate::cpu::CR0_PG != 0 && self.efer & crate::cpu::EFER_LME != 0 {
             self.efer |= crate::cpu::EFER_LMA;

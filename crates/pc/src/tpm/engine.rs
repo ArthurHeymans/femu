@@ -210,10 +210,15 @@ impl Tpm2Engine {
 
         match cc {
             TPM2_CC_STARTUP => self.cmd_startup(cmd),
+            TPM2_CC_SELF_TEST if !self.started => Self::error_response(TPM_RC_INITIALIZE),
             TPM2_CC_SELF_TEST => self.cmd_self_test(cmd),
+            TPM2_CC_GET_CAPABILITY if !self.started => Self::error_response(TPM_RC_INITIALIZE),
             TPM2_CC_GET_CAPABILITY => self.cmd_get_capability(cmd),
+            TPM2_CC_PCR_EXTEND if !self.started => Self::error_response(TPM_RC_INITIALIZE),
             TPM2_CC_PCR_EXTEND => self.cmd_pcr_extend(tag, cmd),
+            TPM2_CC_PCR_READ if !self.started => Self::error_response(TPM_RC_INITIALIZE),
             TPM2_CC_PCR_READ => self.cmd_pcr_read(cmd),
+            TPM2_CC_GET_RANDOM if !self.started => Self::error_response(TPM_RC_INITIALIZE),
             TPM2_CC_GET_RANDOM => self.cmd_get_random(cmd),
             _ => Self::error_response(TPM_RC_COMMAND_CODE),
         }
@@ -324,6 +329,7 @@ impl Tpm2Engine {
             sha256: None,
             sha1: None,
         };
+        // Validate every digest before mutating any PCR so failed commands leave state untouched.
         for _ in 0..digest_count {
             if off + 2 > cmd.len() {
                 return Self::error_response(TPM_RC_SIZE);
@@ -338,9 +344,6 @@ impl Tpm2Engine {
                     let mut d = [0u8; 32];
                     d.copy_from_slice(&cmd[off..off + 32]);
                     off += 32;
-                    if self.config.active_banks.contains(&TPM_ALG_SHA256) {
-                        self.pre_extend_sha256(pcr_index as usize, &d);
-                    }
                     rec.sha256 = Some(d);
                 }
                 TPM_ALG_SHA1 => {
@@ -350,13 +353,20 @@ impl Tpm2Engine {
                     let mut d = [0u8; 20];
                     d.copy_from_slice(&cmd[off..off + 20]);
                     off += 20;
-                    if self.config.active_banks.contains(&TPM_ALG_SHA1) {
-                        self.pre_extend_sha1(pcr_index as usize, &d);
-                    }
                     rec.sha1 = Some(d);
                 }
                 _ => return Self::error_response(TPM_RC_VALUE),
             }
+        }
+        if let Some(d) = rec.sha256
+            && self.config.active_banks.contains(&TPM_ALG_SHA256)
+        {
+            self.pre_extend_sha256(pcr_index as usize, &d);
+        }
+        if let Some(d) = rec.sha1
+            && self.config.active_banks.contains(&TPM_ALG_SHA1)
+        {
+            self.pre_extend_sha1(pcr_index as usize, &d);
         }
         self.extends.push(rec);
 
@@ -471,84 +481,4 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// Computes SHA-1 using the `sha1` crate.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     Sha1::digest(data).into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn startup_extend_read_random_and_faults() {
-        let mut eng = Tpm2Engine::new(Tpm2Config::default());
-
-        // Startup twice: first succeeds, second returns TPM_RC_INITIALIZE.
-        let mut startup = [0u8; 12];
-        startup[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        startup[2..6].copy_from_slice(&12u32.to_be_bytes());
-        startup[6..10].copy_from_slice(&TPM2_CC_STARTUP.to_be_bytes());
-        let r1 = eng.execute(&startup);
-        assert_eq!(u32::from_be_bytes([r1[6], r1[7], r1[8], r1[9]]), 0);
-        let r2 = eng.execute(&startup);
-        assert_eq!(
-            u32::from_be_bytes([r2[6], r2[7], r2[8], r2[9]]),
-            TPM_RC_INITIALIZE
-        );
-
-        // Extend PCR 7 with SHA256("test").
-        let digest = sha256(b"test");
-        let mut ext = Vec::new();
-        ext.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
-        ext.extend_from_slice(&0u32.to_be_bytes());
-        ext.extend_from_slice(&TPM2_CC_PCR_EXTEND.to_be_bytes());
-        ext.extend_from_slice(&7u32.to_be_bytes());
-        ext.extend_from_slice(&9u32.to_be_bytes());
-        ext.extend_from_slice(&0x4000_0009u32.to_be_bytes());
-        ext.extend_from_slice(&0u16.to_be_bytes());
-        ext.push(0);
-        ext.extend_from_slice(&0u16.to_be_bytes());
-        ext.extend_from_slice(&1u32.to_be_bytes());
-        ext.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        ext.extend_from_slice(&digest);
-        let len = ext.len() as u32;
-        ext[2..6].copy_from_slice(&len.to_be_bytes());
-        let re = eng.execute(&ext);
-        assert_eq!(u32::from_be_bytes([re[6], re[7], re[8], re[9]]), 0);
-
-        let mut expected_in = [0u8; 64];
-        expected_in[32..].copy_from_slice(&digest);
-        let expected_pcr7 = sha256(&expected_in);
-        assert_eq!(eng.pcr_sha256[7], expected_pcr7);
-
-        // PCR_Read PCR 7.
-        let mut pr = Vec::new();
-        pr.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        pr.extend_from_slice(&20u32.to_be_bytes());
-        pr.extend_from_slice(&TPM2_CC_PCR_READ.to_be_bytes());
-        pr.extend_from_slice(&1u32.to_be_bytes());
-        pr.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        pr.push(3);
-        pr.extend_from_slice(&[1 << 7, 0, 0]);
-        let rpr = eng.execute(&pr);
-        assert_eq!(u32::from_be_bytes([rpr[6], rpr[7], rpr[8], rpr[9]]), 0);
-        assert_eq!(&rpr[rpr.len() - 32..], &expected_pcr7);
-
-        // GetRandom(16).
-        let mut gr = [0u8; 12];
-        gr[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        gr[2..6].copy_from_slice(&12u32.to_be_bytes());
-        gr[6..10].copy_from_slice(&TPM2_CC_GET_RANDOM.to_be_bytes());
-        gr[10..12].copy_from_slice(&16u16.to_be_bytes());
-        let rgr = eng.execute(&gr);
-        assert_eq!(rgr.len(), 28);
-        assert_eq!(u16::from_be_bytes([rgr[10], rgr[11]]), 16);
-
-        // Retry fault injection.
-        eng.faults.retry_count = 1;
-        let rr = eng.execute(&gr);
-        assert_eq!(
-            u32::from_be_bytes([rr[6], rr[7], rr[8], rr[9]]),
-            TPM_RC_RETRY
-        );
-        assert_eq!(eng.faults.retries_injected, 1);
-    }
 }

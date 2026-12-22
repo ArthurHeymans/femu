@@ -30,7 +30,7 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
     IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode,
-    SocketCount, SocketTopology,
+    SocketCount, SocketTopology, acknowledge_fch_or_nbio,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -1676,10 +1676,6 @@ impl Zeppelin {
         self.cf9.triggered
     }
 
-    pub fn take_reset(&mut self) -> bool {
-        std::mem::take(&mut self.cf9.triggered)
-    }
-
     /// Replaces the stub IPMI KCS port with a live hardware link to an emulated BMC.
     pub fn attach_live_kcs(&mut self, kcs: KcsHostSide) {
         self.ipmi_kcs = KcsPort::Live(kcs);
@@ -1923,8 +1919,8 @@ impl Zeppelin {
             status = 1;
             "invalid_buf".into()
         };
-        // Write header.status = status at buf + 4
-        if status == 0 && buf_has(8) {
+        // Write header.status = status at buf + 4 (including errors).
+        if buf_has(8) {
             self.ram.write(buf_addr + 4, Width::B4, u64::from(status));
         }
         let mut smn = self.host_bridge.smn.borrow_mut();
@@ -1943,18 +1939,7 @@ impl Zeppelin {
     }
 }
 
-fn write_ram(ram: &mut Ram, base: u64, data: &[u8]) {
-    let ram_len = ram.len() as u64;
-    for (i, &b) in data.iter().enumerate() {
-        let Some(addr) = base.checked_add(i as u64) else {
-            break;
-        };
-        if addr >= ram_len {
-            break;
-        }
-        ram.write(addr, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
     let ram_len = ram.len() as u64;
@@ -2233,10 +2218,15 @@ impl Chipset for Zeppelin {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        [self.hpet.next_event_ns(), self.spi.next_event_ns()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.pit.next_event_ns(),
+            self.hpet.next_event_ns(),
+            self.spi.next_event_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.i2c.iter().filter_map(DesignWareI2c::next_event_ns))
+        .min()
     }
 
     fn report_gaps(&self, audit: &mut femu_pc::Audit) {
@@ -2286,32 +2276,12 @@ impl Chipset for Zeppelin {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let iommu = &self.iommu;
-        let ram = &mut self.ram;
-        let fch_vec = self
-            .ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte));
-        let nbio_vec = self
-            .nbio_ioapic
-            .highest_pending_vector_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte));
-        match (fch_vec, nbio_vec) {
-            (Some(fch), Some(nbio)) if nbio > fch => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .unwrap(),
-            (Some(_), _) => self
-                .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x00a0, rte))
-                .unwrap(),
-            (None, Some(_)) => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector(ram, 0x0001, rte))
-                .unwrap(),
-            (None, None) => self
-                .peer_fabric
-                .acknowledge_interrupt(&mut self.ram)
-                .unwrap_or_else(|| self.pic.acknowledge()),
-        }
+        let (iommu, ram) = (&self.iommu, &mut self.ram);
+        acknowledge_fch_or_nbio(&mut self.ioapic, &mut self.nbio_ioapic, |device, rte| {
+            iommu.resolve_ioapic_vector(ram, device, rte)
+        })
+        .or_else(|| self.peer_fabric.acknowledge_interrupt(ram))
+        .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
@@ -2326,10 +2296,10 @@ impl Chipset for Zeppelin {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = ((value >> 2) & 0xf).min(8);
-            self.mmconf_len = 1u64 << (20 + bus_bits);
-            self.mmconf_base = value & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Zeppelin);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_len = cfg.len;
+            self.mmconf_base = cfg.base;
         }
     }
 }

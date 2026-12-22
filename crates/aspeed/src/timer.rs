@@ -2,6 +2,7 @@
 //!
 //! Linux 3.14 uses Timer 1 (`IRQ 16`) as clockevent and Timer 2 (`IRQ 17`) as clocksource.
 
+use femu_bus::block::{Read, Write};
 use femu_bus::{Clock, Device, Line, Width};
 
 /// AST2500 APB PCLK = 24 MHz (or 1 MHz when external 1 MHz clock selected).
@@ -129,24 +130,24 @@ impl Timers {
 }
 
 impl Device for Timers {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
         let now = self.clock.now();
-        match offset {
+        let aligned = offset & !3;
+        let val = match aligned {
             0x00..=0x2c => {
-                let idx = (offset / 0x10) as usize;
-                let reg = offset % 0x10;
+                let idx = usize::try_from(aligned / 0x10).unwrap_or(0);
+                let reg = aligned % 0x10;
                 self.ch[idx].advance(now);
-                let v = match reg {
+                match reg {
                     0x00 => self.ch[idx].status,
                     0x04 => self.ch[idx].reload,
                     0x08 => self.ch[idx].match1,
                     0x0c => self.ch[idx].match2,
                     _ => 0,
-                };
-                u64::from(v)
+                }
             }
-            0x30 => u64::from(self.ctrl1),
-            0x34 => u64::from(self.ctrl2),
+            0x30 => self.ctrl1,
+            0x34 => self.ctrl2,
             0x38 => {
                 // Interrupt status: bits 0..2 for timers 1..3
                 let mut st = 0u32;
@@ -155,49 +156,60 @@ impl Device for Timers {
                         st |= 1 << i;
                     }
                 }
-                u64::from(st)
+                st
             }
             _ => 0,
-        }
+        };
+        let mut read = Read::new(offset, width);
+        read.supply(aligned, 4, u64::from(val));
+        read.finish(0)
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let v = value as u32;
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
         let now = self.clock.now();
-        match offset {
+        let aligned = offset & !3;
+        let Some(part) = Write::new(offset, width, value).part(aligned, 4) else {
+            return;
+        };
+        let apply_rw = |old: u32| {
+            u32::try_from(part.apply(u64::from(old), u64::from(u32::MAX), 0)).unwrap_or(old)
+        };
+        let clear_mask = u32::try_from(part.apply(0, u64::from(u32::MAX), 0)).unwrap_or(0);
+        match aligned {
             0x00..=0x2c => {
-                let idx = (offset / 0x10) as usize;
-                let reg = offset % 0x10;
+                let idx = usize::try_from(aligned / 0x10).unwrap_or(0);
+                let reg = aligned % 0x10;
                 self.ch[idx].advance(now);
                 match reg {
-                    0x00 => self.ch[idx].status = v,
+                    0x00 => self.ch[idx].status = apply_rw(self.ch[idx].status),
                     0x04 => {
-                        self.ch[idx].reload = v;
+                        let next = apply_rw(self.ch[idx].reload);
+                        self.ch[idx].reload = next;
                         if !self.ch[idx].enabled {
-                            self.ch[idx].status = v;
+                            self.ch[idx].status = next;
                         }
                     }
-                    0x08 => self.ch[idx].match1 = v,
-                    0x0c => self.ch[idx].match2 = v,
+                    0x08 => self.ch[idx].match1 = apply_rw(self.ch[idx].match1),
+                    0x0c => self.ch[idx].match2 = apply_rw(self.ch[idx].match2),
                     _ => {}
                 }
             }
             0x30 => {
-                self.ctrl1 = v;
+                self.ctrl1 = apply_rw(self.ctrl1);
                 self.sync_ctrl();
             }
-            0x34 => self.ctrl2 = v,
+            0x34 => self.ctrl2 = apply_rw(self.ctrl2),
             0x38 => {
                 // W1C interrupt status
                 for (i, c) in self.ch.iter_mut().enumerate() {
-                    if v & (1 << i) != 0 {
+                    if clear_mask & (1 << i) != 0 {
                         c.irq.set(false);
                     }
                 }
             }
             0x3c => {
                 // AST2500 Control Register 1 Clear (write-1-to-clear ctrl1 bits)
-                self.ctrl1 &= !v;
+                self.ctrl1 &= !clear_mask;
                 self.sync_ctrl();
             }
             _ => {}
@@ -205,7 +217,7 @@ impl Device for Timers {
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        let name = match offset {
+        let name = match offset & !3 {
             0x00 => "tm1_status",
             0x04 => "tm1_reload",
             0x10 => "tm2_status",
@@ -222,12 +234,18 @@ impl Device for Timers {
     }
 
     fn reset(&mut self) {
+        let now = self.clock.now();
         self.ctrl1 = 0;
         self.ctrl2 = 0;
         for c in &mut self.ch {
             c.status = 0;
             c.reload = 0;
+            c.match1 = 0;
+            c.match2 = 0;
             c.enabled = false;
+            c.ext_clk = false;
+            c.overflow_irq_en = false;
+            c.last_tick_ns = now;
             c.irq.set(false);
         }
     }

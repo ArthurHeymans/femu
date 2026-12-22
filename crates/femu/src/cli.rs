@@ -18,7 +18,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
+  --machine <x60|x61|x220|t480-ec|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0; default 1)
   --sockets <1|2>          socket count on AMD server boards (default 1)
@@ -30,6 +30,7 @@ options:
   --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
+  --ec-button-ms <ms>      assert the ThinkEngine button wake latch at <ms> (t480-ec only)
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
@@ -132,6 +133,7 @@ pub enum Board {
     Fw16,
     Mj11,
     Ast2500,
+    T480Ec,
     S8030Rome,
     S8030Milan,
     Md25Cg0,
@@ -164,281 +166,203 @@ pub struct BoardCaps {
     pub sd_slot: bool,
 }
 
+impl BoardCaps {
+    /// A single-core board without any optional hardware.
+    const NONE: Self = Self {
+        name: "",
+        max_cores: 1,
+        direct_kernel: false,
+        ps2_keys: false,
+        routes: false,
+        spd: false,
+        custom_nic: false,
+        i40e_nic: false,
+        integrated_nic: false,
+        pxe: false,
+        boot_slot: false,
+        spi_lock: false,
+        spi_protect: false,
+        cxl: false,
+        tpm: false,
+        mailbox_log: false,
+        x60_options: false,
+        usb_host: false,
+        sd_slot: false,
+    };
+}
+
 impl Board {
+    /// Every machine `--machine` accepts, in the order of the help text.
+    const ALL: [Self; 22] = [
+        Self::X60,
+        Self::X61,
+        Self::X220,
+        Self::T480Ec,
+        Self::K11,
+        Self::Fw16,
+        Self::Mj11,
+        Self::Ast2500,
+        Self::S8030Rome,
+        Self::S8030Milan,
+        Self::Md25Cg0,
+        Self::S8040,
+        Self::S4056Genoa,
+        Self::S4056Turin,
+        Self::B450(Am4Cpu::Summit),
+        Self::B450(Am4Cpu::Pinnacle),
+        Self::B450(Am4Cpu::Raven),
+        Self::B450(Am4Cpu::Picasso),
+        Self::B450(Am4Cpu::Matisse),
+        Self::B450(Am4Cpu::Renoir),
+        Self::B450(Am4Cpu::Vermeer),
+        Self::B450(Am4Cpu::Cezanne),
+    ];
+
+    fn parse(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|board| board.caps().name == name)
+            .ok_or_else(|| {
+                let names = Self::ALL.map(|board| board.caps().name).join(", ");
+                format!("unknown machine {name} (expected one of {names})")
+            })
+    }
+
     pub const fn caps(self) -> BoardCaps {
         match self {
             Self::X60 => BoardCaps {
                 name: "x60",
-                max_cores: 1,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
                 x60_options: true,
                 usb_host: true,
                 sd_slot: true,
+                ..BoardCaps::NONE
             },
             Self::X61 => BoardCaps {
                 name: "x61",
-                max_cores: 1,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
                 spd: true,
-                custom_nic: false,
-                i40e_nic: false,
                 integrated_nic: true,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
                 sd_slot: true,
+                ..BoardCaps::NONE
             },
             Self::X220 => BoardCaps {
                 name: "x220",
-                max_cores: 1,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
                 spd: true,
-                custom_nic: false,
-                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
                 sd_slot: true,
+                ..BoardCaps::NONE
             },
             Self::K11 => BoardCaps {
                 name: "k11",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::Fw16 => BoardCaps {
                 name: "fw16",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::Mj11 => BoardCaps {
                 name: "mj11",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
                 custom_nic: true,
-                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
+            },
+            Self::T480Ec => BoardCaps {
+                name: "t480-ec",
+                ..BoardCaps::NONE
             },
             Self::Ast2500 => BoardCaps {
                 name: "ast2500",
-                max_cores: 1,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
-                custom_nic: false,
-                i40e_nic: false,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
-                spi_lock: false,
-                spi_protect: false,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
                 custom_nic: true,
-                i40e_nic: false,
-                integrated_nic: false,
                 pxe: true,
-                boot_slot: false,
                 spi_lock: true,
                 spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S8030Milan => BoardCaps {
                 name: "s8030-milan",
-                max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
-                custom_nic: true,
-                i40e_nic: false,
-                integrated_nic: false,
-                pxe: true,
-                boot_slot: false,
-                spi_lock: true,
-                spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..Self::S8030Rome.caps()
             },
             Self::Md25Cg0 => BoardCaps {
                 name: "md25-cg0",
                 max_cores: 16,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
-                custom_nic: false,
-                i40e_nic: false,
                 integrated_nic: true,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
-                spi_protect: false,
                 cxl: true,
                 tpm: true,
                 mailbox_log: true,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S8040 => BoardCaps {
                 name: "s8040",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
                 cxl: true,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S4056Genoa => BoardCaps {
                 name: "s4056-genoa",
                 max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
                 spd: true,
                 custom_nic: true,
                 i40e_nic: true,
-                integrated_nic: false,
                 pxe: true,
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
                 cxl: true,
                 tpm: true,
-                mailbox_log: false,
-                x60_options: false,
                 usb_host: true,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
             Self::S4056Turin => BoardCaps {
                 name: "s4056-turin",
-                max_cores: 8,
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: true,
-                custom_nic: true,
-                i40e_nic: true,
-                integrated_nic: false,
-                pxe: true,
-                boot_slot: true,
-                spi_lock: true,
-                spi_protect: true,
-                cxl: true,
-                tpm: true,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: true,
-                sd_slot: false,
+                ..Self::S4056Genoa.caps()
             },
             Self::B450(cpu) => BoardCaps {
                 name: match cpu {
@@ -452,23 +376,9 @@ impl Board {
                     Am4Cpu::Cezanne => "b450-cezanne",
                 },
                 max_cores: cpu.max_cores(),
-                direct_kernel: false,
-                ps2_keys: false,
-                routes: false,
-                spd: false,
-                custom_nic: false,
-                i40e_nic: false,
-                integrated_nic: false,
-                pxe: false,
-                boot_slot: false,
                 spi_lock: true,
                 spi_protect: true,
-                cxl: false,
-                tpm: false,
-                mailbox_log: false,
-                x60_options: false,
-                usb_host: false,
-                sd_slot: false,
+                ..BoardCaps::NONE
             },
         }
     }
@@ -596,6 +506,7 @@ pub struct Options {
     pub tpm: Option<TpmKind>,
     /// AST2500 BMC options (`--bmc-*`).
     pub bmc: BmcOptions,
+    pub ec_button_ms: Option<u32>,
 }
 
 /// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
@@ -806,6 +717,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut cxl = false;
     let mut tpm = None;
     let mut bmc = BmcOptions::default();
+    let mut ec_button_ms = None;
 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -813,34 +725,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             "--machine" => {
-                board = match value()?.as_str() {
-                    "x60" => Board::X60,
-                    "x61" => Board::X61,
-                    "x220" => Board::X220,
-                    "k11" => Board::K11,
-                    "fw16" => Board::Fw16,
-                    "mj11" => Board::Mj11,
-                    "ast2500" => Board::Ast2500,
-                    "s8030-rome" => Board::S8030Rome,
-                    "s8030-milan" => Board::S8030Milan,
-                    "md25-cg0" => Board::Md25Cg0,
-                    "s8040" => Board::S8040,
-                    "s4056-genoa" => Board::S4056Genoa,
-                    "s4056-turin" => Board::S4056Turin,
-                    "b450-summit" => Board::B450(Am4Cpu::Summit),
-                    "b450-pinnacle" => Board::B450(Am4Cpu::Pinnacle),
-                    "b450-raven" => Board::B450(Am4Cpu::Raven),
-                    "b450-picasso" => Board::B450(Am4Cpu::Picasso),
-                    "b450-matisse" => Board::B450(Am4Cpu::Matisse),
-                    "b450-renoir" => Board::B450(Am4Cpu::Renoir),
-                    "b450-vermeer" => Board::B450(Am4Cpu::Vermeer),
-                    "b450-cezanne" => Board::B450(Am4Cpu::Cezanne),
-                    other => {
-                        return Err(format!(
-                            "unknown machine {other} (expected x60, x61, x220, k11, fw16, mj11, ast2500, s8030-rome, s8030-milan, md25-cg0, s8040, s4056-genoa, s4056-turin, or b450-<summit|pinnacle|raven|picasso|matisse|renoir|vermeer|cezanne>)"
-                        ));
-                    }
-                };
+                board = Board::parse(&value()?)?;
             }
             "--slot" => {
                 boot_slot = match value()?.as_str() {
@@ -882,6 +767,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     .unwrap_or(&raw);
                 mmconf_base =
                     Some(u64::from_str_radix(trimmed, 16).map_err(|e| format!("{arg}: {e}"))?);
+            }
+            "--ec-button-ms" => {
+                ec_button_ms = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
             }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -1090,6 +978,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         cxl,
         tpm,
         bmc,
+        ec_button_ms,
     };
     validate(&options, nic_link.is_some())?;
     Ok(CliAction::Run(Box::new(options)))
@@ -1097,6 +986,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
 
 fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     let caps = options.board.caps();
+    if options.ec_button_ms.is_some() && options.board != Board::T480Ec {
+        return Err("--ec-button-ms requires --machine t480-ec".into());
+    }
     let name = caps.name;
 
     if options.cores > caps.max_cores {
@@ -1304,6 +1196,12 @@ mod tests {
             ]);
         }
         parse_err(&["--machine", "s8040", "--fw16-bay", "dual-x4", "rom"]);
+    }
+
+    #[test]
+    fn help_lists_every_machine() {
+        let names = Board::ALL.map(|board| board.caps().name).join("|");
+        assert!(USAGE.contains(&format!("--machine <{names}>")), "{names}");
     }
 
     #[test]

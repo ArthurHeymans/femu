@@ -5,8 +5,9 @@ use crate::{Device, Width};
 fn load(bytes: &[u8], offset: u64, width: Width) -> u64 {
     let mut value = 0;
     for i in 0..width.bytes() {
-        let byte = usize::try_from(offset + i)
-            .ok()
+        let byte = offset
+            .checked_add(i)
+            .and_then(|a| usize::try_from(a).ok())
             .and_then(|at| bytes.get(at));
         // Past the end of the memory nothing drives the bus.
         value |= u64::from(*byte.unwrap_or(&0xff)) << (8 * i);
@@ -52,7 +53,7 @@ impl Device for Ram {
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         for i in 0..width.bytes() {
-            let at = usize::try_from(offset + i).ok();
+            let at = offset.checked_add(i).and_then(|a| usize::try_from(a).ok());
             if let Some(byte) = at.and_then(|at| self.0.get_mut(at)) {
                 *byte = (value >> (8 * i)) as u8;
             }

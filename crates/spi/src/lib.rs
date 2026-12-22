@@ -18,8 +18,8 @@ pub use intel::{
     IntelSpiController, IntelSpiPersonality, IntelSpiStats, ProtectedRange,
 };
 pub use layout::{
-    AmdPspAbLayout, FmapAreaSpec, IFD_SIGNATURE, build_amd_ish, fletcher32, write_amd_psp_ab,
-    write_fmap, write_intel_ifd,
+    AmdPspAbLayout, DescriptorMap, FmapAreaSpec, IFD_SIGNATURE, build_amd_ish, fletcher32,
+    write_amd_psp_ab, write_fmap, write_intel_ifd,
 };
 pub use violation::SpiViolation;
 

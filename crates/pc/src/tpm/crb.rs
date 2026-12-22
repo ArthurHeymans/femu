@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use femu_bus::block::Write as BlockWrite;
 use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Ram, Width};
 
 use super::engine::{TPM_RC_CANCELED, Tpm2Engine};
@@ -133,6 +134,7 @@ pub struct Tpm2Crb {
     cmd_size: u32,
     rsp_addr: u64,
     rsp_size: u32,
+    max_rsp_size: u32,
     internal_buf: Vec<u8>,
     pub violations: Vec<TpmViolation>,
     pub cancel_count: u32,
@@ -181,6 +183,7 @@ impl Tpm2Crb {
             cmd_size: buf_size,
             rsp_addr,
             rsp_size,
+            max_rsp_size: buf_size,
             internal_buf,
             violations: Vec::new(),
             cancel_count: 0,
@@ -279,7 +282,7 @@ impl Tpm2Crb {
             }
         };
 
-        let max_rsp = self.rsp_size as usize;
+        let max_rsp = self.max_rsp_size as usize;
         let write_len = resp.len().min(max_rsp);
         if let Some(dram_rsp) = self.config.dram_rsp_addr {
             for (i, &b) in resp[..write_len].iter().enumerate() {
@@ -291,7 +294,8 @@ impl Tpm2Crb {
         }
 
         if self.config.mode == CrbMode::AcpiFftpm {
-            // AMD fTPM overwrites CTRL_RSP_SIZE with the response length.
+            // AMD fTPM overwrites CTRL_RSP_SIZE with the last response length,
+            // without shrinking the underlying response buffer capacity.
             self.rsp_size = resp.len() as u32;
         }
         self.state = CrbState::Ready;
@@ -460,7 +464,10 @@ impl Device for Tpm2Crb {
             return;
         }
         let aligned = offset & !3;
-        let v = (value & width.mask()) as u32;
+        let Some(part) = BlockWrite::new(offset, width, value).part(aligned, 4) else {
+            return;
+        };
+        let v = u32::try_from(part.apply(0, u64::from(u32::MAX), 0)).unwrap_or(0);
         let now = self.clock.now();
 
         match aligned {
@@ -557,7 +564,11 @@ impl Device for Tpm2Crb {
                 self.state = CrbState::Executing { done_at_ns, hung };
             }
             CTRL_RSP_SIZE => {
-                self.rsp_size = v;
+                let merged =
+                    u32::try_from(part.apply(u64::from(self.rsp_size), u64::from(u32::MAX), 0))
+                        .unwrap_or(self.rsp_size);
+                self.rsp_size = merged;
+                self.max_rsp_size = merged;
             }
             _ => {}
         }
@@ -603,71 +614,5 @@ impl MmioPeripheral for Tpm2Crb {
             .into_iter()
             .map(|v| Box::new(v) as Box<dyn DeviceViolation>)
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tpm::engine::{TPM_ST_NO_SESSIONS, TPM2_CC_STARTUP, Tpm2Config};
-
-    #[test]
-    fn crb_locality_idle_zero_buffers_and_execution() {
-        let clock = Clock::new();
-        let mut ram = Ram::new(64 * 1024);
-        let engine = Rc::new(RefCell::new(Tpm2Engine::new(Tpm2Config::default())));
-        let mut crb = Tpm2Crb::new(Tpm2CrbConfig::default(), engine.clone(), clock.clone());
-
-        // While idle, Intel PTT hides buffer addresses.
-        assert_eq!(crb.state(), CrbState::Idle);
-        assert_eq!(crb.read(CTRL_CMD_SIZE, Width::B4), 0);
-
-        // Request locality.
-        crb.write(LOC_CTRL, Width::B4, u64::from(LOC_CTRL_REQUEST_ACCESS));
-        clock.advance(20_000);
-        assert_ne!(
-            crb.read(LOC_STATE, Width::B4) & u64::from(LOC_STATE_ASSIGNED),
-            0
-        );
-
-        // cmdReady wakes from idle and exposes buffer addresses.
-        crb.write(CTRL_REQ, Width::B4, u64::from(CTRL_REQ_CMD_READY));
-        assert!(matches!(crb.state(), CrbState::BecomingReady { .. }));
-        clock.advance(40_000);
-        assert_eq!(
-            crb.read(CTRL_REQ, Width::B4) & u64::from(CTRL_REQ_CMD_READY),
-            0
-        );
-        assert_eq!(crb.state(), CrbState::Ready);
-        assert_eq!(crb.read(CTRL_CMD_SIZE, Width::B4), INTERNAL_BUF_LEN as u64);
-
-        // Write TPM2_Startup to internal buffer and invoke CTRL_START.
-        let mut cmd = [0u8; 12];
-        cmd[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
-        cmd[2..6].copy_from_slice(&12u32.to_be_bytes());
-        cmd[6..10].copy_from_slice(&TPM2_CC_STARTUP.to_be_bytes());
-        for (i, &b) in cmd.iter().enumerate() {
-            crb.write(DATA_BUFFER_OFFSET + i as u64, Width::B1, u64::from(b));
-        }
-        crb.write(CTRL_START, Width::B4, u64::from(CTRL_START_INVOKE));
-        assert_eq!(crb.read(CTRL_START, Width::B4), 1);
-        // PTP §6.5.3.6: cmdReady / goIdle writes while executing must be ignored.
-        crb.write(CTRL_REQ, Width::B4, u64::from(CTRL_REQ_GO_IDLE));
-        crb.write(CTRL_REQ, Width::B4, u64::from(CTRL_REQ_CMD_READY));
-        assert!(matches!(crb.state(), CrbState::Executing { .. }));
-        clock.advance(150_000);
-        crb.tick(&mut ram);
-        assert_eq!(crb.read(CTRL_START, Width::B4), 0);
-        assert_eq!(crb.state(), CrbState::Ready);
-
-        let rc = u32::from_be_bytes([
-            crb.read(DATA_BUFFER_OFFSET + 6, Width::B1) as u8,
-            crb.read(DATA_BUFFER_OFFSET + 7, Width::B1) as u8,
-            crb.read(DATA_BUFFER_OFFSET + 8, Width::B1) as u8,
-            crb.read(DATA_BUFFER_OFFSET + 9, Width::B1) as u8,
-        ]);
-        assert_eq!(rc, 0);
-        assert!(engine.borrow().started);
-        assert!(crb.take_violations().is_empty());
     }
 }

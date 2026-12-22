@@ -15,6 +15,10 @@ pub const EHCI_MMIO_LEN: u64 = 0x400;
 
 const MICROFRAME_NS: u64 = 125_000;
 const FRAME_NS: u64 = 1_000_000;
+const USBSTS_USBERRINT: u32 = 1 << 1;
+const QTD_STS_XACT_ERR: u32 = 0x08;
+const QTD_STS_HALT: u32 = 0x40;
+const QTD_STS_CLEAR_MASK: u32 = 0xff;
 
 /// Hardware personality for [`EhciController`].
 #[derive(Debug, Clone)]
@@ -599,8 +603,13 @@ impl EhciController {
                 TransferResult::Done(data) => {
                     let (copied, short) = if pid == 1 {
                         let c = data.len().min(total_bytes);
-                        if c > 0 {
-                            self.write_qtd_buffer(ram, &bufs, &data[..c]);
+                        if c > 0 && !self.write_qtd_buffer(ram, &bufs, &data[..c]) {
+                            let new_token =
+                                (token & !QTD_STS_CLEAR_MASK) | QTD_STS_HALT | QTD_STS_XACT_ERR;
+                            self.dma
+                                .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, new_token);
+                            self.usbsts_w1c |= USBSTS_USBERRINT;
+                            break;
                         }
                         (c, c < total_bytes)
                     } else {
@@ -664,7 +673,9 @@ impl EhciController {
     ) -> TransferResult {
         if endpoint == 0 && pid == 2 {
             let mut raw = [0u8; 8];
-            self.read_qtd_buffer(ram, bufs, &mut raw);
+            if !self.read_qtd_buffer(ram, bufs, &mut raw) {
+                return TransferResult::TransactionError;
+            }
             let Some(setup) = SetupPacket::from_bytes(&raw) else {
                 return TransferResult::TransactionError;
             };
@@ -673,7 +684,9 @@ impl EhciController {
 
         let out_buf = if pid == 0 && total_bytes > 0 {
             let mut out = vec![0u8; total_bytes];
-            self.read_qtd_buffer(ram, bufs, &mut out);
+            if !self.read_qtd_buffer(ram, bufs, &mut out) {
+                return TransferResult::TransactionError;
+            }
             out
         } else {
             Vec::new()
@@ -705,44 +718,50 @@ impl EhciController {
         }
     }
 
-    fn read_qtd_buffer(&mut self, ram: &mut Ram, bufs: &[u64; 5], out: &mut [u8]) {
+    fn read_qtd_buffer(&mut self, ram: &mut Ram, bufs: &[u64; 5], out: &mut [u8]) -> bool {
         let mut done = 0;
         let mut page_idx = 0;
         let mut offset_in_page = (bufs[0] & 0xfff) as usize;
         while done < out.len() && page_idx < 5 {
             let page_base = bufs[page_idx] & !0xfff;
             let chunk = (0x1000 - offset_in_page).min(out.len() - done);
-            self.dma.read_bytes(
+            if !self.dma.read_bytes(
                 ram,
                 "ehci_data_out",
                 page_base + offset_in_page as u64,
                 1,
                 &mut out[done..done + chunk],
-            );
+            ) {
+                return false;
+            }
             done += chunk;
             page_idx += 1;
             offset_in_page = 0;
         }
+        done == out.len()
     }
 
-    fn write_qtd_buffer(&mut self, ram: &mut Ram, bufs: &[u64; 5], data: &[u8]) {
+    fn write_qtd_buffer(&mut self, ram: &mut Ram, bufs: &[u64; 5], data: &[u8]) -> bool {
         let mut done = 0;
         let mut page_idx = 0;
         let mut offset_in_page = (bufs[0] & 0xfff) as usize;
         while done < data.len() && page_idx < 5 {
             let page_base = bufs[page_idx] & !0xfff;
             let chunk = (0x1000 - offset_in_page).min(data.len() - done);
-            self.dma.write_bytes(
+            if !self.dma.write_bytes(
                 ram,
                 "ehci_data_in",
                 page_base + offset_in_page as u64,
                 1,
                 &data[done..done + chunk],
-            );
+            ) {
+                return false;
+            }
             done += chunk;
             page_idx += 1;
             offset_in_page = 0;
         }
+        done == data.len()
     }
 }
 

@@ -168,6 +168,7 @@ pub struct VeniceSmn {
     pub chbcr_traps: Vec<(u64, u64)>,
     pub mailbox_log: Vec<MailboxLogEntry>,
     pub last_read_addr: u32,
+    assumptions: crate::Assumptions,
 }
 
 impl VeniceSmn {
@@ -222,7 +223,12 @@ impl VeniceSmn {
             chbcr_traps: Vec::new(),
             mailbox_log: Vec::new(),
             last_read_addr: 0,
+            assumptions: crate::Assumptions::default(),
         }
+    }
+
+    pub(crate) fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.assumptions.report(audit);
     }
 
     pub fn complete_mpio_get_ask(&mut self) {
@@ -327,6 +333,7 @@ impl VeniceSmn {
                 let cmd = ((value >> 16) & 0xff) as u8;
                 let known = psp_cmd_name(cmd);
                 let status = if known.is_some() {
+                    self.assumptions.record("WH_PSP105", cmd.into());
                     0
                 } else {
                     C2P_STATUS_INVALID_PARAM
@@ -394,6 +401,7 @@ impl VeniceSmn {
                     self.smu_resp = SMU_RESP_OK;
                 }
                 _ => {
+                    self.assumptions.record("WH_SMU", msg);
                     self.smu_resp = SMU_RESP_OK;
                 }
             }
@@ -454,6 +462,7 @@ impl VeniceSmn {
                 self.mpio_ctrl = MPIO_READY_OK;
             }
             _ => {
+                self.assumptions.record("WH_MPIO", req);
                 self.mpio_ctrl = MPIO_READY_OK;
             }
         }
@@ -477,6 +486,7 @@ impl VeniceSmn {
             self.pending_psp_cmd = Some((cmd, buf));
             0
         } else if known.is_some() {
+            self.assumptions.record("WH_PSP", cmd.into());
             self.psp_cmd = C2P_READY;
             0
         } else {

@@ -11,14 +11,20 @@ use femu_amd::phoenix::{
     pcie::{ClockPin, M2Slot},
 };
 use femu_amd::psp_boot;
+use femu_amd::smn::AmdSoc;
 use femu_bus::{Clock, Device, Width};
 use femu_i2c::{HidI2cConfig, HidI2cDevice, SharedSlave, hid_i2c::Feature};
+use femu_pc::Trace;
 use femu_pc::chromeec::{
     Battery, Charger, ChromeEcCmdPort, ChromeEcExtended, ChromeEcMemmap, ChromeEcPacket,
     ChromeEcState, Input, Lid, Sensor, Temperature,
 };
 use femu_pc::ucsi::{Orientation, UsbCEvent, UsbCPartner};
 use femu_pci::Bdf;
+
+use crate::cli::Options;
+use crate::phoenix;
+use crate::setup::SpdEntry;
 
 /// Lotus package lanes 16..19 and 8..11 map to PHY 24..27 and 16..19.
 /// The expansion connector reverses the order of its eight PHY lanes.
@@ -395,4 +401,30 @@ pub fn chipset(
     });
 
     Ok(phoenix)
+}
+
+pub fn run(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+    spds: &[SpdEntry],
+) -> Result<(), Box<dyn Error>> {
+    phoenix::run(
+        options,
+        flash,
+        trace,
+        spds,
+        AmdSoc::Phoenix,
+        |flash, clock, cores| {
+            chipset(
+                flash,
+                clock,
+                options.console.writer(),
+                cores,
+                &options.ec_script,
+                options.bay,
+                options.phoenix_map,
+            )
+        },
+    )
 }

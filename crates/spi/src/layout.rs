@@ -5,6 +5,58 @@ use crate::flash::NorFlash;
 /// Intel Flash Descriptor signature (`0x0FF0_A55A`).
 pub const IFD_SIGNATURE: u32 = 0x0ff0_a55a;
 
+/// Where an Intel Flash Descriptor keeps its sections, as byte offsets.
+#[derive(Clone, Debug)]
+pub struct DescriptorMap {
+    /// `FLVALSIG`, followed by the map itself.
+    signature: usize,
+    /// Component section (`FLMAP0[7:0] << 4`).
+    components: usize,
+    /// Region section (`FLMAP0[23:16] << 4`).
+    regions: usize,
+    /// Master section (`FLMAP1[7:0] << 4`).
+    masters: usize,
+    /// PCH strap section (`FLMAP1[23:16] << 4`).
+    straps: usize,
+}
+
+impl DescriptorMap {
+    /// Reads the map if `flash` has the descriptor signature at `signature`.
+    pub fn read(flash: &NorFlash, signature: usize) -> Option<Self> {
+        if flash.read_u32(signature)? != IFD_SIGNATURE {
+            return None;
+        }
+        let [components, _, regions, _] = flash.read_u32(signature + 4)?.to_le_bytes();
+        let [masters, _, straps, _] = flash.read_u32(signature + 8)?.to_le_bytes();
+        let section = |base: u8| usize::from(base) << 4;
+        Some(Self {
+            signature,
+            components: section(components),
+            regions: section(regions),
+            masters: section(masters),
+            straps: section(straps),
+        })
+    }
+
+    /// `FLREGn`, which the controller loads into its `FREGn` register.
+    pub fn region(&self, flash: &NorFlash, index: usize) -> Option<u32> {
+        flash.read_u32(self.regions + index * 4)
+    }
+
+    /// The descriptor dword that `FDOC` selects for `FDOD`.
+    pub fn observed(&self, flash: &NorFlash, fdoc: u32) -> Option<u32> {
+        let section = match (fdoc >> 12) & 0x7 {
+            0 => self.signature,
+            1 => self.components,
+            2 => self.regions,
+            3 => self.masters,
+            4 => self.straps,
+            _ => return None,
+        };
+        flash.read_u32(section + ((fdoc >> 2) & 0x3ff) as usize * 4)
+    }
+}
+
 /// Writes a valid Intel Flash Descriptor (IFD) at offset `0x10` in `flash`.
 ///
 /// `bios_base` and `bios_limit` are byte offsets into the flash (`bios_limit` inclusive,

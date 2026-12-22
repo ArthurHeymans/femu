@@ -350,7 +350,12 @@ fn shifts_and_rotates() {
 #[test]
 fn double_shifts() {
     let mut rng = Rng(0xd1b5_4a32_d192_ed03);
-    for w in [Width::B2, Width::B4, Width::B8] {
+    for dw in [
+        arith::DoubleShiftWidth::B2,
+        arith::DoubleShiftWidth::B4,
+        arith::DoubleShiftWidth::B8,
+    ] {
+        let w = dw.width();
         for _ in 0..ROUNDS {
             let (a, fill, flags) = (rng.operand(w), rng.operand(w), rng.flags());
             let count = rng.next() as u8;
@@ -369,14 +374,14 @@ fn double_shifts() {
             assert_same(
                 &format!("shld {what}"),
                 w,
-                arith::shift_double(true, w, a, fill, count.into(), flags),
+                arith::shift_double(true, dw, a, fill, count.into(), flags),
                 native_shld(w, a, fill, count, host),
                 defined,
             );
             assert_same(
                 &format!("shrd {what}"),
                 w,
-                arith::shift_double(false, w, a, fill, count.into(), flags),
+                arith::shift_double(false, dw, a, fill, count.into(), flags),
                 native_shrd(w, a, fill, count, host),
                 defined,
             );
@@ -451,6 +456,11 @@ fn divide_errors() {
         assert_eq!(arith::idiv(w, min.0, min.1, 1), Some((w.sign_bit(), 0)));
         assert_eq!(arith::idiv(w, min.0, min.1, w.mask()), None);
     }
+    // i128::MIN / -1 must return None (#DE) instead of panicking on overflow.
+    assert_eq!(
+        arith::idiv(Width::B8, 0, Width::B8.sign_bit(), u64::MAX),
+        None
+    );
 }
 
 fn bcd(n: u32) -> u8 {

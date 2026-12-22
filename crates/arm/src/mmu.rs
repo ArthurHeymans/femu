@@ -4,6 +4,8 @@ use femu_bus::Width;
 
 use crate::Env;
 use crate::cp15::Cp15;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 /// Fault status codes (FS[3:0] in DFSR/IFSR).
 const FAULT_TRANSLATION_SECTION: u32 = 0x5;
@@ -41,10 +43,22 @@ struct TlbEntry {
     domain: u8,
 }
 
+#[cfg(not(kani))]
 const TLB_SIZE: usize = 1024;
+// Direct-mapped proof properties are independent of table size; 4 keeps CBMC fast.
+#[cfg(kani)]
+const TLB_SIZE: usize = 4;
 
 pub struct Tlb {
     entries: [TlbEntry; TLB_SIZE],
+}
+
+#[cfg(verus_only)]
+verus! {
+    #[verifier::type_invariant]
+    spec fn valid_tlb_domains(tlb: Tlb) -> bool {
+        forall|i: int| 0 <= i < TLB_SIZE ==> (#[trigger] tlb.entries[i]).domain <= 15
+    }
 }
 
 impl Default for Tlb {
@@ -62,8 +76,20 @@ impl Default for Tlb {
 
 impl Tlb {
     pub fn flush(&mut self) {
-        for e in &mut self.entries {
-            e.vpn = u32::MAX;
+        #[cfg(verus_only)]
+        proof! {
+            use_type_invariant(&*self);
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_only, verus_spec(
+            invariant
+                i <= TLB_SIZE,
+                forall|j: int| 0 <= j < TLB_SIZE ==> (#[trigger] self.entries[j]).domain <= 15,
+            decreases TLB_SIZE - i,
+        ))]
+        while i < TLB_SIZE {
+            self.entries[i].vpn = u32::MAX;
+            i += 1;
         }
     }
 
@@ -88,9 +114,20 @@ impl Tlb {
         };
 
         let vpn = mva >> 12;
-        let idx = (vpn as usize) & (TLB_SIZE - 1);
+        let mask = TLB_SIZE - 1;
+        let idx = (vpn as usize) & mask;
+        #[cfg(verus_only)]
+        proof! {
+            assert(idx <= mask) by (bit_vector)
+                requires idx == (vpn as usize) & mask;
+        }
         let entry = self.entries[idx];
         if entry.vpn == vpn {
+            #[cfg(verus_only)]
+            proof! {
+                use_type_invariant(&*self);
+                assert(entry.domain <= 15);
+            }
             let dom_ctrl = (cp15.dacr >> (u32::from(entry.domain) * 2)) & 0x3;
             if dom_ctrl == 3 || (dom_ctrl == 1 && check_perms(entry.perms, kind, privileged)) {
                 return Ok(entry.pfn | (mva & 0xfff));
@@ -112,6 +149,10 @@ impl Tlb {
             });
         }
         if cacheable {
+            #[cfg(verus_only)]
+            proof! {
+                use_type_invariant(&*self);
+            }
             self.entries[idx] = TlbEntry {
                 vpn,
                 pfn,
@@ -123,11 +164,23 @@ impl Tlb {
     }
 }
 
-fn make_fsr(status: u32, domain: u32, write: bool) -> u32 {
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == (status | (domain << 4u32) | if write { 1u32 << 11u32 } else { 0u32 }),
+))]
+pub(crate) fn make_fsr(status: u32, domain: u32, write: bool) -> u32 {
     status | (domain << 4) | if write { 1 << 11 } else { 0 }
 }
 
-fn check_perms(perms: u8, kind: AccessKind, privileged: bool) -> bool {
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        match kind {
+            AccessKind::Read => r == (if privileged { perms & 0x01u8 != 0 } else { perms & 0x04u8 != 0 }),
+            AccessKind::Write => r == (if privileged { perms & 0x02u8 != 0 } else { perms & 0x08u8 != 0 }),
+            AccessKind::Fetch => r == (perms & 0x10u8 == 0 && if privileged { perms & 0x01u8 != 0 } else { perms & 0x04u8 != 0 }),
+        },
+))]
+pub(crate) fn check_perms(perms: u8, kind: AccessKind, privileged: bool) -> bool {
     match kind {
         AccessKind::Read => {
             if privileged {
@@ -156,8 +209,20 @@ fn check_perms(perms: u8, kind: AccessKind, privileged: bool) -> bool {
     }
 }
 
-fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
-    let mut p = match (apx & 1, ap & 3) {
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r == (match (apx & 1u32, ap & 3u32) {
+            (0u32, 0u32) => 0x00u8,
+            (0u32, 1u32) => 0x03u8,
+            (0u32, 2u32) => 0x07u8,
+            (0u32, 3u32) => 0x0fu8,
+            (1u32, 1u32) => 0x01u8,
+            (1u32, 2u32) | (1u32, 3u32) => 0x05u8,
+            _ => 0x00u8,
+        } | if xn { 0x10u8 } else { 0x00u8 }),
+))]
+pub(crate) fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
+    let base = match (apx & 1, ap & 3) {
         (0, 0) => 0x00,          // No access
         (0, 1) => 0x03,          // Priv RW, User none
         (0, 2) => 0x07,          // Priv RW, User R
@@ -166,10 +231,7 @@ fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
         (1, 2) | (1, 3) => 0x05, // Priv R, User R
         _ => 0x00,
     };
-    if xn {
-        p |= 0x10;
-    }
-    p
+    base | if xn { 0x10 } else { 0x00 }
 }
 
 /// Walks the ARMv6 1st/2nd-level short-descriptor tables and returns
@@ -179,13 +241,23 @@ fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
 /// are marked uncacheable because the TLB stores one permission byte per
 /// 4 KiB page. Large pages (16 KiB subpages) and uniform small pages are
 /// always cached.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r matches Ok((_, _, d, _, _)) ==> d <= 15,
+))]
 fn walk(
     cp15: &Cp15,
     env: &mut impl Env,
     mva: u32,
     write: bool,
 ) -> Result<(u32, u8, u32, bool, bool), MmuFault> {
-    let n = cp15.ttbcr & 0x7;
+    let ttbcr = cp15.ttbcr;
+    let n = ttbcr & 0x7;
+    #[cfg(verus_only)]
+    proof! {
+        assert(n <= 7) by (bit_vector)
+            requires n == ttbcr & 0x7;
+    }
     let use_ttbr0 = n == 0 || (mva >> (32 - n)) == 0;
     let l1_base = if use_ttbr0 {
         cp15.ttbr0 & (0xffff_ffffu32 << (14 - n))
@@ -198,6 +270,12 @@ fn walk(
     let is_super = (l1 & 0x3) == 0x2 && (l1 & (1 << 18)) != 0;
     // On ARMv6 supersections, bits [8:5] carry extended PA bits; domain is 0.
     let domain = if is_super { 0 } else { (l1 >> 5) & 0xf };
+    #[cfg(verus_only)]
+    proof! {
+        let shifted = l1 >> 5;
+        assert(domain <= 15) by (bit_vector)
+            requires domain == 0u32 || domain == (shifted & 0xfu32);
+    }
     let dom_ctrl = (cp15.dacr >> (domain * 2)) & 0x3;
 
     match l1 & 0x3 {
@@ -249,13 +327,19 @@ fn walk(
                         ap_to_perms(ap, apx, xn)
                     } else {
                         let sub = (mva >> 14) & 0x3;
+                        #[cfg(verus_only)]
+                        proof! {
+                            let shifted = mva >> 14;
+                            assert(sub <= 3) by (bit_vector)
+                                requires sub == shifted & 0x3u32;
+                        }
                         let ap = (l2 >> (4 + sub * 2)) & 0x3;
                         ap_to_perms(ap, 0, false)
                     };
                     Ok((pa & !0xfff, perms, domain, true, true))
                 }
                 // Small page (4 KiB): 0x2 or 0x3 (XN bit in bit 0 when XP=1)
-                0x2 | 0x3 => {
+                _ => {
                     let pa = (l2 & 0xffff_f000) | (mva & 0xfff);
                     let (perms, cacheable) = if xp {
                         let ap = (l2 >> 4) & 0x3;
@@ -264,14 +348,25 @@ fn walk(
                         (ap_to_perms(ap, apx, xn), true)
                     } else {
                         let aps = (l2 >> 4) & 0xff;
+                        #[cfg(verus_only)]
+                        proof! {
+                            let low = aps & 3u32;
+                            assert(low <= 3) by (bit_vector)
+                                requires low == aps & 3u32;
+                        }
                         let uniform = aps == (aps & 3) * 0x55;
                         let sub = (mva >> 10) & 0x3;
+                        #[cfg(verus_only)]
+                        proof! {
+                            let shifted = mva >> 10;
+                            assert(sub <= 3) by (bit_vector)
+                                requires sub == shifted & 0x3u32;
+                        }
                         let ap = (aps >> (sub * 2)) & 0x3;
                         (ap_to_perms(ap, 0, false), uniform)
                     };
                     Ok((pa & !0xfff, perms, domain, true, cacheable))
                 }
-                _ => unreachable!(),
             }
         }
         // Fault or Fine page table (unused on ARMv6 Linux)

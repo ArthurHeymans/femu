@@ -218,11 +218,10 @@ impl Device for TpmTis {
         match reg {
             0x000 => {
                 let b = value as u8;
-                if b & ACCESS_REQUEST_USE != 0 {
-                    self.access |= ACCESS_ACTIVE_LOCALITY;
-                }
                 if b & ACCESS_ACTIVE_LOCALITY != 0 {
                     self.access &= !ACCESS_ACTIVE_LOCALITY;
+                } else if b & ACCESS_REQUEST_USE != 0 {
+                    self.access |= ACCESS_ACTIVE_LOCALITY;
                 }
             }
             0x018 => {

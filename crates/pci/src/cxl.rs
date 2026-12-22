@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use femu_bus::block::{Read as BlockRead, Write as BlockWrite};
 use femu_bus::{Device, Hit, Width};
 
 use crate::{CMD_MEM_ENABLE, Header, Identity};
@@ -48,6 +49,124 @@ const CXL_VENDOR_ID: u16 = 0x1e98;
 const PCIE_EXT_CAP_DVSEC: u16 = 0x0023;
 const DVSEC_ID_CXL_DEVICE: u16 = 0x0000;
 const DVSEC_ID_REGISTER_LOCATOR: u16 = 0x0008;
+/// DVSEC CXL Lock bit 0: `CONFIG_LOCK` locks DVSEC Control and Range registers.
+const DVSEC_LOCK_CONFIG: u16 = 1;
+const DVSEC_CTRL_OFF: u64 = 0x10c;
+const DVSEC_CTRL2_OFF: u64 = 0x110;
+const DVSEC_LOCK_OFF: u64 = 0x114;
+const DVSEC_RANGE1_BASE_HI_OFF: u64 = 0x120;
+const DVSEC_RANGE1_BASE_LO_OFF: u64 = 0x124;
+
+/// CXL `CXL.cachemem` and HDM Decoder Capability offsets (`+0x1000`).
+const CXL_CAP_HEADER_OFF: u64 = 0x1000;
+const HDM_CAP_HEADER_OFF: u64 = 0x1004;
+const HDM_CAP_OFF: u64 = 0x1010;
+const HDM_GLOBAL_CTRL_OFF: u64 = 0x1014;
+const HDM_DECODER_BASE_OFF: u64 = 0x1020;
+const HDM_DECODER_STRIDE: u64 = 0x20;
+const HDM_REG_BASE_OFF: u64 = 0x00;
+const HDM_REG_SIZE_OFF: u64 = 0x08;
+const HDM_REG_CTRL_OFF: u64 = 0x10;
+const HDM_REG_EXTRA_OFF: u64 = 0x14;
+/// CXL Capability Header: CapID=0x0001, Version=1, CacheMemVersion=1, ArraySize=1.
+const CXL_CAP_HEADER_VALUE: u32 = 0x0111_0001;
+/// HDM Decoder Capability Header: CapID=0x0005, Version=1, Ptr=0x0010.
+const HDM_CAP_HEADER_VALUE: u32 = 0x0101_0005;
+/// Endpoint HDM Decoder Capability: 2 decoders (DecoderCount=1).
+const HDM_CAP_ENDPOINT: u32 = 0x0000_0001;
+/// Host-bridge HDM Decoder Capability: 2 decoders, TargetCount=2 (bits 7:4).
+const HDM_CAP_HOST_BRIDGE: u32 = 0x0000_0021;
+/// HDM decoder Base/Size and DVSEC Range Base are 256 MiB aligned.
+const RANGE_ALIGN_MASK: u64 = 0xffff_ffff_f000_0000;
+
+/// Primary Mailbox register offsets and control bits.
+const MBOX_CTRL_OFF: u64 = 0x204;
+const MBOX_CMD_OFF: u64 = 0x208;
+const MBOX_CTRL_DOORBELL: u32 = 1;
+/// Writable Primary Mailbox Control bits (Doorbell, BG Int En, Payload Int En).
+const MBOX_CTRL_WRITABLE: u32 = 0x0000_0007;
+/// Cap retained event log entries to keep memory bounded.
+const MAX_CXL_LOG_ENTRIES: usize = 4096;
+const CXL_CAP_GRANULARITY: u64 = 256 * 1024 * 1024;
+
+/// Shared HDM Decoder Capability (`+0x1000`) read for both endpoints and host bridges.
+fn hdm_read(
+    decoders: &[HdmDecoder; 2],
+    hdm_global_ctrl: u32,
+    cap_reg: u32,
+    is_host_bridge: bool,
+    offset: u64,
+    width: Width,
+) -> u64 {
+    let mut access = BlockRead::new(offset, width);
+    access.supply(CXL_CAP_HEADER_OFF, 4, u64::from(CXL_CAP_HEADER_VALUE));
+    access.supply(HDM_CAP_HEADER_OFF, 4, u64::from(HDM_CAP_HEADER_VALUE));
+    access.supply(HDM_CAP_OFF, 4, u64::from(cap_reg));
+    access.supply(HDM_GLOBAL_CTRL_OFF, 4, u64::from(hdm_global_ctrl));
+    for (idx, dec) in decoders.iter().enumerate() {
+        let base = HDM_DECODER_BASE_OFF + u64::try_from(idx).unwrap_or(0) * HDM_DECODER_STRIDE;
+        let extra = if is_host_bridge {
+            dec.target_list
+        } else {
+            dec.dpa_skip
+        };
+        access.supply(base + HDM_REG_BASE_OFF, 8, dec.base);
+        access.supply(base + HDM_REG_SIZE_OFF, 8, dec.size);
+        access.supply(base + HDM_REG_CTRL_OFF, 4, u64::from(dec.control));
+        access.supply(base + HDM_REG_EXTRA_OFF, 8, extra);
+    }
+    access.finish(0)
+}
+
+/// Shared HDM Decoder Capability (`+0x1000`) write for both endpoints and host bridges.
+///
+/// Returns `Some((index, base, size, control))` when a decoder is committed.
+fn hdm_write(
+    decoders: &mut [HdmDecoder; 2],
+    hdm_global_ctrl: &mut u32,
+    is_host_bridge: bool,
+    offset: u64,
+    width: Width,
+    value: u64,
+) -> Option<(usize, u64, u64, u32)> {
+    let access = BlockWrite::new(offset, width, value);
+    if let Some(part) = access.part(HDM_GLOBAL_CTRL_OFF, 4) {
+        *hdm_global_ctrl =
+            u32::try_from(part.apply(u64::from(*hdm_global_ctrl), u64::MAX, 0)).unwrap_or(0);
+    }
+    let mut committed = None;
+    for (idx, dec) in decoders.iter_mut().enumerate() {
+        if dec.locked() {
+            continue;
+        }
+        let base = HDM_DECODER_BASE_OFF + u64::try_from(idx).unwrap_or(0) * HDM_DECODER_STRIDE;
+        if let Some(part) = access.part(base + HDM_REG_BASE_OFF, 8) {
+            dec.base = part.apply(dec.base, RANGE_ALIGN_MASK, 0);
+        }
+        if let Some(part) = access.part(base + HDM_REG_SIZE_OFF, 8) {
+            dec.size = part.apply(dec.size, RANGE_ALIGN_MASK, 0);
+        }
+        if let Some(part) = access.part(base + HDM_REG_CTRL_OFF, 4) {
+            let next_ctrl =
+                u32::try_from(part.apply(u64::from(dec.control), u64::MAX, 0)).unwrap_or(0);
+            if (next_ctrl & HDM_CTRL_COMMIT) != 0 {
+                dec.control = (next_ctrl | HDM_CTRL_COMMITTED) & !HDM_CTRL_ERR;
+                committed = Some((idx, dec.base, dec.size, dec.control));
+            } else {
+                dec.control = next_ctrl & !HDM_CTRL_COMMITTED;
+            }
+        }
+        let extra = if is_host_bridge {
+            &mut dec.target_list
+        } else {
+            &mut dec.dpa_skip
+        };
+        if let Some(part) = access.part(base + HDM_REG_EXTRA_OFF, 8) {
+            *extra = part.apply(*extra, u64::MAX, 0);
+        }
+    }
+    committed
+}
 
 /// Command Effects Log (CEL) UUID: `0da9c0b5-bf41-4b78-8f79-96b1623b3f17` (CXL 3.0 §8.2.9.5.1).
 const CEL_UUID: [u8; 16] = [
@@ -140,9 +259,15 @@ impl CxlType3State {
         }
     }
 
-    /// Returns the persistent (non-drained) CXL mailbox/HDM event log.
+    /// Returns the bounded CXL mailbox/HDM event log.
     pub fn log(&self) -> &[String] {
         &self.log
+    }
+
+    fn push_log(&mut self, build: impl FnOnce() -> String) {
+        if self.log.len() < MAX_CXL_LOG_ENTRIES {
+            self.log.push(build());
+        }
     }
 
     /// Resolves a host physical address (HPA) to `(dpa, remaining_bytes_in_window)`
@@ -244,12 +369,12 @@ impl CxlType3State {
         let opcode = (self.mbox_cmd & 0xffff) as u16;
         let payload_len = ((self.mbox_cmd >> 16) & 0x1f_ffff) as usize;
 
+        let cap_256m = self.volatile_capacity / CXL_CAP_GRANULARITY;
         let (ret_code, resp_len) = match opcode {
             // Identify Memory Device (CXL 3.0 §8.2.9.9.1.1)
             0x4000 => {
                 self.mbox_payload.fill(0);
                 self.mbox_payload[0..10].copy_from_slice(b"FEMU-CXL30");
-                let cap_256m = self.volatile_capacity / (256 * 1024 * 1024);
                 self.mbox_payload[0x10..0x18].copy_from_slice(&cap_256m.to_le_bytes());
                 self.mbox_payload[0x18..0x20].copy_from_slice(&cap_256m.to_le_bytes());
                 (0u16, 0x43usize)
@@ -257,7 +382,6 @@ impl CxlType3State {
             // Get Partition Info (0x4100)
             0x4100 => {
                 self.mbox_payload.fill(0);
-                let cap_256m = self.volatile_capacity / (256 * 1024 * 1024);
                 self.mbox_payload[0x00..0x08].copy_from_slice(&cap_256m.to_le_bytes());
                 (0u16, 0x20usize)
             }
@@ -322,9 +446,11 @@ impl CxlType3State {
         self.mbox_status = u64::from(ret_code) << 32;
         self.mbox_ctrl &= !1; // Clear Doorbell
 
-        self.log.push(format!(
-            "CXL MBOX opcode={opcode:#06x} in_len={payload_len} => rc={ret_code:#06x} out_len={resp_len}"
-        ));
+        self.push_log(|| {
+            format!(
+                "CXL MBOX opcode={opcode:#06x} in_len={payload_len} => rc={ret_code:#06x} out_len={resp_len}"
+            )
+        });
     }
 }
 
@@ -426,32 +552,49 @@ impl Device for CxlType3Pci {
             self.header.write(offset, width, value);
             return;
         }
+        let access = BlockWrite::new(offset, width, value);
         let mut st = self.state.borrow_mut();
-        match offset & !3 {
-            0x10c if offset == 0x10c => {
-                let ctrl = value as u16;
-                st.dvsec_ctrl = ctrl;
-                st.log.push(format!(
-                    "CXL DVSEC_CTRL <= {ctrl:#06x} (Mem_Enable={})",
-                    (ctrl & DVSEC_CTRL_MEM_ENABLE) != 0
-                ));
+        let locked = (st.dvsec_lock & DVSEC_LOCK_CONFIG) != 0;
+        if !locked {
+            if let Some(part) = access.part(DVSEC_CTRL_OFF, 2) {
+                let next_ctrl =
+                    u16::try_from(part.apply(u64::from(st.dvsec_ctrl), u64::MAX, 0)).unwrap_or(0);
+                if next_ctrl != st.dvsec_ctrl {
+                    st.dvsec_ctrl = next_ctrl;
+                    st.push_log(|| {
+                        format!(
+                            "CXL DVSEC_CTRL <= {next_ctrl:#06x} (Mem_Enable={})",
+                            (next_ctrl & DVSEC_CTRL_MEM_ENABLE) != 0
+                        )
+                    });
+                }
             }
-            0x110 if offset == 0x110 => {
-                st.dvsec_ctrl2 = value as u16;
+            let mut base_bytes = st.range1_base.to_le_bytes();
+            let old_lo =
+                u32::from_le_bytes([base_bytes[0], base_bytes[1], base_bytes[2], base_bytes[3]]);
+            let old_hi =
+                u32::from_le_bytes([base_bytes[4], base_bytes[5], base_bytes[6], base_bytes[7]]);
+            if let Some(part) = access.part(DVSEC_RANGE1_BASE_HI_OFF, 4) {
+                let new_hi = u32::try_from(part.apply(u64::from(old_hi), u64::MAX, 0)).unwrap_or(0);
+                base_bytes[4..8].copy_from_slice(&new_hi.to_le_bytes());
+                st.range1_base = u64::from_le_bytes(base_bytes);
             }
-            0x114 if offset == 0x114 => {
-                st.dvsec_lock |= value as u16;
-            }
-            0x120 => {
-                st.range1_base = (st.range1_base & 0xffff_ffff) | ((value & 0xffff_ffff) << 32);
-            }
-            0x124 => {
-                let base = (st.range1_base & !0xffff_ffff) | (value & 0xf000_0000);
+            if let Some(part) = access.part(DVSEC_RANGE1_BASE_LO_OFF, 4) {
+                let new_lo =
+                    u32::try_from(part.apply(u64::from(old_lo), RANGE_ALIGN_MASK, 0)).unwrap_or(0);
+                base_bytes[0..4].copy_from_slice(&new_lo.to_le_bytes());
+                let base = u64::from_le_bytes(base_bytes);
                 st.range1_base = base;
-                st.log
-                    .push(format!("CXL DVSEC Range1 Base <= {base:#018x}"));
+                st.push_log(|| format!("CXL DVSEC Range1 Base <= {base:#018x}"));
             }
-            _ => {}
+        }
+        if let Some(part) = access.part(DVSEC_CTRL2_OFF, 2) {
+            st.dvsec_ctrl2 =
+                u16::try_from(part.apply(u64::from(st.dvsec_ctrl2), u64::MAX, 0)).unwrap_or(0);
+        }
+        if let Some(part) = access.part(DVSEC_LOCK_OFF, 2) {
+            st.dvsec_lock |=
+                u16::try_from(part.apply(u64::from(st.dvsec_lock), u64::MAX, 0)).unwrap_or(0);
         }
     }
 
@@ -472,94 +615,45 @@ pub struct CxlComponentMmio {
 impl Device for CxlComponentMmio {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let st = self.state.borrow();
-        let dw = match offset & !3 {
-            0x1000 => (1 << 24) | (1 << 20) | (1 << 16) | 0x0001,
-            0x1004 => (0x0010 << 20) | (1 << 16) | 0x0005,
-            0x1010 => 0x0000_0001, // 2 HDM decoders
-            0x1014 => st.hdm_global_ctrl,
-            off @ 0x1020..=0x105c => {
-                let idx = ((off - 0x1020) / 0x20) as usize;
-                let reg = (off - 0x1020) % 0x20;
-                let dec = &st.decoders[idx];
-                match reg {
-                    0x00 => dec.base as u32,
-                    0x04 => (dec.base >> 32) as u32,
-                    0x08 => dec.size as u32,
-                    0x0c => (dec.size >> 32) as u32,
-                    0x10 => dec.control,
-                    0x14 => dec.dpa_skip as u32,
-                    0x18 => (dec.dpa_skip >> 32) as u32,
-                    _ => 0,
-                }
-            }
-            _ => 0,
-        };
-        let shift = (offset & 3) * 8;
-        (u64::from(dw) >> shift) & width.mask()
+        hdm_read(
+            &st.decoders,
+            st.hdm_global_ctrl,
+            HDM_CAP_ENDPOINT,
+            false,
+            offset,
+            width,
+        )
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
         let mut st = self.state.borrow_mut();
-        match offset & !3 {
-            0x1014 => {
-                let ctrl = value as u32;
-                st.hdm_global_ctrl = ctrl;
-                st.log.push(format!(
+        let old_global = st.hdm_global_ctrl;
+        let committed = {
+            let st = &mut *st;
+            hdm_write(
+                &mut st.decoders,
+                &mut st.hdm_global_ctrl,
+                false,
+                offset,
+                width,
+                value,
+            )
+        };
+        if st.hdm_global_ctrl != old_global {
+            let ctrl = st.hdm_global_ctrl;
+            st.push_log(|| {
+                format!(
                     "CXL HDM_GLOBAL_CTRL <= {ctrl:#010x} (Enable={})",
                     (ctrl >> 1) & 1
-                ));
-            }
-            off @ 0x1020..=0x105c => {
-                let idx = ((off - 0x1020) / 0x20) as usize;
-                let reg = (off - 0x1020) % 0x20;
-                let v = value as u32;
-                let mut log_msg = None;
-                {
-                    let dec = &mut st.decoders[idx];
-                    if dec.locked() {
-                        return;
-                    }
-                    match reg {
-                        0x00 => {
-                            dec.base = (dec.base & !0xffff_ffff) | u64::from(v & 0xf000_0000);
-                        }
-                        0x04 => {
-                            dec.base = (dec.base & 0xffff_ffff) | (u64::from(v) << 32);
-                        }
-                        0x08 => {
-                            dec.size = (dec.size & !0xffff_ffff) | u64::from(v & 0xf000_0000);
-                        }
-                        0x0c => {
-                            dec.size = (dec.size & 0xffff_ffff) | (u64::from(v) << 32);
-                        }
-                        0x10 => {
-                            let mut ctrl = v;
-                            if (ctrl & HDM_CTRL_COMMIT) != 0 {
-                                ctrl |= HDM_CTRL_COMMITTED;
-                                ctrl &= !HDM_CTRL_ERR;
-                                log_msg = Some(format!(
-                                    "CXL HDM[{idx}] COMMIT base={:#018x} size={:#018x} ctrl={ctrl:#010x}",
-                                    dec.base, dec.size
-                                ));
-                            } else {
-                                ctrl &= !HDM_CTRL_COMMITTED;
-                            }
-                            dec.control = ctrl;
-                        }
-                        0x14 => {
-                            dec.dpa_skip = (dec.dpa_skip & !0xffff_ffff) | u64::from(v);
-                        }
-                        0x18 => {
-                            dec.dpa_skip = (dec.dpa_skip & 0xffff_ffff) | (u64::from(v) << 32);
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(msg) = log_msg {
-                    st.log.push(msg);
-                }
-            }
-            _ => {}
+                )
+            });
+        }
+        if let Some((idx, base, size, ctrl)) = committed {
+            st.push_log(|| {
+                format!(
+                    "CXL HDM[{idx}] COMMIT base={base:#018x} size={size:#018x} ctrl={ctrl:#010x}"
+                )
+            });
         }
     }
 
@@ -635,24 +729,21 @@ impl Device for CxlDeviceMmio {
             }
             return;
         }
-        match offset & !3 {
-            0x204 => {
-                st.mbox_ctrl = value as u32;
-                if (st.mbox_ctrl & 1) != 0 {
-                    st.execute_mailbox();
-                }
+        let access = BlockWrite::new(offset, width, value);
+        if let Some(part) = access.part(MBOX_CMD_OFF, 8) {
+            st.mbox_cmd = part.apply(st.mbox_cmd, u64::MAX, 0);
+        }
+        if let Some(part) = access.part(MBOX_CTRL_OFF, 4) {
+            let next_ctrl = u32::try_from(part.apply(
+                u64::from(st.mbox_ctrl),
+                u64::from(MBOX_CTRL_WRITABLE),
+                0,
+            ))
+            .unwrap_or(0);
+            st.mbox_ctrl = next_ctrl;
+            if (st.mbox_ctrl & MBOX_CTRL_DOORBELL) != 0 {
+                st.execute_mailbox();
             }
-            0x208 => {
-                if width == Width::B8 {
-                    st.mbox_cmd = value;
-                } else {
-                    st.mbox_cmd = (st.mbox_cmd & !0xffff_ffff) | (value & 0xffff_ffff);
-                }
-            }
-            0x20c => {
-                st.mbox_cmd = (st.mbox_cmd & 0xffff_ffff) | ((value & 0xffff_ffff) << 32);
-            }
-            _ => {}
         }
     }
 
@@ -856,72 +947,25 @@ impl CxlPort {
 
 impl Device for CxlHostBridge {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let dw = match offset & !3 {
-            // CXL Capability Header: CapID=0x0001, Version=1, CacheMemVersion=1, ArraySize=1
-            0x1000 => (1 << 24) | (1 << 20) | (1 << 16) | 0x0001,
-            // HDM Decoder Capability Header: CapID=0x0005, Version=1, Ptr=0x0010
-            0x1004 => (0x0010 << 20) | (1 << 16) | 0x0005,
-            // HDM Decoder Capability: DecoderCount=1 (2 decoders), TargetCount=2 (bits 7:4)
-            0x1010 => 0x0000_0021,
-            0x1014 => self.hdm_global_ctrl,
-            off @ 0x1020..=0x105c => {
-                let idx = ((off - 0x1020) / 0x20) as usize;
-                let reg = (off - 0x1020) % 0x20;
-                let dec = &self.decoders[idx];
-                match reg {
-                    0x00 => dec.base as u32,
-                    0x04 => (dec.base >> 32) as u32,
-                    0x08 => dec.size as u32,
-                    0x0c => (dec.size >> 32) as u32,
-                    0x10 => dec.control,
-                    0x14 => dec.target_list as u32,
-                    0x18 => (dec.target_list >> 32) as u32,
-                    _ => 0,
-                }
-            }
-            _ => 0,
-        };
-        let shift = (offset & 3) * 8;
-        (u64::from(dw) >> shift) & width.mask()
+        hdm_read(
+            &self.decoders,
+            self.hdm_global_ctrl,
+            HDM_CAP_HOST_BRIDGE,
+            true,
+            offset,
+            width,
+        )
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match offset & !3 {
-            0x1014 => self.hdm_global_ctrl = value as u32,
-            off @ 0x1020..=0x105c => {
-                let idx = ((off - 0x1020) / 0x20) as usize;
-                let reg = (off - 0x1020) % 0x20;
-                let v = value as u32;
-                let dec = &mut self.decoders[idx];
-                if dec.locked() {
-                    return;
-                }
-                match reg {
-                    0x00 => dec.base = (dec.base & !0xffff_ffff) | u64::from(v & 0xf000_0000),
-                    0x04 => dec.base = (dec.base & 0xffff_ffff) | (u64::from(v) << 32),
-                    0x08 => dec.size = (dec.size & !0xffff_ffff) | u64::from(v & 0xf000_0000),
-                    0x0c => dec.size = (dec.size & 0xffff_ffff) | (u64::from(v) << 32),
-                    0x10 => {
-                        let mut ctrl = v;
-                        if (ctrl & HDM_CTRL_COMMIT) != 0 {
-                            ctrl |= HDM_CTRL_COMMITTED;
-                            ctrl &= !HDM_CTRL_ERR;
-                        } else {
-                            ctrl &= !HDM_CTRL_COMMITTED;
-                        }
-                        dec.control = ctrl;
-                    }
-                    0x14 => {
-                        dec.target_list = (dec.target_list & !0xffff_ffff) | u64::from(v);
-                    }
-                    0x18 => {
-                        dec.target_list = (dec.target_list & 0xffff_ffff) | (u64::from(v) << 32);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        hdm_write(
+            &mut self.decoders,
+            &mut self.hdm_global_ctrl,
+            true,
+            offset,
+            width,
+            value,
+        );
     }
 
     fn name(&self, offset: u64) -> Option<String> {

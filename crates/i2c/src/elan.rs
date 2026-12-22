@@ -9,7 +9,13 @@ use crate::bus::{I2cAbort, I2cSlave};
 
 const REG_DESCRIPTOR: u16 = 0x0001;
 const REG_REPORT_DESC: u16 = 0x0002;
+const REG_INPUT: u16 = 0x0003;
+const REG_OUTPUT: u16 = 0x0004;
 const REG_COMMAND: u16 = 0x0005;
+const REG_DATA: u16 = 0x0006;
+const ELAN_VENDOR_ID: u16 = 0x04f3;
+const ELAN_REPORT_DESC_LEN: u16 = 158;
+const ELAN_HOVER_FLAG_VILBOZ: u8 = 0xdb;
 const REG_PATTERN: u16 = 0x0100;
 const REG_IC_TYPE: u16 = 0x0101;
 const REG_FW_VERSION: u16 = 0x0102;
@@ -168,8 +174,8 @@ impl ElanTouchpadDevice {
                 data[8] = 30; // pressure
             }
         }
-        if hover && len > 30 {
-            data[30] = 0xdb; // Vilboz hover flag quirk
+        if hover && !precise && len > 30 {
+            data[30] = ELAN_HOVER_FLAG_VILBOZ; // Vilboz hover flag quirk (standard 34-byte format only)
         }
         self.input_queue.push_back(data);
     }
@@ -184,27 +190,19 @@ impl ElanTouchpadDevice {
     }
 
     fn build_descriptor(&self) -> Vec<u8> {
-        let words = [
-            30u16,
-            0x0100,
-            158u16,
-            REG_REPORT_DESC,
-            0x0003,
-            self.config.report_len() as u16,
-            0x0004,
-            0,
-            REG_COMMAND,
-            0x0006,
-            0x04f3, // ELAN vendor ID
-            self.config.product_id,
-            self.config.fw_version,
-        ];
-        let mut out = Vec::with_capacity(30);
-        for w in words {
-            out.extend_from_slice(&w.to_le_bytes());
+        crate::hid_i2c::HidDescriptor {
+            report_desc_len: ELAN_REPORT_DESC_LEN,
+            report_desc_reg: REG_REPORT_DESC,
+            input_reg: REG_INPUT,
+            max_input_len: u16::try_from(self.config.report_len()).unwrap_or(u16::MAX),
+            output_reg: REG_OUTPUT,
+            command_reg: REG_COMMAND,
+            data_reg: REG_DATA,
+            vendor_id: ELAN_VENDOR_ID,
+            product_id: self.config.product_id,
+            version_id: self.config.fw_version,
         }
-        out.extend_from_slice(&[0u8; 4]);
-        out
+        .to_bytes()
     }
 
     fn prepare_read_buffer(&mut self) {
@@ -270,6 +268,8 @@ impl I2cSlave for ElanTouchpadDevice {
                 (REG_COMMAND, CMD_RESET) => {
                     self.reset_ack_pending = true;
                     self.absolute_mode = false;
+                    self.awake = false;
+                    self.input_queue.clear();
                 }
                 (REG_COMMAND, CMD_WAKE) => {
                     self.awake = true;
@@ -300,7 +300,7 @@ impl I2cSlave for ElanTouchpadDevice {
     }
 
     fn irq_asserted(&self) -> bool {
-        !self.input_queue.is_empty()
+        self.reset_ack_pending || !self.input_queue.is_empty()
     }
 
     fn irq_pin(&self) -> Option<u16> {

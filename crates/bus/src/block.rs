@@ -8,10 +8,16 @@ use crate::{Device, Width};
 
 /// The bytes shared by an access at `offset` and a register at `at`, as
 /// `(first, count)` relative to the access.
-fn overlap(offset: u64, width: Width, at: u64, len: u64) -> Option<(u64, u64)> {
-    let start = offset.max(at);
-    let end = (offset + width.bytes()).min(at + len);
-    (start < end).then(|| (start - offset, end - start))
+pub fn overlap(offset: u64, width: Width, at: u64, len: u64) -> Option<(u64, u64)> {
+    let start = u128::from(offset).max(u128::from(at));
+    let end =
+        (u128::from(offset) + u128::from(width.bytes())).min(u128::from(at) + u128::from(len));
+    if start >= end {
+        return None;
+    }
+    let first = u64::try_from(start - u128::from(offset)).ok()?;
+    let count = u64::try_from(end - start).ok()?;
+    Some((first, count))
 }
 
 /// Calls `each` with `(offset in the device, width)` for the part of an
@@ -154,13 +160,21 @@ impl<const N: usize> Device for Latch<N> {
     }
 
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let byte = |i| self.0.get((offset + i) as usize).copied().unwrap_or(0);
+        let byte = |i| {
+            offset
+                .checked_add(i)
+                .and_then(|a| usize::try_from(a).ok())
+                .and_then(|a| self.0.get(a))
+                .copied()
+                .unwrap_or(0)
+        };
         (0..width.bytes()).fold(0, |value, i| value | u64::from(byte(i)) << (8 * i))
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         for i in 0..width.bytes() {
-            if let Some(byte) = self.0.get_mut((offset + i) as usize) {
+            let at = offset.checked_add(i).and_then(|a| usize::try_from(a).ok());
+            if let Some(byte) = at.and_then(|a| self.0.get_mut(a)) {
                 *byte = (value >> (8 * i)) as u8;
             }
         }

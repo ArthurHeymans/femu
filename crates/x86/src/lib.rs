@@ -17,6 +17,8 @@ mod crypto;
 mod exec;
 pub mod isa;
 mod pcmpstr;
+#[cfg(kani)]
+mod proofs;
 mod simd;
 mod system;
 

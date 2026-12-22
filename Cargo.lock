@@ -117,6 +117,7 @@ dependencies = [
  "femu-i2c",
  "femu-i40e",
  "femu-intel",
+ "femu-mec1653",
  "femu-net",
  "femu-pc",
  "femu-pci",
@@ -159,6 +160,10 @@ dependencies = [
  "tock-registers",
  "zerocopy",
 ]
+
+[[package]]
+name = "femu-arc600"
+version = "0.1.0"
 
 [[package]]
 name = "femu-arm"
@@ -234,6 +239,20 @@ dependencies = [
  "femu-spi",
  "femu-x86",
  "tock-registers",
+]
+
+[[package]]
+name = "femu-mec1653"
+version = "0.1.0"
+dependencies = [
+ "femu-arc600",
+ "femu-bus",
+ "femu-core",
+ "femu-pc",
+ "femu-smbus",
+ "femu-x86",
+ "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]

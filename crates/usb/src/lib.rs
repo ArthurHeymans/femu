@@ -19,7 +19,7 @@ pub use bus::{
     UsbBus, UsbDevice, UsbSpeed,
 };
 #[cfg(test)]
-pub use chipset::{SerialCapture, TestBoard, UsbTestChipset};
+pub use chipset::{SerialCapture, TestBoard};
 pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController};
 pub use fault::{FaultEvent, FaultScript};
 pub use hid::{

@@ -130,6 +130,9 @@ impl Device for Scu {
 pub struct Sdmc {
     pub(crate) unlocked: bool,
     pub(crate) regs: [u32; 0x100],
+    /// Bytes of DRAM an ECC initialisation (MCR70 bit 9) was started for. The
+    /// machine writes them and then reports the engine done.
+    pending_ecc_init: Option<usize>,
 }
 
 impl Default for Sdmc {
@@ -137,9 +140,24 @@ impl Default for Sdmc {
         let mut s = Self {
             unlocked: false,
             regs: [0; 0x100],
+            pending_ecc_init: None,
         };
         s.reset();
         s
+    }
+}
+
+impl Sdmc {
+    /// Takes the ECC initialisation that was started: the DRAM from its base
+    /// up to the returned size is written with the initial value (MCR7C), as
+    /// the engine does to give every word valid ECC.
+    pub fn take_ecc_init(&mut self) -> Option<usize> {
+        self.pending_ecc_init.take()
+    }
+
+    /// Reports the engine done, after the machine did its work.
+    pub fn finish_ecc_init(&mut self) {
+        self.regs[0x70 / 4] |= 1 << 12;
     }
 }
 
@@ -182,6 +200,13 @@ impl Device for Sdmc {
             if off == 0x70 {
                 // Memory BIST: report immediately done + pass (bit 12 = done, bit 13 = fail=0).
                 self.regs[0x70 / 4] = (v & !(1 << 13)) | (1 << 12);
+                // ECC initialisation (bit 9) writes the whole ECC range
+                // (MCR54, in MiB steps below its end) before it is done.
+                if v & 0x201 == 0x201 {
+                    let range = (self.regs[0x54 / 4] & 0x3ff0_0000) as usize + (1 << 20);
+                    self.pending_ecc_init = Some(range);
+                    self.regs[0x70 / 4] &= !(1 << 12);
+                }
             }
         }
     }
@@ -199,6 +224,7 @@ impl Device for Sdmc {
     fn reset(&mut self) {
         self.unlocked = false;
         self.regs.fill(0);
+        self.pending_ecc_init = None;
         // 512 MiB DDR4 (bits[1:0] = 3), init done (bit 6).
         self.regs[1] = 0x0000_0043;
         // DDR4 PHY eye-training window results (>= 0x150 per 16-bit lane).
@@ -214,11 +240,33 @@ pub struct Wdt {
     pub(crate) regs: [u32; 0x20],
     pub(crate) last_ns: [u64; 3],
     pub reset_requested: bool,
+    cause: Option<WdtCause>,
+}
+
+/// The watchdog timeout that asked for a reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WdtCause {
+    /// Index of the watchdog, 0 for WDT1.
+    pub channel: usize,
+    /// Whether the reset takes the SDRAM controller with it: a full-chip reset
+    /// does, an SoC reset only if its reset mask (bit 2) says so.
+    pub resets_sdram: bool,
 }
 
 /// WDTx1C reset mask at reset (AST2500 v1.6 p.647): every block except the
 /// SDRAM controller, AHB bridges, MCTP, X-DMA, and SPI controller; bit 0 resets the ARM.
 const WDT_RESET_MASK_INIT: u32 = 0x023f_fff3;
+const NS_PER_SEC: u128 = 1_000_000_000;
+const WDT_REG_RESTART: u64 = 0x08;
+const WDT_REG_CTRL: u64 = 0x0c;
+const WDT_REG_TIMEOUT_STATUS: u64 = 0x10;
+const WDT_REG_TIMEOUT_CLEAR: u64 = 0x14;
+const WDT_RESTART_KEY: u32 = 0x4755;
+const WDT_STATUS_TIMEOUT: u32 = 0x0001;
+const WDT_STATUS_COUNT_MASK: u32 = 0xff00;
+const WDT_CLR_TIMEOUT: u32 = 0x0001;
+const WDT_CLR_COUNT_MASK: u32 = 0x00fe;
+const WDT_CLR_COUNT_KEY: u32 = 0x0076; // 0x3b in bits [7:1]
 
 impl Wdt {
     pub fn new(clock: femu_bus::Clock) -> Self {
@@ -227,6 +275,7 @@ impl Wdt {
             regs: [0; 0x20],
             last_ns: [0; 3],
             reset_requested: false,
+            cause: None,
         };
         wdt.reset_registers();
         wdt
@@ -259,12 +308,16 @@ impl Wdt {
             if ticks == 0 {
                 continue;
             }
-            self.last_ns[ch] = now;
+            // Advance last_ns by exact consumed ticks so fractional ticks are not lost.
+            let consumed_ns = u64::try_from(u128::from(ticks) * NS_PER_SEC / u128::from(freq_hz))
+                .unwrap_or(u64::MAX);
+            self.last_ns[ch] = self.last_ns[ch].saturating_add(consumed_ns);
             let cur = self.regs[base];
             if ticks >= u64::from(cur) {
                 self.regs[base] = 0;
-                // Increment timeout counter (+0x10)
-                self.regs[base + 4] = self.regs[base + 4].wrapping_add(1);
+                // Timeout status (+0x10): bit 0 flags it, bits 15:8 count the events.
+                let status = self.regs[base + 4] | 1;
+                self.regs[base + 4] = (status & !0xff00) | (((status >> 8) + 1) & 0xff) << 8;
                 // Clear enable & reset bits in ctrl (+0x0c)
                 self.regs[base + 3] &= !0x03;
                 if ctrl & (1 << 1) != 0 {
@@ -273,6 +326,10 @@ impl Wdt {
                     // Full-chip (1), ARM-only (2), or SOC reset (0) with ARM bit 0 set resets CPU.
                     if reset_mode != 0 || (mask & 1) != 0 {
                         self.reset_requested = true;
+                        self.cause = Some(WdtCause {
+                            channel: ch,
+                            resets_sdram: reset_mode == 1 || (mask & (1 << 2)) != 0,
+                        });
                     }
                 }
             } else {
@@ -297,17 +354,36 @@ impl Device for Wdt {
             let ch = (offset / 0x20) as usize;
             let reg_in_wdt = offset & 0x1c;
             let base_idx = idx & !7;
-            self.regs[idx] = v;
-            if reg_in_wdt == 0x08 && v == 0x4755 {
-                self.regs[base_idx] = self.regs[base_idx + 1];
-                if ch < 3 {
-                    self.last_ns[ch] = self.clock.now();
+            match reg_in_wdt {
+                WDT_REG_RESTART => {
+                    // Restart register is write-only; magic 0x4755 reloads counter.
+                    if v == WDT_RESTART_KEY {
+                        self.regs[base_idx] = self.regs[base_idx + 1];
+                        if ch < 3 {
+                            self.last_ns[ch] = self.clock.now();
+                        }
+                    }
                 }
-            } else if reg_in_wdt == 0x0c && ch < 3 {
-                self.last_ns[ch] = self.clock.now();
-            } else if reg_in_wdt == 0x14 {
-                // Clear timeout status (+0x10)
-                self.regs[base_idx + 4] = 0;
+                WDT_REG_TIMEOUT_STATUS => {
+                    // Timeout status is read-only.
+                }
+                WDT_REG_TIMEOUT_CLEAR => {
+                    // Clear timeout (bit 0) and, with key 0x3b in bits 7:1, event counter.
+                    let status = &mut self.regs[base_idx + 4];
+                    if v & WDT_CLR_TIMEOUT != 0 {
+                        *status &= !WDT_STATUS_TIMEOUT;
+                    }
+                    if v & WDT_CLR_COUNT_MASK == WDT_CLR_COUNT_KEY {
+                        *status &= !WDT_STATUS_COUNT_MASK;
+                    }
+                }
+                WDT_REG_CTRL => {
+                    self.regs[idx] = v;
+                    if ch < 3 {
+                        self.last_ns[ch] = self.clock.now();
+                    }
+                }
+                _ => self.regs[idx] = v,
             }
         }
     }
@@ -326,9 +402,26 @@ impl Device for Wdt {
         Some(format!("wdt{wdt}.{reg}"))
     }
 
+    /// Resets what a watchdog reset resets. The timeout status and the reset
+    /// mask only change on SRST#, so the firmware that runs after the reset
+    /// sees the status and the mask it left.
     fn reset(&mut self) {
+        let kept: Vec<(usize, u32, u32)> = (0..3)
+            .map(|ch| (ch, self.regs[ch * 8 + 4], self.regs[ch * 8 + 7]))
+            .collect();
         self.reset_registers();
+        for (ch, status, mask) in kept {
+            self.regs[ch * 8 + 4] = status;
+            self.regs[ch * 8 + 7] = mask;
+        }
         self.reset_requested = false;
+    }
+}
+
+impl Wdt {
+    /// Takes the watchdog timeout behind the reset that is about to happen.
+    pub fn take_cause(&mut self) -> Option<WdtCause> {
+        self.cause.take()
     }
 }
 
@@ -398,5 +491,73 @@ mod tests {
         assert!(wdt.reset_requested);
         Device::reset(&mut wdt);
         assert_eq!(wdt.read(0x1c, Width::B4), u64::from(WDT_RESET_MASK_INIT));
+    }
+
+    fn time_out(wdt: &mut Wdt, clock: &femu_bus::Clock, base: u64, mode: u32) {
+        wdt.write(base + 0x04, Width::B4, 1000);
+        wdt.write(base + 0x08, Width::B4, 0x4755);
+        wdt.write(
+            base + 0x0c,
+            Width::B4,
+            u64::from(mode << 5 | 1 << 0 | 1 << 1 | 1 << 4),
+        );
+        clock.advance(2_000_000);
+        wdt.tick();
+    }
+
+    #[test]
+    fn wdt_timeout_status_counts_survives_the_reset_and_clears() {
+        let clock = femu_bus::Clock::new();
+        let mut wdt = Wdt::new(clock.clone());
+        for want in 1..=2u32 {
+            time_out(&mut wdt, &clock, 0, 0);
+            assert_eq!(wdt.read(0x10, Width::B4), u64::from(want << 8 | 1));
+            Device::reset(&mut wdt);
+            assert_eq!(
+                wdt.read(0x10, Width::B4),
+                u64::from(want << 8 | 1),
+                "after reset {want}"
+            );
+        }
+        wdt.write(0x14, Width::B4, 1);
+        assert_eq!(wdt.read(0x10, Width::B4), 2 << 8, "the timeout bit only");
+        wdt.write(0x14, Width::B4, 0x3b << 1 | 1);
+        assert_eq!(wdt.read(0x10, Width::B4), 0);
+    }
+
+    #[test]
+    fn wdt_cause_says_whether_the_sdram_controller_resets() {
+        let clock = femu_bus::Clock::new();
+        let mut wdt = Wdt::new(clock.clone());
+        time_out(&mut wdt, &clock, 0x20, 0);
+        assert_eq!(
+            wdt.take_cause(),
+            Some(WdtCause {
+                channel: 1,
+                resets_sdram: false
+            })
+        );
+        time_out(&mut wdt, &clock, 0, 1);
+        assert_eq!(
+            wdt.take_cause(),
+            Some(WdtCause {
+                channel: 0,
+                resets_sdram: true
+            })
+        );
+        assert_eq!(wdt.take_cause(), None);
+    }
+
+    #[test]
+    fn sdmc_ecc_initialisation_waits_for_the_machine() {
+        let mut sdmc = Sdmc::default();
+        sdmc.write(0x00, Width::B4, u64::from(SDMC_KEY));
+        sdmc.write(0x54, Width::B4, 0x1a70_0000);
+        sdmc.write(0x70, Width::B4, 0x221);
+        assert_eq!(sdmc.read(0x70, Width::B4) & (1 << 12), 0, "not done yet");
+        assert_eq!(sdmc.take_ecc_init(), Some(424 << 20));
+        sdmc.finish_ecc_init();
+        assert_ne!(sdmc.read(0x70, Width::B4) & (1 << 12), 0);
+        assert_eq!(sdmc.take_ecc_init(), None);
     }
 }

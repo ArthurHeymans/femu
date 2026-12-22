@@ -32,7 +32,9 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fabric::{CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode};
+use crate::fabric::{
+    CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio,
+};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
     FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio, SharedFchMmioView,
@@ -510,6 +512,7 @@ pub struct Am4Smn {
     thread_enable: u32,
     pending_aps: Vec<usize>,
     pending_events: Vec<String>,
+    assumptions: crate::Assumptions,
 }
 
 impl Am4Smn {
@@ -595,6 +598,7 @@ impl Am4Smn {
             thread_enable: 1,
             pending_aps: Vec::new(),
             pending_events: Vec::new(),
+            assumptions: crate::Assumptions::default(),
         }
     }
 
@@ -1148,11 +1152,7 @@ pub struct Am4 {
     pub mmio: AddressMap,
 }
 
-fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
-    for (i, &b) in data.iter().enumerate() {
-        ram.write(addr + i as u64, Width::B1, u64::from(b));
-    }
-}
+use crate::write_ram;
 
 impl Am4 {
     pub fn new(
@@ -1527,7 +1527,10 @@ impl Am4 {
                 0x36 if valid_d2 => {
                     self.ram.write(buf_addr + 8, Width::B4, 0);
                 }
-                _ => {}
+                _ => {
+                    self.smn
+                        .update(|smn| smn.assumptions.record("AM4_PSP", cmd.into()));
+                }
             }
             self.smn.update(|smn| smn.c2p_cmd = MP0_C2P_READY);
         }
@@ -1974,6 +1977,7 @@ impl Chipset for Am4 {
 
     fn next_event_ns(&self) -> Option<u64> {
         [
+            self.pit.next_event_ns(),
             self.hpet.next_event_ns(),
             self.spi.next_event_ns(),
             self.promontory
@@ -1987,6 +1991,7 @@ impl Chipset for Am4 {
         ]
         .into_iter()
         .flatten()
+        .chain(self.i2c.iter().filter_map(DesignWareI2c::next_event_ns))
         .min()
     }
 
@@ -1996,6 +2001,10 @@ impl Chipset for Am4 {
             .update(|smn| std::mem::take(&mut smn.pending_events));
         events.extend(self.spi.take_trace_events());
         events
+    }
+
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.smn.0.borrow().assumptions.report(audit);
     }
 
     fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
@@ -2034,29 +2043,11 @@ impl Chipset for Am4 {
     }
 
     fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
-        let iommu = &self.iommu;
-        let ram = &mut self.ram;
-        let fch_vec = self.ioapic.highest_pending_vector_with(|rte| {
-            iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id)
-        });
-        let nbio_vec = self.nbio_ioapic.highest_pending_vector_with(|rte| {
-            iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id)
-        });
-        match (fch_vec, nbio_vec) {
-            (Some(fch), Some(nbio)) if nbio > fch => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id))
-                .unwrap(),
-            (Some(_), _) => self
-                .ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x00a0, rte, apic_id))
-                .unwrap(),
-            (None, Some(_)) => self
-                .nbio_ioapic
-                .acknowledge_with(|rte| iommu.resolve_ioapic_vector_for(ram, 0x0001, rte, apic_id))
-                .unwrap(),
-            (None, None) => self.pic.acknowledge(),
-        }
+        let (iommu, ram) = (&self.iommu, &mut self.ram);
+        acknowledge_fch_or_nbio(&mut self.ioapic, &mut self.nbio_ioapic, |device, rte| {
+            iommu.resolve_ioapic_vector_for(ram, device, rte, apic_id)
+        })
+        .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
@@ -2070,11 +2061,10 @@ impl Chipset for Am4 {
 
     fn msr_written(&mut self, index: u32, value: u64) {
         if index == MSR_MMIO_CONF_BASE {
-            self.mmconf_enabled = value & 1 != 0;
-            let bus_bits = (((value >> 2) & 0xf) as u8).min(8);
-            self.mmconf_bus_bits = bus_bits;
-            let len = 1u64 << (20 + u32::from(bus_bits));
-            self.mmconf_base = value & !(len - 1) & 0x0000_ffff_fff0_0000;
+            let cfg = crate::parse_mmio_conf_base(value, crate::MmconfProfile::Am4);
+            self.mmconf_enabled = cfg.enabled;
+            self.mmconf_bus_bits = cfg.bus_bits;
+            self.mmconf_base = cfg.base;
         }
     }
 }

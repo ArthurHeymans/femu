@@ -5,12 +5,17 @@ use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 
-use femu_amd::am4::{Am4, Am4Config};
+use femu_amd::am4::{Am4, Am4Config, am4_cpu};
 use femu_amd::fabric::CoreCount;
 use femu_amd::promontory::Promontory;
 use femu_amd::psp_boot::{self, Am4Cpu};
 use femu_bus::Clock;
+use femu_pc::Trace;
 use femu_pc::superio::{Nct6791dHwm, SuperIo};
+
+use crate::cli::Options;
+use crate::runner;
+use crate::summary::{print_nvme, print_spi100, print_violations};
 
 /// ASRock PCI subsystem vendor ID.
 const ASROCK_SUBSYS_VENDOR: u16 = 0x1849;
@@ -100,4 +105,54 @@ pub fn chipset(
         .attach(0x50, femu_smbus::Eeprom::new(ddr4_spd_256()));
 
     Ok(am4)
+}
+
+pub fn run(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+    cpu: Am4Cpu,
+) -> Result<(), Box<dyn Error>> {
+    let cores = CoreCount::new(options.cores).expect("validated by cli");
+    let opts = B450Options {
+        cpu,
+        cores,
+        spi_locked: options.spi_lock,
+        spi_protected_ranges: options.spi_protect.clone(),
+    };
+    runner::rebooting(
+        options,
+        flash,
+        trace,
+        |current_flash, clock| {
+            let chipset = chipset(
+                current_flash,
+                clock.clone(),
+                options.console.writer(),
+                &opts,
+            )?;
+            Ok((chipset, am4_cpu(cpu, cores)))
+        },
+        |machine| {
+            let cs = &mut machine.system.chipset;
+            print_spi100("b450 ", &cs.spi, false);
+            if let Some(pt) = &cs.promontory {
+                eprintln!(
+                    "b450 promontory: fw_loaded={} uploaded_dwords={}",
+                    pt.xhci.fw_loaded(),
+                    pt.xhci.uploaded_dwords(),
+                );
+            }
+            if let Some(ref nvme) = cs.nvme {
+                print_nvme(
+                    "b450 ",
+                    nvme.reads,
+                    nvme.writes,
+                    nvme.dma_violations().len(),
+                    None,
+                );
+            }
+            print_violations("b450 gpio violation", cs.gpio.take_violations());
+        },
+    )
 }

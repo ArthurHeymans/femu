@@ -6,6 +6,8 @@
 //! host processor.
 
 use femu_bus::Width;
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 pub const CF: u32 = 1 << 0;
 pub const PF: u32 = 1 << 2;
@@ -38,8 +40,8 @@ fn with_status(flags: u32, status: u32) -> u32 {
 /// `a + b + carry`.
 pub fn add(w: Width, a: u64, b: u64, carry: bool) -> (u64, u32) {
     let (a, b) = (a & w.mask(), b & w.mask());
-    let wide = u128::from(a) + u128::from(b) + u128::from(carry);
-    let res = wide as u64 & w.mask();
+    let wide = (a as u128) + (b as u128) + (carry as u128);
+    let res = (wide as u64) & w.mask();
     let status = szp(w, res)
         | flag(wide >> w.bits() != 0, CF)
         | flag((a ^ b ^ res) & 0x10 != 0, AF)
@@ -50,9 +52,9 @@ pub fn add(w: Width, a: u64, b: u64, carry: bool) -> (u64, u32) {
 /// `a - b - borrow`.
 pub fn sub(w: Width, a: u64, b: u64, borrow: bool) -> (u64, u32) {
     let (a, b) = (a & w.mask(), b & w.mask());
-    let res = a.wrapping_sub(b).wrapping_sub(u64::from(borrow)) & w.mask();
+    let res = a.wrapping_sub(b).wrapping_sub(borrow as u64) & w.mask();
     let status = szp(w, res)
-        | flag(u128::from(a) < u128::from(b) + u128::from(borrow), CF)
+        | flag((a as u128) < (b as u128) + (borrow as u128), CF)
         | flag((a ^ b ^ res) & 0x10 != 0, AF)
         | flag((a ^ b) & (a ^ res) & w.sign_bit() != 0, OF);
     (res, status)
@@ -163,27 +165,87 @@ pub fn shift(op: Shift, w: Width, a: u64, count: u64, flags: u32) -> (u64, u32) 
     }
 }
 
-/// SHLD (`left`) and SHRD: shift `a`, filling from `fill`.
+/// Operand widths supported by `SHLD` and `SHRD` (16-, 32-, and 64-bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoubleShiftWidth {
+    B2,
+    B4,
+    B8,
+}
+
+impl DoubleShiftWidth {
+    pub const fn from_width(w: Width) -> Option<Self> {
+        match w {
+            Width::B1 => None,
+            Width::B2 => Some(Self::B2),
+            Width::B4 => Some(Self::B4),
+            Width::B8 => Some(Self::B8),
+        }
+    }
+
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r == match self {
+                Self::B2 => Width::B2,
+                Self::B4 => Width::B4,
+                Self::B8 => Width::B8,
+            },
+    ))]
+    pub const fn width(self) -> Width {
+        match self {
+            Self::B2 => Width::B2,
+            Self::B4 => Width::B4,
+            Self::B8 => Width::B8,
+        }
+    }
+}
+
+/// `SHLD` (`left`) and `SHRD`: shift `a`, filling from `fill`.
 ///
 /// A count above the operand width is undefined, and only reachable with
 /// 16-bit operands. The shift then continues into `a` again.
-pub fn shift_double(left: bool, w: Width, a: u64, fill: u64, count: u64, flags: u32) -> (u64, u32) {
+pub fn shift_double(
+    left: bool,
+    dw: DoubleShiftWidth,
+    a: u64,
+    fill: u64,
+    count: u64,
+    flags: u32,
+) -> (u64, u32) {
+    let w = dw.width();
     let bits = w.bits();
     let original = a & w.mask();
-    let (mut a, mut fill) = (original, fill & w.mask());
-    let mut count = (count & if w == Width::B8 { 0x3f } else { 0x1f }) as u32;
+    let (a, fill) = (original, fill & w.mask());
+    let mask = match w {
+        Width::B8 => 0x3fu64,
+        _ => 0x1fu64,
+    };
+    let raw_count = count;
+    let count = raw_count & mask;
+    #[cfg(verus_only)]
+    proof! {
+        assert(count <= mask) by (bit_vector)
+            requires count == raw_count & mask;
+    }
+    let count = count as u32;
     if count == 0 {
         return (a, flags);
     }
-    if count > bits {
-        (a, fill) = (fill, a);
-        count -= bits;
+    let (a, fill, count) = if count > bits {
+        (fill, a, count - bits)
+    } else {
+        (a, fill, count)
+    };
+    #[cfg(verus_only)]
+    proof! {
+        assert(bits == 16 || bits == 32 || bits == 64);
+        assert(count >= 1 && count <= bits);
     }
     let (res, cf) = if left {
-        let wide = (u128::from(a) << bits | u128::from(fill)) << count;
+        let wide = (((a as u128) << bits) | (fill as u128)) << count;
         ((wide >> bits) as u64, a >> (bits - count) & 1 != 0)
     } else {
-        let wide = (u128::from(fill) << bits | u128::from(a)) >> count;
+        let wide = (((fill as u128) << bits) | (a as u128)) >> count;
         (wide as u64, a >> (count - 1) & 1 != 0)
     };
     let res = res & w.mask();
@@ -195,49 +257,65 @@ pub fn shift_double(left: bool, w: Width, a: u64, fill: u64, count: u64, flags: 
 /// Unsigned multiply. Returns the low and high halves; CF and OF are set when
 /// the high half is non-zero. SF, ZF, AF and PF are undefined and read clear.
 pub fn mul(w: Width, a: u64, b: u64) -> (u64, u64, u32) {
-    let wide = u128::from(a & w.mask()) * u128::from(b & w.mask());
-    let lo = wide as u64 & w.mask();
-    let hi = (wide >> w.bits()) as u64 & w.mask();
+    let (a, b) = (a & w.mask(), b & w.mask());
+    #[cfg(verus_only)]
+    proof! {
+        assert((a as u128) * (b as u128) <= u128::MAX) by (nonlinear_arith);
+    }
+    let wide = (a as u128) * (b as u128);
+    let lo = (wide as u64) & w.mask();
+    let hi = ((wide >> w.bits()) as u64) & w.mask();
     (lo, hi, flag(hi != 0, CF | OF))
 }
 
 /// Signed multiply. CF and OF are set when the product does not fit the low
 /// half.
 pub fn imul(w: Width, a: u64, b: u64) -> (u64, u64, u32) {
-    let wide = i128::from(w.sign_extend(a) as i64) * i128::from(w.sign_extend(b) as i64);
-    let lo = wide as u64 & w.mask();
-    let hi = (wide >> w.bits()) as u64 & w.mask();
-    let fits = wide == i128::from(w.sign_extend(lo) as i64);
+    let sa = w.sign_extend(a) as i64 as i128;
+    let sb = w.sign_extend(b) as i64 as i128;
+    #[cfg(verus_only)]
+    proof! {
+        assert(i128::MIN <= sa * sb && sa * sb <= i128::MAX) by (nonlinear_arith)
+            requires
+                (i64::MIN as i128) <= sa && sa <= (i64::MAX as i128),
+                (i64::MIN as i128) <= sb && sb <= (i64::MAX as i128);
+    }
+    let wide = sa * sb;
+    let lo = (wide as u64) & w.mask();
+    let hi = ((wide >> w.bits()) as u64) & w.mask();
+    let fits = wide == (w.sign_extend(lo) as i64 as i128);
     (lo, hi, flag(!fits, CF | OF))
 }
 
 /// Unsigned divide of `hi:lo` by `divisor`. `None` is a divide error.
 pub fn div(w: Width, lo: u64, hi: u64, divisor: u64) -> Option<(u64, u64)> {
-    let divisor = u128::from(divisor & w.mask());
+    let divisor = (divisor & w.mask()) as u128;
     if divisor == 0 {
         return None;
     }
-    let dividend = u128::from(hi & w.mask()) << w.bits() | u128::from(lo & w.mask());
+    let dividend = (((hi & w.mask()) as u128) << w.bits()) | ((lo & w.mask()) as u128);
     let quotient = dividend / divisor;
-    (quotient <= u128::from(w.mask())).then(|| (quotient as u64, (dividend % divisor) as u64))
+    (quotient <= (w.mask() as u128)).then(|| (quotient as u64, (dividend % divisor) as u64))
 }
 
 /// Signed divide of `hi:lo` by `divisor`. `None` is a divide error.
 pub fn idiv(w: Width, lo: u64, hi: u64, divisor: u64) -> Option<(u64, u64)> {
-    let divisor = i128::from(w.sign_extend(divisor) as i64);
+    let divisor = (w.sign_extend(divisor) as i64) as i128;
     if divisor == 0 {
         return None;
     }
     let bits = w.bits();
-    let raw = u128::from(hi & w.mask()) << bits | u128::from(lo & w.mask());
+    let raw = (((hi & w.mask()) as u128) << bits) | ((lo & w.mask()) as u128);
     // Sign-extend the double-width dividend.
-    let dividend = ((raw << (128 - 2 * bits)) as i128) >> (128 - 2 * bits);
-    let quotient = dividend / divisor;
-    let min = -(1i128 << (bits - 1));
+    let shift = 128 - 2 * bits;
+    let dividend = ((raw << shift) as i128) >> shift;
+    // Avoid host arithmetic overflow on i128::MIN / -1; real hardware raises #DE.
+    let quotient = dividend.checked_div(divisor)?;
+    let min = -(w.sign_bit() as i128);
     (min..-min).contains(&quotient).then(|| {
         (
-            quotient as u64 & w.mask(),
-            (dividend % divisor) as u64 & w.mask(),
+            (quotient as u64) & w.mask(),
+            ((dividend % divisor) as u64) & w.mask(),
         )
     })
 }
