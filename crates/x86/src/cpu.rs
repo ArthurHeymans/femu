@@ -4,7 +4,7 @@ use femu_bus::Width;
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFormatter};
 
 use crate::alu::{DF, IF};
-use crate::isa::{FeatureSet, XsaveLayout};
+use crate::isa::{FeatureSet, PerfCounters, XsaveLayout};
 use crate::{gpr, seg};
 
 /// Everything outside the processor that an instruction can reach.
@@ -264,6 +264,8 @@ pub struct Cpu {
     pub xsave: Option<XsaveLayout>,
     /// CPUID-backed ISA feature mask enforced by [`Cpu::step`].
     pub features: FeatureSet,
+    /// The counters RDPMC reads. None by default.
+    pub counters: PerfCounters,
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -454,6 +456,7 @@ impl Cpu {
             vendor: CpuVendor::Intel,
             xsave: None,
             features: FeatureSet::all(),
+            counters: PerfCounters::default(),
             halted: false,
             interrupt_shadow: false,
             last_io: None,

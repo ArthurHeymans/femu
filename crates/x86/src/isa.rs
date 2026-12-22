@@ -12,6 +12,8 @@
 
 use iced_x86::CpuidFeature as F;
 
+use crate::CpuVendor;
+
 /// A CPUID output register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Register {
@@ -378,6 +380,111 @@ impl XsaveLayout {
             .filter(|bit| xcr0 >> bit & 1 != 0)
             .map(|bit| self.ends[bit])
             .fold(576, u32::max)
+    }
+}
+
+/// Consecutive RDPMC selectors and the MSRs behind them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CounterBank {
+    first: u32,
+    count: u32,
+    msr: u32,
+    /// From one counter's MSR to the next.
+    stride: u32,
+}
+
+/// The performance counters a processor has, read from its CPUID once, when
+/// the machine is built, as [`XsaveLayout`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfCounters([CounterBank; 4]);
+
+impl PerfCounters {
+    pub fn from_cpuid(vendor: CpuVendor, cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Self {
+        match vendor {
+            CpuVendor::Intel => Self::intel(cpuid),
+            CpuVendor::Amd => Self::amd(cpuid),
+        }
+    }
+
+    /// Leaf 0xa: general counters, and fixed ones from version 2 on.
+    fn intel(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Self {
+        if cpuid(0, 0)[0] < 0xa {
+            return Self::default();
+        }
+        let [eax, _, _, edx] = cpuid(0xa, 0);
+        let (version, general) = (eax & 0xff, eax >> 8 & 0xff);
+        let (general, fixed) = match version {
+            0 => (0, 0),
+            1 => (general, 0),
+            // The first processors of this version have three fixed counters
+            // and report none.
+            2 => (general, (edx & 0x1f).max(3)),
+            _ => (general, edx & 0x1f),
+        };
+        let bank = |first, count, msr| CounterBank {
+            first,
+            count,
+            msr,
+            stride: 1,
+        };
+        Self([
+            bank(0, general, 0xc1),      // IA32_PMC0
+            bank(1 << 30, fixed, 0x309), // IA32_FIXED_CTR0
+            CounterBank::default(),
+            CounterBank::default(),
+        ])
+    }
+
+    /// The RDPMC selectors of the APM, vol. 3: core counters, then four
+    /// fabric counters, the L3 counters and the other fabric counters.
+    fn amd(mut cpuid: impl FnMut(u32, u32) -> [u32; 4]) -> Self {
+        const PERF_CTR_EXT_CORE: u32 = 1 << 23;
+        const PERF_CTR_EXT_NB: u32 = 1 << 24;
+        const PERF_CTR_EXT_LLC: u32 = 1 << 28;
+        const FABRIC_CTR0: u32 = 0xc001_0241;
+
+        let features = cpuid(0x8000_0001, 0)[2];
+        let monitoring = if cpuid(0x8000_0000, 0)[0] >= 0x8000_0022 {
+            cpuid(0x8000_0022, 0)[1]
+        } else {
+            0
+        };
+        let has = |feature| features & feature != 0;
+        // Control and counter registers alternate.
+        let bank = |first, count, msr| CounterBank {
+            first,
+            count,
+            msr,
+            stride: 2,
+        };
+        let core = if has(PERF_CTR_EXT_CORE) {
+            bank(0, 6, 0xc001_0201)
+        } else {
+            CounterBank {
+                stride: 1,
+                ..bank(0, 4, 0xc001_0004)
+            }
+        };
+        let fabric = if has(PERF_CTR_EXT_NB) {
+            (monitoring >> 10 & 0x3f).clamp(4, 16)
+        } else {
+            0
+        };
+        let l3 = if has(PERF_CTR_EXT_LLC) { 6 } else { 0 };
+        Self([
+            core,
+            bank(6, fabric.min(4), FABRIC_CTR0),
+            bank(10, l3, 0xc001_0231),
+            bank(16, fabric.saturating_sub(4), FABRIC_CTR0 + 2 * 4),
+        ])
+    }
+
+    /// The MSR of the counter that RDPMC selects, if it exists.
+    pub fn msr(self, selector: u32) -> Option<u32> {
+        self.0.iter().find_map(|bank| {
+            let index = selector.checked_sub(bank.first)?;
+            (index < bank.count).then(|| bank.msr + index * bank.stride)
+        })
     }
 }
 

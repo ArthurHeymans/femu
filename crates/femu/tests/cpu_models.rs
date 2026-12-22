@@ -8,6 +8,7 @@ use femu_amd::smn::AmdSoc;
 use femu_amd::{am4, phoenix, sp3, venice, zeppelin};
 use femu_intel::{merom, model_206ax, model_306fx, yonah};
 use femu_pc::CpuModel;
+use femu_x86::isa::PerfCounters;
 
 fn models() -> Vec<(String, CpuModel)> {
     let four = CoreCount::new(4).unwrap();
@@ -79,4 +80,47 @@ fn cpuid_matches_the_interpreter() {
          extensions or clear the flags:\n{}",
         failures.join("\n")
     );
+}
+
+/// RDPMC faults past the counters that each processor's CPUID reports.
+#[test]
+fn rdpmc_reaches_the_counters_cpuid_reports() {
+    const FIXED: u32 = 1 << 30;
+    let msr = |model: &CpuModel, selector| {
+        let topology = model.topologies()[0];
+        let cpuid = |leaf, subleaf| (model.cpuid)(leaf, subleaf, topology);
+        PerfCounters::from_cpuid(model.vendor, cpuid).msr(selector)
+    };
+    // Version 1: two counters, none fixed.
+    let yonah = yonah::t2400();
+    assert_eq!(
+        [1, 2, FIXED].map(|n| msr(&yonah, n)),
+        [Some(0xc2), None, None]
+    );
+    // Version 2, with a zero where the three fixed counters belong.
+    let merom = merom::t7300();
+    let selectors = [2, FIXED + 2, FIXED + 3];
+    assert_eq!(selectors.map(|n| msr(&merom, n)), [None, Some(0x30b), None]);
+    let haswell = model_306fx::e5_2620_v3(1);
+    let selectors = [3, 4, FIXED + 2, FIXED + 3];
+    let msrs = [Some(0xc4), None, Some(0x30b), None];
+    assert_eq!(selectors.map(|n| msr(&haswell, n)), msrs);
+    // Core, data fabric and L3 counters.
+    let rome = sp3::epyc_7502p_with_sockets(SocketCount::One, CoreCount::ONE);
+    let msrs = [
+        Some(0xc001_020b),
+        Some(0xc001_0241),
+        Some(0xc001_023b),
+        None,
+    ];
+    assert_eq!([5, 6, 15, 16].map(|n| msr(&rome, n)), msrs);
+    // Genoa has twelve more fabric counters after those of the L3.
+    let genoa = phoenix::cpu_model_for(AmdSoc::Genoa, CoreCount::ONE);
+    let msrs = [
+        Some(0xc001_0247),
+        Some(0xc001_0249),
+        Some(0xc001_025f),
+        None,
+    ];
+    assert_eq!([9, 16, 27, 28].map(|n| msr(&genoa, n)), msrs);
 }
