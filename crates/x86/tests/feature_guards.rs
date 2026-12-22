@@ -2,6 +2,7 @@
 //! checks, paging/fault behavior, and x87 conversion fixes.
 
 use femu_bus::Width;
+use femu_x86::isa::PerfCounters;
 use femu_x86::{Cpu, CpuVendor, Env, Fault, FeatureSet, IF, Segment, Trap, gpr, seg};
 use iced_x86::code_asm::*;
 
@@ -154,12 +155,20 @@ fn minimal_cpu_rejects_unfeatured_but_keeps_no_row_unimplemented() {
     }
 
     // RDPMC exists on every processor: a counter that does not is #GP, not #UD.
+    cpu.counters = PerfCounters::from_cpuid(CpuVendor::Intel, |leaf, _| match leaf {
+        0 => [0xa, 0, 0, 0],
+        _ => [2 << 8 | 1, 0, 0, 0], // version 1 with two counters
+    });
     let rdpmc = cpu.ip;
+    let selector = std::mem::replace(&mut cpu.gpr[gpr::CX], 2);
     assert_eq!(
         cpu.step(&mut env),
         Err(Trap::Fault(Fault::GeneralProtection(0)))
     );
-    cpu.ip = rdpmc + 2;
+    (cpu.ip, cpu.gpr[gpr::CX]) = (rdpmc, 1);
+    cpu.step(&mut env).unwrap();
+    assert_eq!((cpu.ip, cpu.gpr[gpr::AX]), (rdpmc + 2, 0));
+    (cpu.gpr[gpr::AX], cpu.gpr[gpr::CX]) = (0xdead_beef, selector);
 
     // TZCNT/LZCNT fall back to BSF/BSR (destination unchanged on zero source).
     cpu.step(&mut env).unwrap();

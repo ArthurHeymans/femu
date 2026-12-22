@@ -380,6 +380,10 @@ fn cpuid_epyc(
                 0,
             ];
         }
+        // Performance monitoring version 2 with 6 core and 16 data fabric
+        // counters. The last branch record stack and the memory controller
+        // counters are clear: they have no model.
+        0x8000_0022 if max_ext >= 0x8000_0022 => regs = [1, 16 << 10 | 6, 0, 0],
         0x8000_0026 => {
             // Extended CPU Topology (Zen 5 / Turin):
             // subleaf 0: Core level, subleaf 1: Complex/CCX, subleaf 2: CCD, subleaf 3: Socket.

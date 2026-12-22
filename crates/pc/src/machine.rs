@@ -166,6 +166,10 @@ impl<C: Chipset> Machine<C> {
         reset_state.features = femu_x86::isa::FeatureSet::from_cpuid(|leaf, subleaf| {
             (model.cpuid)(leaf, subleaf, boot)
         });
+        reset_state.counters =
+            femu_x86::isa::PerfCounters::from_cpuid(model.vendor, |leaf, subleaf| {
+                (model.cpuid)(leaf, subleaf, boot)
+            });
         let cpus = vec![reset_state.clone(); model.cores];
         Self {
             cpus,
