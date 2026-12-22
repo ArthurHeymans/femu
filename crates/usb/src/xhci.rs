@@ -1,13 +1,26 @@
 //! Strict xHCI (USB 3.x) host controller model with shared topology, Intel PCH
 //! routing, AMD FCH 64-byte contexts, and external PCIe personalities.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
+use femu_bus::{
+    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, IdentityDma, Line, Ram, Reg, Width,
+};
 use femu_pci::{Identity, PcieFunction};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus};
 use crate::violation::Violation;
+
+#[path = "xhci_wire.rs"]
+mod wire;
+use wire::{
+    CompletionCode, Dci, EndpointContext, EpCtx0, EpUpdate, EventTrb, SlotContext, SlotCtx0,
+    SlotCtx1, SlotCtx2, SlotCtx3, TRB_ADDRESS_DEVICE, TRB_CONFIGURE_EP, TRB_DATA, TRB_DISABLE_SLOT,
+    TRB_ENABLE_SLOT, TRB_EVALUATE_CTX, TRB_LINK, TRB_NOOP_CMD, TRB_NORMAL, TRB_RESET_DEVICE,
+    TRB_RESET_EP, TRB_SET_TR_DEQ, TRB_SETUP, TRB_STATUS, TRB_STOP_EP, Trb, TrbControl, TrbStatus,
+    parent_route_string, with_context_entries,
+};
 
 /// xHCI MMIO register window size (64 KiB BAR 0).
 pub const XHCI_MMIO_LEN: u64 = 0x1_0000;
@@ -18,41 +31,6 @@ const PORT_BASE: u64 = OP_BASE + 0x400;
 const XECP_OFFSET: u64 = 0x800;
 const RTS_OFFSET: u64 = 0x1000;
 const DB_OFFSET: u64 = 0x2000;
-
-// TRB types
-const TRB_NORMAL: u32 = 1;
-const TRB_SETUP: u32 = 2;
-const TRB_DATA: u32 = 3;
-const TRB_STATUS: u32 = 4;
-const TRB_LINK: u32 = 6;
-const TRB_ENABLE_SLOT: u32 = 9;
-const TRB_DISABLE_SLOT: u32 = 10;
-const TRB_ADDRESS_DEVICE: u32 = 11;
-const TRB_CONFIGURE_EP: u32 = 12;
-const TRB_EVALUATE_CTX: u32 = 13;
-const TRB_RESET_EP: u32 = 14;
-const TRB_STOP_EP: u32 = 15;
-const TRB_SET_TR_DEQ: u32 = 16;
-const TRB_NOOP_CMD: u32 = 23;
-const TRB_TRANSFER_EVENT: u32 = 32;
-const TRB_CMD_COMPLETION: u32 = 33;
-
-// TRB / context field constants
-const TRB_BSR: u32 = 1 << 9;
-const TRB_CC_SHIFT: u32 = 24;
-const SLOT_CTX_STATE_SHIFT: u32 = 27;
-const SLOT_STATE_DEFAULT: u32 = 1;
-const SLOT_STATE_ADDRESSED: u32 = 2;
-
-// Completion codes
-const CC_SUCCESS: u32 = 1;
-const CC_BABBLE: u32 = 3;
-const CC_USB_XACT_ERR: u32 = 4;
-const CC_TRB_ERROR: u32 = 5;
-const CC_STALL: u32 = 6;
-const CC_NO_SLOTS: u32 = 9;
-const CC_SLOT_NOT_ENABLED: u32 = 11;
-const CC_SHORT_PACKET: u32 = 13;
 
 /// Configuration for [`XhciController`].
 #[derive(Debug, Clone)]
@@ -193,11 +171,28 @@ impl XhciConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum EpState {
+    /// Ring drained; reported to the guest as `Running` (xHCI keeps idle EPs Running).
     #[default]
-    Stopped,
+    Idle,
+    /// Woken by a doorbell from `Stopped`; next tick writes `Running` to the guest context.
+    Restarting,
     Running,
     SkippingTd,
+    /// Explicitly stopped by Stop Endpoint, Reset Endpoint, or Reset Device.
+    Stopped,
     Halted,
+}
+
+impl EpState {
+    fn ctx_state(self) -> EpCtx0::EP_STATE::Value {
+        match self {
+            Self::Idle | Self::Restarting | Self::Running | Self::SkippingTd => {
+                EpCtx0::EP_STATE::Value::Running
+            }
+            Self::Stopped => EpCtx0::EP_STATE::Value::Stopped,
+            Self::Halted => EpCtx0::EP_STATE::Value::Halted,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -208,32 +203,49 @@ struct EndpointRing {
     pipe: ControlPipe,
 }
 
+impl EndpointRing {
+    fn tr_field(&self) -> u64 {
+        (self.dequeue & !0xf) | u64::from(self.cycle)
+    }
+}
+
 struct SlotState {
     root_port: u8,
     route_string: u32,
     usb_addr: u8,
     is_hub: bool,
     hub_configured: bool,
-    endpoints: BTreeMap<u8, EndpointRing>,
+    endpoints: BTreeMap<Dci, EndpointRing>,
 }
 
-/// The transfer ring of endpoint `dci` (its Device Context Index) in `slot_id`.
+/// The transfer ring of endpoint `dci` in `slot_id`.
 fn endpoint(
     slots: &mut BTreeMap<u8, SlotState>,
     slot_id: u8,
-    dci: u8,
+    dci: Dci,
 ) -> Option<&mut EndpointRing> {
     slots.get_mut(&slot_id)?.endpoints.get_mut(&dci)
 }
 
-/// A Data Stage, Status Stage or Normal TRB taken from a transfer ring.
-struct TransferTrb {
+fn read_wire<T: FromBytes + FromZeros + IntoBytes>(
+    dma: &mut DmaView<'_, impl DmaTranslator>,
+    label: &'static str,
     addr: u64,
-    buf: u64,
-    len: usize,
-    kind: u32,
-    /// DW3, with the direction, IOC, ISP and chain bits.
-    flags: u32,
+    align: u64,
+) -> Option<T> {
+    let mut val = T::new_zeroed();
+    dma.read_bytes(label, addr, align, val.as_mut_bytes())
+        .then_some(val)
+}
+
+fn write_wire<T: IntoBytes + Immutable>(
+    dma: &mut DmaView<'_, impl DmaTranslator>,
+    label: &'static str,
+    addr: u64,
+    align: u64,
+    val: &T,
+) -> bool {
+    dma.write_bytes(label, addr, align, val.as_bytes())
 }
 
 /// Strict xHCI host controller attached to a [`SharedBus`].
@@ -255,6 +267,8 @@ pub struct XhciController {
     dcbaap: u64,
     max_slots_en: u8,
 
+    /// Root ports whose current change bit has already emitted a PSC event.
+    psc_reported: BTreeSet<usize>,
     iman: u32,
     imod: u32,
     erstsz: u32,
@@ -329,6 +343,7 @@ impl XhciController {
             cmd_cycle: true,
             dcbaap: 0,
             max_slots_en: 0,
+            psc_reported: BTreeSet::new(),
             iman: 0,
             imod: 0,
             erstsz: 0,
@@ -378,6 +393,16 @@ impl XhciController {
         );
     }
 
+    /// True when an enabled interrupt is pending and PCI MSI is configured.
+    pub fn msi_pending(&self) -> bool {
+        self.interrupt_pending() && self.pci.msi_message().is_some()
+    }
+
+    /// Clears `IMAN.IP` after an MSI is delivered (xHCI `ip_autoclear`).
+    pub fn msi_delivered(&mut self) {
+        self.iman &= !1;
+        self.update_irq();
+    }
     /// True when Interrupter 0 has a pending, enabled interrupt (`IMAN.IP & IMAN.IE`)
     /// and controller-wide interrupts are enabled (`USBCMD.INTE`).
     pub fn interrupt_pending(&self) -> bool {
@@ -519,6 +544,9 @@ impl XhciController {
         if value & ((1 << 19) | (1 << 21)) != 0 {
             port.reset_change = false;
         }
+        if !(port.connect_change || port.enable_change || port.reset_change) {
+            self.psc_reported.remove(&index);
+        }
         // Note: HCCPARAMS1.PPC == 0, so PP (bit 9) is read-only 1 and ignored on write.
         if value & ((1 << 4) | (1 << 31)) != 0 {
             port.finish_reset(true);
@@ -534,6 +562,7 @@ impl XhciController {
         self.cmd_cycle = true;
         self.dcbaap = 0;
         self.max_slots_en = 0;
+        self.psc_reported.clear();
         self.iman = 0;
         self.erstsz = 0;
         self.erstba = 0;
@@ -568,6 +597,10 @@ impl XhciController {
     }
 
     pub fn process(&mut self, ram: &mut Ram) {
+        self.process_dma(ram, &IdentityDma);
+    }
+
+    pub fn process_dma(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) {
         self.sync_intel_routing();
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
@@ -575,10 +608,13 @@ impl XhciController {
         if self.event_ring_base == 0
             && self.erstba != 0
             && self.erstsz > 0
-            && let (Some(base), Some(size)) = (
-                self.dma.read_u64(ram, "xhci_erst_base", self.erstba, 64),
-                self.dma.read_u32(ram, "xhci_erst_size", self.erstba + 8, 4),
-            )
+            && let (Some(base), Some(size)) = {
+                let mut dma = self.dma.view(ram, xlat);
+                (
+                    dma.read_u64("xhci_erst_base", self.erstba, 64),
+                    dma.read_u32("xhci_erst_size", self.erstba + 8, 4),
+                )
+            }
         {
             self.event_ring_base = base & !0x3f;
             self.event_ring_size = size & 0xffff;
@@ -590,6 +626,36 @@ impl XhciController {
             return;
         }
 
+        // Emit Port Status Change events (TRB type 34) once per 0->1 change-bit transition.
+        if self.event_ring_base != 0 && self.event_ring_size != 0 {
+            let mut emit = Vec::new();
+            {
+                let bus = self.bus.borrow();
+                for (i, port) in bus.ports.iter().enumerate() {
+                    let changed = port.owner == PortOwner::Xhci
+                        && (port.connect_change || port.enable_change || port.reset_change);
+                    if changed {
+                        if !self.psc_reported.contains(&i) {
+                            emit.push(i);
+                        }
+                    } else {
+                        self.psc_reported.remove(&i);
+                    }
+                }
+            }
+            for port_idx in emit {
+                if self.post_event(
+                    ram,
+                    xlat,
+                    EventTrb::PortStatusChange {
+                        port_id: port_idx as u8 + 1,
+                    },
+                ) {
+                    self.psc_reported.insert(port_idx);
+                }
+            }
+        }
+
         if self.config.bios_owned_handoff && (self.usblegsup & (1 << 16)) != 0 {
             self.violations.push(Violation::XhciBiosOwnedActive);
             self.usblegsup &= !(1 << 16); // report once
@@ -597,16 +663,13 @@ impl XhciController {
 
         if self.config.max_scratchpad > 0 && !self.scratchpad_checked {
             self.scratchpad_checked = true;
-            let array_ptr = self
-                .dma
-                .read_u64(ram, "xhci_dcbaa0", self.dcbaap, 64)
-                .unwrap_or(0);
+            let mut dma = self.dma.view(ram, xlat);
+            let array_ptr = dma.read_u64("xhci_dcbaa0", self.dcbaap, 64).unwrap_or(0);
             let mut valid = array_ptr != 0 && array_ptr.is_multiple_of(64);
             if valid {
                 for i in 0..u64::from(self.config.max_scratchpad) {
-                    let buf = self
-                        .dma
-                        .read_u64(ram, "xhci_scratchpad_entry", array_ptr + i * 8, 8)
+                    let buf = dma
+                        .read_u64("xhci_scratchpad_entry", array_ptr + i * 8, 8)
                         .unwrap_or(0);
                     if buf == 0 || !buf.is_multiple_of(4096) {
                         valid = false;
@@ -624,36 +687,74 @@ impl XhciController {
 
         if self.pending_cmd_doorbell {
             self.pending_cmd_doorbell = false;
-            self.process_command_ring(ram);
+            self.process_command_ring(ram, xlat);
         }
 
         // Poll all active transfer rings (Running or SkippingTd).
-        let eps: Vec<(u8, u8)> = self
+        let eps: Vec<(u8, Dci)> = self
             .slots
             .iter()
             .flat_map(|(&slot_id, slot)| {
                 slot.endpoints
                     .iter()
-                    .filter(|(_, ep)| matches!(ep.state, EpState::Running | EpState::SkippingTd))
+                    .filter(|(_, ep)| {
+                        matches!(
+                            ep.state,
+                            EpState::Restarting | EpState::Running | EpState::SkippingTd
+                        )
+                    })
                     .map(move |(&dci, _)| (slot_id, dci))
             })
             .collect();
         for (slot_id, dci) in eps {
-            self.process_transfer_ring(ram, slot_id, dci);
+            self.process_transfer_ring(ram, xlat, slot_id, dci);
         }
     }
 
-    fn post_event(
+    fn output_ctx_addr(
         &mut self,
         ram: &mut Ram,
-        trb_addr: u64,
-        dw2: u32,
-        trb_type: u32,
+        xlat: &impl DmaTranslator,
         slot_id: u8,
-        ep_id: u8,
+    ) -> Option<u64> {
+        self.dma
+            .view(ram, xlat)
+            .read_u64("xhci_dcbaa", self.dcbaap + u64::from(slot_id) * 8, 8)
+            .filter(|&addr| addr != 0)
+    }
+
+    /// Mirrors an endpoint's internal state and dequeue pointer into the guest Output Device Context.
+    fn sync_endpoint_context(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+        dci: Dci,
     ) {
-        if self.event_ring_base == 0 || self.event_ring_size == 0 {
+        let Some((state, tr)) = self
+            .slots
+            .get(&slot_id)
+            .and_then(|s| s.endpoints.get(&dci))
+            .map(|ep| (ep.state.ctx_state(), ep.tr_field()))
+        else {
             return;
+        };
+        let stride = self.context_stride();
+        let Some(out_ctx) = self.output_ctx_addr(ram, xlat, slot_id) else {
+            return;
+        };
+        let out_ep = dci.output_offset(out_ctx, stride);
+        let mut dma = self.dma.view(ram, xlat);
+        if let Some(mut ctx) = read_wire::<EndpointContext>(&mut dma, "xhci_sync_ep", out_ep, 32) {
+            ctx = ctx.with_state(state);
+            ctx.tr = tr.into();
+            write_wire(&mut dma, "xhci_sync_ep", out_ep, 32, &ctx);
+        }
+    }
+
+    fn post_event(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator, event: EventTrb) -> bool {
+        if self.event_ring_base == 0 || self.event_ring_size == 0 {
+            return false;
         }
         // Check true ring occupancy against ERDP (hardware holds at most size - 1 unread events).
         let erdp_idx = if self.erdp >= self.event_ring_base {
@@ -672,21 +773,15 @@ impl XhciController {
                 enqueue: self.event_enqueue,
                 erdp: self.erdp,
             });
-            return;
+            return false;
         }
-        self.events_since_erdp = self.events_since_erdp.saturating_add(1);
         let addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
-        let dw3 = (trb_type << 10)
-            | (u32::from(ep_id) << 16)
-            | (u32::from(slot_id) << 24)
-            | u32::from(self.event_cycle);
-        self.dma
-            .write_u32(ram, "xhci_ev_dw0", addr, 16, trb_addr as u32);
-        self.dma
-            .write_u32(ram, "xhci_ev_dw1", addr + 4, 4, (trb_addr >> 32) as u32);
-        self.dma.write_u32(ram, "xhci_ev_dw2", addr + 8, 4, dw2);
-        self.dma.write_u32(ram, "xhci_ev_dw3", addr + 12, 4, dw3);
+        let trb = event.into_trb(self.event_cycle);
+        if !write_wire(&mut self.dma.view(ram, xlat), "xhci_ev", addr, 16, &trb) {
+            return false;
+        }
 
+        self.events_since_erdp = self.events_since_erdp.saturating_add(1);
         self.event_enqueue += 1;
         if self.event_enqueue >= self.event_ring_size {
             self.event_enqueue = 0;
@@ -695,137 +790,136 @@ impl XhciController {
         self.usbsts_w1c |= 1 << 3;
         self.iman |= 1;
         self.update_irq();
+        true
     }
 
-    /// Halts the endpoint and reports why. The dequeue pointer stays on the failed
-    /// TRB: firmware must send Reset Endpoint and Set TR Dequeue Pointer.
-    fn halt_ep(
-        &mut self,
-        ram: &mut Ram,
-        slot_id: u8,
-        dci: u8,
-        trb_addr: u64,
-        cc: u32,
-        residual: u32,
-    ) {
-        if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
-            ep.state = EpState::Halted;
+    /// Halts the endpoint, updates its Output Device Context, and reports why.
+    /// The dequeue pointer stays on the failed TRB: firmware must send Reset Endpoint
+    /// and Set TR Dequeue Pointer.
+    fn halt_ep(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator, event: EventTrb) {
+        if let EventTrb::Transfer { slot_id, dci, .. } = event {
+            if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
+                ep.state = EpState::Halted;
+            }
+            self.sync_endpoint_context(ram, xlat, slot_id, dci);
         }
-        self.post_event(
-            ram,
-            trb_addr,
-            (cc << TRB_CC_SHIFT) | residual,
-            TRB_TRANSFER_EVENT,
-            slot_id,
-            dci,
-        );
+        self.post_event(ram, xlat, event);
     }
 
-    fn process_command_ring(&mut self, ram: &mut Ram) {
+    fn process_command_ring(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) {
         for _ in 0..64 {
             let trb_addr = self.cmd_dequeue;
-            let Some(dw3) = self.dma.read_u32(ram, "xhci_cmd_dw3", trb_addr + 12, 4) else {
+            let Some(trb) =
+                read_wire::<Trb>(&mut self.dma.view(ram, xlat), "xhci_cmd", trb_addr, 16)
+            else {
                 break;
             };
-            if (dw3 & 1 != 0) != self.cmd_cycle {
+            if trb.cycle() != self.cmd_cycle {
                 break;
             }
-            let Some(dw0) = self.dma.read_u32(ram, "xhci_cmd_dw0", trb_addr, 16) else {
-                break;
-            };
-            let Some(dw1) = self.dma.read_u32(ram, "xhci_cmd_dw1", trb_addr + 4, 4) else {
-                break;
-            };
-            let trb_type = (dw3 >> 10) & 0x3f;
-
-            if trb_type == TRB_LINK {
-                self.cmd_dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
-                if dw3 & (1 << 1) != 0 {
+            if trb.kind() == TRB_LINK {
+                let (target, toggle) = trb.link_target();
+                self.cmd_dequeue = target;
+                if toggle {
                     self.cmd_cycle = !self.cmd_cycle;
                 }
                 continue;
             }
 
             self.cmd_dequeue += 16;
-            let slot_id = ((dw3 >> 24) & 0xff) as u8;
-            let param = (u64::from(dw1) << 32) | u64::from(dw0);
+            let ctrl = trb.control();
+            let slot_id = ctrl.read(TrbControl::SLOT_ID) as u8;
+            let param = trb.param();
 
-            let (cc, out_slot) = match trb_type {
+            let (cc, out_slot) = match trb.kind() {
                 TRB_ENABLE_SLOT => self.cmd_enable_slot(),
                 TRB_DISABLE_SLOT => {
                     self.slots.remove(&slot_id);
-                    (CC_SUCCESS, slot_id)
+                    (CompletionCode::Success, slot_id)
                 }
                 TRB_ADDRESS_DEVICE => {
-                    self.cmd_address_device(ram, slot_id, param, dw3 & TRB_BSR != 0)
+                    self.cmd_address_device(ram, xlat, slot_id, param, ctrl.is_set(TrbControl::BSR))
                 }
-                TRB_CONFIGURE_EP => self.cmd_configure_endpoint(ram, slot_id, param),
-                TRB_EVALUATE_CTX => self.cmd_evaluate_context(ram, slot_id, param),
-                TRB_RESET_EP => {
-                    let ep_id = ((dw3 >> 16) & 0x1f) as u8;
-                    if let Some(slot) = self.slots.get_mut(&slot_id)
-                        && let Some(ep) = slot.endpoints.get_mut(&ep_id)
-                    {
-                        if ep.state != EpState::Halted {
-                            self.violations.push(Violation::XhciInvalidEndpointState {
+                TRB_CONFIGURE_EP => self.cmd_configure_endpoint(ram, xlat, slot_id, param),
+                TRB_EVALUATE_CTX => self.cmd_evaluate_context(ram, xlat, slot_id, param),
+                TRB_RESET_EP | TRB_STOP_EP | TRB_SET_TR_DEQ => {
+                    let Some(dci) = Dci::new(ctrl.read(TrbControl::EP_ID) as u8) else {
+                        self.post_event(
+                            ram,
+                            xlat,
+                            EventTrb::CommandCompletion {
+                                trb_addr,
+                                cc: CompletionCode::TrbError,
                                 slot_id,
-                                dci: ep_id,
-                                cmd: "ResetEndpoint",
-                                halted: false,
-                            });
+                            },
+                        );
+                        continue;
+                    };
+                    if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
+                        match trb.kind() {
+                            TRB_RESET_EP => {
+                                if ep.state != EpState::Halted {
+                                    self.violations.push(Violation::XhciInvalidEndpointState {
+                                        slot_id,
+                                        dci: dci.get(),
+                                        cmd: "ResetEndpoint",
+                                        halted: false,
+                                    });
+                                }
+                                ep.state = EpState::Stopped;
+                            }
+                            TRB_STOP_EP => {
+                                if matches!(
+                                    ep.state,
+                                    EpState::Idle
+                                        | EpState::Restarting
+                                        | EpState::Running
+                                        | EpState::SkippingTd
+                                ) {
+                                    ep.state = EpState::Stopped;
+                                }
+                            }
+                            _ => {
+                                if ep.state != EpState::Stopped {
+                                    self.violations.push(Violation::XhciInvalidEndpointState {
+                                        slot_id,
+                                        dci: dci.get(),
+                                        cmd: "SetTrDequeue",
+                                        halted: ep.state == EpState::Halted,
+                                    });
+                                }
+                                ep.dequeue = param & !0xf;
+                                ep.cycle = param & 1 != 0;
+                            }
                         }
-                        ep.state = EpState::Stopped;
-                        (CC_SUCCESS, slot_id)
+                        self.sync_endpoint_context(ram, xlat, slot_id, dci);
+                        (CompletionCode::Success, slot_id)
                     } else {
-                        (CC_SLOT_NOT_ENABLED, slot_id)
+                        (CompletionCode::SlotNotEnabled, slot_id)
                     }
                 }
-                TRB_STOP_EP => {
-                    let ep_id = ((dw3 >> 16) & 0x1f) as u8;
-                    if let Some(slot) = self.slots.get_mut(&slot_id)
-                        && let Some(ep) = slot.endpoints.get_mut(&ep_id)
-                    {
-                        if matches!(ep.state, EpState::Running | EpState::SkippingTd) {
-                            ep.state = EpState::Stopped;
-                        }
-                        (CC_SUCCESS, slot_id)
-                    } else {
-                        (CC_SLOT_NOT_ENABLED, slot_id)
-                    }
-                }
-                TRB_SET_TR_DEQ => {
-                    let ep_id = ((dw3 >> 16) & 0x1f) as u8;
-                    if let Some(slot) = self.slots.get_mut(&slot_id)
-                        && let Some(ep) = slot.endpoints.get_mut(&ep_id)
-                    {
-                        if ep.state != EpState::Stopped {
-                            self.violations.push(Violation::XhciInvalidEndpointState {
-                                slot_id,
-                                dci: ep_id,
-                                cmd: "SetTrDequeue",
-                                halted: ep.state == EpState::Halted,
-                            });
-                        }
-                        ep.dequeue = param & !0xf;
-                        ep.cycle = param & 1 != 0;
-                        (CC_SUCCESS, slot_id)
-                    } else {
-                        (CC_SLOT_NOT_ENABLED, slot_id)
-                    }
-                }
-                TRB_NOOP_CMD => (CC_SUCCESS, 0),
+                TRB_RESET_DEVICE => self.cmd_reset_device(ram, xlat, slot_id),
+                TRB_NOOP_CMD => (CompletionCode::Success, 0),
                 other => {
                     self.violations
                         .push(Violation::XhciUnknownCommandTrb { trb_type: other });
-                    (CC_TRB_ERROR, slot_id)
+                    (CompletionCode::TrbError, slot_id)
                 }
             };
 
-            self.post_event(ram, trb_addr, cc << 24, TRB_CMD_COMPLETION, out_slot, 0);
+            self.post_event(
+                ram,
+                xlat,
+                EventTrb::CommandCompletion {
+                    trb_addr,
+                    cc,
+                    slot_id: out_slot,
+                },
+            );
         }
     }
 
-    fn cmd_enable_slot(&mut self) -> (u32, u8) {
+    fn cmd_enable_slot(&mut self) -> (CompletionCode, u8) {
         let limit = self.max_slots_en.min(self.config.max_slots);
         for id in 1..=limit {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.slots.entry(id) {
@@ -837,76 +931,71 @@ impl XhciController {
                     hub_configured: false,
                     endpoints: BTreeMap::new(),
                 });
-                return (CC_SUCCESS, id);
+                return (CompletionCode::Success, id);
             }
         }
-        (CC_NO_SLOTS, 0)
+        (CompletionCode::NoSlots, 0)
     }
 
     fn cmd_address_device(
         &mut self,
         ram: &mut Ram,
+        xlat: &impl DmaTranslator,
         slot_id: u8,
         input_ctx: u64,
         bsr: bool,
-    ) -> (u32, u8) {
+    ) -> (CompletionCode, u8) {
         if !self.slots.contains_key(&slot_id) {
-            return (CC_SLOT_NOT_ENABLED, slot_id);
+            return (CompletionCode::SlotNotEnabled, slot_id);
         }
         let stride = self.context_stride();
-        let (Some(slot_ctx), Some(ep0_ctx)) = (
-            input_ctx.checked_add(stride),
-            stride.checked_mul(2).and_then(|o| input_ctx.checked_add(o)),
-        ) else {
-            return (CC_TRB_ERROR, slot_id);
+        let Some(slot_ctx_addr) = input_ctx.checked_add(stride) else {
+            return (CompletionCode::TrbError, slot_id);
+        };
+        let ep0_ctx_addr = Dci::EP0.input_offset(input_ctx, stride);
+
+        let (Some(in_slot), Some(in_ep0)) = ({
+            let mut dma = self.dma.view(ram, xlat);
+            (
+                read_wire::<SlotContext>(&mut dma, "xhci_sc", slot_ctx_addr, 32),
+                read_wire::<EndpointContext>(&mut dma, "xhci_ep0", ep0_ctx_addr, 32),
+            )
+        }) else {
+            return (CompletionCode::TrbError, slot_id);
         };
 
-        let (Some(sc0), Some(sc1), Some(sc2)) = (
-            self.dma.read_u32(ram, "xhci_sc0", slot_ctx, 32),
-            self.dma.read_u32(ram, "xhci_sc1", slot_ctx + 4, 4),
-            self.dma.read_u32(ram, "xhci_sc2", slot_ctx + 8, 4),
-        ) else {
-            return (CC_TRB_ERROR, slot_id);
+        let sc0 = Reg::<u32, SlotCtx0::Register>::new(in_slot.dw0.get());
+        let sc1 = Reg::<u32, SlotCtx1::Register>::new(in_slot.dw1.get());
+        let sc2 = Reg::<u32, SlotCtx2::Register>::new(in_slot.dw2.get());
+        let route_string = sc0.read(SlotCtx0::ROUTE_STRING);
+        let speed_id = sc0.read(SlotCtx0::SPEED) as u8;
+        let root_port = sc1.read(SlotCtx1::ROOT_PORT) as u8;
+        let tt_hub_slot_id = sc2.read(SlotCtx2::TT_HUB_SLOT) as u8;
+        let tt_port_num = sc2.read(SlotCtx2::TT_PORT) as u8;
+
+        // Validate EP0 Max Packet Size against port speed.
+        let actual_mps = in_ep0.max_packet_size();
+        let valid = match speed_id {
+            2 => actual_mps == 8,                        // Low-Speed
+            1 => matches!(actual_mps, 8 | 16 | 32 | 64), // Full-Speed
+            3 => actual_mps == 64,                       // High-Speed
+            4 | 5 => actual_mps == 512,                  // SuperSpeed
+            _ => actual_mps > 0,
         };
-
-        let route_string = sc0 & 0xf_ffff;
-        let speed_id = ((sc0 >> 20) & 0x0f) as u8;
-        let root_port = ((sc1 >> 16) & 0xff) as u8;
-        let tt_hub_slot_id = (sc2 & 0xff) as u8;
-        let tt_port_num = ((sc2 >> 8) & 0xff) as u8;
-
-        // Validate EP0 Max Packet Size in EP0 Context DW1 bits 31:16 against port speed.
-        if let Some(ep0_dw1) = self.dma.read_u32(ram, "xhci_ep0_dw1", ep0_ctx + 4, 4) {
-            let actual_mps = (ep0_dw1 >> 16) as u16;
-            let valid = match speed_id {
-                2 => actual_mps == 8,                        // Low-Speed
-                1 => matches!(actual_mps, 8 | 16 | 32 | 64), // Full-Speed
-                3 => actual_mps == 64,                       // High-Speed
-                4 | 5 => actual_mps == 512,                  // SuperSpeed
-                _ => actual_mps > 0,
+        if !valid {
+            let expected = match speed_id {
+                2 => 8,
+                4 | 5 => 512,
+                _ => 64,
             };
-            if !valid {
-                let expected = match speed_id {
-                    2 => 8,
-                    4 | 5 => 512,
-                    _ => 64,
-                };
-                self.violations.push(Violation::XhciWrongEp0Mps {
-                    slot_id,
-                    expected,
-                    actual: actual_mps,
-                });
-            }
+            self.violations.push(Violation::XhciWrongEp0Mps {
+                slot_id,
+                expected,
+                actual: actual_mps,
+            });
         }
 
-        let (Some(ep0_tr_lo), Some(ep0_tr_hi)) = (
-            self.dma.read_u32(ram, "xhci_ep0_tr_lo", ep0_ctx + 8, 4),
-            self.dma.read_u32(ram, "xhci_ep0_tr_hi", ep0_ctx + 12, 4),
-        ) else {
-            return (CC_TRB_ERROR, slot_id);
-        };
-        let ep0_tr = (u64::from(ep0_tr_hi) << 32) | u64::from(ep0_tr_lo);
-
+        let ep0_tr = in_ep0.tr.get();
         let addr = if bsr {
             0
         } else {
@@ -920,7 +1009,7 @@ impl XhciController {
             let Some(dev) =
                 bus.find_by_route_for_owner_mut(PortOwner::Xhci, root_port, route_string)
             else {
-                return (CC_USB_XACT_ERR, slot_id);
+                return (CompletionCode::UsbXactErr, slot_id);
             };
             if !bsr {
                 dev.set_address(addr);
@@ -937,19 +1026,7 @@ impl XhciController {
 
         // Check immediate parent hub configuration for any routed child (including HS/SS).
         if route_string != 0 {
-            let parent_route = {
-                // Clear the highest non-zero nibble of route_string to get the parent hub's route.
-                let mut mask = 0xf_0000u32;
-                let mut pr = 0u32;
-                while mask != 0 {
-                    if route_string & mask != 0 {
-                        pr = route_string & !mask;
-                        break;
-                    }
-                    mask >>= 4;
-                }
-                pr
-            };
+            let parent_route = parent_route_string(route_string);
             if let Some((&parent_slot, parent)) = self.slots.iter().find(|(_, s)| {
                 s.root_port == root_port && s.route_string == parent_route && s.is_hub
             }) && !parent.hub_configured
@@ -1000,7 +1077,7 @@ impl XhciController {
         slot.usb_addr = addr;
         slot.is_hub = is_hub;
         slot.endpoints.insert(
-            1,
+            Dci::EP0,
             EndpointRing {
                 dequeue: ep0_tr & !0xf,
                 cycle: ep0_tr & 1 != 0,
@@ -1008,48 +1085,112 @@ impl XhciController {
             },
         );
 
-        if let Some(out_ctx) =
-            self.dma
-                .read_u64(ram, "xhci_dcbaa", self.dcbaap + u64::from(slot_id) * 8, 8)
-            && out_ctx != 0
-        {
+        if let Some(out_ctx) = self.output_ctx_addr(ram, xlat, slot_id) {
             let slot_state = if bsr {
-                SLOT_STATE_DEFAULT
+                SlotCtx3::SLOT_STATE::Value::Default
             } else {
-                SLOT_STATE_ADDRESSED
+                SlotCtx3::SLOT_STATE::Value::Addressed
             };
-            self.dma.write_u32(
-                ram,
-                "xhci_out_sc3",
-                out_ctx + 12,
-                4,
-                u32::from(addr) | (slot_state << SLOT_CTX_STATE_SHIFT),
+            let out_slot = SlotContext::new(
+                in_slot.dw0.get(),
+                in_slot.dw1.get(),
+                in_slot.dw2.get(),
+                addr,
+                slot_state,
+            );
+            // xHCI §6.2.3: copy Input EP0 Context and mark it Running in Output Device Context.
+            let out_ep0 = in_ep0.with_state(EpCtx0::EP_STATE::Value::Running);
+            let mut dma = self.dma.view(ram, xlat);
+            write_wire(&mut dma, "xhci_out_sc", out_ctx, 32, &out_slot);
+            write_wire(
+                &mut dma,
+                "xhci_out_ep0",
+                Dci::EP0.output_offset(out_ctx, stride),
+                32,
+                &out_ep0,
             );
         }
 
-        (CC_SUCCESS, slot_id)
+        (CompletionCode::Success, slot_id)
     }
 
-    fn cmd_configure_endpoint(&mut self, ram: &mut Ram, slot_id: u8, input_ctx: u64) -> (u32, u8) {
+    fn cmd_reset_device(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+    ) -> (CompletionCode, u8) {
+        let Some(slot) = self.slots.get_mut(&slot_id) else {
+            return (CompletionCode::SlotNotEnabled, slot_id);
+        };
+        let dropped: Vec<Dci> = slot
+            .endpoints
+            .keys()
+            .copied()
+            .filter(|&d| d.get() >= 2)
+            .collect();
+        slot.usb_addr = 0;
+        slot.hub_configured = false;
+        slot.endpoints.retain(|&d, _| d == Dci::EP0);
+        if let Some(ep0) = slot.endpoints.get_mut(&Dci::EP0) {
+            ep0.state = EpState::Stopped;
+            ep0.pipe = ControlPipe::default();
+        }
         let stride = self.context_stride();
-        let (Some(drop_flags), Some(add_flags), Some(sc0), Some(sc1)) = (
-            self.dma.read_u32(ram, "xhci_icc_drop", input_ctx, 4),
-            self.dma.read_u32(ram, "xhci_icc_add", input_ctx + 4, 4),
-            self.dma
-                .read_u32(ram, "xhci_cfg_sc0", input_ctx + stride, 32),
-            self.dma
-                .read_u32(ram, "xhci_cfg_sc1", input_ctx + stride + 4, 4),
-        ) else {
-            return (CC_TRB_ERROR, slot_id);
+        if let Some(out_ctx) = self.output_ctx_addr(ram, xlat, slot_id) {
+            let mut dma = self.dma.view(ram, xlat);
+            if let Some(sc) = read_wire::<SlotContext>(&mut dma, "xhci_rst_sc", out_ctx, 32) {
+                let updated = SlotContext::new(
+                    with_context_entries(sc.dw0.get(), 1),
+                    sc.dw1.get(),
+                    sc.dw2.get(),
+                    0,
+                    SlotCtx3::SLOT_STATE::Value::Default,
+                );
+                write_wire(&mut dma, "xhci_rst_sc", out_ctx, 32, &updated);
+            }
+            for dci in dropped {
+                write_wire(
+                    &mut dma,
+                    "xhci_rst_ep",
+                    dci.output_offset(out_ctx, stride),
+                    32,
+                    &EndpointContext::disabled(),
+                );
+            }
+        }
+        self.sync_endpoint_context(ram, xlat, slot_id, Dci::EP0);
+        (CompletionCode::Success, slot_id)
+    }
+
+    fn cmd_configure_endpoint(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+        input_ctx: u64,
+    ) -> (CompletionCode, u8) {
+        let stride = self.context_stride();
+        let (Some(drop_flags), Some(add_flags), Some(in_slot)) = ({
+            let mut dma = self.dma.view(ram, xlat);
+            (
+                dma.read_u32("xhci_icc_drop", input_ctx, 4),
+                dma.read_u32("xhci_icc_add", input_ctx + 4, 4),
+                read_wire::<SlotContext>(&mut dma, "xhci_cfg_sc", input_ctx + stride, 32),
+            )
+        }) else {
+            return (CompletionCode::TrbError, slot_id);
         };
 
         let Some(slot) = self.slots.get_mut(&slot_id) else {
-            return (CC_SLOT_NOT_ENABLED, slot_id);
+            return (CompletionCode::SlotNotEnabled, slot_id);
         };
 
         if slot.is_hub {
-            let hub_flag = (sc0 & (1 << 26)) != 0;
-            let num_ports = ((sc1 >> 24) & 0xff) as u8;
+            let sc0 = Reg::<u32, SlotCtx0::Register>::new(in_slot.dw0.get());
+            let sc1 = Reg::<u32, SlotCtx1::Register>::new(in_slot.dw1.get());
+            let hub_flag = sc0.is_set(SlotCtx0::HUB);
+            let num_ports = sc1.read(SlotCtx1::NUM_PORTS) as u8;
             if hub_flag {
                 if num_ports == 0 {
                     self.violations.push(Violation::XhciHubSlotContextInvalid {
@@ -1063,20 +1204,28 @@ impl XhciController {
             }
         }
 
-        for dci in 2..=31u8 {
-            let dci_bit = 1u32 << dci;
+        let mut ep_updates: Vec<EpUpdate> = Vec::new();
+        for raw_dci in 2..=31u8 {
+            let dci = Dci::new(raw_dci).unwrap();
+            let dci_bit = 1u32 << raw_dci;
             if drop_flags & dci_bit != 0 && add_flags & dci_bit == 0 {
                 slot.endpoints.remove(&dci);
+                ep_updates.push(EpUpdate {
+                    dci,
+                    ctx: EndpointContext::disabled(),
+                });
             }
             if add_flags & dci_bit != 0 {
-                let ep_ctx = input_ctx + stride * (u64::from(dci) + 1);
-                let (Some(tr_lo), Some(tr_hi)) = (
-                    self.dma.read_u32(ram, "xhci_ep_tr_lo", ep_ctx + 8, 4),
-                    self.dma.read_u32(ram, "xhci_ep_tr_hi", ep_ctx + 12, 4),
+                let ep_ctx_addr = dci.input_offset(input_ctx, stride);
+                let Some(in_ep) = read_wire::<EndpointContext>(
+                    &mut self.dma.view(ram, xlat),
+                    "xhci_ep_ctx",
+                    ep_ctx_addr,
+                    32,
                 ) else {
-                    return (CC_TRB_ERROR, slot_id);
+                    return (CompletionCode::TrbError, slot_id);
                 };
-                let tr = (u64::from(tr_hi) << 32) | u64::from(tr_lo);
+                let tr = in_ep.tr.get();
                 slot.endpoints.insert(
                     dci,
                     EndpointRing {
@@ -1085,108 +1234,182 @@ impl XhciController {
                         ..EndpointRing::default()
                     },
                 );
+                ep_updates.push(EpUpdate {
+                    dci,
+                    ctx: in_ep.with_state(EpCtx0::EP_STATE::Value::Running),
+                });
             }
         }
-        (CC_SUCCESS, slot_id)
+        let slot_addr = slot.usb_addr;
+        let max_dci = slot
+            .endpoints
+            .keys()
+            .copied()
+            .map(Dci::get)
+            .max()
+            .unwrap_or(1);
+        let slot_state = if max_dci >= 2 {
+            SlotCtx3::SLOT_STATE::Value::Configured
+        } else {
+            SlotCtx3::SLOT_STATE::Value::Addressed
+        };
+        if let Some(out_ctx) = self.output_ctx_addr(ram, xlat, slot_id) {
+            let mut dma = self.dma.view(ram, xlat);
+            let out_slot = SlotContext::new(
+                with_context_entries(in_slot.dw0.get(), max_dci),
+                in_slot.dw1.get(),
+                in_slot.dw2.get(),
+                slot_addr,
+                slot_state,
+            );
+            write_wire(&mut dma, "xhci_cfg_out_sc", out_ctx, 32, &out_slot);
+            for upd in ep_updates {
+                let out_ep = upd.dci.output_offset(out_ctx, stride);
+                write_wire(&mut dma, "xhci_cfg_out_ep", out_ep, 32, &upd.ctx);
+            }
+        }
+        (CompletionCode::Success, slot_id)
     }
 
-    fn cmd_evaluate_context(&mut self, ram: &mut Ram, slot_id: u8, input_ctx: u64) -> (u32, u8) {
+    fn cmd_evaluate_context(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+        input_ctx: u64,
+    ) -> (CompletionCode, u8) {
         let stride = self.context_stride();
-        let (Some(add_addr), Some(sc0_addr), Some(sc1_addr)) = (
-            input_ctx.checked_add(4),
-            input_ctx.checked_add(stride),
-            input_ctx.checked_add(stride).and_then(|a| a.checked_add(4)),
-        ) else {
-            return (CC_TRB_ERROR, slot_id);
+        let (Some(add_addr), Some(sc_addr)) =
+            (input_ctx.checked_add(4), input_ctx.checked_add(stride))
+        else {
+            return (CompletionCode::TrbError, slot_id);
         };
-        let Some(add_flags) = self.dma.read_u32(ram, "xhci_eval_add", add_addr, 4) else {
-            return (CC_TRB_ERROR, slot_id);
+        let Some(add_flags) = self
+            .dma
+            .view(ram, xlat)
+            .read_u32("xhci_eval_add", add_addr, 4)
+        else {
+            return (CompletionCode::TrbError, slot_id);
         };
         if add_flags & 1 != 0
+            && let Some(in_slot) =
+                read_wire::<SlotContext>(&mut self.dma.view(ram, xlat), "xhci_eval_sc", sc_addr, 32)
             && let Some(slot) = self.slots.get_mut(&slot_id)
-            && slot.is_hub
-            && let (Some(sc0), Some(sc1)) = (
-                self.dma.read_u32(ram, "xhci_eval_sc0", sc0_addr, 32),
-                self.dma.read_u32(ram, "xhci_eval_sc1", sc1_addr, 4),
-            )
         {
-            let hub_flag = (sc0 & (1 << 26)) != 0;
-            let num_ports = ((sc1 >> 24) & 0xff) as u8;
-            if !hub_flag || num_ports == 0 {
-                self.violations.push(Violation::XhciHubSlotContextInvalid {
-                    slot_id,
-                    hub_flag,
-                    num_ports,
-                });
-            } else {
-                slot.hub_configured = true;
+            if slot.is_hub {
+                let sc0 = Reg::<u32, SlotCtx0::Register>::new(in_slot.dw0.get());
+                let sc1 = Reg::<u32, SlotCtx1::Register>::new(in_slot.dw1.get());
+                let hub_flag = sc0.is_set(SlotCtx0::HUB);
+                let num_ports = sc1.read(SlotCtx1::NUM_PORTS) as u8;
+                if !hub_flag || num_ports == 0 {
+                    self.violations.push(Violation::XhciHubSlotContextInvalid {
+                        slot_id,
+                        hub_flag,
+                        num_ports,
+                    });
+                } else {
+                    slot.hub_configured = true;
+                }
+            }
+            if let Some(out_ctx) = self.output_ctx_addr(ram, xlat, slot_id) {
+                let mut dma = self.dma.view(ram, xlat);
+                if let Some(mut out_sc) =
+                    read_wire::<SlotContext>(&mut dma, "xhci_eval_out_sc", out_ctx, 32)
+                {
+                    out_sc.dw0 = in_slot.dw0;
+                    out_sc.dw1 = in_slot.dw1;
+                    write_wire(&mut dma, "xhci_eval_out_sc", out_ctx, 32, &out_sc);
+                }
             }
         }
-        (CC_SUCCESS, slot_id)
+        // Mirror EP0 Max Packet Size updates (e.g. Full-Speed device enumeration).
+        if add_flags & (1 << 1) != 0
+            && let Some(in_ep0) = read_wire::<EndpointContext>(
+                &mut self.dma.view(ram, xlat),
+                "xhci_eval_ep0",
+                Dci::EP0.input_offset(input_ctx, stride),
+                32,
+            )
+            && let Some(out_ctx) = self.output_ctx_addr(ram, xlat, slot_id)
+        {
+            let out_ep0_addr = Dci::EP0.output_offset(out_ctx, stride);
+            let mut dma = self.dma.view(ram, xlat);
+            if let Some(mut out_ep0) =
+                read_wire::<EndpointContext>(&mut dma, "xhci_eval_out_ep0", out_ep0_addr, 32)
+            {
+                out_ep0.dw1 = in_ep0.dw1;
+                write_wire(&mut dma, "xhci_eval_out_ep0", out_ep0_addr, 32, &out_ep0);
+            }
+        }
+        (CompletionCode::Success, slot_id)
     }
 
-    fn process_transfer_ring(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) {
+    fn process_transfer_ring(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+        dci: Dci,
+    ) {
+        let restarting = endpoint(&mut self.slots, slot_id, dci).is_some_and(|ep| {
+            if ep.state == EpState::Restarting {
+                ep.state = EpState::Running;
+                true
+            } else {
+                false
+            }
+        });
+        if restarting {
+            self.sync_endpoint_context(ram, xlat, slot_id, dci);
+        }
         for _ in 0..64 {
             let Some(ep) = endpoint(&mut self.slots, slot_id, dci) else {
                 return;
             };
             let (trb_addr, cycle, state) = (ep.dequeue, ep.cycle, ep.state);
-            if matches!(state, EpState::Stopped | EpState::Halted) || trb_addr == 0 {
+            if matches!(state, EpState::Idle | EpState::Stopped | EpState::Halted) || trb_addr == 0
+            {
                 return;
             }
             if state == EpState::SkippingTd {
-                if !self.skip_chained_td(ram, slot_id, dci) {
+                if !self.skip_chained_td(ram, xlat, slot_id, dci) {
                     return;
                 }
                 continue;
             }
-            let Some(dw3) = self.dma.read_u32(ram, "xhci_trb_dw3", trb_addr + 12, 4) else {
+            let Some(trb) =
+                read_wire::<Trb>(&mut self.dma.view(ram, xlat), "xhci_trb", trb_addr, 16)
+            else {
                 return;
             };
-            if (dw3 & 1 != 0) != cycle {
+            if trb.cycle() != cycle {
+                // An empty ring stays Running in the guest Output Device Context.
                 if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
-                    ep.state = EpState::Stopped;
+                    ep.state = EpState::Idle;
                 }
                 return;
             }
-            let (Some(dw0), Some(dw1), Some(dw2)) = (
-                self.dma.read_u32(ram, "xhci_trb_dw0", trb_addr, 16),
-                self.dma.read_u32(ram, "xhci_trb_dw1", trb_addr + 4, 4),
-                self.dma.read_u32(ram, "xhci_trb_dw2", trb_addr + 8, 4),
-            ) else {
-                return;
-            };
-            let trb_type = (dw3 >> 10) & 0x3f;
 
-            if trb_type == TRB_LINK {
+            if trb.kind() == TRB_LINK {
+                let (target, toggle) = trb.link_target();
                 let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
-                ep.dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
-                if dw3 & (1 << 1) != 0 {
+                ep.dequeue = target;
+                if toggle {
                     ep.cycle = !ep.cycle;
                 }
                 continue;
             }
 
-            match trb_type {
+            match trb.kind() {
                 TRB_SETUP => {
-                    let mut raw = [0u8; 8];
-                    raw[0..4].copy_from_slice(&dw0.to_le_bytes());
-                    raw[4..8].copy_from_slice(&dw1.to_le_bytes());
                     let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
-                    if let Some(setup) = SetupPacket::from_bytes(&raw) {
+                    if let Some(setup) = SetupPacket::from_bytes(&trb.setup_bytes()) {
                         ep.pipe.on_setup(setup);
                     }
                     ep.dequeue += 16;
                 }
                 TRB_DATA | TRB_STATUS | TRB_NORMAL => {
-                    let trb = TransferTrb {
-                        addr: trb_addr,
-                        buf: (u64::from(dw1) << 32) | u64::from(dw0),
-                        len: (dw2 & 0x1_ffff) as usize,
-                        kind: trb_type,
-                        flags: dw3,
-                    };
-                    if !self.run_transfer_trb(ram, slot_id, dci, &trb) {
+                    if !self.run_transfer_trb(ram, xlat, slot_id, dci, trb_addr, trb) {
                         return;
                     }
                 }
@@ -1200,23 +1423,51 @@ impl XhciController {
 
     /// Runs one TRB against the device. Returns whether the ring can go on to the
     /// next: not after an error, nor after a NAK, which retries on the next tick.
-    fn run_transfer_trb(&mut self, ram: &mut Ram, slot_id: u8, dci: u8, trb: &TransferTrb) -> bool {
-        let control = trb.kind != TRB_NORMAL;
+    fn run_transfer_trb(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+        dci: Dci,
+        trb_addr: u64,
+        trb: Trb,
+    ) -> bool {
+        let ctrl = trb.control();
+        let kind = trb.kind();
+        let buf = trb.param();
+        let len = Reg::<u32, TrbStatus::Register>::new(trb.status()).read(TrbStatus::TRANSFER_LEN)
+            as usize;
+        let control = kind != TRB_NORMAL;
         let (dir_in, in_label, out_label) = if control {
-            (trb.flags & (1 << 16) != 0, "xhci_ep0_in", "xhci_ep0_out")
+            (
+                ctrl.is_set(TrbControl::DIR_IN),
+                "xhci_ep0_in",
+                "xhci_ep0_out",
+            )
         } else {
-            (dci & 1 != 0, "xhci_norm_in", "xhci_norm_out")
+            (dci.is_in(), "xhci_norm_in", "xhci_norm_out")
         };
         // A failed control TRB reports no residual.
-        let failed = if control { 0 } else { trb.len as u32 };
+        let failed = if control { 0 } else { len as u32 };
 
-        let mut out_data = vec![0u8; if dir_in { 0 } else { trb.len }];
+        let mut out_data = vec![0u8; if dir_in { 0 } else { len }];
         if !out_data.is_empty()
             && !self
                 .dma
-                .read_bytes(ram, out_label, trb.buf, 1, &mut out_data)
+                .view(ram, xlat)
+                .read_bytes(out_label, buf, 1, &mut out_data)
         {
-            self.halt_ep(ram, slot_id, dci, trb.addr, CC_USB_XACT_ERR, failed);
+            self.halt_ep(
+                ram,
+                xlat,
+                EventTrb::Transfer {
+                    trb_addr,
+                    cc: CompletionCode::UsbXactErr,
+                    residual: failed,
+                    slot_id,
+                    dci,
+                },
+            );
             return false;
         }
 
@@ -1230,38 +1481,59 @@ impl XhciController {
                 slot.route_string,
             ) {
                 None => TransferResult::TransactionError,
-                Some(dev) if control && dir_in => pipe.on_in(dev, trb.len),
+                Some(dev) if control && dir_in => pipe.on_in(dev, len),
                 Some(dev) if control => pipe.on_out(dev, &out_data),
-                Some(dev) if dir_in => dev.transfer_in(dci / 2, trb.len),
-                Some(dev) => dev.transfer_out(dci / 2, &out_data),
+                Some(dev) if dir_in => dev.transfer_in(dci.ep_num(), len),
+                Some(dev) => dev.transfer_out(dci.ep_num(), &out_data),
             }
         };
         let cc = match result {
             TransferResult::Nak => return false,
-            TransferResult::Stall => CC_STALL,
-            TransferResult::Babble => CC_BABBLE,
-            TransferResult::TransactionError => CC_USB_XACT_ERR,
+            TransferResult::Stall => CompletionCode::Stall,
+            TransferResult::Babble => CompletionCode::Babble,
+            TransferResult::TransactionError => CompletionCode::UsbXactErr,
             TransferResult::Done(data) => {
                 // A Status Stage carries no data.
-                let residual = if dir_in && trb.kind != TRB_STATUS {
-                    let copied = data.len().min(trb.len);
+                let residual = if dir_in && kind != TRB_STATUS {
+                    let copied = data.len().min(len);
                     if copied > 0
                         && !self
                             .dma
-                            .write_bytes(ram, in_label, trb.buf, 1, &data[..copied])
+                            .view(ram, xlat)
+                            .write_bytes(in_label, buf, 1, &data[..copied])
                     {
-                        self.halt_ep(ram, slot_id, dci, trb.addr, CC_USB_XACT_ERR, failed);
+                        self.halt_ep(
+                            ram,
+                            xlat,
+                            EventTrb::Transfer {
+                                trb_addr,
+                                cc: CompletionCode::UsbXactErr,
+                                residual: failed,
+                                slot_id,
+                                dci,
+                            },
+                        );
                         return false;
                     }
-                    (trb.len - copied) as u32
+                    (len - copied) as u32
                 } else {
                     0
                 };
-                self.complete_trb(ram, slot_id, dci, trb, residual);
+                self.complete_trb(ram, xlat, (slot_id, dci), (trb_addr, ctrl), residual);
                 return true;
             }
         };
-        self.halt_ep(ram, slot_id, dci, trb.addr, cc, failed);
+        self.halt_ep(
+            ram,
+            xlat,
+            EventTrb::Transfer {
+                trb_addr,
+                cc,
+                residual: failed,
+                slot_id,
+                dci,
+            },
+        );
         false
     }
 
@@ -1269,30 +1541,32 @@ impl XhciController {
     fn complete_trb(
         &mut self,
         ram: &mut Ram,
-        slot_id: u8,
-        dci: u8,
-        trb: &TransferTrb,
+        xlat: &impl DmaTranslator,
+        (slot_id, dci): (u8, Dci),
+        (trb_addr, ctrl): (u64, Reg<u32, TrbControl::Register>),
         residual: u32,
     ) {
-        let [chain, ioc, isp] = [4, 5, 2].map(|bit| trb.flags & (1 << bit) != 0);
         let short = residual > 0;
         endpoint(&mut self.slots, slot_id, dci).unwrap().dequeue += 16;
-        if short && chain {
-            self.skip_chained_td(ram, slot_id, dci);
+        if short && ctrl.is_set(TrbControl::CH) {
+            self.skip_chained_td(ram, xlat, slot_id, dci);
         }
-        if ioc || (short && isp) {
+        if ctrl.is_set(TrbControl::IOC) || (short && ctrl.is_set(TrbControl::ISP)) {
             let cc = if short && !self.config.short_tx_reports_success {
-                CC_SHORT_PACKET
+                CompletionCode::ShortPacket
             } else {
-                CC_SUCCESS
+                CompletionCode::Success
             };
             self.post_event(
                 ram,
-                trb.addr,
-                (cc << TRB_CC_SHIFT) | residual,
-                TRB_TRANSFER_EVENT,
-                slot_id,
-                dci,
+                xlat,
+                EventTrb::Transfer {
+                    trb_addr,
+                    cc,
+                    residual,
+                    slot_id,
+                    dci,
+                },
             );
         }
     }
@@ -1300,7 +1574,13 @@ impl XhciController {
     /// xHCI §4.10.1.1: after a short packet on a chained TRB (CH=1), advance dequeue
     /// past all remaining TRBs of the same TD (including Link TRBs) to the next TD.
     /// Returns `true` once the end of the TD is reached, or `false` if skipping must continue next tick.
-    fn skip_chained_td(&mut self, ram: &mut Ram, slot_id: u8, dci: u8) -> bool {
+    fn skip_chained_td(
+        &mut self,
+        ram: &mut Ram,
+        xlat: &impl DmaTranslator,
+        slot_id: u8,
+        dci: Dci,
+    ) -> bool {
         if let Some(ep) = endpoint(&mut self.slots, slot_id, dci) {
             ep.state = EpState::SkippingTd;
         }
@@ -1313,27 +1593,25 @@ impl XhciController {
             else {
                 return true;
             };
-            let (Some(dw0), Some(dw1), Some(dw3)) = (
-                self.dma.read_u32(ram, "xhci_skip_dw0", trb_addr, 16),
-                self.dma.read_u32(ram, "xhci_skip_dw1", trb_addr + 4, 4),
-                self.dma.read_u32(ram, "xhci_skip_dw3", trb_addr + 12, 4),
-            ) else {
+            let Some(trb) =
+                read_wire::<Trb>(&mut self.dma.view(ram, xlat), "xhci_skip", trb_addr, 16)
+            else {
                 return false;
             };
-            if (dw3 & 1 != 0) != cycle {
+            if trb.cycle() != cycle {
                 return false;
             }
-            let trb_type = (dw3 >> 10) & 0x3f;
             let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
-            if trb_type == TRB_LINK {
-                ep.dequeue = ((u64::from(dw1) << 32) | u64::from(dw0)) & !0xf;
-                if dw3 & (1 << 1) != 0 {
+            if trb.kind() == TRB_LINK {
+                let (target, toggle) = trb.link_target();
+                ep.dequeue = target;
+                if toggle {
                     ep.cycle = !ep.cycle;
                 }
                 continue;
             }
             ep.dequeue += 16;
-            if dw3 & (1 << 4) == 0 {
+            if !trb.control().is_set(TrbControl::CH) {
                 ep.state = EpState::Running;
                 return true;
             }
@@ -1518,13 +1796,14 @@ impl Device for XhciController {
                         .push(Violation::XhciDoorbellWhileHalted { slot_id, target });
                 } else if slot_id == 0 {
                     self.pending_cmd_doorbell = true;
-                } else if let Some(ep) = self
-                    .slots
-                    .get_mut(&slot_id)
-                    .and_then(|s| s.endpoints.get_mut(&target))
-                    && ep.state == EpState::Stopped
+                } else if let Some(dci) = Dci::new(target)
+                    && let Some(ep) = endpoint(&mut self.slots, slot_id, dci)
                 {
-                    ep.state = EpState::Running;
+                    match ep.state {
+                        EpState::Idle => ep.state = EpState::Running,
+                        EpState::Stopped => ep.state = EpState::Restarting,
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -1535,10 +1814,11 @@ impl Device for XhciController {
         self.hcrst();
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MassStorage;
+    use crate::bus::{PortPath, UsbSpeed};
 
     #[test]
     fn intx_line_tracks_inte_iman_cmd_disable_and_reset() {
@@ -1574,5 +1854,203 @@ mod tests {
         assert!(irq.level());
         xhci.write(0x20, Width::B4, 1 << 1);
         assert!(!irq.level());
+    }
+
+    #[test]
+    fn emits_port_status_change_on_connect_and_reset_and_arms_msi() {
+        let clock = Clock::new();
+        let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock);
+        xhci.pci.configure_msi(0x50);
+        xhci.pci.write(0x52, Width::B2, 0x0081); // 64-bit MSI enable
+        xhci.pci.write(0x54, Width::B4, 0xfee0_0000);
+        xhci.pci.write(0x5c, Width::B2, 0x0041);
+        xhci.bus
+            .borrow_mut()
+            .attach(
+                &PortPath(vec![1]),
+                Box::new(MassStorage::new(UsbSpeed::High, vec![0; 4096])),
+            )
+            .unwrap();
+
+        let mut ram = Ram::new(0x10_0000);
+        // ERST at 0x1000 pointing to event ring at 0x2000 (16 entries).
+        ram.write(0x1000, Width::B8, 0x2000);
+        ram.write(0x1008, Width::B4, 16);
+        xhci.write(RTS_OFFSET + 0x28, Width::B4, 1); // ERSTSZ
+        xhci.write(RTS_OFFSET + 0x30, Width::B4, 0x1000); // ERSTBA
+        xhci.write(RTS_OFFSET + 0x20, Width::B4, 2); // IMAN.IE
+        xhci.write(0x20, Width::B4, 0x5); // USBCMD.RS | INTE
+
+        xhci.process(&mut ram);
+        // First event must be Port Status Change (type 34) for port 1.
+        let dw0 = ram.read(0x2000, Width::B4) as u32;
+        let dw3 = ram.read(0x200c, Width::B4) as u32;
+        assert_eq!(dw0 >> 24, 1);
+        assert_eq!((dw3 >> 10) & 0x3f, wire::TRB_PORT_STATUS_CHANGE);
+        assert!(xhci.msi_pending());
+
+        // msi_delivered() clears IMAN.IP (ip_autoclear) and therefore msi_pending().
+        xhci.msi_delivered();
+        assert!(!xhci.msi_pending());
+        assert_eq!(xhci.read(RTS_OFFSET + 0x20, Width::B4) & 1, 0);
+
+        // Writing PR while CSC is still set must NOT emit a duplicate PSC event.
+        xhci.write(PORT_BASE, Width::B4, 1 << 4);
+        xhci.process(&mut ram);
+        assert_eq!(ram.read(0x201c, Width::B4), 0);
+
+        // Clearing both CSC and PRC (the earlier PR latched PRC) allows a new edge on the next PR.
+        xhci.write(PORT_BASE, Width::B4, (1 << 17) | (1 << 21));
+        xhci.write(PORT_BASE, Width::B4, 1 << 4);
+        xhci.process(&mut ram);
+        let dw0_2 = ram.read(0x2010, Width::B4) as u32;
+        let dw3_2 = ram.read(0x201c, Width::B4) as u32;
+        assert_eq!(dw0_2 >> 24, 1);
+        assert_eq!((dw3_2 >> 10) & 0x3f, wire::TRB_PORT_STATUS_CHANGE);
+        assert!(xhci.msi_pending());
+    }
+
+    #[test]
+    fn enabling_msi_after_event_reports_pending_and_stop_set_deq_sync_out_ctx() {
+        let clock = Clock::new();
+        let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock);
+        xhci.pci.configure_msi(0x50);
+        xhci.bus
+            .borrow_mut()
+            .attach(
+                &PortPath(vec![1]),
+                Box::new(MassStorage::new(UsbSpeed::High, vec![0; 4096])),
+            )
+            .unwrap();
+
+        let mut ram = Ram::new(0x10_0000);
+        // ERST at 0x1000 -> event ring at 0x2000; DCBAA at 0x3000 -> slot 1 out ctx at 0x4000.
+        ram.write(0x1000, Width::B8, 0x2000);
+        ram.write(0x1008, Width::B4, 16);
+        ram.write(0x3008, Width::B8, 0x4000);
+        xhci.write(0x50, Width::B4, 0x3000); // DCBAAP
+        xhci.write(0x58, Width::B4, 4); // CONFIG.MaxSlotsEn
+        xhci.write(RTS_OFFSET + 0x28, Width::B4, 1); // ERSTSZ
+        xhci.write(RTS_OFFSET + 0x30, Width::B4, 0x1000); // ERSTBA
+        xhci.write(RTS_OFFSET + 0x20, Width::B4, 2); // IMAN.IE
+        xhci.write(0x20, Width::B4, 0x5); // USBCMD.RS | INTE
+
+        // Post PSC before MSI is enabled; enabling MSI afterwards must immediately pend.
+        xhci.process(&mut ram);
+        assert!(xhci.interrupt_pending());
+        assert!(!xhci.msi_pending());
+        xhci.pci.write(0x52, Width::B2, 0x0081);
+        xhci.pci.write(0x54, Width::B4, 0xfee0_0000);
+        xhci.pci.write(0x5c, Width::B2, 0x0041);
+        assert!(xhci.msi_pending());
+        xhci.msi_delivered();
+
+        // Populate slot 1 with a running EP0 and verify Stop EP + Set TR Dequeue sync Output Context.
+        let mut slot = SlotState {
+            root_port: 1,
+            route_string: 0,
+            usb_addr: 1,
+            is_hub: false,
+            hub_configured: false,
+            endpoints: BTreeMap::new(),
+        };
+        slot.endpoints.insert(
+            Dci::EP0,
+            EndpointRing {
+                dequeue: 0x5000,
+                cycle: true,
+                state: EpState::Running,
+                pipe: ControlPipe::default(),
+            },
+        );
+        xhci.slots.insert(1, slot);
+        ram.write(
+            0x4040,
+            Width::B4,
+            u64::from(EpCtx0::EP_STATE::Value::Running as u32),
+        );
+        ram.write(0x4048, Width::B8, 0x5001);
+
+        // Command ring at 0x6000: Stop EP (slot 1, EP 1), Set TR Deq (0x7001).
+        xhci.write(0x38, Width::B4, 0x6001);
+        ram.write(
+            0x600c,
+            Width::B4,
+            u64::from((TRB_STOP_EP << 10) | (1 << 16) | (1 << 24) | 1),
+        );
+        ram.write(0x6010, Width::B8, 0x7001);
+        ram.write(
+            0x601c,
+            Width::B4,
+            u64::from((TRB_SET_TR_DEQ << 10) | (1 << 16) | (1 << 24) | 1),
+        );
+        xhci.write(DB_OFFSET, Width::B4, 0);
+        xhci.process(&mut ram);
+
+        assert_eq!(
+            ram.read(0x4040, Width::B4) & 7,
+            u64::from(EpCtx0::EP_STATE::Value::Stopped as u32)
+        );
+        assert_eq!(ram.read(0x4048, Width::B8), 0x7001);
+
+        // Ringing doorbell on Stopped EP0 updates guest state back to Running,
+        // and draining an empty ring keeps guest state Running (Idle internally).
+        xhci.write(DB_OFFSET + 4, Width::B4, 1);
+        xhci.process(&mut ram);
+        assert_eq!(
+            ram.read(0x4040, Width::B4) & 7,
+            u64::from(EpCtx0::EP_STATE::Value::Running as u32)
+        );
+    }
+
+    #[test]
+    fn full_event_ring_retries_psc_and_process_dma_translates_iovas() {
+        struct OffsetXlat(u64);
+        impl DmaTranslator for OffsetXlat {
+            fn translate(&self, _ram: &mut Ram, iova: u64, _write: bool) -> Option<u64> {
+                iova.checked_sub(self.0)
+            }
+        }
+
+        let clock = Clock::new();
+        let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock);
+        xhci.bus
+            .borrow_mut()
+            .attach(
+                &PortPath(vec![1]),
+                Box::new(MassStorage::new(UsbSpeed::High, vec![0; 4096])),
+            )
+            .unwrap();
+        let mut ram = Ram::new(0x10_0000);
+        let base = 0xf000_0000u64;
+        let xlat = OffsetXlat(base);
+        ram.write(0x1000, Width::B8, base + 0x2000);
+        ram.write(0x1008, Width::B4, 2); // holds at most 1 unread event
+        xhci.write(RTS_OFFSET + 0x28, Width::B4, 1);
+        xhci.write(RTS_OFFSET + 0x30, Width::B8, base + 0x1000);
+        xhci.write(RTS_OFFSET + 0x38, Width::B8, base + 0x2000);
+        // Load ERST with RS=0 first, then pre-fill the 1-slot event ring.
+        xhci.process_dma(&mut ram, &xlat);
+        xhci.write(0x20, Width::B4, 0x1);
+        assert!(xhci.post_event(
+            &mut ram,
+            &xlat,
+            EventTrb::CommandCompletion {
+                trb_addr: base + 0x3000,
+                cc: CompletionCode::Success,
+                slot_id: 0,
+            },
+        ));
+        // Event ring is full on this tick, so the translated PSC event must not be lost.
+        xhci.process_dma(&mut ram, &xlat);
+        assert_eq!(ram.read(0x201c, Width::B4), 0);
+
+        // Advance ERDP past the NOOP event -> the deferred PSC event now lands via IOVA translation.
+        xhci.write(RTS_OFFSET + 0x38, Width::B8, base + 0x2010);
+        xhci.process_dma(&mut ram, &xlat);
+        let dw0 = ram.read(0x2010, Width::B4) as u32;
+        let dw3 = ram.read(0x201c, Width::B4) as u32;
+        assert_eq!(dw0 >> 24, 1);
+        assert_eq!((dw3 >> 10) & 0x3f, wire::TRB_PORT_STATUS_CHANGE);
     }
 }
