@@ -26,6 +26,7 @@ femu-smbus.workspace = true
 femu-spi.workspace = true
 femu-usb.workspace = true
 femu-x86.workspace = true
+zerocopy.workspace = true
 
 [lints]
 workspace = true
