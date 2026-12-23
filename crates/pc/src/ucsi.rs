@@ -3,7 +3,11 @@
 //! Models the Framework Lotus EC's UCSI 2.0 mailbox (`FWMM` / `USEC` offsets in
 //! the extended eSPI shared memory `0xF00..0xFFF`) and four Type-C PD ports.
 
-use femu_bus::{Device, Latch, Width};
+use femu_bus::{Device, Latch, Reg, Width};
+use tock_registers::fields::FieldValue;
+use tock_registers::register_bitfields;
+use zerocopy::little_endian::{U16, U32};
+use zerocopy::{Immutable, IntoBytes};
 
 /// UCSI 2.0 BCD version (`0x0200`).
 pub const UCSI_VERSION: u16 = 0x0200;
@@ -23,68 +27,235 @@ pub const SYSTEM_FLAG_UCSI_EVENT: u8 = 1 << 2;
 /// Number of Type-C connectors on the Framework 16 mainboard (`CR01..CR04`).
 pub const PORT_COUNT: usize = 4;
 
-// UCSI command codes (CONTROL[7:0]).
-const CMD_PPM_RESET: u8 = 0x01;
-const CMD_CANCEL: u8 = 0x02;
-const CMD_CONNECTOR_RESET: u8 = 0x03;
-const CMD_ACK_CC_CI: u8 = 0x04;
-const CMD_SET_NOTIFICATION_ENABLE: u8 = 0x05;
-const CMD_GET_CAPABILITY: u8 = 0x06;
-const CMD_GET_CONNECTOR_CAPABILITY: u8 = 0x07;
-const CMD_SET_UOR: u8 = 0x09;
-const CMD_SET_PDR: u8 = 0x0b;
-const CMD_GET_ALTERNATE_MODES: u8 = 0x0c;
-const CMD_GET_CURRENT_CAM: u8 = 0x0e;
-const CMD_GET_PDOS: u8 = 0x10;
-const CMD_GET_CABLE_PROPERTY: u8 = 0x11;
-const CMD_GET_CONNECTOR_STATUS: u8 = 0x12;
-const CMD_GET_ERROR_STATUS: u8 = 0x13;
+const MESSAGE_IN_LEN: usize = 34;
+/// USB PD 3.1 in BCD.
+const PD_VERSION: u16 = 0x0310;
 
-// CCI flags.
-const CCI_NOT_SUPPORTED: u32 = 1 << 25;
-const CCI_CANCEL_COMPLETE: u32 = 1 << 26;
-const CCI_RESET_COMPLETE: u32 = 1 << 27;
-const CCI_ACK_COMPLETE: u32 = 1 << 29;
-const CCI_ERROR: u32 = 1 << 30;
-const CCI_COMMAND_COMPLETE: u32 = 1 << 31;
+register_bitfields![u64,
+    /// `CONTROL`. The meaning of the bits above the command depends on it.
+    Control [
+        COMMAND OFFSET(0) NUMBITS(8) [
+            PpmReset = 0x01,
+            Cancel = 0x02,
+            ConnectorReset = 0x03,
+            AckCcCi = 0x04,
+            SetNotificationEnable = 0x05,
+            GetCapability = 0x06,
+            GetConnectorCapability = 0x07,
+            SetUor = 0x09,
+            SetPdr = 0x0b,
+            GetAlternateModes = 0x0c,
+            GetCurrentCam = 0x0e,
+            GetPdos = 0x10,
+            GetCableProperty = 0x11,
+            GetConnectorStatus = 0x12,
+            GetErrorStatus = 0x13,
+        ],
+        CONNECTOR OFFSET(16) NUMBITS(7) [],
+    ],
+    AckCcCi [
+        CONNECTOR_CHANGE OFFSET(16) NUMBITS(1) [],
+        COMMAND_COMPLETE OFFSET(17) NUMBITS(1) [],
+    ],
+    SetNotificationEnable [
+        COMMAND_COMPLETE OFFSET(16) NUMBITS(1) [],
+        CONNECTOR_CHANGE OFFSET(30) NUMBITS(1) [],
+    ],
+    /// `SET_UOR` and `SET_PDR`.
+    SetRole [
+        ROLE OFFSET(23) NUMBITS(2) [
+            /// DFP or source.
+            Provider = 1,
+            /// UFP or sink.
+            Consumer = 2,
+        ],
+    ],
+    GetPdos [
+        PARTNER OFFSET(23) NUMBITS(1) [],
+        OFFSET OFFSET(24) NUMBITS(8) [],
+        /// Minus one.
+        COUNT OFFSET(32) NUMBITS(2) [],
+        SOURCE OFFSET(34) NUMBITS(1) [],
+    ],
+];
 
-// ACK_CC_CI control bits.
-const ACK_CONNECTOR_CHANGE: u64 = 1 << 16;
-const ACK_COMMAND_COMPLETE: u64 = 1 << 17;
+register_bitfields![u32,
+    Cci [
+        CONNECTOR OFFSET(1) NUMBITS(7) [],
+        DATA_LENGTH OFFSET(8) NUMBITS(8) [],
+        NOT_SUPPORTED OFFSET(25) NUMBITS(1) [],
+        CANCEL_COMPLETE OFFSET(26) NUMBITS(1) [],
+        RESET_COMPLETE OFFSET(27) NUMBITS(1) [],
+        ACK_COMPLETE OFFSET(29) NUMBITS(1) [],
+        ERROR OFFSET(30) NUMBITS(1) [],
+        COMMAND_COMPLETE OFFSET(31) NUMBITS(1) [],
+    ],
+    /// `bmAttributes` of `GET_CAPABILITY`.
+    Attributes [
+        USB_PD OFFSET(2) NUMBITS(1) [],
+        TYPEC_CURRENT OFFSET(6) NUMBITS(1) [],
+        POWER_AC_SUPPLY OFFSET(8) NUMBITS(1) [],
+        POWER_VBUS OFFSET(14) NUMBITS(1) [],
+    ],
+    ConnectorCapability [
+        DFP OFFSET(0) NUMBITS(1) [],
+        UFP OFFSET(1) NUMBITS(1) [],
+        DRP OFFSET(2) NUMBITS(1) [],
+        USB2 OFFSET(5) NUMBITS(1) [],
+        USB3 OFFSET(6) NUMBITS(1) [],
+        ALT_MODE OFFSET(7) NUMBITS(1) [],
+        PROVIDER OFFSET(8) NUMBITS(1) [],
+        CONSUMER OFFSET(9) NUMBITS(1) [],
+        SWAP_TO_DFP OFFSET(10) NUMBITS(1) [],
+        SWAP_TO_UFP OFFSET(11) NUMBITS(1) [],
+        SWAP_TO_SOURCE OFFSET(12) NUMBITS(1) [],
+        SWAP_TO_SINK OFFSET(13) NUMBITS(1) [],
+        USB4_GEN2 OFFSET(14) NUMBITS(1) [],
+        USB4_GEN3 OFFSET(17) NUMBITS(1) [],
+    ],
+    /// Bits 95:64 of `GET_CONNECTOR_STATUS`.
+    ConnectorPower [
+        BATTERY_CHARGING OFFSET(0) NUMBITS(2) [
+            Nominal = 1,
+        ],
+        PD_VERSION OFFSET(6) NUMBITS(16) [],
+        REVERSED OFFSET(22) NUMBITS(1) [],
+        SINK_PATH_ENABLED OFFSET(23) NUMBITS(1) [],
+    ],
+    /// USB PD fixed supply PDO.
+    FixedPdo [
+        /// In units of 10 mA.
+        CURRENT OFFSET(0) NUMBITS(10) [],
+        /// In units of 50 mV.
+        VOLTAGE OFFSET(10) NUMBITS(10) [],
+        DUAL_ROLE_DATA OFFSET(25) NUMBITS(1) [],
+        USB_COMMUNICATION OFFSET(26) NUMBITS(1) [],
+        DUAL_ROLE_POWER OFFSET(29) NUMBITS(1) [],
+    ],
+    /// USB PD fixed supply RDO.
+    FixedRdo [
+        MAX_CURRENT OFFSET(0) NUMBITS(10) [],
+        CURRENT OFFSET(10) NUMBITS(10) [],
+        OBJECT_POSITION OFFSET(28) NUMBITS(3) [],
+    ],
+];
 
-// SET_NOTIFICATION_ENABLE bits (in CONTROL[32:16]).
-const NTFY_CMD_COMPLETE: u64 = 1 << 16;
-const NTFY_CONNECTOR_CHANGE: u64 = 1 << 30;
+register_bitfields![u16,
+    /// `bmOptionalFeatures` of `GET_CAPABILITY`.
+    Features [
+        SET_UOM OFFSET(0) NUMBITS(1) [],
+        SET_PDM OFFSET(1) NUMBITS(1) [],
+        PDO_DETAILS OFFSET(4) NUMBITS(1) [],
+        CABLE_DETAILS OFFSET(5) NUMBITS(1) [],
+        EXT_SUPPLY_NOTIFICATIONS OFFSET(6) NUMBITS(1) [],
+        PD_RESET OFFSET(7) NUMBITS(1) [],
+        POWER_LEVEL_CHANGE OFFSET(11) NUMBITS(1) [],
+    ],
+    /// Changes that `GET_CONNECTOR_STATUS` reports.
+    Change [
+        EXT_SUPPLY OFFSET(1) NUMBITS(1) [],
+        POWER_OPMODE OFFSET(2) NUMBITS(1) [],
+        PDOS OFFSET(5) NUMBITS(1) [],
+        POWER_LEVEL OFFSET(6) NUMBITS(1) [],
+        PD_RESET_COMPLETE OFFSET(7) NUMBITS(1) [],
+        PARTNER OFFSET(11) NUMBITS(1) [],
+        POWER_DIRECTION OFFSET(12) NUMBITS(1) [],
+        SINK_PATH OFFSET(13) NUMBITS(1) [],
+        CONNECT OFFSET(14) NUMBITS(1) [],
+    ],
+    /// Bits 31:16 of `GET_CONNECTOR_STATUS`.
+    ConnectorState [
+        POWER_OPMODE OFFSET(0) NUMBITS(3) [
+            PowerDelivery = 3,
+            TypeC1500mA = 4,
+        ],
+        CONNECTED OFFSET(3) NUMBITS(1) [],
+        SOURCE OFFSET(4) NUMBITS(1) [],
+        PARTNER_USB OFFSET(5) NUMBITS(1) [],
+        PARTNER_ALT_MODE OFFSET(6) NUMBITS(1) [],
+        PARTNER_TYPE OFFSET(13) NUMBITS(3) [
+            Dfp = 1,
+            Ufp = 2,
+        ],
+    ],
+];
 
-// GET_ERROR_STATUS bits.
-const ERR_UNRECOGNIZED_CMD: u16 = 1 << 0;
-const ERR_INVALID_CON_NUM: u16 = 1 << 1;
-const ERR_INVALID_CMD_ARG: u16 = 1 << 2;
-const ERR_SWAP_REJECTED: u16 = 1 << 12;
+register_bitfields![u8,
+    CableFlags [
+        VBUS_IN_CABLE OFFSET(0) NUMBITS(1) [],
+        PLUG_TYPE OFFSET(3) NUMBITS(2) [
+            TypeC = 2,
+        ],
+        /// Major revision.
+        PD_REVISION OFFSET(6) NUMBITS(2) [],
+    ],
+];
 
-// GET_CONNECTOR_STATUS change bits.
-const CHG_EXT_SUPPLY: u16 = 1 << 1;
-const CHG_POWER_OPMODE: u16 = 1 << 2;
-const CHG_PDOS: u16 = 1 << 5;
-const CHG_POWER_LEVEL: u16 = 1 << 6;
-const CHG_PD_RESET_COMPLETE: u16 = 1 << 7;
-const CHG_PARTNER: u16 = 1 << 11;
-const CHG_POWER_DIR: u16 = 1 << 12;
-const CHG_SINK_PATH: u16 = 1 << 13;
-const CHG_CONNECT: u16 = 1 << 14;
+/// Reply to `GET_CAPABILITY`. The versions are BCD.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Capability {
+    attributes: U32,
+    connectors: u8,
+    features: U16,
+    _features_high: u8,
+    alternate_modes: u8,
+    _reserved: u8,
+    battery_charging_version: U16,
+    pd_version: U16,
+    typec_version: U16,
+}
 
-// Power operation modes.
-const OPMODE_PD: u64 = 3;
-const OPMODE_TYPEC_1_5: u64 = 4;
+/// Reply to `GET_CONNECTOR_STATUS`.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct ConnectorStatus {
+    changes: U16,
+    state: U16,
+    request: U32,
+    power: U32,
+    _reserved: [u8; 7],
+}
 
-// Partner types.
-const PARTNER_DFP: u64 = 1;
-const PARTNER_UFP: u64 = 2;
+/// Reply to `GET_CABLE_PROPERTY`.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct CableProperty {
+    speed: U16,
+    /// In units of 50 mA.
+    current: u8,
+    flags: u8,
+    latency: u8,
+}
 
-// USB PD Fixed Supply PDO flags.
-const PDO_FIXED_DRP: u32 = 1 << 29;
-const PDO_FIXED_USB_COMM: u32 = 1 << 26;
-const PDO_FIXED_DRD: u32 = 1 << 25;
+/// Reply to `GET_ERROR_STATUS`.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct ErrorStatus {
+    error: U16,
+    _vendor: [u8; 14],
+}
+
+/// The bit that `GET_ERROR_STATUS` reports for a failed command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+enum Error {
+    UnrecognizedCommand = 1 << 0,
+    InvalidConnector = 1 << 1,
+    InvalidArgument = 1 << 2,
+    SwapRejected = 1 << 12,
+}
+
+/// How a command ends.
+enum Outcome {
+    /// `PPM_RESET`. It also disables the notifications, so the host polls.
+    Reset,
+    /// With this many bytes in `MESSAGE_IN`.
+    Completed(usize),
+    Cancelled,
+    /// `ACK_CC_CI`. Whether it acknowledged anything.
+    Acknowledged(bool),
+}
 
 /// Plug orientation on a Type-C receptacle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,89 +310,96 @@ impl UsbCEvent {
     }
 }
 
-/// Construct a 32-bit USB PD Fixed Supply PDO.
-pub const fn fixed_pdo(voltage_mv: u16, current_ma: u16, flags: u32) -> u32 {
-    let v = ((voltage_mv as u32) / 50) & 0x3ff;
-    let i = ((current_ma as u32) / 10) & 0x3ff;
-    flags | (v << 10) | i
+fn fixed_pdo(voltage_mv: u16, current_ma: u16) -> Reg<u32, FixedPdo::Register> {
+    let mut pdo = Reg::default();
+    pdo.write(
+        FixedPdo::VOLTAGE.val(u32::from(voltage_mv) / 50)
+            + FixedPdo::CURRENT.val(u32::from(current_ma) / 10),
+    );
+    pdo
 }
 
-/// Construct a 32-bit USB PD Fixed Supply RDO for 1-indexed `obj_pos`.
-pub const fn fixed_rdo(obj_pos: u8, op_ma: u16, max_ma: u16) -> u32 {
-    let op = ((op_ma as u32) / 10) & 0x3ff;
-    let max = ((max_ma as u32) / 10) & 0x3ff;
-    ((obj_pos as u32 & 0x7) << 28) | (op << 10) | max
+/// What the connectors of the board offer at 5 V, in either direction.
+fn local_5v_pdo() -> Reg<u32, FixedPdo::Register> {
+    let mut pdo = fixed_pdo(5000, 3000);
+    pdo.modify(
+        FixedPdo::DUAL_ROLE_POWER::SET
+            + FixedPdo::USB_COMMUNICATION::SET
+            + FixedPdo::DUAL_ROLE_DATA::SET,
+    );
+    pdo
 }
 
 /// Build the standard USB-PD Fixed Supply PDO ladder up to `(voltage_mv, current_ma)`.
-fn charger_pdos(voltage_mv: u16, current_ma: u16) -> Vec<u32> {
-    let mut pdos = Vec::with_capacity(5);
-    for step_mv in [5000u16, 9000, 15000, 20000, 28000] {
-        if step_mv < voltage_mv {
-            pdos.push(fixed_pdo(step_mv, current_ma.min(3000), 0));
-        }
-    }
-    pdos.push(fixed_pdo(voltage_mv, current_ma, 0));
-    pdos
+fn charger_pdos(voltage_mv: u16, current_ma: u16) -> Vec<Reg<u32, FixedPdo::Register>> {
+    [5000, 9000, 15000, 20000, 28000]
+        .into_iter()
+        .filter(|&step_mv| step_mv < voltage_mv)
+        .map(|step_mv| fixed_pdo(step_mv, current_ma.min(3000)))
+        .chain([fixed_pdo(voltage_mv, current_ma)])
+        .collect()
 }
 
-fn write_bits(buf: &mut [u8], bit_offset: usize, width: usize, value: u64) {
-    for i in 0..width {
-        if (value >> i) & 1 != 0 {
-            let pos = bit_offset + i;
-            buf[pos / 8] |= 1 << (pos % 8);
+/// A partner and the roles that the connector has towards it.
+#[derive(Clone, Copy, Debug)]
+struct Connection {
+    partner: UsbCPartner,
+    power_role: PowerRole,
+    data_role: DataRole,
+}
+
+impl Connection {
+    fn new(partner: UsbCPartner) -> Self {
+        let (power_role, data_role) = match partner {
+            UsbCPartner::Charger { .. } => (PowerRole::Sink, DataRole::Device),
+            UsbCPartner::Device { .. } => (PowerRole::Source, DataRole::Host),
+        };
+        Self {
+            partner,
+            power_role,
+            data_role,
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 struct PortState {
-    partner: Option<UsbCPartner>,
-    power_role: Option<PowerRole>,
-    data_role: Option<DataRole>,
-    pending_changes: u16,
+    connection: Option<Connection>,
+    pending_changes: Reg<u16, Change::Register>,
 }
 
 impl PortState {
     fn set_partner(&mut self, partner: Option<UsbCPartner>, record_change: bool) -> bool {
-        if self.partner == partner {
+        let previous = self.connection.map(|connection| connection.partner);
+        if previous == partner {
             return false;
         }
-        let was_connected = self.partner.is_some();
-        self.partner = partner;
-        match partner {
-            None => {
-                self.power_role = None;
-                self.data_role = None;
-            }
-            Some(UsbCPartner::Charger { .. }) => {
-                self.power_role = Some(PowerRole::Sink);
-                self.data_role = Some(DataRole::Device);
-            }
-            Some(UsbCPartner::Device { .. }) => {
-                self.power_role = Some(PowerRole::Source);
-                self.data_role = Some(DataRole::Host);
-            }
-        }
+        self.connection = partner.map(Connection::new);
         if record_change {
-            let mut chg = CHG_POWER_OPMODE | CHG_POWER_LEVEL | CHG_PARTNER | CHG_POWER_DIR;
-            if was_connected != partner.is_some() {
-                chg |= CHG_CONNECT;
+            self.pending_changes.modify(
+                Change::POWER_OPMODE::SET
+                    + Change::POWER_LEVEL::SET
+                    + Change::PARTNER::SET
+                    + Change::POWER_DIRECTION::SET,
+            );
+            if previous.is_some() != partner.is_some() {
+                self.pending_changes.modify(Change::CONNECT::SET);
             }
-            if matches!(partner, Some(UsbCPartner::Charger { .. })) || was_connected {
-                chg |= CHG_PDOS | CHG_SINK_PATH | CHG_EXT_SUPPLY;
+            if self.is_charger() || previous.is_some() {
+                self.pending_changes
+                    .modify(Change::PDOS::SET + Change::SINK_PATH::SET + Change::EXT_SUPPLY::SET);
             }
-            self.pending_changes |= chg;
         }
         true
     }
 
     fn is_charger(&self) -> bool {
-        matches!(self.partner, Some(UsbCPartner::Charger { .. }))
+        self.connection
+            .is_some_and(|connection| matches!(connection.partner, UsbCPartner::Charger { .. }))
     }
 
-    fn partner_src_pdos(&self) -> Vec<u32> {
-        match self.partner {
+    fn partner_src_pdos(&self) -> Vec<Reg<u32, FixedPdo::Register>> {
+        match self.connection.map(|connection| connection.partner) {
             Some(UsbCPartner::Charger {
                 voltage_mv,
                 current_ma,
@@ -231,74 +409,72 @@ impl PortState {
         }
     }
 
-    fn encode_status(&self) -> [u8; 19] {
-        let mut buf = [0u8; 19];
-        write_bits(&mut buf, 0, 16, u64::from(self.pending_changes));
-        let Some(partner) = self.partner else {
-            return buf;
+    fn status(&self) -> ConnectorStatus {
+        let mut status = ConnectorStatus {
+            changes: self.pending_changes.get().into(),
+            state: U16::ZERO,
+            request: U32::ZERO,
+            power: U32::ZERO,
+            _reserved: [0; 7],
         };
-        write_bits(&mut buf, 19, 1, 1); // CONNECTED
-        let pwr_dir = match self.power_role.unwrap_or(PowerRole::Source) {
-            PowerRole::Sink => 0,
-            PowerRole::Source => 1,
+        let Some(connection) = self.connection else {
+            return status;
         };
-        write_bits(&mut buf, 20, 1, pwr_dir);
-        let partner_type = match self.data_role.unwrap_or(DataRole::Host) {
-            DataRole::Host => PARTNER_UFP,
-            DataRole::Device => PARTNER_DFP,
+        let sink = connection.power_role == PowerRole::Sink;
+        let partner_type = match connection.data_role {
+            DataRole::Host => ConnectorState::PARTNER_TYPE::Ufp,
+            DataRole::Device => ConnectorState::PARTNER_TYPE::Dfp,
         };
-        write_bits(&mut buf, 29, 3, partner_type);
-
-        match partner {
+        let state = ConnectorState::CONNECTED::SET
+            + ConnectorState::SOURCE.val((!sink).into())
+            + partner_type;
+        let reversed = |orientation| {
+            ConnectorPower::REVERSED.val((orientation == Orientation::Reverse).into())
+        };
+        match connection.partner {
             UsbCPartner::Charger {
                 voltage_mv,
                 current_ma,
                 orientation,
             } => {
-                let pdos = charger_pdos(voltage_mv, current_ma);
-                let rdo = fixed_rdo(pdos.len() as u8, current_ma, current_ma);
-                write_bits(&mut buf, 16, 3, OPMODE_PD);
-                write_bits(&mut buf, 32, 32, u64::from(rdo));
-                write_bits(&mut buf, 64, 2, 1); // BC nominal charging
-                write_bits(&mut buf, 70, 16, 0x0310); // PD 3.1
-                write_bits(
-                    &mut buf,
-                    86,
-                    1,
-                    u64::from(orientation == Orientation::Reverse),
-                );
-                write_bits(&mut buf, 87, 1, u64::from(pwr_dir == 0)); // SINK_PATH_ENABLED
+                let current = u32::from(current_ma) / 10;
+                let position = charger_pdos(voltage_mv, current_ma).len() as u32;
+                let request = FixedRdo::OBJECT_POSITION.val(position)
+                    + FixedRdo::CURRENT.val(current)
+                    + FixedRdo::MAX_CURRENT.val(current);
+                let power = ConnectorPower::BATTERY_CHARGING::Nominal
+                    + ConnectorPower::PD_VERSION.val(PD_VERSION.into())
+                    + reversed(orientation)
+                    + ConnectorPower::SINK_PATH_ENABLED.val(sink.into());
+                let state = state + ConnectorState::POWER_OPMODE::PowerDelivery;
+                status.state = state.value.into();
+                status.request = request.value.into();
+                status.power = power.value.into();
             }
             UsbCPartner::Device {
                 alt_mode,
                 orientation,
             } => {
-                write_bits(&mut buf, 16, 3, OPMODE_TYPEC_1_5);
-                write_bits(&mut buf, 21, 1, 1); // PARTNER_FLAG_USB
-                if alt_mode {
-                    write_bits(&mut buf, 22, 1, 1); // PARTNER_FLAG_ALT_MODE
-                }
-                write_bits(
-                    &mut buf,
-                    86,
-                    1,
-                    u64::from(orientation == Orientation::Reverse),
-                );
-                write_bits(&mut buf, 87, 1, 0);
+                let state = state
+                    + ConnectorState::POWER_OPMODE::TypeC1500mA
+                    + ConnectorState::PARTNER_USB::SET
+                    + ConnectorState::PARTNER_ALT_MODE.val(alt_mode.into());
+                status.state = state.value.into();
+                status.power = reversed(orientation).value.into();
             }
         }
-        buf
+        status
     }
 }
 
 /// UCSI 2.0 Platform Policy Manager (PPM) embedded in the Lotus EC.
 pub struct UcsiPpm {
     ports: [PortState; PORT_COUNT],
-    notifications: u64,
+    notifications: Reg<u64, SetNotificationEnable::Register>,
     active_change_port: Option<u8>,
-    cci: u32,
-    msg_in: [u8; 34],
-    last_error: u16,
+    cci: Reg<u32, Cci::Register>,
+    msg_in: [u8; MESSAGE_IN_LEN],
+    last_error: Option<Error>,
     /// Number of UCSI commands processed from the OPM.
     pub commands: u64,
 }
@@ -313,11 +489,11 @@ impl UcsiPpm {
     pub fn new() -> Self {
         Self {
             ports: std::array::from_fn(|_| PortState::default()),
-            notifications: 0,
+            notifications: Reg::default(),
             active_change_port: None,
-            cci: 0,
-            msg_in: [0u8; 34],
-            last_error: 0,
+            cci: Reg::default(),
+            msg_in: [0; MESSAGE_IN_LEN],
+            last_error: None,
             commands: 0,
         }
     }
@@ -325,7 +501,7 @@ impl UcsiPpm {
     /// Publish static version and current CCI/MESSAGE_IN into the EC's extended memmap.
     pub fn publish(&self, ext: &mut Latch<256>) {
         ext.write(EXT_UCSI_VERSION, Width::B2, u64::from(UCSI_VERSION));
-        ext.write(EXT_UCSI_CCI, Width::B4, u64::from(self.cci));
+        ext.write(EXT_UCSI_CCI, Width::B4, u64::from(self.cci.get()));
         for (i, &byte) in self.msg_in.iter().enumerate() {
             ext.write(EXT_UCSI_MSG_IN_V2 + i as u64, Width::B1, u64::from(byte));
             if i < 16 {
@@ -346,269 +522,253 @@ impl UcsiPpm {
         if !self.ports[idx].set_partner(event.partner, notify) {
             return false;
         }
-        if !notify || (self.notifications & NTFY_CONNECTOR_CHANGE) == 0 {
+        if !notify || !self.notifies_connector_change() {
             return false;
         }
         if self.active_change_port.is_none() {
             self.active_change_port = Some(event.port);
-            // Preserve any unconsumed completion/ack indicator (e.g. CCI_ACK_COMPLETE)
+            // Preserve any unconsumed completion/ack indicator (e.g. ACK_COMPLETE)
             // if a connector change arrives before the host reads the previous CCI.
-            self.cci = (self.cci & !0xfe) | (u32::from(event.port) << 1);
+            self.cci.modify(Cci::CONNECTOR.val(event.port.into()));
             self.publish(ext);
             return true;
         }
         false
     }
 
-    fn next_pending_port(&self) -> Option<u8> {
-        self.ports
-            .iter()
-            .enumerate()
-            .find_map(|(i, p)| (p.pending_changes != 0).then_some((i + 1) as u8))
+    fn notifies_connector_change(&self) -> bool {
+        self.notifications
+            .is_set(SetNotificationEnable::CONNECTOR_CHANGE)
     }
 
-    fn connector_cci(&self) -> u32 {
-        self.active_change_port
-            .map_or(0, |port| u32::from(port) << 1)
+    /// Moves on to the next connector with a change if none is being reported.
+    fn report_next_change(&mut self) {
+        if self.active_change_port.is_none() && self.notifies_connector_change() {
+            self.active_change_port = (1..)
+                .zip(&self.ports)
+                .find_map(|(number, port)| (port.pending_changes.get() != 0).then_some(number));
+        }
     }
 
-    fn fail(&mut self, err: u16) -> u32 {
-        self.last_error = err;
-        self.connector_cci() | CCI_ERROR | CCI_COMMAND_COMPLETE
+    /// The number and state of the connector that `control` names.
+    fn connector(
+        &mut self,
+        control: Reg<u64, Control::Register>,
+    ) -> Result<(u8, &mut PortState), Error> {
+        let number = control.read(Control::CONNECTOR) as u8;
+        let port = usize::from(number)
+            .checked_sub(1)
+            .and_then(|index| self.ports.get_mut(index))
+            .ok_or(Error::InvalidConnector)?;
+        Ok((number, port))
     }
 
+    /// `SET_UOR` and `SET_PDR`. `swap` changes the role and returns what
+    /// changed, or `None` if the connector has the role already.
+    fn swap_role(
+        &mut self,
+        control: Reg<u64, Control::Register>,
+        swap: impl FnOnce(
+            &mut Connection,
+            SetRole::ROLE::Value,
+        ) -> Option<FieldValue<u16, Change::Register>>,
+    ) -> Result<Outcome, Error> {
+        let (number, port) = self.connector(control)?;
+        let role = Reg::<u64, SetRole::Register>::new(control.get())
+            .read_as_enum(SetRole::ROLE)
+            .ok_or(Error::InvalidArgument)?;
+        let connection = port.connection.as_mut().ok_or(Error::SwapRejected)?;
+        if let Some(change) = swap(connection, role) {
+            port.pending_changes.modify(change);
+            self.active_change_port.get_or_insert(number);
+        }
+        Ok(Outcome::Completed(0))
+    }
+
+    fn reply(&mut self, message: &(impl IntoBytes + Immutable + ?Sized)) -> Outcome {
+        let bytes = message.as_bytes();
+        self.msg_in[..bytes.len()].copy_from_slice(bytes);
+        Outcome::Completed(bytes.len())
+    }
+
+    fn run_command(
+        &mut self,
+        command: Control::COMMAND::Value,
+        control: Reg<u64, Control::Register>,
+    ) -> Result<Outcome, Error> {
+        use Control::COMMAND::Value as Command;
+        Ok(match command {
+            Command::PpmReset => {
+                self.notifications.set(0);
+                self.active_change_port = None;
+                self.last_error = None;
+                for port in &mut self.ports {
+                    port.pending_changes.set(0);
+                }
+                Outcome::Reset
+            }
+            Command::Cancel => Outcome::Cancelled,
+            Command::AckCcCi => {
+                let ack = Reg::<u64, AckCcCi::Register>::new(control.get());
+                let change = ack.is_set(AckCcCi::CONNECTOR_CHANGE);
+                if change && let Some(port) = self.active_change_port.take() {
+                    self.ports[usize::from(port - 1)].pending_changes.set(0);
+                }
+                self.report_next_change();
+                Outcome::Acknowledged(change || ack.is_set(AckCcCi::COMMAND_COMPLETE))
+            }
+            Command::SetNotificationEnable => {
+                self.notifications.set(control.get());
+                self.report_next_change();
+                Outcome::Completed(0)
+            }
+            Command::GetCapability => {
+                let attributes = Attributes::USB_PD::SET
+                    + Attributes::TYPEC_CURRENT::SET
+                    + Attributes::POWER_AC_SUPPLY::SET
+                    + Attributes::POWER_VBUS::SET;
+                let features = Features::SET_UOM::SET
+                    + Features::SET_PDM::SET
+                    + Features::PDO_DETAILS::SET
+                    + Features::CABLE_DETAILS::SET
+                    + Features::EXT_SUPPLY_NOTIFICATIONS::SET
+                    + Features::PD_RESET::SET
+                    + Features::POWER_LEVEL_CHANGE::SET;
+                self.reply(&Capability {
+                    attributes: attributes.value.into(),
+                    connectors: PORT_COUNT as u8,
+                    features: features.value.into(),
+                    _features_high: 0,
+                    alternate_modes: 0,
+                    _reserved: 0,
+                    battery_charging_version: 0x0120.into(),
+                    pd_version: PD_VERSION.into(),
+                    typec_version: 0x0210.into(),
+                })
+            }
+            Command::GetConnectorCapability => {
+                let (number, _) = self.connector(control)?;
+                // Ports 1 and 4 are JUSB1 (IP0) and JUSB6 (IP1).
+                let usb4 = matches!(number, 1 | 4);
+                let capability = ConnectorCapability::DFP::SET
+                    + ConnectorCapability::UFP::SET
+                    + ConnectorCapability::DRP::SET
+                    + ConnectorCapability::USB2::SET
+                    + ConnectorCapability::USB3::SET
+                    + ConnectorCapability::ALT_MODE.val(matches!(number, 1 | 3 | 4).into())
+                    + ConnectorCapability::PROVIDER::SET
+                    + ConnectorCapability::CONSUMER::SET
+                    + ConnectorCapability::SWAP_TO_DFP::SET
+                    + ConnectorCapability::SWAP_TO_UFP::SET
+                    + ConnectorCapability::SWAP_TO_SOURCE::SET
+                    + ConnectorCapability::SWAP_TO_SINK::SET
+                    + ConnectorCapability::USB4_GEN2.val(usb4.into())
+                    + ConnectorCapability::USB4_GEN3.val(usb4.into());
+                self.reply(&U32::new(capability.value))
+            }
+            Command::GetConnectorStatus => {
+                let (_, port) = self.connector(control)?;
+                let status = port.status();
+                self.reply(&status)
+            }
+            Command::GetPdos => {
+                let (_, port) = self.connector(control)?;
+                let request = Reg::<u64, GetPdos::Register>::new(control.get());
+                let pdos = match (
+                    request.is_set(GetPdos::PARTNER),
+                    request.is_set(GetPdos::SOURCE),
+                ) {
+                    (true, true) => port.partner_src_pdos(),
+                    (true, false) => Vec::new(),
+                    (false, true) => vec![local_5v_pdo()],
+                    (false, false) => vec![
+                        local_5v_pdo(),
+                        fixed_pdo(9000, 3000),
+                        fixed_pdo(15000, 3000),
+                        fixed_pdo(20000, 5000),
+                    ],
+                };
+                let pdos: Vec<U32> = pdos
+                    .into_iter()
+                    .skip(request.read(GetPdos::OFFSET) as usize)
+                    .take(request.read(GetPdos::COUNT) as usize + 1)
+                    .map(|pdo| pdo.get().into())
+                    .collect();
+                self.reply(pdos.as_slice())
+            }
+            Command::GetCableProperty => {
+                self.connector(control)?;
+                let flags = CableFlags::VBUS_IN_CABLE::SET
+                    + CableFlags::PLUG_TYPE::TypeC
+                    + CableFlags::PD_REVISION.val(2);
+                self.reply(&CableProperty {
+                    speed: 0x0010.into(),
+                    current: 100, // 5 A
+                    flags: flags.value,
+                    latency: 1,
+                })
+            }
+            Command::GetAlternateModes | Command::GetCurrentCam => Outcome::Completed(0),
+            Command::ConnectorReset => {
+                let (_, port) = self.connector(control)?;
+                if port.connection.is_some() {
+                    port.pending_changes.modify(Change::PD_RESET_COMPLETE::SET);
+                }
+                Outcome::Completed(0)
+            }
+            Command::SetUor => self.swap_role(control, |connection, role| {
+                let role = match role {
+                    SetRole::ROLE::Value::Provider => DataRole::Host,
+                    SetRole::ROLE::Value::Consumer => DataRole::Device,
+                };
+                let old = std::mem::replace(&mut connection.data_role, role);
+                (old != role).then_some(Change::PARTNER::SET)
+            })?,
+            Command::SetPdr => self.swap_role(control, |connection, role| {
+                let role = match role {
+                    SetRole::ROLE::Value::Provider => PowerRole::Source,
+                    SetRole::ROLE::Value::Consumer => PowerRole::Sink,
+                };
+                let old = std::mem::replace(&mut connection.power_role, role);
+                (old != role).then_some(Change::POWER_DIRECTION::SET + Change::SINK_PATH::SET)
+            })?,
+            Command::GetErrorStatus => {
+                let error = self.last_error.take().map_or(0, |error| error as u16);
+                self.reply(&ErrorStatus {
+                    error: error.into(),
+                    _vendor: [0; 14],
+                })
+            }
+        })
+    }
+
+    /// Runs the command in `control`. Returns whether to notify the host.
     fn handle_command(&mut self, control: u64) -> bool {
         self.commands += 1;
         self.msg_in.fill(0);
-        let cmd = (control & 0xff) as u8;
-
-        match cmd {
-            CMD_PPM_RESET => {
-                self.notifications = 0;
-                self.active_change_port = None;
-                self.last_error = 0;
-                for port in &mut self.ports {
-                    port.pending_changes = 0;
-                }
-                self.cci = CCI_RESET_COMPLETE;
-                // PPM_RESET clears notification enable; OPM polls for RESET_COMPLETE.
-                return false;
+        let control = Reg::<u64, Control::Register>::new(control);
+        let result = match control.read_as_enum(Control::COMMAND) {
+            Some(command) => self.run_command(command, control),
+            None => Err(Error::UnrecognizedCommand),
+        };
+        let status = match result {
+            Ok(Outcome::Reset) => Cci::RESET_COMPLETE::SET,
+            Ok(Outcome::Completed(len)) => {
+                Cci::COMMAND_COMPLETE::SET + Cci::DATA_LENGTH.val(len as u32)
             }
-            CMD_CANCEL => {
-                self.cci = self.connector_cci() | CCI_CANCEL_COMPLETE;
-            }
-            CMD_ACK_CC_CI => {
-                if control & ACK_CONNECTOR_CHANGE != 0
-                    && let Some(port) = self.active_change_port.take()
-                {
-                    self.ports[usize::from(port - 1)].pending_changes = 0;
-                }
-                if self.active_change_port.is_none()
-                    && (self.notifications & NTFY_CONNECTOR_CHANGE) != 0
-                {
-                    self.active_change_port = self.next_pending_port();
-                }
-                let mut cci = self.connector_cci();
-                if control & (ACK_COMMAND_COMPLETE | ACK_CONNECTOR_CHANGE) != 0 {
-                    cci |= CCI_ACK_COMPLETE;
-                }
-                self.cci = cci;
-            }
-            CMD_SET_NOTIFICATION_ENABLE => {
-                self.notifications = control & !0xffff;
-                if self.active_change_port.is_none()
-                    && (self.notifications & NTFY_CONNECTOR_CHANGE) != 0
-                {
-                    self.active_change_port = self.next_pending_port();
-                }
-                self.cci = self.connector_cci() | CCI_COMMAND_COMPLETE;
-            }
-            CMD_GET_CAPABILITY => {
-                // attributes: USB_PD | TYPEC_CURRENT | POWER_AC_SUPPLY | POWER_VBUS
-                let attributes: u32 = (1 << 2) | (1 << 6) | (1 << 8) | (1 << 14);
-                // features: SET_UOM | SET_PDM | PDO_DETAILS | CABLE_DETAILS
-                //         | EXT_SUPPLY_NOTIFICATIONS | PD_RESET | NEGOTIATED_PWR_LEVEL_CHANGE
-                let features: u16 =
-                    (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 11);
-                self.msg_in[0..4].copy_from_slice(&attributes.to_le_bytes());
-                self.msg_in[4] = PORT_COUNT as u8;
-                self.msg_in[5..7].copy_from_slice(&features.to_le_bytes());
-                self.msg_in[10..12].copy_from_slice(&0x0120u16.to_le_bytes()); // BC 1.2
-                self.msg_in[12..14].copy_from_slice(&0x0310u16.to_le_bytes()); // PD 3.1
-                self.msg_in[14..16].copy_from_slice(&0x0210u16.to_le_bytes()); // Type-C 2.1
-                self.cci = self.connector_cci() | (16 << 8) | CCI_COMMAND_COMPLETE;
-            }
-            CMD_GET_CONNECTOR_CAPABILITY => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else {
-                    // DFP | UFP | DRP | USB2 | USB3 (+ ALT_MODE on ports 1, 3, 4)
-                    let mut cap: u32 = (1 << 0)
-                        | (1 << 1)
-                        | (1 << 2)
-                        | (1 << 5)
-                        | (1 << 6)
-                        | (1 << 8)
-                        | (1 << 9)
-                        | (1 << 10)
-                        | (1 << 11)
-                        | (1 << 12)
-                        | (1 << 13);
-                    if matches!(con, 1 | 3 | 4) {
-                        cap |= 1 << 7; // ALT_MODE
-                    }
-                    if matches!(con, 1 | 4) {
-                        // USB4 Gen2 & Gen3 on JUSB1 (IP0) and JUSB6 (IP1)
-                        cap |= (1 << 14) | (1 << 17);
-                    }
-                    self.msg_in[0..4].copy_from_slice(&cap.to_le_bytes());
-                    self.cci = self.connector_cci() | (4 << 8) | CCI_COMMAND_COMPLETE;
-                }
-            }
-            CMD_GET_CONNECTOR_STATUS => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else {
-                    let status = self.ports[usize::from(con - 1)].encode_status();
-                    self.msg_in[..status.len()].copy_from_slice(&status);
-                    self.cci =
-                        self.connector_cci() | ((status.len() as u32) << 8) | CCI_COMMAND_COMPLETE;
-                }
-            }
-            CMD_GET_PDOS => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else {
-                    let partner = ((control >> 23) & 1) != 0;
-                    let offset = ((control >> 24) & 0xff) as usize;
-                    let count = (((control >> 32) & 0x3) + 1) as usize;
-                    let src = ((control >> 34) & 1) != 0;
-                    let pdos = match (partner, src) {
-                        (true, true) => self.ports[usize::from(con - 1)].partner_src_pdos(),
-                        (true, false) => Vec::new(),
-                        (false, true) => vec![fixed_pdo(
-                            5000,
-                            3000,
-                            PDO_FIXED_DRP | PDO_FIXED_USB_COMM | PDO_FIXED_DRD,
-                        )],
-                        (false, false) => vec![
-                            fixed_pdo(
-                                5000,
-                                3000,
-                                PDO_FIXED_DRP | PDO_FIXED_USB_COMM | PDO_FIXED_DRD,
-                            ),
-                            fixed_pdo(9000, 3000, 0),
-                            fixed_pdo(15000, 3000, 0),
-                            fixed_pdo(20000, 5000, 0),
-                        ],
-                    };
-                    let slice = pdos.get(offset..).unwrap_or(&[]);
-                    let n = slice.len().min(count).min(4);
-                    for (i, &pdo) in slice[..n].iter().enumerate() {
-                        self.msg_in[i * 4..(i + 1) * 4].copy_from_slice(&pdo.to_le_bytes());
-                    }
-                    self.cci = self.connector_cci() | ((n as u32 * 4) << 8) | CCI_COMMAND_COMPLETE;
-                }
-            }
-            CMD_GET_CABLE_PROPERTY => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else {
-                    // 20 Gbps capable, 5 A (100 * 50 mA), VBUS in cable, Type-C plug, PD 3.0.
-                    self.msg_in[0..2].copy_from_slice(&0x0010u16.to_le_bytes());
-                    self.msg_in[2] = 100;
-                    self.msg_in[3] = 0x01 | (2 << 3) | (2 << 6);
-                    self.msg_in[4] = 1;
-                    self.cci = self.connector_cci() | (5 << 8) | CCI_COMMAND_COMPLETE;
-                }
-            }
-            CMD_GET_ALTERNATE_MODES | CMD_GET_CURRENT_CAM => {
-                self.cci = self.connector_cci() | CCI_COMMAND_COMPLETE;
-            }
-            CMD_CONNECTOR_RESET => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else {
-                    let port = &mut self.ports[usize::from(con - 1)];
-                    if port.partner.is_some() {
-                        port.pending_changes |= CHG_PD_RESET_COMPLETE;
-                    }
-                    self.cci = self.connector_cci() | CCI_COMMAND_COMPLETE;
-                }
-            }
-            CMD_SET_UOR => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                let role = (control >> 23) & 0x3;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else if !matches!(role, 1 | 2) {
-                    self.cci = self.fail(ERR_INVALID_CMD_ARG);
-                } else {
-                    let port = &mut self.ports[usize::from(con - 1)];
-                    if port.partner.is_none() {
-                        self.cci = self.fail(ERR_SWAP_REJECTED);
-                    } else {
-                        let next = if role == 1 {
-                            DataRole::Host
-                        } else {
-                            DataRole::Device
-                        };
-                        if port.data_role != Some(next) {
-                            port.data_role = Some(next);
-                            port.pending_changes |= CHG_PARTNER;
-                            if self.active_change_port.is_none() {
-                                self.active_change_port = Some(con);
-                            }
-                        }
-                        self.cci = self.connector_cci() | CCI_COMMAND_COMPLETE;
-                    }
-                }
-            }
-            CMD_SET_PDR => {
-                let con = ((control >> 16) & 0x7f) as u8;
-                let role = (control >> 23) & 0x3;
-                if !(1..=PORT_COUNT as u8).contains(&con) {
-                    self.cci = self.fail(ERR_INVALID_CON_NUM);
-                } else if !matches!(role, 1 | 2) {
-                    self.cci = self.fail(ERR_INVALID_CMD_ARG);
-                } else {
-                    let port = &mut self.ports[usize::from(con - 1)];
-                    if port.partner.is_none() {
-                        self.cci = self.fail(ERR_SWAP_REJECTED);
-                    } else {
-                        let next = if role == 1 {
-                            PowerRole::Source
-                        } else {
-                            PowerRole::Sink
-                        };
-                        if port.power_role != Some(next) {
-                            port.power_role = Some(next);
-                            port.pending_changes |= CHG_POWER_DIR | CHG_SINK_PATH;
-                            if self.active_change_port.is_none() {
-                                self.active_change_port = Some(con);
-                            }
-                        }
-                        self.cci = self.connector_cci() | CCI_COMMAND_COMPLETE;
-                    }
-                }
-            }
-            CMD_GET_ERROR_STATUS => {
-                self.msg_in[0..2].copy_from_slice(&self.last_error.to_le_bytes());
-                self.last_error = 0;
-                self.cci = self.connector_cci() | (16 << 8) | CCI_COMMAND_COMPLETE;
-            }
-            _ => {
-                self.last_error = ERR_UNRECOGNIZED_CMD;
-                self.cci = self.connector_cci() | CCI_NOT_SUPPORTED | CCI_COMMAND_COMPLETE;
-            }
+            Ok(Outcome::Cancelled) => Cci::CANCEL_COMPLETE::SET,
+            Ok(Outcome::Acknowledged(any)) => Cci::ACK_COMPLETE.val(any.into()),
+            Err(Error::UnrecognizedCommand) => Cci::COMMAND_COMPLETE::SET + Cci::NOT_SUPPORTED::SET,
+            Err(_) => Cci::COMMAND_COMPLETE::SET + Cci::ERROR::SET,
+        };
+        if let Err(error) = result {
+            self.last_error = Some(error);
         }
-
-        (self.notifications & NTFY_CMD_COMPLETE) != 0
+        let connector = self.active_change_port.unwrap_or(0);
+        self.cci
+            .write(status + Cci::CONNECTOR.val(connector.into()));
+        self.notifications
+            .is_set(SetNotificationEnable::COMMAND_COMPLETE)
     }
 
     /// Consume a host `UCEV` trigger from extended memmap, execute the command in
@@ -646,18 +806,20 @@ mod tests {
         );
 
         // PPM_RESET sets RESET_COMPLETE without firing an SCI.
-        let (notify, cci) = exec(&mut ppm, &mut ext, u64::from(CMD_PPM_RESET));
+        let (notify, cci) = exec(&mut ppm, &mut ext, Control::COMMAND::PpmReset.value);
         assert!(!notify);
-        assert_eq!(cci, CCI_RESET_COMPLETE);
+        assert_eq!(cci, Cci::RESET_COMPLETE::SET.value);
 
         // Enabling CMD_COMPLETE + CONNECTOR_CHANGE notifies immediately.
         let (notify, cci) = exec(
             &mut ppm,
             &mut ext,
-            u64::from(CMD_SET_NOTIFICATION_ENABLE) | NTFY_CMD_COMPLETE | NTFY_CONNECTOR_CHANGE,
+            Control::COMMAND::SetNotificationEnable.value
+                | SetNotificationEnable::COMMAND_COMPLETE::SET.value
+                | SetNotificationEnable::CONNECTOR_CHANGE::SET.value,
         );
         assert!(notify);
-        assert_eq!(cci, CCI_COMMAND_COMPLETE);
+        assert_eq!(cci, Cci::COMMAND_COMPLETE::SET.value);
 
         // Hotplug a 20V/5A PD charger on port 1 (preserving unconsumed CMD_COMPLETE).
         let plug = UsbCEvent::new(
@@ -672,20 +834,23 @@ mod tests {
         assert!(ppm.set_port(plug, true, &mut ext));
         assert_eq!(
             ext.read(EXT_UCSI_CCI, Width::B4) as u32,
-            CCI_COMMAND_COMPLETE | (1 << 1)
+            Cci::COMMAND_COMPLETE::SET.value | (1 << 1)
         );
 
         // GET_CONNECTOR_STATUS reports connected PD sink with 4th PDO RDO.
         let (notify, cci) = exec(
             &mut ppm,
             &mut ext,
-            u64::from(CMD_GET_CONNECTOR_STATUS) | (1 << 16),
+            Control::COMMAND::GetConnectorStatus.value | (1 << 16),
         );
         assert!(notify);
         assert_eq!((cci >> 8) & 0xff, 19);
-        assert_ne!(cci & CCI_COMMAND_COMPLETE, 0);
+        assert_ne!(cci & Cci::COMMAND_COMPLETE::SET.value, 0);
         let status_b2 = ext.read(EXT_UCSI_MSG_IN_V2 + 2, Width::B1) as u8;
-        assert_eq!(status_b2 & 0x7, OPMODE_PD as u8);
+        assert_eq!(
+            status_b2 & 0x7,
+            ConnectorState::POWER_OPMODE::PowerDelivery.value as u8
+        );
         assert_ne!(status_b2 & (1 << 3), 0); // connected
         assert_eq!(status_b2 & (1 << 4), 0); // sink
 
@@ -693,28 +858,30 @@ mod tests {
         let (_, cci) = exec(
             &mut ppm,
             &mut ext,
-            u64::from(CMD_GET_PDOS) | (1 << 16) | (1 << 23) | (3 << 32) | (1 << 34),
+            Control::COMMAND::GetPdos.value | (1 << 16) | (1 << 23) | (3 << 32) | (1 << 34),
         );
         assert_eq!((cci >> 8) & 0xff, 16);
         let pdo4 = ext.read(EXT_UCSI_MSG_IN_V2 + 12, Width::B4) as u32;
-        assert_eq!(pdo4, fixed_pdo(20_000, 5_000, 0));
+        assert_eq!(pdo4, fixed_pdo(20_000, 5_000).get());
 
         // ACK_CC_CI clears the connector change indicator.
         let (notify, cci) = exec(
             &mut ppm,
             &mut ext,
-            u64::from(CMD_ACK_CC_CI) | ACK_COMMAND_COMPLETE | ACK_CONNECTOR_CHANGE,
+            Control::COMMAND::AckCcCi.value
+                | AckCcCi::COMMAND_COMPLETE::SET.value
+                | AckCcCi::CONNECTOR_CHANGE::SET.value,
         );
         assert!(notify);
-        assert_eq!(cci, CCI_ACK_COMPLETE);
+        assert_eq!(cci, Cci::ACK_COMPLETE::SET.value);
 
         // A connector change arriving before the host reads ACK_COMPLETE must
-        // preserve CCI_ACK_COMPLETE alongside the new connector number.
+        // preserve ACK_COMPLETE alongside the new connector number.
         let unplug = UsbCEvent::new(1, None).unwrap();
         assert!(ppm.set_port(unplug, true, &mut ext));
         assert_eq!(
             ext.read(EXT_UCSI_CCI, Width::B4) as u32,
-            CCI_ACK_COMPLETE | (1 << 1)
+            Cci::ACK_COMPLETE::SET.value | (1 << 1)
         );
     }
 }
