@@ -24,6 +24,7 @@ use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
+use crate::dxio::Dxio;
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus,
     RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
@@ -406,10 +407,7 @@ pub struct Sp3Smn {
     pub pending_psp_cmd: Option<(u8, u64)>,
     pub smu_resp: u32,
     assumptions: crate::Assumptions,
-    /// DXIO state machine tracking (`SET_VARIABLE` flags & current SM state).
-    dxio_ret_after_map: bool,
-    dxio_ret_after_conf: bool,
-    dxio_sm_state: u32,
+    dxio: Dxio,
     pending_nbio_ioapic_id: Option<u32>,
     cores: usize,
     thread_enable: u32,
@@ -450,9 +448,7 @@ impl Sp3Smn {
             pending_psp_cmd: None,
             smu_resp: SMU_RESP_OK,
             assumptions: Default::default(),
-            dxio_ret_after_map: false,
-            dxio_ret_after_conf: false,
-            dxio_sm_state: 0x0d, // DONE
+            dxio: Dxio::default(),
             pending_nbio_ioapic_id: None,
             cores,
             thread_enable: 1,
@@ -548,70 +544,21 @@ impl Sp3Smn {
                     (SMU_RESP_OK, ver, String::new())
                 }
                 0x08 => {
-                    // DXIO Service Request (SP3 Rome/Milan):
-                    //   arg0 = DXIO opcode; return arg0 = 3 (DXIO result::OK).
-                    const DXIO_OK: u32 = 3;
-                    let req = args[0];
-                    let rname = dxio_req_name(req);
-                    let mut detail = format!(" dxio={req:#04x}({rname})");
-                    match req {
-                        0x13 => {
-                            // GET_VERSION: arg2 = major, arg3 = minor
-                            self.set_smu_arg(0, DXIO_OK);
-                            self.set_smu_arg(1, 0);
-                            self.set_smu_arg(2, 0x001e);
-                            self.set_smu_arg(3, 0x0413);
-                        }
-                        0x22 => {
-                            // SET_VARIABLE: arg1 = var, arg2 = value
-                            match args[1] {
-                                0x0e => self.dxio_ret_after_map = args[2] != 0,
-                                0x0f => self.dxio_ret_after_conf = args[2] != 0,
-                                _ => {}
-                            }
-                            self.set_smu_arg(0, DXIO_OK);
-                        }
-                        0x2b => {
-                            // Rome and Milan request a per-descriptor DELI dump.
-                            // We acknowledge it but do not populate the DMA buffer.
-                            detail.push_str(&format!(
-                                " descriptor={} dwords={} (assumed success)",
-                                args[4], args[3]
-                            ));
-                            self.set_smu_arg(0, DXIO_OK);
-                        }
-                        0x307 => {
-                            // SM_START
-                            self.dxio_sm_state = if self.dxio_ret_after_map {
-                                0x0f // MAPPED
-                            } else if self.dxio_ret_after_conf {
-                                0x05 // CONFIGURED
-                            } else {
-                                0x0d // DONE
-                            };
-                            self.set_smu_arg(0, DXIO_OK);
-                        }
-                        0x308 => {
-                            // SM_RESUME
-                            self.dxio_sm_state = match self.dxio_sm_state {
-                                0x0f if self.dxio_ret_after_conf => 0x05, // CONFIGURED
-                                _ => 0x0d,                                // DONE
-                            };
-                            self.set_smu_arg(0, DXIO_OK);
-                        }
-                        0x09 => {
-                            // GET_SM_STATE: arg0=OK(3), arg1=reply::SM(2), arg2=state
-                            let st = self.dxio_sm_state;
-                            self.set_smu_arg(0, DXIO_OK);
-                            self.set_smu_arg(1, 2);
-                            self.set_smu_arg(2, st);
-                            detail.push_str(&format!(" state={st:#04x}"));
-                        }
-                        _ => {
-                            self.set_smu_arg(0, DXIO_OK);
-                        }
+                    let (reply, detail) = self.dxio.request(args);
+                    for (index, value) in (0..).zip(reply) {
+                        self.set_smu_arg(index, value);
                     }
-                    (SMU_RESP_OK, DXIO_OK, detail)
+                    let name = dxio_req_name(args[0]);
+                    let mut detail = format!(" dxio={:#04x}({name}){detail}", args[0]);
+                    if args[0] == 0x2b {
+                        // Rome and Milan request a per-descriptor DELI dump.
+                        // We acknowledge it but do not populate the DMA buffer.
+                        detail.push_str(&format!(
+                            " descriptor={} dwords={} (assumed success)",
+                            args[4], args[3]
+                        ));
+                    }
+                    (SMU_RESP_OK, reply[0], detail)
                 }
                 0x0d => {
                     // GetBrandString: arg0 = dword index 0..11 of the brand string.

@@ -35,6 +35,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::am4_topology::Am4Topology;
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
+use crate::dxio::Dxio;
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
@@ -520,14 +521,6 @@ pub fn am4_cpu(topology: Am4Topology) -> CpuModel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-enum DxioState {
-    Mapped = 0x0f,
-    Configured = 0x05,
-    Done = 0x0d,
-}
-
 /// AM4 SMN fabric: SMU V9/V10/V11/V12 mailbox, DXIO RPC, PSP C2P mailbox,
 /// NBIO BARs, IOAPIC IRQ routing, and thread-enable AP release.
 pub struct Am4Smn {
@@ -536,9 +529,7 @@ pub struct Am4Smn {
     regs: BTreeMap<u32, u32>,
     smu_resp: u32,
     smu_args: [u32; 6],
-    dxio_sm_state: DxioState,
-    dxio_ret_after_map: bool,
-    dxio_ret_after_conf: bool,
+    dxio: Dxio,
     c2p_cmd: u32,
     c2p_buf_lo: u32,
     c2p_buf_hi: u32,
@@ -634,9 +625,7 @@ impl Am4Smn {
             regs,
             smu_resp: SMU_RESP_OK,
             smu_args: [0; 6],
-            dxio_sm_state: DxioState::Done,
-            dxio_ret_after_map: false,
-            dxio_ret_after_conf: false,
+            dxio: Dxio::default(),
             c2p_cmd: MP0_C2P_READY,
             c2p_buf_lo: 0,
             c2p_buf_hi: 0,
@@ -794,58 +783,11 @@ impl Am4Smn {
     }
 
     fn handle_dxio(&mut self) {
-        const DXIO_OK: u32 = 3;
-        let req = self.smu_args[0];
-        let mut detail = format!("DXIO req={req:#04x}");
-        match req {
-            0x13 => {
-                // GET_VERSION
-                self.smu_args[0] = DXIO_OK;
-                self.smu_args[1] = 0;
-                self.smu_args[2] = 0x001e;
-                self.smu_args[3] = 0x0413;
-            }
-            0x22 => {
-                // SET_VARIABLE
-                match self.smu_args[1] {
-                    0x0e => self.dxio_ret_after_map = self.smu_args[2] != 0,
-                    0x0f => self.dxio_ret_after_conf = self.smu_args[2] != 0,
-                    _ => {}
-                }
-                self.smu_args[0] = DXIO_OK;
-            }
-            0x307 => {
-                // SM_START
-                self.dxio_sm_state = if self.dxio_ret_after_map {
-                    DxioState::Mapped
-                } else if self.dxio_ret_after_conf {
-                    DxioState::Configured
-                } else {
-                    DxioState::Done
-                };
-                self.smu_args[0] = DXIO_OK;
-            }
-            0x308 => {
-                // SM_RESUME
-                self.dxio_sm_state = match self.dxio_sm_state {
-                    DxioState::Mapped if self.dxio_ret_after_conf => DxioState::Configured,
-                    _ => DxioState::Done,
-                };
-                self.smu_args[0] = DXIO_OK;
-            }
-            0x09 => {
-                // GET_SM_STATE
-                let st = self.dxio_sm_state as u32;
-                self.smu_args[0] = DXIO_OK;
-                self.smu_args[1] = 2;
-                self.smu_args[2] = st;
-                detail.push_str(&format!(" state={st:#04x}"));
-            }
-            _ => {
-                self.smu_args[0] = DXIO_OK;
-            }
-        }
-        self.pending_events.push(detail);
+        let request = self.smu_args[0];
+        let (reply, detail) = self.dxio.request(self.smu_args);
+        self.smu_args = reply;
+        self.pending_events
+            .push(format!("DXIO req={request:#04x}{detail}"));
     }
 
     fn handle_smu_msg(&mut self, msg: u32) {
