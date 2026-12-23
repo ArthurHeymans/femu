@@ -1,6 +1,9 @@
 //! Intel GbE CSR bitfields and DMA descriptor codecs.
 
+use femu_bus::Reg;
 use tock_registers::register_bitfields;
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, IntoBytes};
 
 register_bitfields![u32,
     pub CTRL [
@@ -167,6 +170,55 @@ register_bitfields![u16,
     ]
 ];
 
+register_bitfields![u32,
+    /// Bits 95:64 of a TX descriptor.
+    TxdLower [
+        /// Of an extended data descriptor. A legacy one has 16 bits.
+        DTALEN OFFSET(0) NUMBITS(20) [],
+        LEGACY_LEN OFFSET(0) NUMBITS(16) [],
+        DTYP OFFSET(20) NUMBITS(4) [],
+        CMD OFFSET(24) NUMBITS(8) []
+    ],
+    /// Bits 127:96 of an extended data descriptor.
+    TxdUpper [
+        POPTS OFFSET(8) NUMBITS(8) []
+    ],
+    /// Bits 95:64 of an extended RX writeback.
+    RxdStatusError [
+        STATUS OFFSET(0) NUMBITS(20) [],
+        ERRORS OFFSET(20) NUMBITS(12) []
+    ]
+];
+
+#[derive(FromBytes)]
+#[repr(C)]
+struct TxDescriptor {
+    addr: U64,
+    lower: U32,
+    upper: U32,
+}
+
+#[derive(FromBytes, IntoBytes)]
+#[repr(C)]
+struct LegacyRxDescriptor {
+    addr: U64,
+    len: U16,
+    checksum: U16,
+    status: u8,
+    errors: u8,
+    special: U16,
+}
+
+#[derive(IntoBytes)]
+#[repr(C)]
+struct ExtendedRxWriteback {
+    mrq: U32,
+    rss_hash: U32,
+    status_error: U32,
+    len: U16,
+    vlan: U16,
+}
+
 /// TX descriptor command bits shared by legacy and extended formats.
 pub const TXD_CMD_EOP: u8 = 1 << 0;
 pub const TXD_CMD_IFCS: u8 = 1 << 1;
@@ -210,32 +262,27 @@ pub enum TxDesc {
 
 impl TxDesc {
     pub fn parse(raw: [u8; 16]) -> Self {
-        let cmd = raw[11];
+        let raw: TxDescriptor = zerocopy::transmute!(raw);
+        let addr = raw.addr.get();
+        let lower = Reg::<u32, TxdLower::Register>::new(raw.lower.get());
+        let upper = Reg::<u32, TxdUpper::Register>::new(raw.upper.get());
+        let cmd = lower.read(TxdLower::CMD) as u8;
         if cmd & TXD_CMD_DEXT == 0 {
-            let addr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-            let len = usize::from(u16::from_le_bytes([raw[8], raw[9]]));
+            let len = lower.read(TxdLower::LEGACY_LEN) as usize;
             return Self::Legacy { addr, len, cmd };
         }
-        let dtyp = (raw[10] >> 4) & 0x0F;
-        match dtyp {
+        match lower.read(TxdLower::DTYP) as u8 {
             0x0 => Self::Context {
                 cmd,
                 tse: cmd & TXD_CMD_TSE != 0,
             },
-            0x1 => {
-                let addr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-                let len = usize::from(raw[8])
-                    | (usize::from(raw[9]) << 8)
-                    | (usize::from(raw[10] & 0x0F) << 16);
-                let popts = raw[13];
-                Self::ExtendedData {
-                    addr,
-                    len,
-                    dcmd: cmd,
-                    popts,
-                }
-            }
-            _ => Self::Unsupported { dtyp, dcmd: cmd },
+            0x1 => Self::ExtendedData {
+                addr,
+                len: lower.read(TxdLower::DTALEN) as usize,
+                dcmd: cmd,
+                popts: upper.read(TxdUpper::POPTS) as u8,
+            },
+            dtyp => Self::Unsupported { dtyp, dcmd: cmd },
         }
     }
 
@@ -257,30 +304,37 @@ pub enum RxWriteback {
 }
 
 impl RxWriteback {
-    pub fn encode(self, mut original: [u8; 16]) -> [u8; 16] {
+    pub fn encode(self, original: [u8; 16]) -> [u8; 16] {
         match self {
             Self::Legacy {
                 len,
                 status,
                 errors,
             } => {
-                original[8..10].copy_from_slice(&len.to_le_bytes());
-                original[10..12].copy_from_slice(&0u16.to_le_bytes());
-                original[12] = status;
-                original[13] = errors;
-                original[14..16].copy_from_slice(&0u16.to_le_bytes());
-                original
+                let original: LegacyRxDescriptor = zerocopy::transmute!(original);
+                zerocopy::transmute!(LegacyRxDescriptor {
+                    addr: original.addr,
+                    len: len.into(),
+                    checksum: U16::ZERO,
+                    status,
+                    errors,
+                    special: U16::ZERO,
+                })
             }
             Self::Extended {
                 len,
                 status,
                 errors,
             } => {
-                let mut wb = [0u8; 16];
-                let ext_status = u32::from(status) | (u32::from(errors) << 20);
-                wb[8..12].copy_from_slice(&ext_status.to_le_bytes());
-                wb[12..14].copy_from_slice(&len.to_le_bytes());
-                wb
+                let status_error = RxdStatusError::STATUS.val(status.into())
+                    + RxdStatusError::ERRORS.val(errors.into());
+                zerocopy::transmute!(ExtendedRxWriteback {
+                    mrq: U32::ZERO,
+                    rss_hash: U32::ZERO,
+                    status_error: status_error.value.into(),
+                    len: len.into(),
+                    vlan: U16::ZERO,
+                })
             }
         }
     }
