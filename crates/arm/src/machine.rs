@@ -4,7 +4,7 @@ use std::fmt::Arguments;
 use std::io;
 
 use femu_bus::{Clock, Hit, HitKind, Width};
-use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
+use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
 use crate::{Cpu, Env, MemAccess, Soc, Trap};
 
@@ -88,7 +88,12 @@ impl<S: Soc> Machine<S> {
             return Ok(());
         }
 
-        self.trace.at = Pc::Flat(u64::from(self.cpu.r[15]));
+        self.run(self.instructions + 1, |_| {})
+    }
+
+    /// Runs at least one instruction, up to `until` in total. Stops after one
+    /// that accessed a device or put the processor to sleep.
+    fn run(&mut self, until: u64, mut each: impl FnMut(Pc)) -> Result<(), StopReason> {
         let mut env = MachineEnv {
             soc: &mut self.soc,
             clock: &self.clock,
@@ -96,18 +101,28 @@ impl<S: Soc> Machine<S> {
             fast_forward: self.fast_forward,
             idle_timer_reads: &mut self.idle_timer_reads,
             trace_error: &mut self.trace_error,
+            observable: false,
         };
-        let res = self.cpu.step(&mut env);
-        if let Some(err) = self.trace_error.take() {
-            return Err(StopReason::Trace(err));
-        }
-        self.clock.advance(NANOSECONDS_PER_INSTRUCTION);
-        self.instructions += 1;
-
-        match res {
-            Ok(()) => Ok(()),
-            Err(Trap::Unimplemented(what)) => Err(StopReason::Unimplemented(what)),
-            Err(Trap::FetchedUnmapped(addr)) => Err(StopReason::FetchedUnmapped(u64::from(addr))),
+        loop {
+            let at = Pc::Flat(u64::from(self.cpu.r[15]));
+            env.trace.at = at;
+            each(at);
+            let result = self.cpu.step(&mut env);
+            if let Some(err) = env.trace_error.take() {
+                return Err(StopReason::Trace(err));
+            }
+            self.clock.advance(NANOSECONDS_PER_INSTRUCTION);
+            self.instructions += 1;
+            match result {
+                Ok(()) => {}
+                Err(Trap::Unimplemented(what)) => return Err(StopReason::Unimplemented(what)),
+                Err(Trap::FetchedUnmapped(addr)) => {
+                    return Err(StopReason::FetchedUnmapped(u64::from(addr)));
+                }
+            }
+            if self.instructions >= until || env.observable || self.cpu.halted {
+                return Ok(());
+            }
         }
     }
 }
@@ -119,6 +134,8 @@ struct MachineEnv<'a, S: Soc> {
     fast_forward: bool,
     idle_timer_reads: &'a mut u32,
     trace_error: &'a mut Option<io::Error>,
+    /// An instruction did something the runner may be waiting for.
+    observable: bool,
 }
 
 impl<S: Soc> MachineEnv<'_, S> {
@@ -129,10 +146,12 @@ impl<S: Soc> MachineEnv<'_, S> {
         if until > now {
             self.clock.advance(until - now);
             self.soc.tick();
+            self.observable = true;
         }
     }
 
     fn log(&mut self, what: Arguments<'_>) {
+        self.observable = true;
         if self.trace_error.is_none()
             && let Err(err) = self.trace.event(what)
         {
@@ -183,6 +202,7 @@ impl<S: Soc> MachineEnv<'_, S> {
     }
 
     fn log_unmapped(&mut self, addr: u32, width: Width, write: bool, value: u32) {
+        self.observable = true;
         if let Some(audit) = &mut self.trace.audit {
             audit.record(AccessEvent {
                 target: "ARM_MEM",
@@ -229,6 +249,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             fetch: false,
         };
         if let Some(hit) = self.soc.memory(addr, access) {
+            self.observable |= hit.kind == HitKind::Register;
             let is_timer =
                 hit.kind == HitKind::Register && matches!(hit.label.as_ref(), "timers" | "vic");
             let val = hit.device.read(hit.offset, width) as u32;
@@ -276,6 +297,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             fetch: false,
         };
         if let Some(hit) = self.soc.memory(addr, access) {
+            self.observable = true;
             if hit.kind == HitKind::Register {
                 *self.idle_timer_reads = 0;
             }
@@ -365,6 +387,15 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
 impl<S: Soc> Runnable for Machine<S> {
     fn step(&mut self) -> Result<(), StopReason> {
         self.step_once()
+    }
+
+    fn burst(&mut self, limit: u64, recent: &mut Recent) -> Result<(), StopReason> {
+        // The next multiple is the step that ticks the devices.
+        let until = limit.min(self.instructions.next_multiple_of(QUANTUM));
+        if self.instructions >= until || self.cpu.halted {
+            return Ok(());
+        }
+        self.run(until, |at| recent.push(at))
     }
 
     fn pc(&self) -> Pc {

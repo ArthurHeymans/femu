@@ -122,6 +122,7 @@ pub struct Ast2500 {
 
 impl Ast2500 {
     /// Lines only change on a tick or an MMIO access, so sample them once in between.
+    #[inline]
     fn sampled_irqs(&mut self) -> u64 {
         if let Some(raw) = self.irq_raw {
             return raw;
@@ -245,7 +246,6 @@ impl Soc for Ast2500 {
     }
 
     fn memory(&mut self, addr: u32, _access: MemAccess) -> Option<Hit<'_>> {
-        self.irq_raw = None;
         // 512 MiB SDRAM at 0x8000_0000..0xa000_0000 (quiet)
         if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {
             return Some(Hit::new(&mut self.sdram, u64::from(addr - SDRAM_BASE), "sdram").quiet());
@@ -273,7 +273,8 @@ impl Soc for Ast2500 {
             return Some(Hit::new(&mut self.sram, u64::from(addr - SRAM_BASE), "sram").quiet());
         }
 
-        // MMIO peripheral blocks
+        // MMIO peripheral blocks, any of which may move an interrupt line
+        self.irq_raw = None;
         match addr {
             0x1e60_0000..=0x1e60_00ff => Some(Hit::new(
                 &mut self.ahbc,
@@ -414,6 +415,7 @@ impl Soc for Ast2500 {
         0
     }
 
+    #[inline]
     fn ram_window(&mut self) -> Option<(u32, &mut [u8])> {
         Some((SDRAM_BASE, self.sdram.as_mut_slice()))
     }
@@ -457,11 +459,13 @@ impl Soc for Ast2500 {
         .min()
     }
 
+    #[inline]
     fn irq_pending(&mut self) -> bool {
         let raw = self.sampled_irqs();
         (raw & self.vic.enable & !self.vic.select) != 0
     }
 
+    #[inline]
     fn fiq_pending(&mut self) -> bool {
         let raw = self.sampled_irqs();
         (raw & self.vic.enable & self.vic.select) != 0

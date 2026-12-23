@@ -211,8 +211,12 @@ pub(super) fn execute<M: Runnable>(
             let keys = options.keys.iter().map(|&(when, _)| when);
             let next_key = keys.filter(|&when| when > machine.instructions()).min();
             let limit = next_key.map_or(max_instructions, |when| when.min(max_instructions));
-            machine.burst(limit, &mut recent);
-            if machine.instructions() >= limit {
+            let before = machine.instructions();
+            if let Err(stop) = machine.burst(limit, &mut recent) {
+                break Outcome::Stopped(stop);
+            }
+            // The last instruction may have been the one to stop at.
+            if machine.instructions() > before {
                 continue;
             }
         }

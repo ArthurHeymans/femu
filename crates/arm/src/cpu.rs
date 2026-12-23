@@ -263,10 +263,12 @@ impl Cpu {
         Mode::from_cpsr(self.cpsr)
     }
 
+    #[inline]
     pub fn is_thumb(&self) -> bool {
         self.cpsr & CPSR_T != 0
     }
 
+    #[inline]
     pub fn privileged(&self) -> bool {
         self.mode().is_privileged()
     }
