@@ -127,8 +127,10 @@ struct CacheEntry {
     paddr: u64,
     ip: u64,
     bitness: u32,
-    len: u8,
-    bytes: [u8; 15],
+    /// The code bytes, with those past the instruction masked out.
+    bytes: u128,
+    /// Zero in an empty entry.
+    mask: u128,
     decoded: Decoded,
 }
 
@@ -144,29 +146,44 @@ impl DecodeCache {
     }
 
     pub(crate) fn decode(&mut self, paddr: u64, ip: u64, bitness: u32, code: &[u8; 15]) -> Decoded {
-        let slot = &mut self.entries[(paddr as usize) & Self::MASK];
-        let len = usize::from(slot.len);
-        if len != 0
-            && slot.paddr == paddr
-            && slot.ip == ip
-            && slot.bitness == bitness
-            && slot.bytes[..len] == code[..len]
-        {
-            return slot.decoded;
+        let mut bytes = [0; 16];
+        bytes[..15].copy_from_slice(code);
+        if let Some(decoded) = self.get(paddr, ip, bitness, bytes) {
+            return *decoded;
         }
         let instr = Decoder::with_ip(bitness, code, ip, DecoderOptions::NONE).decode();
         let decoded = Decoded {
             instr,
             effect: Effect::of(&instr, self.features),
         };
-        *slot = CacheEntry {
+        let mask = u128::MAX >> (128 - 8 * instr.len() as u32);
+        self.entries[(paddr as usize) & Self::MASK] = CacheEntry {
             paddr,
             ip,
             bitness,
-            len: instr.len() as u8,
-            bytes: *code,
+            bytes: u128::from_le_bytes(bytes) & mask,
+            mask,
             decoded,
         };
         decoded
+    }
+
+    /// The instruction at `paddr`, if it was decoded there from the same
+    /// bytes and in the same mode.
+    #[inline]
+    pub(crate) fn get(
+        &self,
+        paddr: u64,
+        ip: u64,
+        bitness: u32,
+        code: [u8; 16],
+    ) -> Option<&Decoded> {
+        let entry = &self.entries[(paddr as usize) & Self::MASK];
+        (entry.mask != 0
+            && entry.paddr == paddr
+            && entry.ip == ip
+            && entry.bitness == bitness
+            && u128::from_le_bytes(code) & entry.mask == entry.bytes)
+            .then_some(&entry.decoded)
     }
 }

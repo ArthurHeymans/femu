@@ -3,7 +3,7 @@
 use femu_bus::Width;
 
 use crate::alu::{IF, TF, ZF};
-use crate::cpu::{Cpu, Env, Exec, Fault, Segment, unimplemented};
+use crate::cpu::{Abort, Cpu, Env, Exec, Fault, Segment, Trap, unimplemented};
 use crate::seg;
 
 const NT: u32 = 1 << 14;
@@ -123,7 +123,7 @@ impl Cpu {
                         && usable
                         && (privileged || (!write && d.conforming()))
                 }
-                Err(crate::cpu::Trap::Fault(Fault::GeneralProtection(_))) => false,
+                Err(Abort::Trap(Trap::Fault(Fault::GeneralProtection(_)))) => false,
                 Err(other) => return Err(other),
             }
         };
@@ -556,8 +556,8 @@ impl Cpu {
             let sp = self.read_supervisor_linear(env, at, word)?;
             let ss = self.read_supervisor_linear(env, at + word.bytes(), Width::B2)? as u16;
             let stack = self.descriptor(env, ss).map_err(|trap| match trap {
-                crate::Trap::Fault(Fault::GeneralProtection(code)) => {
-                    crate::Trap::Fault(Fault::InvalidTss(code))
+                Abort::Trap(Trap::Fault(Fault::GeneralProtection(code))) => {
+                    Abort::from(Fault::InvalidTss(code))
                 }
                 other => other,
             })?;

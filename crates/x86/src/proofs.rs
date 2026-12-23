@@ -4,7 +4,7 @@
 use femu_bus::Width;
 
 use crate::alu::{self, AF, CF, DoubleShiftWidth, OF, PF, SF, STATUS, Shift, ZF};
-use crate::cpu::{CR0_PG, Cpu, EFER_LMA, Env, Fault, Trap};
+use crate::cpu::{Abort, CR0_PG, Cpu, EFER_LMA, Env, Fault, Trap};
 use crate::crypto;
 use crate::pcmpstr::{self, Lengths};
 use crate::simd;
@@ -566,7 +566,10 @@ fn translate_as_non_canonical_gp_fault() {
         pte: 0,
     };
     let res = cpu.translate_as(&mut env, vaddr, kani::any(), kani::any(), kani::any());
-    assert!(matches!(res, Err(Trap::Fault(Fault::GeneralProtection(0)))));
+    assert!(matches!(
+        res,
+        Err(Abort::Trap(Trap::Fault(Fault::GeneralProtection(0))))
+    ));
 }
 
 #[kani::proof]
@@ -609,7 +612,7 @@ fn translate_as_legacy32_tlb_refines_walk() {
     let cold = cpu.translate_as(&mut env, vaddr, w2, f2, u2);
     match (warm, cold) {
         (Ok(a), Ok(b)) => assert_eq!(a, b),
-        (Err(Trap::Fault(a)), Err(Trap::Fault(b))) => assert_eq!(a, b),
+        (Err(Abort::Trap(Trap::Fault(a))), Err(Abort::Trap(Trap::Fault(b)))) => assert_eq!(a, b),
         _ => panic!("warm TLB result disagreed with cold page-table walk"),
     }
 }
@@ -653,7 +656,7 @@ fn translate_as_ia32e_tlb_refines_walk() {
     let cold = cpu.translate_as(&mut env, vaddr, w2, f2, u2);
     match (warm, cold) {
         (Ok(a), Ok(b)) => assert_eq!(a, b),
-        (Err(Trap::Fault(a)), Err(Trap::Fault(b))) => assert_eq!(a, b),
+        (Err(Abort::Trap(Trap::Fault(a))), Err(Abort::Trap(Trap::Fault(b)))) => assert_eq!(a, b),
         _ => panic!("warm TLB result disagreed with cold IA-32e page-table walk"),
     }
 }

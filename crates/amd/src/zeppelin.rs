@@ -2263,6 +2263,12 @@ impl Chipset for Zeppelin {
         self.peer_fabric.drain_released_cores(out);
     }
 
+    fn interrupt_held_back(&self) -> bool {
+        self.ioapic.requesting()
+            || self.nbio_ioapic.requesting()
+            || self.peer_fabric.interrupt_requested()
+    }
+
     fn interrupt_pending(&mut self) -> bool {
         let iommu = &self.iommu;
         let ram = &mut self.ram;

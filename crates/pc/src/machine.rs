@@ -4,7 +4,7 @@
 use std::io;
 
 use femu_bus::{Clock, Device, Hit, HitKind, Width};
-use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
+use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
 use crate::car::{self, CacheAsRam};
@@ -18,7 +18,7 @@ use crate::{
 
 /// Devices catch up with the clock, and interrupts are looked for, once per
 /// this many instructions.
-const QUANTUM: u64 = 64;
+pub(crate) const QUANTUM: u64 = 64;
 const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
@@ -62,29 +62,29 @@ pub struct Machine<C: Chipset> {
     /// The boot processor first.
     pub cpus: Vec<Cpu>,
     /// Processors that were reset by INIT and wait for a start-up command.
-    waiting: Vec<bool>,
+    pub(crate) waiting: Vec<bool>,
     /// Processors with a system management interrupt to take.
-    smi: Vec<bool>,
+    pub(crate) smi: Vec<bool>,
     /// The state RESET# and INIT leave a processor in, with the model's
     /// signature, vendor, SMM format, XSAVE layout, and ISA features.
     reset_state: Cpu,
     /// Initial `CS.base` for cores released at the reset vector (default `0xffff_0000`,
     /// overridden on AMD PSP platforms where the reset image is loaded in RAM).
     reset_cs_base: u64,
-    decode_cache: DecodeCache,
+    pub(crate) decode_cache: DecodeCache,
     pub system: System<C>,
 }
 
 /// Per-core state outside the instruction interpreter.
-struct CoreState {
-    topology: CpuTopology,
-    lapic: LocalApic,
+pub(crate) struct CoreState {
+    pub topology: CpuTopology,
+    pub lapic: LocalApic,
     cr0: u64,
     cache: CacheAsRam,
     /// Revision of the microcode update loaded on this core; zero for none.
     microcode_revision: u64,
     /// A C-state I/O read waits for a wake signal, even with IF clear.
-    cc6: bool,
+    pub cc6: bool,
     /// A parked AP can be back in wait-for-SIPI after firmware ran on it.
     /// Like the routing MSRs, this survives an INIT IPI.
     started: bool,
@@ -111,17 +111,17 @@ impl CoreState {
 pub struct System<C: Chipset> {
     pub chipset: C,
     /// Per-core state (local APIC, CR0, CAR, microcode revision).
-    cores: Vec<CoreState>,
+    pub(crate) cores: Vec<CoreState>,
     /// The processor whose instruction is being executed.
-    current: usize,
+    pub(crate) current: usize,
     /// Whether the current processor is in system management mode.
-    smm: bool,
+    pub(crate) smm: bool,
     pages: Pages,
     cpuid: fn(u32, u32, CpuTopology) -> [u32; 4],
     vendor: CpuVendor,
     msrs: MsrBank,
     tsc_mhz: u64,
-    clock: Clock,
+    pub(crate) clock: Clock,
     pub trace: Trace,
     /// Instructions executed, counting the time spent halted as if it had
     /// been spent executing.
@@ -566,7 +566,7 @@ impl<C: Chipset> System<C> {
     /// Fills `buf` with the code at `addr` if that needs no decode. Debug
     /// builds compare it with what the chipset has there.
     #[inline]
-    fn known_code(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+    pub(crate) fn known_code(&mut self, addr: u64, buf: &mut [u8]) -> bool {
         let access = Access {
             write: false,
             fetch: true,
@@ -614,9 +614,40 @@ impl<C: Chipset> System<C> {
         Some(bytes)
     }
 
+    /// Reads memory that needs no decode.
+    #[inline]
+    pub(crate) fn read_known(&mut self, addr: u64, width: Width, access: Access) -> Option<u64> {
+        if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
+            return Some(self.chipset.ram().read(offset, width));
+        }
+        let bytes = self.known_cached(addr, width.bytes(), access)?;
+        let mut value = [0; 8];
+        value[..bytes.len()].copy_from_slice(bytes);
+        Some(u64::from_le_bytes(value))
+    }
+
+    /// Writes memory that needs no decode, or says that `addr` is not that.
+    #[inline]
+    pub(crate) fn write_known(
+        &mut self,
+        addr: u64,
+        width: Width,
+        value: u64,
+        access: Access,
+    ) -> bool {
+        if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
+            self.chipset.ram().write(offset, width, value);
+        } else if let Some(bytes) = self.known_cached(addr, width.bytes(), access) {
+            bytes.copy_from_slice(&value.to_le_bytes()[..bytes.len()]);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// SMRAM decodes differently in SMM, and devices that check for SMM learn
     /// of it from the next access the chipset decodes.
-    fn set_smm(&mut self, smm: bool) {
+    pub(crate) fn set_smm(&mut self, smm: bool) {
         if self.smm != smm {
             self.smm = smm;
             self.pages.forget();
@@ -807,15 +838,8 @@ impl<C: Chipset> Env for System<C> {
             smm: self.smm,
             ..Access::default()
         };
-        if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
-            return self.chipset.ram().read(offset, width);
-        }
-        if let Some(bytes) = self.known_cached(addr, width.bytes(), access) {
-            let mut value = [0; 8];
-            value[..bytes.len()].copy_from_slice(bytes);
-            return u64::from_le_bytes(value);
-        }
-        self.access(Space::Memory, addr, width, None)
+        self.read_known(addr, width, access)
+            .unwrap_or_else(|| self.access(Space::Memory, addr, width, None))
     }
 
     fn mem_write(&mut self, addr: u64, width: Width, value: u64) {
@@ -824,14 +848,9 @@ impl<C: Chipset> Env for System<C> {
             fetch: false,
             smm: self.smm,
         };
-        if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
-            return self.chipset.ram().write(offset, width, value);
+        if !self.write_known(addr, width, value, access) {
+            self.access(Space::Memory, addr, width, Some(value));
         }
-        if let Some(bytes) = self.known_cached(addr, width.bytes(), access) {
-            bytes.copy_from_slice(&value.to_le_bytes()[..bytes.len()]);
-            return;
-        }
-        self.access(Space::Memory, addr, width, Some(value));
     }
 
     fn fetch(&mut self, addr: u64, buf: &mut [u8]) {
@@ -1099,6 +1118,10 @@ impl From<Stop> for StopReason {
 }
 
 impl<C: Chipset> Runnable for Machine<C> {
+    fn burst(&mut self, limit: u64, recent: &mut Recent) {
+        self.run_burst(limit, recent);
+    }
+
     fn step(&mut self) -> Result<(), StopReason> {
         Machine::step(self).map_err(StopReason::from)
     }

@@ -1898,6 +1898,10 @@ impl Chipset for Sp3 {
         events
     }
 
+    fn interrupt_held_back(&self) -> bool {
+        self.ioapic.requesting() || self.fabric.interrupt_requested()
+    }
+
     fn interrupt_pending(&mut self) -> bool {
         let (fabric, ram) = (&self.fabric, &mut self.ram);
         let fch = self
