@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Reg, Width};
 use femu_pci::{Function, Identity};
+use tock_registers::register_bitfields;
 
 use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
 use crate::transaction::{self, Pid, Target};
@@ -14,9 +15,80 @@ use crate::violation::Violation;
 pub const OHCI_MMIO_LEN: u64 = 0x1000;
 
 const FRAME_NS: u64 = 1_000_000;
-const TD_CC_DEVICE_NOT_RESPONDING: u32 = 5;
-const TD_CC_SHIFT: u32 = 28;
-const TD_CTRL_PRESERVE_MASK: u32 = 0x0fff_ffff;
+/// ED and TD pointers keep their flags below the address.
+const LINK_ADDRESS: u32 = !0xf;
+
+register_bitfields![u32,
+    Control [
+        PERIODIC_LIST_EN OFFSET(2) NUMBITS(1) [],
+        CONTROL_LIST_EN OFFSET(4) NUMBITS(1) [],
+        BULK_LIST_EN OFFSET(5) NUMBITS(1) [],
+        /// `HCFS`, the functional state.
+        STATE OFFSET(6) NUMBITS(2) [
+            Operational = 2,
+        ],
+    ],
+    CommandStatus [
+        RESET OFFSET(0) NUMBITS(1) [],
+    ],
+    /// `HcInterruptStatus`, `HcInterruptEnable` and `HcInterruptDisable`.
+    Interrupt [
+        DONE_HEAD_WRITTEN OFFSET(1) NUMBITS(1) [],
+        START_OF_FRAME OFFSET(2) NUMBITS(1) [],
+        MASTER_ENABLE OFFSET(31) NUMBITS(1) [],
+    ],
+    RhStatus [
+        SET_GLOBAL_POWER OFFSET(16) NUMBITS(1) [],
+    ],
+    /// `HcRhPortStatus` as firmware reads it.
+    PortStatus [
+        CONNECTED OFFSET(0) NUMBITS(1) [],
+        ENABLED OFFSET(1) NUMBITS(1) [],
+        RESET OFFSET(4) NUMBITS(1) [],
+        POWERED OFFSET(8) NUMBITS(1) [],
+        LOW_SPEED OFFSET(9) NUMBITS(1) [],
+        CONNECT_CHANGE OFFSET(16) NUMBITS(1) [],
+        ENABLE_CHANGE OFFSET(17) NUMBITS(1) [],
+        RESET_CHANGE OFFSET(20) NUMBITS(1) [],
+    ],
+    /// `HcRhPortStatus` as firmware writes it.
+    PortCommand [
+        CLEAR_ENABLE OFFSET(0) NUMBITS(1) [],
+        SET_RESET OFFSET(4) NUMBITS(1) [],
+        SET_POWER OFFSET(8) NUMBITS(1) [],
+        CLEAR_POWER OFFSET(9) NUMBITS(1) [],
+        CONNECT_CHANGE OFFSET(16) NUMBITS(1) [],
+        ENABLE_CHANGE OFFSET(17) NUMBITS(1) [],
+        RESET_CHANGE OFFSET(20) NUMBITS(1) [],
+    ],
+    EdControl [
+        DEVICE OFFSET(0) NUMBITS(7) [],
+        ENDPOINT OFFSET(7) NUMBITS(4) [],
+        /// Other values take the direction from the TD.
+        DIRECTION OFFSET(11) NUMBITS(2) [
+            Out = 1,
+            In = 2,
+        ],
+        SKIP OFFSET(14) NUMBITS(1) [],
+    ],
+    EdHead [
+        HALTED OFFSET(0) NUMBITS(1) [],
+        TOGGLE_CARRY OFFSET(1) NUMBITS(1) [],
+    ],
+    TdControl [
+        DIRECTION OFFSET(19) NUMBITS(2) [
+            Setup = 0,
+            Out = 1,
+            In = 2,
+        ],
+        CONDITION OFFSET(28) NUMBITS(4) [
+            NoError = 0,
+            Stall = 4,
+            DeviceNotResponding = 5,
+            DataOverrun = 8,
+        ],
+    ],
+];
 
 /// Strict OHCI host controller attached to a [`SharedBus`].
 pub struct OhciController {
@@ -29,10 +101,10 @@ pub struct OhciController {
     dma: DmaBus,
     violations: Vec<Violation>,
 
-    control: u32,
-    cmd_status: u32,
-    int_status: u32,
-    int_enable: u32,
+    control: Reg<u32, Control::Register>,
+    cmd_status: Reg<u32, CommandStatus::Register>,
+    int_status: Reg<u32, Interrupt::Register>,
+    int_enable: Reg<u32, Interrupt::Register>,
     hcca: u32,
     ctrl_head_ed: u32,
     bulk_head_ed: u32,
@@ -69,10 +141,10 @@ impl OhciController {
             clock,
             dma: DmaBus::new(DmaConfig::BIT32),
             violations: Vec::new(),
-            control: 0,
-            cmd_status: 0,
-            int_status: 0,
-            int_enable: 0,
+            control: Reg::default(),
+            cmd_status: Reg::default(),
+            int_status: Reg::default(),
+            int_enable: Reg::default(),
             hcca: 0,
             ctrl_head_ed: 0,
             bulk_head_ed: 0,
@@ -131,15 +203,19 @@ impl OhciController {
         out
     }
 
+    fn operational(&self) -> bool {
+        self.control.matches_all(Control::STATE::Operational)
+    }
+
     pub fn check_quiesced(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        if ((self.control >> 6) & 3) == 2 {
+        if self.operational() {
             errs.push("OHCI HcControl.HCFS is still Operational after handoff".into());
         }
-        if self.int_enable & 0x8000_0000 != 0 {
+        if self.int_enable.is_set(Interrupt::MASTER_ENABLE) {
             errs.push(format!(
                 "OHCI HcInterruptEnable={:#x} still has MIE set after handoff",
-                self.int_enable
+                self.int_enable.get()
             ));
         }
         for v in &self.violations {
@@ -153,7 +229,7 @@ impl OhciController {
 
     pub fn next_event_ns(&self) -> Option<u64> {
         let mut earliest = self.bus.borrow().next_event_ns();
-        if ((self.control >> 6) & 3) == 2 && self.control & (1 << 2) != 0 {
+        if self.operational() && self.control.is_set(Control::PERIODIC_LIST_EN) {
             let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
             earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
         }
@@ -165,37 +241,24 @@ impl OhciController {
         let Some(port) = bus.ports.get(self.port_offset + index) else {
             return 0;
         };
+        let powered = PortStatus::POWERED.val(port.is_powered().into());
         if port.owner != self.owner {
-            return u32::from(port.is_powered()) << 8;
+            return powered.value;
         }
-        let mut val = 0u32;
-        if port.is_connected() {
-            val |= 1 << 0;
-            if let Some(dev) = port.device.as_ref()
-                && dev.speed() == UsbSpeed::Low
-            {
-                val |= 1 << 9;
-            }
-        }
-        if port.is_enabled() {
-            val |= 1 << 1;
-        }
-        if port.is_resetting() {
-            val |= 1 << 4;
-        }
-        if port.is_powered() {
-            val |= 1 << 8;
-        }
-        if port.connect_change {
-            val |= 1 << 16;
-        }
-        if port.enable_change {
-            val |= 1 << 17;
-        }
-        if port.reset_change {
-            val |= 1 << 20;
-        }
-        val
+        let low_speed = port.is_connected()
+            && port
+                .device
+                .as_ref()
+                .is_some_and(|dev| dev.speed() == UsbSpeed::Low);
+        (powered
+            + PortStatus::CONNECTED.val(port.is_connected().into())
+            + PortStatus::LOW_SPEED.val(low_speed.into())
+            + PortStatus::ENABLED.val(port.is_enabled().into())
+            + PortStatus::RESET.val(port.is_resetting().into())
+            + PortStatus::CONNECT_CHANGE.val(port.connect_change.into())
+            + PortStatus::ENABLE_CHANGE.val(port.enable_change.into())
+            + PortStatus::RESET_CHANGE.val(port.reset_change.into()))
+        .value
     }
 
     fn write_port(&mut self, index: usize, val: u32) {
@@ -206,34 +269,35 @@ impl OhciController {
         if port.owner != self.owner {
             return;
         }
-        if val & (1 << 0) != 0 {
+        let val = Reg::<u32, PortCommand::Register>::new(val);
+        if val.is_set(PortCommand::CLEAR_ENABLE) {
             port.disable();
         }
-        if val & (1 << 4) != 0 {
+        if val.is_set(PortCommand::SET_RESET) {
             port.finish_reset(true);
         }
-        if val & (1 << 8) != 0 {
+        if val.is_set(PortCommand::SET_POWER) {
             port.set_power(true);
         }
-        if val & (1 << 9) != 0 {
+        if val.is_set(PortCommand::CLEAR_POWER) {
             port.set_power(false);
         }
-        if val & (1 << 16) != 0 {
+        if val.is_set(PortCommand::CONNECT_CHANGE) {
             port.connect_change = false;
         }
-        if val & (1 << 17) != 0 {
+        if val.is_set(PortCommand::ENABLE_CHANGE) {
             port.enable_change = false;
         }
-        if val & (1 << 20) != 0 {
+        if val.is_set(PortCommand::RESET_CHANGE) {
             port.reset_change = false;
         }
     }
 
     fn hc_reset(&mut self) {
-        self.control = 0;
-        self.cmd_status = 0;
-        self.int_status = 0;
-        self.int_enable = 0;
+        self.control.set(0);
+        self.cmd_status.set(0);
+        self.int_status.set(0);
+        self.int_enable.set(0);
         self.hcca = 0;
         self.ctrl_head_ed = 0;
         self.bulk_head_ed = 0;
@@ -254,7 +318,7 @@ impl OhciController {
     pub fn process(&mut self, ram: &mut Ram) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
-        if ((self.control >> 6) & 3) != 2 {
+        if !self.operational() {
             return;
         }
 
@@ -264,7 +328,7 @@ impl OhciController {
             let steps = ((now - self.last_frame_ns) / FRAME_NS) as u32;
             self.last_frame_ns += u64::from(steps) * FRAME_NS;
             self.fm_number = self.fm_number.wrapping_add(steps) & 0xffff;
-            self.int_status |= 1 << 2; // SF (StartOfFrame)
+            self.int_status.modify(Interrupt::START_OF_FRAME::SET);
             new_frame = true;
             if self.hcca != 0 {
                 self.dma.write_u32(
@@ -277,13 +341,13 @@ impl OhciController {
             }
         }
 
-        if self.control & (1 << 4) != 0 && self.ctrl_head_ed != 0 {
+        if self.control.is_set(Control::CONTROL_LIST_EN) && self.ctrl_head_ed != 0 {
             self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
         }
-        if self.control & (1 << 5) != 0 && self.bulk_head_ed != 0 {
+        if self.control.is_set(Control::BULK_LIST_EN) && self.bulk_head_ed != 0 {
             self.process_ed_list(ram, u64::from(self.bulk_head_ed));
         }
-        if new_frame && self.control & (1 << 2) != 0 && self.hcca != 0 {
+        if new_frame && self.control.is_set(Control::PERIODIC_LIST_EN) && self.hcca != 0 {
             let slot = u64::from(self.fm_number & 31);
             if let Some(head) =
                 self.dma
@@ -296,7 +360,10 @@ impl OhciController {
 
         // Publish Done Queue into HCCA.HccaDoneHead and set WDH (OHCI 1.0a §5.2.9),
         // including any TDs that retired while WDH was previously latched.
-        if self.done_head != 0 && self.hcca != 0 && (self.int_status & (1 << 1)) == 0 {
+        if self.done_head != 0
+            && self.hcca != 0
+            && !self.int_status.is_set(Interrupt::DONE_HEAD_WRITTEN)
+        {
             self.dma.write_u32(
                 ram,
                 "ohci_hcca_dh",
@@ -305,7 +372,7 @@ impl OhciController {
                 self.done_head,
             );
             self.done_head = 0;
-            self.int_status |= 1 << 1; // WDH
+            self.int_status.modify(Interrupt::DONE_HEAD_WRITTEN::SET);
         }
     }
 
@@ -327,22 +394,18 @@ impl OhciController {
                 break;
             };
 
-            let skip = flags & (1 << 14) != 0;
-            let halted = head_p & 1 != 0;
-            if !skip && !halted {
-                let dev_addr = (flags & 0x7f) as u8;
-                let endpoint = ((flags >> 7) & 0x0f) as u8;
-                let ed_dir = (flags >> 11) & 3;
-                let tail = tail_p & !0xf;
+            let ed = Reg::<u32, EdControl::Register>::new(flags);
+            let halted = Reg::<u32, EdHead::Register>::new(head_p).is_set(EdHead::HALTED);
+            if !ed.is_set(EdControl::SKIP) && !halted {
+                let tail = tail_p & LINK_ADDRESS;
 
                 for _ in 0..32 {
-                    let td_addr = u64::from(head_p & !0xf);
-                    if (head_p & !0xf) == tail || td_addr == 0 {
+                    let head = head_p & LINK_ADDRESS;
+                    if head == tail || head == 0 {
                         break;
                     }
-                    let Some((next_td, halt)) =
-                        self.execute_td(ram, td_addr, dev_addr, endpoint, ed_dir)
-                    else {
+                    let td_addr = u64::from(head);
+                    let Some((next_td, halt)) = self.execute_td(ram, td_addr, ed) else {
                         break;
                     };
                     // Link retired TD onto Done Queue.
@@ -350,7 +413,10 @@ impl OhciController {
                         .write_u32(ram, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
                     self.done_head = td_addr as u32;
 
-                    head_p = (next_td & !0xf) | (head_p & 2) | u32::from(halt);
+                    let toggle =
+                        Reg::<u32, EdHead::Register>::new(head_p).read(EdHead::TOGGLE_CARRY);
+                    let flags = EdHead::HALTED.val(halt.into()) + EdHead::TOGGLE_CARRY.val(toggle);
+                    head_p = (next_td & LINK_ADDRESS) | flags.value;
                     self.dma
                         .write_u32(ram, "ohci_ed_head_wb", ed_addr + 8, 4, head_p);
                     if halt {
@@ -358,7 +424,7 @@ impl OhciController {
                     }
                 }
             }
-            ed_addr = u64::from(next_ed & !0xf);
+            ed_addr = u64::from(next_ed & LINK_ADDRESS);
         }
     }
 
@@ -387,24 +453,24 @@ impl OhciController {
         &mut self,
         ram: &mut Ram,
         td_addr: u64,
-        dev_addr: u8,
-        endpoint: u8,
-        ed_dir: u32,
+        ed: Reg<u32, EdControl::Register>,
     ) -> Option<(u32, bool)> {
         let ctrl = self.dma.read_u32(ram, "ohci_td_ctrl", td_addr, 16)?;
+        let mut ctrl = Reg::<u32, TdControl::Register>::new(ctrl);
         let cbp = self.dma.read_u32(ram, "ohci_td_cbp", td_addr + 4, 4)?;
         let next_td = self.dma.read_u32(ram, "ohci_td_next", td_addr + 8, 4)?;
         let be = self.dma.read_u32(ram, "ohci_td_be", td_addr + 12, 4)?;
 
-        let direction = match ed_dir {
-            1 | 2 => ed_dir,
-            _ => (ctrl >> 19) & 3,
-        };
-        let pid = match direction {
-            0 => Some(Pid::Setup),
-            1 => Some(Pid::Out),
-            2 => Some(Pid::In),
-            _ => None,
+        let pid = match ed.read_as_enum(EdControl::DIRECTION) {
+            Some(EdControl::DIRECTION::Value::Out) => Some(Pid::Out),
+            Some(EdControl::DIRECTION::Value::In) => Some(Pid::In),
+            None => ctrl.read_as_enum(TdControl::DIRECTION).map(
+                |direction: TdControl::DIRECTION::Value| match direction {
+                    TdControl::DIRECTION::Value::Setup => Pid::Setup,
+                    TdControl::DIRECTION::Value::Out => Pid::Out,
+                    TdControl::DIRECTION::Value::In => Pid::In,
+                },
+            ),
         };
         let Some(segs) = Self::td_segments(cbp, be) else {
             self.violations
@@ -413,6 +479,7 @@ impl OhciController {
         };
         let total_len = segs[0].1 + segs[1].1;
 
+        let endpoint = ed.read(EdControl::ENDPOINT) as u8;
         let result = if endpoint == 0 && pid == Some(Pid::Setup) && total_len != 8 {
             TransferResult::TransactionError
         } else {
@@ -422,7 +489,7 @@ impl OhciController {
                 &mut self.violations,
                 Target {
                     owner: self.owner,
-                    address: dev_addr,
+                    address: ed.read(EdControl::DEVICE) as u8,
                     endpoint,
                 },
                 pid,
@@ -448,9 +515,9 @@ impl OhciController {
                             1,
                             &data[done..done + take],
                         ) {
-                            let new_ctrl = (ctrl & TD_CTRL_PRESERVE_MASK)
-                                | (TD_CC_DEVICE_NOT_RESPONDING << TD_CC_SHIFT);
-                            self.dma.write_u32(ram, "ohci_td_err", td_addr, 4, new_ctrl);
+                            ctrl.modify(TdControl::CONDITION::DeviceNotResponding);
+                            self.dma
+                                .write_u32(ram, "ohci_td_err", td_addr, 4, ctrl.get());
                             return Some((next_td, true));
                         }
                         done += take;
@@ -465,20 +532,21 @@ impl OhciController {
                 } else {
                     0
                 };
-                let new_ctrl = ctrl & 0x0fff_ffff;
-                self.dma.write_u32(ram, "ohci_td_wb", td_addr, 4, new_ctrl);
+                ctrl.modify(TdControl::CONDITION::NoError);
+                self.dma
+                    .write_u32(ram, "ohci_td_wb", td_addr, 4, ctrl.get());
                 self.dma
                     .write_u32(ram, "ohci_td_cbp_wb", td_addr + 4, 4, new_cbp);
                 Some((next_td, false))
             }
             TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
-                let cc: u32 = match result {
-                    TransferResult::Stall => 4,
-                    TransferResult::Babble => 8,
-                    _ => 5,
-                };
-                let new_ctrl = (ctrl & 0x0fff_ffff) | (cc << 28);
-                self.dma.write_u32(ram, "ohci_td_err", td_addr, 4, new_ctrl);
+                ctrl.modify(match result {
+                    TransferResult::Stall => TdControl::CONDITION::Stall,
+                    TransferResult::Babble => TdControl::CONDITION::DataOverrun,
+                    _ => TdControl::CONDITION::DeviceNotResponding,
+                });
+                self.dma
+                    .write_u32(ram, "ohci_td_err", td_addr, 4, ctrl.get());
                 Some((next_td, true))
             }
         }
@@ -506,10 +574,10 @@ impl Device for OhciController {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let val: u32 = match offset & !3 {
             0x00 => 0x10,
-            0x04 => self.control,
-            0x08 => self.cmd_status,
-            0x0c => self.int_status,
-            0x10 | 0x14 => self.int_enable,
+            0x04 => self.control.get(),
+            0x08 => self.cmd_status.get(),
+            0x0c => self.int_status.get(),
+            0x10 | 0x14 => self.int_enable.get(),
             0x18 => self.hcca,
             0x20 => self.ctrl_head_ed,
             0x28 => self.bulk_head_ed,
@@ -530,23 +598,24 @@ impl Device for OhciController {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let val = value as u32;
         match offset & !3 {
-            0x04 => self.control = val,
+            0x04 => self.control.set(val),
             0x08 => {
-                if val & 1 != 0 {
+                let command = Reg::<u32, CommandStatus::Register>::new(val);
+                if command.is_set(CommandStatus::RESET) {
                     self.hc_reset();
                 } else {
-                    self.cmd_status = val & !1;
+                    self.cmd_status = command;
                 }
             }
-            0x0c => self.int_status &= !val,
-            0x10 => self.int_enable |= val,
-            0x14 => self.int_enable &= !val,
+            0x0c => self.int_status = Reg::new(self.int_status.get() & !val),
+            0x10 => self.int_enable = Reg::new(self.int_enable.get() | val),
+            0x14 => self.int_enable = Reg::new(self.int_enable.get() & !val),
             0x18 => self.hcca = val & !0xff,
-            0x20 => self.ctrl_head_ed = val & !0xf,
-            0x28 => self.bulk_head_ed = val & !0xf,
+            0x20 => self.ctrl_head_ed = val & LINK_ADDRESS,
+            0x28 => self.bulk_head_ed = val & LINK_ADDRESS,
             0x34 => self.fm_interval = val,
             0x50 => {
-                if val & (1 << 16) != 0 {
+                if Reg::<u32, RhStatus::Register>::new(val).is_set(RhStatus::SET_GLOBAL_POWER) {
                     let mut bus = self.bus.borrow_mut();
                     for i in 0..usize::from(self.num_ports) {
                         if let Some(port) = bus.ports.get_mut(self.port_offset + i)
