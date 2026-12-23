@@ -11,7 +11,8 @@ use crate::cpu::{
     CR0_EM, CR0_PG, CR4_FSGSBASE, CR4_OSFXSR, CR4_OSXSAVE, CR4_PCE, CR4_SMAP, Cpu, CpuVendor,
     EFER_LMA, EFER_LME, EFER_SCE, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
     IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
-    IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Segment, Table, is_canonical, unimplemented,
+    IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, MonitoredLine, Segment, Table, is_canonical,
+    unimplemented,
 };
 use crate::decode::Decoded;
 use crate::isa::{Extension, FeatureSet};
@@ -316,6 +317,17 @@ impl Cpu {
         gpr_only || self.cr4 & (1 << 18) != 0 && self.xcr0 & 0b110 == 0b110
     }
 
+    /// The extensions MONITOR and MWAIT are asked for: RCX in 64-bit code, ECX
+    /// elsewhere.
+    fn wait_extensions(&self) -> u64 {
+        let rcx = self.gpr[gpr::CX];
+        if self.bitness() == 64 {
+            rcx
+        } else {
+            rcx & 0xffff_ffff
+        }
+    }
+
     fn require_cpl0(&self) -> Exec {
         if self.protected() && self.cpl() != 0 {
             return Err(Fault::GeneralProtection(0).into());
@@ -508,15 +520,13 @@ impl Cpu {
         let carry = self.flags & CF != 0;
         match instr.mnemonic() {
             // One instruction at a time and no store buffer: every access is
-            // already ordered. MONITOR/MWAIT may wake spuriously.
+            // already ordered. MWAITX may wake spuriously.
             M::Nop
             | M::Pause
             | M::Wait
             | M::Mfence
             | M::Lfence
             | M::Sfence
-            | M::Monitor
-            | M::Mwait
             | M::Monitorx
             | M::Mwaitx
             | M::Prefetcht0
@@ -2288,6 +2298,43 @@ impl Cpu {
             M::Hlt => {
                 self.require_cpl0()?;
                 self.halted = true;
+                self.monitor = None;
+            }
+            // Both are privileged by raising #UD, and #GP for an unknown extension.
+            M::Monitor | M::Mwait if self.protected() && self.cpl() != 0 => {
+                return Err(Fault::InvalidOpcode.into());
+            }
+            M::Monitor if self.wait_extensions() != 0 => {
+                return Err(Fault::GeneralProtection(0).into());
+            }
+            M::Mwait if self.wait_extensions() > 1 => {
+                return Err(Fault::GeneralProtection(0).into());
+            }
+            M::Monitor => {
+                let segment = match instr.segment_prefix() {
+                    Register::None => seg::DS,
+                    prefix => prefix.number(),
+                };
+                let mask = match instr.code() {
+                    Code::Monitorw => 0xffff,
+                    Code::Monitord => 0xffff_ffff,
+                    _ => u64::MAX,
+                };
+                let linear = self.linear(segment, self.gpr[gpr::AX] & mask);
+                let addr = self.translate(env, linear, false, false)?;
+                self.monitor = MonitoredLine::arm(env, addr);
+            }
+            // With ECX[0] set, masked interrupts wake the processor too. Return
+            // at once then, as if one had.
+            M::Mwait => {
+                let armed = self.monitor.take();
+                if self.wait_extensions() == 0
+                    && let Some(line) = armed
+                    && line.unchanged(env)
+                {
+                    self.monitor = armed;
+                    self.halted = true;
+                }
             }
             M::Rsm => self.resume_from_smm(env)?,
 

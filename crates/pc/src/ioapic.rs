@@ -143,6 +143,17 @@ impl IoApic {
         }
     }
 
+    /// Pins that could be ready: an edge is latched, or the level is high and
+    /// not in service.
+    fn requesting_pins(&self) -> impl Iterator<Item = usize> + use<> {
+        let mut pins = self.pending | (self.line_level & !self.remote_irr);
+        std::iter::from_fn(move || {
+            let pin = pins.checked_ilog2()?;
+            pins &= !(1 << pin);
+            Some(pin as usize)
+        })
+    }
+
     fn pin_ready_with(
         &self,
         pin: usize,
@@ -184,7 +195,7 @@ impl IoApic {
         &self,
         mut resolve: impl FnMut(u64) -> Option<u8>,
     ) -> Option<u8> {
-        (0..self.pins)
+        self.requesting_pins()
             .filter_map(|pin| self.pin_ready_with(pin, &mut resolve))
             .max()
     }

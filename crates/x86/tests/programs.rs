@@ -30,6 +30,11 @@ impl Env for Flat {
         self.ram[at..at + width.bytes() as usize].copy_from_slice(&bytes[..width.bytes() as usize]);
     }
 
+    fn peek(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+        buf.copy_from_slice(&self.ram[addr as usize..][..buf.len()]);
+        true
+    }
+
     fn io_read(&mut self, port: u16, _width: Width) -> u64 {
         u64::from(port) + 1
     }
@@ -734,6 +739,71 @@ fn tlb_survives_live_pde_split_until_cr3_reload() {
     assert!(cpu.halted);
     let pde = u64::from_le_bytes(env.ram[0x3000..0x3008].try_into().unwrap());
     assert_eq!(pde & !0x60, 0x6003);
+}
+
+/// The idle loop of an application processor: interrupts off, asleep until
+/// another processor stores to the monitored line.
+#[test]
+fn mwait_sleeps_until_the_monitored_line_changes() {
+    const MAILBOX: usize = 0x4040;
+    let (mut cpu, mut env) = machine(|a| {
+        a.cli()?;
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        for _ in 0..2 {
+            a.mov(ax, MAILBOX as u32)?;
+            a.monitor()?;
+            a.nop()?;
+            a.mwait()?;
+            a.inc(ebx)?;
+        }
+        a.hlt()?;
+        Ok(())
+    });
+    assert_eq!(run_to_halt(&mut cpu, &mut env), 7);
+    assert!(cpu.in_mwait());
+
+    // A store next to the line does not wake the processor, one inside it does.
+    env.ram[MAILBOX + 64] = 1;
+    cpu.poll_monitor(&mut env);
+    assert_eq!(cpu.step(&mut env), Ok(Outcome::Halted));
+    env.ram[MAILBOX + 63] = 1;
+    cpu.poll_monitor(&mut env);
+
+    // INC, MOV, MONITOR; then a store that lands before MWAIT keeps it awake.
+    for _ in 0..3 {
+        assert_eq!(cpu.step(&mut env), Ok(Outcome::Retired));
+    }
+    env.ram[MAILBOX] = 1;
+    run_to_halt(&mut cpu, &mut env);
+    assert!(!cpu.in_mwait(), "the final HLT is not an MWAIT");
+    assert_eq!(reg32(&cpu, gpr::BX), 2);
+}
+
+/// An SMI ends MWAIT; RSM must not put the processor back to sleep with
+/// nothing left to wake it.
+#[test]
+fn rsm_returns_behind_an_interrupted_mwait() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.mov(ax, 0x4040u32)?;
+        a.monitor()?;
+        a.mwait()?;
+        a.mov(bx, 0x1234u32)?;
+        a.hlt()?;
+        Ok(())
+    });
+    let handler = assemble(16, 0x8000, |a| a.rsm());
+    let entry = cpu.smbase as usize + 0x8000;
+    env.ram[entry..entry + handler.len()].copy_from_slice(&handler);
+
+    run_to_halt(&mut cpu, &mut env);
+    assert!(cpu.in_mwait());
+    cpu.enter_smm(&mut env);
+    run_to_halt(&mut cpu, &mut env);
+    assert!(!cpu.in_mwait());
+    assert_eq!(reg32(&cpu, gpr::BX) & 0xffff, 0x1234);
 }
 
 /// Real mode to 32-bit protected mode and back, assembled with iced-x86.

@@ -19,6 +19,9 @@ use crate::{
 /// Devices catch up with the clock, and interrupts are looked for, once per
 /// this many instructions.
 pub(crate) const QUANTUM: u64 = 64;
+/// Longest sleep in MWAIT. The machine sees a changed line, not a store of the
+/// same value, so a wake it misses must not last.
+const MWAIT_LIMIT_NS: u64 = 1_000_000;
 const IA32_APIC_BASE: u32 = 0x1b;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
@@ -63,6 +66,8 @@ pub struct Machine<C: Chipset> {
     pub cpus: Vec<Cpu>,
     /// Processors that were reset by INIT and wait for a start-up command.
     pub(crate) waiting: Vec<bool>,
+    /// When every processor still in MWAIT is woken.
+    mwait_deadline: u64,
     /// Processors with a system management interrupt to take.
     pub(crate) smi: Vec<bool>,
     /// The state RESET# and INIT leave a processor in, with the model's
@@ -129,6 +134,8 @@ pub struct System<C: Chipset> {
     fast_forward: bool,
     idle_time_reads: u32,
     fetched_unmapped: Option<u64>,
+    /// WRMSR wrote `SMM_BASE`, which the processor holds a copy of.
+    smbase_written: bool,
     trace_error: Option<io::Error>,
 }
 
@@ -182,6 +189,7 @@ impl<C: Chipset> Machine<C> {
             reset_state,
             reset_cs_base: 0xffff_0000,
             decode_cache,
+            mwait_deadline: 0,
             system: System {
                 chipset,
                 cores: topologies
@@ -201,6 +209,7 @@ impl<C: Chipset> Machine<C> {
                 fast_forward: false,
                 idle_time_reads: 0,
                 fetched_unmapped: None,
+                smbase_written: false,
                 trace_error: None,
             },
         }
@@ -235,6 +244,21 @@ impl<C: Chipset> Machine<C> {
                 }
                 core.lapic.tick();
             }
+            // Devices store to memory in the tick above, so nothing is missed by
+            // looking at the lines processors sleep on only this often.
+            let now = self.system.clock.now();
+            let expired = now >= self.mwait_deadline;
+            if expired {
+                self.mwait_deadline = now + MWAIT_LIMIT_NS;
+            }
+            for index in 0..self.cpus.len() {
+                if expired {
+                    self.cpus[index].end_mwait();
+                } else if self.cpus[index].in_mwait() {
+                    self.system.current = index;
+                    self.cpus[index].poll_monitor(&mut self.system);
+                }
+            }
         }
 
         let mut any_retired = false;
@@ -246,7 +270,9 @@ impl<C: Chipset> Machine<C> {
             match self.step_cpu(index)? {
                 Outcome::Retired => any_retired = true,
                 Outcome::Halted
-                    if self.cpus[index].interruptible() || self.system.cores[index].cc6 =>
+                    if self.cpus[index].interruptible()
+                        || self.cpus[index].in_mwait()
+                        || self.system.cores[index].cc6 =>
                 {
                     any_interruptible_halt = true;
                 }
@@ -388,19 +414,14 @@ impl<C: Chipset> Machine<C> {
         }
         let is_amd_smm = cpu.smm_format == femu_x86::SmmFormat::Amd64;
         let prev_smbase = cpu.smbase;
-        let prev_msr_smbase = if is_amd_smm {
-            system.msrs.read(index, AMD_SMM_BASE)
-        } else {
-            None
-        };
         let outcome = cpu.step_cached(system, &mut self.decode_cache);
         if is_amd_smm {
             if cpu.smbase != prev_smbase {
                 system.msrs.set_raw(index, AMD_SMM_BASE, cpu.smbase);
-            } else if let Some(msr_val) = system.msrs.read(index, AMD_SMM_BASE)
-                && Some(msr_val) != prev_msr_smbase
+            } else if std::mem::take(&mut system.smbase_written)
+                && let Some(base) = system.msrs.read(index, AMD_SMM_BASE)
             {
-                cpu.smbase = msr_val & 0xffff_ffff;
+                cpu.smbase = base & 0xffff_ffff;
             }
         }
         // Checked first: what was fetched there is not an instruction, so
@@ -898,6 +919,20 @@ impl<C: Chipset> Env for System<C> {
         }
     }
 
+    fn peek(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+        let access = Access {
+            write: false,
+            fetch: false,
+            smm: self.smm,
+        };
+        // Stores to anything else may stay in the cache that runs as RAM.
+        let is_ram = self
+            .chipset
+            .memory(addr, access)
+            .is_some_and(|hit| hit.kind == HitKind::Ram);
+        is_ram && self.chipset.peek(addr, access, buf) == buf.len()
+    }
+
     fn io_read(&mut self, port: u16, width: Width) -> u64 {
         self.clock.advance(NANOSECONDS_PER_IO);
         if self.vendor == CpuVendor::Amd
@@ -1020,6 +1055,7 @@ impl<C: Chipset> Env for System<C> {
             self.cores[self.current].tsc_offset = value.wrapping_sub(self.clock_ticks());
             MsrWrite::Written
         } else {
+            self.smbase_written |= index == AMD_SMM_BASE;
             self.msrs.write(self.current, index, value)
         };
         let (coverage, note) = match result {
@@ -1210,8 +1246,21 @@ impl<C: Chipset> Runnable for Machine<C> {
 
     fn dump_state(&self) {
         eprintln!("{}", self.cpus[0]);
-        if self.cpus.len() > 1 {
-            eprintln!("cpu1:\n{}", self.cpus[1]);
+        for (index, cpu) in self.cpus.iter().enumerate().skip(1) {
+            let state = if self.waiting[index] {
+                "waiting for SIPI"
+            } else if cpu.in_mwait() {
+                "in MWAIT"
+            } else if cpu.halted {
+                "halted"
+            } else {
+                "running"
+            };
+            let (cs, ip) = (cpu.seg[seg::CS].selector, cpu.ip);
+            eprintln!("cpu{index}: {cs:04x}:{ip:08x} {state}");
+        }
+        if let Some(cpu) = self.cpus.get(1) {
+            eprintln!("cpu1:\n{cpu}");
         }
     }
 }
@@ -1283,10 +1332,13 @@ mod tests {
         }
 
         fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-            let Some(offset) = Self::flash_offset(addr) else {
-                return 0;
+            let bytes = match Self::flash_offset(addr) {
+                Some(offset) => &self.flash.bytes().expect("a ROM has bytes")[offset as usize..],
+                None if addr < 0x1_0000 => {
+                    &self.ram.bytes().expect("RAM has bytes")[addr as usize..]
+                }
+                None => return 0,
             };
-            let bytes = &self.flash.bytes().expect("a ROM has bytes")[offset as usize..];
             let len = bytes.len().min(buf.len());
             buf[..len].copy_from_slice(&bytes[..len]);
             len
@@ -1466,6 +1518,21 @@ mod tests {
         m.interprocessor_interrupt(0, icr, dest);
         assert_eq!(m.system.cores[0].lapic.next_vector(), Some(0x63));
         assert_eq!(m.system.cores[1].lapic.next_vector(), Some(0x63));
+    }
+
+    /// Firmware marks RAM write-back, which is the type of cache-as-RAM too.
+    #[test]
+    fn mwait_can_watch_write_back_ram_but_not_cache_as_ram() {
+        let mut system = machine_with_cores(&[], 1).system;
+        enable(&mut system, 0, 0x1_0000);
+        system.mem_write(0x4000, Width::B1, 0x5a);
+        let mut line = [0; 64];
+        assert!(system.peek(0x4000, &mut line));
+        assert_eq!(line[0], 0x5a);
+
+        enable(&mut system, CAR, 0x1000);
+        assert!(!system.peek(CAR, &mut line));
+        assert!(!system.peek(FLASH, &mut line));
     }
 
     #[test]
