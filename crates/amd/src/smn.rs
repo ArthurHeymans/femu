@@ -710,9 +710,8 @@ impl Smn {
                     (SMU_RESP_OK, version)
                 }
                 0x0d if addr == primary && self.soc != AmdSoc::Phoenix => {
-                    let brand = crate::phoenix::epyc_brand(self.soc);
-                    match brand.as_flattened().get(args[0] as usize) {
-                        Some(&word) => {
+                    match crate::phoenix::brand(self.soc).word(args[0]) {
+                        Some(word) => {
                             self.set_smu_arg_at(arg_base, 0, word);
                             (SMU_RESP_OK, word)
                         }
@@ -1334,7 +1333,7 @@ mod tests {
             assert_eq!(turin.read(MP1_C2P_RESP_BRH), SMU_RESP_OK);
             assert_eq!(
                 turin.read(MP1_C2P_ARG_BASE_SERVER),
-                crate::phoenix::epyc_brand(AmdSoc::Turin).as_flattened()[index as usize]
+                crate::phoenix::brand(AmdSoc::Turin).word(index).unwrap()
             );
         }
 

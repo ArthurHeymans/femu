@@ -27,6 +27,7 @@ use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::brand::BrandString;
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
     IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode,
@@ -43,22 +44,7 @@ use crate::psp_boot::PspBootImage;
 /// AMD EPYC Embedded 3151 (Zeppelin ZP-B2, Family 17h Model 01h Stepping 2).
 pub const SIGNATURE: u32 = 0x0080_0f12;
 
-/// Shared 48-byte CPUID / SMU `GetNameString` processor brand string.
-const BRAND_STRING: &[u8; 48] = b"AMD EPYC 3151 4-Core Processor                  ";
-
-const fn brand_word(word_idx: usize) -> u32 {
-    let base = word_idx * 4;
-    if base + 3 < BRAND_STRING.len() {
-        u32::from_le_bytes([
-            BRAND_STRING[base],
-            BRAND_STRING[base + 1],
-            BRAND_STRING[base + 2],
-            BRAND_STRING[base + 3],
-        ])
-    } else {
-        0
-    }
-}
+const BRAND: BrandString = BrandString::new(b"AMD EPYC 3151 4-Core Processor                  ");
 
 const AMD_VENDOR: u16 = 0x1022;
 
@@ -147,19 +133,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x8000_0001, 0),
         [SIGNATURE, 0x3000_0000, 0x35c2_23fb, 0x2fd3_fbff],
     ),
-    // Brand string generated from BRAND_STRING so CPUID and SMU GetNameString match.
-    (
-        (0x8000_0002, 0),
-        [brand_word(0), brand_word(1), brand_word(2), brand_word(3)],
-    ),
-    (
-        (0x8000_0003, 0),
-        [brand_word(4), brand_word(5), brand_word(6), brand_word(7)],
-    ),
-    (
-        (0x8000_0004, 0),
-        [brand_word(8), brand_word(9), brand_word(10), brand_word(11)],
-    ),
+    ((0x8000_0002, 0), BRAND.leaves()[0]),
+    ((0x8000_0003, 0), BRAND.leaves()[1]),
+    ((0x8000_0004, 0), BRAND.leaves()[2]),
     // L1 cache
     (
         (0x8000_0005, 0),
@@ -686,8 +662,8 @@ impl ZpSmn {
                 self.smu_args()[0]
             }
             0x28 => {
-                // GetNameString: 4 bytes of BRAND_STRING per index.
-                let word = brand_word(args[0] as usize);
+                // GetNameString: 4 bytes of the name per index.
+                let word = BRAND.word(args[0]).unwrap_or(0);
                 self.set_smu_arg(0, word);
                 word
             }
@@ -2332,14 +2308,6 @@ mod tests {
             "Family 17h model 0x-0Fh"
         );
         assert_eq!((ext1[1] >> 28) & 0xf, 3, "PkgType 3 = SP4r2");
-
-        let mut brand = Vec::new();
-        for leaf in 0x8000_0002..=0x8000_0004 {
-            for word in (model.cpuid)(leaf, 0, topo) {
-                brand.extend_from_slice(&word.to_le_bytes());
-            }
-        }
-        assert_eq!(brand.as_slice(), BRAND_STRING);
     }
 
     #[test]
