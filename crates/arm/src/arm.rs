@@ -41,7 +41,12 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
             }
         }
         4 => exec_ldm_stm(cpu, env, instr)?,
-        5 => exec_branch(cpu, instr)?,
+        5 => {
+            exec_branch(cpu, instr)?;
+            if matches!(instr, BHI_BACK_ONE | BNE_BACK_ONE) {
+                skip_countdown(cpu, env);
+            }
+        }
         6 | 7 => exec_coproc_or_svc(cpu, env, instr)?,
         _ => unreachable!(),
     }
@@ -882,6 +887,25 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Sto
         }
     }
     Ok(())
+}
+
+/// `bhi` and `bne` to the instruction before them.
+const BHI_BACK_ONE: u32 = 0x8aff_fffd;
+const BNE_BACK_ONE: u32 = 0x1aff_fffd;
+
+/// Runs a delay loop, `subs rN, rN, #1` and a branch back to it, down to its
+/// last rounds at once. The branch was just taken.
+fn skip_countdown(cpu: &mut Cpu, env: &mut impl Env) {
+    // It ran just before the branch, so it is where the branch goes.
+    let counter = cpu.previous;
+    let reg = (counter >> 12 & 0xf) as usize;
+    if counter & 0xfff0_0fff != 0xe250_0001 || (counter >> 16 & 0xf) as usize != reg || reg == 15 {
+        return;
+    }
+    // Leave the last rounds to the interpreter, which sets the flags.
+    let rounds = env.skip_rounds(cpu.r[reg].saturating_sub(2), 2);
+    cpu.r[reg] -= rounds;
+    cpu.cp15.ccnt = cpu.cp15.ccnt.wrapping_add(rounds.wrapping_mul(2));
 }
 
 fn exec_branch(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
