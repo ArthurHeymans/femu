@@ -1344,6 +1344,13 @@ impl Venice {
 }
 
 impl Chipset for Venice {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        self.flash.revision()
+    }
     fn is_ecam_vendor_id(&self, addr: u64) -> bool {
         self.mmconf_enabled
             && decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
@@ -1353,7 +1360,7 @@ impl Chipset for Venice {
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // 1. DRAM (0..DEFAULT_TOM)
         if addr < self.ram.len() as u64 {
-            return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
+            return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
 
         // 2. ECAM / MMCONF window (segment-aware)

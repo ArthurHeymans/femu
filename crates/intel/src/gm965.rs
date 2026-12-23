@@ -2,7 +2,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use femu_bus::{Clock, Device, Hit, Latch, Reg, Width};
+use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
 use femu_pc::{Access, Chipset};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
@@ -375,6 +375,13 @@ impl Gm965Ich8 {
 }
 
 impl Chipset for Gm965Ich8 {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ich.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        self.ich.flash.revision()
+    }
     fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize {
         if let Some(offset) = self.ram_offset(addr, access) {
             let source = &self.ich.ram.bytes().expect("RAM has bytes")[offset as usize..];
@@ -444,7 +451,7 @@ impl Chipset for Gm965Ich8 {
         }
 
         if let Some(offset) = self.ram_offset(addr, access) {
-            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
+            return Some(Hit::new(&mut self.ich.ram, offset, "ram").ram());
         }
 
         self.ich.decode_mmio(addr)

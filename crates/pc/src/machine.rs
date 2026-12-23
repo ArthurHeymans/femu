@@ -3,13 +3,14 @@
 
 use std::io;
 
-use femu_bus::{Clock, Device, Hit, Width};
+use femu_bus::{Clock, Device, Hit, HitKind, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
 use crate::car::{self, CacheAsRam};
 use crate::lapic::{ApicMode, Destination, ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
+use crate::pages::Pages;
 use crate::{
     Access, Chipset, CpuModel, CpuTopology, CpuVendor, NANOSECONDS_PER_INSTRUCTION,
     NANOSECONDS_PER_IO,
@@ -115,6 +116,7 @@ pub struct System<C: Chipset> {
     current: usize,
     /// Whether the current processor is in system management mode.
     smm: bool,
+    pages: Pages,
     cpuid: fn(u32, u32, CpuTopology) -> [u32; 4],
     vendor: CpuVendor,
     msrs: MsrBank,
@@ -188,6 +190,7 @@ impl<C: Chipset> Machine<C> {
                     .collect(),
                 current: 0,
                 smm: false,
+                pages: Pages::new(),
                 cpuid: model.cpuid,
                 vendor: model.vendor,
                 msrs,
@@ -317,6 +320,7 @@ impl<C: Chipset> Machine<C> {
         if kind == crate::ResetKind::Platform {
             self.system.chipset.warm_reset();
         }
+        self.system.pages.forget();
         for (index, cpu) in self.cpus.iter_mut().enumerate() {
             *cpu = self.reset_state.clone();
             if index == 0 {
@@ -331,18 +335,18 @@ impl<C: Chipset> Machine<C> {
                 self.system.vendor == CpuVendor::Amd,
             );
         }
-        self.system.smm = false;
+        self.system.set_smm(false);
     }
 
     fn step_cpu(&mut self, index: usize) -> Result<Outcome, Stop> {
         let (cpu, system) = (&mut self.cpus[index], &mut self.system);
         system.current = index;
-        system.smm = cpu.smm;
+        system.set_smm(cpu.smm);
         system.trace.cpu = index;
         system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
         if self.smi[index] && !cpu.smm {
             self.smi[index] = false;
-            system.smm = true;
+            system.set_smm(true);
             system.log(format_args!("SMI"));
             cpu.enter_smm(system);
             system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
@@ -505,9 +509,15 @@ impl<C: Chipset> Machine<C> {
     /// The next instruction as text.
     pub fn disassemble(&mut self) -> String {
         self.system.current = 0;
-        self.system.smm = self.cpus[0].smm;
+        self.system.set_smm(self.cpus[0].smm);
         self.cpus[0].disassemble(&mut self.system)
     }
+}
+
+/// The page of a processor's local APIC, unless it is disabled.
+fn apic_page(msrs: &MsrBank, core: usize) -> Option<u64> {
+    let base = msrs.read(core, IA32_APIC_BASE)?;
+    (base & 1 << 11 != 0).then_some(base & 0xf_ffff_f000)
 }
 
 impl<C: Chipset> System<C> {
@@ -533,6 +543,57 @@ impl<C: Chipset> System<C> {
     fn log(&mut self, what: std::fmt::Arguments<'_>) {
         if let Err(error) = self.trace.event(what) {
             self.trace_error.get_or_insert(error);
+        }
+    }
+
+    /// The RAM offset of `len` bytes at `addr`, if the chipset need not be
+    /// asked. Debug builds ask it anyway.
+    #[inline]
+    fn known_ram(&mut self, addr: u64, len: u64, access: Access) -> Option<u64> {
+        let offset = self.pages.ram(addr, len, access)?;
+        debug_assert!(
+            self.chipset
+                .memory(addr, access)
+                .is_some_and(|hit| hit.kind == HitKind::Ram && hit.offset == offset),
+            "{addr:#x} is no longer RAM at {offset:#x}"
+        );
+        Some(offset)
+    }
+
+    /// Fills `buf` with the code at `addr` if that needs no decode. Debug
+    /// builds compare it with what the chipset has there.
+    #[inline]
+    fn known_code(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+        let access = Access {
+            write: false,
+            fetch: true,
+            smm: self.smm,
+        };
+        if let Some(offset) = self.known_ram(addr, buf.len() as u64, access) {
+            let start = offset as usize;
+            let ram = self.chipset.ram().bytes().expect("RAM has bytes");
+            buf.copy_from_slice(&ram[start..start + buf.len()]);
+            return true;
+        }
+        let revision = self.chipset.rom_revision();
+        let Some(code) = self.pages.rom(addr, buf.len(), revision) else {
+            return false;
+        };
+        buf.copy_from_slice(code);
+        if cfg!(debug_assertions) {
+            let mut now = vec![0; buf.len()];
+            let len = self.chipset.peek(addr, access, &mut now);
+            assert_eq!(&now[..len], buf, "{addr:#x} is stale");
+        }
+        true
+    }
+
+    /// SMRAM decodes differently in SMM, and devices that check for SMM learn
+    /// of it from the next access the chipset decodes.
+    fn set_smm(&mut self, smm: bool) {
+        if self.smm != smm {
+            self.smm = smm;
+            self.pages.forget();
         }
     }
 
@@ -587,29 +648,26 @@ impl<C: Chipset> System<C> {
     fn access(&mut self, space: Space, addr: u64, width: Width, write: Option<u64>) -> u64 {
         // The local APIC is part of the processor: IA32_APIC_BASE places and
         // enables its page, ahead of anything the chipset decodes.
-        let apic_base = self.msrs.read(self.current, IA32_APIC_BASE).unwrap_or(0);
-        let apic_page = (apic_base & 1 << 11 != 0)
-            .then(|| addr.checked_sub(apic_base & 0xf_ffff_f000))
-            .flatten()
+        let apic_offset = apic_page(&self.msrs, self.current)
+            .and_then(|page| addr.checked_sub(page))
             .filter(|offset| *offset < LocalApic::LEN);
         let cache_covers =
             matches!(space, Space::Memory) && self.cores[self.current].cache.holds(addr);
-        let hit = match (space, apic_page) {
+        let access = Access {
+            write: write.is_some(),
+            fetch: false,
+            smm: self.smm,
+        };
+        let cores = self.cores.len();
+        let hit = match (space, apic_offset) {
             (Space::Memory, Some(offset)) => {
                 let apic = &mut self.cores[self.current].lapic;
                 Some(Hit::new(apic, offset, "lapic"))
             }
-            (Space::Memory, None) => self.chipset.memory(
-                addr,
-                Access {
-                    write: write.is_some(),
-                    fetch: false,
-                    smm: self.smm,
-                },
-            ),
+            (Space::Memory, None) => self.chipset.memory(addr, access),
             (Space::Io, _) => self.chipset.port(addr as u16, width),
         };
-        let written_back = hit.as_ref().is_some_and(|hit| !hit.rom);
+        let written_back = hit.as_ref().is_some_and(|hit| hit.kind != HitKind::Rom);
         if cache_covers && !written_back {
             return self.cached(addr, width, write);
         }
@@ -619,6 +677,18 @@ impl<C: Chipset> System<C> {
         };
         let (value, target) = match hit {
             Some(hit) => {
+                match hit.kind {
+                    HitKind::Ram => {
+                        let len = hit.device.bytes().map_or(0, <[u8]>::len);
+                        // Another processor may have its local APIC there.
+                        let page = Some(addr & !0xfff);
+                        if (0..cores).all(|core| apic_page(&self.msrs, core) != page) {
+                            self.pages.add_ram(addr, hit.offset, len, access);
+                        }
+                    }
+                    HitKind::Rom if write.is_none() => {}
+                    _ => self.pages.forget(),
+                }
                 let value = match write {
                     Some(value) => {
                         hit.device.write(hit.offset, width, value & width.mask());
@@ -626,7 +696,7 @@ impl<C: Chipset> System<C> {
                     }
                     None => hit.device.read(hit.offset, width),
                 };
-                if hit.quiet {
+                if hit.kind != HitKind::Register {
                     return value & width.mask();
                 }
                 if write.is_some() {
@@ -704,10 +774,25 @@ impl<C: Chipset> System<C> {
 
 impl<C: Chipset> Env for System<C> {
     fn mem_read(&mut self, addr: u64, width: Width) -> u64 {
+        let access = Access {
+            smm: self.smm,
+            ..Access::default()
+        };
+        if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
+            return self.chipset.ram().read(offset, width);
+        }
         self.access(Space::Memory, addr, width, None)
     }
 
     fn mem_write(&mut self, addr: u64, width: Width, value: u64) {
+        let access = Access {
+            write: true,
+            fetch: false,
+            smm: self.smm,
+        };
+        if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
+            return self.chipset.ram().write(offset, width, value);
+        }
         self.access(Space::Memory, addr, width, Some(value));
     }
 
@@ -717,6 +802,9 @@ impl<C: Chipset> Env for System<C> {
             fetch: true,
             smm: self.smm,
         };
+        if self.known_code(addr, buf) {
+            return;
+        }
         let mut done = 0;
         while done < buf.len() {
             let got = self
@@ -731,6 +819,24 @@ impl<C: Chipset> Env for System<C> {
             self.fetched_unmapped = Some(addr);
         }
         buf[done..].fill(0xff);
+        match self
+            .chipset
+            .memory(addr, access)
+            .map(|hit| (hit.kind, hit.offset))
+        {
+            Some((HitKind::Ram, offset)) => {
+                let len = self.chipset.ram().len();
+                self.pages.add_ram(addr, offset, len, access);
+            }
+            Some((HitKind::Rom, _)) => {
+                let chipset = &mut self.chipset;
+                let revision = chipset.rom_revision();
+                self.pages.add_rom(addr, revision, |base, page| {
+                    chipset.peek(base, access, page)
+                });
+            }
+            _ => {}
+        }
     }
 
     fn io_read(&mut self, port: u16, width: Width) -> u64 {
@@ -821,6 +927,7 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
+        self.pages.forget();
         if (0x800..=0x83f).contains(&index) {
             let apic_base = self.msrs.read(self.current, IA32_APIC_BASE).unwrap_or(0);
             if ApicMode::from_msr(apic_base) != ApicMode::X2Apic {
@@ -1048,7 +1155,7 @@ impl<C: Chipset> Runnable for Machine<C> {
 
 #[cfg(test)]
 mod tests {
-    use femu_bus::{Device, Line, Rom};
+    use femu_bus::{Line, Ram, Rom};
 
     use super::*;
     use crate::pic::Pic;
@@ -1088,11 +1195,18 @@ mod tests {
     }
 
     impl Chipset for Minimal {
+        fn ram(&mut self) -> &mut Ram {
+            &mut self.ram
+        }
+
+        fn rom_revision(&self) -> u64 {
+            0
+        }
         fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
             if let Some(offset) = Self::flash_offset(addr) {
                 return Some(Hit::new(&mut self.flash, offset, "flash").rom());
             }
-            (addr < 0x1_0000).then(|| Hit::new(&mut self.ram, addr, "ram").quiet())
+            (addr < 0x1_0000).then(|| Hit::new(&mut self.ram, addr, "ram").ram())
         }
 
         fn port(&mut self, port: u16, _width: Width) -> Option<Hit<'_>> {

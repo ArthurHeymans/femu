@@ -901,12 +901,30 @@ impl IchSouthbridge {
             .or_else(|| Some(within(addr, (1 << 20) - legacy, legacy)? + len - legacy))
     }
 
-    /// The HPET register `addr` reaches. HPTC (RCBA 3404h) enables the HPET
-    /// with bit 7 and picks one of four 4 KiB slots with bits 1:0.
-    pub(crate) fn hpet_offset(&mut self, addr: u64) -> Option<u64> {
+    /// Where the HPET is. HPTC (RCBA 3404h) enables it with bit 7 and picks
+    /// one of four 4 KiB slots with bits 1:0.
+    pub(crate) fn hpet_base(&mut self) -> Option<u64> {
         let hptc = self.rcba.read(0x3404, Width::B1);
-        let base = Hpet::BASE + ((hptc & 3) << 12);
-        within(addr, base, Hpet::LEN).filter(|_| hptc & 0x80 != 0)
+        (hptc & 0x80 != 0).then_some(Hpet::BASE + ((hptc & 3) << 12))
+    }
+
+    /// The HPET register `addr` reaches.
+    pub(crate) fn hpet_offset(&mut self, addr: u64) -> Option<u64> {
+        within(addr, self.hpet_base()?, Hpet::LEN)
+    }
+
+    /// The RAM at `offset`, which `addr` decoded to. `windows` are the bases
+    /// of the register blocks smaller than a page that decode before RAM.
+    pub(crate) fn ram_hit(
+        &mut self,
+        addr: u64,
+        offset: u64,
+        windows: impl IntoIterator<Item = Option<u64>>,
+    ) -> Hit<'_> {
+        let mut windows = windows.into_iter().flatten();
+        let shared = windows.any(|base| base >> 12 == addr >> 12);
+        let hit = Hit::new(&mut self.ram, offset, "ram");
+        if shared { hit.quiet() } else { hit.ram() }
     }
 
     /// Backing RAM bytes currently allocated by the memory controller.

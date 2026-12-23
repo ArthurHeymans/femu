@@ -318,9 +318,16 @@ impl TestBoard {
 }
 
 impl Chipset for TestBoard {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        0
+    }
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         if addr < self.ram.len() as u64 {
-            return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
+            return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
         if let Some(hit) = self.pci.memory_hit(addr) {
             return Some(hit);

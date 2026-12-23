@@ -3225,6 +3225,13 @@ impl Phoenix {
 use crate::write_ram;
 
 impl Chipset for Phoenix {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        self.flash.0.revision()
+    }
     fn is_ecam_vendor_id(&self, addr: u64) -> bool {
         self.mmconf_enabled
             && decode_ecam(addr, self.mmconf_base, self.mmconf_bus_bits)
@@ -3234,7 +3241,7 @@ impl Chipset for Phoenix {
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
         if addr < self.ram.len() as u64 {
-            return Some(Hit::new(&mut self.ram, addr, "ram").quiet());
+            return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
         // ECAM / MMCONF (segment-aware)
         if self.mmconf_enabled

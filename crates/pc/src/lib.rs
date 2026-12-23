@@ -20,6 +20,7 @@ pub mod ioapic;
 pub mod lapic;
 mod machine;
 pub mod msr;
+mod pages;
 pub mod pic;
 pub mod pit;
 pub mod superio;
@@ -28,7 +29,7 @@ pub mod tpm;
 pub mod uart;
 pub mod ucsi;
 
-use femu_bus::{Hit, Width};
+use femu_bus::{Hit, Ram, Width};
 
 pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
 pub use femu_x86::isa::{Extension, Mismatch};
@@ -67,6 +68,13 @@ pub enum ResetKind {
 /// What is outside the processor: the address decoder and the devices
 /// behind it.
 pub trait Chipset {
+    /// The memory behind every hit marked [`Hit::ram`]. It never shrinks.
+    fn ram(&mut self) -> &mut Ram;
+
+    /// Differs from an earlier value if the contents of the memory behind a
+    /// hit marked [`Hit::rom`] changed since.
+    fn rom_revision(&self) -> u64;
+
     /// The device a memory access reaches. `access` carries direction and
     /// processor mode, which matter for shadowed ROM and SMRAM windows.
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>>;
@@ -84,6 +92,8 @@ pub trait Chipset {
     fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize;
 
     /// Lets devices catch up with the clock. Called every few instructions.
+    /// This must not change which addresses are RAM or ROM: the machine asks again
+    /// only after an access to a device or a model-specific register.
     fn tick(&mut self) {}
 
     /// Whether a deep AMD C-state request should park its issuing CPU.

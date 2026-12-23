@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, Hit, Width};
+use femu_bus::{Clock, Device, Hit, Ram, Width};
 use femu_pc::hpet::Hpet;
 use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Identity};
@@ -218,6 +218,13 @@ impl Grantley {
 }
 
 impl Chipset for Grantley {
+    fn ram(&mut self) -> &mut Ram {
+        &mut self.ich.ram
+    }
+
+    fn rom_revision(&self) -> u64 {
+        self.ich.flash.revision()
+    }
     fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize {
         if let Some(offset) = self.ram_offset(addr, access) {
             let source = &self.ich.ram.bytes().expect("RAM has bytes")[offset as usize..];
@@ -302,7 +309,9 @@ impl Chipset for Grantley {
             return Some(Hit::new(&mut self.iobp, offset, "iobp"));
         }
         if let Some(offset) = self.ram_offset(addr, access) {
-            return Some(Hit::new(&mut self.ich.ram, offset, "ram").quiet());
+            let iobp = (rcba & 1 != 0).then_some(iobp);
+            let windows = [self.ich.hpet_base(), iobp];
+            return Some(self.ich.ram_hit(addr, offset, windows));
         }
         self.ich.decode_mmio(addr)
     }
