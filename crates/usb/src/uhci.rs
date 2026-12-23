@@ -409,9 +409,7 @@ impl UhciController {
             if !self.dma.read_bytes(ram, "uhci_setup", buf, 1, &mut raw) {
                 return TransferResult::TransactionError;
             }
-            let Some(setup) = SetupPacket::from_bytes(&raw) else {
-                return TransferResult::TransactionError;
-            };
+            let setup = SetupPacket::from_bytes(raw);
             return self.pipes.entry(dev_addr).or_default().on_setup(setup);
         }
 

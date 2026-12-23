@@ -176,13 +176,6 @@ impl Trb {
     pub(crate) fn link_target(self) -> (u64, bool) {
         (self.param() & !0xf, self.control().is_set(TrbControl::TC))
     }
-
-    pub(crate) fn setup_bytes(self) -> [u8; 8] {
-        let mut raw = [0u8; 8];
-        raw[..4].copy_from_slice(&self.dw0.get().to_le_bytes());
-        raw[4..].copy_from_slice(&self.dw1.get().to_le_bytes());
-        raw
-    }
 }
 
 /// Typed Event Ring TRB written to guest memory.

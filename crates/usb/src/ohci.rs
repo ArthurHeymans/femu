@@ -500,12 +500,13 @@ impl OhciController {
             if total_len != 8 {
                 return TransferResult::TransactionError;
             }
-            let Some(raw) = self.read_segments(ram, segs, 8) else {
+            let Some(raw) = self
+                .read_segments(ram, segs, 8)
+                .and_then(|raw| raw.try_into().ok())
+            else {
                 return TransferResult::TransactionError;
             };
-            let Some(setup) = SetupPacket::from_bytes(&raw) else {
-                return TransferResult::TransactionError;
-            };
+            let setup = SetupPacket::from_bytes(raw);
             return self.pipes.entry(dev_addr).or_default().on_setup(setup);
         }
 
