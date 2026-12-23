@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{
-    ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed,
-};
+use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::transaction::{self, Pid, Target};
 use crate::violation::Violation;
 
 /// UHCI I/O BAR4 window size (32 bytes).
@@ -332,7 +331,12 @@ impl UhciController {
             return (1, false);
         };
 
-        let pid = (token & 0xff) as u8;
+        let pid = match token & 0xff {
+            0x2d => Some(Pid::Setup),
+            0x69 => Some(Pid::In),
+            0xe1 => Some(Pid::Out),
+            _ => None,
+        };
         let dev_addr = ((token >> 8) & 0x7f) as u8;
         let endpoint = ((token >> 15) & 0x0f) as u8;
         let max_len_raw = (token >> 21) & 0x7ff;
@@ -342,11 +346,30 @@ impl UhciController {
             (max_len_raw + 1) as usize
         };
 
-        let result = self.dispatch_td(ram, dev_addr, endpoint, pid, max_len, u64::from(buf));
+        let result = transaction::run(
+            &self.bus,
+            &mut self.pipes,
+            &mut self.violations,
+            Target {
+                owner: self.owner,
+                address: dev_addr,
+                endpoint,
+            },
+            pid,
+            max_len,
+            |out| {
+                let label = if pid == Some(Pid::Setup) {
+                    "uhci_setup"
+                } else {
+                    "uhci_out"
+                };
+                self.dma.read_bytes(ram, label, u64::from(buf), 1, out)
+            },
+        );
         match result {
             TransferResult::Nak => (link, false),
             TransferResult::Done(data) => {
-                let actual = if pid == 0x69 {
+                let actual = if pid == Some(Pid::In) {
                     let copied = data.len().min(max_len);
                     if copied > 0
                         && !self.dma.write_bytes(
@@ -391,60 +414,6 @@ impl UhciController {
                     .write_u32(ram, "uhci_td_err", td_addr + 4, 4, new_cs);
                 self.usbsts_w1c |= 2;
                 (link, false)
-            }
-        }
-    }
-
-    fn dispatch_td(
-        &mut self,
-        ram: &mut Ram,
-        dev_addr: u8,
-        endpoint: u8,
-        pid: u8,
-        max_len: usize,
-        buf: u64,
-    ) -> TransferResult {
-        if endpoint == 0 && pid == 0x2d {
-            let mut raw = [0u8; 8];
-            if !self.dma.read_bytes(ram, "uhci_setup", buf, 1, &mut raw) {
-                return TransferResult::TransactionError;
-            }
-            let setup = SetupPacket::from_bytes(raw);
-            return self.pipes.entry(dev_addr).or_default().on_setup(setup);
-        }
-
-        let out_buf = if pid == 0xe1 && max_len > 0 {
-            let mut out = vec![0u8; max_len];
-            if !self.dma.read_bytes(ram, "uhci_out", buf, 1, &mut out) {
-                return TransferResult::TransactionError;
-            }
-            out
-        } else {
-            Vec::new()
-        };
-
-        let mut bus = self.bus.borrow_mut();
-        let dev = match bus.find_by_address_for_owner_mut(self.owner, dev_addr) {
-            Ok(Some(d)) => d,
-            Ok(None) => return TransferResult::TransactionError,
-            Err(v) => {
-                self.violations.push(v);
-                return TransferResult::TransactionError;
-            }
-        };
-
-        if endpoint == 0 {
-            let pipe = self.pipes.entry(dev_addr).or_default();
-            match pid {
-                0x69 => pipe.on_in(dev, max_len),
-                0xe1 => pipe.on_out(dev, &out_buf),
-                _ => TransferResult::TransactionError,
-            }
-        } else {
-            match pid {
-                0x69 => dev.transfer_in(endpoint, max_len),
-                0xe1 => dev.transfer_out(endpoint, &out_buf),
-                _ => TransferResult::TransactionError,
             }
         }
     }
