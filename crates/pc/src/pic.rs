@@ -2,6 +2,19 @@
 
 use femu_bus::{Device, Line, Width};
 
+/// Which initialisation command word the next data write is.
+#[derive(Clone, Copy, Default)]
+enum Init {
+    #[default]
+    Done,
+    /// ICW2, the vector base.
+    Vector { icw4: bool },
+    /// ICW3, the cascade wiring.
+    Cascade { icw4: bool },
+    /// ICW4, the mode.
+    Mode,
+}
+
 /// One 8259A.
 #[derive(Default)]
 pub struct I8259 {
@@ -12,9 +25,7 @@ pub struct I8259 {
     /// Inputs that are level-triggered instead of edge-triggered.
     pub level_triggered: u8,
     vector_base: u8,
-    /// Which initialisation word the next data write is, if any.
-    init_step: Option<u8>,
-    expects_icw4: bool,
+    init: Init,
     auto_eoi: bool,
     read_in_service: bool,
 }
@@ -50,14 +61,15 @@ impl Device for I8259 {
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let value = value as u8;
-        match (offset, self.init_step) {
+        match (offset, self.init) {
             // ICW1 starts initialisation.
             (0, _) if value & 0x10 != 0 => {
                 (self.mask, self.in_service, self.requests) = (0, 0, 0);
                 self.read_in_service = false;
                 self.auto_eoi = false;
-                self.expects_icw4 = value & 1 != 0;
-                self.init_step = Some(2);
+                self.init = Init::Vector {
+                    icw4: value & 1 != 0,
+                };
             }
             // OCW3 selects what a read of the command port returns.
             (0, _) if value & 0x08 != 0 => {
@@ -75,17 +87,17 @@ impl Device for I8259 {
                 self.in_service &= !(1u8.checked_shl(input).unwrap_or(0));
             }
             (0, _) => {}
-            (_, Some(2)) => {
+            (_, Init::Vector { icw4 }) => {
                 self.vector_base = value & 0xf8;
-                self.init_step = Some(3);
+                self.init = Init::Cascade { icw4 };
             }
-            (_, Some(3)) => self.init_step = self.expects_icw4.then_some(4),
-            (_, Some(4)) => {
+            (_, Init::Cascade { icw4: true }) => self.init = Init::Mode,
+            (_, Init::Cascade { icw4: false }) => self.init = Init::Done,
+            (_, Init::Mode) => {
                 self.auto_eoi = value & 0x02 != 0;
-                self.init_step = None;
+                self.init = Init::Done;
             }
-            (_, Some(_)) => self.init_step = None,
-            (_, None) => self.mask = value,
+            (_, Init::Done) => self.mask = value,
         }
     }
 
