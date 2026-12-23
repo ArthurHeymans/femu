@@ -14,6 +14,7 @@
 mod alu;
 mod cpu;
 mod crypto;
+mod decode;
 mod exec;
 pub mod isa;
 mod pcmpstr;
@@ -24,7 +25,8 @@ mod smm;
 mod system;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};
-pub use cpu::{Cpu, CpuVendor, DecodeCache, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
+pub use cpu::{Cpu, CpuVendor, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
+pub use decode::DecodeCache;
 pub use femu_bus::Width;
 pub use isa::{Extension, FeatureSet};
 

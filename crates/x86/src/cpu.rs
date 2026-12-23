@@ -4,6 +4,7 @@ use femu_bus::Width;
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFormatter};
 
 use crate::alu::{DF, IF};
+use crate::decode::{DecodeCache, Decoded, Effect};
 use crate::isa::{FeatureSet, PerfCounters, XsaveLayout};
 use crate::{gpr, seg};
 
@@ -141,6 +142,20 @@ pub enum Trap {
     Fault(Fault),
     /// The interpreter has no semantics for this instruction or feature.
     Unimplemented(String),
+}
+
+impl Trap {
+    /// Adds the instruction to the report of one without semantics.
+    fn named(self, instr: &Instruction) -> Self {
+        match self {
+            Self::Unimplemented(what) => {
+                let mut text = String::new();
+                NasmFormatter::new().format(instr, &mut text);
+                Self::Unimplemented(format!("{what}: {text}"))
+            }
+            fault => fault,
+        }
+    }
 }
 
 impl From<Fault> for Trap {
@@ -369,38 +384,6 @@ pub(crate) struct IoState {
     pub rdi: u64,
     pub rcx: u64,
     pub rsi: u64,
-}
-
-/// Direct-mapped decoded instruction cache. Verifies fetched bytes on every
-/// hit so self-modifying code and relocated modules never execute stale decodes.
-pub struct DecodeCache {
-    entries: Vec<CacheEntry>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CacheEntry {
-    paddr: u64,
-    ip: u64,
-    bitness: u32,
-    len: u8,
-    bytes: [u8; 15],
-    instr: Instruction,
-}
-
-impl DecodeCache {
-    const MASK: usize = 4095;
-
-    pub fn new() -> Self {
-        Self {
-            entries: vec![CacheEntry::default(); Self::MASK + 1],
-        }
-    }
-}
-
-impl Default for DecodeCache {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Cpu {
@@ -910,38 +893,19 @@ impl Cpu {
         }
     }
 
-    fn decode_cached(
-        &self,
-        env: &mut impl Env,
-        cache: &mut DecodeCache,
-    ) -> Result<Instruction, Trap> {
+    fn decode_cached(&self, env: &mut impl Env, cache: &mut DecodeCache) -> Exec<Decoded> {
+        debug_assert_eq!(self.features, cache.features);
         let pc = self.pc();
         if self.cr0 & CR0_PG != 0 && (pc & 0xfff) > (0x1000 - 15) {
-            return self.decode(env);
+            return Ok(Decoded {
+                instr: self.decode(env)?,
+                effect: Effect::Any,
+            });
         }
         let mut code = [0u8; 15];
         let paddr = self.translate(env, pc, false, true)?;
-        let bitness = self.bitness();
         env.fetch(paddr, &mut code);
-        let slot = &mut cache.entries[(paddr as usize) & DecodeCache::MASK];
-        let len = usize::from(slot.len);
-        if len != 0
-            && slot.paddr == paddr
-            && slot.ip == self.ip
-            && slot.bitness == bitness
-            && slot.bytes[..len] == code[..len]
-        {
-            return Ok(slot.instr);
-        }
-        let instr = Decoder::with_ip(bitness, &code, self.ip, DecoderOptions::NONE).decode();
-        let new_len = instr.len().min(15);
-        slot.paddr = paddr;
-        slot.ip = self.ip;
-        slot.bitness = bitness;
-        slot.len = new_len as u8;
-        slot.bytes[..new_len].copy_from_slice(&code[..new_len]);
-        slot.instr = instr;
-        Ok(instr)
+        Ok(cache.decode(paddr, self.ip, self.bitness(), &code))
     }
 
     /// The next instruction as text, for traces and diagnostics.
@@ -972,8 +936,34 @@ impl Cpu {
         if self.halted {
             return Ok(Outcome::Halted);
         }
-        let instr = self.decode_cached(env, cache)?;
-        self.step_instr(env, instr)
+        let Decoded { instr, effect } = self.decode_cached(env, cache)?;
+        match effect {
+            Effect::Any => self.step_instr(env, instr),
+            Effect::Integer => self.step_integer(env, &instr),
+        }
+    }
+
+    fn next_ip(&self, instr: &Instruction) -> u64 {
+        let next = self.ip.wrapping_add(instr.len() as u64);
+        if self.long_mode() {
+            next
+        } else {
+            next & 0xffff_ffff
+        }
+    }
+
+    /// Runs an [`Effect::Integer`] instruction, which needs only the state it
+    /// can change put back if it faults.
+    fn step_integer(&mut self, env: &mut impl Env, instr: &Instruction) -> Result<Outcome, Trap> {
+        let before = (self.gpr, self.flags, self.ip, self.tlb.clone());
+        self.ip = self.next_ip(instr);
+        if let Err(trap) = self.perform(env, instr) {
+            (self.gpr, self.flags, self.ip, self.tlb) = before;
+            return Err(trap.named(instr));
+        }
+        self.interrupt_shadow = false;
+        self.last_io = None;
+        Ok(Outcome::Retired)
     }
 
     /// What an SMI handler needs to restart the I/O instruction at `rip`.
@@ -990,11 +980,7 @@ impl Cpu {
         let before = self.clone();
         self.interrupt_shadow = false;
         self.last_io = None;
-        self.ip = if self.long_mode() {
-            self.ip.wrapping_add(instr.len() as u64)
-        } else {
-            (self.ip + instr.len() as u64) & 0xffff_ffff
-        };
+        self.ip = self.next_ip(&instr);
         match self.execute(env, &instr) {
             Ok(()) if self.halted => Ok(Outcome::Halted),
             Ok(()) => {
@@ -1025,14 +1011,7 @@ impl Cpu {
                 } else {
                     *self = before;
                 }
-                Err(match trap {
-                    Trap::Unimplemented(what) => {
-                        let mut text = String::new();
-                        NasmFormatter::new().format(&instr, &mut text);
-                        Trap::Unimplemented(format!("{what}: {text}"))
-                    }
-                    fault => fault,
-                })
+                Err(trap.named(&instr))
             }
         }
     }
