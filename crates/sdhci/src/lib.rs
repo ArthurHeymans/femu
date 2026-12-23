@@ -158,6 +158,36 @@ mod tests {
     }
 
     #[test]
+    fn adma2_finishes_a_paused_sdma_read() {
+        let clock = Clock::new();
+        let mut ram = Ram::new(256 * 1024);
+        let disk: Vec<u8> = (0..512 * 1024).map(|i| (i / 512) as u8).collect();
+        let mut ctrl = SdhciController::new(
+            SdhciConfig::pci_v3(),
+            clock.clone(),
+            Some(Card::Sd(SdCard::sdhc(disk.clone()))),
+        );
+        init_sdhc_to_transfer(&mut ctrl, &clock, &mut ram);
+        // 6 KiB pauses at the 4 KiB boundary.
+        ctrl.write(0x00, Width::B4, 0x0001_0000);
+        ctrl.write(0x04, Width::B2, 512);
+        ctrl.write(0x06, Width::B2, 12);
+        ctrl.write(0x0c, Width::B2, 0x0037);
+        issue_cmd(&mut ctrl, &clock, &mut ram, 18, 0, 0x3a);
+        assert!(ctrl.dat_inhibit());
+
+        // Transfer, end, valid: the last 2 KiB.
+        ram.write(0x1000, Width::B4, (2048 << 16) | 0x23);
+        ram.write(0x1004, Width::B4, 0x0002_0000);
+        ctrl.write(0x28, Width::B1, 2 << 3);
+        ctrl.write(0x58, Width::B4, 0x1000);
+        ctrl.write(0x00, Width::B4, 0x0001_1000);
+        advance_until_idle(&mut ctrl, &clock, &mut ram);
+        assert_ne!(ctrl.read(0x30, Width::B4) & 0x02, 0, "transfer complete");
+        assert_eq!(ram.bytes().unwrap()[0x2_0000..][..2048], disk[4096..6144]);
+    }
+
+    #[test]
     fn pio_read_and_write_round_trip() {
         let clock = Clock::new();
         let mut ram = Ram::new(64 * 1024);
