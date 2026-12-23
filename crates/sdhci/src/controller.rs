@@ -291,6 +291,8 @@ enum CmdLineState {
     FaultInhibited,
 }
 
+use HostControl::DMA_SELECT::Value as DmaMode;
+
 /// State machine for the SDHCI DAT line (`PRESENT_STATE.DAT_INHIBIT` is derived
 /// directly from `!matches!(self, Self::Idle)`).
 #[derive(Debug, Default)]
@@ -301,14 +303,14 @@ enum DataLineState {
     BusyForCommand,
     /// Waiting to run DMA (SDMA or ADMA2) at `ready_at_ns`.
     DmaScheduled {
-        cmd: u8,
+        checked_mode: Option<DmaMode>,
         dir: TransferDir,
         auto_cmd12: bool,
         ready_at_ns: u64,
     },
     /// SDMA paused at a buffer boundary; waiting for guest to rewrite `SDMA_ADDR`.
     SdmaBoundaryPaused {
-        cmd: u8,
+        checked_mode: Option<DmaMode>,
         dir: TransferDir,
         auto_cmd12: bool,
     },
@@ -916,26 +918,13 @@ impl SdhciController {
         }
 
         if self.regs.transfer_mode.is_set(TransferMode::DMA_EN) {
-            let dma_sel = self.regs.host_control.read(HostControl::DMA_SELECT);
-            let caps = self.config.capabilities_word();
-            let supported = match self.regs.host_control.read_as_enum(HostControl::DMA_SELECT) {
-                Some(HostControl::DMA_SELECT::Value::Sdma) => caps & CAP_SUPPORT_SDMA != 0,
-                Some(HostControl::DMA_SELECT::Value::Adma2) => caps & CAP_SUPPORT_ADMA2 != 0,
-                Some(HostControl::DMA_SELECT::Value::Adma2Bits64) => {
-                    (caps & CAP_SUPPORT_ADMA2 != 0) && (caps & CAP_SUPPORT_64BIT != 0)
-                }
-                None => false,
-            };
-            if !supported {
-                self.violations.push(Violation::UnsupportedDmaMode {
-                    dma_select: dma_sel,
-                });
-            }
+            let mode = self.regs.host_control.read_as_enum(HostControl::DMA_SELECT);
+            self.check_dma_mode(mode);
             if self.pci.is_some() && (self.pci_command() & 0x04 == 0) {
                 self.violations.push(Violation::DmaWithoutBusMaster { cmd });
             }
             self.data_state = DataLineState::DmaScheduled {
-                cmd,
+                checked_mode: mode,
                 dir,
                 auto_cmd12,
                 ready_at_ns: now.saturating_add(self.config.data_latency_ns),
@@ -960,30 +949,42 @@ impl SdhciController {
         4096 << self.regs.block_size.read(BlockSize::SDMA_BOUNDARY)
     }
 
+    fn check_dma_mode(&mut self, mode: Option<DmaMode>) {
+        use DmaMode::{Adma2, Adma2Bits64, Sdma};
+        let caps = self.config.capabilities_word();
+        let supported = match mode {
+            Some(Sdma) => caps & CAP_SUPPORT_SDMA != 0,
+            Some(Adma2) => caps & CAP_SUPPORT_ADMA2 != 0,
+            Some(Adma2Bits64) => caps & CAP_SUPPORT_ADMA2 != 0 && caps & CAP_SUPPORT_64BIT != 0,
+            None => false,
+        };
+        if !supported {
+            self.violations.push(Violation::UnsupportedDmaMode {
+                dma_select: self.regs.host_control.read(HostControl::DMA_SELECT),
+            });
+        }
+    }
+
     fn step_dma(&mut self, ram: &mut Ram) {
         let prev = std::mem::replace(&mut self.data_state, DataLineState::Idle);
-        let (cmd, mut dir, auto_cmd12) = match prev {
-            DataLineState::DmaScheduled {
-                cmd,
-                dir,
-                auto_cmd12,
-                ..
-            }
-            | DataLineState::SdmaBoundaryPaused {
-                cmd,
-                dir,
-                auto_cmd12,
-            } => (cmd, dir, auto_cmd12),
-            other => {
-                self.data_state = other;
-                return;
-            }
+        let DataLineState::DmaScheduled {
+            checked_mode,
+            mut dir,
+            auto_cmd12,
+            ..
+        } = prev
+        else {
+            self.data_state = prev;
+            return;
         };
 
-        use HostControl::DMA_SELECT::Value::{Adma2, Adma2Bits64};
+        // Firmware can change the mode before DMA starts or at an SDMA boundary.
         let mode = self.regs.host_control.read_as_enum(HostControl::DMA_SELECT);
-        if let Some(mode @ (Adma2 | Adma2Bits64)) = mode {
-            let is_64bit = matches!(mode, Adma2Bits64);
+        if mode != checked_mode {
+            self.check_dma_mode(mode);
+        }
+        if let Some(mode @ (DmaMode::Adma2 | DmaMode::Adma2Bits64)) = mode {
+            let is_64bit = matches!(mode, DmaMode::Adma2Bits64);
             self.execute_adma2(ram, &mut dir, is_64bit, auto_cmd12);
             return;
         }
@@ -1020,7 +1021,7 @@ impl SdhciController {
                     // Hit SDMA buffer boundary! Pause and raise DMA_INT.
                     self.sdma_boundary_interrupts = self.sdma_boundary_interrupts.saturating_add(1);
                     self.data_state = DataLineState::SdmaBoundaryPaused {
-                        cmd,
+                        checked_mode: mode,
                         dir,
                         auto_cmd12,
                     };
@@ -1057,7 +1058,7 @@ impl SdhciController {
                 if buf.len() < *total {
                     self.sdma_boundary_interrupts = self.sdma_boundary_interrupts.saturating_add(1);
                     self.data_state = DataLineState::SdmaBoundaryPaused {
-                        cmd,
+                        checked_mode: mode,
                         dir,
                         auto_cmd12,
                     };
@@ -1416,7 +1417,7 @@ impl Device for SdhciController {
                 // Re-arming SDMA_ADDR resumes a boundary-paused SDMA transfer!
                 if matches!(self.data_state, DataLineState::SdmaBoundaryPaused { .. }) {
                     let DataLineState::SdmaBoundaryPaused {
-                        cmd,
+                        checked_mode,
                         dir,
                         auto_cmd12,
                     } = std::mem::replace(&mut self.data_state, DataLineState::Idle)
@@ -1425,7 +1426,7 @@ impl Device for SdhciController {
                     };
                     let now = self.clock.now();
                     self.data_state = DataLineState::DmaScheduled {
-                        cmd,
+                        checked_mode,
                         dir,
                         auto_cmd12,
                         ready_at_ns: now.saturating_add(self.config.data_latency_ns),

@@ -157,13 +157,12 @@ mod tests {
         assert_eq!(&ram_bytes[0x1_0000..0x1_0000 + 6144], &disk[..6144]);
     }
 
-    #[test]
-    fn adma2_finishes_a_paused_sdma_read() {
+    fn resume_sdma_read(config: SdhciConfig, dma_select: u8) -> Vec<Violation> {
         let clock = Clock::new();
         let mut ram = Ram::new(256 * 1024);
         let disk: Vec<u8> = (0..512 * 1024).map(|i| (i / 512) as u8).collect();
         let mut ctrl = SdhciController::new(
-            SdhciConfig::pci_v3(),
+            config,
             clock.clone(),
             Some(Card::Sd(SdCard::sdhc(disk.clone()))),
         );
@@ -176,15 +175,59 @@ mod tests {
         issue_cmd(&mut ctrl, &clock, &mut ram, 18, 0, 0x3a);
         assert!(ctrl.dat_inhibit());
 
-        // Transfer, end, valid: the last 2 KiB.
-        ram.write(0x1000, Width::B4, (2048 << 16) | 0x23);
-        ram.write(0x1004, Width::B4, 0x0002_0000);
-        ctrl.write(0x28, Width::B1, 2 << 3);
-        ctrl.write(0x58, Width::B4, 0x1000);
+        if dma_select != 0 {
+            // Transfer, end, valid: the last 2 KiB.
+            let width = if dma_select == 3 {
+                Width::B8
+            } else {
+                Width::B4
+            };
+            ram.write(0x1000, Width::B4, (2048 << 16) | 0x23);
+            ram.write(0x1004, width, 0x0002_0000);
+            ctrl.write(0x28, Width::B1, u64::from(dma_select) << 3);
+            ctrl.write(0x58, Width::B4, 0x1000);
+        }
         ctrl.write(0x00, Width::B4, 0x0001_1000);
         advance_until_idle(&mut ctrl, &clock, &mut ram);
         assert_ne!(ctrl.read(0x30, Width::B4) & 0x02, 0, "transfer complete");
-        assert_eq!(ram.bytes().unwrap()[0x2_0000..][..2048], disk[4096..6144]);
+        let dest = if dma_select == 0 { 0x1_1000 } else { 0x2_0000 };
+        assert_eq!(ram.bytes().unwrap()[dest..][..2048], disk[4096..6144]);
+        ctrl.take_violations()
+    }
+
+    #[test]
+    fn adma2_finishes_a_paused_sdma_read() {
+        assert!(resume_sdma_read(SdhciConfig::pci_v3(), 2).is_empty());
+    }
+
+    #[test]
+    fn resume_reports_unsupported_adma2() {
+        let mut config = SdhciConfig::pci_v3();
+        config.capabilities_flags &= !CAP_SUPPORT_ADMA2;
+        assert_eq!(
+            resume_sdma_read(config, 2),
+            [Violation::UnsupportedDmaMode { dma_select: 2 }]
+        );
+    }
+
+    #[test]
+    fn resume_reports_unsupported_64_bit_adma2() {
+        let mut config = SdhciConfig::pci_v3();
+        config.capabilities_flags &= !CAP_SUPPORT_64BIT;
+        assert_eq!(
+            resume_sdma_read(config, 3),
+            [Violation::UnsupportedDmaMode { dma_select: 3 }]
+        );
+    }
+
+    #[test]
+    fn resume_does_not_repeat_an_unsupported_sdma_violation() {
+        let mut config = SdhciConfig::pci_v3();
+        config.capabilities_flags &= !CAP_SUPPORT_SDMA;
+        assert_eq!(
+            resume_sdma_read(config, 0),
+            [Violation::UnsupportedDmaMode { dma_select: 0 }]
+        );
     }
 
     #[test]
