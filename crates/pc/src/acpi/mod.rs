@@ -2,6 +2,7 @@
 //! plus AML combinators (`aml`).
 
 pub mod aml;
+pub(crate) mod table;
 
 use femu_pci::Route;
 
@@ -32,30 +33,15 @@ pub enum RouteMismatch {
 /// Finds the RSDP in legacy BIOS memory (`0xE0000..0x100000`) and returns all
 /// `_PRT` entries from the DSDT and any SSDTs.
 pub fn read_prt_from_ram(ram: &[u8]) -> Option<Vec<PrtEntry>> {
-    let rsdp = find_rsdp(ram)?;
-    let tables = sdt_tables(ram, rsdp);
     let mut entries = Vec::new();
-    for table in tables {
-        match &table[0..4] {
-            b"FACP" if table.len() >= 44 => {
-                let dsdt_addr = if table.len() >= 148 {
-                    let x = read_u64(table, 140);
-                    if x != 0 {
-                        x
-                    } else {
-                        u64::from(read_u32(table, 40))
-                    }
-                } else {
-                    u64::from(read_u32(table, 40))
-                };
-                if let Some(dsdt) = read_table(ram, dsdt_addr) {
-                    parse_aml_prt(&dsdt[36..], "", &mut entries);
-                }
-            }
-            b"SSDT" if table.len() > 36 => {
-                parse_aml_prt(&table[36..], "", &mut entries);
-            }
-            _ => {}
+    for table in table::system_tables(ram)? {
+        let aml = match &table.header.signature {
+            b"FACP" => table.dsdt(ram),
+            b"SSDT" => Some(table),
+            _ => None,
+        };
+        if let Some(aml) = aml {
+            parse_aml_prt(aml.body, "", &mut entries);
         }
     }
     Some(entries)
@@ -80,74 +66,6 @@ pub fn verify_root_routes(hw: &[Route], prt: &[PrtEntry]) -> Vec<RouteMismatch> 
         }
     }
     mismatches
-}
-
-fn find_rsdp(ram: &[u8]) -> Option<usize> {
-    let start = 0xe_0000usize;
-    let end = ram.len().min(0x10_0000);
-    if end <= start + 20 {
-        return None;
-    }
-    for addr in (start..=end - 20).step_by(16) {
-        if &ram[addr..addr + 8] == b"RSD PTR " && checksum(&ram[addr..addr + 20]) == 0 {
-            return Some(addr);
-        }
-    }
-    None
-}
-
-fn sdt_tables(ram: &[u8], rsdp: usize) -> Vec<&[u8]> {
-    let revision = ram.get(rsdp + 15).copied().unwrap_or(0);
-    let mut out = Vec::new();
-    if revision >= 2 && rsdp + 36 <= ram.len() && checksum(&ram[rsdp..rsdp + 36]) == 0 {
-        let xsdt_addr = read_u64(ram, rsdp + 24);
-        if let Some(xsdt) = read_table(ram, xsdt_addr) {
-            for off in (36..xsdt.len()).step_by(8) {
-                if off + 8 <= xsdt.len()
-                    && let Some(t) = read_table(ram, read_u64(xsdt, off))
-                {
-                    out.push(t);
-                }
-            }
-            return out;
-        }
-    }
-    let rsdt_addr = u64::from(read_u32(ram, rsdp + 16));
-    if let Some(rsdt) = read_table(ram, rsdt_addr) {
-        for off in (36..rsdt.len()).step_by(4) {
-            if off + 4 <= rsdt.len()
-                && let Some(t) = read_table(ram, u64::from(read_u32(rsdt, off)))
-            {
-                out.push(t);
-            }
-        }
-    }
-    out
-}
-
-fn read_table(ram: &[u8], addr: u64) -> Option<&[u8]> {
-    let base = usize::try_from(addr).ok()?;
-    if base.checked_add(36)? > ram.len() {
-        return None;
-    }
-    let len = read_u32(ram, base + 4) as usize;
-    if len < 36 || base.checked_add(len)? > ram.len() {
-        return None;
-    }
-    let slice = &ram[base..base + len];
-    (checksum(slice) == 0).then_some(slice)
-}
-
-fn checksum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
-}
-
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-}
-
-fn read_u64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
 }
 
 /// Scans an AML bytecode slice for `Scope`, `Device`, `Name("_ADR", ...)` and
@@ -288,8 +206,8 @@ fn parse_integer(bytes: &[u8]) -> Option<(u64, usize)> {
         0x01 => Some((1, 1)),
         0x0a if bytes.len() >= 2 => Some((u64::from(bytes[1]), 2)),
         0x0b if bytes.len() >= 3 => Some((u64::from(u16::from_le_bytes([bytes[1], bytes[2]])), 3)),
-        0x0c if bytes.len() >= 5 => Some((u64::from(read_u32(bytes, 1)), 5)),
-        0x0e if bytes.len() >= 9 => Some((read_u64(bytes, 1), 9)),
+        0x0c => Some((u32::from_le_bytes(*bytes[1..].first_chunk()?).into(), 5)),
+        0x0e => Some((u64::from_le_bytes(*bytes[1..].first_chunk()?), 9)),
         _ => None,
     }
 }
