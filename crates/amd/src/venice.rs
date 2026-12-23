@@ -33,6 +33,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::apob::{CxlApobRegion, HoleType, MemoryHole};
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
+use crate::brand::BrandString;
 use crate::fabric::{
     DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
     ServerFabric, SocketCount, SocketTopology, decode_ecam,
@@ -73,6 +74,8 @@ const MAX_CORES: usize = 16;
 
 const MSR_MMIO_CONF_BASE: u32 = 0xc001_0058;
 
+const BRAND: BrandString = BrandString::new(b"AMD EPYC 9006 Venice SP7                       \0");
+
 /// Static CPUID leaves for AMD Venice (Zen 6 / SP7).
 const CPUID: &[((u32, u32), [u32; 4])] = &[
     // Leaf 0: "AuthenticAMD", max basic leaf 0x10
@@ -110,19 +113,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x8000_0001, 0),
         [SIGNATURE, 0x2000_0000, 0x75c2_27fb, 0x2fd3_fbff],
     ),
-    // Brand string: "AMD EPYC 9006 Venice SP7                        "
-    (
-        (0x8000_0002, 0),
-        [0x2044_4d41, 0x4359_5045, 0x3030_3920, 0x6556_2036],
-    ),
-    (
-        (0x8000_0003, 0),
-        [0x6563_696e, 0x3750_5320, 0x2020_2020, 0x2020_2020],
-    ),
-    (
-        (0x8000_0004, 0),
-        [0x2020_2020, 0x2020_2020, 0x2020_2020, 0x0000_0000],
-    ),
+    ((0x8000_0002, 0), BRAND.leaves()[0]),
+    ((0x8000_0003, 0), BRAND.leaves()[1]),
+    ((0x8000_0004, 0), BRAND.leaves()[2]),
     // L1 / L2 / L3 cache
     (
         (0x8000_0005, 0),

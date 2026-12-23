@@ -23,6 +23,7 @@ use femu_pci::{Bdf, ConfigAddress, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::brand::BrandString;
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus,
     RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
@@ -165,6 +166,15 @@ pub fn psp_cmd_name(cmd: u8) -> &'static str {
     }
 }
 
+impl Sp3Gen {
+    const fn brand(self) -> BrandString {
+        BrandString::new(match self {
+            Self::Rome => b"AMD EPYC 7502P 32-Core Processor               \0",
+            Self::Milan => b"AMD EPYC 7543P 32-Core Processor               \0",
+        })
+    }
+}
+
 fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let sig = match generation {
         Sp3Gen::Rome => ROME_SIGNATURE,
@@ -203,13 +213,9 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
         // EBX[31:28] = 4 (Socket SP3)! SVM and SKINIT (ECX bits 2, 12) clear.
         0x8000_0001 => [sig, 0x4000_0000, 0x75c2_27fb, 0x2fd3_fbff],
-        // Brand string
-        0x8000_0002 => match generation {
-            Sp3Gen::Rome => [0x2044_4d41, 0x4359_5045, 0x3537_2020, 0x2050_3230],
-            Sp3Gen::Milan => [0x2044_4d41, 0x4359_5045, 0x3537_2020, 0x2050_3334],
-        },
-        0x8000_0003 => [0x432d_3233, 0x2065_726f, 0x636f_7250, 0x6f73_7365],
-        0x8000_0004 => [0x2020_2072, 0x2020_2020, 0x2020_2020, 0x0020_2020],
+        0x8000_0002 => generation.brand().leaves()[0],
+        0x8000_0003 => generation.brand().leaves()[1],
+        0x8000_0004 => generation.brand().leaves()[2],
         0x8000_0005 => [0xff40_ff40, 0xff40_ff40, 0x2008_0140, 0x2008_0140],
         0x8000_0006 => [0x6000_6400, 0x6400_6400, 0x0200_6140, 0x0100_9140],
         0x8000_0007 => [0, 0, 0, 0x0000_6599],
@@ -608,13 +614,8 @@ impl Sp3Smn {
                     (SMU_RESP_OK, DXIO_OK, detail)
                 }
                 0x0d => {
-                    // GetBrandString: arg0 = dword index 0..11 of the 48-byte brand string.
-                    let brand: &[u8; 48] = match self.generation {
-                        Sp3Gen::Rome => b"AMD EPYC 7502P 32-Core Processor                ",
-                        Sp3Gen::Milan => b"AMD EPYC 7543P 32-Core Processor                ",
-                    };
-                    let idx = (args[0] as usize).min(11);
-                    let word = u32::from_le_bytes(brand[idx * 4..idx * 4 + 4].try_into().unwrap());
+                    // GetBrandString: arg0 = dword index 0..11 of the brand string.
+                    let word = self.generation.brand().word(args[0].min(11)).unwrap_or(0);
                     self.set_smu_arg(0, word);
                     (SMU_RESP_OK, word, String::new())
                 }

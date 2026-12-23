@@ -34,6 +34,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::am4_topology::Am4Topology;
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::brand::BrandString;
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
@@ -137,8 +138,8 @@ impl Am4Cpu {
         }
     }
 
-    pub const fn brand_string(self) -> &'static [u8; 48] {
-        match self {
+    const fn brand(self) -> BrandString {
+        BrandString::new(match self {
             Self::Summit => b"AMD Ryzen 7 1700X Eight-Core Processor          ",
             Self::Pinnacle => b"AMD Ryzen 7 2700X Eight-Core Processor          ",
             Self::Raven => b"AMD Ryzen 5 2400G with Radeon Vega Graphics     ",
@@ -148,7 +149,7 @@ impl Am4Cpu {
             Self::Vermeer => b"AMD Ryzen 7 5800X 8-Core Processor              ",
             Self::Vermeer5950X => b"AMD Ryzen 9 5950X 16-Core Processor             ",
             Self::Cezanne => b"AMD Ryzen 7 5700G with Radeon Graphics          ",
-        }
+        })
     }
 
     pub const fn microcode_patch(self) -> u64 {
@@ -289,19 +290,8 @@ impl Am4Cpu {
     }
 }
 
-fn brand_word(brand: &[u8; 48], idx: usize) -> u32 {
-    let base = idx * 4;
-    u32::from_le_bytes([
-        brand[base],
-        brand[base + 1],
-        brand[base + 2],
-        brand[base + 3],
-    ])
-}
-
 fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
     let sig = cpu.signature();
-    let brand = cpu.brand_string();
     let per_socket = topology.cores_per_socket();
     let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
@@ -335,24 +325,9 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
         // EBX[31:28] = 2 (Socket AM4)! SVM and SKINIT (ECX bits 2, 12) clear.
         0x8000_0001 => [sig, 0x2000_0000, 0x35c2_23fb, 0x2fd3_fbff],
-        0x8000_0002 => [
-            brand_word(brand, 0),
-            brand_word(brand, 1),
-            brand_word(brand, 2),
-            brand_word(brand, 3),
-        ],
-        0x8000_0003 => [
-            brand_word(brand, 4),
-            brand_word(brand, 5),
-            brand_word(brand, 6),
-            brand_word(brand, 7),
-        ],
-        0x8000_0004 => [
-            brand_word(brand, 8),
-            brand_word(brand, 9),
-            brand_word(brand, 10),
-            brand_word(brand, 11),
-        ],
+        0x8000_0002 => cpu.brand().leaves()[0],
+        0x8000_0003 => cpu.brand().leaves()[1],
+        0x8000_0004 => cpu.brand().leaves()[2],
         0x8000_0005 => [0xff40_ff40, 0xff40_ff40, 0x2008_0140, 0x2008_0140],
         // L3 associativity 9 refers to leaf 0x8000_001d; the size covers all CCDs.
         0x8000_0006 if cpu.is_vermeer() => [
@@ -876,7 +851,6 @@ impl Am4Smn {
     fn handle_smu_msg(&mut self, msg: u32) {
         let smu_gen = self.cpu.smu_gen();
         let arg0 = self.smu_args[0];
-        let brand = self.cpu.brand_string();
         match (smu_gen, msg) {
             (_, 0x01) => {
                 // TestMessage: echoes arg0 + 1 (or arg0)
@@ -899,8 +873,7 @@ impl Am4Smn {
             (Am4SmuGen::V9, 0x28)
             | (Am4SmuGen::V10 | Am4SmuGen::V12, 0x04)
             | (Am4SmuGen::V11, 0x0d) => {
-                let idx = (arg0 as usize).min(11);
-                self.smu_args[0] = brand_word(brand, idx);
+                self.smu_args[0] = self.cpu.brand().word(arg0.min(11)).unwrap_or(0);
             }
             // DXIO service request
             (Am4SmuGen::V9, 0x0f)

@@ -29,6 +29,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use pcie::{LinkFault, M2Slot, Port};
 
 use crate::apob::{self, HoleType, MemoryHole};
+use crate::brand::BrandString;
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
     IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount,
@@ -66,6 +67,8 @@ const MMCONF_BUS_BITS: u64 = 8; // 256 buses (256 MiB)
 const MMCONF_MSR_RESET: u64 = DEFAULT_MMCONF_BASE | (MMCONF_BUS_BITS << 2) | 1;
 
 const MSR_MMIO_CONF_BASE: u32 = 0xc001_0058;
+
+const BRAND: BrandString = BrandString::new(b"AMD Ryzen 9 8945HS w/ Radeon 780M Graphics     \0");
 
 const CPUID: &[((u32, u32), [u32; 4])] = &[
     // Leaf 0: "AuthenticAMD", max basic leaf 0x10
@@ -124,19 +127,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x8000_0001, 0),
         [SIGNATURE, 0x5000_0000, 0x75c2_27fb, 0x2fd3_fbff],
     ),
-    // Brand string: "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics      "
-    (
-        (0x8000_0002, 0),
-        [0x2044_4d41, 0x657a_7952, 0x2039_206e, 0x3534_3938],
-    ),
-    (
-        (0x8000_0003, 0),
-        [0x7720_5348, 0x6152_202f, 0x6e6f_6564, 0x3837_2020],
-    ),
-    (
-        (0x8000_0004, 0),
-        [0x4720_4d30, 0x6870_6172, 0x0073_6369, 0x0000_0000],
-    ),
+    ((0x8000_0002, 0), BRAND.leaves()[0]),
+    ((0x8000_0003, 0), BRAND.leaves()[1]),
+    ((0x8000_0004, 0), BRAND.leaves()[2]),
     // L1 cache
     (
         (0x8000_0005, 0),
@@ -403,25 +396,13 @@ fn cpuid_epyc(
     regs
 }
 
-pub(crate) fn epyc_brand(soc: AmdSoc) -> [[u32; 4]; 3] {
-    let s = match soc {
-        AmdSoc::Siena => "AMD EPYC 8324P 32-Core Processor",
-        AmdSoc::Genoa => "AMD EPYC 9354 32-Core Processor",
-        AmdSoc::Turin => "AMD EPYC 9355 32-Core Processor",
-        AmdSoc::Phoenix => unreachable!("client CPU uses a different brand interface"),
-    };
-    let mut buf = [0u8; 48];
-    let bytes = s.as_bytes();
-    let n = bytes.len().min(48);
-    buf[..n].copy_from_slice(&bytes[..n]);
-    let mut out = [[0u32; 4]; 3];
-    for (leaf, leaf_regs) in out.iter_mut().enumerate() {
-        for (reg, slot) in leaf_regs.iter_mut().enumerate() {
-            let off = leaf * 16 + reg * 4;
-            *slot = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-        }
+pub(crate) const fn brand(soc: AmdSoc) -> BrandString {
+    match soc {
+        AmdSoc::Siena => BrandString::new(b"AMD EPYC 8324P 32-Core Processor               \0"),
+        AmdSoc::Genoa => BrandString::new(b"AMD EPYC 9354 32-Core Processor                \0"),
+        AmdSoc::Turin => BrandString::new(b"AMD EPYC 9355 32-Core Processor                \0"),
+        AmdSoc::Phoenix => BRAND,
     }
-    out
 }
 
 fn cpuid_siena(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
@@ -431,7 +412,7 @@ fn cpuid_siena(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         topology,
         SIENA_SIGNATURE,
         8, // SP6 package nibble
-        epyc_brand(AmdSoc::Siena),
+        brand(AmdSoc::Siena).leaves(),
         0x8000_0026,
     )
 }
@@ -443,7 +424,7 @@ fn cpuid_genoa(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         topology,
         GENOA_SIGNATURE,
         4, // SP5 package nibble
-        epyc_brand(AmdSoc::Genoa),
+        brand(AmdSoc::Genoa).leaves(),
         0x8000_0026,
     )
 }
@@ -455,7 +436,7 @@ fn cpuid_turin(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         topology,
         TURIN_SIGNATURE,
         4, // SP5 package nibble
-        epyc_brand(AmdSoc::Turin),
+        brand(AmdSoc::Turin).leaves(),
         0x8000_0026,
     )
 }
