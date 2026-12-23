@@ -17,13 +17,15 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use tock_registers::register_bitfields;
 use zerocopy::{
     FromBytes, FromZeros, Immutable, IntoBytes,
     little_endian::{U16, U32, U64},
 };
 
 use femu_bus::{
-    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma, Ram, Width,
+    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma, Ram, Reg,
+    Width,
 };
 use femu_pci::{
     Bdf, CMD_MEM_ENABLE, DeviceViolation, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
@@ -36,6 +38,44 @@ pub const BAR0_SIZE: u32 = 0x4000;
 /// Default sector size in bytes (512 bytes, `2^9`).
 const DEFAULT_LBA_SHIFT: u8 = 9;
 const DEFAULT_SECTOR_SIZE: usize = 1 << DEFAULT_LBA_SHIFT;
+
+register_bitfields![u64,
+    Cap [
+        MQES OFFSET(0) NUMBITS(16) [],
+        /// Queues must be physically contiguous.
+        CQR OFFSET(16) NUMBITS(1) [],
+        TO OFFSET(24) NUMBITS(8) [],
+        DSTRD OFFSET(32) NUMBITS(4) [],
+        /// The NVM command set.
+        CSS_NVM OFFSET(37) NUMBITS(1) [],
+        /// `CRTO` holds the ready timeouts.
+        CRMS_CRWMS OFFSET(59) NUMBITS(1) [],
+    ]
+];
+
+register_bitfields![u32,
+    Cc [
+        EN OFFSET(0) NUMBITS(1) [],
+        SHN OFFSET(14) NUMBITS(2) [
+            None = 0,
+            Normal = 1,
+            Abrupt = 2,
+        ],
+        IOSQES OFFSET(16) NUMBITS(4) [],
+        IOCQES OFFSET(20) NUMBITS(4) [],
+    ],
+    Csts [
+        RDY OFFSET(0) NUMBITS(1) [],
+        SHST OFFSET(2) NUMBITS(2) [
+            Occurring = 1,
+            Complete = 2,
+        ],
+    ],
+    Aqa [
+        ASQS OFFSET(0) NUMBITS(12) [],
+        ACQS OFFSET(16) NUMBITS(12) [],
+    ],
+];
 
 // NVMe controller register offsets.
 const REG_CAP_LO: u64 = 0x00;
@@ -619,9 +659,9 @@ pub struct Nvme {
     clock: Option<Clock>,
     namespaces: BTreeMap<u32, NamespaceState>,
     intms: u32,
-    cc: u32,
-    csts: u32,
-    aqa: u32,
+    cc: Reg<u32, Cc::Register>,
+    csts: Reg<u32, Csts::Register>,
+    aqa: Reg<u32, Aqa::Register>,
     asq: QBase,
     acq: QBase,
     state: CtrlState,
@@ -695,9 +735,9 @@ impl Nvme {
             clock,
             namespaces: ns_map,
             intms: 0,
-            cc: 0,
-            csts: 0,
-            aqa: 0,
+            cc: Reg::default(),
+            csts: Reg::default(),
+            aqa: Reg::default(),
             asq: QBase::Unset,
             acq: QBase::Unset,
             state: CtrlState::Reset,
@@ -792,11 +832,11 @@ impl Nvme {
     pub fn check_quiesced(&mut self) -> Result<(), Vec<String>> {
         self.tick_clock();
         let mut errs = Vec::new();
-        if self.cc & 1 != 0 {
-            errs.push(format!("CC.EN still set (CC={:#x})", self.cc));
+        if self.cc.is_set(Cc::EN) {
+            errs.push(format!("CC.EN still set (CC={:?})", self.cc));
         }
-        if self.csts & 1 != 0 {
-            errs.push(format!("CSTS.RDY still set (CSTS={:#x})", self.csts));
+        if self.csts.is_set(Csts::RDY) {
+            errs.push(format!("CSTS.RDY still set (CSTS={:?})", self.csts));
         }
         if self.pci.header.command.get() & 0x04 != 0 {
             errs.push(format!(
@@ -844,7 +884,7 @@ impl Nvme {
             CtrlState::ShuttingDown { complete_at_ns } => {
                 if now >= complete_at_ns {
                     self.state = CtrlState::ShutdownComplete;
-                    self.csts = (self.csts & !0x0c) | (2 << 2);
+                    self.csts.modify(Csts::SHST::Complete);
                 }
             }
             CtrlState::Disabling {
@@ -856,7 +896,7 @@ impl Nvme {
                         ShutdownKind::Clean => CtrlState::DisabledClean,
                         ShutdownKind::Unclean => CtrlState::DisabledUnclean,
                     };
-                    self.csts = 0;
+                    self.csts.set(0);
                     self.reset_queues();
                 }
             }
@@ -875,15 +915,31 @@ impl Nvme {
     }
 
     fn cap(&self) -> u64 {
-        let mut cap = u64::from(self.config.mqes)
-            | (1u64 << 16)
-            | (u64::from(self.config.cap_to) << 24)
-            | (u64::from(self.config.dstrd & 0x0f) << 32)
-            | (1u64 << 37);
-        if self.config.crto_crwmt.is_some() {
-            cap |= 1u64 << 59;
+        (Cap::MQES.val(self.config.mqes.into())
+            + Cap::CQR::SET
+            + Cap::TO.val(self.config.cap_to.into())
+            + Cap::DSTRD.val(self.config.dstrd.into())
+            + Cap::CSS_NVM::SET
+            + Cap::CRMS_CRWMS.val(self.config.crto_crwmt.is_some().into()))
+        .value
+    }
+
+    /// Records a write to a register that firmware may only write while the
+    /// controller is disabled.
+    fn check_disabled(&mut self, reg: &'static str) {
+        let enabled = self.cc.is_set(Cc::EN) || self.csts.is_set(Csts::RDY);
+        if self.config.strict_lifecycle && enabled {
+            self.violations
+                .push(NvmeViolation::RegisterWriteWhileEnabled { reg });
         }
-        cap
+    }
+
+    /// Records a queue base write that is not 32 bits wide.
+    fn check_queue_base_width(&mut self, reg: &'static str, width: Width) {
+        if self.config.strict_32bit_queue_base && width != Width::B4 {
+            self.violations
+                .push(NvmeViolation::Non32BitQueueBaseWrite { reg, width });
+        }
     }
 
     fn reset_queues(&mut self) {
@@ -895,8 +951,8 @@ impl Nvme {
     }
 
     fn finish_enable(&mut self) {
-        let asqs = (((self.aqa & 0x0fff) as u16) + 1).max(2);
-        let acqs = ((((self.aqa >> 16) & 0x0fff) as u16) + 1).max(2);
+        let asqs = (self.aqa.read(Aqa::ASQS) as u16 + 1).max(2);
+        let acqs = (self.aqa.read(Aqa::ACQS) as u16 + 1).max(2);
         self.sqs.insert(
             0,
             SubQueue {
@@ -919,7 +975,7 @@ impl Nvme {
             },
         );
         self.state = CtrlState::Ready;
-        self.csts = 1;
+        self.csts.write(Csts::RDY::SET);
     }
 
     fn begin_enable(&mut self) {
@@ -950,8 +1006,8 @@ impl Nvme {
             }
         }
         if self.config.strict_lifecycle {
-            let iosqes = ((self.cc >> 16) & 0xf) as u8;
-            let iocqes = ((self.cc >> 20) & 0xf) as u8;
+            let iosqes = self.cc.read(Cc::IOSQES) as u8;
+            let iocqes = self.cc.read(Cc::IOCQES) as u8;
             if iosqes != 6 || iocqes != 4 {
                 self.violations
                     .push(NvmeViolation::InvalidIoQueueEntrySize { iosqes, iocqes });
@@ -963,7 +1019,7 @@ impl Nvme {
         {
             let ready_at_ns = clock.now().saturating_add(self.config.enable_delay_ns);
             self.state = CtrlState::Enabling { ready_at_ns };
-            self.csts = 0;
+            self.csts.set(0);
         } else {
             self.finish_enable();
         }
@@ -988,7 +1044,7 @@ impl Nvme {
                 ShutdownKind::Clean => CtrlState::DisabledClean,
                 ShutdownKind::Unclean => CtrlState::DisabledUnclean,
             };
-            self.csts = 0;
+            self.csts.set(0);
             self.reset_queues();
         }
     }
@@ -998,10 +1054,10 @@ impl Nvme {
             && self.config.shutdown_delay_ns > 0
         {
             let complete_at_ns = clock.now().saturating_add(self.config.shutdown_delay_ns);
-            self.csts = (self.csts & !0x0c) | (1 << 2);
+            self.csts.modify(Csts::SHST::Occurring);
             self.state = CtrlState::ShuttingDown { complete_at_ns };
         } else {
-            self.csts = (self.csts & !0x0c) | (2 << 2);
+            self.csts.modify(Csts::SHST::Complete);
             self.state = CtrlState::ShutdownComplete;
         }
     }
@@ -1722,9 +1778,9 @@ impl Device for Nvme {
         self.reset_queues();
         self.state = CtrlState::Reset;
         self.intms = 0;
-        self.cc = 0;
-        self.csts = 0;
-        self.aqa = 0;
+        self.cc.set(0);
+        self.csts.set(0);
+        self.aqa.set(0);
         self.asq = QBase::Unset;
         self.acq = QBase::Unset;
         self.dma.set_quiesced(false);
@@ -1748,9 +1804,9 @@ impl Device for Nvme {
             REG_CAP_HI => (self.cap() >> 32) as u32,
             REG_VS => self.config.version,
             REG_INTMS | REG_INTMC => self.intms,
-            REG_CC => self.cc,
-            REG_CSTS => self.csts,
-            REG_AQA => self.aqa,
+            REG_CC => self.cc.get(),
+            REG_CSTS => self.csts.get(),
+            REG_AQA => self.aqa.get(),
             REG_ASQ_LO => self.asq.addr() as u32,
             REG_ASQ_HI => (self.asq.addr() >> 32) as u32,
             REG_ACQ_LO => self.acq.addr() as u32,
@@ -1766,26 +1822,14 @@ impl Device for Nvme {
         if width == Width::B8 {
             match offset {
                 REG_ASQ_LO => {
-                    if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                        self.violations
-                            .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ASQ" });
-                    }
-                    if self.config.strict_32bit_queue_base {
-                        self.violations
-                            .push(NvmeViolation::Non32BitQueueBaseWrite { reg: "ASQ", width });
-                    }
+                    self.check_disabled("ASQ");
+                    self.check_queue_base_width("ASQ", width);
                     self.asq.write_u64(value);
                     return;
                 }
                 REG_ACQ_LO => {
-                    if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                        self.violations
-                            .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ACQ" });
-                    }
-                    if self.config.strict_32bit_queue_base {
-                        self.violations
-                            .push(NvmeViolation::Non32BitQueueBaseWrite { reg: "ACQ", width });
-                    }
+                    self.check_disabled("ACQ");
+                    self.check_queue_base_width("ACQ", width);
                     self.acq.write_u64(value);
                     return;
                 }
@@ -1801,8 +1845,8 @@ impl Device for Nvme {
             part.apply(0, u32::MAX.into(), 0)
         } else {
             let cur = match aligned {
-                REG_CC => self.cc,
-                REG_AQA => self.aqa,
+                REG_CC => self.cc.get(),
+                REG_AQA => self.aqa.get(),
                 REG_ASQ_LO => self.asq.addr() as u32,
                 REG_ASQ_HI => (self.asq.addr() >> 32) as u32,
                 REG_ACQ_LO => self.acq.addr() as u32,
@@ -1907,50 +1951,28 @@ impl Device for Nvme {
             REG_INTMS => self.intms |= val32,
             REG_INTMC => self.intms &= !val32,
             REG_CC => {
-                let was_en = self.cc & 1 != 0;
-                let was_shn = (self.cc >> 14) & 0x3;
-                self.cc = val32;
-                let now_en = self.cc & 1 != 0;
-                let now_shn = (self.cc >> 14) & 0x3;
-                if !was_en && now_en {
-                    self.begin_enable();
-                } else if was_en && !now_en {
-                    self.begin_disable();
-                } else if now_en && was_shn == 0 && (now_shn == 1 || now_shn == 2) {
-                    self.begin_shutdown();
+                let old = std::mem::replace(&mut self.cc, Reg::new(val32));
+                let shutdown_requested = old.matches_all(Cc::SHN::None)
+                    && self.cc.matches_any(&[Cc::SHN::Normal, Cc::SHN::Abrupt]);
+                match (old.is_set(Cc::EN), self.cc.is_set(Cc::EN)) {
+                    (false, true) => self.begin_enable(),
+                    (true, false) => self.begin_disable(),
+                    (true, true) if shutdown_requested => self.begin_shutdown(),
+                    _ => {}
                 }
             }
             REG_AQA => {
-                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                    self.violations
-                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "AQA" });
-                }
-                self.aqa = val32;
+                self.check_disabled("AQA");
+                self.aqa.set(val32);
             }
             REG_ASQ_LO => {
-                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                    self.violations
-                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ASQ" });
-                }
-                if self.config.strict_32bit_queue_base && width != Width::B4 {
-                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
-                        reg: "ASQ_LO",
-                        width,
-                    });
-                }
+                self.check_disabled("ASQ");
+                self.check_queue_base_width("ASQ_LO", width);
                 self.asq.write_lo(val32);
             }
             REG_ASQ_HI => {
-                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                    self.violations
-                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ASQ" });
-                }
-                if self.config.strict_32bit_queue_base && width != Width::B4 {
-                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
-                        reg: "ASQ_HI",
-                        width,
-                    });
-                }
+                self.check_disabled("ASQ");
+                self.check_queue_base_width("ASQ_HI", width);
                 self.asq.write_hi(
                     val32,
                     "ASQ",
@@ -1959,29 +1981,13 @@ impl Device for Nvme {
                 );
             }
             REG_ACQ_LO => {
-                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                    self.violations
-                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ACQ" });
-                }
-                if self.config.strict_32bit_queue_base && width != Width::B4 {
-                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
-                        reg: "ACQ_LO",
-                        width,
-                    });
-                }
+                self.check_disabled("ACQ");
+                self.check_queue_base_width("ACQ_LO", width);
                 self.acq.write_lo(val32);
             }
             REG_ACQ_HI => {
-                if self.config.strict_lifecycle && (self.cc & 1 != 0 || self.csts & 1 != 0) {
-                    self.violations
-                        .push(NvmeViolation::RegisterWriteWhileEnabled { reg: "ACQ" });
-                }
-                if self.config.strict_32bit_queue_base && width != Width::B4 {
-                    self.violations.push(NvmeViolation::Non32BitQueueBaseWrite {
-                        reg: "ACQ_HI",
-                        width,
-                    });
-                }
+                self.check_disabled("ACQ");
+                self.check_queue_base_width("ACQ_HI", width);
                 self.acq.write_hi(
                     val32,
                     "ACQ",
