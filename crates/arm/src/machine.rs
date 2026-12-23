@@ -88,12 +88,12 @@ impl<S: Soc> Machine<S> {
             return Ok(());
         }
 
-        self.run(self.instructions + 1, |_| {})
+        self.run(self.instructions + 1, None)
     }
 
     /// Runs at least one instruction, up to `until` in total. Stops after one
     /// that accessed a device or put the processor to sleep.
-    fn run(&mut self, until: u64, mut each: impl FnMut(Pc)) -> Result<(), StopReason> {
+    fn run(&mut self, until: u64, recent: Option<&mut Recent>) -> Result<(), StopReason> {
         let mut env = MachineEnv {
             soc: &mut self.soc,
             clock: &self.clock,
@@ -101,29 +101,29 @@ impl<S: Soc> Machine<S> {
             fast_forward: self.fast_forward,
             idle_timer_reads: &mut self.idle_timer_reads,
             trace_error: &mut self.trace_error,
+            recent,
+            pc: self.cpu.r[15],
+            retired: 0,
+            passed: 0,
             observable: false,
         };
-        loop {
-            let at = Pc::Flat(u64::from(self.cpu.r[15]));
-            env.trace.at = at;
-            each(at);
-            let result = self.cpu.step(&mut env);
-            if let Some(err) = env.trace_error.take() {
-                return Err(StopReason::Trace(err));
+        let limit = until.saturating_sub(self.instructions).max(1);
+        let result = loop {
+            let left = limit - env.retired;
+            let result = self.cpu.run(&mut env, left);
+            if result.is_err() || env.retired == limit || env.observable || self.cpu.halted {
+                break result;
             }
-            self.clock.advance(NANOSECONDS_PER_INSTRUCTION);
-            self.instructions += 1;
-            match result {
-                Ok(()) => {}
-                Err(Trap::Unimplemented(what)) => return Err(StopReason::Unimplemented(what)),
-                Err(Trap::FetchedUnmapped(addr)) => {
-                    return Err(StopReason::FetchedUnmapped(u64::from(addr)));
-                }
-            }
-            if self.instructions >= until || env.observable || self.cpu.halted {
-                return Ok(());
-            }
+        };
+        env.catch_up();
+        self.instructions += env.retired;
+        if let Some(err) = self.trace_error.take() {
+            return Err(StopReason::Trace(err));
         }
+        result.map_err(|trap| match trap {
+            Trap::Unimplemented(what) => StopReason::Unimplemented(what),
+            Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(u64::from(addr)),
+        })
     }
 }
 
@@ -134,11 +134,26 @@ struct MachineEnv<'a, S: Soc> {
     fast_forward: bool,
     idle_timer_reads: &'a mut u32,
     trace_error: &'a mut Option<io::Error>,
+    recent: Option<&'a mut Recent>,
+    /// The instruction that runs.
+    pc: u32,
+    /// Instructions that ended, and how many of them the clock shows.
+    retired: u64,
+    passed: u64,
     /// An instruction did something the runner may be waiting for.
     observable: bool,
 }
 
 impl<S: Soc> MachineEnv<'_, S> {
+    /// Brings the clock and the trace to the running instruction. Only what
+    /// looks at them needs that, not every instruction.
+    fn catch_up(&mut self) {
+        let behind = self.retired - self.passed;
+        self.clock.advance(behind * NANOSECONDS_PER_INSTRUCTION);
+        self.passed = self.retired;
+        self.trace.at = Pc::Flat(u64::from(self.pc));
+    }
+
     /// Moves the clock to `until`, or to the next event if that is earlier.
     fn wait(&mut self, until: u64) {
         let now = self.clock.now();
@@ -244,6 +259,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                 };
             }
         }
+        self.catch_up();
         let access = MemAccess {
             write: false,
             fetch: false,
@@ -292,6 +308,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                 return;
             }
         }
+        self.catch_up();
         let access = MemAccess {
             write: true,
             fetch: false,
@@ -339,8 +356,27 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         self.soc.fiq_pending()
     }
 
+    #[inline]
+    fn begin(&mut self, pc: u32) {
+        self.pc = pc;
+        if let Some(recent) = &mut self.recent {
+            recent.push(Pc::Flat(u64::from(pc)));
+        }
+    }
+
+    #[inline]
+    fn retired(&mut self) {
+        self.retired += 1;
+    }
+
+    #[inline]
+    fn paused(&self) -> bool {
+        self.observable
+    }
+
     fn on_wfi(&mut self) {
         if self.fast_forward {
+            self.catch_up();
             let now = self.clock.now();
             if let Some(next) = self.soc.next_event_ns()
                 && next > now
@@ -354,6 +390,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         if !self.fast_forward {
             return 0;
         }
+        self.catch_up();
         let round_ns = u64::from(instructions) * NANOSECONDS_PER_INSTRUCTION;
         let now = self.clock.now();
         let rounds = self.soc.next_event_ns().map_or(rounds, |at| {
@@ -370,6 +407,7 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
     }
 
     fn cp15_unmodelled(&mut self, crn: u8, opc1: u8, crm: u8, opc2: u8, write: bool, val: u32) {
+        self.catch_up();
         let key = (u32::from(crn) << 12)
             | (u32::from(opc1) << 8)
             | (u32::from(crm) << 4)
@@ -395,7 +433,7 @@ impl<S: Soc> Runnable for Machine<S> {
         if self.instructions >= until || self.cpu.halted {
             return Ok(());
         }
-        self.run(until, |at| recent.push(at))
+        self.run(until, Some(recent))
     }
 
     fn pc(&self) -> Pc {

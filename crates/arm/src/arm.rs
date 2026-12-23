@@ -6,6 +6,9 @@ use crate::cp15::Cp15Effect;
 use crate::cpu::{
     CPSR_C, CPSR_E, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu, Exception, Stop,
 };
+use crate::decode::{
+    AS_USER, BYTE, DOWN, Decoded, OPCODE, Op, PRE_INDEX, ROTATED, SET_FLAGS, WRITE_BACK,
+};
 use crate::{Env, Trap};
 
 use crate::arith::{add_with_carry, shift_imm, shift_reg};
@@ -20,37 +23,216 @@ pub(crate) fn revsh(val: u32) -> u32 {
     i32::from(i16::from_be_bytes([b0, b1])).cast_unsigned()
 }
 
+/// Decodes and runs one instruction.
+#[cfg(kani)]
 pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
-    let cond = instr >> 28;
-    if cond == 0xf {
-        return Ok(exec_unconditional(cpu, env, instr)?);
-    }
-    if !cpu.cond_passed(cond) {
+    run(cpu, env, instr, &Decoded::new(instr))
+}
+
+/// Runs `instr`, which was decoded to `d`.
+#[inline]
+pub(crate) fn run(cpu: &mut Cpu, env: &mut impl Env, instr: u32, d: &Decoded) -> Result<(), Stop> {
+    if d.conditions >> (cpu.cpsr >> 28) & 1 == 0 {
         return Ok(());
     }
-
-    let op1 = (instr >> 25) & 0x7;
-    match op1 {
-        0 => exec_group0(cpu, env, instr)?,
-        1 => exec_group1(cpu, instr)?,
-        2 | 3 => {
-            if op1 == 3 && (instr & (1 << 4)) != 0 {
-                exec_media(cpu, instr)?;
+    let carry = cpu.cpsr & CPSR_C != 0;
+    let shifted = |cpu: &Cpu| {
+        let (kind, amount) = (u32::from(d.shift >> 5), u32::from(d.shift & 0x1f));
+        shift_imm(read(cpu, d.rm), kind, amount, carry)
+    };
+    match d.op {
+        Op::DataImm => {
+            let shifter_carry = if d.flags & ROTATED != 0 {
+                d.imm >> 31 != 0
             } else {
-                exec_load_store(cpu, env, instr)?;
+                carry
+            };
+            data(cpu, d, read(cpu, d.rn), d.imm, shifter_carry);
+        }
+        Op::DataReg => data(cpu, d, read(cpu, d.rn), read(cpu, d.rm), carry),
+        Op::DataShift => {
+            let (op2, shifter_carry) = shifted(cpu);
+            data(cpu, d, read(cpu, d.rn), op2, shifter_carry);
+        }
+        Op::DataShiftReg => {
+            // Reading the shift amount takes a cycle, and the PC moves on.
+            let late = |reg| read(cpu, reg).wrapping_add(if reg == 15 { 4 } else { 0 });
+            let (kind, amount) = (u32::from(d.shift >> 5), read(cpu, d.shift & 0xf));
+            let (op2, shifter_carry) = shift_reg(late(d.rm), kind, amount, carry);
+            data(cpu, d, late(d.rn), op2, shifter_carry);
+        }
+        Op::LoadImm => load(cpu, env, d, d.imm)?,
+        Op::StoreImm => store(cpu, env, d, d.imm)?,
+        Op::LoadReg | Op::StoreReg => {
+            let offset = shifted(cpu).0;
+            let offset = if d.flags & DOWN != 0 {
+                offset.wrapping_neg()
+            } else {
+                offset
+            };
+            if d.op == Op::LoadReg {
+                load(cpu, env, d, offset)?;
+            } else {
+                store(cpu, env, d, offset)?;
             }
         }
-        4 => exec_ldm_stm(cpu, env, instr)?,
-        5 => {
-            exec_branch(cpu, instr)?;
-            if matches!(instr, BHI_BACK_ONE | BNE_BACK_ONE) {
-                skip_countdown(cpu, env);
-            }
+        Op::Branch => branch(cpu, d.imm),
+        Op::BranchLink => {
+            cpu.r[14] = cpu.r[15].wrapping_add(4);
+            branch(cpu, d.imm);
         }
-        6 | 7 => exec_coproc_or_svc(cpu, env, instr)?,
-        _ => unreachable!(),
+        Op::Countdown => {
+            branch(cpu, d.imm);
+            skip_countdown(cpu, env);
+        }
+        Op::ExtraLoadStore => exec_extra_load_store(cpu, env, instr)?,
+        Op::MulOrSync => exec_mul_or_sync(cpu, env, instr)?,
+        Op::Misc => exec_misc(cpu, instr)?,
+        Op::MiscImm => exec_misc_imm(cpu, instr),
+        Op::Media => exec_media(cpu, instr)?,
+        Op::LdmStm => exec_ldm_stm(cpu, env, instr)?,
+        Op::CoprocOrSvc => exec_coproc_or_svc(cpu, env, instr)?,
+        Op::Unconditional => exec_unconditional(cpu, env, instr)?,
     }
     Ok(())
+}
+
+/// A register as an ARM instruction reads it.
+#[inline]
+fn read(cpu: &Cpu, reg: u8) -> u32 {
+    let value = cpu.r[usize::from(reg & 0xf)];
+    value.wrapping_add(if reg == 15 { 8 } else { 0 })
+}
+
+/// Writes a register from an ARM instruction, without interworking.
+#[inline]
+fn write(cpu: &mut Cpu, reg: u8, value: u32) {
+    if reg == 15 {
+        cpu.r[15] = value & !3;
+        cpu.pc_written = true;
+    } else {
+        cpu.r[usize::from(reg & 0xf)] = value;
+    }
+}
+
+#[inline]
+fn branch(cpu: &mut Cpu, offset: u32) {
+    cpu.r[15] = cpu.r[15].wrapping_add(offset);
+    cpu.pc_written = true;
+}
+
+/// Where a transfer goes, how wide it is, and what a write-back leaves in its
+/// base register.
+#[inline]
+fn transfer(cpu: &Cpu, d: &Decoded, offset: u32) -> (u32, Width, u32) {
+    let base = read(cpu, d.rn);
+    let moved = base.wrapping_add(offset);
+    let addr = if d.flags & PRE_INDEX != 0 {
+        moved
+    } else {
+        base
+    };
+    let width = if d.flags & BYTE != 0 {
+        Width::B1
+    } else {
+        Width::B4
+    };
+    (addr, width, moved)
+}
+
+#[inline]
+fn load(cpu: &mut Cpu, env: &mut impl Env, d: &Decoded, offset: u32) -> Result<(), Stop> {
+    let (addr, width, moved) = transfer(cpu, d, offset);
+    let value = cpu.read_mem(env, addr, width, d.flags & AS_USER != 0)?;
+    if d.flags & WRITE_BACK != 0 {
+        write(cpu, d.rn, moved);
+    }
+    if d.rd == 15 {
+        cpu.branch_exchange(value);
+    } else {
+        write(cpu, d.rd, value);
+    }
+    Ok(())
+}
+
+#[inline]
+fn store(cpu: &mut Cpu, env: &mut impl Env, d: &Decoded, offset: u32) -> Result<(), Stop> {
+    let (addr, width, moved) = transfer(cpu, d, offset);
+    // A stored PC is 12 ahead.
+    let value = read(cpu, d.rd).wrapping_add(if d.rd == 15 { 4 } else { 0 });
+    cpu.write_mem(env, addr, width, value, d.flags & AS_USER != 0)?;
+    if d.flags & WRITE_BACK != 0 {
+        write(cpu, d.rn, moved);
+    }
+    Ok(())
+}
+
+/// Data processing on operands that are ready.
+#[inline]
+fn data(cpu: &mut Cpu, d: &Decoded, rn: u32, op2: u32, shifter_carry: bool) {
+    let carry = cpu.cpsr & CPSR_C != 0;
+    if d.flags & SET_FLAGS == 0 {
+        let result = match d.flags & OPCODE {
+            0x0 => rn & op2,
+            0x1 => rn ^ op2,
+            0x2 => rn.wrapping_sub(op2),
+            0x3 => op2.wrapping_sub(rn),
+            0x4 => rn.wrapping_add(op2),
+            0x5 => rn.wrapping_add(op2).wrapping_add(carry.into()),
+            0x6 => rn.wrapping_sub(op2).wrapping_sub((!carry).into()),
+            0x7 => op2.wrapping_sub(rn).wrapping_sub((!carry).into()),
+            0xc => rn | op2,
+            0xd => op2,
+            0xe => rn & !op2,
+            0xf => !op2,
+            _ => unreachable!("a compare without S decodes to something else"),
+        };
+        write(cpu, d.rd, result);
+        return;
+    }
+    let (a, b, carry_in) = match d.flags & OPCODE {
+        0x2 | 0xa => (rn, !op2, true), // SUB, CMP
+        0x3 => (!rn, op2, true),       // RSB
+        0x4 | 0xb => (rn, op2, false), // ADD, CMN
+        0x5 => (rn, op2, carry),       // ADC
+        0x6 => (rn, !op2, carry),      // SBC
+        0x7 => (!rn, op2, carry),      // RSC
+        logical => {
+            let result = match logical {
+                0x0 | 0x8 => rn & op2, // AND, TST
+                0x1 | 0x9 => rn ^ op2, // EOR, TEQ
+                0xc => rn | op2,
+                0xd => op2,
+                0xe => rn & !op2,
+                _ => !op2,
+            };
+            if !finish(cpu, d, result) {
+                cpu.set_nzc(result, shifter_carry);
+            }
+            return;
+        }
+    };
+    let (result, carry, overflow) = add_with_carry(a, b, carry_in);
+    if !finish(cpu, d, result) {
+        cpu.set_nzcv(result, carry, overflow);
+    }
+}
+
+/// Writes the result of an instruction with S, unless it only compares.
+/// True if that was an exception return, which takes its flags from the SPSR.
+#[inline]
+fn finish(cpu: &mut Cpu, d: &Decoded, result: u32) -> bool {
+    if d.flags & 0xc == 0x8 {
+        return false;
+    }
+    if d.rd == 15 {
+        let spsr = cpu.spsr();
+        cpu.write_cpsr(spsr);
+        cpu.set_reg(15, result);
+        return true;
+    }
+    write(cpu, d.rd, result);
+    false
 }
 
 fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<(), Trap> {
@@ -109,55 +291,27 @@ fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<
     Err(crate::unimplemented_trap!("ARM uncond {instr:#010x}"))
 }
 
-fn exec_group0(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
-    let bits74 = (instr >> 4) & 0xf;
-    let bit4 = instr & (1 << 4) != 0;
-    let bit7 = instr & (1 << 7) != 0;
-
-    // Multiply / Sync / Extra load-store: bit7=1, bit4=1
-    if bit4 && bit7 {
-        if bits74 == 0x9 {
-            return exec_mul_or_sync(cpu, env, instr);
-        }
-        return exec_extra_load_store(cpu, env, instr);
-    }
-
-    // Misc instructions: bits[24:23] == 2 && bit20 == 0
-    if (instr & 0x0190_0000) == 0x0100_0000 {
-        return Ok(exec_misc(cpu, instr)?);
-    }
-
-    // Data processing (register or register-shifted register)
-    Ok(exec_data_proc(cpu, instr, false)?)
-}
-
-fn exec_group1(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
-    // Undefined / MSR immediate / hints: bits[24:23] == 2 && bit20 == 0
-    if (instr & 0x0190_0000) == 0x0100_0000 {
-        if (instr & 0x0fb0_0000) == 0x0320_0000 {
-            // Hint instructions when mask == 0 (NOP, YIELD, WFE, WFI, SEV)
-            let mask = (instr >> 16) & 0xf;
-            let r = (instr >> 22) & 1;
-            if r == 0 && mask == 0 {
-                let hint = instr & 0xff;
-                if hint == 3 {
-                    // WFI
-                    cpu.halted = true;
-                }
-                return Ok(());
-            }
-            // MSR immediate
-            let imm8 = instr & 0xff;
-            let rot = ((instr >> 8) & 0xf) * 2;
-            let val = imm8.rotate_right(rot);
-            write_psr(cpu, r != 0, mask, val);
-            return Ok(());
-        }
+/// Hints and MSR with an immediate.
+fn exec_misc_imm(cpu: &mut Cpu, instr: u32) {
+    if (instr & 0x0fb0_0000) != 0x0320_0000 {
         // MOVW / MOVT (ARMv6T2, unlikely on ARM1176, undef)
         cpu.take_exception(Exception::Undef);
-        return Ok(());
+        return;
     }
-    exec_data_proc(cpu, instr, true)
+    // Hint instructions when mask == 0 (NOP, YIELD, WFE, WFI, SEV)
+    let mask = (instr >> 16) & 0xf;
+    let r = (instr >> 22) & 1;
+    if r == 0 && mask == 0 {
+        // WFI
+        if instr & 0xff == 3 {
+            cpu.halted = true;
+            cpu.context_changed = true;
+        }
+        return;
+    }
+    let imm8 = instr & 0xff;
+    let rot = ((instr >> 8) & 0xf) * 2;
+    write_psr(cpu, r != 0, mask, imm8.rotate_right(rot));
 }
 
 fn write_psr(cpu: &mut Cpu, to_spsr: bool, field_mask: u32, val: u32) {
@@ -353,113 +507,6 @@ fn exec_signed_halfword_mul(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             cpu.set_reg(rd, x.wrapping_mul(y) as u32);
         }
         _ => unreachable!(),
-    }
-    Ok(())
-}
-
-fn exec_data_proc(cpu: &mut Cpu, instr: u32, imm_form: bool) -> Result<(), Trap> {
-    let opcode = (instr >> 21) & 0xf;
-    let s = (instr >> 20) & 1 != 0;
-    let rn_idx = ((instr >> 16) & 0xf) as usize;
-    let rd_idx = ((instr >> 12) & 0xf) as usize;
-    let c_in = (cpu.cpsr & CPSR_C) != 0;
-
-    let (op2, shifter_c, reg_shift) = if imm_form {
-        let imm8 = instr & 0xff;
-        let rot = ((instr >> 8) & 0xf) * 2;
-        if rot == 0 {
-            (imm8, c_in, false)
-        } else {
-            let val = imm8.rotate_right(rot);
-            (val, (val >> 31) != 0, false)
-        }
-    } else {
-        let rm_idx = (instr & 0xf) as usize;
-        let shift_type = (instr >> 5) & 3;
-        if (instr & (1 << 4)) != 0 {
-            let rs_idx = ((instr >> 8) & 0xf) as usize;
-            let rm = if rm_idx == 15 {
-                cpu.r[15].wrapping_add(12)
-            } else {
-                cpu.r[rm_idx]
-            };
-            let rs = cpu.reg(rs_idx);
-            let (v, c) = shift_reg(rm, shift_type, rs, c_in);
-            (v, c, true)
-        } else {
-            let rm = cpu.reg(rm_idx);
-            let amount = (instr >> 7) & 0x1f;
-            let (v, c) = shift_imm(rm, shift_type, amount, c_in);
-            (v, c, false)
-        }
-    };
-
-    let rn = if rn_idx == 15 && reg_shift {
-        cpu.r[15].wrapping_add(12)
-    } else {
-        cpu.reg(rn_idx)
-    };
-
-    let (res, write_rd, arith) = match opcode {
-        0x0 => (rn & op2, true, None), // AND
-        0x1 => (rn ^ op2, true, None), // EOR
-        0x2 => {
-            let (r, c, v) = add_with_carry(rn, !op2, true);
-            (r, true, Some((c, v)))
-        } // SUB
-        0x3 => {
-            let (r, c, v) = add_with_carry(!rn, op2, true);
-            (r, true, Some((c, v)))
-        } // RSB
-        0x4 => {
-            let (r, c, v) = add_with_carry(rn, op2, false);
-            (r, true, Some((c, v)))
-        } // ADD
-        0x5 => {
-            let (r, c, v) = add_with_carry(rn, op2, c_in);
-            (r, true, Some((c, v)))
-        } // ADC
-        0x6 => {
-            let (r, c, v) = add_with_carry(rn, !op2, c_in);
-            (r, true, Some((c, v)))
-        } // SBC
-        0x7 => {
-            let (r, c, v) = add_with_carry(!rn, op2, c_in);
-            (r, true, Some((c, v)))
-        } // RSC
-        0x8 => (rn & op2, false, None), // TST
-        0x9 => (rn ^ op2, false, None), // TEQ
-        0xa => {
-            let (r, c, v) = add_with_carry(rn, !op2, true);
-            (r, false, Some((c, v)))
-        } // CMP
-        0xb => {
-            let (r, c, v) = add_with_carry(rn, op2, false);
-            (r, false, Some((c, v)))
-        } // CMN
-        0xc => (rn | op2, true, None), // ORR
-        0xd => (op2, true, None),      // MOV
-        0xe => (rn & !op2, true, None), // BIC
-        0xf => (!op2, true, None),     // MVN
-        _ => unreachable!(),
-    };
-
-    if write_rd {
-        if rd_idx == 15 && s {
-            // Exception return: CPSR = SPSR, PC = res
-            let spsr = cpu.spsr();
-            cpu.write_cpsr(spsr);
-            cpu.set_reg(15, res);
-            return Ok(());
-        }
-        cpu.set_reg(rd_idx, res);
-    }
-
-    if s {
-        match arith {
-            Some((c, v)) => cpu.set_nzcv(res, c, v),
-            None => cpu.set_nzc(res, shifter_c),
-        }
     }
     Ok(())
 }
@@ -756,61 +803,6 @@ fn exec_extra_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Resul
     Ok(())
 }
 
-fn exec_load_store(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
-    let reg_offset = (instr >> 25) & 1 != 0;
-    let p = (instr >> 24) & 1 != 0;
-    let u = (instr >> 23) & 1 != 0;
-    let b = (instr >> 22) & 1 != 0;
-    let w = (instr >> 21) & 1 != 0;
-    let l = (instr >> 20) & 1 != 0;
-    let rn_idx = ((instr >> 16) & 0xf) as usize;
-    let rd_idx = ((instr >> 12) & 0xf) as usize;
-
-    let offset = if reg_offset {
-        let rm = cpu.reg((instr & 0xf) as usize);
-        let shift_type = (instr >> 5) & 3;
-        let amount = (instr >> 7) & 0x1f;
-        let c_in = (cpu.cpsr & CPSR_C) != 0;
-        shift_imm(rm, shift_type, amount, c_in).0
-    } else {
-        instr & 0xfff
-    };
-
-    let base = cpu.reg(rn_idx);
-    let offset_addr = if u {
-        base.wrapping_add(offset)
-    } else {
-        base.wrapping_sub(offset)
-    };
-    let addr = if p { offset_addr } else { base };
-    let force_user = !p && w;
-    let writeback = !p || w;
-    let width = if b { Width::B1 } else { Width::B4 };
-
-    if l {
-        let val = cpu.read_mem(env, addr, width, force_user)?;
-        if writeback {
-            cpu.set_reg(rn_idx, offset_addr);
-        }
-        if rd_idx == 15 {
-            cpu.branch_exchange(val);
-        } else {
-            cpu.set_reg(rd_idx, val);
-        }
-    } else {
-        let val = if rd_idx == 15 {
-            cpu.r[15].wrapping_add(12)
-        } else {
-            cpu.reg(rd_idx)
-        };
-        cpu.write_mem(env, addr, width, val, force_user)?;
-        if writeback {
-            cpu.set_reg(rn_idx, offset_addr);
-        }
-    }
-    Ok(())
-}
-
 fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     let p = (instr >> 24) & 1 != 0;
     let u = (instr >> 23) & 1 != 0;
@@ -890,8 +882,8 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Sto
 }
 
 /// `bhi` and `bne` to the instruction before them.
-const BHI_BACK_ONE: u32 = 0x8aff_fffd;
-const BNE_BACK_ONE: u32 = 0x1aff_fffd;
+pub(crate) const BHI_BACK_ONE: u32 = 0x8aff_fffd;
+pub(crate) const BNE_BACK_ONE: u32 = 0x1aff_fffd;
 
 /// Runs a delay loop, `subs rN, rN, #1` and a branch back to it, down to its
 /// last rounds at once. The branch was just taken.
@@ -906,17 +898,6 @@ fn skip_countdown(cpu: &mut Cpu, env: &mut impl Env) {
     let rounds = env.skip_rounds(cpu.r[reg].saturating_sub(2), 2);
     cpu.r[reg] -= rounds;
     cpu.cp15.ccnt = cpu.cp15.ccnt.wrapping_add(rounds.wrapping_mul(2));
-}
-
-fn exec_branch(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
-    let link = (instr >> 24) & 1 != 0;
-    let imm24 = (((instr & 0x00ff_ffff) as i32) << 8) >> 6; // sign-extend * 4
-    let target = cpu.reg(15).wrapping_add(imm24 as u32);
-    if link {
-        cpu.r[14] = cpu.r[15].wrapping_add(4);
-    }
-    cpu.set_reg(15, target);
-    Ok(())
 }
 
 fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
@@ -1106,6 +1087,7 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
             }
         } else {
             let val = cpu.reg(rt);
+            cpu.context_changed = true;
             match cpu.cp15.write(env, crn, opc1, crm, opc2, val) {
                 Cp15Effect::None => {}
                 Cp15Effect::FlushTlb => cpu.tlb.flush(),
