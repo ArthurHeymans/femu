@@ -4,9 +4,7 @@ mod avx;
 mod vector;
 
 use femu_bus::Width;
-use iced_x86::{
-    Code, ConditionCode, CpuidFeature, EncodingKind, Instruction, Mnemonic, OpKind, Register,
-};
+use iced_x86::{Code, ConditionCode, CpuidFeature, EncodingKind, Mnemonic, OpKind, Register};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
@@ -15,7 +13,9 @@ use crate::cpu::{
     IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, IA32_SYSENTER_CS,
     IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Segment, Table, is_canonical, unimplemented,
 };
+use crate::decode::Decoded;
 use crate::isa::{Extension, FeatureSet};
+use crate::operand::{Gpr, Operand, Part};
 use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
 
@@ -63,17 +63,6 @@ fn sse_op_f64(mnemonic: Mnemonic) -> fn(f64, f64) -> f64 {
     }
 }
 
-fn gpr_index(reg: Register) -> usize {
-    reg.full_register().number()
-}
-
-fn is_high_byte(reg: Register) -> bool {
-    matches!(
-        reg,
-        Register::AH | Register::CH | Register::DH | Register::BH
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StringOp {
     Movs,
@@ -85,7 +74,7 @@ enum StringOp {
     Outs,
 }
 
-fn string_op(instr: &Instruction) -> Option<(StringOp, Width)> {
+fn string_op(instr: &Decoded) -> Option<(StringOp, Width)> {
     use Mnemonic as M;
     use StringOp as S;
     use Width::{B1, B2, B4, B8};
@@ -125,35 +114,42 @@ fn string_op(instr: &Instruction) -> Option<(StringOp, Width)> {
 }
 
 impl Cpu {
-    /// The operand size of an instruction whose operands do not spell it out
-    /// (PUSH, RET, IRET, far pointers).
-    fn operand_width(&self, instr: &Instruction) -> Width {
-        match instr.op_code().operand_size() {
-            16 => Width::B2,
-            32 => Width::B4,
-            64 => Width::B8,
-            _ if self.bitness() == 64 => Width::B8,
-            _ if self.bitness() == 32 => Width::B4,
-            _ => Width::B2,
+    #[inline]
+    fn width(&self, instr: &Decoded, op: u32) -> Exec<Width> {
+        match instr.operand(op) {
+            Operand::Gpr(gpr) => Ok(gpr.width()),
+            Operand::Memory(width) => Ok(width),
+            _ => match instr.op_kind(op) {
+                OpKind::Register => width_of(instr.op_register(op).size()),
+                OpKind::Memory => width_of(instr.memory_size().size()),
+                kind => unimplemented(format!("width of operand kind {kind:?}")),
+            },
         }
     }
 
-    fn width(&self, instr: &Instruction, op: u32) -> Exec<Width> {
-        match instr.op_kind(op) {
-            OpKind::Register => width_of(instr.op_register(op).size()),
-            OpKind::Memory => width_of(instr.memory_size().size()),
-            kind => unimplemented(format!("width of operand kind {kind:?}")),
+    #[inline]
+    fn read_gpr(&self, gpr: Gpr) -> u64 {
+        let value = self.gpr[usize::from(gpr.index)];
+        match gpr.part {
+            Part::Low(width) => value & width.mask(),
+            Part::HighByte => value >> 8 & 0xff,
+        }
+    }
+
+    #[inline]
+    fn write_gpr(&mut self, gpr: Gpr, value: u64) {
+        let index = usize::from(gpr.index);
+        match gpr.part {
+            Part::Low(width) => self.set_reg(index, width, value),
+            Part::HighByte => {
+                self.gpr[index] = self.gpr[index] & !0xff00 | (value & 0xff) << 8;
+            }
         }
     }
 
     fn read_register(&self, reg: Register) -> Exec<u64> {
-        if reg.is_gpr() {
-            let value = self.gpr[gpr_index(reg)];
-            Ok(if is_high_byte(reg) {
-                value >> 8 & 0xff
-            } else {
-                value & width_of(reg.size())?.mask()
-            })
+        if let Some(gpr) = Gpr::new(reg) {
+            Ok(self.read_gpr(gpr))
         } else if reg.is_segment_register() {
             Ok(u64::from(self.seg[reg.number()].selector))
         } else if reg.is_mm() {
@@ -166,99 +162,63 @@ impl Cpu {
     }
 
     fn write_register(&mut self, reg: Register, value: u64) -> Exec {
-        if reg.is_mm() {
+        if let Some(gpr) = Gpr::new(reg) {
+            self.write_gpr(gpr, value);
+        } else if reg.is_mm() {
             self.mm[reg.number()] = value;
-            return Ok(());
-        }
-        if reg.is_xmm() {
+        } else if reg.is_xmm() {
             self.xmm[reg.number()] = u128::from(value);
-            return Ok(());
-        }
-        if !reg.is_gpr() {
-            return unimplemented(format!("write of register {reg:?}"));
-        }
-        let index = gpr_index(reg);
-        if is_high_byte(reg) {
-            self.gpr[index] = self.gpr[index] & !0xff00 | (value & 0xff) << 8;
         } else {
-            self.set_reg(index, width_of(reg.size())?, value);
+            return unimplemented(format!("write of register {reg:?}"));
         }
         Ok(())
     }
 
     /// Segment index and offset of the memory operand.
-    fn effective_address(&self, instr: &Instruction) -> Exec<(usize, u64)> {
-        let (base, index) = (instr.memory_base(), instr.memory_index());
-        // iced-x86 already resolves RIP-relative addresses in memory_displacement64().
-        if base == Register::RIP {
-            return Ok((
-                instr.memory_segment().number(),
-                instr.memory_displacement64(),
-            ));
-        }
-        if base == Register::EIP {
-            return Ok((
-                instr.memory_segment().number(),
-                instr.memory_displacement64() & 0xffff_ffff,
-            ));
-        }
-        let address_bytes = if base != Register::None {
-            base.size()
-        } else if index != Register::None {
-            index.size()
-        } else if self.long_mode() {
-            // iced-x86 already sign-extends [disp32] for 64-bit addressing and
-            // zero-extends it when a 67h prefix is present, keeping displ_size=4.
-            const LONG_ADDR_BYTES: usize = 8;
-            LONG_ADDR_BYTES
-        } else {
-            let displ = usize::try_from(instr.memory_displ_size()).unwrap_or(0);
-            if displ >= 2 {
-                displ
-            } else {
-                usize::try_from(self.bitness() / u8::BITS).unwrap_or(4)
-            }
+    #[inline]
+    fn effective_address(&self, instr: &Decoded) -> Exec<(usize, u64)> {
+        let Some(address) = &instr.address else {
+            return unimplemented("vector of addresses");
         };
-        let aw = width_of(address_bytes)?;
-        let mut offset = instr.memory_displacement64();
-        if base != Register::None {
-            offset = offset.wrapping_add(self.read_register(base)?);
+        let mut offset = address.displacement;
+        if let Some(base) = address.base {
+            offset = offset.wrapping_add(self.read_gpr(base));
         }
-        if index != Register::None {
-            let scale = u64::from(instr.memory_index_scale());
-            let scaled = self.read_register(index)?.wrapping_mul(scale);
+        if let Some(index) = address.index {
+            let scaled = self.read_gpr(index).wrapping_mul(address.scale.into());
             offset = offset.wrapping_add(scaled);
         }
-        Ok((instr.memory_segment().number(), offset & aw.mask()))
+        Ok((address.segment.into(), offset & address.mask))
     }
 
-    fn read(&mut self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u64> {
-        match instr.op_kind(op) {
-            OpKind::Register => self.read_register(instr.op_register(op)),
-            OpKind::Memory => {
+    #[inline]
+    fn read(&mut self, env: &mut impl Env, instr: &Decoded, op: u32) -> Exec<u64> {
+        match instr.operand(op) {
+            Operand::Gpr(gpr) => Ok(self.read_gpr(gpr)),
+            Operand::Immediate(value) => Ok(value),
+            Operand::Memory(width) => {
                 let (segment, offset) = self.effective_address(instr)?;
-                let width = width_of(instr.memory_size().size())?;
                 self.read_linear(env, self.linear(segment, offset), width)
             }
-            OpKind::Immediate8
-            | OpKind::Immediate8_2nd
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate64
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32to64 => Ok(instr.immediate(op)),
-            kind => unimplemented(format!("read of operand kind {kind:?}")),
+            Operand::Other => match instr.op_kind(op) {
+                OpKind::Register => self.read_register(instr.op_register(op)),
+                OpKind::Memory => {
+                    unimplemented(format!("{}-byte operand", instr.memory_size().size()))
+                }
+                kind => unimplemented(format!("read of operand kind {kind:?}")),
+            },
         }
     }
 
-    fn write(&mut self, env: &mut impl Env, instr: &Instruction, op: u32, value: u64) -> Exec {
-        match instr.op_kind(op) {
-            OpKind::Register => self.write_register(instr.op_register(op), value),
-            OpKind::Memory => {
+    #[inline]
+    fn write(&mut self, env: &mut impl Env, instr: &Decoded, op: u32, value: u64) -> Exec {
+        match instr.operand(op) {
+            Operand::Gpr(gpr) => {
+                self.write_gpr(gpr, value);
+                Ok(())
+            }
+            Operand::Memory(width) => {
                 let (segment, offset) = self.effective_address(instr)?;
-                let width = width_of(instr.memory_size().size())?;
                 self.write_linear(
                     env,
                     self.linear(segment, offset),
@@ -266,11 +226,17 @@ impl Cpu {
                     value & width.mask(),
                 )
             }
-            kind => unimplemented(format!("write of operand kind {kind:?}")),
+            Operand::Immediate(_) | Operand::Other => match instr.op_kind(op) {
+                OpKind::Register => self.write_register(instr.op_register(op), value),
+                OpKind::Memory => {
+                    unimplemented(format!("{}-byte operand", instr.memory_size().size()))
+                }
+                kind => unimplemented(format!("write of operand kind {kind:?}")),
+            },
         }
     }
 
-    fn read_xmm_lo32(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u32> {
+    fn read_xmm_lo32(&self, env: &mut impl Env, instr: &Decoded, op: u32) -> Exec<u32> {
         match instr.op_kind(op) {
             OpKind::Register => Ok(self.xmm[instr.op_register(op).number()] as u32),
             OpKind::Memory => {
@@ -281,7 +247,7 @@ impl Cpu {
         }
     }
 
-    fn read_xmm_lo64(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u64> {
+    fn read_xmm_lo64(&self, env: &mut impl Env, instr: &Decoded, op: u32) -> Exec<u64> {
         match instr.op_kind(op) {
             OpKind::Register => Ok(self.xmm[instr.op_register(op).number()] as u64),
             OpKind::Memory => {
@@ -305,7 +271,7 @@ impl Cpu {
         ((self.mxcsr >> 13) & 3) as u8
     }
 
-    fn read_xmm(&self, env: &mut impl Env, instr: &Instruction, op: u32) -> Exec<u128> {
+    fn read_xmm(&self, env: &mut impl Env, instr: &Decoded, op: u32) -> Exec<u128> {
         match instr.op_kind(op) {
             OpKind::Register => Ok(self.xmm[instr.op_register(op).number()]),
             OpKind::Memory => {
@@ -319,7 +285,7 @@ impl Cpu {
         }
     }
 
-    fn write_xmm(&mut self, env: &mut impl Env, instr: &Instruction, op: u32, value: u128) -> Exec {
+    fn write_xmm(&mut self, env: &mut impl Env, instr: &Decoded, op: u32, value: u128) -> Exec {
         match instr.op_kind(op) {
             OpKind::Register => {
                 self.xmm[instr.op_register(op).number()] = value;
@@ -342,7 +308,7 @@ impl Cpu {
     /// Whether a VEX instruction may run. One that uses vector state needs
     /// CR4.OSXSAVE and XCR0 bits 1 and 2 (SDM Vol. 1 14.3); the VEX-encoded
     /// general-register instructions of BMI1 and BMI2 do not.
-    fn vex_enabled(&self, instr: &Instruction) -> bool {
+    fn vex_enabled(&self, instr: &Decoded) -> bool {
         let gpr_only = instr
             .cpuid_features()
             .iter()
@@ -399,7 +365,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn bit_scan(&mut self, env: &mut impl Env, instr: &Instruction, reverse: bool) -> Exec {
+    fn bit_scan(&mut self, env: &mut impl Env, instr: &Decoded, reverse: bool) -> Exec {
         let w = self.width(instr, 0)?;
         let src = self.read(env, instr, 1)? & w.mask();
         self.set_flag(ZF, src == 0);
@@ -454,7 +420,7 @@ impl Cpu {
     fn far_pointer(
         &mut self,
         env: &mut impl Env,
-        instr: &Instruction,
+        instr: &Decoded,
         width: Width,
     ) -> Exec<(u16, u64)> {
         match instr.op0_kind() {
@@ -478,7 +444,7 @@ impl Cpu {
     fn far_pointer_at(
         &mut self,
         env: &mut impl Env,
-        instr: &Instruction,
+        instr: &Decoded,
         width: Width,
     ) -> Exec<(u16, u64)> {
         let (segment, at) = self.effective_address(instr)?;
@@ -492,7 +458,7 @@ impl Cpu {
         self.ip = target & width.mask();
     }
 
-    pub(crate) fn execute(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+    pub(crate) fn execute(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec {
         if instr.is_invalid() || instr.encoding() == EncodingKind::VEX && !self.vex_enabled(instr) {
             return Err(Fault::InvalidOpcode.into());
         }
@@ -529,12 +495,12 @@ impl Cpu {
     }
 
     /// Runs an instruction already known to be legal and not a string one.
-    pub(crate) fn perform(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+    pub(crate) fn perform(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec {
         use Mnemonic as M;
 
         if instr.is_jcc_short_or_near() {
             if self.condition(instr.condition_code()) {
-                self.jump(instr.near_branch_target(), self.operand_width(instr));
+                self.jump(instr.near_branch_target(), instr.operand_width);
             }
             return Ok(());
         }
@@ -1589,12 +1555,12 @@ impl Cpu {
             }
 
             M::Push => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let value = self.read(env, instr, 0)?;
                 self.push(env, width, value)?;
             }
             M::Pop => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 // The stack pointer moves first: POP [ESP+n] addresses with
                 // the new value and POP ESP keeps what was popped.
                 let value = self.pop(env, width)?;
@@ -1606,7 +1572,7 @@ impl Cpu {
                 }
             }
             M::Pusha | M::Pushad => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let sp = self.gpr[gpr::SP];
                 for index in 0..8 {
                     let value = if index == gpr::SP {
@@ -1618,7 +1584,7 @@ impl Cpu {
                 }
             }
             M::Popa | M::Popad => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 for index in (0..8).rev() {
                     let value = self.pop(env, width)?;
                     if index != gpr::SP {
@@ -1631,14 +1597,14 @@ impl Cpu {
                 let image = u64::from(self.flags & 0x00fc_ffff);
                 let width = match instr.mnemonic() {
                     M::Pushfq => Width::B8,
-                    _ => self.operand_width(instr),
+                    _ => instr.operand_width,
                 };
                 self.push(env, width, image)?;
             }
             M::Popf | M::Popfd | M::Popfq => {
                 let width = match instr.mnemonic() {
                     M::Popfq => Width::B8,
-                    _ => self.operand_width(instr),
+                    _ => instr.operand_width,
                 };
                 self.pop_flags(env, width)?;
             }
@@ -2043,34 +2009,34 @@ impl Cpu {
             }
 
             M::Jmp if instr.is_jmp_far() || instr.is_jmp_far_indirect() => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let (selector, offset) = self.far_pointer(env, instr, width)?;
                 self.far_jump(env, selector, offset, width)?;
             }
             M::Jmp => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let target = self.near_target(env, instr)?;
                 self.jump(target, width);
             }
             M::Call if instr.is_call_far() || instr.is_call_far_indirect() => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let (selector, offset) = self.far_pointer(env, instr, width)?;
                 self.far_call(env, selector, offset, width)?;
             }
             M::Call => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let target = self.near_target(env, instr)?;
                 self.push(env, width, self.ip)?;
                 self.jump(target, width);
             }
             M::Ret => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let target = self.pop(env, width)?;
                 self.release(instr);
                 self.jump(target, width);
             }
             M::Retf => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let release = if instr.op_count() == 1 {
                     instr.immediate(0)
                 } else {
@@ -2100,7 +2066,7 @@ impl Cpu {
                     _ => true,
                 };
                 if count != 0 && taken {
-                    self.jump(instr.near_branch_target(), self.operand_width(instr));
+                    self.jump(instr.near_branch_target(), instr.operand_width);
                 }
             }
             M::Jcxz | M::Jecxz | M::Jrcxz => {
@@ -2111,7 +2077,7 @@ impl Cpu {
                     _ => unreachable!(),
                 };
                 if self.reg(gpr::CX, cw) == 0 {
-                    self.jump(instr.near_branch_target(), self.operand_width(instr));
+                    self.jump(instr.near_branch_target(), instr.operand_width);
                 }
             }
             M::Int => self.enter_handler(env, instr.immediate8(), None, true)?,
@@ -2122,7 +2088,7 @@ impl Cpu {
                 }
             }
             M::Iret | M::Iretd | M::Iretq => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 self.interrupt_return(env, width)?;
             }
             M::Verr | M::Verw => {
@@ -2235,7 +2201,7 @@ impl Cpu {
                 if instr.immediate8_2nd() != 0 {
                     return unimplemented("ENTER with a nesting level");
                 }
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let sw = self.stack_width();
                 self.push(env, width, self.gpr[gpr::BP])?;
                 let frame = self.reg(gpr::SP, sw);
@@ -2243,7 +2209,7 @@ impl Cpu {
                 self.set_stack_pointer(frame.wrapping_sub(instr.immediate(0)));
             }
             M::Leave => {
-                let width = self.operand_width(instr);
+                let width = instr.operand_width;
                 let sw = self.stack_width();
                 self.set_stack_pointer(self.reg(gpr::BP, sw));
                 let value = self.pop(env, width)?;
@@ -2346,7 +2312,7 @@ impl Cpu {
                     self.read_linear(env, self.linear(segment, at + 2), Width::B8)?
                 } else {
                     let mut b = self.read_linear(env, self.linear(segment, at + 2), Width::B4)?;
-                    if self.operand_width(instr) == Width::B2 {
+                    if instr.operand_width == Width::B2 {
                         b &= 0x00ff_ffff;
                     }
                     b
@@ -2603,7 +2569,7 @@ impl Cpu {
         }
     }
 
-    fn near_target(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec<u64> {
+    fn near_target(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec<u64> {
         match instr.op0_kind() {
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
                 Ok(instr.near_branch_target())
@@ -2613,7 +2579,7 @@ impl Cpu {
     }
 
     /// RET imm16: drops the callee's arguments.
-    fn release(&mut self, instr: &Instruction) {
+    fn release(&mut self, instr: &Decoded) {
         if instr.op_count() == 1 {
             let sw = self.stack_width();
             self.set_stack_pointer(self.reg(gpr::SP, sw).wrapping_add(instr.immediate(0)));
@@ -2629,7 +2595,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn mov(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+    fn mov(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec {
         let (dst, src) = (instr.op0_register(), instr.op1_register());
         if instr.op0_kind() == OpKind::Register && dst.is_segment_register() {
             let selector = self.read(env, instr, 1)? as u16;
@@ -2693,7 +2659,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn bit_test(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
+    fn bit_test(&mut self, env: &mut impl Env, instr: &Decoded) -> Exec {
         let w = self.width(instr, 0)?;
         let bits = u64::from(w.bits());
         let selector = self.read(env, instr, 1)?;
@@ -2732,7 +2698,7 @@ impl Cpu {
         Ok(())
     }
 
-    fn string(&mut self, env: &mut impl Env, instr: &Instruction, op: StringOp, w: Width) -> Exec {
+    fn string(&mut self, env: &mut impl Env, instr: &Decoded, op: StringOp, w: Width) -> Exec {
         let aw = if instr.op_kinds().any(|kind| {
             matches!(
                 kind,
@@ -2855,7 +2821,7 @@ impl Cpu {
         self.fpu_st[slot] = val.to_bits();
     }
 
-    fn read_fpu_operand<E: Env>(&mut self, env: &mut E, instr: &Instruction, op: u32) -> Exec<f64> {
+    fn read_fpu_operand<E: Env>(&mut self, env: &mut E, instr: &Decoded, op: u32) -> Exec<f64> {
         if instr.op_kind(op) == OpKind::Register {
             return Ok(self.fpu_get(instr.op_register(op).number()));
         }
@@ -2871,14 +2837,14 @@ impl Cpu {
                 let exp_sign = self.read_linear(env, base.wrapping_add(8), Width::B2)? as u16;
                 Ok(f80_to_f64(mant, exp_sign))
             }
-            _ => unimplemented(format!("fpu mem read: {instr}")),
+            _ => unimplemented(format!("fpu mem read: {}", **instr)),
         }
     }
 
     fn write_fpu_operand<E: Env>(
         &mut self,
         env: &mut E,
-        instr: &Instruction,
+        instr: &Decoded,
         op: u32,
         val: f64,
     ) -> Exec {
@@ -2896,7 +2862,7 @@ impl Cpu {
                 self.write_linear(env, base, Width::B8, mant)?;
                 self.write_linear(env, base.wrapping_add(8), Width::B2, u64::from(exp_sign))
             }
-            _ => unimplemented(format!("fpu mem write: {instr}")),
+            _ => unimplemented(format!("fpu mem write: {}", **instr)),
         }
     }
 }

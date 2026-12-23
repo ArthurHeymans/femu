@@ -18,6 +18,7 @@ mod crypto;
 mod decode;
 mod exec;
 pub mod isa;
+mod operand;
 mod pcmpstr;
 #[cfg(kani)]
 mod proofs;

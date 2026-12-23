@@ -53,8 +53,8 @@ impl Cpu {
                 return done;
             };
             let before = (self.gpr, self.flags, self.ip);
-            self.ip = self.next_ip(&decoded.instr);
-            if self.perform(env, &decoded.instr).is_err() || env.refused() {
+            self.ip = self.next_ip(decoded);
+            if self.perform(env, decoded).is_err() || env.refused() {
                 (self.gpr, self.flags, self.ip) = before;
                 return done;
             }
