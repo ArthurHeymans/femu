@@ -26,6 +26,23 @@ register_bitfields![u16,
         PD OFFSET(9) NUMBITS(1) [],
         RO11 OFFSET(11) NUMBITS(1) [],
         CLK_REQ OFFSET(12) NUMBITS(1) [],
+    ],
+    T16_CLK [
+        TCLK OFFSET(0) NUMBITS(3) [],
+        FCLK OFFSET(8) NUMBITS(3) [],
+    ]
+];
+
+register_bitfields![u8,
+    WDT_CTL [
+        ENABLE OFFSET(0) NUMBITS(1) [],
+        STATUS OFFSET(1) NUMBITS(1) [],
+        /// Which events stop the count.
+        STALL OFFSET(2) NUMBITS(3) [],
+    ],
+    VBAT_CLK_EN [
+        CLK_32K OFFSET(1) NUMBITS(1) [],
+        XTL_32K OFFSET(3) NUMBITS(1) [],
     ]
 ];
 
@@ -41,8 +58,29 @@ register_bitfields![u32,
         VCC_PWRGD OFFSET(1) NUMBITS(1) [],
         IRESET_OUT OFFSET(4) NUMBITS(1) [],
         FREQ_LOCK OFFSET(5) NUMBITS(1) [],
+    ],
+    /// Power-fail and reset status.
+    PFR [
+        DET32K_IN OFFSET(0) NUMBITS(1) [],
+        WDT OFFSET(5) NUMBITS(1) [],
+        FLASH OFFSET(6) NUMBITS(1) [],
+        VBAT_RST OFFSET(7) NUMBITS(1) [],
+    ],
+    WT_CTRL [
+        ENABLE OFFSET(0) NUMBITS(1) [],
+        RESOLUTION OFFSET(1) NUMBITS(2) [
+            Minute = 0,
+            Second = 1,
+            Millisecond = 2,
+        ],
+        BGPO0 OFFSET(5) NUMBITS(1) [],
+        WEEK_ALARM_EN OFFSET(6) NUMBITS(1) [],
+        BGPO_5_1 OFFSET(8) NUMBITS(5) [],
+        VTR_CTRL_5_1 OFFSET(16) NUMBITS(5) [],
     ]
 ];
+
+use WT_CTRL::RESOLUTION::Value as WeekResolution;
 
 fn active_bits(mut mask: u32) -> impl Iterator<Item = u8> {
     core::iter::from_fn(move || {
@@ -436,16 +474,14 @@ impl Girq {
 // 16-bit Basic Timer (MEC1632 Ch. 20)
 // ---------------------------------------------------------------------------
 
-const T16_CTRL_ENABLE: u16 = 1 << 0;
-const T16_CTRL_RESET: u16 = 1 << 1;
-const T16_CTRL_RLOAD: u16 = 1 << 7;
-const T16_CTRL_FILTER_BYPASS: u16 = 1 << 8;
-const T16_CTRL_PD: u16 = 1 << 9;
-const T16_CTRL_CLK_REQ: u16 = 1 << 12;
-const T16_CTRL_RW_MASK: u16 =
-    T16_CTRL_ENABLE | T16_CTRL_RESET | T16_CTRL_RLOAD | T16_CTRL_FILTER_BYPASS | T16_CTRL_PD;
-const T16_CTRL_RO_MASK: u16 = (1 << 11) | T16_CTRL_CLK_REQ;
-const T16_CLK_RW_MASK: u16 = 0x0707;
+const T16_CTRL_VALID_MASK: u16 = T16_CTRL::ENABLE::SET.value
+    | T16_CTRL::RESET::SET.value
+    | T16_CTRL::RLOAD::SET.value
+    | T16_CTRL::FILTER_BYPASS::SET.value
+    | T16_CTRL::PD::SET.value
+    | T16_CTRL::RO11::SET.value
+    | T16_CTRL::CLK_REQ::SET.value;
+const T16_CLK_VALID_MASK: u16 = T16_CLK::TCLK::SET.value | T16_CLK::FCLK::SET.value;
 
 #[derive(Clone, Copy, Debug)]
 enum Timer16State {
@@ -617,7 +653,9 @@ impl Timer16 {
                 }
                 reg.get()
             }
-            Timer16Reg::Clock => ((self.fclk as u16) << 8) | (self.tclk as u16),
+            Timer16Reg::Clock => {
+                (T16_CLK::TCLK.val(self.tclk.into()) + T16_CLK::FCLK.val(self.fclk.into())).value
+            }
             Timer16Reg::Reload => self.reload,
             Timer16Reg::Count => self.live_count(now_ns),
         }
@@ -629,7 +667,7 @@ impl Timer16 {
         }
         match reg {
             Timer16Reg::Control => {
-                if (value & !(T16_CTRL_RW_MASK | T16_CTRL_RO_MASK)) != 0 {
+                if (value & !T16_CTRL_VALID_MASK) != 0 {
                     return false;
                 }
                 let reg = LocalRegisterCopy::<u16, T16_CTRL::Register>::new(value);
@@ -686,14 +724,15 @@ impl Timer16 {
                 }
             }
             Timer16Reg::Clock => {
-                if (value & !T16_CLK_RW_MASK) != 0 {
+                if (value & !T16_CLK_VALID_MASK) != 0 {
                     return false;
                 }
                 if matches!(self.state, Timer16State::Running { .. }) {
                     return false;
                 }
-                self.tclk = (value & 0x7) as u8;
-                self.fclk = ((value >> 8) & 0x7) as u8;
+                let reg = LocalRegisterCopy::<u16, T16_CLK::Register>::new(value);
+                self.tclk = reg.read(T16_CLK::TCLK) as u8;
+                self.fclk = reg.read(T16_CLK::FCLK) as u8;
                 true
             }
             Timer16Reg::Reload => {
@@ -712,12 +751,10 @@ impl Timer16 {
 // Relocated 32-bit RTOS Timer (MEC142x Ch. 19 IP at 0xf05000)
 // ---------------------------------------------------------------------------
 
-const RTOS_CTRL_ENABLE: u32 = 1 << 0;
-const RTOS_CTRL_AUTO_RELOAD: u32 = 1 << 1;
-const RTOS_CTRL_START: u32 = 1 << 2;
-const RTOS_CTRL_FW_HALT: u32 = 1 << 4;
-const RTOS_CTRL_MASK: u32 =
-    RTOS_CTRL_ENABLE | RTOS_CTRL_AUTO_RELOAD | RTOS_CTRL_START | RTOS_CTRL_FW_HALT;
+const RTOS_CTRL_VALID_MASK: u32 = RTOS_CTRL::ENABLE::SET.value
+    | RTOS_CTRL::AUTO_RELOAD::SET.value
+    | RTOS_CTRL::START::SET.value
+    | RTOS_CTRL::FW_HALT::SET.value;
 
 #[derive(Clone, Copy, Debug)]
 enum RtosState {
@@ -855,7 +892,7 @@ impl Rtos32 {
                 true
             }
             RtosReg::Control => {
-                if (value & !RTOS_CTRL_MASK) != 0 {
+                if (value & !RTOS_CTRL_VALID_MASK) != 0 {
                     return false;
                 }
                 let reg = LocalRegisterCopy::<u32, RTOS_CTRL::Register>::new(value);
@@ -929,10 +966,8 @@ impl Rtos32 {
 // Watchdog Timer (MEC1632 Ch. 18, 0xf00400)
 // ---------------------------------------------------------------------------
 
-const WDT_CTL_ENABLE: u8 = 1 << 0;
-const WDT_CTL_STATUS: u8 = 1 << 1;
-const WDT_CTL_STALL_MASK: u8 = (1 << 2) | (1 << 3) | (1 << 4);
-const WDT_CTL_VALID_MASK: u8 = WDT_CTL_ENABLE | WDT_CTL_STATUS | WDT_CTL_STALL_MASK;
+const WDT_CTL_VALID_MASK: u8 =
+    WDT_CTL::ENABLE::SET.value | WDT_CTL::STATUS::SET.value | WDT_CTL::STALL::SET.value;
 
 #[derive(Clone, Copy, Debug)]
 enum WdtState {
@@ -944,7 +979,7 @@ enum WdtState {
 #[derive(Clone, Copy, Debug)]
 struct Watchdog {
     load: u16,
-    stall_bits: u8,
+    stall: u8,
     status: bool,
     state: WdtState,
     kicks: u64,
@@ -954,7 +989,7 @@ impl Default for Watchdog {
     fn default() -> Self {
         Self {
             load: u16::MAX,
-            stall_bits: 0,
+            stall: 0,
             status: false,
             state: WdtState::Disabled,
             kicks: 0,
@@ -970,7 +1005,7 @@ impl Watchdog {
 
     fn reset(&mut self, watchdog: bool) {
         self.load = u16::MAX;
-        self.stall_bits = 0;
+        self.stall = 0;
         self.status = watchdog;
         self.state = WdtState::Disabled;
     }
@@ -1014,14 +1049,10 @@ impl Watchdog {
         match (reg, size) {
             (WdtReg::Load, 2) => Some(u32::from(self.load)),
             (WdtReg::Control, 1) => {
-                let mut val = self.stall_bits;
-                if self.is_enabled() {
-                    val |= WDT_CTL_ENABLE;
-                }
-                if self.status {
-                    val |= WDT_CTL_STATUS;
-                }
-                Some(u32::from(val))
+                let val = WDT_CTL::ENABLE.val(self.is_enabled().into())
+                    + WDT_CTL::STATUS.val(self.status.into())
+                    + WDT_CTL::STALL.val(self.stall);
+                Some(u32::from(val.value))
             }
             (WdtReg::Kick, 1) => Some(0),
             (WdtReg::Count, 2) => Some(u32::from(self.remaining(now_ns))),
@@ -1044,11 +1075,12 @@ impl Watchdog {
                 if (byte & !WDT_CTL_VALID_MASK) != 0 {
                     return false;
                 }
-                if (byte & WDT_CTL_STATUS) != 0 {
+                let reg = LocalRegisterCopy::<u8, WDT_CTL::Register>::new(byte);
+                if reg.is_set(WDT_CTL::STATUS) {
                     self.status = false;
                 }
-                self.stall_bits = byte & WDT_CTL_STALL_MASK;
-                let enable = (byte & WDT_CTL_ENABLE) != 0;
+                self.stall = reg.read(WDT_CTL::STALL);
+                let enable = reg.is_set(WDT_CTL::ENABLE);
                 if !matches!(self.state, WdtState::Expired) {
                     if enable && !self.is_enabled() {
                         let deadline_ns = now_ns.saturating_add(Self::duration_ns(self.load));
@@ -1083,12 +1115,10 @@ impl Watchdog {
 // PCR VTR Controls and Clock Lock (0xf0c800)
 // ---------------------------------------------------------------------------
 
-const PCR_STS_BIT0: u32 = 1 << 0;
-const PCR_STS_VCC_PWRGD: u32 = 1 << 1;
-const PCR_STS_IRESET_OUT: u32 = 1 << 4;
-const PCR_STS_FREQ_LOCK: u32 = 1 << 5;
-const PCR_STS_VALID_WRITE_MASK: u32 =
-    PCR_STS_BIT0 | PCR_STS_VCC_PWRGD | PCR_STS_IRESET_OUT | PCR_STS_FREQ_LOCK;
+const PCR_STS_VALID_MASK: u32 = PCR_STS::BIT0::SET.value
+    | PCR_STS::VCC_PWRGD::SET.value
+    | PCR_STS::IRESET_OUT::SET.value
+    | PCR_STS::FREQ_LOCK::SET.value;
 const PCR_CLK_CTL_POR: u32 = 0x04;
 const PCR_CLK_CTL_RW_MASK: u32 = 0xfe;
 
@@ -1193,7 +1223,7 @@ impl Pcr {
                 _ => false,
             },
             PcrReg::StatusControl => {
-                if (value & !PCR_STS_VALID_WRITE_MASK) != 0 {
+                if (value & !PCR_STS_VALID_MASK) != 0 {
                     return false;
                 }
                 let reg = LocalRegisterCopy::<u32, PCR_STS::Register>::new(value);
@@ -1230,60 +1260,23 @@ impl Pcr {
 // and 128-byte VBAT SRAM (0xf0cd00..7f). Excludes 0xf0cc8c/90/94 (owned by power).
 // ---------------------------------------------------------------------------
 
-const PFR_DET32K_IN: u32 = 1 << 0;
-const PFR_WDT: u32 = 1 << 5;
-const PFR_FLASH: u32 = 1 << 6;
-const PFR_VBAT_RST: u32 = 1 << 7;
-const PFR_W1C_MASK: u32 = PFR_WDT | PFR_FLASH | PFR_VBAT_RST;
+const PFR_W1C_MASK: u32 = PFR::WDT::SET.value | PFR::FLASH::SET.value | PFR::VBAT_RST::SET.value;
 
 const VBAT_CLK_EN_RW_MASK: u8 = 0x3f;
-const VBAT_CLK_32K_EN: u8 = 1 << 1;
-const VBAT_CLK_XTL32K_EN: u8 = 1 << 3;
 
-const WT_CTRL_ENABLE: u32 = 1 << 0;
-const WT_CTRL_RES_SHIFT: u32 = 1;
-const WT_CTRL_RES_MASK: u32 = 0x3 << WT_CTRL_RES_SHIFT;
-const WT_CTRL_BGPO0: u32 = 1 << 5;
-const WT_CTRL_WEEK_ALRM_EN: u32 = 1 << 6;
-const WT_CTRL_BGPO_HI_MASK: u32 = 0x1f << 8;
-const WT_CTRL_VTR_CTRL_MASK: u32 = 0x1f << 16;
-const WT_CTRL_BYTE0_RW_MASK: u32 =
-    WT_CTRL_ENABLE | WT_CTRL_RES_MASK | WT_CTRL_BGPO0 | WT_CTRL_WEEK_ALRM_EN;
+const WT_CTRL_BYTE0_RW_MASK: u32 = WT_CTRL::ENABLE::SET.value
+    | WT_CTRL::RESOLUTION::SET.value
+    | WT_CTRL::BGPO0::SET.value
+    | WT_CTRL::WEEK_ALARM_EN::SET.value;
 const WT_CTRL_WORD_RW_MASK: u32 =
-    WT_CTRL_BYTE0_RW_MASK | WT_CTRL_BGPO_HI_MASK | WT_CTRL_VTR_CTRL_MASK;
+    WT_CTRL_BYTE0_RW_MASK | WT_CTRL::BGPO_5_1::SET.value | WT_CTRL::VTR_CTRL_5_1::SET.value;
 const WT_RELOAD_POR: u16 = 0x2760;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WeekResolution {
-    Minute,
-    Second,
-    Millisecond,
-}
-
-impl WeekResolution {
-    fn from_bits(bits: u32) -> Option<Self> {
-        match bits & 0x3 {
-            0 => Some(Self::Minute),
-            1 => Some(Self::Second),
-            2 => Some(Self::Millisecond),
-            _ => None,
-        }
-    }
-
-    fn to_bits(self) -> u32 {
-        match self {
-            Self::Minute => 0,
-            Self::Second => 1,
-            Self::Millisecond => 2,
-        }
-    }
-
-    fn period_ns(self) -> u128 {
-        match self {
-            Self::Minute => 60 * NS_PER_SEC,
-            Self::Second => NS_PER_SEC,
-            Self::Millisecond => 1_000_000,
-        }
+fn week_tick_ns(resolution: WeekResolution) -> u128 {
+    match resolution {
+        WeekResolution::Minute => 60 * NS_PER_SEC,
+        WeekResolution::Second => NS_PER_SEC,
+        WeekResolution::Millisecond => 1_000_000,
     }
 }
 
@@ -1346,12 +1339,13 @@ impl WeekTimer {
     }
 
     fn control_word(&self) -> u32 {
-        (self.is_enabled() as u32)
-            | (self.resolution.to_bits() << WT_CTRL_RES_SHIFT)
-            | ((self.bgpo0 as u32) << 5)
-            | ((self.week_alarm_en as u32) << 6)
-            | ((self.bgpo_5_1 as u32) << 8)
-            | ((self.vtr_ctrl_5_1 as u32) << 16)
+        (WT_CTRL::ENABLE.val(self.is_enabled().into())
+            + WT_CTRL::RESOLUTION.val(self.resolution as u32)
+            + WT_CTRL::BGPO0.val(self.bgpo0.into())
+            + WT_CTRL::WEEK_ALARM_EN.val(self.week_alarm_en.into())
+            + WT_CTRL::BGPO_5_1.val(self.bgpo_5_1.into())
+            + WT_CTRL::VTR_CTRL_5_1.val(self.vtr_ctrl_5_1.into()))
+        .value
     }
 
     fn live_count(&self, now_ns: u64) -> u16 {
@@ -1363,7 +1357,7 @@ impl WeekTimer {
                 base_count,
             } => {
                 let dt = now_ns.saturating_sub(epoch_ns) as u128;
-                let total = dt / self.resolution.period_ns();
+                let total = dt / week_tick_ns(self.resolution);
                 let elapsed = total.saturating_sub(consumed_ticks);
                 let first_span = base_count as u128 + 1;
                 if elapsed < first_span {
@@ -1388,7 +1382,7 @@ impl WeekTimer {
             return false;
         };
         let dt = now_ns.saturating_sub(epoch_ns) as u128;
-        let total = dt / self.resolution.period_ns();
+        let total = dt / week_tick_ns(self.resolution);
         let mut unprocessed = total.saturating_sub(consumed_ticks);
         let first_span = base_count as u128 + 1;
         if unprocessed < first_span {
@@ -1419,10 +1413,11 @@ impl WeekTimer {
         if (value & !allowed) != 0 {
             return false;
         }
-        let Some(new_res) = WeekResolution::from_bits(value >> WT_CTRL_RES_SHIFT) else {
+        let reg = LocalRegisterCopy::<u32, WT_CTRL::Register>::new(value);
+        let Some(new_res) = reg.read_as_enum(WT_CTRL::RESOLUTION) else {
             return false;
         };
-        let new_en = (value & WT_CTRL_ENABLE) != 0;
+        let new_en = reg.is_set(WT_CTRL::ENABLE);
         let was_en = self.is_enabled();
         if was_en && new_en && new_res != self.resolution {
             // MEC1632 Ch. 22: WT_ENABLE must be cleared before changing RESOLUTION.
@@ -1430,11 +1425,11 @@ impl WeekTimer {
         }
 
         self.resolution = new_res;
-        self.bgpo0 = (value & WT_CTRL_BGPO0) != 0;
-        self.week_alarm_en = (value & WT_CTRL_WEEK_ALRM_EN) != 0;
+        self.bgpo0 = reg.is_set(WT_CTRL::BGPO0);
+        self.week_alarm_en = reg.is_set(WT_CTRL::WEEK_ALARM_EN);
         if size == 4 {
-            self.bgpo_5_1 = ((value >> 8) & 0x1f) as u8;
-            self.vtr_ctrl_5_1 = ((value >> 16) & 0x1f) as u8;
+            self.bgpo_5_1 = reg.read(WT_CTRL::BGPO_5_1) as u8;
+            self.vtr_ctrl_5_1 = reg.read(WT_CTRL::VTR_CTRL_5_1) as u8;
         }
 
         match (was_en, new_en) {
@@ -1496,7 +1491,7 @@ struct Vbat {
 impl Default for Vbat {
     fn default() -> Self {
         Self {
-            pfr_w1c: PFR_VBAT_RST,
+            pfr_w1c: PFR::VBAT_RST::SET.value,
             clock_enable: 0,
             week: WeekTimer::default(),
             bgpo: VbatBgpo::default(),
@@ -1507,19 +1502,20 @@ impl Default for Vbat {
 
 impl Vbat {
     fn clock_source_enabled(&self) -> bool {
-        (self.clock_enable & (VBAT_CLK_32K_EN | VBAT_CLK_XTL32K_EN)) != 0
+        let enable = LocalRegisterCopy::<u8, VBAT_CLK_EN::Register>::new(self.clock_enable);
+        enable.is_set(VBAT_CLK_EN::CLK_32K) || enable.is_set(VBAT_CLK_EN::XTL_32K)
     }
 
     fn note_warm_reset(&mut self, watchdog: bool) {
         if watchdog {
-            self.pfr_w1c |= PFR_WDT;
+            self.pfr_w1c |= PFR::WDT::SET.value;
         }
         self.bgpo.warm_reset();
     }
 
     fn read_reg(&self, reg: VbatReg, size: u8, now_ns: u64) -> Option<u32> {
         match (reg, size) {
-            (VbatReg::Pfr, 4) => Some(self.pfr_w1c | PFR_DET32K_IN),
+            (VbatReg::Pfr, 4) => Some(self.pfr_w1c | PFR::DET32K_IN::SET.value),
             (VbatReg::ClockEnable, 1) => Some(u32::from(self.clock_enable)),
             (VbatReg::WeekControl, 1) => Some(self.week.control_word() & 0xff),
             (VbatReg::WeekControl, 4) => Some(self.week.control_word()),
