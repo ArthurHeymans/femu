@@ -227,7 +227,7 @@ impl<C: Chipset> Machine<C> {
             .filter(|(i, _)| !self.waiting[*i])
             .all(|(i, cpu)| cpu.halted || self.system.cores[i].cc6);
         if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
-            self.system.chipset.tick();
+            self.system.tick_chipset();
             self.drain_chipset_events();
             for core in &mut self.system.cores {
                 if let Some(vector) = self.system.chipset.take_msi(core.topology.apic_id) {
@@ -264,6 +264,7 @@ impl<C: Chipset> Machine<C> {
             1
         } else if any_interruptible_halt {
             self.system.chipset.package_idle(self.system.clock.now());
+            self.system.pages.devices_changed();
             if self.system.fast_forward {
                 let now = self.system.clock.now();
                 if let Some(next) = self.system.next_event_ns()
@@ -364,6 +365,7 @@ impl<C: Chipset> Machine<C> {
             }
             system.cores[index].cc6 = false;
             system.chipset.wake_cpu(&system.clock);
+            system.pages.devices_changed();
         }
         if cpu.interruptible() {
             let vector = system.cores[index].lapic.next_vector().or_else(|| {
@@ -376,6 +378,7 @@ impl<C: Chipset> Machine<C> {
             if let Some(vector) = vector {
                 if cpu.halted {
                     system.chipset.wake_cpu(&system.clock);
+                    system.pages.devices_changed();
                 }
                 system.idle_time_reads = 0;
                 system.log(format_args!("INT {vector:02x}"));
@@ -588,6 +591,29 @@ impl<C: Chipset> System<C> {
         true
     }
 
+    fn tick_chipset(&mut self) {
+        self.chipset.tick();
+        if C::TICK_REMAPS_DEVICES {
+            self.pages.devices_changed();
+        }
+    }
+
+    /// `len` bytes of cache-as-RAM at `addr`, under the same terms.
+    #[inline]
+    fn known_cached(&mut self, addr: u64, len: u64, access: Access) -> Option<&mut [u8]> {
+        let bytes =
+            self.cores[self.current]
+                .cache
+                .unbacked(addr, len, access, self.pages.decode())?;
+        debug_assert!(
+            self.chipset
+                .memory(addr, access)
+                .is_none_or(|hit| hit.kind == HitKind::Rom),
+            "{addr:#x} is no longer the cache's"
+        );
+        Some(bytes)
+    }
+
     /// SMRAM decodes differently in SMM, and devices that check for SMM learn
     /// of it from the next access the chipset decodes.
     fn set_smm(&mut self, smm: bool) {
@@ -669,7 +695,10 @@ impl<C: Chipset> System<C> {
         };
         let written_back = hit.as_ref().is_some_and(|hit| hit.kind != HitKind::Rom);
         if cache_covers && !written_back {
-            return self.cached(addr, width, write);
+            let value = self.cached(addr, width, write);
+            let cache = &mut self.cores[self.current].cache;
+            cache.set_unbacked(addr, access, self.pages.decode());
+            return value;
         }
         let (name, digits) = match space {
             Space::Memory => ("MEM", 8),
@@ -781,6 +810,11 @@ impl<C: Chipset> Env for System<C> {
         if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
             return self.chipset.ram().read(offset, width);
         }
+        if let Some(bytes) = self.known_cached(addr, width.bytes(), access) {
+            let mut value = [0; 8];
+            value[..bytes.len()].copy_from_slice(bytes);
+            return u64::from_le_bytes(value);
+        }
         self.access(Space::Memory, addr, width, None)
     }
 
@@ -792,6 +826,10 @@ impl<C: Chipset> Env for System<C> {
         };
         if let Some(offset) = self.known_ram(addr, width.bytes(), access) {
             return self.chipset.ram().write(offset, width, value);
+        }
+        if let Some(bytes) = self.known_cached(addr, width.bytes(), access) {
+            bytes.copy_from_slice(&value.to_le_bytes()[..bytes.len()]);
+            return;
         }
         self.access(Space::Memory, addr, width, Some(value));
     }
@@ -1015,20 +1053,20 @@ impl<C: Chipset> Env for System<C> {
             let now = self.clock.now();
             match self.next_event_ns() {
                 Some(next) if next <= now => {
-                    self.chipset.tick();
+                    self.tick_chipset();
                     self.clock.advance(NANOSECONDS_PER_IO);
                 }
                 Some(next) => {
                     let step = (next - now).min(max_step);
                     self.clock.advance(step);
                     if step > NANOSECONDS_PER_IO {
-                        self.chipset.tick();
+                        self.tick_chipset();
                     }
                 }
                 None => {
                     self.clock.advance(max_step);
                     if max_step > NANOSECONDS_PER_IO {
-                        self.chipset.tick();
+                        self.tick_chipset();
                     }
                 }
             }

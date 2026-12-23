@@ -424,6 +424,8 @@ impl SandyBridge {
 }
 
 impl Chipset for SandyBridge {
+    const TICK_REMAPS_DEVICES: bool = false;
+
     fn ram(&mut self) -> &mut Ram {
         &mut self.ich.ram
     }

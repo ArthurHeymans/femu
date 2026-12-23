@@ -68,6 +68,11 @@ pub enum ResetKind {
 /// What is outside the processor: the address decoder and the devices
 /// behind it.
 pub trait Chipset {
+    /// Whether [`tick`](Self::tick) can make a device start or stop decoding
+    /// addresses, as a PCIe link that comes up does. It costs speed to say
+    /// so. Debug builds catch a wrong `false` when it matters.
+    const TICK_REMAPS_DEVICES: bool = true;
+
     /// The memory behind every hit marked [`Hit::ram`]. It never shrinks.
     fn ram(&mut self) -> &mut Ram;
 

@@ -306,6 +306,8 @@ impl I945Ich7 {
 }
 
 impl Chipset for I945Ich7 {
+    const TICK_REMAPS_DEVICES: bool = false;
+
     fn ram(&mut self) -> &mut Ram {
         &mut self.ich.ram
     }
