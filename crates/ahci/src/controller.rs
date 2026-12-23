@@ -5,12 +5,13 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
 use femu_pci::{
     Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
 };
 
+use tock_registers::register_bitfields;
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::device::{
@@ -49,16 +50,57 @@ const HBA_VS: u64 = 0x10;
 const HBA_CAP2: u64 = 0x24;
 const HBA_BOHC: u64 = 0x28;
 
-// GHC bits
-const GHC_HR: u32 = 1 << 0;
-const GHC_IE: u32 = 1 << 1;
-const GHC_AE: u32 = 1 << 31;
-
-// BOHC bits
-const BOHC_BOS: u32 = 1 << 0;
-const BOHC_OOS: u32 = 1 << 1;
-const BOHC_OOC: u32 = 1 << 3;
-const BOHC_BB: u32 = 1 << 4;
+register_bitfields![u32,
+    Cap [
+        /// Number of ports, minus one.
+        NP OFFSET(0) NUMBITS(5) [],
+        SXS OFFSET(5) NUMBITS(1) [],
+        /// Number of command slots, minus one.
+        NCS OFFSET(8) NUMBITS(5) [],
+        SAM OFFSET(18) NUMBITS(1) [],
+        /// Interface speed.
+        ISS OFFSET(20) NUMBITS(4) [
+            Gen1 = 1,
+            Gen3 = 3,
+        ],
+        SCLO OFFSET(24) NUMBITS(1) [],
+        SSS OFFSET(27) NUMBITS(1) [],
+        S64A OFFSET(31) NUMBITS(1) [],
+    ],
+    Ghc [
+        HR OFFSET(0) NUMBITS(1) [],
+        IE OFFSET(1) NUMBITS(1) [],
+        AE OFFSET(31) NUMBITS(1) [],
+    ],
+    Bohc [
+        /// BIOS owned semaphore.
+        BOS OFFSET(0) NUMBITS(1) [],
+        /// OS owned semaphore.
+        OOS OFFSET(1) NUMBITS(1) [],
+        /// OS ownership change.
+        OOC OFFSET(3) NUMBITS(1) [],
+        /// BIOS busy.
+        BB OFFSET(4) NUMBITS(1) [],
+    ],
+    PxCmd [
+        ST OFFSET(0) NUMBITS(1) [],
+        SUD OFFSET(1) NUMBITS(1) [],
+        POD OFFSET(2) NUMBITS(1) [],
+        CLO OFFSET(3) NUMBITS(1) [],
+        FRE OFFSET(4) NUMBITS(1) [],
+        FR OFFSET(14) NUMBITS(1) [],
+        CR OFFSET(15) NUMBITS(1) [],
+        HPCP OFFSET(18) NUMBITS(1) [],
+        ESP OFFSET(21) NUMBITS(1) [],
+        ATAPI OFFSET(24) NUMBITS(1) [],
+    ],
+    PxIs [
+        DHRS OFFSET(0) NUMBITS(1) [],
+        PSS OFFSET(1) NUMBITS(1) [],
+        DPS OFFSET(5) NUMBITS(1) [],
+        TFES OFFSET(30) NUMBITS(1) [],
+    ],
+];
 
 // Port register offsets
 const PX_CLB: u64 = 0x00;
@@ -76,25 +118,6 @@ const PX_SERR: u64 = 0x30;
 const PX_SACT: u64 = 0x34;
 const PX_CI: u64 = 0x38;
 const PX_SNTF: u64 = 0x3c;
-
-// PxCMD bits
-const PXCMD_ST: u32 = 1 << 0;
-const PXCMD_SUD: u32 = 1 << 1;
-const PXCMD_POD: u32 = 1 << 2;
-const PXCMD_CLO: u32 = 1 << 3;
-const PXCMD_FRE: u32 = 1 << 4;
-const PXCMD_FR: u32 = 1 << 14;
-const PXCMD_CR: u32 = 1 << 15;
-const PXCMD_HPCP: u32 = 1 << 18;
-const PXCMD_ESP: u32 = 1 << 21;
-const PXCMD_ATAPI: u32 = 1 << 24;
-const PXCMD_ICC_SHIFT: u32 = 28;
-
-// PxIS bits
-const PXIS_DHRS: u32 = 1 << 0;
-const PXIS_PSS: u32 = 1 << 1;
-const PXIS_DPS: u32 = 1 << 5;
-const PXIS_TFES: u32 = 1 << 30;
 
 /// Configuration for [`AhciController`].
 #[derive(Debug, Clone)]
@@ -134,6 +157,14 @@ pub struct AhciConfig {
 }
 
 impl AhciConfig {
+    fn initial_ghc(&self) -> Reg<u32, Ghc::Register> {
+        Reg::new(Ghc::AE.val(self.supports_ahci_only.into()).value)
+    }
+
+    fn initial_bohc(&self) -> Reg<u32, Bohc::Register> {
+        Reg::new(Bohc::BOS.val((self.bios_handoff_delay_ns > 0).into()).value)
+    }
+
     /// Intel 6-series Cougar Point Mobile AHCI (`8086:1c03`, e.g. ThinkPad X220):
     /// decoy BAR0..BAR4, Intel PCS quirk, Staggered Spin-Up, 64-bit DMA.
     pub fn intel_cougar_point(num_ports: u8) -> Self {
@@ -404,9 +435,9 @@ struct PortState {
     clbu: u32,
     fb: u32,
     fbu: u32,
-    is: u32,
+    is: Reg<u32, PxIs::Register>,
     ie: u32,
-    cmd: u32,
+    cmd: Reg<u32, PxCmd::Register>,
     tfd: u32,
     sig: u32,
     sctl: u32,
@@ -431,16 +462,14 @@ struct PortState {
 
 impl PortState {
     fn new(supports_sss: bool) -> Self {
-        let mut cmd = PXCMD_POD;
-        if !supports_sss {
-            cmd |= PXCMD_SUD;
-        }
+        let mut cmd = Reg::default();
+        cmd.write(PxCmd::POD::SET + PxCmd::SUD.val((!supports_sss).into()));
         Self {
             clb: 0,
             clbu: 0,
             fb: 0,
             fbu: 0,
-            is: 0,
+            is: Reg::default(),
             ie: 0,
             cmd,
             tfd: 0x7f,
@@ -461,47 +490,38 @@ impl PortState {
         }
     }
 
+    /// Attaches a device, which sets the port capabilities that depend on it.
+    fn attach(&mut self, device: AhciDevice) {
+        self.cmd.modify(
+            PxCmd::ESP.val(device.esata().into()) + PxCmd::HPCP.val(device.hot_plug().into()),
+        );
+        self.device = Some(device);
+    }
+
+    /// Resets everything but the attached device.
     fn reset_hw(&mut self, supports_sss: bool) {
-        let mut cmd = PXCMD_POD;
-        if !supports_sss {
-            cmd |= PXCMD_SUD;
+        let device = self.device.take();
+        *self = Self::new(supports_sss);
+        if let Some(device) = device {
+            self.attach(device);
         }
-        if let Some(dev) = &self.device {
-            if dev.esata() {
-                cmd |= PXCMD_ESP;
-            }
-            if dev.hot_plug() {
-                cmd |= PXCMD_HPCP;
-            }
-        }
-        self.clb = 0;
-        self.clbu = 0;
-        self.fb = 0;
-        self.fbu = 0;
-        self.is = 0;
-        self.ie = 0;
-        self.cmd = cmd;
-        self.tfd = 0x7f;
-        self.sig = 0xffff_ffff;
-        self.sctl = 0;
-        self.serr = 0;
-        self.sact = 0;
-        self.ci = 0;
-        self.sntf = 0;
-        self.link_stage = LinkStage::Disabled;
-        self.activity = PortActivity::LinkDown;
-        self.cr_clear_at_ns = None;
-        self.fr_clear_at_ns = None;
-        self.clo_done_at_ns = None;
-        self.pending_cmd = None;
-        self.soft_reset = SoftReset::Idle;
+    }
+
+    /// `PxCLB` must not change while this holds.
+    fn command_list_running(&self) -> bool {
+        self.cmd.is_set(PxCmd::ST) || self.cmd.is_set(PxCmd::CR)
+    }
+
+    /// `PxFB` must not change while this holds.
+    fn fis_receive_running(&self) -> bool {
+        self.cmd.is_set(PxCmd::FRE) || self.cmd.is_set(PxCmd::FR)
     }
 
     fn evaluate_det(&self, now: u64, pcs_ok: bool) -> (u32, Option<u64>) {
         let Some(dev) = &self.device else {
             return (0, None);
         };
-        if !pcs_ok || (self.cmd & PXCMD_SUD) == 0 {
+        if !pcs_ok || !self.cmd.is_set(PxCmd::SUD) {
             return (0, None);
         }
         match self.link_stage {
@@ -554,9 +574,9 @@ pub struct AhciController {
     decoy_traps: [DecoyBarTrap; 5],
 
     // HBA registers
-    ghc: u32,
+    ghc: Reg<u32, Ghc::Register>,
     hba_is: u32,
-    bohc: u32,
+    bohc: Reg<u32, Bohc::Register>,
     hba_reset_done_ns: Option<u64>,
     bohc_handoff_done_ns: Option<u64>,
 
@@ -599,18 +619,11 @@ impl AhciController {
             violations: violations.clone(),
         });
 
-        let ghc = if config.supports_ahci_only { GHC_AE } else { 0 };
-        let bohc = if config.bios_handoff_delay_ns > 0 {
-            BOHC_BOS
-        } else {
-            0
-        };
         let ports = (0..num_ports as usize)
             .map(|_| PortState::new(config.supports_sss))
             .collect();
 
         Self {
-            config,
             pci,
             clock,
             dma: DmaBus::new(dma_cfg),
@@ -618,12 +631,13 @@ impl AhciController {
             pcs,
             violations,
             decoy_traps,
-            ghc,
+            ghc: config.initial_ghc(),
             hba_is: 0,
-            bohc,
+            bohc: config.initial_bohc(),
             hba_reset_done_ns: None,
             bohc_handoff_done_ns: None,
             ports,
+            config,
         }
     }
 
@@ -636,7 +650,7 @@ impl AhciController {
     fn update_irq(&mut self) {
         femu_pci::update_intx_line(
             self.irq_line.as_ref(),
-            self.pci.ahci_selected() && self.ghc & GHC_IE != 0 && self.hba_is != 0,
+            self.pci.ahci_selected() && self.ghc.is_set(Ghc::IE) && self.hba_is != 0,
             self.pci.func.header.command.get(),
         );
     }
@@ -644,16 +658,7 @@ impl AhciController {
     /// Attaches a SATA or ATAPI device to `port` (0-based).
     pub fn attach(&mut self, port: usize, device: AhciDevice) {
         assert!(port < self.ports.len(), "AHCI port {port} out of range");
-        let esata = device.esata();
-        let hot_plug = device.hot_plug();
-        let p = &mut self.ports[port];
-        p.device = Some(device);
-        if esata {
-            p.cmd |= PXCMD_ESP;
-        }
-        if hot_plug {
-            p.cmd |= PXCMD_HPCP;
-        }
+        self.ports[port].attach(device);
         if port < 6 {
             self.pcs.borrow_mut().present_mask |= 1 << port;
         }
@@ -688,17 +693,17 @@ impl AhciController {
     pub fn check_quiesced(&mut self) -> Result<(), Vec<String>> {
         self.update_timers();
         let mut errs = Vec::new();
-        if self.ghc & GHC_IE != 0 {
-            errs.push(format!("GHC.IE still set ({:#x})", self.ghc));
+        if self.ghc.is_set(Ghc::IE) {
+            errs.push(format!("GHC.IE still set ({:#x})", self.ghc.get()));
         }
         for (i, p) in self.ports.iter().enumerate() {
             if self.config.ports_implemented & (1 << i) == 0 {
                 continue;
             }
-            if p.cmd & (PXCMD_ST | PXCMD_CR | PXCMD_FRE | PXCMD_FR) != 0 {
+            if p.command_list_running() || p.fis_receive_running() {
                 errs.push(format!(
                     "port {i} still running after handoff (PxCMD={:#x})",
-                    p.cmd
+                    p.cmd.get()
                 ));
             }
             if p.ie != 0 {
@@ -718,26 +723,21 @@ impl AhciController {
     }
 
     fn cap_reg(&self) -> u32 {
-        let np = u32::from(self.config.num_ports.saturating_sub(1)) & 0x1f;
-        let ncs = u32::from(self.config.num_cmd_slots.saturating_sub(1)) & 0x1f;
-        let speed = if self.pci.ich7_map.is_some() { 1 } else { 3 };
-        let mut cap = np | (ncs << 8) | (speed << 20);
-        if self.config.supports_sxs {
-            cap |= 1 << 5;
-        }
-        if self.config.supports_ahci_only {
-            cap |= 1 << 18;
-        }
-        if self.config.supports_clo {
-            cap |= 1 << 24;
-        }
-        if self.config.supports_sss {
-            cap |= 1 << 27;
-        }
-        if self.config.s64a {
-            cap |= 1 << 31;
-        }
-        cap
+        let config = &self.config;
+        let speed = if self.pci.ich7_map.is_some() {
+            Cap::ISS::Gen1
+        } else {
+            Cap::ISS::Gen3
+        };
+        (Cap::NP.val(config.num_ports.saturating_sub(1).into())
+            + Cap::SXS.val(config.supports_sxs.into())
+            + Cap::NCS.val(config.num_cmd_slots.saturating_sub(1).into())
+            + Cap::SAM.val(config.supports_ahci_only.into())
+            + speed
+            + Cap::SCLO.val(config.supports_clo.into())
+            + Cap::SSS.val(config.supports_sss.into())
+            + Cap::S64A.val(config.s64a.into()))
+        .value
     }
 
     fn cap2_reg(&self) -> u32 {
@@ -758,11 +758,7 @@ impl AhciController {
             && now >= done
         {
             self.hba_reset_done_ns = None;
-            self.ghc = if self.config.supports_ahci_only {
-                GHC_AE
-            } else {
-                0
-            };
+            self.ghc = self.config.initial_ghc();
             self.hba_is = 0;
             // AHCI §10.4.3: GHC.HR must not reset PCI configuration space (including Intel PCS 0x92).
             for p in &mut self.ports {
@@ -774,7 +770,8 @@ impl AhciController {
             && now >= done
         {
             self.bohc_handoff_done_ns = None;
-            self.bohc = (self.bohc & !(BOHC_BOS | BOHC_BB)) | BOHC_OOS | BOHC_OOC;
+            self.bohc
+                .modify(Bohc::BOS::CLEAR + Bohc::BB::CLEAR + Bohc::OOS::SET + Bohc::OOC::SET);
         }
 
         for i in 0..self.ports.len() {
@@ -785,19 +782,19 @@ impl AhciController {
                 && now >= t
             {
                 p.cr_clear_at_ns = None;
-                p.cmd &= !PXCMD_CR;
+                p.cmd.modify(PxCmd::CR::CLEAR);
             }
             if let Some(t) = p.fr_clear_at_ns
                 && now >= t
             {
                 p.fr_clear_at_ns = None;
-                p.cmd &= !PXCMD_FR;
+                p.cmd.modify(PxCmd::FR::CLEAR);
             }
             if let Some(t) = p.clo_done_at_ns
                 && now >= t
             {
                 p.clo_done_at_ns = None;
-                p.cmd &= !PXCMD_CLO;
+                p.cmd.modify(PxCmd::CLO::CLEAR);
                 p.tfd &= !(u32::from(ATA_STS_BSY) | u32::from(ATA_STS_DRQ));
                 if matches!(
                     p.activity,
@@ -810,7 +807,7 @@ impl AhciController {
             if p.link_stage == LinkStage::Disabled
                 && p.device.is_some()
                 && pcs_ok
-                && (p.cmd & PXCMD_SUD) != 0
+                && p.cmd.is_set(PxCmd::SUD)
             {
                 p.link_stage = LinkStage::Initial { start_ns: now };
             }
@@ -907,7 +904,7 @@ impl AhciController {
             let (st_cr, ci, ready) = {
                 let p = &self.ports[port_idx];
                 (
-                    (p.cmd & PXCMD_ST) != 0 && (p.cmd & PXCMD_CR) != 0,
+                    p.cmd.matches_all(PxCmd::ST::SET + PxCmd::CR::SET),
                     p.ci,
                     p.activity == PortActivity::Ready,
                 )
@@ -949,7 +946,7 @@ impl AhciController {
             (
                 u64::from(p.clb) | if s64a { u64::from(p.clbu) << 32 } else { 0 },
                 u64::from(p.fb) | if s64a { u64::from(p.fbu) << 32 } else { 0 },
-                (p.cmd & PXCMD_FRE) != 0,
+                p.cmd.is_set(PxCmd::FRE),
             )
         };
 
@@ -1037,9 +1034,9 @@ impl AhciController {
                         let sig = dev.signature();
                         p.sig = sig;
                         p.tfd = u32::from(ATA_STS_DRDY);
-                        let fre = (p.cmd & PXCMD_FRE) != 0;
-                        p.is |= PXIS_DHRS;
-                        let raise_irq = p.is & p.ie != 0;
+                        let fre = p.cmd.is_set(PxCmd::FRE);
+                        p.is.modify(PxIs::DHRS::SET);
+                        let raise_irq = p.is.get() & p.ie != 0;
                         if fre {
                             let d2h = RegisterD2h::reset(sig);
                             let _ = self.dma.write_bytes(
@@ -1224,15 +1221,15 @@ impl AhciController {
                 p.tfd = u32::from(status);
                 p.ci &= !(1 << slot);
                 match transfer {
-                    TransferKind::PioIn => p.is |= PXIS_PSS,
+                    TransferKind::PioIn => p.is.modify(PxIs::PSS::SET),
                     TransferKind::PioOut | TransferKind::Dma | TransferKind::NonData => {
-                        p.is |= PXIS_DHRS;
+                        p.is.modify(PxIs::DHRS::SET);
                     }
                 }
                 if any_ioc {
-                    p.is |= PXIS_DPS;
+                    p.is.modify(PxIs::DPS::SET);
                 }
-                if p.is & p.ie != 0 {
+                if p.is.get() & p.ie != 0 {
                     self.hba_is |= 1 << port_idx;
                     self.update_irq();
                 }
@@ -1254,7 +1251,7 @@ impl AhciController {
             let p = &self.ports[port_idx];
             (
                 u64::from(p.fb) | if s64a { u64::from(p.fbu) << 32 } else { 0 },
-                (p.cmd & PXCMD_FRE) != 0,
+                p.cmd.is_set(PxCmd::FRE),
             )
         };
         if fre && fb != 0 {
@@ -1265,9 +1262,9 @@ impl AhciController {
         }
         let p = &mut self.ports[port_idx];
         p.tfd = u32::from(status) | (u32::from(error) << 8);
-        p.is |= PXIS_TFES | PXIS_DHRS;
+        p.is.modify(PxIs::TFES::SET + PxIs::DHRS::SET);
         p.activity = PortActivity::ErrorHalted;
-        if p.is & p.ie != 0 {
+        if p.is.get() & p.ie != 0 {
             self.hba_is |= 1 << port_idx;
             self.update_irq();
         }
@@ -1276,12 +1273,12 @@ impl AhciController {
     fn read_hba_reg(&mut self, offset: u64) -> u32 {
         match offset {
             HBA_CAP => self.cap_reg(),
-            HBA_GHC => self.ghc,
+            HBA_GHC => self.ghc.get(),
             HBA_IS => self.hba_is,
             HBA_PI => self.config.ports_implemented,
             HBA_VS => 0x0001_0301,
             HBA_CAP2 => self.cap2_reg(),
-            HBA_BOHC => self.bohc,
+            HBA_BOHC => self.bohc.get(),
             _ => 0,
         }
     }
@@ -1289,13 +1286,14 @@ impl AhciController {
     fn write_hba_reg(&mut self, offset: u64, value: u32) {
         match offset {
             HBA_GHC => {
-                if value & GHC_HR != 0 {
-                    if self.bohc & BOHC_BOS != 0 {
+                let value = Reg::<u32, Ghc::Register>::new(value);
+                if value.is_set(Ghc::HR) {
+                    if self.bohc.is_set(Bohc::BOS) {
                         self.violations
                             .borrow_mut()
                             .push(AhciViolation::BiosOwnedActive);
                     }
-                    self.ghc |= GHC_HR;
+                    self.ghc.modify(Ghc::HR::SET);
                     let delay = self.config.hba_reset_delay_ns;
                     if delay == 0 {
                         self.hba_reset_done_ns = Some(self.clock.now());
@@ -1306,17 +1304,9 @@ impl AhciController {
                     return;
                 }
                 if !self.config.supports_ahci_only {
-                    if value & GHC_AE != 0 {
-                        self.ghc |= GHC_AE;
-                    } else {
-                        self.ghc &= !GHC_AE;
-                    }
+                    self.ghc.modify(Ghc::AE.val(value.read(Ghc::AE)));
                 }
-                if value & GHC_IE != 0 {
-                    self.ghc |= GHC_IE;
-                } else {
-                    self.ghc &= !GHC_IE;
-                }
+                self.ghc.modify(Ghc::IE.val(value.read(Ghc::IE)));
                 self.update_irq();
             }
             HBA_PI if self.pci.ich7_map.is_some() => {
@@ -1328,15 +1318,14 @@ impl AhciController {
                 self.update_irq();
             }
             HBA_BOHC if self.config.bios_handoff_delay_ns > 0 => {
-                if value & BOHC_OOC != 0 {
-                    self.bohc &= !BOHC_OOC;
+                let value = Reg::<u32, Bohc::Register>::new(value);
+                if value.is_set(Bohc::OOC) {
+                    self.bohc.modify(Bohc::OOC::CLEAR);
                 }
-                let old_oos = (self.bohc & BOHC_OOS) != 0;
-                let new_oos = (value & BOHC_OOS) != 0;
-                if !old_oos && new_oos {
-                    self.bohc |= BOHC_OOS | BOHC_OOC;
-                    if (self.bohc & BOHC_BOS) != 0 {
-                        self.bohc |= BOHC_BB;
+                if !self.bohc.is_set(Bohc::OOS) && value.is_set(Bohc::OOS) {
+                    self.bohc.modify(Bohc::OOS::SET + Bohc::OOC::SET);
+                    if self.bohc.is_set(Bohc::BOS) {
+                        self.bohc.modify(Bohc::BB::SET);
                         if self.bohc_handoff_done_ns.is_none() {
                             self.bohc_handoff_done_ns = Some(
                                 self.clock
@@ -1352,7 +1341,7 @@ impl AhciController {
     }
 
     fn read_port_reg(&mut self, port_idx: usize, reg: u64) -> u32 {
-        if !self.config.supports_ahci_only && (self.ghc & GHC_AE) == 0 {
+        if !self.config.supports_ahci_only && !self.ghc.is_set(Ghc::AE) {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::PortAccessWithoutAhciEnable {
@@ -1383,9 +1372,9 @@ impl AhciController {
                     0
                 }
             }
-            PX_IS => p.is,
+            PX_IS => p.is.get(),
             PX_IE => p.ie,
-            PX_CMD => p.cmd,
+            PX_CMD => p.cmd.get(),
             PX_TFD => p.tfd,
             PX_SIG => p.sig,
             PX_SSTS => {
@@ -1407,7 +1396,7 @@ impl AhciController {
 
     fn write_port_reg(&mut self, port_idx: usize, reg: u64, value: u32) {
         let port_u8 = port_idx as u8;
-        if !self.config.supports_ahci_only && (self.ghc & GHC_AE) == 0 {
+        if !self.config.supports_ahci_only && !self.ghc.is_set(Ghc::AE) {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::PortAccessWithoutAhciEnable {
@@ -1432,12 +1421,12 @@ impl AhciController {
         let supports_sss = self.config.supports_sss;
         let supports_clo = self.config.supports_clo;
         let s64a = self.config.s64a;
-        let bios_owned = (self.bohc & BOHC_BOS) != 0;
+        let bios_owned = self.bohc.is_set(Bohc::BOS);
         let p = &mut self.ports[port_idx];
 
         match reg {
             PX_CLB => {
-                if p.cmd & (PXCMD_ST | PXCMD_CR) != 0 {
+                if p.command_list_running() {
                     self.violations
                         .borrow_mut()
                         .push(AhciViolation::ClbWriteWhileRunning { port: port_u8 });
@@ -1446,7 +1435,7 @@ impl AhciController {
                 }
             }
             PX_CLBU => {
-                if p.cmd & (PXCMD_ST | PXCMD_CR) != 0 {
+                if p.command_list_running() {
                     self.violations
                         .borrow_mut()
                         .push(AhciViolation::ClbWriteWhileRunning { port: port_u8 });
@@ -1455,7 +1444,7 @@ impl AhciController {
                 }
             }
             PX_FB => {
-                if p.cmd & (PXCMD_FRE | PXCMD_FR) != 0 {
+                if p.fis_receive_running() {
                     self.violations
                         .borrow_mut()
                         .push(AhciViolation::FbWriteWhileRunning { port: port_u8 });
@@ -1464,7 +1453,7 @@ impl AhciController {
                 }
             }
             PX_FBU => {
-                if p.cmd & (PXCMD_FRE | PXCMD_FR) != 0 {
+                if p.fis_receive_running() {
                     self.violations
                         .borrow_mut()
                         .push(AhciViolation::FbWriteWhileRunning { port: port_u8 });
@@ -1473,36 +1462,36 @@ impl AhciController {
                 }
             }
             PX_IS => {
-                p.is &= !value;
+                let status = p.is.get() & !value;
+                p.is.set(status);
             }
             PX_IE => {
                 p.ie = value;
-                if p.is & p.ie != 0 {
+                if p.is.get() & p.ie != 0 {
                     self.hba_is |= 1 << port_idx;
                 }
             }
             PX_CMD => {
                 let old = p.cmd;
-                let old_st = old & PXCMD_ST != 0;
-                let new_st = value & PXCMD_ST != 0;
-                let old_fre = old & PXCMD_FRE != 0;
-                let new_fre = value & PXCMD_FRE != 0;
+                let new = Reg::<u32, PxCmd::Register>::new(value);
+                let (old_st, new_st) = (old.is_set(PxCmd::ST), new.is_set(PxCmd::ST));
+                let (old_fre, new_fre) = (old.is_set(PxCmd::FRE), new.is_set(PxCmd::FRE));
 
                 if old_fre && !new_fre {
-                    if new_st || (old & PXCMD_CR) != 0 {
+                    if new_st || old.is_set(PxCmd::CR) {
                         self.violations
                             .borrow_mut()
                             .push(AhciViolation::ClearFreWhileRunning { port: port_u8 });
                     }
-                    p.cmd &= !PXCMD_FRE;
+                    p.cmd.modify(PxCmd::FRE::CLEAR);
                     if stop_delay == 0 {
-                        p.cmd &= !PXCMD_FR;
+                        p.cmd.modify(PxCmd::FR::CLEAR);
                         p.fr_clear_at_ns = None;
                     } else {
                         p.fr_clear_at_ns = Some(now.saturating_add(stop_delay));
                     }
                 } else if !old_fre && new_fre {
-                    p.cmd |= PXCMD_FRE | PXCMD_FR;
+                    p.cmd.modify(PxCmd::FRE::SET + PxCmd::FR::SET);
                     p.fr_clear_at_ns = None;
                 }
 
@@ -1512,12 +1501,12 @@ impl AhciController {
                             .borrow_mut()
                             .push(AhciViolation::BiosOwnedActive);
                     }
-                    if p.cmd & PXCMD_FRE == 0 {
+                    if !p.cmd.is_set(PxCmd::FRE) {
                         self.violations
                             .borrow_mut()
                             .push(AhciViolation::StartWithoutFre { port: port_u8 });
                     }
-                    if p.cmd & PXCMD_CR != 0 {
+                    if p.cmd.is_set(PxCmd::CR) {
                         self.violations
                             .borrow_mut()
                             .push(AhciViolation::StartWhileCrActive { port: port_u8 });
@@ -1530,13 +1519,13 @@ impl AhciController {
                                 tfd: p.tfd,
                             });
                     }
-                    p.cmd |= PXCMD_ST | PXCMD_CR;
+                    p.cmd.modify(PxCmd::ST::SET + PxCmd::CR::SET);
                     p.cr_clear_at_ns = None;
                     if p.activity == PortActivity::ErrorHalted {
                         p.activity = PortActivity::Ready;
                     }
                 } else if old_st && !new_st {
-                    p.cmd &= !PXCMD_ST;
+                    p.cmd.modify(PxCmd::ST::CLEAR);
                     p.ci = 0;
                     p.sact = 0;
                     if p.activity == PortActivity::ErrorHalted {
@@ -1544,7 +1533,7 @@ impl AhciController {
                     }
                     p.pending_cmd = None;
                     if stop_delay == 0 {
-                        p.cmd &= !PXCMD_CR;
+                        p.cmd.modify(PxCmd::CR::CLEAR);
                         p.cr_clear_at_ns = None;
                     } else {
                         p.cr_clear_at_ns = Some(now.saturating_add(stop_delay));
@@ -1552,17 +1541,13 @@ impl AhciController {
                 }
 
                 if supports_sss {
-                    if value & PXCMD_SUD != 0 {
-                        p.cmd |= PXCMD_SUD;
-                    } else {
-                        p.cmd &= !PXCMD_SUD;
-                    }
+                    p.cmd.modify(PxCmd::SUD.val(new.read(PxCmd::SUD)));
                 }
 
-                if supports_clo && (value & PXCMD_CLO) != 0 {
-                    p.cmd |= PXCMD_CLO;
+                if supports_clo && new.is_set(PxCmd::CLO) {
+                    p.cmd.modify(PxCmd::CLO::SET);
                     if clo_delay == 0 {
-                        p.cmd &= !PXCMD_CLO;
+                        p.cmd.modify(PxCmd::CLO::CLEAR);
                         p.tfd &= !(u32::from(ATA_STS_BSY) | u32::from(ATA_STS_DRQ));
                         if matches!(
                             p.activity,
@@ -1575,13 +1560,7 @@ impl AhciController {
                     }
                 }
 
-                if value & PXCMD_ATAPI != 0 {
-                    p.cmd |= PXCMD_ATAPI;
-                } else {
-                    p.cmd &= !PXCMD_ATAPI;
-                }
-
-                let _icc = (value >> PXCMD_ICC_SHIFT) & 0xf;
+                p.cmd.modify(PxCmd::ATAPI.val(new.read(PxCmd::ATAPI)));
             }
             PX_SCTL => {
                 let old_det = p.sctl & 0xf;
@@ -1617,7 +1596,7 @@ impl AhciController {
                 p.sact |= value;
             }
             PX_CI => {
-                if value != 0 && (p.cmd & PXCMD_ST) == 0 {
+                if value != 0 && !p.cmd.is_set(PxCmd::ST) {
                     self.violations
                         .borrow_mut()
                         .push(AhciViolation::CommandIssuedWhileStopped {
@@ -1680,7 +1659,7 @@ impl Device for AhciController {
             // BOHC.OOC is W1C; mask it out of `old` so `write_hba_reg` clears it
             // only when the access explicitly writes a 1 to bit 3.
             let old = if aligned == HBA_BOHC {
-                cur & !BOHC_OOC
+                cur & !Bohc::OOC::SET.value
             } else {
                 cur
             };
@@ -1702,17 +1681,9 @@ impl Device for AhciController {
         if self.pci.ich7_map.is_some() {
             self.config.ports_implemented = ICH7_MOBILE_PORTS;
         }
-        self.ghc = if self.config.supports_ahci_only {
-            GHC_AE
-        } else {
-            0
-        };
+        self.ghc = self.config.initial_ghc();
         self.hba_is = 0;
-        self.bohc = if self.config.bios_handoff_delay_ns > 0 {
-            BOHC_BOS
-        } else {
-            0
-        };
+        self.bohc = self.config.initial_bohc();
         self.hba_reset_done_ns = None;
         self.bohc_handoff_done_ns = None;
         self.dma.set_quiesced(false);
