@@ -10,6 +10,7 @@ use zerocopy::{
 };
 
 use crate::bus::{SetupPacket, TransferResult, UsbDevice, UsbSpeed};
+use crate::descriptor::{Configuration, Device};
 
 const SECTOR_SIZE: usize = 512;
 const CBW_SIGNATURE: u32 = 0x4342_5355;
@@ -279,81 +280,43 @@ impl MassStorage {
         if self.faults.non_zero_interface { 4 } else { 2 }
     }
 
-    fn device_descriptor(&self) -> [u8; 18] {
-        let (bcd_lo, bcd_hi, default_mps) = match self.speed {
-            UsbSpeed::Super => (0x00, 0x03, 9),
-            _ => (0x00, 0x02, 64),
+    fn device_descriptor(&self) -> Vec<u8> {
+        let (usb, default_mps) = match self.speed {
+            UsbSpeed::Super => (0x0300, 9),
+            _ => (0x0200, 64),
         };
-        let ep0_mps = self.faults.ep0_mps_override.unwrap_or(default_mps);
-        [
-            18, 0x01, bcd_lo, bcd_hi, 0x00, 0x00, 0x00, ep0_mps, 0xf4, 0x46, 0x01, 0x00, 0x00,
-            0x01, 0, 0, 0, 1,
-        ]
+        Device {
+            usb,
+            class: [0; 3],
+            ep0_mps: self.faults.ep0_mps_override.unwrap_or(default_mps),
+            vendor: 0x46f4,
+            product: 0x0001,
+        }
+        .descriptor()
     }
 
     fn config_descriptor(&self) -> Vec<u8> {
-        let bulk_mps: u16 = match self.speed {
+        /// Mass storage, SCSI commands, bulk-only transport.
+        const BULK_ONLY: [u8; 3] = [0x08, 0x06, 0x50];
+        let max_packet = match self.speed {
             UsbSpeed::High => 512,
             UsbSpeed::Super => 1024,
-            _ => 64,
+            UsbSpeed::Low | UsbSpeed::Full => 64,
         };
-        let is_ss = self.speed == UsbSpeed::Super;
-        let ep_len: u16 = if is_ss { 7 + 6 } else { 7 };
-        let extra_if = self.faults.non_zero_interface;
-        let num_if: u8 = if extra_if { 2 } else { 1 };
-        let msc_if_num: u8 = if extra_if { 1 } else { 0 };
-        let total_len: u16 = 9 + (if extra_if { 9 } else { 0 }) + 9 + ep_len * 2;
-        let mut out = vec![
-            9,
-            0x02,
-            (total_len & 0xff) as u8,
-            (total_len >> 8) as u8,
-            num_if,
-            1,
-            0,
-            0x80,
-            50,
-        ];
-        if extra_if {
-            // Dummy vendor-specific interface 0 before Mass Storage interface 1.
-            out.extend_from_slice(&[9, 0x04, 0, 0, 0, 0xff, 0x00, 0x00, 0]);
+        let bulk = |config: Configuration, address| {
+            let config = config.bulk(address, max_packet);
+            match self.speed {
+                UsbSpeed::Super => config.companion(0),
+                _ => config,
+            }
+        };
+        let mut config = Configuration::new(0x80, 50);
+        if self.faults.non_zero_interface {
+            config = config.vendor_interface();
         }
-        out.extend_from_slice(&[
-            9,
-            0x04,
-            msc_if_num,
-            0,
-            2,
-            0x08,
-            0x06,
-            0x50,
-            0,
-            // Bulk IN endpoint
-            7,
-            0x05,
-            0x80 | self.bulk_in_ep(),
-            0x02,
-            (bulk_mps & 0xff) as u8,
-            (bulk_mps >> 8) as u8,
-            0,
-        ]);
-        if is_ss {
-            out.extend_from_slice(&[6, 0x30, 0, 0, 0, 0]);
-        }
-        // Bulk OUT endpoint
-        out.extend_from_slice(&[
-            7,
-            0x05,
-            self.bulk_out_ep(),
-            0x02,
-            (bulk_mps & 0xff) as u8,
-            (bulk_mps >> 8) as u8,
-            0,
-        ]);
-        if is_ss {
-            out.extend_from_slice(&[6, 0x30, 0, 0, 0, 0]);
-        }
-        out
+        config = config.interface(2, BULK_ONLY);
+        config = bulk(config, 0x80 | self.bulk_in_ep());
+        bulk(config, self.bulk_out_ep()).descriptor()
     }
 
     fn handle_cbw(&mut self, data: &[u8]) -> TransferResult {
@@ -635,7 +598,7 @@ impl UsbDevice for MassStorage {
             (0x80, 0x06) => {
                 let desc_type = (setup.value >> 8) as u8;
                 let data = match desc_type {
-                    0x01 => self.device_descriptor().to_vec(),
+                    0x01 => self.device_descriptor(),
                     0x02 => self.config_descriptor(),
                     _ => return TransferResult::Stall,
                 };
