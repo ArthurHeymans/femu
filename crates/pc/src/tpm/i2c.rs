@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use femu_i2c::{I2cAbort, I2cSlave};
 
-use super::engine::Tpm2Engine;
+use super::engine::{Tpm2Engine, command_len};
 use super::tis::TpmViolation;
 
 const GSC_REG_ACCESS: u8 = 0x00;
@@ -167,14 +167,6 @@ impl GscI2cTpm {
         Ok(())
     }
 
-    fn expected_cmd_len(&self) -> Option<usize> {
-        if self.tx.len() >= 6 {
-            Some(u32::from_be_bytes([self.tx[2], self.tx[3], self.tx[4], self.tx[5]]) as usize)
-        } else {
-            None
-        }
-    }
-
     fn prepare_read_register(&mut self, reg: u8) {
         self.selected_reg = reg;
         self.read_buf.clear();
@@ -192,7 +184,7 @@ impl GscI2cTpm {
                     GscState::Idle => GSC_STS_VALID,
                     GscState::Ready => {
                         let mut s = GSC_STS_VALID | GSC_STS_COMMAND_READY;
-                        let expect = match self.expected_cmd_len() {
+                        let expect = match command_len(&self.tx) {
                             None => true,
                             Some(exp) => self.tx.len() < exp,
                         };

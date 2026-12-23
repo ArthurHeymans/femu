@@ -14,6 +14,12 @@ struct CmdHeader {
     code: U32,
 }
 
+/// The length that the header of `command` gives, once enough of it arrived.
+pub(super) fn command_len(command: &[u8]) -> Option<usize> {
+    let (size, _) = U32::ref_from_prefix(command.get(2..)?).ok()?;
+    Some(size.get() as usize)
+}
+
 /// Wire header for every TPM 2.0 response frame.
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
