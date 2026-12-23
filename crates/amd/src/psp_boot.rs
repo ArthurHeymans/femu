@@ -72,15 +72,16 @@ pub enum Am4Cpu {
     Matisse,
     /// Ryzen 4000G "Renoir" (RN, Family 17h Model 60h, SMU V12, DF3, Shasta FCH).
     Renoir,
-    /// Ryzen 5000 "Vermeer" (VMR, Family 19h Model 21h, SMU V11, DF3, Huashan FCH).
+    /// Ryzen 5000 "Vermeer" with one CCD (VMR, Family 19h Model 21h, SMU V11, DF3, Huashan FCH).
     Vermeer,
+    /// Ryzen 9 5950X: "Vermeer" with two CCDs.
+    Vermeer5950X,
     /// Ryzen 5000G "Cezanne" (CZN, Family 19h Model 50h, SMU V12, DF3, Shasta FCH).
     Cezanne,
 }
 
 impl Am4Cpu {
-    /// Maximum physical core count for this AM4 silicon (4 for Raven/Picasso single-CCX APUs,
-    /// 8 for all other AM4 families modeled here).
+    /// Maximum physical core count for this AM4 silicon.
     pub const fn max_cores(self) -> usize {
         match self {
             Self::Raven | Self::Picasso => 4,
@@ -90,6 +91,22 @@ impl Am4Cpu {
             | Self::Renoir
             | Self::Vermeer
             | Self::Cezanne => 8,
+            Self::Vermeer5950X => 16,
+        }
+    }
+
+    /// Core dies on the package (an APU or Zen 1 die counts as one).
+    pub const fn ccds(self) -> usize {
+        match self {
+            Self::Vermeer5950X => 2,
+            Self::Summit
+            | Self::Pinnacle
+            | Self::Raven
+            | Self::Picasso
+            | Self::Matisse
+            | Self::Renoir
+            | Self::Vermeer
+            | Self::Cezanne => 1,
         }
     }
 
@@ -102,7 +119,7 @@ impl Am4Cpu {
             | Self::Picasso
             | Self::Matisse
             | Self::Renoir => 4,
-            Self::Vermeer | Self::Cezanne => 8,
+            Self::Vermeer | Self::Vermeer5950X | Self::Cezanne => 8,
         }
     }
 
@@ -113,7 +130,7 @@ impl Am4Cpu {
         match self {
             Self::Summit | Self::Pinnacle => 0x18,
             Self::Raven | Self::Picasso => 0x1c,
-            Self::Matisse | Self::Vermeer => 0x20,
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => 0x20,
             Self::Renoir | Self::Cezanne => 0x28,
         }
     }
@@ -124,7 +141,7 @@ impl Am4Cpu {
             Self::Summit | Self::Pinnacle => 0xbc09_0000,
             Self::Raven => 0xbc0a_0000,
             Self::Picasso => 0xbc0a_0100,
-            Self::Matisse | Self::Vermeer => 0xbc0b_0500,
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => 0xbc0b_0500,
             Self::Renoir => 0xbc0c_0000,
             Self::Cezanne => 0xbc0c_0140,
         }

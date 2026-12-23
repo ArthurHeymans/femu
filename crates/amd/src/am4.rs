@@ -4,7 +4,7 @@
 //! - Raven Ridge / Picasso (RV/PCO, Family 17h Model 11h/18h, SMU V10, DF2, Sandstone FCH)
 //! - Matisse (MTS/SSP, Family 17h Model 71h, SMU V11, DF3, Huashan FCH)
 //! - Renoir (RN, Family 17h Model 60h, SMU V12, DF3, Shasta FCH)
-//! - Vermeer (VMR/SSP, Family 19h Model 21h, SMU V11, DF3, Huashan FCH)
+//! - Vermeer (VMR/SSP, Family 19h Model 21h, SMU V11, DF3, Huashan FCH), one or two CCDs
 //! - Cezanne (CZN, Family 19h Model 50h, SMU V12, DF3, Shasta FCH)
 
 use std::cell::RefCell;
@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
+use femu_aspeed::host::AstVga;
 use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::{self as nvme, Nvme};
@@ -31,10 +32,9 @@ use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
+use crate::am4_topology::Am4Topology;
 use crate::apob::{self, HoleType, MemoryHole};
-use crate::fabric::{
-    CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio,
-};
+use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
     FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio, SharedFchMmioView,
@@ -44,6 +44,7 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
+use crate::smn::{INITPKG7, InitPkg7};
 
 const AMD_VENDOR: u16 = 0x1022;
 
@@ -68,6 +69,13 @@ const SMU_THREAD_ENABLE_LEGACY: u32 = 0x0005_a818;
 const SMU_THREAD_CONFIG_LEGACY: u32 = 0x0005_a81c;
 const SMU_THREAD_ENABLE_SSP: u32 = 0x3008_1018;
 const SMU_THREAD_CONFIG_SSP: u32 = 0x3008_101c;
+/// SMU down-core request registers.
+const SMU_DOWNCORE_LEGACY: u32 = 0x0005_a860;
+const SMU_DOWNCORE_SSP: u32 = 0x3008_1020;
+/// Distance between the per-CCD SMN blocks on Matisse and Vermeer.
+const CCD_SMN_STRIDE: u32 = 0x0200_0000;
+/// Core dies on the largest AM4 package.
+const MAX_CCDS: usize = 2;
 
 /// NBIO PSP BAR and IOAPIC BAR SMN addresses (IOHC0 = `13b0_0000`, IOHC3 = `13e0_0000`).
 const NBIO_IOHC0_PSP_BAR_LO: u32 = 0x13b1_02e0;
@@ -124,6 +132,7 @@ impl Am4Cpu {
             Self::Matisse => 0x0087_0f10,
             Self::Renoir => 0x0086_0f01,
             Self::Vermeer => 0x00a2_0f12,
+            Self::Vermeer5950X => 0x00a2_0f10,
             Self::Cezanne => 0x00a5_0f00,
         }
     }
@@ -137,6 +146,7 @@ impl Am4Cpu {
             Self::Matisse => b"AMD Ryzen 7 3700X 8-Core Processor              ",
             Self::Renoir => b"AMD Ryzen 7 PRO 4750G with Radeon Graphics      ",
             Self::Vermeer => b"AMD Ryzen 7 5800X 8-Core Processor              ",
+            Self::Vermeer5950X => b"AMD Ryzen 9 5950X 16-Core Processor             ",
             Self::Cezanne => b"AMD Ryzen 7 5700G with Radeon Graphics          ",
         }
     }
@@ -150,6 +160,7 @@ impl Am4Cpu {
             Self::Matisse => 0x0870_1035,
             Self::Renoir => 0x0860_010f,
             Self::Vermeer => 0x0a20_1213,
+            Self::Vermeer5950X => 0x0a20_102b,
             Self::Cezanne => 0x0a50_0014,
         }
     }
@@ -158,29 +169,49 @@ impl Am4Cpu {
         match self {
             Self::Summit | Self::Pinnacle => Am4SmuGen::V9,
             Self::Raven | Self::Picasso => Am4SmuGen::V10,
-            Self::Matisse | Self::Vermeer => Am4SmuGen::V11,
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => Am4SmuGen::V11,
             Self::Renoir | Self::Cezanne => Am4SmuGen::V12,
         }
     }
 
     pub const fn smu_version(self) -> u32 {
         match self {
-            Self::Summit => 0x0019_5600,   // 25.86
-            Self::Pinnacle => 0x002b_1900, // 43.25
-            Self::Raven => 0x001e_6200,    // 30.98
-            Self::Picasso => 0x041e_5c00,  // 4.30.92
-            Self::Matisse => 0x002e_4900,  // 46.73
-            Self::Renoir => 0x0037_5f00,   // 55.95
-            Self::Vermeer => 0x0038_4c00,  // 56.76
-            Self::Cezanne => 0x0040_4a00,  // 64.74
+            Self::Summit => 0x0019_5600,                       // 25.86
+            Self::Pinnacle => 0x002b_1900,                     // 43.25
+            Self::Raven => 0x001e_6200,                        // 30.98
+            Self::Picasso => 0x041e_5c00,                      // 4.30.92
+            Self::Matisse => 0x002e_4900,                      // 46.73
+            Self::Renoir => 0x0037_5f00,                       // 55.95
+            Self::Vermeer | Self::Vermeer5950X => 0x0038_4c00, // 56.76
+            Self::Cezanne => 0x0040_4a00,                      // 64.74
         }
+    }
+
+    /// Base clock, which is P-state 0 and the TSC rate.
+    pub const fn base_mhz(self) -> u32 {
+        match self {
+            Self::Vermeer5950X => 3400,
+            _ => 3600,
+        }
+    }
+
+    /// `(TDP in watts, maximum temperature in degrees C)`.
+    const fn power_limits(self) -> (u32, u32) {
+        match self {
+            Self::Vermeer5950X => (105, 90),
+            _ => (65, 95),
+        }
+    }
+
+    const fn is_vermeer(self) -> bool {
+        matches!(self, Self::Vermeer | Self::Vermeer5950X)
     }
 
     pub const fn df_gen(self) -> Am4DfGen {
         match self {
             Self::Summit | Self::Pinnacle => Am4DfGen::Df2Zp,
             Self::Raven | Self::Picasso => Am4DfGen::Df2Rv,
-            Self::Matisse | Self::Vermeer => Am4DfGen::Df3Ssp,
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => Am4DfGen::Df3Ssp,
             Self::Renoir | Self::Cezanne => Am4DfGen::Df3Rn,
         }
     }
@@ -190,7 +221,9 @@ impl Am4Cpu {
         match self {
             Self::Summit | Self::Pinnacle => (0x1450, 0x1451, 0x1452, 0x1453, 0x1454, 0x1460),
             Self::Raven | Self::Picasso => (0x15d0, 0x15d1, 0x15d2, 0x15d3, 0x15db, 0x15e8),
-            Self::Matisse | Self::Vermeer => (0x1480, 0x1481, 0x1482, 0x1483, 0x1484, 0x1440),
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => {
+                (0x1480, 0x1481, 0x1482, 0x1483, 0x1484, 0x1440)
+            }
             Self::Renoir | Self::Cezanne => (0x1630, 0x1631, 0x1632, 0x1634, 0x1635, 0x1448),
         }
     }
@@ -199,7 +232,7 @@ impl Am4Cpu {
     pub const fn sblink_bridge(self) -> Bdf {
         match self {
             Self::Summit | Self::Pinnacle | Self::Raven | Self::Picasso => Bdf::new(0, 1, 2),
-            Self::Matisse | Self::Vermeer => Bdf::new(0, 1, 3),
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => Bdf::new(0, 1, 3),
             Self::Renoir | Self::Cezanne => Bdf::new(0, 2, 1),
         }
     }
@@ -207,9 +240,21 @@ impl Am4Cpu {
     /// BDF of the B450 Pro4 M.2 NVMe root port.
     pub const fn nvme_bridge(self) -> Bdf {
         match self {
-            Self::Summit | Self::Pinnacle | Self::Matisse | Self::Vermeer => Bdf::new(0, 1, 1),
+            Self::Summit | Self::Pinnacle | Self::Matisse | Self::Vermeer | Self::Vermeer5950X => {
+                Bdf::new(0, 1, 1)
+            }
             Self::Raven | Self::Picasso => Bdf::new(0, 1, 6),
             Self::Renoir | Self::Cezanne => Bdf::new(0, 2, 2),
+        }
+    }
+
+    /// BDF of the root port the graphics lanes (x16 slot) belong to.
+    pub const fn graphics_bridge(self) -> Bdf {
+        match self {
+            Self::Summit | Self::Pinnacle | Self::Matisse | Self::Vermeer | Self::Vermeer5950X => {
+                Bdf::new(0, 3, 1)
+            }
+            Self::Raven | Self::Picasso | Self::Renoir | Self::Cezanne => Bdf::new(0, 1, 1),
         }
     }
 
@@ -229,7 +274,7 @@ impl Am4Cpu {
             Self::Renoir => (0x1002, 0x1636, 0x03_00_00),
             Self::Cezanne => (0x1002, 0x1638, 0x03_00_00),
             Self::Summit | Self::Pinnacle => (AMD_VENDOR, 0x145a, 0x13_00_00),
-            Self::Matisse | Self::Vermeer => (AMD_VENDOR, 0x148a, 0x13_00_00),
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => (AMD_VENDOR, 0x148a, 0x13_00_00),
         }
     }
 
@@ -238,7 +283,7 @@ impl Am4Cpu {
         match self {
             Self::Summit | Self::Pinnacle => 0x145c,
             Self::Raven | Self::Picasso => 0x15e0,
-            Self::Matisse | Self::Vermeer => 0x149c,
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => 0x149c,
             Self::Renoir | Self::Cezanne => 0x1639,
         }
     }
@@ -260,8 +305,8 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
     let per_socket = topology.cores_per_socket();
     let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
-    let local_core = topology.local_apic_id() & 0xff;
-    let is_zen3 = matches!(cpu, Am4Cpu::Vermeer | Am4Cpu::Cezanne);
+    let is_zen3 = cpu.is_vermeer() || cpu == Am4Cpu::Cezanne;
+    let threads = u32::from(topology.threads_per_core.max(1));
 
     match leaf {
         0x0 => [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
@@ -277,7 +322,7 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         0x6 => [0x0000_0004, 0, 0, 0],
         0x7 if subleaf == 0 => [0, 0x2094_0189, if is_zen3 { 0x0040_0004 } else { 0 }, 0],
         0xb => match subleaf {
-            0 => [0, 1, 0x0100, apic_id],
+            0 => [threads.trailing_zeros(), threads, 0x0100, apic_id],
             1 => [pkg_shift, per_socket, 0x0201, apic_id],
             _ => [0, 0, subleaf & 0xff, apic_id],
         },
@@ -309,6 +354,13 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
             brand_word(brand, 11),
         ],
         0x8000_0005 => [0xff40_ff40, 0xff40_ff40, 0x2008_0140, 0x2008_0140],
+        // L3 associativity 9 refers to leaf 0x8000_001d; the size covers all CCDs.
+        0x8000_0006 if cpu.is_vermeer() => [
+            0x4800_2200,
+            0x6800_4200,
+            0x0200_6140,
+            (u32::from(topology.dies_per_socket) << 24) | 0x9140,
+        ],
         0x8000_0006 => [0x6000_6400, 0x6400_6400, 0x0200_6140, 0x0100_8140],
         0x8000_0007 => [0, 0, 0, 0x0000_6599],
         0x8000_0008 => {
@@ -327,7 +379,25 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         }
         0x8000_000a => [0x0000_0001, 0x0000_8000, 0, 0x1ebf_9cff],
         0x8000_001b => [0x0000_0bff, 0, 0, 0],
-        0x8000_001e => [apic_id, local_core, 0, 0],
+        // Caches of a retail 5950X (InstLatx64 CPUID dump). EAX[25:14] counts the
+        // threads sharing the cache, minus one: a core's, or the whole CCD's.
+        0x8000_001d if cpu.is_vermeer() => {
+            let core = (threads - 1) << 14;
+            let ccd = (per_socket / u32::from(topology.dies_per_socket.max(1)) - 1) << 14;
+            match subleaf {
+                0 => [core | 0x121, 0x01c0_003f, 0x3f, 0],
+                1 => [core | 0x122, 0x01c0_003f, 0x3f, 0],
+                2 => [core | 0x143, 0x01c0_003f, 0x3ff, 2],
+                3 => [ccd | 0x163, 0x03c0_003f, 0x7fff, 1],
+                _ => [0; 4],
+            }
+        }
+        0x8000_001e => [
+            apic_id,
+            ((threads - 1) << 8) | ((topology.local_apic_id() / threads) & 0xff),
+            0,
+            0,
+        ],
         0x8000_001f => [0, 0, 0, 0],
         _ => [0; 4],
     }
@@ -368,7 +438,11 @@ fn am4_msrs(cpu: Am4Cpu) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
         MsrSpec::rw(0xc001_0062, 0),                     // PSTATE_CTL
         MsrSpec::ro(0xc001_0063, 0),                     // PSTATE_STAT
-        MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_087d), // PSTATE_0 (3600 MHz)
+        // PSTATE_0: CpuFid in steps of 25 MHz, CpuDfsId 8 (divide by 1)
+        MsrSpec::rw(
+            0xc001_0064,
+            0x8000_0138_0000_0800 | u64::from(cpu.base_mhz() / 25),
+        ),
         MsrSpec::rw(0xc001_0065, 0x8000_0138_0000_0864), // PSTATE_1
         MsrSpec::rw(0xc001_0066, 0x8000_0138_0000_0850), // PSTATE_2
         MsrSpec::rw(0xc001_0073, 0),                     // CSTATE_BASE_ADDR
@@ -445,20 +519,9 @@ fn am4_msrs(cpu: Am4Cpu) -> Vec<MsrSpec> {
     msrs
 }
 
-/// Builds a [`CpuModel`] for the given AM4 CPU variant and core count.
-pub fn am4_cpu(cpu: Am4Cpu, cores: CoreCount) -> CpuModel {
-    let n = cores.get();
-    let topology: Vec<CpuTopology> = (0..n)
-        .map(|i| CpuTopology {
-            apic_id: i as u32,
-            socket: 0,
-            die: 0,
-            cores: n,
-            dies_per_socket: 1,
-            sockets: 1,
-            apic_socket_shift: (n.next_power_of_two().trailing_zeros() as u8).max(4),
-        })
-        .collect();
+/// Builds the [`CpuModel`] of an AM4 processor.
+pub fn am4_cpu(topology: Am4Topology) -> CpuModel {
+    let cpu = topology.cpu();
     let cpuid: fn(u32, u32, CpuTopology) -> [u32; 4] = match cpu {
         Am4Cpu::Summit => |l, s, t| cpuid_am4(Am4Cpu::Summit, l, s, t),
         Am4Cpu::Pinnacle => |l, s, t| cpuid_am4(Am4Cpu::Pinnacle, l, s, t),
@@ -467,6 +530,7 @@ pub fn am4_cpu(cpu: Am4Cpu, cores: CoreCount) -> CpuModel {
         Am4Cpu::Matisse => |l, s, t| cpuid_am4(Am4Cpu::Matisse, l, s, t),
         Am4Cpu::Renoir => |l, s, t| cpuid_am4(Am4Cpu::Renoir, l, s, t),
         Am4Cpu::Vermeer => |l, s, t| cpuid_am4(Am4Cpu::Vermeer, l, s, t),
+        Am4Cpu::Vermeer5950X => |l, s, t| cpuid_am4(Am4Cpu::Vermeer5950X, l, s, t),
         Am4Cpu::Cezanne => |l, s, t| cpuid_am4(Am4Cpu::Cezanne, l, s, t),
     };
     CpuModel {
@@ -474,9 +538,9 @@ pub fn am4_cpu(cpu: Am4Cpu, cores: CoreCount) -> CpuModel {
         signature: cpu.signature(),
         cpuid,
         msrs: am4_msrs(cpu),
-        cores: n,
-        topology,
-        tsc_mhz: 3600,
+        cores: topology.logical_processors(),
+        topology: topology.cpu_topologies(),
+        tsc_mhz: u64::from(cpu.base_mhz()),
         smm_format: femu_pc::SmmFormat::Amd64,
     }
 }
@@ -493,7 +557,7 @@ enum DxioState {
 /// NBIO BARs, IOAPIC IRQ routing, and thread-enable AP release.
 pub struct Am4Smn {
     cpu: Am4Cpu,
-    cores: usize,
+    topology: Am4Topology,
     regs: BTreeMap<u32, u32>,
     smu_resp: u32,
     smu_args: [u32; 6],
@@ -509,48 +573,60 @@ pub struct Am4Smn {
     psp_bar_hi: u32,
     ioapic_bar_lo: u32,
     pending_nbio_ioapic_id: Option<u32>,
-    thread_enable: u32,
+    /// Threads released from reset, per CCD.
+    thread_enable: [u32; MAX_CCDS],
     pending_aps: Vec<usize>,
     pending_events: Vec<String>,
     assumptions: crate::Assumptions,
 }
 
 impl Am4Smn {
-    fn new(cpu: Am4Cpu, cores: usize) -> Self {
-        let cores = cores.clamp(1, cpu.max_cores());
+    fn new(topology: Am4Topology) -> Self {
+        let cpu = topology.cpu();
         let mut regs = BTreeMap::new();
         // SMU::FUSED_CPUID (0x0005_a86c)
         regs.insert(0x0005_a86c, cpu.signature());
-        // Core-disable fuse (ZP 0x0005_d25c, RV/PCO 0x0005_d254, SSP/VMR 0x3008_1a38/1d98):
-        // bits = disabled core mask so enabled_cores + popcount(fuse_dis) == max_cores,
-        // SMT fuse bit = 0 (1 thread/core).
-        let disabled_8 = 0xffu32 & !((1u32 << cores.clamp(1, 8)) - 1);
-        let disabled_4 = 0x0fu32 & !((1u32 << cores.clamp(1, 4)) - 1);
-        regs.insert(0x0005_d25c, disabled_8);
-        regs.insert(0x0005_d254, disabled_4);
-        // SSP/VMR CCD present (0x5d218 / 0x5d228) & per-CCD core-disable fuses.
-        regs.insert(0x0005_d218, 0x0040_0001);
+        // Core fuses: bits 7:0 = cores fused off, bit 8 = SMT capable (ZP 0x0005_d25c,
+        // RV/PCO 0x0005_d254). AGESA resets to turn SMT on when the APOB core map has
+        // two threads per core and this bit is clear.
+        let smt = u32::from(topology.threads_per_core() > 1);
+        let disabled = 0xff & !topology.core_mask();
+        regs.insert(0x0005_d25c, disabled | (smt << 8));
+        regs.insert(0x0005_d254, (disabled & 0xf) | (smt << 8));
+        // SSP/VMR CCD present (bits 29:22 of 0x5d218 / 0x5d228).
+        let ccds_present = ((1 << topology.ccds()) - 1) << 22;
+        regs.insert(0x0005_d218, ccds_present | 1);
         regs.insert(0x0005_d21c, 0);
-        regs.insert(0x0005_d228, 1 << 22);
+        regs.insert(0x0005_d228, ccds_present);
         regs.insert(0x0005_d22c, 0);
-        regs.insert(0x3008_1a38, disabled_8);
-        regs.insert(0x3208_1a38, disabled_8);
-        regs.insert(0x3008_1d98, disabled_8);
-        regs.insert(0x3208_1d98, disabled_8);
-        // Renoir (0x5d3e8) and Cezanne (0x5d448) core-disable fuses: bit 10 = SMT(0), bits[18:11] = CoreDis.
-        regs.insert(0x0005_d3e8, disabled_8 << 11);
-        regs.insert(0x0005_d448, disabled_8 << 11);
-        // Zen 3 (Vermeer/Cezanne) CCX topology register (SMN 0x2000_2fec):
-        // bits[19:16] = cores_per_ccx - 1, bits[24:21] = ccx_per_ccd - 1 (0), bits[26:25] = ccds - 1 (0).
-        regs.insert(0x2000_2fec, ((cores.clamp(1, 8) - 1) as u32) << 16);
+        // Renoir (0x5d3e8) and Cezanne (0x5d448) core fuses: bit 10 = SMT capable, bits[18:11] = CoreDis.
+        regs.insert(0x0005_d3e8, (disabled << 11) | (smt << 10));
+        regs.insert(0x0005_d448, (disabled << 11) | (smt << 10));
+        // AGESA derives the APIC ID field widths from these highest indices.
+        regs.insert(
+            INITPKG7,
+            (InitPkg7::CORES.val(topology.cores_per_ccd() as u32 - 1)
+                + InitPkg7::CCDS.val(topology.ccds() as u32 - 1))
+            .value,
+        );
+        // SMU_THREAD_CONFIG: bits 3:0 = cores per CCX - 1, 7:4 = CCXs - 1, 8 = NOT_SMT
+        // (`SmuV9GetCoreTopologyOnDie`).
+        let [ccx0, ccx1] = topology.cores_per_ccx();
+        let thread_cfg = (ccx0 as u32 - 1) | (u32::from(ccx1 > 0) << 4) | ((smt ^ 1) << 8);
+        regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg);
+        for ccd in 0..MAX_CCDS {
+            let block = ccd as u32 * CCD_SMN_STRIDE;
+            let present = ccd < topology.ccds();
+            // Per-CCD core fuses (Matisse 1a38, Vermeer 1d98).
+            let fuse = if present { disabled | (smt << 8) } else { 0xff };
+            regs.insert(0x3008_1a38 + block, fuse);
+            regs.insert(0x3008_1d98 + block, fuse);
+            if present {
+                regs.insert(SMU_THREAD_CONFIG_SSP + block, thread_cfg);
+            }
+        }
         // NBIO IOMMU capability header (D0F2x40 SMN alias)
         regs.insert(0x13f0_0040, 0x080b_000f);
-        // SMU_THREAD_CONFIG: bits[7:0]=cores-1, bit[8]=NOT_SMT(1)
-        let thread_cfg = (((cores.saturating_sub(1)) as u32) & 0xff) | (1 << 8);
-        regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg);
-        regs.insert(SMU_THREAD_CONFIG_SSP, thread_cfg);
-        regs.insert(SMU_THREAD_ENABLE_LEGACY, 1);
-        regs.insert(SMU_THREAD_ENABLE_SSP, 1);
         regs.insert(NBIO_IOAPIC_ID_REG, 24);
         // Hardware reset defaults for IOHC_DEV_REMAP (0x13b1_00b8 + idx*4) and
         // NBIO_BR_INT_ROUTING (0x1430_0040 + idx*4) matching AMD NBIO PPR bridge indices
@@ -579,7 +655,7 @@ impl Am4Smn {
         }
         Self {
             cpu,
-            cores,
+            topology,
             regs,
             smu_resp: SMU_RESP_OK,
             smu_args: [0; 6],
@@ -595,7 +671,8 @@ impl Am4Smn {
             psp_bar_hi: 0,
             ioapic_bar_lo: 0xfec0_1001,
             pending_nbio_ioapic_id: Some(24),
-            thread_enable: 1,
+            // The PSP released the boot thread.
+            thread_enable: [1, 0],
             pending_aps: Vec::new(),
             pending_events: Vec::new(),
             assumptions: crate::Assumptions::default(),
@@ -619,8 +696,31 @@ impl Am4Smn {
         }
     }
 
+    /// The CCD whose thread-enable register `addr` is. The single-die families
+    /// use the legacy address.
+    fn thread_enable_ccd(addr: u32) -> Option<usize> {
+        if addr == SMU_THREAD_ENABLE_LEGACY {
+            return Some(0);
+        }
+        (0..MAX_CCDS).find(|&ccd| addr == SMU_THREAD_ENABLE_SSP + ccd as u32 * CCD_SMN_STRIDE)
+    }
+
+    /// Whether a write asks for fewer cores (down-core mask) or threads (bit 9 of
+    /// the thread configuration).
+    fn is_downcore_request(addr: u32, val: u32) -> bool {
+        const DISABLE_SMT: u32 = 1 << 9;
+        let is = |legacy, per_ccd| {
+            addr == legacy || (0..MAX_CCDS as u32).any(|ccd| addr == per_ccd + ccd * CCD_SMN_STRIDE)
+        };
+        is(SMU_DOWNCORE_LEGACY, SMU_DOWNCORE_SSP) && val != 0
+            || is(SMU_THREAD_CONFIG_LEGACY, SMU_THREAD_CONFIG_SSP) && val & DISABLE_SMT != 0
+    }
+
     fn read(&self, addr: u32) -> u32 {
         let addr = addr & !3;
+        if let Some(ccd) = Self::thread_enable_ccd(addr) {
+            return self.thread_enable[ccd];
+        }
         let (msg_reg, resp_reg, arg_base) = self.smu_addrs();
         if addr == resp_reg {
             return self.smu_resp;
@@ -639,13 +739,24 @@ impl Am4Smn {
             NBIO_IOHC0_PSP_BAR_LO | NBIO_IOHC3_PSP_BAR_LO => self.psp_bar_lo,
             NBIO_IOHC0_PSP_BAR_HI | NBIO_IOHC3_PSP_BAR_HI => self.psp_bar_hi,
             NBIO_IOHC0_IOAPIC_BAR_LO | NBIO_IOHC3_IOAPIC_BAR_LO => self.ioapic_bar_lo,
-            SMU_THREAD_ENABLE_LEGACY | SMU_THREAD_ENABLE_SSP => self.thread_enable,
             _ => self.regs.get(&addr).copied().unwrap_or(0),
         }
     }
 
     fn write(&mut self, addr: u32, val: u32, ram: Option<&mut Ram>) {
         let addr = addr & !3;
+        if let Some(ccd) = Self::thread_enable_ccd(addr) {
+            let newly_set = val & !std::mem::replace(&mut self.thread_enable[ccd], val);
+            for (cpu, thread) in self.topology.threads().enumerate().skip(1) {
+                if thread.ccd == ccd
+                    && newly_set & thread.launch_bit(self.topology) != 0
+                    && !self.pending_aps.contains(&cpu)
+                {
+                    self.pending_aps.push(cpu);
+                }
+            }
+            return;
+        }
         let (msg_reg, resp_reg, arg_base) = self.smu_addrs();
         if addr == resp_reg {
             self.smu_resp = val;
@@ -681,14 +792,10 @@ impl Am4Smn {
                 self.regs.insert(addr, val);
                 self.pending_nbio_ioapic_id = Some(val);
             }
-            SMU_THREAD_ENABLE_LEGACY | SMU_THREAD_ENABLE_SSP => {
-                let newly_set = val & !self.thread_enable;
-                self.thread_enable = val;
-                for core in 1..self.cores {
-                    if newly_set & (1 << core) != 0 && !self.pending_aps.contains(&core) {
-                        self.pending_aps.push(core);
-                    }
-                }
+            // Requests to turn cores or SMT off. The topology is fixed for the run.
+            a if Self::is_downcore_request(a, val) => {
+                self.assumptions.record("AM4_DOWNCORE", a);
+                self.regs.insert(a, val);
             }
             // SGPIO initiator bit 8 clears automatically once transmitted.
             0x0310_1020 | 0x0320_1020 | 0x0330_1020 | 0x0340_1020 => {
@@ -801,9 +908,10 @@ impl Am4Smn {
             | (Am4SmuGen::V11, 0x08) => {
                 self.handle_dxio();
             }
-            // GetSustainedPowerAndThmLimit (65W, 95C)
+            // GetSustainedPowerAndThmLimit
             (Am4SmuGen::V9, 0x36) | (Am4SmuGen::V11, 0x23) | (Am4SmuGen::V12, 0x5b) => {
-                self.smu_args[0] = (65u32 << 16) | 95;
+                let (watts, celsius) = self.cpu.power_limits();
+                self.smu_args[0] = (watts << 16) | celsius;
             }
             // ReadBistInfo (0 = pass)
             (Am4SmuGen::V11, 0x0f) | (Am4SmuGen::V12, 0x45) => {
@@ -811,7 +919,7 @@ impl Am4Smn {
             }
             // SmuV11 CPPC nominal / lowest frequency queries (MHz)
             (Am4SmuGen::V11, 0x3f) => {
-                self.smu_args[0] = 3600;
+                self.smu_args[0] = self.cpu.base_mhz();
             }
             (Am4SmuGen::V11, 0x40) => {
                 self.smu_args[0] = 2200;
@@ -901,7 +1009,8 @@ struct Am4Df {
 }
 
 impl Am4Df {
-    fn new(cpu: Am4Cpu) -> Self {
+    fn new(topology: Am4Topology) -> Self {
+        let cpu = topology.cpu();
         let (_, _, _, _, _, df_f0) = cpu.pci_ids();
         let mut funcs = std::array::from_fn(|f| {
             let hdr = if f == 0 { 0x80 } else { 0x00 };
@@ -952,8 +1061,14 @@ impl Am4Df {
                 funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF3: SystemFabricIdMask0 at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
-                // DF3: CcdEnable0 at F1x300 (CCD 0 enabled, required by Zen3 Vermeer/Cezanne DXE)
-                funcs[1].write(0x300, Width::B4, 0x0000_0001);
+                // DF3: PhysicalCoreEnable0 at F1x300, eight cores per CCD. Zen 3 DXE turns
+                // the first set bit into the core whose SMN 0x2000_2fec it reads.
+                let cores_enabled = (0..topology.ccds())
+                    .fold(0, |bits, ccd| bits | (topology.core_mask() << (8 * ccd)));
+                funcs[1].write(0x300, Width::B4, u64::from(cores_enabled));
+                // DF3: F1x330 bits 15:8 are the CCDs `SmuV11` walks to down-core or
+                // disable SMT.
+                funcs[1].write(0x330, Width::B4, ((1 << topology.ccds()) - 1) << 8);
                 // DF3: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
                 funcs[0].write(0x104, Width::B4, 0x8000_0001);
                 // DF3: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7)
@@ -1050,8 +1165,7 @@ impl Device for Am4DfView {
 /// PC/AT Port `0x61` (NMI Status and Control) with 15.085 us refresh toggle on bit 4.
 /// Configuration for [`Am4`].
 pub struct Am4Config {
-    pub cpu: Am4Cpu,
-    pub cores: CoreCount,
+    pub topology: Am4Topology,
     pub spi: AmdSpi100Config,
     /// PCIe root port BDF hosting the discrete chipset (`sb_link`).
     pub sblink_bridge: Bdf,
@@ -1060,10 +1174,10 @@ pub struct Am4Config {
 }
 
 impl Am4Config {
-    pub fn new(cpu: Am4Cpu, cores: CoreCount) -> Self {
+    pub fn new(topology: Am4Topology) -> Self {
+        let cpu = topology.cpu();
         Self {
-            cpu,
-            cores,
+            topology,
             spi: AmdSpi100Config::zeppelin(),
             sblink_bridge: cpu.sblink_bridge(),
             nvme_bridge: cpu.nvme_bridge(),
@@ -1145,6 +1259,8 @@ pub struct Am4 {
     nvme_bridge: Bdf,
     pub promontory: Option<Promontory>,
     pub nvme: Option<Nvme>,
+    /// Display card in the x16 slot.
+    vga: Option<AstVga>,
     psp_mmio_proxy: PspBarMmio<Am4Smn>,
     /// Board-specific I/O port devices (e.g. Super I/O, hardware monitor, EC).
     pub io: AddressMap,
@@ -1154,6 +1270,12 @@ pub struct Am4 {
 
 use crate::write_ram;
 
+fn configure_root_port(port: &mut PcieFunction, link_up: bool) {
+    port.header.configure_type1_bridge();
+    let link_sts = if link_up { 0x2043 } else { 0x0043 };
+    port.configure_pcie_root_port(0x58, 0x0010_0044, link_sts, 0x0040);
+}
+
 impl Am4 {
     pub fn new(
         flash_bytes: Vec<u8>,
@@ -1162,8 +1284,8 @@ impl Am4 {
         console: Box<dyn Write>,
         config: Am4Config,
     ) -> Self {
-        let cpu = config.cpu;
-        let cores = config.cores.get();
+        let topology = config.topology;
+        let cpu = topology.cpu();
         let mut ram = Ram::new(DEFAULT_TOM as usize);
 
         // 1. Copy BIOS reset image (entry 0x62) into DRAM at reset_dst.
@@ -1177,7 +1299,7 @@ impl Am4 {
                 size: 0x1_0000_0000 - DEFAULT_TOM,
                 kind: HoleType::Mmio,
             }];
-            let apob_bytes = apob::build_am4_apob(cpu, DEFAULT_TOM, &holes, cores);
+            let apob_bytes = apob::build_am4_apob(topology, DEFAULT_TOM, &holes);
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
@@ -1190,12 +1312,13 @@ impl Am4 {
         let flash_mmap = FlashMmapView(flash.clone());
         let spi = AmdSpi100Controller::new(config.spi, flash.clone(), clock.clone());
 
-        let smn = Rc::new(RefCell::new(Am4Smn::new(cpu, cores)));
+        let smn = Rc::new(RefCell::new(Am4Smn::new(topology)));
         let (rc_did, iommu_did, dummy_did, gpp_did, int_did, _) = cpu.pci_ids();
         let host_bridge = HostBridge::new(rc_did, smn.clone(), 0);
-        let iommu_pci = IommuPci::new(iommu_did, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN);
+        let iommu_pci =
+            IommuPci::new(iommu_did, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN).with_msi();
 
-        let df = Rc::new(RefCell::new(Am4Df::new(cpu)));
+        let df = Rc::new(RefCell::new(Am4Df::new(topology)));
         let df_views = std::array::from_fn(|f| Am4DfView {
             df: df.clone(),
             func: f as u8,
@@ -1205,9 +1328,7 @@ impl Am4 {
         let mut add_fn = |bdf: Bdf, id: Identity, populated_rp: bool| {
             let mut func = PcieFunction::new(id);
             if id.header_type & 0x7f == 1 {
-                func.header.configure_type1_bridge();
-                let link_sts = if populated_rp { 0x2043 } else { 0x0043 };
-                func.configure_pcie_root_port(0x58, 0x0010_0044, link_sts, 0x0040);
+                configure_root_port(&mut func, populated_rp);
             } else {
                 for i in 0..6 {
                     func.header.set_unused_bar(i);
@@ -1413,6 +1534,7 @@ impl Am4 {
             nvme_bridge,
             promontory: None,
             nvme: None,
+            vga: None,
             psp_mmio_proxy,
             io: AddressMap::new(),
             mmio: AddressMap::new(),
@@ -1425,6 +1547,20 @@ impl Am4 {
 
     pub fn attach_nvme(&mut self, data: Vec<u8>) {
         self.nvme = Some(Nvme::new_with_intx(data));
+    }
+
+    /// Plugs a display card into the x16 slot and trains its root port.
+    pub fn attach_vga(&mut self, card: AstVga) {
+        let mut port = PcieFunction::new(Identity {
+            vendor: AMD_VENDOR,
+            device: self.cpu.pci_ids().3,
+            revision: 0,
+            class: 0x06_04_00,
+            header_type: 0x01,
+        });
+        configure_root_port(&mut port, true);
+        self.pci_functions.insert(self.cpu.graphics_bridge(), port);
+        self.vga = Some(card);
     }
 
     pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
@@ -1570,6 +1706,15 @@ impl Am4 {
         {
             return Some(Hit::new(nvme.config_mut(), reg, "nvme"));
         }
+        if self.vga.is_some()
+            && self.bridge_secondary_bus(self.cpu.graphics_bridge()) == Some(bdf.bus)
+        {
+            return self
+                .vga
+                .as_mut()
+                .filter(|_| bdf.device == 0 && bdf.function == 0)
+                .map(|vga| Hit::new(vga.config_mut(), reg, "vga"));
+        }
         if let Some(sec) = self.bridge_secondary_bus(Bdf::new(0, 8, 1))
             && bdf.bus == sec
             && bdf.device == 0
@@ -1653,6 +1798,18 @@ impl Chipset for Am4 {
                 .nvme
                 .as_mut()
                 .map(|nvme| Hit::new(nvme, addr - bar0, "nvme"));
+        }
+
+        if let Some((bar, base, _)) = self.vga.as_ref().and_then(|vga| {
+            vga.mmio_windows()
+                .into_iter()
+                .find(|&(_, base, len)| (base..base + len).contains(&addr))
+        }) {
+            return self
+                .vga
+                .as_mut()
+                .and_then(|vga| vga.bar_device_for(bar))
+                .map(|dev| Hit::new(dev, addr - base, "vga-mmio"));
         }
 
         // 4. PSP BAR MMIO (if programmed and enabled)
@@ -1896,13 +2053,24 @@ impl Chipset for Am4 {
         self.iommu.process_commands(&mut self.ram);
 
         let mut nbio_pins_active = 0u32;
-        let smn = &self.smn;
         let sblink_devfn = (self.sblink_bridge.device << 3) | self.sblink_bridge.function;
         let nvme_devfn = (self.nvme_bridge.device << 3) | self.nvme_bridge.function;
 
+        let chipset_bus = self.bridge_secondary_bus(self.sblink_bridge);
+        let bus_a = self.bridge_secondary_bus(Bdf::new(0, 8, 1));
+        let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
+        // The requester ID of a function on a bus firmware may not have numbered yet.
+        let xlat = |iommu, bus: Option<u8>, function: u16| IommuTranslator {
+            iommu,
+            dev_id: u16::from(bus.unwrap_or(0)) << 8 | function,
+        };
+        let smn = &self.smn;
+
         // Promontory xHCI + SATA behind sblink_bridge (when attached by the board).
         if let Some(ref mut pt) = self.promontory {
-            let (pt_xhci_pin, pt_xhci_irq) = pt.xhci.tick(&mut self.ram);
+            let (pt_xhci_pin, pt_xhci_irq) = pt
+                .xhci
+                .tick(&mut self.ram, &xlat(&self.iommu, chipset_bus, 0));
             if pt_xhci_irq
                 && let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin))
                 && pin < 32
@@ -1945,7 +2113,8 @@ impl Chipset for Am4 {
         if self.xhci_bar0().is_some() {
             self.xhci
                 .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
-            self.xhci.process(&mut self.ram);
+            self.xhci
+                .process_dma(&mut self.ram, &xlat(&self.iommu, bus_a, 3));
         }
         let xhci_int_pending = self.xhci.interrupt_pending();
         update_pci_intx(
@@ -1957,14 +2126,9 @@ impl Chipset for Am4 {
         );
 
         // NVMe behind nvme_bridge (DMA via IOMMU + INTx delivery).
-        let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
         if let Some(nvme) = &mut self.nvme {
             if nvme.has_pending() {
-                let xlat = IommuTranslator {
-                    iommu: &self.iommu,
-                    dev_id: u16::from(nvme_bus.unwrap_or(0)) << 8,
-                };
-                nvme.process_dma(&mut self.ram, &xlat);
+                nvme.process_dma(&mut self.ram, &xlat(&self.iommu, nvme_bus, 0));
             }
             let nvme_int_pending = nvme.interrupt_pending();
             update_pci_intx(
@@ -2100,35 +2264,28 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    /// The APOB CCX map and the SMN core-disable fuse must name the same physical
-    /// cores; AGESA hangs in AP bring-up when they disagree (Matisse 4 cores as 2+2).
+    /// The APOB core map names a thread by CCD, CCX and slot. AGESA launches every
+    /// thread it finds there; each launch has to release that same thread, and
+    /// all of them together have to cover the package.
     #[test]
-    fn am4_apob_core_map_matches_core_disable_fuse() {
-        const ALL: [Am4Cpu; 8] = [
-            Am4Cpu::Summit,
-            Am4Cpu::Pinnacle,
-            Am4Cpu::Raven,
-            Am4Cpu::Picasso,
-            Am4Cpu::Matisse,
-            Am4Cpu::Renoir,
-            Am4Cpu::Vermeer,
-            Am4Cpu::Cezanne,
-        ];
-        for cpu in ALL {
-            // (fuse SMN address, shift of the 8-bit CoreDis field, physical cores per CCX)
-            let (fuse_addr, fuse_shift, cores_per_ccx) = match cpu {
-                Am4Cpu::Summit | Am4Cpu::Pinnacle => (0x0005_d25c, 0, 4),
-                Am4Cpu::Raven | Am4Cpu::Picasso => (0x0005_d254, 0, 4),
-                Am4Cpu::Matisse => (0x3008_1a38, 0, 4),
-                Am4Cpu::Vermeer => (0x3008_1a38, 0, 8),
-                Am4Cpu::Renoir => (0x0005_d3e8, 11, 4),
-                Am4Cpu::Cezanne => (0x0005_d448, 11, 8),
-            };
-            for cores in 1..=cpu.max_cores() {
-                let disabled = (Am4Smn::new(cpu, cores).read(fuse_addr) >> fuse_shift) & 0xff;
-                let fused_on = !disabled & ((1u32 << cpu.max_cores()) - 1);
-
-                let apob = apob::build_am4_apob(cpu, DEFAULT_TOM, &[], cores);
+    fn launching_the_apob_core_map_releases_every_ap() {
+        use Am4Cpu::*;
+        for cpu in [
+            Summit,
+            Pinnacle,
+            Raven,
+            Picasso,
+            Matisse,
+            Renoir,
+            Vermeer,
+            Vermeer5950X,
+            Cezanne,
+        ] {
+            for (cores, smt) in (1..=cpu.max_cores()).flat_map(|n| [(n, false), (n, true)]) {
+                let Some(topology) = Am4Topology::new(cpu, cores, smt) else {
+                    continue;
+                };
+                let apob = apob::build_am4_apob(topology, DEFAULT_TOM, &[]);
                 let mut off = 0x10;
                 let map = loop {
                     let field = |at: usize| {
@@ -2140,30 +2297,50 @@ mod tests {
                     }
                     off += size;
                 };
-                // ZP/RV: 2 × {ccx, 4 × {core, t0, t1}}; SSP/RN: CCD 0 = {ccd, 2 × {ccx, 8 × {..}}}.
-                let (ccxs, slots) = match cpu {
-                    Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
-                        (&map[..2 * 13], 4)
+                // ZP/RV: 2 x {ccx, 4 x {core, t0, t1}}; SSP/RN: 8 x {ccd, 2 x {ccx, 8 x {..}}}.
+                let single_die = matches!(cpu, Summit | Pinnacle | Raven | Picasso);
+                let (slots, header) = if single_die { (4, 0) } else { (8, 1) };
+                let ccx_len = 1 + slots * 3;
+                let mut smn = Am4Smn::new(topology);
+                let mut launched = Vec::new();
+                for ccd in map.chunks_exact(header + 2 * ccx_len) {
+                    if header == 1 && ccd[0] == 0xff {
+                        continue;
                     }
-                    _ => (&map[1..1 + 2 * 25], 8),
-                };
-                let mut apob_on = 0u32;
-                for ccx in ccxs.chunks(1 + slots * 3) {
-                    for core in ccx[1..].chunks(3).filter(|c| c[0] != 0xff && c[1] == 1) {
-                        apob_on |= 1 << (u32::from(ccx[0]) * cores_per_ccx + u32::from(core[0]));
+                    let register = if single_die || matches!(cpu, Renoir | Cezanne) {
+                        SMU_THREAD_ENABLE_LEGACY
+                    } else {
+                        SMU_THREAD_ENABLE_SSP + u32::from(ccd[0]) * CCD_SMN_STRIDE
+                    };
+                    for ccx in ccd[header..].chunks_exact(ccx_len).filter(|c| c[0] != 0xff) {
+                        for core in ccx[1..].as_chunks::<3>().0.iter().filter(|c| c[0] != 0xff) {
+                            for thread in (0..2u8).filter(|&t| core[1 + usize::from(t)] == 1) {
+                                let threads = topology.threads_per_core() as u8;
+                                let bit = 1u32 << (ccx[0] * 8 + core[0] * threads + thread);
+                                let enabled = smn.read(register);
+                                smn.write(register, enabled | bit, None);
+                                launched.append(&mut smn.pending_aps);
+                            }
+                        }
                     }
                 }
-                assert_eq!(apob_on, fused_on, "{cpu:?} with {cores} cores");
+                let aps: Vec<usize> = (1..topology.logical_processors()).collect();
+                assert_eq!(launched, aps, "{topology:?}");
             }
         }
     }
 
     #[test]
     fn iommu_pci_aliases_smn() {
-        let smn = Rc::new(RefCell::new(Am4Smn::new(Am4Cpu::Vermeer, 4)));
-        let mut iommu = IommuPci::new(0x1481, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN);
+        let smn = Rc::new(RefCell::new(Am4Smn::new(
+            Am4Topology::new(Am4Cpu::Vermeer, 4, false).unwrap(),
+        )));
+        let mut iommu =
+            IommuPci::new(0x1481, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN).with_msi();
         assert_eq!(iommu.read(0x06, Width::B2) & 0x10, 0x10);
         assert_eq!(iommu.read(0x34, Width::B1), 0x40);
+        assert_eq!(iommu.read(0x41, Width::B1), 0x64);
+        assert_eq!(iommu.read(0x64, Width::B2), 0x05, "MSI ends the list");
         // Writing IOMMU BAR via SMN is visible via PCI config 0x44 and mmio_base().
         smn.borrow_mut()
             .write(IOMMU_CAP_SMN_BASE + 0x44, 0xfeb0_0001, None);

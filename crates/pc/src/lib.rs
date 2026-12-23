@@ -204,6 +204,8 @@ pub struct CpuTopology {
     pub apic_id: u32,
     /// Total number of logical processors in the machine.
     pub cores: usize,
+    /// SMT threads per core (`1..`).
+    pub threads_per_core: u8,
     /// Socket (package) index of this logical processor (`0..sockets`).
     pub socket: u8,
     /// Die/node index within the socket (`0..dies_per_socket`).
@@ -222,6 +224,7 @@ impl CpuTopology {
         Self {
             apic_id,
             cores,
+            threads_per_core: 1,
             socket: 0,
             die: 0,
             sockets: 1,

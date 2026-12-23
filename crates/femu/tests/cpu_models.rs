@@ -2,6 +2,7 @@
 //! interpreter implements, with their prerequisites and a leaf 0xd that
 //! matches them (`femu_x86::isa::mismatches`).
 
+use femu_amd::am4_topology::Am4Topology;
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::Am4Cpu;
 use femu_amd::smn::AmdSoc;
@@ -58,9 +59,13 @@ fn models() -> Vec<(String, CpuModel)> {
         Am4Cpu::Matisse,
         Am4Cpu::Renoir,
         Am4Cpu::Vermeer,
+        Am4Cpu::Vermeer5950X,
         Am4Cpu::Cezanne,
     ] {
-        models.push((format!("am4 {cpu:?}"), am4::am4_cpu(cpu, four)));
+        for smt in [false, true] {
+            let topology = Am4Topology::new(cpu, 4, smt).unwrap();
+            models.push((format!("am4 {topology:?}"), am4::am4_cpu(topology)));
+        }
     }
     models
 }

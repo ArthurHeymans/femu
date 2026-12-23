@@ -3,11 +3,13 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use femu_amd::am4_topology::Am4Topology;
 use femu_amd::psp_boot::{Am4Cpu, PspBootSlot};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use femu_net::{HostForward, LinkMode, MacFamily, MeMode, UlpBoot};
 
+use crate::b450::B450Board;
 use crate::{report, runner};
 
 pub const USAGE: &str = "\
@@ -18,10 +20,12 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne>
+  --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
-  --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0) and
-                           leopard (1..=6); default 1
+  --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
+                           even count up to 16 on *-5950x) and leopard (1..=6); default 1
+  --smt                    two threads per core (b450-*, ms7b90-*)
+  --vga                    ASPEED VGA card in the x16 slot (b450-*, ms7b90-*)
   --sockets <1|2>          socket count on AMD server boards (default 1; 2 on turin2d24tm3)
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
@@ -145,13 +149,15 @@ pub enum Board {
     S4056Genoa,
     S4056Turin,
     Turin2d24tm3,
-    B450(Am4Cpu),
+    B450(B450Board, Am4Cpu),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct BoardCaps {
     pub name: &'static str,
     pub max_cores: usize,
+    pub smt: bool,
+    pub vga_slot: bool,
     pub direct_kernel: bool,
     pub ps2_keys: bool,
     pub routes: bool,
@@ -178,6 +184,8 @@ impl BoardCaps {
     const NONE: Self = Self {
         name: "",
         max_cores: 1,
+        smt: false,
+        vga_slot: false,
         direct_kernel: false,
         ps2_keys: false,
         routes: false,
@@ -201,7 +209,7 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 34] = [
         Self::X60,
         Self::X61,
         Self::X220,
@@ -218,14 +226,24 @@ impl Board {
         Self::S4056Genoa,
         Self::S4056Turin,
         Self::Turin2d24tm3,
-        Self::B450(Am4Cpu::Summit),
-        Self::B450(Am4Cpu::Pinnacle),
-        Self::B450(Am4Cpu::Raven),
-        Self::B450(Am4Cpu::Picasso),
-        Self::B450(Am4Cpu::Matisse),
-        Self::B450(Am4Cpu::Renoir),
-        Self::B450(Am4Cpu::Vermeer),
-        Self::B450(Am4Cpu::Cezanne),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Summit),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Pinnacle),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Raven),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Picasso),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Matisse),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Renoir),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Vermeer),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Cezanne),
+        Self::B450(B450Board::AsrockPro4, Am4Cpu::Vermeer5950X),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Summit),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Pinnacle),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Raven),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Picasso),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Matisse),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Renoir),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Vermeer),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Cezanne),
+        Self::B450(B450Board::MsiMs7b90, Am4Cpu::Vermeer5950X),
     ];
 
     fn parse(name: &str) -> Result<Self, String> {
@@ -387,18 +405,30 @@ impl Board {
                 name: "turin2d24tm3",
                 ..Self::S4056Genoa.caps()
             },
-            Self::B450(cpu) => BoardCaps {
-                name: match cpu {
-                    Am4Cpu::Summit => "b450-summit",
-                    Am4Cpu::Pinnacle => "b450-pinnacle",
-                    Am4Cpu::Raven => "b450-raven",
-                    Am4Cpu::Picasso => "b450-picasso",
-                    Am4Cpu::Matisse => "b450-matisse",
-                    Am4Cpu::Renoir => "b450-renoir",
-                    Am4Cpu::Vermeer => "b450-vermeer",
-                    Am4Cpu::Cezanne => "b450-cezanne",
+            Self::B450(board, cpu) => BoardCaps {
+                name: match (board, cpu) {
+                    (B450Board::AsrockPro4, Am4Cpu::Summit) => "b450-summit",
+                    (B450Board::AsrockPro4, Am4Cpu::Pinnacle) => "b450-pinnacle",
+                    (B450Board::AsrockPro4, Am4Cpu::Raven) => "b450-raven",
+                    (B450Board::AsrockPro4, Am4Cpu::Picasso) => "b450-picasso",
+                    (B450Board::AsrockPro4, Am4Cpu::Matisse) => "b450-matisse",
+                    (B450Board::AsrockPro4, Am4Cpu::Renoir) => "b450-renoir",
+                    (B450Board::AsrockPro4, Am4Cpu::Vermeer) => "b450-vermeer",
+                    (B450Board::AsrockPro4, Am4Cpu::Cezanne) => "b450-cezanne",
+                    (B450Board::AsrockPro4, Am4Cpu::Vermeer5950X) => "b450-5950x",
+                    (B450Board::MsiMs7b90, Am4Cpu::Summit) => "ms7b90-summit",
+                    (B450Board::MsiMs7b90, Am4Cpu::Pinnacle) => "ms7b90-pinnacle",
+                    (B450Board::MsiMs7b90, Am4Cpu::Raven) => "ms7b90-raven",
+                    (B450Board::MsiMs7b90, Am4Cpu::Picasso) => "ms7b90-picasso",
+                    (B450Board::MsiMs7b90, Am4Cpu::Matisse) => "ms7b90-matisse",
+                    (B450Board::MsiMs7b90, Am4Cpu::Renoir) => "ms7b90-renoir",
+                    (B450Board::MsiMs7b90, Am4Cpu::Vermeer) => "ms7b90-vermeer",
+                    (B450Board::MsiMs7b90, Am4Cpu::Cezanne) => "ms7b90-cezanne",
+                    (B450Board::MsiMs7b90, Am4Cpu::Vermeer5950X) => "ms7b90-5950x",
                 },
                 max_cores: cpu.max_cores(),
+                smt: true,
+                vga_slot: true,
                 spi_lock: true,
                 spi_protect: true,
                 ..BoardCaps::NONE
@@ -471,6 +501,8 @@ pub struct Options {
     pub console: runner::Console,
     pub board: Board,
     pub cores: usize,
+    pub smt: bool,
+    pub vga: bool,
     pub sockets: femu_amd::fabric::SocketCount,
     pub mmconf_base: Option<u64>,
     pub spi_lock: bool,
@@ -695,6 +727,8 @@ pub(crate) fn parse_spi_protect(raw: &str, idx: usize) -> Result<(String, Range<
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String> {
     let mut board = Board::X60;
     let mut cores: usize = 1;
+    let mut smt = false;
+    let mut vga = false;
     let mut sockets = None;
     let mut mmconf_base = None;
     let mut spi_lock = false;
@@ -769,6 +803,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--spi-lock" => spi_lock = true,
             "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
             "--event-log" => event_log = Some(PathBuf::from(value()?)),
+            "--smt" => smt = true,
+            "--vga" => vga = true,
             "--cores" => {
                 let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
                 if n == 0 {
@@ -973,6 +1009,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         console: runner::Console::new(expect, sends)?,
         board,
         cores,
+        smt,
+        vga,
         sockets: sockets.unwrap_or(match board {
             Board::Turin2d24tm3 => femu_amd::fabric::SocketCount::Two,
             _ => femu_amd::fabric::SocketCount::One,
@@ -1024,6 +1062,21 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     let name = caps.name;
 
+    if options.smt && !caps.smt {
+        return Err(format!("--smt: {} models one thread per core", caps.name));
+    }
+    if options.vga && !caps.vga_slot {
+        return Err(format!("--vga: {} has no slot for it", caps.name));
+    }
+    if let Board::B450(_, cpu) = options.board
+        && options.cores <= caps.max_cores
+        && Am4Topology::new(cpu, options.cores, options.smt).is_none()
+    {
+        return Err(format!(
+            "--cores: the two CCDs of {} need the same number of cores (got {})",
+            caps.name, options.cores
+        ));
+    }
     if options.cores > caps.max_cores {
         return Err(format!(
             "--cores: {name} supports 1..={} cores (got {})",
