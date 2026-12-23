@@ -4,6 +4,7 @@
 
 pub mod bus;
 pub mod chipset;
+mod descriptor;
 pub mod ehci;
 pub mod fault;
 pub mod hid;

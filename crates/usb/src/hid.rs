@@ -6,6 +6,11 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::bus::{SetupPacket, TransferResult, UsbDevice, UsbSpeed};
+use crate::descriptor::{Configuration, Device};
+
+const CLASS_HID: u8 = 0x03;
+/// Class, subclass and protocol of an interface without a boot protocol.
+const HID_REPORT_ONLY: [u8; 3] = [CLASS_HID, 0, 0];
 
 /// Standard 8-byte boot keyboard HID report descriptor (with 5-bit LED output report).
 const BOOT_KBD_REPORT_DESC: &[u8] = &[
@@ -428,105 +433,46 @@ impl HidKeyboard {
         self.reports.push_back(KbdEvent::Rollover);
     }
 
-    fn device_descriptor(&self) -> [u8; 18] {
+    fn device_descriptor(&self) -> Vec<u8> {
         let ep0_mps = self
             .profile
             .ep0_mps_override
             .unwrap_or_else(|| self.profile.speed.default_ep0_mps().min(64) as u8);
-        [
-            18, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, ep0_mps, 0x27, 0x06, 0x01, 0x00, 0x00, 0x01, 0,
-            0, 0, 1,
-        ]
+        Device {
+            usb: 0x0200,
+            class: [0; 3],
+            ep0_mps,
+            vendor: 0x0627,
+            product: 0x0001,
+        }
+        .descriptor()
     }
 
     fn config_descriptor(&self) -> Vec<u8> {
-        let rdesc = self.report_descriptor();
-        let rlen = rdesc.len() as u16;
-        let ep_mps: u16 = match self.profile.report_mode {
+        const BOOT_KEYBOARD: [u8; 3] = [CLASS_HID, 1, 1];
+        let report = self.report_descriptor();
+        let max_packet = match self.profile.report_mode {
             KeyboardReportMode::Boot => 8,
             KeyboardReportMode::ReportId { .. } => 16,
             KeyboardReportMode::NkroBitmap { .. } => 32,
         };
-        let (subclass, proto): (u8, u8) = (0x01, 0x01); // Boot Interface Subclass, Keyboard
-        let extra_vendor = self.profile.non_zero_interface;
-        let extra_hid = self.profile.failing_extra_interface;
-        let num_if: u8 = 1 + u8::from(extra_vendor) + u8::from(extra_hid);
-        let total_len: u16 = 9
-            + (if extra_vendor { 9 } else { 0 })
-            + (9 + 9 + 7)
-            + (if extra_hid { 9 + 9 + 7 } else { 0 });
-        let mut out = vec![
-            9,
-            0x02,
-            (total_len & 0xff) as u8,
-            (total_len >> 8) as u8,
-            num_if,
-            1,
-            0,
-            0xa0,
-            50,
-        ];
-        if extra_vendor {
-            out.extend_from_slice(&[9, 0x04, 0, 0, 0, 0xff, 0x00, 0x00, 0]);
+        let address = 0x80 | self.int_in_ep();
+        let mut config = Configuration::new(0xa0, 50);
+        if self.profile.non_zero_interface {
+            config = config.vendor_interface();
         }
-        let kbd_if = self.kbd_interface();
-        out.extend_from_slice(&[
-            9,
-            0x04,
-            kbd_if,
-            0,
-            1,
-            0x03,
-            subclass,
-            proto,
-            0,
-            9,
-            0x21,
-            0x11,
-            0x01,
-            0,
-            1,
-            0x22,
-            (rlen & 0xff) as u8,
-            (rlen >> 8) as u8,
-            7,
-            0x05,
-            0x80 | self.int_in_ep(),
-            0x03,
-            (ep_mps & 0xff) as u8,
-            (ep_mps >> 8) as u8,
-            10,
-        ]);
-        if extra_hid {
-            out.extend_from_slice(&[
-                9,
-                0x04,
-                kbd_if + 1,
-                0,
-                1,
-                0x03,
-                0x00,
-                0x00,
-                0,
-                9,
-                0x21,
-                0x11,
-                0x01,
-                0,
-                1,
-                0x22,
-                (rlen & 0xff) as u8,
-                (rlen >> 8) as u8,
-                7,
-                0x05,
-                0x80 | (self.int_in_ep() + 1),
-                0x03,
-                8,
-                0,
-                10,
-            ]);
+        config = config
+            .interface(1, BOOT_KEYBOARD)
+            .hid(&report)
+            .interrupt(address, max_packet, 10);
+        if self.profile.failing_extra_interface {
+            config =
+                config
+                    .interface(1, HID_REPORT_ONLY)
+                    .hid(&report)
+                    .interrupt(address + 1, 8, 10);
         }
-        out
+        config.descriptor()
     }
 }
 
@@ -560,7 +506,7 @@ impl UsbDevice for HidKeyboard {
             (0x80, 0x06) => {
                 let desc_type = (setup.value >> 8) as u8;
                 let data = match desc_type {
-                    0x01 => self.device_descriptor().to_vec(),
+                    0x01 => self.device_descriptor(),
                     0x02 => self.config_descriptor(),
                     _ => return TransferResult::Stall,
                 };
@@ -797,67 +743,32 @@ impl HidMouse {
         self.reports.push_back((buttons, x, y, wheel));
     }
 
-    fn device_descriptor(&self) -> [u8; 18] {
-        let ep0_mps = self.profile.speed.default_ep0_mps().min(64) as u8;
-        [
-            18, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, ep0_mps, 0x27, 0x06, 0x02, 0x00, 0x00, 0x01, 0,
-            0, 0, 1,
-        ]
+    fn device_descriptor(&self) -> Vec<u8> {
+        Device {
+            usb: 0x0200,
+            class: [0; 3],
+            ep0_mps: self.profile.speed.default_ep0_mps().min(64) as u8,
+            vendor: 0x0627,
+            product: 0x0002,
+        }
+        .descriptor()
     }
 
     fn config_descriptor(&self) -> Vec<u8> {
-        let rdesc = self.report_descriptor();
-        let rlen = rdesc.len() as u16;
-        let ep_mps: u16 = 8;
-        let (subclass, proto): (u8, u8) = match self.profile.report_mode {
-            MouseReportMode::Absolute { .. } => (0x00, 0x00),
-            _ => (0x01, 0x02), // Boot Interface Subclass, Mouse
+        const BOOT_MOUSE: [u8; 3] = [CLASS_HID, 1, 2];
+        let class = match self.profile.report_mode {
+            MouseReportMode::Absolute { .. } => HID_REPORT_ONLY,
+            MouseReportMode::Boot | MouseReportMode::ReportIdWheel { .. } => BOOT_MOUSE,
         };
-        let extra_vendor = self.profile.non_zero_interface;
-        let num_if: u8 = 1 + u8::from(extra_vendor);
-        let total_len: u16 = 9 + (if extra_vendor { 9 } else { 0 }) + (9 + 9 + 7);
-        let mut out = vec![
-            9,
-            0x02,
-            (total_len & 0xff) as u8,
-            (total_len >> 8) as u8,
-            num_if,
-            1,
-            0,
-            0xa0,
-            50,
-        ];
-        if extra_vendor {
-            out.extend_from_slice(&[9, 0x04, 0, 0, 0, 0xff, 0x00, 0x00, 0]);
+        let mut config = Configuration::new(0xa0, 50);
+        if self.profile.non_zero_interface {
+            config = config.vendor_interface();
         }
-        out.extend_from_slice(&[
-            9,
-            0x04,
-            self.mouse_interface(),
-            0,
-            1,
-            0x03,
-            subclass,
-            proto,
-            0,
-            9,
-            0x21,
-            0x11,
-            0x01,
-            0,
-            1,
-            0x22,
-            (rlen & 0xff) as u8,
-            (rlen >> 8) as u8,
-            7,
-            0x05,
-            0x80 | self.int_in_ep(),
-            0x03,
-            (ep_mps & 0xff) as u8,
-            (ep_mps >> 8) as u8,
-            10,
-        ]);
-        out
+        config
+            .interface(1, class)
+            .hid(&self.report_descriptor())
+            .interrupt(0x80 | self.int_in_ep(), 8, 10)
+            .descriptor()
     }
 }
 
@@ -889,7 +800,7 @@ impl UsbDevice for HidMouse {
             (0x80, 0x06) => {
                 let desc_type = (setup.value >> 8) as u8;
                 let data = match desc_type {
-                    0x01 => self.device_descriptor().to_vec(),
+                    0x01 => self.device_descriptor(),
                     0x02 => self.config_descriptor(),
                     _ => return TransferResult::Stall,
                 };

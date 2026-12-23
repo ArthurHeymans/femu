@@ -1,7 +1,9 @@
 //! Virtual USB Hub (FS, HS Single-TT, HS Multi-TT, and SuperSpeed).
 
 use crate::bus::{Link, PortOwner, PortState, SetupPacket, TransferResult, UsbDevice, UsbSpeed};
+use crate::descriptor::{Configuration, Device};
 
+const CLASS_HUB: u8 = 0x09;
 const PORT_RESET_DURATION_NS: u64 = 10_000_000; // 10 ms
 
 /// Hub speed and transaction translator topology.
@@ -85,67 +87,38 @@ impl Hub {
         &mut self.ports
     }
 
-    fn device_descriptor(&self) -> [u8; 18] {
-        let (bcd_usb_lo, bcd_usb_hi, ep0_mps) = match self.kind {
-            HubKind::FullSpeed => (0x10, 0x01, 64),
-            HubKind::HighSpeedSingleTt | HubKind::HighSpeedMultiTt => (0x00, 0x02, 64),
-            HubKind::SuperSpeed => (0x00, 0x03, 9),
+    fn device_descriptor(&self) -> Vec<u8> {
+        let (usb, ep0_mps) = match self.kind {
+            HubKind::FullSpeed => (0x0110, 64),
+            HubKind::HighSpeedSingleTt | HubKind::HighSpeedMultiTt => (0x0200, 64),
+            HubKind::SuperSpeed => (0x0300, 9),
         };
-        [
-            18,
-            0x01,
-            bcd_usb_lo,
-            bcd_usb_hi,
-            0x09,
-            0x00,
-            self.kind.device_protocol(),
+        Device {
+            usb,
+            class: [CLASS_HUB, 0, self.kind.device_protocol()],
             ep0_mps,
-            0x09,
-            0x04,
-            0x5a,
-            0x00,
-            0x00,
-            0x01,
-            0,
-            0,
-            0,
-            1,
-        ]
+            vendor: 0x0409,
+            product: 0x005a,
+        }
+        .descriptor()
     }
 
     fn config_descriptor(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let has_mtt = self.kind == HubKind::HighSpeedMultiTt;
-        let is_ss = self.kind == HubKind::SuperSpeed;
-        let ep_len: u16 = if is_ss { 7 + 6 } else { 7 };
-        let total_len: u16 = if has_mtt {
-            9 + (9 + ep_len) * 2
-        } else {
-            9 + 9 + ep_len
-        };
-        out.extend_from_slice(&[
-            9,
-            0x02,
-            (total_len & 0xff) as u8,
-            (total_len >> 8) as u8,
-            1,
-            1,
-            0,
-            0xe0,
-            0,
-        ]);
-        let if0_proto = if has_mtt { 1 } else { 0 };
-        out.extend_from_slice(&[9, 0x04, 0, 0, 1, 0x09, 0x00, if0_proto, 0]);
-        out.extend_from_slice(&[7, 0x05, 0x81, 0x03, 0x02, 0x00, 0x0c]);
-        if is_ss {
-            // SuperSpeed Endpoint Companion Descriptor (0x30, 6 bytes)
-            out.extend_from_slice(&[6, 0x30, 0, 0, 2, 0]);
+        let status_change = |config: Configuration| config.interrupt(0x81, 2, 12);
+        let config = Configuration::new(0xe0, 0);
+        match self.kind {
+            HubKind::FullSpeed | HubKind::HighSpeedSingleTt => {
+                status_change(config.interface(1, [CLASS_HUB, 0, 0]))
+            }
+            HubKind::HighSpeedMultiTt => {
+                let single_tt = status_change(config.interface(1, [CLASS_HUB, 0, 1]));
+                status_change(single_tt.setting(1, 1, [CLASS_HUB, 0, 2]))
+            }
+            HubKind::SuperSpeed => {
+                status_change(config.interface(1, [CLASS_HUB, 0, 0])).companion(2)
+            }
         }
-        if has_mtt {
-            out.extend_from_slice(&[9, 0x04, 0, 1, 1, 0x09, 0x00, 2, 0]);
-            out.extend_from_slice(&[7, 0x05, 0x81, 0x03, 0x02, 0x00, 0x0c]);
-        }
-        out
+        .descriptor()
     }
 
     fn hub_descriptor(&self) -> Vec<u8> {
@@ -266,7 +239,7 @@ impl UsbDevice for Hub {
             (0x80, 0x06) => {
                 let desc_type = (setup.value >> 8) as u8;
                 let data = match desc_type {
-                    0x01 => self.device_descriptor().to_vec(),
+                    0x01 => self.device_descriptor(),
                     0x02 => self.config_descriptor(),
                     _ => return TransferResult::Stall,
                 };
