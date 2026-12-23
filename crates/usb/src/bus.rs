@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use zerocopy::little_endian::U16;
+
 use crate::fault::{FaultEvent, FaultScript};
 use crate::hub::Hub;
 use crate::violation::Violation;
@@ -66,17 +68,16 @@ pub struct SetupPacket {
 }
 
 impl SetupPacket {
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 8 {
-            return None;
+    pub fn from_bytes(bytes: [u8; 8]) -> Self {
+        let [request_type, request, words @ ..] = bytes;
+        let [value, index, length]: [U16; 3] = zerocopy::transmute!(words);
+        Self {
+            request_type,
+            request,
+            value: value.get(),
+            index: index.get(),
+            length: length.get(),
         }
-        Some(Self {
-            request_type: bytes[0],
-            request: bytes[1],
-            value: u16::from_le_bytes([bytes[2], bytes[3]]),
-            index: u16::from_le_bytes([bytes[4], bytes[5]]),
-            length: u16::from_le_bytes([bytes[6], bytes[7]]),
-        })
     }
 
     pub fn is_in(self) -> bool {
@@ -114,12 +115,18 @@ impl TransferResult {
 pub enum ControlPipe {
     #[default]
     Idle,
-    DataIn {
+    /// The device has not answered the request yet.
+    AwaitingData {
         setup: SetupPacket,
-        buf: Option<Vec<u8>>,
-        offset: usize,
-        need_zlp: bool,
     },
+    DataIn {
+        data: Vec<u8>,
+        offset: usize,
+        /// `wLength` of the request.
+        requested: usize,
+    },
+    /// The data ended on a packet boundary, short of what the host requested.
+    ZeroLengthPacket,
     DataOut {
         setup: SetupPacket,
         buf: Vec<u8>,
@@ -140,12 +147,7 @@ impl ControlPipe {
                 out_data: Vec::new(),
             };
         } else if setup.is_in() {
-            *self = Self::DataIn {
-                setup,
-                buf: None,
-                offset: 0,
-                need_zlp: false,
-            };
+            *self = Self::AwaitingData { setup };
         } else {
             *self = Self::DataOut {
                 setup,
@@ -158,56 +160,22 @@ impl ControlPipe {
 
     pub fn on_in(&mut self, dev: &mut dyn UsbDevice, max_len: usize) -> TransferResult {
         match std::mem::take(self) {
+            Self::AwaitingData { setup } => match dev.control(setup, &[]) {
+                TransferResult::Done(data) => self.send(data, 0, setup.length.into(), max_len),
+                TransferResult::Nak => {
+                    *self = Self::AwaitingData { setup };
+                    TransferResult::Nak
+                }
+                other => other,
+            },
             Self::DataIn {
-                setup,
-                mut buf,
+                data,
                 offset,
-                need_zlp,
-            } => {
-                if need_zlp {
-                    *self = Self::StatusOut;
-                    return TransferResult::Done(Vec::new());
-                }
-                if buf.is_none() {
-                    match dev.control(setup, &[]) {
-                        TransferResult::Done(data) => buf = Some(data),
-                        TransferResult::Nak => {
-                            *self = Self::DataIn {
-                                setup,
-                                buf: None,
-                                offset,
-                                need_zlp: false,
-                            };
-                            return TransferResult::Nak;
-                        }
-                        other => return other,
-                    }
-                }
-                let data = buf.as_ref().unwrap();
-                let avail = data.len().saturating_sub(offset);
-                let take = avail.min(max_len);
-                let chunk = data[offset..offset + take].to_vec();
-                let next_offset = offset + take;
-                if next_offset >= data.len() {
-                    if take == max_len && max_len > 0 && next_offset < usize::from(setup.length) {
-                        *self = Self::DataIn {
-                            setup,
-                            buf,
-                            offset: next_offset,
-                            need_zlp: true,
-                        };
-                    } else {
-                        *self = Self::StatusOut;
-                    }
-                } else {
-                    *self = Self::DataIn {
-                        setup,
-                        buf,
-                        offset: next_offset,
-                        need_zlp: false,
-                    };
-                }
-                TransferResult::Done(chunk)
+                requested,
+            } => self.send(data, offset, requested, max_len),
+            Self::ZeroLengthPacket => {
+                *self = Self::StatusOut;
+                TransferResult::Done(Vec::new())
             }
             Self::StatusIn { setup, out_data } => match dev.control(setup, &out_data) {
                 TransferResult::Done(_) => TransferResult::ack(),
@@ -237,10 +205,39 @@ impl ControlPipe {
         }
     }
 
+    /// Sends the next `max_len` bytes of `data` and moves to the phase after them.
+    fn send(
+        &mut self,
+        data: Vec<u8>,
+        offset: usize,
+        requested: usize,
+        max_len: usize,
+    ) -> TransferResult {
+        let rest = &data[offset..];
+        let chunk = rest[..rest.len().min(max_len)].to_vec();
+        let end = offset + chunk.len();
+        *self = if end < data.len() {
+            Self::DataIn {
+                data,
+                offset: end,
+                requested,
+            }
+        } else if chunk.len() == max_len && max_len > 0 && end < requested {
+            Self::ZeroLengthPacket
+        } else {
+            Self::StatusOut
+        };
+        TransferResult::Done(chunk)
+    }
+
     pub fn on_out(&mut self, dev: &mut dyn UsbDevice, data: &[u8]) -> TransferResult {
         match std::mem::take(self) {
             Self::StatusOut => TransferResult::ack(),
-            Self::DataIn { .. } if data.is_empty() => TransferResult::ack(),
+            Self::AwaitingData { .. } | Self::DataIn { .. } | Self::ZeroLengthPacket
+                if data.is_empty() =>
+            {
+                TransferResult::ack()
+            }
             Self::DataOut {
                 setup,
                 mut buf,

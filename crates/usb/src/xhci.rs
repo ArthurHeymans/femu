@@ -1423,9 +1423,8 @@ impl XhciController {
             match trb.kind() {
                 TRB_SETUP => {
                     let ep = endpoint(&mut self.slots, slot_id, dci).unwrap();
-                    if let Some(setup) = SetupPacket::from_bytes(&trb.setup_bytes()) {
-                        ep.pipe.on_setup(setup);
-                    }
+                    ep.pipe
+                        .on_setup(SetupPacket::from_bytes(trb.param().to_le_bytes()));
                     ep.dequeue += 16;
                 }
                 TRB_DATA | TRB_STATUS | TRB_NORMAL => {

@@ -699,9 +699,7 @@ impl EhciController {
             if !self.read_qtd_buffer(ram, bufs, &mut raw) {
                 return TransferResult::TransactionError;
             }
-            let Some(setup) = SetupPacket::from_bytes(&raw) else {
-                return TransferResult::TransactionError;
-            };
+            let setup = SetupPacket::from_bytes(raw);
             return self.pipes.entry(dev_addr).or_default().on_setup(setup);
         }
 
