@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
 use femu_pci::{Function, Identity};
+use tock_registers::register_bitfields;
 
 use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
 use crate::transaction::{self, Pid, Target};
@@ -14,10 +15,95 @@ pub const EHCI_MMIO_LEN: u64 = 0x400;
 
 const MICROFRAME_NS: u64 = 125_000;
 const FRAME_NS: u64 = 1_000_000;
-const USBSTS_USBERRINT: u32 = 1 << 1;
-const QTD_STS_XACT_ERR: u32 = 0x08;
-const QTD_STS_HALT: u32 = 0x40;
-const QTD_STS_CLEAR_MASK: u32 = 0xff;
+/// The interrupts of `USBSTS`, which are write 1 to clear, and of `USBINTR`.
+const INTERRUPTS: u32 = 0x3f;
+/// Queue head and qTD pointers keep their flags below the address.
+const LINK_ADDRESS: u32 = !0x1f;
+
+register_bitfields![u32,
+    HcsParams [
+        PORTS OFFSET(0) NUMBITS(4) [],
+        PORT_POWER_CONTROL OFFSET(4) NUMBITS(1) [],
+        PORTS_PER_COMPANION OFFSET(8) NUMBITS(4) [],
+        COMPANIONS OFFSET(12) NUMBITS(4) [],
+        DEBUG_PORT OFFSET(20) NUMBITS(4) [],
+    ],
+    HccParams [
+        ADDRESS_64BIT OFFSET(0) NUMBITS(1) [],
+        PROGRAMMABLE_FRAME_LIST OFFSET(1) NUMBITS(1) [],
+    ],
+    UsbCmd [
+        RUN OFFSET(0) NUMBITS(1) [],
+        HOST_RESET OFFSET(1) NUMBITS(1) [],
+        FRAME_LIST_SIZE OFFSET(2) NUMBITS(2) [
+            Entries1024 = 0,
+            Entries512 = 1,
+            Entries256 = 2,
+        ],
+        PERIODIC_EN OFFSET(4) NUMBITS(1) [],
+        ASYNC_EN OFFSET(5) NUMBITS(1) [],
+        ASYNC_ADVANCE_DOORBELL OFFSET(6) NUMBITS(1) [],
+        /// In microframes.
+        INTERRUPT_THRESHOLD OFFSET(16) NUMBITS(8) [],
+    ],
+    UsbSts [
+        INTERRUPT OFFSET(0) NUMBITS(1) [],
+        ERROR OFFSET(1) NUMBITS(1) [],
+        ASYNC_ADVANCE OFFSET(5) NUMBITS(1) [],
+        HALTED OFFSET(12) NUMBITS(1) [],
+        PERIODIC_RUNNING OFFSET(14) NUMBITS(1) [],
+        ASYNC_RUNNING OFFSET(15) NUMBITS(1) [],
+    ],
+    PortSc [
+        CONNECTED OFFSET(0) NUMBITS(1) [],
+        CONNECT_CHANGE OFFSET(1) NUMBITS(1) [],
+        ENABLED OFFSET(2) NUMBITS(1) [],
+        ENABLE_CHANGE OFFSET(3) NUMBITS(1) [],
+        RESET OFFSET(8) NUMBITS(1) [],
+        LINE_STATUS OFFSET(10) NUMBITS(2) [
+            KState = 1,
+            JState = 2,
+        ],
+        POWERED OFFSET(12) NUMBITS(1) [],
+        COMPANION_OWNED OFFSET(13) NUMBITS(1) [],
+    ],
+    Link [
+        TERMINATE OFFSET(0) NUMBITS(1) [],
+        TYPE OFFSET(1) NUMBITS(2) [
+            QueueHead = 1,
+        ],
+    ],
+    EndpointCharacteristics [
+        DEVICE OFFSET(0) NUMBITS(7) [],
+        ENDPOINT OFFSET(8) NUMBITS(4) [],
+        SPEED OFFSET(12) NUMBITS(2) [
+            Full = 0,
+            Low = 1,
+            High = 2,
+        ],
+        NAK_RELOAD OFFSET(28) NUMBITS(4) [],
+    ],
+    EndpointCapabilities [
+        START_MASK OFFSET(0) NUMBITS(8) [],
+        COMPLETE_MASK OFFSET(8) NUMBITS(8) [],
+        HUB OFFSET(16) NUMBITS(7) [],
+        PORT OFFSET(23) NUMBITS(7) [],
+    ],
+    QtdToken [
+        STATUS OFFSET(0) NUMBITS(8) [],
+        TRANSACTION_ERROR OFFSET(3) NUMBITS(1) [],
+        BABBLE OFFSET(4) NUMBITS(1) [],
+        HALTED OFFSET(6) NUMBITS(1) [],
+        ACTIVE OFFSET(7) NUMBITS(1) [],
+        PID OFFSET(8) NUMBITS(2) [
+            Out = 0,
+            In = 1,
+            Setup = 2,
+        ],
+        INTERRUPT OFFSET(15) NUMBITS(1) [],
+        LENGTH OFFSET(16) NUMBITS(15) [],
+    ],
+];
 
 /// Hardware personality for [`EhciController`].
 #[derive(Debug, Clone)]
@@ -100,8 +186,8 @@ pub struct EhciController {
     irq_line: Option<Line>,
     violations: Vec<Violation>,
 
-    usbcmd: u32,
-    usbsts_w1c: u32,
+    usbcmd: Reg<u32, UsbCmd::Register>,
+    usbsts_w1c: Reg<u32, UsbSts::Register>,
     usbintr: u32,
     frindex: u32,
     ctrldssegment: u32,
@@ -146,8 +232,8 @@ impl EhciController {
             dma,
             irq_line: None,
             violations: Vec::new(),
-            usbcmd: 0x0008_0000,
-            usbsts_w1c: 0,
+            usbcmd: usbcmd_reset(),
+            usbsts_w1c: Reg::default(),
             usbintr: 0,
             frindex: 0,
             ctrldssegment: 0,
@@ -178,7 +264,7 @@ impl EhciController {
     }
 
     pub fn interrupt_pending(&self) -> bool {
-        (self.usbsts_w1c & self.usbintr & 0x3f) != 0
+        self.usbsts_w1c.get() & self.usbintr != 0
     }
 
     /// Also run every tick, so a change of `COMMAND.INTX_DISABLE` takes effect.
@@ -210,25 +296,25 @@ impl EhciController {
 
     pub fn check_quiesced(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        if self.usbcmd & 1 != 0 {
+        if self.usbcmd.is_set(UsbCmd::RUN) {
             errs.push("EHCI USBCMD.RS is still set after handoff".into());
         }
-        if self.usbcmd & (1 << 4) != 0 {
+        if self.usbcmd.is_set(UsbCmd::PERIODIC_EN) {
             errs.push("EHCI USBCMD.PSE is still set after handoff".into());
         }
-        if self.usbcmd & (1 << 5) != 0 {
+        if self.usbcmd.is_set(UsbCmd::ASYNC_EN) {
             errs.push("EHCI USBCMD.ASE is still set after handoff".into());
         }
-        if self.usbintr & 0x3f != 0 {
+        if self.usbintr != 0 {
             errs.push(format!(
                 "EHCI USBINTR={:#x} still has enabled interrupts after handoff",
                 self.usbintr
             ));
         }
-        if self.usbsts_w1c & 0x3f != 0 {
+        if self.usbsts_w1c.get() != 0 {
             errs.push(format!(
                 "EHCI USBSTS={:#x} still has latched W1C status bits after handoff",
-                self.usbsts_w1c
+                self.usbsts_w1c.get()
             ));
         }
         for v in self.violations() {
@@ -242,7 +328,10 @@ impl EhciController {
 
     pub fn next_event_ns(&self) -> Option<u64> {
         let mut earliest = self.bus.borrow().next_event_ns();
-        if self.usbcmd & 1 != 0 && self.usbcmd & (1 << 4) != 0 {
+        if self
+            .usbcmd
+            .matches_all(UsbCmd::RUN::SET + UsbCmd::PERIODIC_EN::SET)
+        {
             let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
             earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
         }
@@ -250,23 +339,32 @@ impl EhciController {
     }
 
     fn hcsparams(&self) -> u32 {
-        u32::from(self.config.num_ports)
-            | (u32::from(self.config.port_power_control) << 4)
-            | (u32::from(self.config.ports_per_companion) << 8)
-            | (u32::from(self.config.companions) << 12)
-            | (u32::from(self.config.debug_port) << 20)
+        let config = &self.config;
+        (HcsParams::PORTS.val(config.num_ports.into())
+            + HcsParams::PORT_POWER_CONTROL.val(config.port_power_control.into())
+            + HcsParams::PORTS_PER_COMPANION.val(config.ports_per_companion.into())
+            + HcsParams::COMPANIONS.val(config.companions.into())
+            + HcsParams::DEBUG_PORT.val(config.debug_port.into()))
+        .value
     }
 
     fn hccparams(&self) -> u32 {
-        u32::from(self.config.ac64) | (1 << 1)
+        (HccParams::ADDRESS_64BIT.val(self.config.ac64.into())
+            + HccParams::PROGRAMMABLE_FRAME_LIST::SET)
+            .value
     }
 
     fn usbsts(&self) -> u32 {
-        let running = self.usbcmd & 1 != 0;
-        let halted = u32::from(!running) << 12;
-        let pss = u32::from(running && (self.usbcmd & (1 << 4) != 0)) << 14;
-        let ass = u32::from(running && (self.usbcmd & (1 << 5) != 0)) << 15;
-        (self.usbsts_w1c & 0x3f) | halted | pss | ass
+        let running = self.usbcmd.is_set(UsbCmd::RUN);
+        let periodic = running && self.usbcmd.is_set(UsbCmd::PERIODIC_EN);
+        let asynchronous = running && self.usbcmd.is_set(UsbCmd::ASYNC_EN);
+        let mut status = self.usbsts_w1c;
+        status.modify(
+            UsbSts::HALTED.val((!running).into())
+                + UsbSts::PERIODIC_RUNNING.val(periodic.into())
+                + UsbSts::ASYNC_RUNNING.val(asynchronous.into()),
+        );
+        status.get()
     }
 
     fn read_portsc(&self, index: usize) -> u32 {
@@ -274,39 +372,30 @@ impl EhciController {
         let Some(port) = bus.ports.get(index) else {
             return 0;
         };
+        let powered = PortSc::POWERED.val(port.is_powered().into());
         if port.owner != PortOwner::Ehci {
-            return (1 << 13) | (u32::from(port.is_powered()) << 12);
+            return (powered + PortSc::COMPANION_OWNED::SET).value;
         }
-        let mut val = 0u32;
-        if port.is_connected() {
-            val |= 1 << 0;
-        }
-        if port.connect_change {
-            val |= 1 << 1;
-        }
-        if port.is_enabled() {
-            val |= 1 << 2;
-        }
-        if port.enable_change {
-            val |= 1 << 3;
-        }
-        if port.is_resetting() {
-            val |= 1 << 8;
-        }
+        let mut val = Reg::<u32, PortSc::Register>::default();
+        val.write(
+            powered
+                + PortSc::CONNECTED.val(port.is_connected().into())
+                + PortSc::CONNECT_CHANGE.val(port.connect_change.into())
+                + PortSc::ENABLED.val(port.is_enabled().into())
+                + PortSc::ENABLE_CHANGE.val(port.enable_change.into())
+                + PortSc::RESET.val(port.is_resetting().into()),
+        );
         if let Some(dev) = port.device.as_ref()
             && port.is_powered()
             && !port.is_enabled()
             && !port.is_resetting()
         {
-            match dev.speed() {
-                UsbSpeed::Low => val |= 1 << 10,
-                UsbSpeed::Full | UsbSpeed::High | UsbSpeed::Super => val |= 2 << 10,
-            }
+            val.modify(match dev.speed() {
+                UsbSpeed::Low => PortSc::LINE_STATUS::KState,
+                UsbSpeed::Full | UsbSpeed::High | UsbSpeed::Super => PortSc::LINE_STATUS::JState,
+            });
         }
-        if port.is_powered() {
-            val |= 1 << 12;
-        }
-        val
+        val.get()
     }
 
     fn write_portsc(&mut self, index: usize, value: u32) {
@@ -318,25 +407,25 @@ impl EhciController {
         if port.owner != PortOwner::Ehci {
             return;
         }
-        if value & (1 << 1) != 0 {
+        let value = Reg::<u32, PortSc::Register>::new(value);
+        if value.is_set(PortSc::CONNECT_CHANGE) {
             port.connect_change = false;
         }
-        if value & (1 << 3) != 0 {
+        if value.is_set(PortSc::ENABLE_CHANGE) {
             port.enable_change = false;
         }
-        if value & (1 << 13) != 0 {
+        if value.is_set(PortSc::COMPANION_OWNED) {
             // Release port to companion OHCI/UHCI.
             bus.set_owner(index, companion);
             return;
         }
         if self.config.port_power_control {
-            port.set_power(value & (1 << 12) != 0);
+            port.set_power(value.is_set(PortSc::POWERED));
         }
-        if value & (1 << 2) == 0 {
+        if !value.is_set(PortSc::ENABLED) {
             port.disable();
         }
-        let pr = value & (1 << 8) != 0;
-        if pr {
+        if value.is_set(PortSc::RESET) {
             if !port.is_powered() && self.config.port_power_control {
                 self.violations.push(Violation::EhciResetUnpoweredPort {
                     port: index as u8 + 1,
@@ -353,8 +442,8 @@ impl EhciController {
     }
 
     fn hcreset(&mut self) {
-        self.usbcmd = 0x0008_0000;
-        self.usbsts_w1c = 0;
+        self.usbcmd = usbcmd_reset();
+        self.usbsts_w1c.set(0);
         self.usbintr = 0;
         self.frindex = 0;
         self.ctrldssegment = 0;
@@ -390,7 +479,7 @@ impl EhciController {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
 
-        if self.usbcmd & 1 == 0 {
+        if !self.usbcmd.is_set(UsbCmd::RUN) {
             return;
         }
 
@@ -400,16 +489,16 @@ impl EhciController {
             self.frindex = self.frindex.wrapping_add(steps) & 0x3fff;
         }
 
-        if self.usbcmd & (1 << 5) != 0 && (self.asynclistaddr & !0x1f) != 0 {
+        if self.usbcmd.is_set(UsbCmd::ASYNC_EN) && self.asynclistaddr != 0 {
             self.process_async_schedule(ram);
         }
 
-        if self.usbcmd & (1 << 6) != 0 {
-            self.usbcmd &= !(1 << 6);
-            self.usbsts_w1c |= 1 << 5; // IAA
+        if self.usbcmd.is_set(UsbCmd::ASYNC_ADVANCE_DOORBELL) {
+            self.usbcmd.modify(UsbCmd::ASYNC_ADVANCE_DOORBELL::CLEAR);
+            self.usbsts_w1c.modify(UsbSts::ASYNC_ADVANCE::SET);
         }
 
-        if self.usbcmd & (1 << 4) != 0 && (self.periodiclistbase & !0xfff) != 0 {
+        if self.usbcmd.is_set(UsbCmd::PERIODIC_EN) && self.periodiclistbase != 0 {
             self.process_periodic_schedule(ram);
         }
     }
@@ -423,19 +512,19 @@ impl EhciController {
     }
 
     fn process_async_schedule(&mut self, ram: &mut Ram) {
-        let start = self.seg_addr(self.asynclistaddr & !0x1f);
+        let start = self.seg_addr(self.asynclistaddr);
         let mut qh_addr = start;
         for _ in 0..64 {
             let Some(next_link) = self.dma.read_u32(ram, "ehci_qh_link", qh_addr, 32) else {
                 break;
             };
             self.execute_qh(ram, qh_addr, false);
-            if next_link & 1 != 0 {
+            if terminates(next_link) {
                 self.violations
                     .push(Violation::EhciAsyncNotCircular { qh_addr });
                 break;
             }
-            let next = self.seg_addr(next_link & !0x1f);
+            let next = self.seg_addr(next_link & LINK_ADDRESS);
             if next == start || next == 0 {
                 break;
             }
@@ -444,24 +533,24 @@ impl EhciController {
     }
 
     fn process_periodic_schedule(&mut self, ram: &mut Ram) {
-        let fls = (self.usbcmd >> 2) & 3;
-        let list_len = match fls {
-            1 => 512u32,
-            2 => 256u32,
-            _ => 1024u32,
+        use UsbCmd::FRAME_LIST_SIZE::Value::{Entries256, Entries512, Entries1024};
+        let list_len = match self.usbcmd.read_as_enum(UsbCmd::FRAME_LIST_SIZE) {
+            Some(Entries512) => 512,
+            Some(Entries256) => 256,
+            Some(Entries1024) | None => 1024,
         };
         let frame = (self.frindex >> 3) % list_len;
-        let entry_addr = self.seg_addr(self.periodiclistbase & !0xfff) + u64::from(frame) * 4;
+        let entry_addr = self.seg_addr(self.periodiclistbase) + u64::from(frame) * 4;
         let Some(mut link) = self.dma.read_u32(ram, "ehci_frame_list", entry_addr, 4) else {
             return;
         };
         for _ in 0..32 {
-            if link & 1 != 0 {
+            if terminates(link) {
                 break;
             }
-            let typ = (link >> 1) & 3;
-            let qh_addr = self.seg_addr(link & !0x1f);
-            if typ != 1 || qh_addr == 0 {
+            let qh_addr = self.seg_addr(link & LINK_ADDRESS);
+            let is_qh = Reg::<u32, Link::Register>::new(link).matches_all(Link::TYPE::QueueHead);
+            if !is_qh || qh_addr == 0 {
                 break;
             }
             let Some(next_link) = self.dma.read_u32(ram, "ehci_pqh_link", qh_addr, 32) else {
@@ -479,34 +568,30 @@ impl EhciController {
         let Some(ep_caps) = self.dma.read_u32(ram, "ehci_qh_caps", qh_addr + 8, 4) else {
             return;
         };
-        let Some(mut overlay_next) = self.dma.read_u32(ram, "ehci_qh_next", qh_addr + 16, 4) else {
+        let Some(overlay_next) = self.dma.read_u32(ram, "ehci_qh_next", qh_addr + 16, 4) else {
             return;
         };
-        let Some(mut overlay_token) = self.dma.read_u32(ram, "ehci_qh_token", qh_addr + 24, 4)
-        else {
+        let Some(overlay_token) = self.dma.read_u32(ram, "ehci_qh_token", qh_addr + 24, 4) else {
             return;
         };
 
         // EHCI 1.0 §4.10.3: never resume a halted QH until software clears Halted.
-        if overlay_token & 0x40 != 0 {
+        let overlay = Reg::<u32, QtdToken::Register>::new(overlay_token);
+        if overlay.is_set(QtdToken::HALTED) {
             return;
         }
 
-        let has_active_overlay = overlay_token & 0x80 != 0;
-        let mut qtd_addr = if has_active_overlay {
-            let cur = self
-                .dma
+        let current = if overlay.is_set(QtdToken::ACTIVE) {
+            self.dma
                 .read_u32(ram, "ehci_qh_cur", qh_addr + 12, 4)
-                .unwrap_or(0);
-            if cur & !0x1f != 0 {
-                u64::from(cur & !0x1f)
-            } else if overlay_next & 1 == 0 {
-                u64::from(overlay_next & !0x1f)
-            } else {
-                return;
-            }
-        } else if overlay_next & 1 == 0 {
-            u64::from(overlay_next & !0x1f)
+                .map_or(0, |current| current & LINK_ADDRESS)
+        } else {
+            0
+        };
+        let mut qtd_addr = if current != 0 {
+            u64::from(current)
+        } else if !terminates(overlay_next) {
+            u64::from(overlay_next & LINK_ADDRESS)
         } else {
             return;
         };
@@ -514,19 +599,23 @@ impl EhciController {
         let Some(first_token) = self.dma.read_u32(ram, "ehci_qtd_token", qtd_addr + 8, 4) else {
             return;
         };
-        if first_token & 0x80 == 0 {
+        if !Reg::<u32, QtdToken::Register>::new(first_token).is_set(QtdToken::ACTIVE) {
             return;
         }
 
-        let dev_addr = (ep_chars & 0x7f) as u8;
-        let endpoint = ((ep_chars >> 8) & 0x0f) as u8;
-        let eps = (ep_chars >> 12) & 3;
-        let rl = ((ep_chars >> 28) & 0x0f) as u8;
-        let s_mask = (ep_caps & 0xff) as u8;
-        let c_mask = ((ep_caps >> 8) & 0xff) as u8;
-        let hub_addr = ((ep_caps >> 16) & 0x7f) as u8;
-        let port_num = ((ep_caps >> 23) & 0x7f) as u8;
-        let is_split = eps == 0 || eps == 1;
+        let chars = Reg::<u32, EndpointCharacteristics::Register>::new(ep_chars);
+        let caps = Reg::<u32, EndpointCapabilities::Register>::new(ep_caps);
+        let dev_addr = chars.read(EndpointCharacteristics::DEVICE) as u8;
+        let endpoint = chars.read(EndpointCharacteristics::ENDPOINT) as u8;
+        let rl = chars.read(EndpointCharacteristics::NAK_RELOAD) as u8;
+        let is_split = chars.matches_any(&[
+            EndpointCharacteristics::SPEED::Full,
+            EndpointCharacteristics::SPEED::Low,
+        ]);
+        let s_mask = caps.read(EndpointCapabilities::START_MASK) as u8;
+        let c_mask = caps.read(EndpointCapabilities::COMPLETE_MASK) as u8;
+        let hub_addr = caps.read(EndpointCapabilities::HUB) as u8;
+        let port_num = caps.read(EndpointCapabilities::PORT) as u8;
 
         if is_split
             && let Some((expected_hub, expected_port)) = self
@@ -586,18 +675,20 @@ impl EhciController {
             let Some(token) = self.dma.read_u32(ram, "ehci_qtd_tok", qtd_addr + 8, 4) else {
                 break;
             };
-            if token & 0x80 == 0 {
+            let mut token = Reg::<u32, QtdToken::Register>::new(token);
+            if !token.is_set(QtdToken::ACTIVE) {
                 break;
             }
 
-            let pid = match (token >> 8) & 3 {
-                0 => Some(Pid::Out),
-                1 => Some(Pid::In),
-                2 => Some(Pid::Setup),
-                _ => None,
-            };
-            let total_bytes = ((token >> 16) & 0x7fff) as usize;
-            let ioc = token & (1 << 15) != 0;
+            let pid =
+                token
+                    .read_as_enum(QtdToken::PID)
+                    .map(|pid: QtdToken::PID::Value| match pid {
+                        QtdToken::PID::Value::Out => Pid::Out,
+                        QtdToken::PID::Value::In => Pid::In,
+                        QtdToken::PID::Value::Setup => Pid::Setup,
+                    });
+            let total_bytes = token.read(QtdToken::LENGTH) as usize;
 
             let mut bufs = [0u64; 5];
             for (i, slot) in bufs.iter_mut().enumerate() {
@@ -643,11 +734,14 @@ impl EhciController {
                     let (copied, short) = if pid == Some(Pid::In) {
                         let c = data.len().min(total_bytes);
                         if c > 0 && !Self::write_qtd_buffer(&mut self.dma, ram, &bufs, &data[..c]) {
-                            let new_token =
-                                (token & !QTD_STS_CLEAR_MASK) | QTD_STS_HALT | QTD_STS_XACT_ERR;
+                            token.modify(
+                                QtdToken::STATUS.val(0)
+                                    + QtdToken::HALTED::SET
+                                    + QtdToken::TRANSACTION_ERROR::SET,
+                            );
                             self.dma
-                                .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, new_token);
-                            self.usbsts_w1c |= USBSTS_USBERRINT;
+                                .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, token.get());
+                            self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                             break;
                         }
                         (c, c < total_bytes)
@@ -655,46 +749,44 @@ impl EhciController {
                         (total_bytes, false)
                     };
                     let remaining = (total_bytes - copied) as u32;
-                    let new_token = ((token & !(0x7fff << 16)) & !0xff) | (remaining << 16);
+                    token.modify(QtdToken::STATUS.val(0) + QtdToken::LENGTH.val(remaining));
                     self.dma
-                        .write_u32(ram, "ehci_qtd_wb", qtd_addr + 8, 4, new_token);
-                    let advance_link = if short && (alt_next_qtd & 1 == 0) {
+                        .write_u32(ram, "ehci_qtd_wb", qtd_addr + 8, 4, token.get());
+                    let next = if short && !terminates(alt_next_qtd) {
                         alt_next_qtd
                     } else {
                         next_qtd
                     };
-                    overlay_token = new_token;
-                    overlay_next = advance_link;
                     self.dma
                         .write_u32(ram, "ehci_qh_cur_wb", qh_addr + 12, 4, qtd_addr as u32);
                     self.dma
-                        .write_u32(ram, "ehci_qh_next_wb", qh_addr + 16, 4, overlay_next);
+                        .write_u32(ram, "ehci_qh_next_wb", qh_addr + 16, 4, next);
                     self.dma
-                        .write_u32(ram, "ehci_qh_tok_wb", qh_addr + 24, 4, overlay_token);
-                    if ioc {
-                        self.usbsts_w1c |= 1 << 0;
+                        .write_u32(ram, "ehci_qh_tok_wb", qh_addr + 24, 4, token.get());
+                    if token.is_set(QtdToken::INTERRUPT) {
+                        self.usbsts_w1c.modify(UsbSts::INTERRUPT::SET);
                     }
-                    if advance_link & 1 != 0 {
+                    if terminates(next) {
                         break;
                     }
-                    qtd_addr = u64::from(advance_link & !0x1f);
+                    qtd_addr = u64::from(next & LINK_ADDRESS);
                 }
                 TransferResult::Stall
                 | TransferResult::Babble
                 | TransferResult::TransactionError => {
-                    let err_bits = match result {
-                        TransferResult::Stall => 0x40,
-                        TransferResult::Babble => 0x40 | 0x10,
-                        _ => 0x40 | 0x08,
+                    let cause = match result {
+                        TransferResult::Stall => QtdToken::STATUS.val(0),
+                        TransferResult::Babble => QtdToken::BABBLE::SET,
+                        _ => QtdToken::TRANSACTION_ERROR::SET,
                     };
-                    let new_token = (token & !0xff) | err_bits;
+                    token.modify(QtdToken::STATUS.val(0) + QtdToken::HALTED::SET + cause);
                     self.dma
-                        .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, new_token);
+                        .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, token.get());
                     self.dma
                         .write_u32(ram, "ehci_qh_cur_wb", qh_addr + 12, 4, qtd_addr as u32);
                     self.dma
-                        .write_u32(ram, "ehci_qh_tok_wb", qh_addr + 24, 4, new_token);
-                    self.usbsts_w1c |= 1 << 1;
+                        .write_u32(ram, "ehci_qh_tok_wb", qh_addr + 24, 4, token.get());
+                    self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                     break;
                 }
             }
@@ -724,6 +816,15 @@ impl EhciController {
     }
 }
 
+/// `USBCMD` after a reset: an interrupt at most every 8 microframes.
+fn usbcmd_reset() -> Reg<u32, UsbCmd::Register> {
+    Reg::new(UsbCmd::INTERRUPT_THRESHOLD.val(8).value)
+}
+
+fn terminates(link: u32) -> bool {
+    Reg::<u32, Link::Register>::new(link).is_set(Link::TERMINATE)
+}
+
 /// The address and length of each piece of the first `len` bytes of a qTD
 /// buffer. The first page has an offset, the others start at zero.
 fn qtd_chunks(bufs: &[u64; 5], mut len: usize) -> impl Iterator<Item = (u64, usize)> {
@@ -745,7 +846,7 @@ impl Device for EhciController {
             0x00 => 0x0100_0020,
             0x04 => self.hcsparams(),
             0x08 => self.hccparams(),
-            0x20 => self.usbcmd,
+            0x20 => self.usbcmd.get(),
             0x24 => self.usbsts(),
             0x28 => self.usbintr,
             0x2c => self.frindex,
@@ -765,27 +866,29 @@ impl Device for EhciController {
         let val = value as u32;
         match offset {
             0x20 => {
-                if val & 2 != 0 {
-                    if self.usbcmd & 1 != 0 {
+                let command = Reg::<u32, UsbCmd::Register>::new(val);
+                if command.is_set(UsbCmd::HOST_RESET) {
+                    if self.usbcmd.is_set(UsbCmd::RUN) {
                         self.violations.push(Violation::EhciHcresetWhileRunning);
                     }
                     self.hcreset();
                 } else {
-                    self.usbcmd = val;
+                    self.usbcmd = command;
                 }
             }
             0x24 => {
-                self.usbsts_w1c &= !(val & 0x3f);
+                let status = self.usbsts_w1c.get() & !(val & INTERRUPTS);
+                self.usbsts_w1c.set(status);
                 self.update_irq();
             }
             0x28 => {
-                self.usbintr = val & 0x3f;
+                self.usbintr = val & INTERRUPTS;
                 self.update_irq();
             }
             0x2c => self.frindex = val & 0x3fff,
             0x30 => self.ctrldssegment = val,
             0x34 => self.periodiclistbase = val & !0xfff,
-            0x38 => self.asynclistaddr = val & !0x1f,
+            0x38 => self.asynclistaddr = val & LINK_ADDRESS,
             0x60 => {
                 let prev = self.configflag & 1;
                 self.configflag = val & 1;
@@ -826,7 +929,7 @@ mod tests {
         assert!(!irq.level());
 
         ehci.write(0x28, Width::B4, 0x01); // USBINT enable
-        ehci.usbsts_w1c |= 0x01;
+        ehci.usbsts_w1c.modify(UsbSts::INTERRUPT::SET);
         ehci.update_irq();
         assert!(irq.level());
 
@@ -844,7 +947,7 @@ mod tests {
         assert!(!irq.level());
 
         // HCRESET drops a latched interrupt line.
-        ehci.usbsts_w1c |= 0x01;
+        ehci.usbsts_w1c.modify(UsbSts::INTERRUPT::SET);
         ehci.update_irq();
         assert!(irq.level());
         ehci.write(0x20, Width::B4, 0x02);

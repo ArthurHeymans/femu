@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
 use femu_pci::{Function, Identity};
+use tock_registers::register_bitfields;
 
 use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
 use crate::transaction::{self, Pid, Target};
@@ -13,13 +14,68 @@ use crate::violation::Violation;
 pub const UHCI_IO_LEN: u32 = 32;
 
 const FRAME_NS: u64 = 1_000_000;
-const USBCMD_RUN_STOP: u16 = 1 << 0;
-const USBSTS_ERR_INT: u16 = 1 << 1;
-const USBSTS_HCHALTED: u16 = 1 << 5;
 const USBSTS_W1C_MASK: u16 = 0x1f;
-const TD_CS_CRC_TIMEOUT: u32 = 1 << 18;
-const TD_CS_STALLED: u32 = 1 << 22;
-const TD_CS_ACTIVE: u32 = 1 << 23;
+const USBINTR_MASK: u16 = 0x0f;
+const SOFMOD_RESET: u8 = 0x40;
+/// Frame list pointers, queue heads and TDs keep their flags below the address.
+const LINK_ADDRESS: u32 = !0xf;
+
+register_bitfields![u16,
+    UsbCmd [
+        RUN OFFSET(0) NUMBITS(1) [],
+        HOST_RESET OFFSET(1) NUMBITS(1) [],
+        GLOBAL_RESET OFFSET(2) NUMBITS(1) [],
+    ],
+    UsbSts [
+        INTERRUPT OFFSET(0) NUMBITS(1) [],
+        ERROR OFFSET(1) NUMBITS(1) [],
+        RESUME OFFSET(2) NUMBITS(1) [],
+        HALTED OFFSET(5) NUMBITS(1) [],
+    ],
+    UsbIntr [
+        TIMEOUT_CRC OFFSET(0) NUMBITS(1) [],
+        RESUME OFFSET(1) NUMBITS(1) [],
+        COMPLETE OFFSET(2) NUMBITS(1) [],
+        SHORT_PACKET OFFSET(3) NUMBITS(1) [],
+    ],
+    PortSc [
+        CONNECTED OFFSET(0) NUMBITS(1) [],
+        CONNECT_CHANGE OFFSET(1) NUMBITS(1) [],
+        ENABLED OFFSET(2) NUMBITS(1) [],
+        ENABLE_CHANGE OFFSET(3) NUMBITS(1) [],
+        ALWAYS_ONE OFFSET(7) NUMBITS(1) [],
+        LOW_SPEED OFFSET(8) NUMBITS(1) [],
+        RESET OFFSET(9) NUMBITS(1) [],
+    ],
+];
+
+register_bitfields![u32,
+    Link [
+        TERMINATE OFFSET(0) NUMBITS(1) [],
+        QUEUE_HEAD OFFSET(1) NUMBITS(1) [],
+    ],
+    TdStatus [
+        /// Minus one, so `0x7ff` is zero bytes.
+        ACTUAL_LENGTH OFFSET(0) NUMBITS(11) [],
+        STATUS OFFSET(16) NUMBITS(8) [],
+        CRC_TIMEOUT OFFSET(18) NUMBITS(1) [],
+        BABBLE OFFSET(20) NUMBITS(1) [],
+        STALLED OFFSET(22) NUMBITS(1) [],
+        ACTIVE OFFSET(23) NUMBITS(1) [],
+        INTERRUPT OFFSET(24) NUMBITS(1) [],
+    ],
+    TdToken [
+        PID OFFSET(0) NUMBITS(8) [
+            Setup = 0x2d,
+            In = 0x69,
+            Out = 0xe1,
+        ],
+        DEVICE OFFSET(8) NUMBITS(7) [],
+        ENDPOINT OFFSET(15) NUMBITS(4) [],
+        /// Encoded like `ACTUAL_LENGTH`.
+        MAX_LENGTH OFFSET(21) NUMBITS(11) [],
+    ],
+];
 
 /// Strict UHCI host controller attached to a [`SharedBus`].
 pub struct UhciController {
@@ -32,9 +88,9 @@ pub struct UhciController {
     irq_line: Option<Line>,
     violations: Vec<Violation>,
 
-    usbcmd: u16,
-    usbsts_w1c: u16,
-    usbintr: u16,
+    usbcmd: Reg<u16, UsbCmd::Register>,
+    usbsts_w1c: Reg<u16, UsbSts::Register>,
+    usbintr: Reg<u16, UsbIntr::Register>,
     frnum: u16,
     frbaseadd: u32,
     sofmod: u8,
@@ -67,12 +123,12 @@ impl UhciController {
             dma: DmaBus::new(DmaConfig::BIT32),
             irq_line: None,
             violations: Vec::new(),
-            usbcmd: 0,
-            usbsts_w1c: 0,
-            usbintr: 0,
+            usbcmd: Reg::default(),
+            usbsts_w1c: Reg::default(),
+            usbintr: Reg::default(),
             frnum: 0,
             frbaseadd: 0,
-            sofmod: 0x40,
+            sofmod: SOFMOD_RESET,
             last_frame_ns: 0,
             pipes: BTreeMap::new(),
         }
@@ -86,10 +142,12 @@ impl UhciController {
     }
 
     pub fn interrupt_pending(&self) -> bool {
-        let int_ok = (self.usbsts_w1c & 1 != 0) && (self.usbintr & 0x0c != 0);
-        let err_ok = (self.usbsts_w1c & 2 != 0) && (self.usbintr & 0x01 != 0);
-        let res_ok = (self.usbsts_w1c & 4 != 0) && (self.usbintr & 0x02 != 0);
-        int_ok || err_ok || res_ok
+        let (status, enabled) = (self.usbsts_w1c, self.usbintr);
+        let completed = status.is_set(UsbSts::INTERRUPT)
+            && enabled.any_matching_bits_set(UsbIntr::COMPLETE::SET + UsbIntr::SHORT_PACKET::SET);
+        let failed = status.is_set(UsbSts::ERROR) && enabled.is_set(UsbIntr::TIMEOUT_CRC);
+        let resumed = status.is_set(UsbSts::RESUME) && enabled.is_set(UsbIntr::RESUME);
+        completed || failed || resumed
     }
 
     /// Also run every tick, so a change of `COMMAND.INTX_DISABLE` takes effect.
@@ -148,19 +206,19 @@ impl UhciController {
 
     pub fn check_quiesced(&mut self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
-        if self.usbcmd & 1 != 0 {
+        if self.usbcmd.is_set(UsbCmd::RUN) {
             errs.push("UHCI USBCMD.RS is still set after handoff".into());
         }
-        if self.usbintr & 0x0f != 0 {
+        if self.usbintr.get() != 0 {
             errs.push(format!(
                 "UHCI USBINTR={:#x} still has enabled interrupts after handoff",
-                self.usbintr
+                self.usbintr.get()
             ));
         }
-        if self.usbsts_w1c & 0x1f != 0 {
+        if self.usbsts_w1c.get() != 0 {
             errs.push(format!(
                 "UHCI USBSTS={:#x} still has latched status bits after handoff",
-                self.usbsts_w1c
+                self.usbsts_w1c.get()
             ));
         }
         for v in &self.violations {
@@ -174,7 +232,7 @@ impl UhciController {
 
     pub fn next_event_ns(&self) -> Option<u64> {
         let mut earliest = self.bus.borrow().next_event_ns();
-        if self.usbcmd & 1 != 0 {
+        if self.usbcmd.is_set(UsbCmd::RUN) {
             let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
             earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
         }
@@ -182,35 +240,26 @@ impl UhciController {
     }
 
     fn read_portsc(&self, index: usize) -> u16 {
+        let mut val = Reg::<u16, PortSc::Register>::default();
+        val.write(PortSc::ALWAYS_ONE::SET);
         let bus = self.bus.borrow();
-        let Some(port) = bus.ports.get(self.port_offset + index) else {
-            return 0x0080;
-        };
-        if port.owner != self.owner {
-            return 0x0080;
+        let port = bus.ports.get(self.port_offset + index);
+        if let Some(port) = port.filter(|port| port.owner == self.owner) {
+            let low_speed = port.is_connected()
+                && port
+                    .device
+                    .as_ref()
+                    .is_some_and(|dev| dev.speed() == UsbSpeed::Low);
+            val.modify(
+                PortSc::CONNECTED.val(port.is_connected().into())
+                    + PortSc::LOW_SPEED.val(low_speed.into())
+                    + PortSc::CONNECT_CHANGE.val(port.connect_change.into())
+                    + PortSc::ENABLED.val(port.is_enabled().into())
+                    + PortSc::ENABLE_CHANGE.val(port.enable_change.into())
+                    + PortSc::RESET.val(port.is_resetting().into()),
+            );
         }
-        let mut val: u16 = 0x0080;
-        if port.is_connected() {
-            val |= 1 << 0;
-            if let Some(dev) = port.device.as_ref()
-                && dev.speed() == UsbSpeed::Low
-            {
-                val |= 1 << 8;
-            }
-        }
-        if port.connect_change {
-            val |= 1 << 1;
-        }
-        if port.is_enabled() {
-            val |= 1 << 2;
-        }
-        if port.enable_change {
-            val |= 1 << 3;
-        }
-        if port.is_resetting() {
-            val |= 1 << 9;
-        }
-        val
+        val.get()
     }
 
     fn write_portsc(&mut self, index: usize, val: u16) {
@@ -221,18 +270,18 @@ impl UhciController {
         if port.owner != self.owner {
             return;
         }
-        if val & (1 << 1) != 0 {
+        let val = Reg::<u16, PortSc::Register>::new(val);
+        if val.is_set(PortSc::CONNECT_CHANGE) {
             port.connect_change = false;
         }
-        if val & (1 << 3) != 0 {
+        if val.is_set(PortSc::ENABLE_CHANGE) {
             port.enable_change = false;
         }
-        let pr = val & (1 << 9) != 0;
-        if pr {
+        if val.is_set(PortSc::RESET) {
             port.start_reset(None);
         } else if port.is_resetting() {
-            port.finish_reset(val & (1 << 2) != 0);
-        } else if val & (1 << 2) != 0 && port.is_connected() {
+            port.finish_reset(val.is_set(PortSc::ENABLED));
+        } else if val.is_set(PortSc::ENABLED) && port.is_connected() {
             port.link = crate::bus::Link::Enabled;
         } else {
             port.disable();
@@ -240,12 +289,12 @@ impl UhciController {
     }
 
     fn hcreset(&mut self) {
-        self.usbcmd = 0;
-        self.usbsts_w1c = 0;
-        self.usbintr = 0;
+        self.usbcmd.set(0);
+        self.usbsts_w1c.set(0);
+        self.usbintr.set(0);
         self.frnum = 0;
         self.frbaseadd = 0;
-        self.sofmod = 0x40;
+        self.sofmod = SOFMOD_RESET;
         self.pipes.clear();
         self.update_irq();
         let mut bus = self.bus.borrow_mut();
@@ -262,7 +311,7 @@ impl UhciController {
     pub fn process(&mut self, ram: &mut Ram) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
-        if self.usbcmd & 1 == 0 || self.frbaseadd == 0 {
+        if !self.usbcmd.is_set(UsbCmd::RUN) || self.frbaseadd == 0 {
             return;
         }
         if now >= self.last_frame_ns + FRAME_NS {
@@ -271,21 +320,20 @@ impl UhciController {
             self.frnum = self.frnum.wrapping_add(steps) & 0x7ff;
         }
         let frame = u64::from(self.frnum & 0x3ff);
-        let Some(mut link) = self.dma.read_u32(
-            ram,
-            "uhci_fl",
-            u64::from(self.frbaseadd & !0xfff) + frame * 4,
-            4,
-        ) else {
+        let Some(mut link) =
+            self.dma
+                .read_u32(ram, "uhci_fl", u64::from(self.frbaseadd) + frame * 4, 4)
+        else {
             return;
         };
 
         for _ in 0..64 {
-            if link & 1 != 0 {
+            let flags = Reg::<u32, Link::Register>::new(link);
+            if flags.is_set(Link::TERMINATE) {
                 break;
             }
-            let addr = u64::from(link & !0xf);
-            if link & 2 != 0 {
+            let addr = u64::from(link & LINK_ADDRESS);
+            if flags.is_set(Link::QUEUE_HEAD) {
                 let Some(hlink) = self.dma.read_u32(ram, "uhci_qh_h", addr, 16) else {
                     break;
                 };
@@ -293,10 +341,11 @@ impl UhciController {
                     break;
                 };
                 for _ in 0..32 {
-                    if elink & 1 != 0 || elink & 2 != 0 {
+                    let flags = Reg::<u32, Link::Register>::new(elink);
+                    if flags.is_set(Link::TERMINATE) || flags.is_set(Link::QUEUE_HEAD) {
                         break;
                     }
-                    let td_addr = u64::from(elink & !0xf);
+                    let td_addr = u64::from(elink & LINK_ADDRESS);
                     let (next_td, retired) = self.execute_td(ram, td_addr);
                     if !retired {
                         break;
@@ -316,34 +365,33 @@ impl UhciController {
     /// Returns `(next_link_pointer, retired)`.
     fn execute_td(&mut self, ram: &mut Ram, td_addr: u64) -> (u32, bool) {
         let Some(link) = self.dma.read_u32(ram, "uhci_td_link", td_addr, 16) else {
-            return (1, false);
+            return (Link::TERMINATE::SET.value, false);
         };
         let Some(ctrl_sts) = self.dma.read_u32(ram, "uhci_td_cs", td_addr + 4, 4) else {
-            return (1, false);
+            return (Link::TERMINATE::SET.value, false);
         };
-        if ctrl_sts & (1 << 23) == 0 {
+        let mut status = Reg::<u32, TdStatus::Register>::new(ctrl_sts);
+        if !status.is_set(TdStatus::ACTIVE) {
             return (link, false);
         }
         let Some(token) = self.dma.read_u32(ram, "uhci_td_tok", td_addr + 8, 4) else {
-            return (1, false);
+            return (Link::TERMINATE::SET.value, false);
         };
         let Some(buf) = self.dma.read_u32(ram, "uhci_td_buf", td_addr + 12, 4) else {
-            return (1, false);
+            return (Link::TERMINATE::SET.value, false);
         };
 
-        let pid = match token & 0xff {
-            0x2d => Some(Pid::Setup),
-            0x69 => Some(Pid::In),
-            0xe1 => Some(Pid::Out),
-            _ => None,
-        };
-        let dev_addr = ((token >> 8) & 0x7f) as u8;
-        let endpoint = ((token >> 15) & 0x0f) as u8;
-        let max_len_raw = (token >> 21) & 0x7ff;
-        let max_len = if max_len_raw == 0x7ff {
-            0
-        } else {
-            (max_len_raw + 1) as usize
+        let token = Reg::<u32, TdToken::Register>::new(token);
+        let pid = token
+            .read_as_enum(TdToken::PID)
+            .map(|pid: TdToken::PID::Value| match pid {
+                TdToken::PID::Value::Setup => Pid::Setup,
+                TdToken::PID::Value::In => Pid::In,
+                TdToken::PID::Value::Out => Pid::Out,
+            });
+        let max_len = match token.read(TdToken::MAX_LENGTH) {
+            0x7ff => 0,
+            len => len as usize + 1,
         };
 
         let result = transaction::run(
@@ -352,8 +400,8 @@ impl UhciController {
             &mut self.violations,
             Target {
                 owner: self.owner,
-                address: dev_addr,
-                endpoint,
+                address: token.read(TdToken::DEVICE) as u8,
+                endpoint: token.read(TdToken::ENDPOINT) as u8,
             },
             pid,
             max_len,
@@ -380,39 +428,40 @@ impl UhciController {
                             &data[..copied],
                         )
                     {
-                        let new_cs = (ctrl_sts & !TD_CS_ACTIVE) | TD_CS_STALLED | TD_CS_CRC_TIMEOUT;
+                        status.modify(
+                            TdStatus::ACTIVE::CLEAR
+                                + TdStatus::STALLED::SET
+                                + TdStatus::CRC_TIMEOUT::SET,
+                        );
                         self.dma
-                            .write_u32(ram, "uhci_td_err", td_addr + 4, 4, new_cs);
-                        self.usbsts_w1c |= USBSTS_ERR_INT;
+                            .write_u32(ram, "uhci_td_err", td_addr + 4, 4, status.get());
+                        self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                         return (link, false);
                     }
                     copied
                 } else {
                     max_len
                 };
-                let act_len = if actual == 0 {
-                    0x7ff
-                } else {
-                    (actual - 1) as u32
-                };
-                let new_cs = (ctrl_sts & !(0xff << 16) & !0x7ff) | act_len;
+                // Zero bytes wrap to 0x7ff.
+                let actual = (actual as u32).wrapping_sub(1);
+                status.modify(TdStatus::STATUS.val(0) + TdStatus::ACTUAL_LENGTH.val(actual));
                 self.dma
-                    .write_u32(ram, "uhci_td_wb", td_addr + 4, 4, new_cs);
-                if ctrl_sts & (1 << 24) != 0 {
-                    self.usbsts_w1c |= 1;
+                    .write_u32(ram, "uhci_td_wb", td_addr + 4, 4, status.get());
+                if status.is_set(TdStatus::INTERRUPT) {
+                    self.usbsts_w1c.modify(UsbSts::INTERRUPT::SET);
                 }
                 (link, true)
             }
             TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
-                let err = match result {
-                    TransferResult::Stall => 1 << 22,
-                    TransferResult::Babble => (1 << 22) | (1 << 20),
-                    _ => (1 << 22) | (1 << 18),
-                };
-                let new_cs = (ctrl_sts & !(1 << 23)) | err;
+                status.modify(TdStatus::ACTIVE::CLEAR + TdStatus::STALLED::SET);
+                match result {
+                    TransferResult::Stall => {}
+                    TransferResult::Babble => status.modify(TdStatus::BABBLE::SET),
+                    _ => status.modify(TdStatus::CRC_TIMEOUT::SET),
+                }
                 self.dma
-                    .write_u32(ram, "uhci_td_err", td_addr + 4, 4, new_cs);
-                self.usbsts_w1c |= 2;
+                    .write_u32(ram, "uhci_td_err", td_addr + 4, 4, status.get());
+                self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                 (link, false)
             }
         }
@@ -422,20 +471,13 @@ impl UhciController {
 impl Device for UhciController {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let mut r = femu_bus::block::Read::new(offset, width);
-        r.supply(0x00, 2, u64::from(self.usbcmd));
+        r.supply(0x00, 2, u64::from(self.usbcmd.get()));
         if r.touches(0x02, 2) {
-            let halted = if self.usbcmd & USBCMD_RUN_STOP == 0 {
-                USBSTS_HCHALTED
-            } else {
-                0
-            };
-            r.supply(
-                0x02,
-                2,
-                u64::from((self.usbsts_w1c & USBSTS_W1C_MASK) | halted),
-            );
+            let mut status = self.usbsts_w1c;
+            status.modify(UsbSts::HALTED.val((!self.usbcmd.is_set(UsbCmd::RUN)).into()));
+            r.supply(0x02, 2, u64::from(status.get()));
         }
-        r.supply(0x04, 2, u64::from(self.usbintr));
+        r.supply(0x04, 2, u64::from(self.usbintr.get()));
         r.supply(0x06, 2, u64::from(self.frnum));
         r.supply(0x08, 4, u64::from(self.frbaseadd));
         r.supply(0x0c, 1, u64::from(self.sofmod));
@@ -451,19 +493,20 @@ impl Device for UhciController {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         match offset {
             0x00 => {
-                let v = value as u16;
-                if v & 0x06 != 0 {
+                let cmd = Reg::<u16, UsbCmd::Register>::new(value as u16);
+                if cmd.is_set(UsbCmd::HOST_RESET) || cmd.is_set(UsbCmd::GLOBAL_RESET) {
                     self.hcreset();
                 } else {
-                    self.usbcmd = v;
+                    self.usbcmd = cmd;
                 }
             }
             0x02 => {
-                self.usbsts_w1c &= !((value as u16) & 0x1f);
+                let status = self.usbsts_w1c.get() & !(value as u16 & USBSTS_W1C_MASK);
+                self.usbsts_w1c.set(status);
                 self.update_irq();
             }
             0x04 => {
-                self.usbintr = (value as u16) & 0x0f;
+                self.usbintr.set(value as u16 & USBINTR_MASK);
                 self.update_irq();
             }
             0x06 => self.frnum = (value as u16) & 0x7ff,
