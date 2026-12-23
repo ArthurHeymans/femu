@@ -10,11 +10,71 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use femu_bus::{Clock, Device, Latch, Width};
+use zerocopy::little_endian::{U16, U32};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::ucsi::{SYSTEM_FLAG_UCSI_EVENT, UcsiPpm, UsbCEvent};
 
 const EC_LPC_STATUS_FROM_HOST: u8 = 0x02;
 const EC_CMD_V3_TRIGGER: u8 = 0xda;
+
+const EC_HOST_VERSION: u8 = 3;
+const PACKET_LEN: usize = 256;
+const EC_RES_SUCCESS: u16 = 0;
+const EC_RES_INVALID_PARAM: u16 = 3;
+const EC_IMAGE_RO: u32 = 1;
+
+/// `struct ec_host_request`, followed by `data_len` bytes of parameters.
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct HostRequest {
+    struct_version: u8,
+    checksum: u8,
+    command: U16,
+    command_version: u8,
+    _reserved: u8,
+    data_len: U16,
+}
+
+/// `struct ec_host_response`, followed by `data_len` bytes of results.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct HostResponse {
+    struct_version: u8,
+    checksum: u8,
+    result: U16,
+    data_len: U16,
+    _reserved: U16,
+}
+
+const MAX_DATA_LEN: usize = PACKET_LEN - size_of::<HostRequest>();
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct VersionResponse {
+    ro: [u8; 32],
+    rw: [u8; 32],
+    _reserved: [u8; 32],
+    current_image: U32,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct ProtocolInfo {
+    /// One bit per supported packet version.
+    versions: U32,
+    max_request: U16,
+    max_response: U16,
+    flags: U32,
+}
+
+/// The byte that makes `packet` sum to zero.
+fn checksum(packet: &[u8]) -> u8 {
+    packet
+        .iter()
+        .fold(0u8, |sum, &byte| sum.wrapping_add(byte))
+        .wrapping_neg()
+}
 
 const EC_CMD_PROTO_VERSION: u16 = 0x0000;
 const EC_CMD_HELLO: u16 = 0x0001;
@@ -225,7 +285,7 @@ enum Pulse {
 
 /// Shared ChromeOS EC state backing the ACPI, host command and memmap ports.
 pub struct ChromeEcState {
-    packet: [u8; 256],
+    packet: [u8; PACKET_LEN],
     memmap: [u8; 256],
     pub extended: Latch<256>,
     clock: Clock,
@@ -273,7 +333,7 @@ impl ChromeEcState {
         power.publish(&mut memmap, &mut extended);
         ucsi.publish(&mut extended);
         Self {
-            packet: [0u8; 256],
+            packet: [0; PACKET_LEN],
             memmap,
             extended,
             clock,
@@ -495,78 +555,81 @@ impl ChromeEcState {
 
     fn handle_v3_command(&mut self) {
         self.commands += 1;
-        let version = self.packet[0];
-        let cmd = u16::from_le_bytes([self.packet[2], self.packet[3]]);
-        let data_len = u16::from_le_bytes([self.packet[6], self.packet[7]]) as usize;
-        if version != 3 || data_len > 248 {
-            self.write_v3_response(3, &[]); // EC_RES_INVALID_PARAM
+        let (&request, data) = HostRequest::ref_from_prefix(&self.packet).unwrap();
+        let (&parameter, _) = U32::ref_from_prefix(data).unwrap();
+        let data_len = usize::from(request.data_len.get());
+        if request.struct_version != EC_HOST_VERSION || data_len > MAX_DATA_LEN {
+            self.write_v3_response(EC_RES_INVALID_PARAM, &[]);
             return;
         }
-        match cmd {
-            EC_CMD_PROTO_VERSION => self.write_v3_response(0, &3u32.to_le_bytes()),
+        match request.command.get() {
+            EC_CMD_PROTO_VERSION => {
+                self.write_v3_response(EC_RES_SUCCESS, &u32::from(EC_HOST_VERSION).to_le_bytes())
+            }
             EC_CMD_HELLO => {
-                let in_val = u32::from_le_bytes([
-                    self.packet[8],
-                    self.packet[9],
-                    self.packet[10],
-                    self.packet[11],
-                ]);
-                self.write_v3_response(0, &in_val.wrapping_add(0x0102_0304).to_le_bytes());
+                let reply = U32::new(parameter.get().wrapping_add(0x0102_0304));
+                self.write_v3_response(EC_RES_SUCCESS, reply.as_bytes());
             }
             EC_CMD_GET_VERSION => {
-                let mut resp = [0u8; 100];
-                resp[..10].copy_from_slice(b"lotus_v3.0");
-                resp[32..42].copy_from_slice(b"lotus_v3.0");
-                resp[96..100].copy_from_slice(&1u32.to_le_bytes()); // EC_IMAGE_RO
-                self.write_v3_response(0, &resp);
+                let mut version = [0; 32];
+                version[..10].copy_from_slice(b"lotus_v3.0");
+                let response = VersionResponse {
+                    ro: version,
+                    rw: version,
+                    _reserved: [0; 32],
+                    current_image: EC_IMAGE_RO.into(),
+                };
+                self.write_v3_response(EC_RES_SUCCESS, response.as_bytes());
             }
             EC_CMD_GET_PROTOCOL_INFO => {
-                let mut resp = [0u8; 12];
-                resp[0..4].copy_from_slice(&(1u32 << 3).to_le_bytes()); // v3
-                resp[4..6].copy_from_slice(&256u16.to_le_bytes()); // max_req
-                resp[6..8].copy_from_slice(&256u16.to_le_bytes()); // max_resp
-                self.write_v3_response(0, &resp);
+                let response = ProtocolInfo {
+                    versions: (1 << EC_HOST_VERSION).into(),
+                    max_request: (PACKET_LEN as u16).into(),
+                    max_response: (PACKET_LEN as u16).into(),
+                    flags: U32::ZERO,
+                };
+                self.write_v3_response(EC_RES_SUCCESS, response.as_bytes());
             }
-            EC_CMD_GET_FEATURES => self.write_v3_response(0, &[0u8; 8]),
+            EC_CMD_GET_FEATURES => self.write_v3_response(EC_RES_SUCCESS, &[0u8; 8]),
             EC_CMD_HOST_EVENT_GET_SCI_MASK => {
-                self.write_v3_response(0, &(self.sci_mask() as u32).to_le_bytes())
+                self.write_v3_response(EC_RES_SUCCESS, &(self.sci_mask() as u32).to_le_bytes())
             }
             EC_CMD_HOST_EVENT_SET_SCI_MASK => {
                 if data_len != 4 {
-                    self.write_v3_response(3, &[]);
+                    self.write_v3_response(EC_RES_INVALID_PARAM, &[]);
                     return;
                 }
-                self.runtime_mask =
-                    u32::from_le_bytes(self.packet[8..12].try_into().unwrap()).into();
+                self.runtime_mask = parameter.get().into();
                 self.signal_pending();
-                self.write_v3_response(0, &[]);
+                self.write_v3_response(EC_RES_SUCCESS, &[]);
             }
             EC_CMD_NON_ACPI_NOTIFY => {
                 self.check_ready = None;
                 let flags = self.extended.read(0, Width::B1);
                 self.extended.write(0, Width::B1, flags & !1);
-                self.write_v3_response(0, &[]);
+                self.write_v3_response(EC_RES_SUCCESS, &[]);
             }
             EC_CMD_ACPI_NOTIFY => {
                 self.check_ready = Some(self.clock.now() + READY_POLL_NS);
-                self.write_v3_response(0, &[]);
+                self.write_v3_response(EC_RES_SUCCESS, &[]);
             }
-            _ => self.write_v3_response(0, &[]),
+            _ => self.write_v3_response(EC_RES_SUCCESS, &[]),
         }
     }
 
     fn write_v3_response(&mut self, result: u16, payload: &[u8]) {
-        let len = payload.len().min(248);
+        let payload = &payload[..payload.len().min(MAX_DATA_LEN)];
+        let mut header = HostResponse {
+            struct_version: EC_HOST_VERSION,
+            checksum: 0,
+            result: result.into(),
+            data_len: (payload.len() as u16).into(),
+            _reserved: U16::ZERO,
+        };
+        header.checksum = checksum(&[header.as_bytes(), payload].concat());
+        let packet = [header.as_bytes(), payload].concat();
         self.packet.fill(0);
-        self.packet[0] = 3; // struct_version = 3
-        self.packet[1] = 0; // checksum placeholder
-        self.packet[2..4].copy_from_slice(&result.to_le_bytes());
-        self.packet[4..6].copy_from_slice(&(len as u16).to_le_bytes());
-        self.packet[8..8 + len].copy_from_slice(&payload[..len]);
-        let sum = self.packet[..8 + len]
-            .iter()
-            .fold(0u8, |acc, &b| acc.wrapping_add(b));
-        self.packet[1] = sum.wrapping_neg();
+        self.packet[..packet.len()].copy_from_slice(&packet);
         self.status &= !EC_LPC_STATUS_FROM_HOST;
     }
 }
