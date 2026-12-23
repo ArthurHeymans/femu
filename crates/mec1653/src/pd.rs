@@ -15,6 +15,53 @@
 //! (completing at once). Unmodeled registers read back their TRM length of
 //! zeros and are counted.
 
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u32,
+    /// Bits 31:0 of the Status register.
+    STATUS [
+        PLUG_PRESENT OFFSET(0) NUMBITS(1) [],
+        CONNECTION OFFSET(1) NUMBITS(3) [
+            /// Connected, without Ra seen before.
+            Connected = 0b110,
+        ],
+        VBUS OFFSET(20) NUMBITS(2) [
+            /// At a negotiated level other than 5 V.
+            Negotiated = 0b10,
+        ],
+        USB_HOST OFFSET(22) NUMBITS(2) [
+            /// A PD source without USB data.
+            PdNoUsb = 0b01,
+        ],
+    ],
+    /// USB PD fixed supply PDO.
+    FIXED_PDO [
+        /// In units of 10 mA.
+        CURRENT OFFSET(0) NUMBITS(10) [],
+        /// In units of 50 mV.
+        VOLTAGE OFFSET(10) NUMBITS(10) [],
+        /// Peak current, role and capability bits.
+        FLAGS OFFSET(20) NUMBITS(10) [],
+    ],
+    /// USB PD fixed supply RDO.
+    FIXED_RDO [
+        MAX_CURRENT OFFSET(0) NUMBITS(10) [],
+        CURRENT OFFSET(10) NUMBITS(10) [],
+        OBJECT_POSITION OFFSET(28) NUMBITS(3) [],
+    ]
+];
+
+register_bitfields![u16,
+    POWER_STATUS [
+        CONNECTED OFFSET(0) NUMBITS(1) [],
+        /// The connection provides power, so the port is a sink.
+        SINK OFFSET(1) NUMBITS(1) [],
+        CURRENT OFFSET(2) NUMBITS(2) [
+            PdContract = 0b11,
+        ],
+    ]
+];
+
 /// 8-bit SMBus addresses of the two ports on SMB05.
 pub const PD_ADDR8: [u8; 2] = [0x46, 0x4e];
 /// SMBus port of the EC's I2C1 link to the TPS65988.
@@ -135,7 +182,9 @@ pub struct Adapter {
 impl Adapter {
     /// Fixed-supply PDO: 50 mV and 10 mA units (USB PD r3.0 Table 6-9).
     pub const fn fixed(mv: u32, ma: u32) -> u32 {
-        ((mv / 50) << 10) | (ma / 10)
+        let (voltage, current) = (mv / 50, ma / 10);
+        assert!(voltage < 1 << 10 && current < 1 << 10, "PDO out of range");
+        FIXED_PDO::VOLTAGE.val(voltage).value | FIXED_PDO::CURRENT.val(current).value
     }
 
     /// A 20 V source with the usual 5/9/15/20 V ladder.
@@ -331,11 +380,16 @@ impl Tps65988 {
         );
         let p = &mut self.ports[port];
         let pdo = adapter.pdos[adapter.selected];
-        // Status: PlugPresent, ConnState 110b (Rd, no Ra), sink, UFP,
-        // VBUS at a negotiated level, PD source without USB data.
-        p.set_word(REG_STATUS, 1 | (0b110 << 1) | (0b10 << 20) | (0b01 << 22));
-        // Power Status: connection, provides power (we sink), PD contract.
-        p.set_word(REG_POWER_STATUS, 1 | (1 << 1) | (0b11 << 2));
+        // The data role bits stay clear: UFP.
+        let status = STATUS::PLUG_PRESENT::SET
+            + STATUS::CONNECTION::Connected
+            + STATUS::VBUS::Negotiated
+            + STATUS::USB_HOST::PdNoUsb;
+        p.set_word(REG_STATUS, status.value.into());
+        let power = POWER_STATUS::CONNECTED::SET
+            + POWER_STATUS::SINK::SET
+            + POWER_STATUS::CURRENT::PdContract;
+        p.set_word(REG_POWER_STATUS, power.value.into());
         let caps = p.reg_mut(REG_RX_SOURCE_CAPS).unwrap();
         caps.fill(0);
         caps[0] = adapter.pdos.len() as u8;
@@ -344,12 +398,15 @@ impl Tps65988 {
         }
         let active = p.reg_mut(REG_ACTIVE_PDO).unwrap();
         active[..4].copy_from_slice(&pdo.to_le_bytes());
-        let flags = (adapter.pdos[0] >> 20) & 0x3ff;
-        active[4..].copy_from_slice(&(flags as u16).to_le_bytes());
-        // RDO: object position, operating and maximum current from the PDO.
-        let ma10 = pdo & 0x3ff;
-        let rdo = ((adapter.selected as u32 + 1) << 28) | (ma10 << 10) | ma10;
-        p.set_word(REG_ACTIVE_RDO, u64::from(rdo));
+        let first = LocalRegisterCopy::<u32, FIXED_PDO::Register>::new(adapter.pdos[0]);
+        let flags = first.read(FIXED_PDO::FLAGS) as u16;
+        active[4..].copy_from_slice(&flags.to_le_bytes());
+        let pdo = LocalRegisterCopy::<u32, FIXED_PDO::Register>::new(pdo);
+        let current = pdo.read(FIXED_PDO::CURRENT);
+        let rdo = FIXED_RDO::OBJECT_POSITION.val(adapter.selected as u32 + 1)
+            + FIXED_RDO::CURRENT.val(current)
+            + FIXED_RDO::MAX_CURRENT.val(current);
+        p.set_word(REG_ACTIVE_RDO, rdo.value.into());
         p.contract = if self.wait_srdy {
             PortContract::AwaitingSrdy(adapter)
         } else {
