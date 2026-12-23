@@ -330,14 +330,25 @@ impl Thermal {
 }
 
 mod pwm {
+    use tock_registers::{LocalRegisterCopy, register_bitfields};
+
     use super::{CLOCK_LOW_DIV, MCLK_HZ, NS_PER_SEC};
 
+    register_bitfields![u16,
+        CONFIG [
+            ENABLE OFFSET(0) NUMBITS(1) [],
+            CLOCK_LOW OFFSET(1) NUMBITS(1) [],
+            INVERT OFFSET(2) NUMBITS(1) [],
+            /// Minus one.
+            PREDIVIDER OFFSET(3) NUMBITS(4) [],
+        ],
+    ];
+
     const BASE: u32 = 0x00f0_5880;
-    const CFG_ENABLE: u16 = 1 << 0;
-    const CFG_CLK_LOW: u16 = 1 << 1;
-    const CFG_INVERT: u16 = 1 << 2;
-    const CFG_PREDIV_MASK: u16 = 0x0078;
-    const CFG_VALID_MASK: u16 = CFG_ENABLE | CFG_CLK_LOW | CFG_INVERT | CFG_PREDIV_MASK;
+    const CFG_VALID_MASK: u16 = CONFIG::ENABLE::SET.value
+        | CONFIG::CLOCK_LOW::SET.value
+        | CONFIG::INVERT::SET.value
+        | CONFIG::PREDIVIDER::SET.value;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Reg {
@@ -392,21 +403,25 @@ mod pwm {
             }
         }
 
-        const fn enabled(&self) -> bool {
-            (self.config & CFG_ENABLE) != 0
+        fn config(&self) -> LocalRegisterCopy<u16, CONFIG::Register> {
+            LocalRegisterCopy::new(self.config)
         }
 
-        const fn is_toggling(&self) -> bool {
+        fn enabled(&self) -> bool {
+            self.config().is_set(CONFIG::ENABLE)
+        }
+
+        fn is_toggling(&self) -> bool {
             self.enabled() && self.on_time != 0 && self.off_time != 0
         }
 
-        const fn period_ns(&self) -> Option<u64> {
+        fn period_ns(&self) -> Option<u64> {
             if !self.is_toggling() {
                 return None;
             }
             let ticks = (self.on_time as u64 + 1) + (self.off_time as u64 + 1);
-            let prediv = ((self.config & CFG_PREDIV_MASK) >> 3) as u64 + 1;
-            let clk_mul = if (self.config & CFG_CLK_LOW) != 0 {
+            let prediv = u64::from(self.config().read(CONFIG::PREDIVIDER)) + 1;
+            let clk_mul = if self.config().is_set(CONFIG::CLOCK_LOW) {
                 CLOCK_LOW_DIV
             } else {
                 1
@@ -457,7 +472,7 @@ mod pwm {
                 (0, _) => 0,
                 (on, off) => (u64::from(on) + 1) * 1_000_000 / (u64::from(on) + u64::from(off) + 2),
             };
-            if self.config & CFG_INVERT == 0 {
+            if !self.config().is_set(CONFIG::INVERT) {
                 high
             } else {
                 1_000_000 - high
@@ -502,8 +517,8 @@ mod pwm {
                         return false;
                     }
                     let was_enabled = self.enabled();
-                    let timing_changed = (self.config & (CFG_CLK_LOW | CFG_PREDIV_MASK))
-                        != (val & (CFG_CLK_LOW | CFG_PREDIV_MASK));
+                    let clock = CONFIG::CLOCK_LOW::SET.value | CONFIG::PREDIVIDER::SET.value;
+                    let timing_changed = (self.config ^ val) & clock != 0;
                     self.config = val;
                     let now_enabled = self.enabled();
                     if !now_enabled {
@@ -559,33 +574,49 @@ mod pwm {
 }
 
 mod tach {
+    use tock_registers::{LocalRegisterCopy, register_bitfields};
+
     use super::{clow_ns, clow_ticks};
+
+    register_bitfields![u32,
+        CONTROL [
+            LIMIT_IRQ_EN OFFSET(0) NUMBITS(1) [],
+            ENABLE OFFSET(1) NUMBITS(1) [],
+            FILTER_EN OFFSET(8) NUMBITS(1) [],
+            PERIOD_CAPTURE OFFSET(10) NUMBITS(1) [],
+            EDGES OFFSET(11) NUMBITS(2) [
+                Two = 0,
+                Three = 1,
+                Five = 2,
+                Nine = 3,
+            ],
+            CAPTURE_IRQ_EN OFFSET(14) NUMBITS(1) [],
+            INPUT_IRQ_EN OFFSET(15) NUMBITS(1) [],
+            /// The latched counter. Read only.
+            COUNT OFFSET(16) NUMBITS(16) [],
+        ],
+        STATUS [
+            OUT_OF_LIMIT OFFSET(0) NUMBITS(1) [],
+            PIN OFFSET(1) NUMBITS(1) [],
+            TOGGLED OFFSET(2) NUMBITS(1) [],
+            CAPTURED OFFSET(3) NUMBITS(1) [],
+        ],
+    ];
 
     const BASE: u32 = 0x00f0_6000;
 
-    const CTRL_OOL_INT_EN: u32 = 1 << 0;
-    const CTRL_ENABLE: u32 = 1 << 1;
-    const CTRL_FILTER_EN: u32 = 1 << 8;
-    const CTRL_MODE1: u32 = 1 << 10;
-    const CTRL_EDGES_SHIFT: u32 = 11;
-    const CTRL_EDGES_MASK: u32 = 0b11 << CTRL_EDGES_SHIFT;
-    const CTRL_CR_INT_EN: u32 = 1 << 14;
-    const CTRL_INPUT_INT_EN: u32 = 1 << 15;
-    const CTRL_WRITABLE_MASK: u32 = CTRL_OOL_INT_EN
-        | CTRL_ENABLE
-        | CTRL_FILTER_EN
-        | CTRL_MODE1
-        | CTRL_EDGES_MASK
-        | CTRL_CR_INT_EN
-        | CTRL_INPUT_INT_EN;
-    const CTRL_RESERVED_LOW16_MASK: u32 = 0x0000_ffff & !CTRL_WRITABLE_MASK;
+    const CTRL_WRITABLE_MASK: u32 = CONTROL::LIMIT_IRQ_EN::SET.value
+        | CONTROL::ENABLE::SET.value
+        | CONTROL::FILTER_EN::SET.value
+        | CONTROL::PERIOD_CAPTURE::SET.value
+        | CONTROL::EDGES::SET.value
+        | CONTROL::CAPTURE_IRQ_EN::SET.value
+        | CONTROL::INPUT_IRQ_EN::SET.value;
+    const CTRL_VALID_MASK: u32 = CTRL_WRITABLE_MASK | CONTROL::COUNT::SET.value;
 
-    const STAT_OOL: u32 = 1 << 0;
-    const STAT_PIN: u32 = 1 << 1;
-    const STAT_TOGGLE: u32 = 1 << 2;
-    const STAT_CR: u32 = 1 << 3;
-    const STAT_W1C_MASK: u32 = STAT_OOL | STAT_TOGGLE | STAT_CR;
-    const STAT_VALID_MASK: u32 = STAT_W1C_MASK | STAT_PIN;
+    const STAT_W1C_MASK: u32 =
+        STATUS::OUT_OF_LIMIT::SET.value | STATUS::TOGGLED::SET.value | STATUS::CAPTURED::SET.value;
+    const STAT_VALID_MASK: u32 = STAT_W1C_MASK | STATUS::PIN::SET.value;
 
     const OVERFLOW_TICKS: u64 = 0xffff;
     const GLITCH_FILTER_TICKS: u64 = 3;
@@ -619,31 +650,15 @@ mod tach {
         PeriodCapture,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Edges {
-        Two,
-        Three,
-        Five,
-        Nine,
-    }
+    use CONTROL::EDGES::Value as Edges;
 
-    impl Edges {
-        const fn from_control(control: u32) -> Self {
-            match (control & CTRL_EDGES_MASK) >> CTRL_EDGES_SHIFT {
-                0 => Self::Two,
-                1 => Self::Three,
-                2 => Self::Five,
-                _ => Self::Nine,
-            }
-        }
-
-        const fn target_count(self) -> u8 {
-            match self {
-                Self::Two => 2,
-                Self::Three => 3,
-                Self::Five => 5,
-                Self::Nine => 9,
-            }
+    /// The edges that end a capture.
+    fn edge_count(edges: Edges) -> u8 {
+        match edges {
+            Edges::Two => 2,
+            Edges::Three => 3,
+            Edges::Five => 5,
+            Edges::Nine => 9,
         }
     }
 
@@ -690,36 +705,49 @@ mod tach {
             }
         }
 
-        const fn enabled(&self) -> bool {
-            (self.control & CTRL_ENABLE) != 0
+        fn control(&self) -> LocalRegisterCopy<u32, CONTROL::Register> {
+            LocalRegisterCopy::new(self.control)
         }
 
-        const fn mode(&self) -> Mode {
-            if (self.control & CTRL_MODE1) != 0 {
+        fn enabled(&self) -> bool {
+            self.control().is_set(CONTROL::ENABLE)
+        }
+
+        /// `EDGES` has two bits, so every value names a count.
+        fn edges(&self) -> Edges {
+            self.control()
+                .read_as_enum(CONTROL::EDGES)
+                .unwrap_or(Edges::Nine)
+        }
+
+        fn mode(&self) -> Mode {
+            if self.control().is_set(CONTROL::PERIOD_CAPTURE) {
                 Mode::PeriodCapture
             } else {
                 Mode::PulseCount
             }
         }
 
-        const fn filter_enabled(&self) -> bool {
-            (self.control & CTRL_FILTER_EN) != 0
+        fn filter_enabled(&self) -> bool {
+            self.control().is_set(CONTROL::FILTER_EN)
         }
 
         pub(super) fn irq_level(&self) -> bool {
-            let cr = (self.status_flags & STAT_CR) != 0 && (self.control & CTRL_CR_INT_EN) != 0;
-            let ool = (self.status_flags & STAT_OOL) != 0 && (self.control & CTRL_OOL_INT_EN) != 0;
-            let tog =
-                (self.status_flags & STAT_TOGGLE) != 0 && (self.control & CTRL_INPUT_INT_EN) != 0;
-            cr || ool || tog
+            let status = LocalRegisterCopy::<u32, STATUS::Register>::new(self.status_flags);
+            let control = self.control();
+            let captured =
+                status.is_set(STATUS::CAPTURED) && control.is_set(CONTROL::CAPTURE_IRQ_EN);
+            let out_of_limit =
+                status.is_set(STATUS::OUT_OF_LIMIT) && control.is_set(CONTROL::LIMIT_IRQ_EN);
+            let toggled = status.is_set(STATUS::TOGGLED) && control.is_set(CONTROL::INPUT_IRQ_EN);
+            captured || out_of_limit || toggled
         }
 
         pub(super) fn read(&self, reg: Reg) -> u32 {
             match reg {
-                Reg::Control => (u32::from(self.latched_count) << 16) | self.control,
+                Reg::Control => CONTROL::COUNT.val(self.latched_count.into()).value | self.control,
                 Reg::Status => {
-                    let pin = if self.filtered_level { STAT_PIN } else { 0 };
-                    self.status_flags | pin
+                    self.status_flags | STATUS::PIN.val(self.filtered_level.into()).value
                 }
                 Reg::HighLimit => u32::from(self.high_limit),
                 Reg::LowLimit => u32::from(self.low_limit),
@@ -729,19 +757,19 @@ mod tach {
         pub(super) fn write(&mut self, reg: Reg, value: u32, now_ns: u64) -> bool {
             match reg {
                 Reg::Control => {
-                    if (value & CTRL_RESERVED_LOW16_MASK) != 0 {
+                    if (value & !CTRL_VALID_MASK) != 0 {
                         return false;
                     }
                     let prev_enable = self.enabled();
                     let prev_mode = self.mode();
-                    let prev_edges = Edges::from_control(self.control);
+                    let prev_edges = self.edges();
                     let prev_filter = self.filter_enabled();
 
                     // Upper 16 bits are read-only latched counter; ignore on write so RMW works.
                     self.control = value & CTRL_WRITABLE_MASK;
 
                     if self.mode() == Mode::PulseCount {
-                        self.status_flags &= !STAT_CR;
+                        self.status_flags &= !STATUS::CAPTURED::SET.value;
                     }
 
                     if prev_filter && !self.filter_enabled() {
@@ -754,7 +782,7 @@ mod tach {
                     } else if self.mode() == Mode::PeriodCapture {
                         let rearm = !prev_enable
                             || prev_mode != Mode::PeriodCapture
-                            || prev_edges != Edges::from_control(self.control);
+                            || prev_edges != self.edges();
                         if rearm {
                             self.capture = CaptureState::Running {
                                 since_ns: now_ns,
@@ -873,7 +901,7 @@ mod tach {
 
         fn handle_overflow(&mut self, overflow_ns: u64) {
             self.latched_count = 0xffff;
-            self.status_flags |= STAT_CR;
+            self.status_flags |= STATUS::CAPTURED::SET.value;
             self.check_limits(0xffff);
             self.capture = CaptureState::Running {
                 since_ns: overflow_ns,
@@ -890,7 +918,7 @@ mod tach {
             if !self.enabled() {
                 return false;
             }
-            self.status_flags |= STAT_TOGGLE;
+            self.status_flags |= STATUS::TOGGLED::SET.value;
 
             match self.mode() {
                 Mode::PulseCount => {
@@ -901,7 +929,7 @@ mod tach {
                     false
                 }
                 Mode::PeriodCapture => {
-                    let target = Edges::from_control(self.control).target_count();
+                    let target = edge_count(self.edges());
                     match self.capture {
                         CaptureState::Idle => {
                             self.capture = CaptureState::Running {
@@ -927,7 +955,7 @@ mod tach {
                                     .min(OVERFLOW_TICKS)
                                     as u16;
                                 self.latched_count = ticks;
-                                self.status_flags |= STAT_CR;
+                                self.status_flags |= STATUS::CAPTURED::SET.value;
                                 self.check_limits(ticks);
                                 // The closing edge starts the next N-edge tach interval.
                                 self.capture = CaptureState::Running {
@@ -950,7 +978,7 @@ mod tach {
 
         fn check_limits(&mut self, count: u16) {
             if count > self.high_limit || count < self.low_limit {
-                self.status_flags |= STAT_OOL;
+                self.status_flags |= STATUS::OUT_OF_LIMIT::SET.value;
             }
         }
     }
@@ -1140,6 +1168,38 @@ mod plant {
 }
 
 mod peci {
+    use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+    register_bitfields![u8,
+        CONTROL [
+            POWER_DOWN OFFSET(0) NUMBITS(1) [],
+            RESET OFFSET(3) NUMBITS(1) [],
+            FIFO_RESET OFFSET(5) NUMBITS(1) [],
+            /// Transmit and receive enable.
+            START OFFSET(6) NUMBITS(2) [
+                Both = 3,
+            ],
+        ],
+        STATUS1 [
+            DONE OFFSET(0) NUMBITS(1) [],
+            ERROR OFFSET(2) NUMBITS(1) [],
+        ],
+        STATUS2 [
+            WRITE_FULL OFFSET(0) NUMBITS(1) [],
+            READ_READY OFFSET(1) NUMBITS(1) [],
+            READ_EMPTY OFFSET(3) NUMBITS(1) [],
+            IDLE OFFSET(7) NUMBITS(1) [],
+        ],
+        ERROR [
+            FRAME OFFSET(0) NUMBITS(1) [],
+            BUS OFFSET(3) NUMBITS(1) [],
+        ],
+        INTERRUPT_ENABLE1 [
+            DONE OFFSET(1) NUMBITS(1) [],
+            ERROR OFFSET(2) NUMBITS(1) [],
+        ],
+    ];
+
     const BASE: u32 = 0x00f0_6400;
     const CPU_TARGET_ADDR: u8 = 0x30;
     const DEFAULT_TEMP_C: i16 = 55;
@@ -1148,25 +1208,7 @@ mod peci {
     const PECI_DIB_REV: u8 = 0x31;
     const PECI_BLK_ID: u8 = 0x01;
 
-    const SCTL_PD: u8 = 1 << 0;
-    const SCTL_RST: u8 = 1 << 3;
-    const SCTL_FRST: u8 = 1 << 5;
-    const SCTL_START_MASK: u8 = (1 << 6) | (1 << 7);
-
-    const STA1_DONE: u8 = 1 << 0;
-    const STA1_ERR: u8 = 1 << 2;
     const STA1_W1C_MASK: u8 = 0x07;
-
-    const STA2_WFF: u8 = 1 << 0;
-    const STA2_RD_READY: u8 = 1 << 1;
-    const STA2_RFE: u8 = 1 << 3;
-    const STA2_IDLE: u8 = 1 << 7;
-
-    const ERR_FERR: u8 = 1 << 0;
-    const ERR_BERR: u8 = 1 << 3;
-
-    const INTEN1_DONE: u8 = 1 << 1;
-    const INTEN1_ERR: u8 = 1 << 2;
 
     const CMD_GET_TEMP: u8 = 0x01;
     const CMD_RD_PKG_CFG: u8 = 0xa1;
@@ -1273,7 +1315,7 @@ mod peci {
                 tx_fifo: VecDeque::with_capacity(FIFO_CAP),
                 rx_fifo: VecDeque::with_capacity(FIFO_CAP),
                 last_wr: 0,
-                ctrl: SCTL_PD,
+                ctrl: CONTROL::POWER_DOWN::SET.value,
                 sta1: 0,
                 err: 0,
                 inten1: 0,
@@ -1306,25 +1348,23 @@ mod peci {
         }
 
         pub(super) fn irq_level(&self) -> bool {
-            let done = (self.sta1 & STA1_DONE) != 0 && (self.inten1 & INTEN1_DONE) != 0;
-            let err = (self.sta1 & STA1_ERR) != 0 && (self.inten1 & INTEN1_ERR) != 0;
-            done || err
+            let status = LocalRegisterCopy::<u8, STATUS1::Register>::new(self.sta1);
+            let enable = LocalRegisterCopy::<u8, INTERRUPT_ENABLE1::Register>::new(self.inten1);
+            let done = status.is_set(STATUS1::DONE) && enable.is_set(INTERRUPT_ENABLE1::DONE);
+            let error = status.is_set(STATUS1::ERROR) && enable.is_set(INTERRUPT_ENABLE1::ERROR);
+            done || error
         }
 
         fn sta2(&self) -> u8 {
             match self.state {
-                State::Busy(_) => STA2_RFE,
+                State::Busy(_) => STATUS2::READ_EMPTY::SET.value,
                 State::Idle | State::PoweredDown => {
-                    let mut v = STA2_IDLE;
-                    if self.tx_fifo.len() >= FIFO_CAP {
-                        v |= STA2_WFF;
-                    }
-                    if self.rx_fifo.is_empty() {
-                        v |= STA2_RFE;
-                    } else {
-                        v |= STA2_RD_READY;
-                    }
-                    v
+                    let empty = self.rx_fifo.is_empty();
+                    (STATUS2::IDLE::SET
+                        + STATUS2::WRITE_FULL.val((self.tx_fifo.len() >= FIFO_CAP).into())
+                        + STATUS2::READ_EMPTY.val(empty.into())
+                        + STATUS2::READ_READY.val((!empty).into()))
+                    .value
                 }
             }
         }
@@ -1406,14 +1446,15 @@ mod peci {
 
         fn write_ctrl(&mut self, val: u8, now_ns: u64) {
             self.ctrl = val;
+            let control = LocalRegisterCopy::<u8, CONTROL::Register>::new(val);
 
-            if (val & SCTL_RST) != 0 {
+            if control.is_set(CONTROL::RESET) {
                 self.tx_fifo.clear();
                 self.rx_fifo.clear();
                 self.sta1 = 0;
                 self.err = 0;
-                self.ctrl &= !SCTL_START_MASK;
-                self.state = if (val & SCTL_PD) != 0 {
+                self.ctrl &= !CONTROL::START::SET.value;
+                self.state = if control.is_set(CONTROL::POWER_DOWN) {
                     State::PoweredDown
                 } else {
                     State::Idle
@@ -1421,13 +1462,13 @@ mod peci {
                 return;
             }
 
-            if (val & SCTL_FRST) != 0 {
+            if control.is_set(CONTROL::FIFO_RESET) {
                 self.tx_fifo.clear();
                 self.rx_fifo.clear();
             }
 
-            if (val & SCTL_PD) != 0 {
-                self.ctrl &= !SCTL_START_MASK;
+            if control.is_set(CONTROL::POWER_DOWN) {
+                self.ctrl &= !CONTROL::START::SET.value;
                 self.state = State::PoweredDown;
                 return;
             }
@@ -1436,7 +1477,7 @@ mod peci {
                 self.state = State::Idle;
             }
 
-            if (val & SCTL_START_MASK) == SCTL_START_MASK && matches!(self.state, State::Idle) {
+            if control.matches_all(CONTROL::START::Both) && matches!(self.state, State::Idle) {
                 let (cmd, wfcs) = self.decode_tx_frame();
                 self.tx_fifo.clear();
                 self.rx_fifo.clear();
@@ -1494,12 +1535,12 @@ mod peci {
             }
 
             self.state = State::Idle;
-            self.ctrl &= !SCTL_START_MASK;
+            self.ctrl &= !CONTROL::START::SET.value;
             self.rx_fifo.clear();
 
             match tx.cmd {
                 Command::Ping => {
-                    self.sta1 |= STA1_DONE;
+                    self.sta1 |= STATUS1::DONE::SET.value;
                 }
                 Command::GetTemp => {
                     let rel = ((i32::from(self.temp_c) - i32::from(self.tjmax_c)) * 64)
@@ -1507,12 +1548,12 @@ mod peci {
                         as i16;
                     let payload = rel.to_le_bytes();
                     self.push_rx_frame(tx.wfcs, &payload);
-                    self.sta1 |= STA1_DONE;
+                    self.sta1 |= STATUS1::DONE::SET.value;
                 }
                 Command::GetDib => {
                     let payload = [0x00, PECI_DIB_REV, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     self.push_rx_frame(tx.wfcs, &payload);
-                    self.sta1 |= STA1_DONE;
+                    self.sta1 |= STATUS1::DONE::SET.value;
                 }
                 Command::RdPkgConfig { index, param } => {
                     let payload = match (index, param) {
@@ -1521,15 +1562,15 @@ mod peci {
                         _ => [CC_ILLEGAL_REQ, 0x00, 0x00, 0x00, 0x00],
                     };
                     self.push_rx_frame(tx.wfcs, &payload);
-                    self.sta1 |= STA1_DONE;
+                    self.sta1 |= STATUS1::DONE::SET.value;
                 }
                 Command::BadTarget => {
-                    self.err |= ERR_BERR;
-                    self.sta1 |= STA1_ERR;
+                    self.err |= ERROR::BUS::SET.value;
+                    self.sta1 |= STATUS1::ERROR::SET.value;
                 }
                 Command::BadFrame => {
-                    self.err |= ERR_FERR;
-                    self.sta1 |= STA1_ERR;
+                    self.err |= ERROR::FRAME::SET.value;
+                    self.sta1 |= STATUS1::ERROR::SET.value;
                 }
             }
             true
@@ -1544,23 +1585,36 @@ mod peci {
 }
 
 mod adc {
+    use tock_registers::fields::Field;
+    use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+    register_bitfields![u32,
+        CONTROL [
+            ACTIVATE OFFSET(0) NUMBITS(1) [],
+            START_ONCE OFFSET(1) NUMBITS(1) [],
+            START_REPEAT OFFSET(2) NUMBITS(1) [],
+            POWER_SAVER OFFSET(3) NUMBITS(1) [],
+            REPEAT_DONE OFFSET(6) NUMBITS(1) [],
+            ONCE_DONE OFFSET(7) NUMBITS(1) [],
+        ],
+        /// In units of 40 us.
+        DELAY [
+            START OFFSET(0) NUMBITS(16) [],
+            REPEAT OFFSET(16) NUMBITS(16) [],
+        ],
+    ];
+
     const BASE: u32 = 0x00f0_6800;
     const CONV_NS_PER_CHANNEL: u64 = 10_000;
     const DELAY_UNIT_NS: u64 = 40_000;
     const DEFAULT_CODE_10BIT: u16 = 0x155;
 
-    const CTRL_ACTIVATE: u32 = 1 << 0;
-    const CTRL_START_ONCE: u32 = 1 << 1;
-    const CTRL_START_REPEAT: u32 = 1 << 2;
-    const CTRL_POWER_SAVER: u32 = 1 << 3;
-    const CTRL_RPTSTAT: u32 = 1 << 6;
-    const CTRL_ONESTAT: u32 = 1 << 7;
-    const CTRL_VALID_MASK: u32 = CTRL_ACTIVATE
-        | CTRL_START_ONCE
-        | CTRL_START_REPEAT
-        | CTRL_POWER_SAVER
-        | CTRL_RPTSTAT
-        | CTRL_ONESTAT;
+    const CTRL_VALID_MASK: u32 = CONTROL::ACTIVATE::SET.value
+        | CONTROL::START_ONCE::SET.value
+        | CONTROL::START_REPEAT::SET.value
+        | CONTROL::POWER_SAVER::SET.value
+        | CONTROL::REPEAT_DONE::SET.value
+        | CONTROL::ONCE_DONE::SET.value;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Reg {
@@ -1658,12 +1712,9 @@ mod adc {
             self.rpt_stat
         }
 
-        const fn start_delay_ns(&self) -> u64 {
-            ((self.delay_reg & 0xffff) as u64).saturating_mul(DELAY_UNIT_NS)
-        }
-
-        const fn repeat_delay_ns(&self) -> u64 {
-            (((self.delay_reg >> 16) & 0xffff) as u64).saturating_mul(DELAY_UNIT_NS)
+        fn delay_ns(&self, field: Field<u32, DELAY::Register>) -> u64 {
+            let delay = LocalRegisterCopy::<u32, DELAY::Register>::new(self.delay_reg);
+            u64::from(delay.read(field)).saturating_mul(DELAY_UNIT_NS)
         }
 
         fn conv_duration_ns(channels: u16) -> u64 {
@@ -1673,23 +1724,12 @@ mod adc {
         pub(super) fn read(&self, reg: Reg) -> u32 {
             match reg {
                 Reg::Control => {
-                    let mut v = 0u32;
-                    if self.activate {
-                        v |= CTRL_ACTIVATE;
-                    }
-                    if self.start_repeat {
-                        v |= CTRL_START_REPEAT;
-                    }
-                    if self.power_saver {
-                        v |= CTRL_POWER_SAVER;
-                    }
-                    if self.rpt_stat {
-                        v |= CTRL_RPTSTAT;
-                    }
-                    if self.one_stat {
-                        v |= CTRL_ONESTAT;
-                    }
-                    v
+                    (CONTROL::ACTIVATE.val(self.activate.into())
+                        + CONTROL::START_REPEAT.val(self.start_repeat.into())
+                        + CONTROL::POWER_SAVER.val(self.power_saver.into())
+                        + CONTROL::REPEAT_DONE.val(self.rpt_stat.into())
+                        + CONTROL::ONCE_DONE.val(self.one_stat.into()))
+                    .value
                 }
                 Reg::Delay => self.delay_reg,
                 Reg::Status => u32::from(self.ch_status),
@@ -1705,22 +1745,23 @@ mod adc {
                     if (value & !CTRL_VALID_MASK) != 0 {
                         return false;
                     }
-                    if (value & CTRL_ONESTAT) != 0 {
+                    let control = LocalRegisterCopy::<u32, CONTROL::Register>::new(value);
+                    if control.is_set(CONTROL::ONCE_DONE) {
                         self.one_stat = false;
                     }
-                    if (value & CTRL_RPTSTAT) != 0 {
+                    if control.is_set(CONTROL::REPEAT_DONE) {
                         self.rpt_stat = false;
                     }
                     let prev_repeat = self.start_repeat;
-                    self.activate = (value & CTRL_ACTIVATE) != 0;
-                    self.power_saver = (value & CTRL_POWER_SAVER) != 0;
-                    self.start_repeat = (value & CTRL_START_REPEAT) != 0;
+                    self.activate = control.is_set(CONTROL::ACTIVATE);
+                    self.power_saver = control.is_set(CONTROL::POWER_SAVER);
+                    self.start_repeat = control.is_set(CONTROL::START_REPEAT);
 
                     if !self.start_repeat && matches!(self.phase, Phase::WaitingRepeat { .. }) {
                         self.phase = Phase::Idle;
                     }
 
-                    let req_once = (value & CTRL_START_ONCE) != 0;
+                    let req_once = control.is_set(CONTROL::START_ONCE);
                     if req_once && self.activate && self.single_en != 0 {
                         self.one_stat = false;
                         match self.phase {
@@ -1739,7 +1780,7 @@ mod adc {
                         && self.rpt_en != 0
                         && matches!(self.phase, Phase::Idle)
                     {
-                        let delay = self.start_delay_ns();
+                        let delay = self.delay_ns(DELAY::START);
                         if delay == 0 {
                             self.rpt_stat = false;
                             self.start_conversion(ConvKind::Repeat, self.rpt_en, now_ns);
@@ -1838,7 +1879,7 @@ mod adc {
                             self.one_stat = false;
                             self.start_conversion(ConvKind::OneShot, ch_mask, deadline_ns);
                         } else if self.activate && self.start_repeat && self.rpt_en != 0 {
-                            let delay = self.repeat_delay_ns();
+                            let delay = self.delay_ns(DELAY::REPEAT);
                             self.phase = Phase::WaitingRepeat {
                                 deadline_ns: deadline_ns.saturating_add(delay),
                             };
