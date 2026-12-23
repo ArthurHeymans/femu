@@ -1083,9 +1083,10 @@ impl SdhciController {
         let mut desc_addr = self.regs.adma_addr;
         self.regs.adma_error = 0;
         let desc_size: u64 = if is_64bit { 16 } else { 8 };
+        // SDMA may have moved a part of the data already.
         let expected_total = match &*dir {
-            TransferDir::Read { data, .. } => data.len(),
-            TransferDir::Write { total, .. } => *total,
+            TransferDir::Read { data, pos } => data.len() - pos,
+            TransferDir::Write { buf, total, .. } => total - buf.len(),
         };
         let mut desc_total = 0usize;
         let mut steps = 0usize;
