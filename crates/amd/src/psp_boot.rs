@@ -10,6 +10,9 @@
 use std::fmt;
 use std::ops::Range;
 
+use femu_spi::{ImageSlotHeader, fletcher32};
+use zerocopy::FromBytes;
+
 /// 16 MiB flash half size on 32 MiB paired SP5/SP6 ROMs (e.g. Genoa + Turin).
 pub const ROM_HALF_SIZE: usize = 16 * 1024 * 1024;
 
@@ -256,33 +259,6 @@ fn read_u64(data: &[u8], off: usize) -> Result<u64, BootError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-/// AMD Fletcher-32 checksum over 16-bit little-endian words (used on SP7 ISH and directories).
-///
-/// Uses one's-complement end-around carry folding so a non-zero sum congruent to
-/// `0 mod 65535` reduces to `0xffff` rather than `0x0000`.
-pub fn fletcher32(data: &[u8]) -> u32 {
-    let mut sum1: u32 = 0xffff;
-    let mut sum2: u32 = 0xffff;
-    let (chunks, rem) = data.as_chunks::<2>();
-    for block in chunks.chunks(360) {
-        for &pair in block {
-            sum1 += u32::from(u16::from_le_bytes(pair));
-            sum2 += sum1;
-        }
-        sum1 = (sum1 & 0xffff) + (sum1 >> 16);
-        sum2 = (sum2 & 0xffff) + (sum2 >> 16);
-    }
-    if let [last] = rem {
-        sum1 += u32::from(*last);
-        sum2 += sum1;
-    }
-    sum1 = (sum1 & 0xffff) + (sum1 >> 16);
-    sum2 = (sum2 & 0xffff) + (sum2 >> 16);
-    sum1 = (sum1 & 0xffff) + (sum1 >> 16);
-    sum2 = (sum2 & 0xffff) + (sum2 >> 16);
-    (sum2 << 16) | sum1
-}
-
 /// Resolves an AMD directory entry address (bits 63:62 encode the address mode).
 ///
 /// On SP7 dual-origin images (64 MiB flash with EFS in bank 1 at `0x102_0000`),
@@ -398,54 +374,40 @@ fn parse_ish(
     origin: usize,
     format: IshFormat,
 ) -> Result<(u32, usize), BootError> {
-    match format {
-        IshFormat::Legacy => {
-            let raw_pl2 = read_u32(flash, ish_off + 0x10)?;
-            if raw_pl2 == 0 || raw_pl2 == u32::MAX {
-                return Err(BootError(format!("empty ISH $PL2 pointer at {ish_off:#x}")));
-            }
-            let pl2_off = resolve_dir_addr(
-                flash,
-                u64::from(raw_pl2),
-                ish_off,
-                origin,
-                &[PL2_COOKIE, PSP_COOKIE],
-            )?;
-            Ok((1, pl2_off))
-        }
+    let ish = flash
+        .get(ish_off..)
+        .and_then(|flash| ImageSlotHeader::ref_from_prefix(flash).ok())
+        .map(|(ish, _)| ish)
+        .ok_or_else(|| BootError(format!("ISH truncated at {ish_off:#x}")))?;
+    let priority = match format {
+        IshFormat::Legacy => 1,
         IshFormat::Sp7 => {
-            let ish = flash
-                .get(ish_off..ish_off + 32)
-                .ok_or_else(|| BootError(format!("SP7 ISH truncated at {ish_off:#x}")))?;
-            let expected = u32::from_le_bytes(ish[0..4].try_into().unwrap());
-            let actual = fletcher32(&ish[4..32]);
+            let (expected, actual) = (ish.checksum.get(), ish.computed_checksum());
             if actual != expected {
                 return Err(BootError(format!(
                     "SP7 ISH checksum mismatch at {ish_off:#x} (stored {expected:#x}, computed {actual:#x})"
                 )));
             }
-            let priority = u32::from_le_bytes(ish[4..8].try_into().unwrap());
-            if priority == 0 {
-                return Err(BootError(format!(
-                    "SP7 ISH disabled priority 0 at {ish_off:#x}"
-                )));
-            }
-            let raw_pl2 = u32::from_le_bytes(ish[16..20].try_into().unwrap());
-            if raw_pl2 == 0 || raw_pl2 == u32::MAX {
-                return Err(BootError(format!(
-                    "SP7 ISH empty $PL2 pointer at {ish_off:#x}"
-                )));
-            }
-            let pl2_off = resolve_dir_addr(
-                flash,
-                u64::from(raw_pl2),
-                ish_off,
-                origin,
-                &[PL2_COOKIE, PSP_COOKIE],
-            )?;
-            Ok((priority, pl2_off))
+            ish.priority.get()
         }
+    };
+    if priority == 0 {
+        return Err(BootError(format!(
+            "SP7 ISH disabled priority 0 at {ish_off:#x}"
+        )));
     }
+    let raw_pl2 = ish.pl2_offset.get();
+    if raw_pl2 == 0 || raw_pl2 == u32::MAX {
+        return Err(BootError(format!("empty ISH $PL2 pointer at {ish_off:#x}")));
+    }
+    let pl2_off = resolve_dir_addr(
+        flash,
+        raw_pl2.into(),
+        ish_off,
+        origin,
+        &[PL2_COOKIE, PSP_COOKIE],
+    )?;
+    Ok((priority, pl2_off))
 }
 
 fn find_bl2_from_psp(

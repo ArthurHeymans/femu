@@ -320,6 +320,7 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]

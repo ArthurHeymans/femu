@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use femu_bus::{Device, Width};
+use zerocopy::IntoBytes;
+use zerocopy::little_endian::U32;
 
 use crate::violation::SpiViolation;
 
@@ -357,27 +359,37 @@ impl Device for SpiMmapWindow {
     }
 }
 
+/// JESD216B parameter header.
+#[derive(IntoBytes)]
+#[repr(C)]
+struct SfdpParameterHeader {
+    id_low: u8,
+    minor: u8,
+    major: u8,
+    dwords: u8,
+    /// Little endian.
+    pointer: [u8; 3],
+    id_high: u8,
+}
+
+/// The SFDP header, one parameter header and the table it points to.
+#[derive(IntoBytes)]
+#[repr(C)]
+struct Sfdp {
+    signature: [u8; 4],
+    minor: u8,
+    major: u8,
+    last_parameter_header: u8,
+    access_protocol: u8,
+    basic: SfdpParameterHeader,
+    _unused: [u8; 0x10],
+    basic_table: [U32; 9],
+    _tail: [u8; 28],
+}
+
 /// Builds a minimal JEDEC JESD216B SFDP table (header + 1 parameter header + 9-dword BFPT)
 /// so `rflasher` / `spi-nor` probes can discover flash density, 4 KiB / 64 KiB erases, and 4BA.
 fn build_basic_sfdp(flash_size: usize) -> [u8; 96] {
-    let mut sfdp = [0xffu8; 96];
-    // SFDP Header (8 bytes at 0x00): "SFDP", minor=0x06, major=0x01, nph=0 (1 table), access=0xff
-    sfdp[0..4].copy_from_slice(b"SFDP");
-    sfdp[4] = 0x06;
-    sfdp[5] = 0x01;
-    sfdp[6] = 0x00;
-    sfdp[7] = 0xff;
-
-    // Parameter Header 0 (8 bytes at 0x08): ID=0x00, minor=0x06, major=0x01, len=9 dwords, ptr=0x20
-    sfdp[8] = 0x00;
-    sfdp[9] = 0x06;
-    sfdp[10] = 0x01;
-    sfdp[11] = 0x09;
-    sfdp[12] = 0x20;
-    sfdp[13] = 0x00;
-    sfdp[14] = 0x00;
-    sfdp[15] = 0xff;
-
     // Basic Flash Parameter Table at 0x20 (9 dwords = 36 bytes)
     let addr_bytes_bits: u32 = if flash_size > 16 * 1024 * 1024 {
         0b01 << 17 // 3- or 4-byte addressing
@@ -390,10 +402,22 @@ fn build_basic_sfdp(flash_size: usize) -> [u8; 96] {
     let bits_minus_1 = (flash_size as u64).saturating_mul(8).saturating_sub(1) as u32;
     // DWORD 8: Erase type 1 = 4KiB (2^12 -> 0x0c, opcode 0x20), Erase type 2 = 64KiB (2^16 -> 0x10, opcode 0xd8)
     let dw8: u32 = 0x0c | (0x20 << 8) | (0x10 << 16) | (0xd8 << 24);
-    let dwords: [u32; 9] = [dw1, bits_minus_1, 0, 0, 0, 0, 0, dw8, 0];
-    for (i, dw) in dwords.iter().enumerate() {
-        let off = 0x20 + i * 4;
-        sfdp[off..off + 4].copy_from_slice(&dw.to_le_bytes());
-    }
-    sfdp
+    zerocopy::transmute!(Sfdp {
+        signature: *b"SFDP",
+        minor: 6,
+        major: 1,
+        last_parameter_header: 0,
+        access_protocol: 0xff,
+        basic: SfdpParameterHeader {
+            id_low: 0x00,
+            minor: 6,
+            major: 1,
+            dwords: 9,
+            pointer: [0x20, 0, 0],
+            id_high: 0xff,
+        },
+        _unused: [0xff; 0x10],
+        basic_table: [dw1, bits_minus_1, 0, 0, 0, 0, 0, dw8, 0].map(U32::new),
+        _tail: [0xff; 28],
+    })
 }
