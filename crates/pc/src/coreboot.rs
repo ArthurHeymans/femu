@@ -5,6 +5,8 @@ use std::ops::Range;
 
 use femu_bus::{Clock, Device, Ram, Width};
 use femu_x86::{Segment, Table, seg};
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{Immutable, IntoBytes};
 
 use crate::{Chipset, CpuModel, Machine, Trace};
 
@@ -195,87 +197,200 @@ pub enum LbRecord {
     Raw { tag: u32, payload: Vec<u8> },
 }
 
+/// `struct lb_header`, the start of the table.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct TableHeader {
+    signature: [u8; 4],
+    header_bytes: U32,
+    header_checksum: U32,
+    table_bytes: U32,
+    table_checksum: U32,
+    table_entries: U32,
+}
+
+/// `struct lb_record`, the start of every record.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct RecordHeader {
+    tag: U32,
+    size: U32,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct MemoryRange {
+    start: U64,
+    size: U64,
+    kind: U32,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Serial {
+    kind: U32,
+    base: U32,
+    baud: U32,
+    register_width: U32,
+    input_hz: U32,
+}
+
+/// Position and width of one colour in a pixel.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct ColorMask {
+    position: u8,
+    size: u8,
+}
+
+impl ColorMask {
+    const fn byte_at(position: u8) -> Self {
+        Self { position, size: 8 }
+    }
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Framebuffer {
+    physical_address: U64,
+    x_resolution: U32,
+    y_resolution: U32,
+    bytes_per_line: U32,
+    bits_per_pixel: u8,
+    red: ColorMask,
+    green: ColorMask,
+    blue: ColorMask,
+    reserved: ColorMask,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct Cbmem {
+    address: U64,
+    size: U32,
+    id: U32,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct BootMedia {
+    fmap_offset: U64,
+    cbfs_offset: U64,
+    cbfs_size: U64,
+    boot_media_size: U64,
+}
+
+/// Followed by `window_count` [`FlashWindow`]s.
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct SpiFlash {
+    flash_size: U32,
+    sector_size: U32,
+    erase_cmd: u8,
+    /// Bit 0: the flash is in 4-byte address mode.
+    flags: u8,
+    _reserved: U16,
+    window_count: U32,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct FlashWindow {
+    flash_base: U32,
+    host_base: U32,
+    size: U32,
+}
+
+#[derive(IntoBytes, Immutable)]
+#[repr(C)]
+struct SmmStoreV2 {
+    num_blocks: U32,
+    block_size: U32,
+    /// The low half of `mmap_addr`, for old payloads.
+    mmap_addr_low: U32,
+    com_buffer: U32,
+    com_buffer_size: U32,
+    apm_cmd: u8,
+    _reserved: [u8; 3],
+    mmap_addr: U64,
+}
+
+/// Encodes a record, padded to the 4 bytes that records are aligned to.
+fn record(tag: u32, payload: &[u8]) -> Vec<u8> {
+    let size = (size_of::<RecordHeader>() + payload.len()).next_multiple_of(4);
+    let header = RecordHeader {
+        tag: tag.into(),
+        size: (size as u32).into(),
+    };
+    let mut out = [header.as_bytes(), payload].concat();
+    out.resize(size, 0);
+    out
+}
+
 impl LbRecord {
     /// Encodes this record as a 4-byte-aligned coreboot `lb_record` (`tag`, `size`, payload).
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Serial(CbSerial::Io { port, baud }) => {
-                let mut out = Vec::with_capacity(28);
-                out.extend_from_slice(&0x000fu32.to_le_bytes());
-                out.extend_from_slice(&28u32.to_le_bytes());
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&port.to_le_bytes());
-                out.extend_from_slice(&baud.to_le_bytes());
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&1_843_200u32.to_le_bytes());
-                out
-            }
-            Self::Serial(CbSerial::Mmio {
-                base,
-                stride,
-                baud,
-                clock_hz,
-            }) => {
-                let mut out = Vec::with_capacity(28);
-                out.extend_from_slice(&0x000fu32.to_le_bytes());
-                out.extend_from_slice(&28u32.to_le_bytes());
-                out.extend_from_slice(&2u32.to_le_bytes());
-                out.extend_from_slice(&base.to_le_bytes());
-                out.extend_from_slice(&baud.to_le_bytes());
-                out.extend_from_slice(&stride.to_le_bytes());
-                out.extend_from_slice(&clock_hz.to_le_bytes());
-                out
+            Self::Serial(serial) => {
+                let payload = match *serial {
+                    CbSerial::Io { port, baud } => Serial {
+                        kind: 1.into(),
+                        base: port.into(),
+                        baud: baud.into(),
+                        register_width: 1.into(),
+                        input_hz: 1_843_200.into(),
+                    },
+                    CbSerial::Mmio {
+                        base,
+                        stride,
+                        baud,
+                        clock_hz,
+                    } => Serial {
+                        kind: 2.into(),
+                        base: base.into(),
+                        baud: baud.into(),
+                        register_width: stride.into(),
+                        input_hz: clock_hz.into(),
+                    },
+                };
+                record(0x000f, payload.as_bytes())
             }
             Self::Framebuffer(fb) => {
-                let mut out = Vec::with_capacity(40);
-                out.extend_from_slice(&0x0012u32.to_le_bytes());
-                out.extend_from_slice(&40u32.to_le_bytes());
-                out.extend_from_slice(&fb.physical_address.to_le_bytes());
-                out.extend_from_slice(&fb.x_resolution.to_le_bytes());
-                out.extend_from_slice(&fb.y_resolution.to_le_bytes());
-                out.extend_from_slice(&fb.bytes_per_line.to_le_bytes());
-                out.push(fb.bits_per_pixel);
-                out.push(16); // red_mask_pos
-                out.push(8); // red_mask_size
-                out.push(8); // green_mask_pos
-                out.push(8); // green_mask_size
-                out.push(0); // blue_mask_pos
-                out.push(8); // blue_mask_size
-                out.push(24); // reserved_mask_pos
-                out.push(8); // reserved_mask_size
-                out.extend_from_slice(&[0u8; 3]); // 4-byte alignment padding
-                out
+                let payload = Framebuffer {
+                    physical_address: fb.physical_address.into(),
+                    x_resolution: fb.x_resolution.into(),
+                    y_resolution: fb.y_resolution.into(),
+                    bytes_per_line: fb.bytes_per_line.into(),
+                    bits_per_pixel: fb.bits_per_pixel,
+                    red: ColorMask::byte_at(16),
+                    green: ColorMask::byte_at(8),
+                    blue: ColorMask::byte_at(0),
+                    reserved: ColorMask::byte_at(24),
+                };
+                record(0x0012, payload.as_bytes())
             }
-            Self::AcpiRsdp(rsdp) => {
-                let mut out = Vec::with_capacity(16);
-                out.extend_from_slice(&0x0043u32.to_le_bytes());
-                out.extend_from_slice(&16u32.to_le_bytes());
-                out.extend_from_slice(&rsdp.to_le_bytes());
-                out
-            }
+            Self::AcpiRsdp(rsdp) => record(0x0043, U64::new(*rsdp).as_bytes()),
             Self::CbmemEntry(entry) => {
-                let mut out = Vec::with_capacity(24);
-                out.extend_from_slice(&0x0031u32.to_le_bytes());
-                out.extend_from_slice(&24u32.to_le_bytes());
-                out.extend_from_slice(&entry.address.to_le_bytes());
-                out.extend_from_slice(&entry.size.to_le_bytes());
-                out.extend_from_slice(&entry.id.to_le_bytes());
-                out
+                let payload = Cbmem {
+                    address: entry.address.into(),
+                    size: entry.size.into(),
+                    id: entry.id.into(),
+                };
+                record(0x0031, payload.as_bytes())
             }
-            Self::BootMedia {
+            &Self::BootMedia {
                 fmap_offset,
                 cbfs_offset,
                 cbfs_size,
                 boot_media_size,
             } => {
-                let mut out = Vec::with_capacity(40);
-                out.extend_from_slice(&0x0030u32.to_le_bytes());
-                out.extend_from_slice(&40u32.to_le_bytes());
-                out.extend_from_slice(&fmap_offset.to_le_bytes());
-                out.extend_from_slice(&cbfs_offset.to_le_bytes());
-                out.extend_from_slice(&cbfs_size.to_le_bytes());
-                out.extend_from_slice(&boot_media_size.to_le_bytes());
-                out
+                let payload = BootMedia {
+                    fmap_offset: fmap_offset.into(),
+                    cbfs_offset: cbfs_offset.into(),
+                    cbfs_size: cbfs_size.into(),
+                    boot_media_size: boot_media_size.into(),
+                };
+                record(0x0030, payload.as_bytes())
             }
             Self::SpiFlash {
                 flash_size,
@@ -284,24 +399,25 @@ impl LbRecord {
                 four_byte_mode,
                 windows,
             } => {
-                let size = 24 + windows.len() * 12;
-                let mut out = Vec::with_capacity(size);
-                out.extend_from_slice(&0x0029u32.to_le_bytes());
-                out.extend_from_slice(&(size as u32).to_le_bytes());
-                out.extend_from_slice(&flash_size.to_le_bytes());
-                out.extend_from_slice(&sector_size.to_le_bytes());
-                out.push(*erase_cmd);
-                out.push(u8::from(*four_byte_mode));
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&(windows.len() as u32).to_le_bytes());
-                for win in windows {
-                    out.extend_from_slice(&win.flash_base.to_le_bytes());
-                    out.extend_from_slice(&win.host_base.to_le_bytes());
-                    out.extend_from_slice(&win.size.to_le_bytes());
-                }
-                out
+                let header = SpiFlash {
+                    flash_size: (*flash_size).into(),
+                    sector_size: (*sector_size).into(),
+                    erase_cmd: *erase_cmd,
+                    flags: u8::from(*four_byte_mode),
+                    _reserved: U16::ZERO,
+                    window_count: (windows.len() as u32).into(),
+                };
+                let windows: Vec<_> = windows
+                    .iter()
+                    .map(|window| FlashWindow {
+                        flash_base: window.flash_base.into(),
+                        host_base: window.host_base.into(),
+                        size: window.size.into(),
+                    })
+                    .collect();
+                record(0x0029, &[header.as_bytes(), windows.as_bytes()].concat())
             }
-            Self::SmmStoreV2 {
+            &Self::SmmStoreV2 {
                 num_blocks,
                 block_size,
                 mmap_addr,
@@ -309,29 +425,19 @@ impl LbRecord {
                 com_buffer_size,
                 apm_cmd,
             } => {
-                let mut out = Vec::with_capacity(40);
-                out.extend_from_slice(&0x0039u32.to_le_bytes());
-                out.extend_from_slice(&40u32.to_le_bytes());
-                out.extend_from_slice(&num_blocks.to_le_bytes());
-                out.extend_from_slice(&block_size.to_le_bytes());
-                out.extend_from_slice(&(*mmap_addr as u32).to_le_bytes());
-                out.extend_from_slice(&com_buffer.to_le_bytes());
-                out.extend_from_slice(&com_buffer_size.to_le_bytes());
-                out.push(*apm_cmd);
-                out.extend_from_slice(&[0u8; 3]);
-                out.extend_from_slice(&mmap_addr.to_le_bytes());
-                out
+                let payload = SmmStoreV2 {
+                    num_blocks: num_blocks.into(),
+                    block_size: block_size.into(),
+                    mmap_addr_low: (mmap_addr as u32).into(),
+                    com_buffer: com_buffer.into(),
+                    com_buffer_size: com_buffer_size.into(),
+                    apm_cmd,
+                    _reserved: [0; 3],
+                    mmap_addr: mmap_addr.into(),
+                };
+                record(0x0039, payload.as_bytes())
             }
-            Self::Raw { tag, payload } => {
-                let padded_payload = (payload.len() + 3) & !3;
-                let size = 8 + padded_payload;
-                let mut out = Vec::with_capacity(size);
-                out.extend_from_slice(&tag.to_le_bytes());
-                out.extend_from_slice(&(size as u32).to_le_bytes());
-                out.extend_from_slice(payload);
-                out.resize(size, 0);
-                out
-            }
+            Self::Raw { tag, payload } => record(*tag, payload),
         }
     }
 }
@@ -497,24 +603,15 @@ pub fn build_memory_map(
 }
 
 fn encode_memory_record(regions: &[MemoryRegion]) -> Vec<u8> {
-    let mut mem = Vec::with_capacity(8 + regions.len() * 20);
-    mem.extend_from_slice(&1u32.to_le_bytes());
-    mem.extend_from_slice(&(8u32 + (regions.len() as u32) * 20).to_le_bytes());
-    for region in regions {
-        let size = region.range.end - region.range.start;
-        mem.extend_from_slice(&region.range.start.to_le_bytes());
-        mem.extend_from_slice(&size.to_le_bytes());
-        mem.extend_from_slice(&(region.kind as u32).to_le_bytes());
-    }
-    mem
-}
-
-fn encode_tsc_record(tsc_khz: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12);
-    out.extend_from_slice(&0x0032u32.to_le_bytes());
-    out.extend_from_slice(&12u32.to_le_bytes());
-    out.extend_from_slice(&tsc_khz.to_le_bytes());
-    out
+    let ranges: Vec<_> = regions
+        .iter()
+        .map(|MemoryRegion { range, kind }| MemoryRange {
+            start: range.start.into(),
+            size: (range.end - range.start).into(),
+            kind: (*kind as u32).into(),
+        })
+        .collect();
+    record(0x0001, ranges.as_bytes())
 }
 
 /// Builds a valid coreboot table (`LBIO` + checked Memory map + configured records).
@@ -548,7 +645,7 @@ pub fn build_coreboot_table_with_config(
     if let Some(serial) = config.serial {
         encoded_records.push(LbRecord::Serial(serial).encode());
     }
-    encoded_records.push(encode_tsc_record(config.tsc_khz));
+    encoded_records.push(record(0x0032, U32::new(config.tsc_khz).as_bytes()));
     if let Some(fb) = config.framebuffer {
         encoded_records.push(LbRecord::Framebuffer(fb).encode());
     }
@@ -562,26 +659,18 @@ pub fn build_coreboot_table_with_config(
         encoded_records.push(rec.encode());
     }
 
-    let record_count = encoded_records.len() as u32;
-    let total_records_len: usize = encoded_records.iter().map(Vec::len).sum();
-    let mut records_bytes = Vec::with_capacity(total_records_len);
-    for rec in &encoded_records {
-        records_bytes.extend_from_slice(rec);
-    }
+    let records = encoded_records.concat();
+    let mut header = TableHeader {
+        signature: *b"LBIO",
+        header_bytes: (size_of::<TableHeader>() as u32).into(),
+        header_checksum: U32::ZERO,
+        table_bytes: (records.len() as u32).into(),
+        table_checksum: u32::from(ip_checksum(&records)).into(),
+        table_entries: (encoded_records.len() as u32).into(),
+    };
+    header.header_checksum = u32::from(ip_checksum(header.as_bytes())).into();
 
-    let table_checksum = u32::from(ip_checksum(&records_bytes));
-    let mut header = [0u8; 24];
-    header[0..4].copy_from_slice(b"LBIO");
-    header[4..8].copy_from_slice(&24u32.to_le_bytes());
-    header[12..16].copy_from_slice(&(records_bytes.len() as u32).to_le_bytes());
-    header[16..20].copy_from_slice(&table_checksum.to_le_bytes());
-    header[20..24].copy_from_slice(&record_count.to_le_bytes());
-    let header_checksum = u32::from(ip_checksum(&header));
-    header[8..12].copy_from_slice(&header_checksum.to_le_bytes());
-
-    let mut out = Vec::with_capacity(24 + records_bytes.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&records_bytes);
+    let out = [header.as_bytes(), &records].concat();
     if out.len() > table_len as usize {
         return Err(LayoutError::TableTooLarge {
             actual: out.len(),
