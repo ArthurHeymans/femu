@@ -42,6 +42,22 @@ register_bitfields![u64,
             Remap = 2,
         ],
     ],
+    /// First quadword of a command buffer entry.
+    Command [
+        COMPLETION_STORE OFFSET(0) NUMBITS(1) [],
+        COMPLETION_INT OFFSET(1) NUMBITS(1) [],
+        OPCODE OFFSET(60) NUMBITS(4) [
+            CompletionWait = 1,
+        ],
+    ],
+    Pte [
+        PRESENT OFFSET(0) NUMBITS(1) [],
+        NEXT_LEVEL OFFSET(9) NUMBITS(3) [
+            Page = 0,
+            /// The low address bits encode the size of the page.
+            SizedPage = 7,
+        ],
+    ],
     IrteGaLo [
         REMAP_EN OFFSET(0) NUMBITS(1) [],
         DEST_MODE OFFSET(6) NUMBITS(1) [],
@@ -62,6 +78,11 @@ register_bitfields![u32,
         VECTOR OFFSET(16) NUMBITS(8) [],
     ],
 ];
+
+/// Bits 51:12, the address in table pointers, DTEs and PTEs.
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+/// Bits 51:3, where `COMPLETION_WAIT` stores its data.
+const COMPLETION_ADDRESS: u64 = 0x000f_ffff_ffff_fff8;
 
 /// Legacy Extended Feature Register (`0x0030`) default: `IASup=1` (bit 6,
 /// `INVALIDATE_IOMMU_ALL`), `HATS=0` (4-level host page tables), `GATS=0`
@@ -219,7 +240,7 @@ impl AmdIommu {
         if !self.iommu_enabled() {
             return IrteLookup::PassThrough;
         }
-        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
+        let dte_base = self.dev_tab_base & ADDRESS;
         if dte_base == 0 {
             return IrteLookup::PassThrough;
         }
@@ -289,7 +310,7 @@ impl AmdIommu {
         if (self.cmd_head & buf_mask) == (self.cmd_tail & buf_mask) {
             return;
         }
-        let base = self.cmd_buf_base & 0x000f_ffff_ffff_f000;
+        let base = self.cmd_buf_base & ADDRESS;
         if base == 0 {
             self.cmd_head = self.cmd_tail;
             return;
@@ -301,19 +322,13 @@ impl AmdIommu {
                 break;
             }
             let addr = base + head;
-            let dw0 = ram.read(addr, Width::B4) as u32;
-            let dw1 = ram.read(addr + 4, Width::B4) as u32;
-            let dw2 = ram.read(addr + 8, Width::B4) as u32;
-            let dw3 = ram.read(addr + 12, Width::B4) as u32;
-            let opcode = (dw1 >> 28) & 0xf;
-            if opcode == 1 {
-                // COMPLETION_WAIT
-                if dw0 & 1 != 0 {
-                    let store_addr = u64::from(dw0 & !7) | (u64::from(dw1 & 0x000f_ffff) << 32);
-                    ram.write(store_addr, Width::B4, u64::from(dw2));
-                    ram.write(store_addr + 4, Width::B4, u64::from(dw3));
+            let command = Reg::<u64, Command::Register>::new(ram.read(addr, Width::B8));
+            if command.matches_all(Command::OPCODE::CompletionWait) {
+                if command.is_set(Command::COMPLETION_STORE) {
+                    let data = ram.read(addr + 8, Width::B8);
+                    ram.write(command.get() & COMPLETION_ADDRESS, Width::B8, data);
                 }
-                if dw0 & 2 != 0 {
+                if command.is_set(Command::COMPLETION_INT) {
                     self.status |= Status::COM_WAIT_INT::SET.value;
                 }
             }
@@ -363,7 +378,7 @@ impl AmdIommu {
         if !self.iommu_enabled() {
             return Some(iova);
         }
-        let dte_base = self.dev_tab_base & 0x000f_ffff_ffff_f000;
+        let dte_base = self.dev_tab_base & ADDRESS;
         if dte_base == 0 {
             return Some(iova);
         }
@@ -379,22 +394,23 @@ impl AmdIommu {
         if mode > 6 {
             return None;
         }
-        let mut table = dw0_raw & 0x000f_ffff_ffff_f000;
+        let mut table = dw0_raw & ADDRESS;
         let mut level = mode;
         for _ in 0..6 {
             let shift = 12 + (level - 1) * 9;
             let idx = (iova >> shift) & 0x1ff;
-            let pte = ram.read(table + idx * 8, Width::B8);
-            if pte & 1 == 0 {
+            let pte = Reg::<u64, Pte::Register>::new(ram.read(table + idx * 8, Width::B8));
+            if !pte.is_set(Pte::PRESENT) {
                 return None;
             }
-            let next_level = ((pte >> 9) & 7) as u32;
-            if next_level == 0 || next_level == 7 || level == 1 {
+            let address = pte.get() & ADDRESS;
+            let sized = pte.matches_all(Pte::NEXT_LEVEL::SizedPage);
+            if sized || pte.matches_all(Pte::NEXT_LEVEL::Page) || level == 1 {
                 // AMD-Vi size-encoded leaf: low address ones followed by a
                 // zero encode the offset width. The queue page can span
                 // multiple entries even at the last level (e.g. 16 KiB).
-                let offset_bits = if next_level == 7 {
-                    let bits = 13 + ((pte & 0x000f_ffff_ffff_f000) >> 12).trailing_ones();
+                let offset_bits = if sized {
+                    let bits = 13 + (address >> 12).trailing_ones();
                     if bits <= shift || bits >= shift + 9 || bits > 51 {
                         return None;
                     }
@@ -403,10 +419,10 @@ impl AmdIommu {
                     shift
                 };
                 let page_mask = (1u64 << offset_bits) - 1;
-                return Some((pte & 0x000f_ffff_ffff_f000 & !page_mask) | (iova & page_mask));
+                return Some((address & !page_mask) | (iova & page_mask));
             }
-            table = pte & 0x000f_ffff_ffff_f000;
-            level = next_level;
+            table = address;
+            level = pte.read(Pte::NEXT_LEVEL) as u32;
         }
         None
     }
