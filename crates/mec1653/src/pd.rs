@@ -26,7 +26,9 @@ register_bitfields![u32,
             Connected = 0b110,
         ],
         VBUS OFFSET(20) NUMBITS(2) [
-            /// At a negotiated level other than 5 V.
+            /// 4.75 V to 5.5 V, SLVUBH2B Table 3-4.
+            Safe5V = 0b01,
+            /// At another level of a PD contract.
             Negotiated = 0b10,
         ],
         USB_HOST OFFSET(22) NUMBITS(2) [
@@ -42,6 +44,8 @@ register_bitfields![u32,
         VOLTAGE OFFSET(10) NUMBITS(10) [],
         /// Peak current, role and capability bits.
         FLAGS OFFSET(20) NUMBITS(10) [],
+        /// Zero for a fixed supply.
+        SUPPLY OFFSET(30) NUMBITS(2) [],
     ],
     /// USB PD fixed supply RDO.
     FIXED_RDO [
@@ -379,11 +383,21 @@ impl Tps65988 {
             "selected PDO index out of range"
         );
         let p = &mut self.ports[port];
-        let pdo = adapter.pdos[adapter.selected];
+        let pdo =
+            LocalRegisterCopy::<u32, FIXED_PDO::Register>::new(adapter.pdos[adapter.selected]);
+        assert_eq!(
+            pdo.read(FIXED_PDO::SUPPLY),
+            0,
+            "the contract is modeled for a fixed supply only"
+        );
+        let vbus = match pdo.read(FIXED_PDO::VOLTAGE) * 50 {
+            4_750..=5_500 => STATUS::VBUS::Safe5V,
+            _ => STATUS::VBUS::Negotiated,
+        };
         // The data role bits stay clear: UFP.
         let status = STATUS::PLUG_PRESENT::SET
             + STATUS::CONNECTION::Connected
-            + STATUS::VBUS::Negotiated
+            + vbus
             + STATUS::USB_HOST::PdNoUsb;
         p.set_word(REG_STATUS, status.value.into());
         let power = POWER_STATUS::CONNECTED::SET
@@ -397,11 +411,10 @@ impl Tps65988 {
             caps[1 + 4 * i..5 + 4 * i].copy_from_slice(&d.to_le_bytes());
         }
         let active = p.reg_mut(REG_ACTIVE_PDO).unwrap();
-        active[..4].copy_from_slice(&pdo.to_le_bytes());
+        active[..4].copy_from_slice(&pdo.get().to_le_bytes());
         let first = LocalRegisterCopy::<u32, FIXED_PDO::Register>::new(adapter.pdos[0]);
         let flags = first.read(FIXED_PDO::FLAGS) as u16;
         active[4..].copy_from_slice(&flags.to_le_bytes());
-        let pdo = LocalRegisterCopy::<u32, FIXED_PDO::Register>::new(pdo);
         let current = pdo.read(FIXED_PDO::CURRENT);
         let rdo = FIXED_RDO::OBJECT_POSITION.val(adapter.selected as u32 + 1)
             + FIXED_RDO::CURRENT.val(current)
@@ -584,5 +597,19 @@ mod tests {
         assert_eq!(pd.read(1, REG_CMD1, 0), vec![4, 0, 0, 0, 0]);
         pd.write(1, REG_CMD1, &[4, b'X', b'X', b'X', b'X'], 0);
         assert_eq!(&pd.read(1, REG_CMD1, 0)[1..], b"!CMD");
+    }
+
+    #[test]
+    fn status_tells_a_5v_contract_from_a_higher_one() {
+        let vbus = |mv| {
+            let mut pd = Tps65988::default();
+            let pdos = vec![Adapter::fixed(mv, 3_000)];
+            pd.attach(0, Adapter { pdos, selected: 0 });
+            let status = pd.read(0, REG_STATUS, 0);
+            // VbusStatus is bits 21:20, after the byte count.
+            status[3] >> 4 & 0b11
+        };
+        assert_eq!([4_750, 5_000, 5_500].map(vbus), [0b01; 3]);
+        assert_eq!([5_550, 20_000].map(vbus), [0b10; 2]);
     }
 }
