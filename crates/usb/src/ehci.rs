@@ -589,9 +589,9 @@ impl EhciController {
             0
         };
         let mut qtd_addr = if current != 0 {
-            u64::from(current)
+            self.seg_addr(current)
         } else if !terminates(overlay_next) {
-            u64::from(overlay_next & LINK_ADDRESS)
+            self.seg_addr(overlay_next & LINK_ADDRESS)
         } else {
             return;
         };
@@ -769,7 +769,7 @@ impl EhciController {
                     if terminates(next) {
                         break;
                     }
-                    qtd_addr = u64::from(next & LINK_ADDRESS);
+                    qtd_addr = self.seg_addr(next & LINK_ADDRESS);
                 }
                 TransferResult::Stall
                 | TransferResult::Babble
@@ -952,5 +952,39 @@ mod tests {
         assert!(irq.level());
         ehci.write(0x20, Width::B4, 0x02);
         assert!(!irq.level());
+    }
+
+    #[test]
+    fn segment_register_applies_to_qtds() {
+        const SEGMENT: u64 = 1 << 32;
+        let bus = UsbBus::new_shared(1, true, PortOwner::Ehci);
+        let config = EhciConfig {
+            num_ports: 1,
+            ac64: true,
+            port_power_control: false,
+            ..EhciConfig::intel_pch(1)
+        };
+        let mut ehci = EhciController::with_shared_bus(config, Clock::new(), bus);
+        ehci.set_dma_bme_enabled(true);
+        // The pages below the segment are never touched, so they cost nothing.
+        let mut ram = Ram::new(SEGMENT as usize + 0x4000);
+        let mut put = |addr: u64, value: u32| ram.write(SEGMENT + addr, Width::B4, value.into());
+        // A circular queue head with one active IN qTD.
+        put(0x1000, 0x1002);
+        put(0x1004, 2 << 12);
+        put(0x1010, 0x2000);
+        put(0x2000, 1);
+        put(0x2004, 1);
+        put(0x2008, (QtdToken::ACTIVE::SET + QtdToken::PID::In).value);
+        ehci.write(0x30, Width::B4, 1);
+        ehci.write(0x38, Width::B4, 0x1000);
+        ehci.write(0x20, Width::B4, 0x21);
+        ehci.process(&mut ram);
+
+        let token =
+            Reg::<u32, QtdToken::Register>::new(ram.read(SEGMENT + 0x2008, Width::B4) as u32);
+        // No device answers, so the controller halts the qTD.
+        assert!(token.is_set(QtdToken::HALTED) && !token.is_set(QtdToken::ACTIVE));
+        assert!(ehci.take_violations().is_empty());
     }
 }
