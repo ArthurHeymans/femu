@@ -3,11 +3,14 @@
 use std::any::Any;
 
 use femu_bus::{
-    Clock, Device, DeviceViolation, DmaBus, DmaConfig, DmaContext, MmioPeripheral, Ram, Width,
+    Clock, Device, DeviceViolation, DmaBus, DmaConfig, DmaContext, MmioPeripheral, Ram, Reg, Width,
 };
 use femu_pci::{
     Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, PcieFunction, QuiesceIssue,
 };
+
+use tock_registers::fields::FieldValue;
+use tock_registers::register_bitfields;
 
 use crate::card::{Card, CardResponse};
 use crate::violation::Violation;
@@ -15,50 +18,100 @@ use crate::violation::Violation;
 /// Standard SDHCI MMIO window size (4 KiB, registers at 0x00..0x100).
 pub const SDHCI_MMIO_LEN: u64 = 0x1000;
 
-// PRESENT_STATE (0x24) bits
-const PS_CMD_INHIBIT: u32 = 1 << 0;
-const PS_DAT_INHIBIT: u32 = 1 << 1;
-const PS_DAT_ACTIVE: u32 = 1 << 2;
-const PS_WRITE_ACTIVE: u32 = 1 << 8;
-const PS_READ_ACTIVE: u32 = 1 << 9;
-const PS_BUF_WRITE_EN: u32 = 1 << 10;
-const PS_BUF_READ_EN: u32 = 1 << 11;
-const PS_CARD_INSERTED: u32 = 1 << 16;
-const PS_CARD_STABLE: u32 = 1 << 17;
-const PS_CARD_DETECT_PIN: u32 = 1 << 18;
-const PS_WRITE_PROTECT: u32 = 1 << 19; // 1 = not write-protected
+register_bitfields![u8,
+    HostControl [
+        DMA_SELECT OFFSET(3) NUMBITS(2) [
+            Sdma = 0,
+            Adma2 = 2,
+            Adma2Bits64 = 3,
+        ],
+    ],
+    PowerControl [
+        BUS_POWER OFFSET(0) NUMBITS(1) [],
+        VOLTAGE OFFSET(1) NUMBITS(3) [],
+    ],
+    SoftwareReset [
+        ALL OFFSET(0) NUMBITS(1) [],
+        CMD OFFSET(1) NUMBITS(1) [],
+        DATA OFFSET(2) NUMBITS(1) [],
+    ],
+];
 
-// CLOCK_CONTROL (0x2C) bits
-const CC_INT_CLK_EN: u16 = 1 << 0;
-const CC_INT_CLK_STABLE: u16 = 1 << 1;
-const CC_SD_CLK_EN: u16 = 1 << 2;
+register_bitfields![u16,
+    BlockSize [
+        TRANSFER OFFSET(0) NUMBITS(12) [],
+        SDMA_BOUNDARY OFFSET(12) NUMBITS(3) [],
+    ],
+    TransferMode [
+        DMA_EN OFFSET(0) NUMBITS(1) [],
+        BLOCK_COUNT_EN OFFSET(1) NUMBITS(1) [],
+        AUTO_CMD12 OFFSET(2) NUMBITS(1) [],
+        MULTI_BLOCK OFFSET(5) NUMBITS(1) [],
+    ],
+    Command [
+        RESPONSE OFFSET(0) NUMBITS(2) [
+            /// The card holds DAT0 low while it is busy.
+            Short48Busy = 3,
+        ],
+        DATA_PRESENT OFFSET(5) NUMBITS(1) [],
+        INDEX OFFSET(8) NUMBITS(6) [],
+    ],
+    ClockControl [
+        INTERNAL_EN OFFSET(0) NUMBITS(1) [],
+        INTERNAL_STABLE OFFSET(1) NUMBITS(1) [],
+        SD_CLOCK_EN OFFSET(2) NUMBITS(1) [],
+        /// Bits 9:8 of the version 3.00 divider.
+        DIVIDER_HIGH OFFSET(6) NUMBITS(2) [],
+        DIVIDER OFFSET(8) NUMBITS(8) [],
+    ],
+];
 
-// SOFTWARE_RESET (0x2F) bits
-const SR_ALL: u8 = 1 << 0;
-const SR_CMD: u8 = 1 << 1;
-const SR_DATA: u8 = 1 << 2;
-
-// INT_STATUS (0x30) bits
-const INT_CMD_COMPLETE: u32 = 1 << 0;
-const INT_TRANSFER_COMPLETE: u32 = 1 << 1;
-const INT_DMA_INT: u32 = 1 << 3;
-const INT_BUF_WRITE_READY: u32 = 1 << 4;
-const INT_BUF_READ_READY: u32 = 1 << 5;
-const INT_ERROR: u32 = 1 << 15;
-const INT_CMD_TIMEOUT: u32 = 1 << 16;
-const INT_CMD_CRC: u32 = 1 << 17;
-const INT_DATA_TIMEOUT: u32 = 1 << 20;
-const INT_DATA_CRC: u32 = 1 << 21;
-const INT_ADMA_ERROR: u32 = 1 << 25;
-
-// TRANSFER_MODE (0x0C) bits
-const TM_DMA_EN: u16 = 1 << 0;
-const TM_BLKCNT_EN: u16 = 1 << 1;
-const TM_AUTO_CMD12: u16 = 1 << 2;
-const TM_MULTI_BLOCK: u16 = 1 << 5;
-
-// COMMAND (0x0E) bits
-const CMD_DATA_PRESENT: u16 = 1 << 5;
+register_bitfields![u32,
+    /// First word of an ADMA2 descriptor.
+    AdmaDescriptor [
+        VALID OFFSET(0) NUMBITS(1) [],
+        END OFFSET(1) NUMBITS(1) [],
+        ACTION OFFSET(4) NUMBITS(2) [
+            Nop = 0,
+            Transfer = 2,
+            Link = 3,
+        ],
+        /// Zero means 64 KiB.
+        LENGTH OFFSET(16) NUMBITS(16) [],
+    ],
+    PresentState [
+        CMD_INHIBIT OFFSET(0) NUMBITS(1) [],
+        DAT_INHIBIT OFFSET(1) NUMBITS(1) [],
+        DAT_ACTIVE OFFSET(2) NUMBITS(1) [],
+        WRITE_ACTIVE OFFSET(8) NUMBITS(1) [],
+        READ_ACTIVE OFFSET(9) NUMBITS(1) [],
+        BUFFER_WRITE_EN OFFSET(10) NUMBITS(1) [],
+        BUFFER_READ_EN OFFSET(11) NUMBITS(1) [],
+        CARD_INSERTED OFFSET(16) NUMBITS(1) [],
+        CARD_STABLE OFFSET(17) NUMBITS(1) [],
+        CARD_DETECT_PIN OFFSET(18) NUMBITS(1) [],
+        WRITE_ENABLED OFFSET(19) NUMBITS(1) [],
+        DAT_LEVEL OFFSET(20) NUMBITS(4) [],
+    ],
+    /// `INT_STATUS`. The enable registers have the same layout.
+    Interrupt [
+        CMD_COMPLETE OFFSET(0) NUMBITS(1) [],
+        TRANSFER_COMPLETE OFFSET(1) NUMBITS(1) [],
+        DMA OFFSET(3) NUMBITS(1) [],
+        BUFFER_WRITE_READY OFFSET(4) NUMBITS(1) [],
+        BUFFER_READ_READY OFFSET(5) NUMBITS(1) [],
+        ERROR OFFSET(15) NUMBITS(1) [],
+        /// Every error, which `ERROR` summarises.
+        ERRORS OFFSET(16) NUMBITS(16) [],
+        CMD_ERRORS OFFSET(16) NUMBITS(4) [],
+        CMD_TIMEOUT OFFSET(16) NUMBITS(1) [],
+        CMD_CRC OFFSET(17) NUMBITS(1) [],
+        DATA_ERRORS OFFSET(20) NUMBITS(3) [],
+        DATA_TIMEOUT OFFSET(20) NUMBITS(1) [],
+        DATA_CRC OFFSET(21) NUMBITS(1) [],
+        ADMA_ERROR OFFSET(25) NUMBITS(1) [],
+    ],
+];
 
 // ADMA_ERROR (0x54) codes
 const ADMA_ERR_ST_STOP: u8 = 0x01;
@@ -89,13 +142,13 @@ pub enum SdhciPersonality {
 pub struct HostFaults {
     /// Refuse to assert `INTERNAL_CLK_STABLE` when requested SD clock > 25 MHz.
     pub fail_high_speed_clock: bool,
-    /// Number of upcoming commands that fail with `INT_CMD_TIMEOUT` (leaving `CMD_INHIBIT` set).
+    /// Number of upcoming commands that fail with `CMD_TIMEOUT` (leaving `CMD_INHIBIT` set).
     pub inject_cmd_timeout: u32,
-    /// Number of upcoming commands that fail with `INT_CMD_CRC`.
+    /// Number of upcoming commands that fail with `CMD_CRC`.
     pub inject_cmd_crc: u32,
-    /// Number of upcoming data transfers that fail with `INT_DATA_TIMEOUT` (leaving `DAT_INHIBIT` set).
+    /// Number of upcoming data transfers that fail with `DATA_TIMEOUT` (leaving `DAT_INHIBIT` set).
     pub inject_data_timeout: u32,
-    /// Number of upcoming data transfers that fail with `INT_DATA_CRC`.
+    /// Number of upcoming data transfers that fail with `DATA_CRC`.
     pub inject_data_crc: u32,
 }
 
@@ -270,6 +323,32 @@ enum DataLineState {
     FaultInhibited,
 }
 
+/// The registers that a full reset clears.
+#[derive(Default)]
+struct Registers {
+    sdma_addr: u32,
+    block_size: Reg<u16, BlockSize::Register>,
+    block_count: u16,
+    argument: u32,
+    transfer_mode: Reg<u16, TransferMode::Register>,
+    command: Reg<u16, Command::Register>,
+    response: [u32; 4],
+    host_control: Reg<u8, HostControl::Register>,
+    power_control: Reg<u8, PowerControl::Register>,
+    block_gap_control: u8,
+    wakeup_control: u8,
+    clock_control: Reg<u16, ClockControl::Register>,
+    timeout_control: u8,
+    software_reset: Reg<u8, SoftwareReset::Register>,
+    int_status: Reg<u32, Interrupt::Register>,
+    int_enable: u32,
+    signal_enable: u32,
+    acmd_error: u16,
+    host_control2: u16,
+    adma_error: u8,
+    adma_addr: u64,
+}
+
 /// Strict SDHCI controller with pluggable [`Card`] and [`DmaBus`].
 pub struct SdhciController {
     pub config: SdhciConfig,
@@ -279,28 +358,7 @@ pub struct SdhciController {
     card: Option<Card>,
     violations: Vec<Violation>,
 
-    // Standard SDHCI registers (0x00..0x100)
-    sdma_addr: u32,
-    block_size: u16,
-    block_count: u16,
-    argument: u32,
-    transfer_mode: u16,
-    command: u16,
-    response: [u32; 4],
-    host_control: u8,
-    power_control: u8,
-    block_gap_control: u8,
-    wakeup_control: u8,
-    clock_control: u16,
-    timeout_control: u8,
-    software_reset: u8,
-    int_status: u32,
-    int_enable: u32,
-    signal_enable: u32,
-    acmd_error: u16,
-    host_control2: u16,
-    adma_error: u8,
-    adma_addr: u64,
+    regs: Registers,
 
     // Separate CMD and DAT line state machines (CMD_INHIBIT / DAT_INHIBIT derived)
     cmd_state: CmdLineState,
@@ -343,27 +401,7 @@ impl SdhciController {
             dma: DmaBus::new(dma_cfg),
             card,
             violations: Vec::new(),
-            sdma_addr: 0,
-            block_size: 0,
-            block_count: 0,
-            argument: 0,
-            transfer_mode: 0,
-            command: 0,
-            response: [0; 4],
-            host_control: 0,
-            power_control: 0,
-            block_gap_control: 0,
-            wakeup_control: 0,
-            clock_control: 0,
-            timeout_control: 0,
-            software_reset: 0,
-            int_status: 0,
-            int_enable: 0,
-            signal_enable: 0,
-            acmd_error: 0,
-            host_control2: 0,
-            adma_error: 0,
-            adma_addr: 0,
+            regs: Registers::default(),
             cmd_state: CmdLineState::Idle,
             data_state: DataLineState::Idle,
             clock_stable_at_ns: None,
@@ -436,22 +474,22 @@ impl SdhciController {
         if self.dat_inhibit() {
             errs.push("data transfer still active (DAT_INHIBIT=1)".to_string());
         }
-        if self.signal_enable != 0 {
+        if self.regs.signal_enable != 0 {
             errs.push(format!(
                 "interrupt signals still enabled (SIGNAL_ENABLE={:#x})",
-                self.signal_enable
+                self.regs.signal_enable
             ));
         }
-        if self.clock_control & CC_SD_CLK_EN != 0 {
+        if self.regs.clock_control.is_set(ClockControl::SD_CLOCK_EN) {
             errs.push(format!(
                 "SD clock still enabled (CLOCK_CONTROL={:#06x})",
-                self.clock_control
+                self.regs.clock_control.get()
             ));
         }
-        if self.power_control & 0x01 != 0 {
+        if self.regs.power_control.is_set(PowerControl::BUS_POWER) {
             errs.push(format!(
                 "SD bus power still enabled (POWER_CONTROL={:#04x})",
-                self.power_control
+                self.regs.power_control.get()
             ));
         }
         if self.pci.is_some() && (self.pci_command() & 0x04 != 0) {
@@ -489,15 +527,16 @@ impl SdhciController {
         if let Some(t) = self.reset_clear_at_ns
             && now >= t
         {
-            self.software_reset = 0;
+            self.regs.software_reset.set(0);
             self.reset_clear_at_ns = None;
         }
 
         if let Some(t) = self.clock_stable_at_ns
             && now >= t
         {
-            if self.clock_control & CC_INT_CLK_EN != 0 {
-                self.clock_control |= CC_INT_CLK_STABLE;
+            let clock = &mut self.regs.clock_control;
+            if clock.is_set(ClockControl::INTERNAL_EN) {
+                clock.modify(ClockControl::INTERNAL_STABLE::SET);
             }
             self.clock_stable_at_ns = None;
         }
@@ -517,83 +556,103 @@ impl SdhciController {
         }
     }
 
-    fn set_int_bits(&mut self, bits: u32) {
-        let masked = bits & self.int_enable;
-        self.int_status |= masked;
+    /// Latches the interrupts in `bits` that `INT_ENABLE` lets through.
+    fn set_int_bits(&mut self, bits: FieldValue<u32, Interrupt::Register>) {
+        let status = self.regs.int_status.get() | (bits.value & self.regs.int_enable);
+        self.regs.int_status.set(status);
+        self.refresh_error_summary();
+    }
+
+    /// `INT_STATUS` is write 1 to clear, except for the error summary.
+    fn clear_int_status(&mut self, bits: u32) {
+        let status = self.regs.int_status.get() & !bits;
+        self.regs.int_status.set(status);
         self.refresh_error_summary();
     }
 
     fn refresh_error_summary(&mut self) {
-        if self.int_status & 0xffff_0000 != 0 {
-            self.int_status |= INT_ERROR;
-        } else {
-            self.int_status &= !INT_ERROR;
-        }
+        let status = &mut self.regs.int_status;
+        let any = status.read(Interrupt::ERRORS) != 0;
+        status.modify(Interrupt::ERROR.val(any.into()));
     }
 
     fn present_state(&self) -> u32 {
-        let mut ps = PS_WRITE_PROTECT | (0xf << 20); // DAT[3:0] high, not write-protected
-        if self.cmd_inhibit() {
-            ps |= PS_CMD_INHIBIT;
-        }
-        if self.dat_inhibit() {
-            ps |= PS_DAT_INHIBIT | PS_DAT_ACTIVE;
-        }
+        let active = |dir: &TransferDir| match dir {
+            TransferDir::Read { .. } => PresentState::READ_ACTIVE::SET,
+            TransferDir::Write { .. } => PresentState::WRITE_ACTIVE::SET,
+        };
+        let mut state = Reg::<u32, PresentState::Register>::default();
+        state.write(
+            PresentState::WRITE_ENABLED::SET
+                + PresentState::DAT_LEVEL.val(0xf)
+                + PresentState::CMD_INHIBIT.val(self.cmd_inhibit().into())
+                + PresentState::DAT_INHIBIT.val(self.dat_inhibit().into())
+                + PresentState::DAT_ACTIVE.val(self.dat_inhibit().into()),
+        );
         match &self.data_state {
             DataLineState::DmaScheduled { dir, .. }
-            | DataLineState::SdmaBoundaryPaused { dir, .. } => match dir {
-                TransferDir::Read { .. } => ps |= PS_READ_ACTIVE,
-                TransferDir::Write { .. } => ps |= PS_WRITE_ACTIVE,
-            },
-            DataLineState::Pio { dir, .. } => match dir {
-                TransferDir::Read { .. } => ps |= PS_READ_ACTIVE | PS_BUF_READ_EN,
-                TransferDir::Write { .. } => ps |= PS_WRITE_ACTIVE | PS_BUF_WRITE_EN,
-            },
+            | DataLineState::SdmaBoundaryPaused { dir, .. } => state.modify(active(dir)),
+            DataLineState::Pio { dir, .. } => {
+                let ready = match dir {
+                    TransferDir::Read { .. } => PresentState::BUFFER_READ_EN::SET,
+                    TransferDir::Write { .. } => PresentState::BUFFER_WRITE_EN::SET,
+                };
+                state.modify(active(dir) + ready);
+            }
             DataLineState::Idle | DataLineState::BusyForCommand | DataLineState::FaultInhibited => {
             }
         }
         if self.config.card_detect_wired && self.card.is_some() {
-            ps |= PS_CARD_INSERTED | PS_CARD_STABLE | PS_CARD_DETECT_PIN;
+            state.modify(
+                PresentState::CARD_INSERTED::SET
+                    + PresentState::CARD_STABLE::SET
+                    + PresentState::CARD_DETECT_PIN::SET,
+            );
         }
-        ps
+        state.get()
     }
 
     /// Compute the configured SD clock frequency (Hz) from `CLOCK_CONTROL`.
     pub fn configured_clock_hz(&self) -> u32 {
         let base_hz = u32::from(self.config.base_clock_mhz) * 1_000_000;
-        if self.clock_control & CC_INT_CLK_EN == 0 {
+        let clock = self.regs.clock_control;
+        if !clock.is_set(ClockControl::INTERNAL_EN) {
             return 0;
         }
+        let low = u32::from(clock.read(ClockControl::DIVIDER));
         let n = if self.config.spec_version >= 2 {
-            let lo = u32::from((self.clock_control >> 8) & 0xff);
-            let hi = u32::from((self.clock_control >> 6) & 0x03);
-            (hi << 8) | lo
+            (u32::from(clock.read(ClockControl::DIVIDER_HIGH)) << 8) | low
         } else {
-            u32::from((self.clock_control >> 8) & 0xff)
+            low
         };
         if n == 0 { base_hz } else { base_hz / (2 * n) }
     }
 
     fn handle_clock_write(&mut self, val: u16) {
-        let prev = self.clock_control;
+        let prev = self.regs.clock_control;
         // INTERNAL_CLK_STABLE (bit 1) is read-only.
-        let mut next = (val & !CC_INT_CLK_STABLE) | (prev & CC_INT_CLK_STABLE);
+        let mut next = Reg::<u16, ClockControl::Register>::new(val);
+        next.modify(ClockControl::INTERNAL_STABLE.val(prev.read(ClockControl::INTERNAL_STABLE)));
 
-        if next & CC_INT_CLK_EN == 0 {
-            next &= !CC_INT_CLK_STABLE;
+        if !next.is_set(ClockControl::INTERNAL_EN) {
+            next.modify(ClockControl::INTERNAL_STABLE::CLEAR);
             self.clock_stable_at_ns = None;
         } else {
             if self.config.spec_version < 2 {
-                let raw_div = ((next >> 8) & 0xff) as u8;
+                let raw_div = next.read(ClockControl::DIVIDER) as u8;
                 if raw_div != 0 && !raw_div.is_power_of_two() {
                     self.violations
                         .push(Violation::InvalidV2ClockDivider { raw_div });
                 }
             }
-            if prev & CC_INT_CLK_EN == 0 || (prev & 0xffc0) != (next & 0xffc0) {
+            let changed = |field| prev.read(field) != next.read(field);
+            if !prev.is_set(ClockControl::INTERNAL_EN)
+                || changed(ClockControl::DIVIDER)
+                || changed(ClockControl::DIVIDER_HIGH)
+            {
                 // Re-stabilize whenever internal clock turns on or divider changes.
-                next &= !CC_INT_CLK_STABLE;
-                self.clock_control = next;
+                next.modify(ClockControl::INTERNAL_STABLE::CLEAR);
+                self.regs.clock_control = next;
                 let freq = self.configured_clock_hz();
                 if self.config.faults.fail_high_speed_clock && freq > 25_000_000 {
                     // Fault: refuse to stabilize high-speed clock.
@@ -608,17 +667,17 @@ impl SdhciController {
             }
         }
 
-        if (next & CC_SD_CLK_EN != 0) && (next & CC_INT_CLK_STABLE == 0) {
+        if next.is_set(ClockControl::SD_CLOCK_EN) && !next.is_set(ClockControl::INTERNAL_STABLE) {
             self.violations.push(Violation::SdClockEnabledBeforeStable);
         }
 
-        self.clock_control = next;
+        self.regs.clock_control = next;
     }
 
     fn handle_power_write(&mut self, val: u8) {
-        self.power_control = val;
-        if val & 0x01 != 0 {
-            let v = (val >> 1) & 0x07;
+        self.regs.power_control.set(val);
+        if self.regs.power_control.is_set(PowerControl::BUS_POWER) {
+            let v = self.regs.power_control.read(PowerControl::VOLTAGE);
             let caps = self.config.capabilities_word();
             let supported = match v {
                 7 => caps & CAP_SUPPORT_3V3 != 0,
@@ -634,36 +693,21 @@ impl SdhciController {
     }
 
     fn handle_software_reset(&mut self, val: u8) {
-        let bits = val & (SR_ALL | SR_CMD | SR_DATA);
-        if bits == 0 {
+        // The other bits are reserved.
+        let bits = Reg::<u8, SoftwareReset::Register>::new(val & 0x07);
+        if bits.get() == 0 {
             return;
         }
         self.resets_performed = self.resets_performed.saturating_add(1);
         let now = self.clock.now();
-        self.software_reset = bits;
+        self.regs.software_reset = bits;
         self.reset_clear_at_ns = Some(now.saturating_add(self.config.reset_delay_ns));
 
-        if bits & SR_ALL != 0 {
-            self.sdma_addr = 0;
-            self.block_size = 0;
-            self.block_count = 0;
-            self.argument = 0;
-            self.transfer_mode = 0;
-            self.command = 0;
-            self.response = [0; 4];
-            self.host_control = 0;
-            self.power_control = 0;
-            self.block_gap_control = 0;
-            self.wakeup_control = 0;
-            self.clock_control = 0;
-            self.timeout_control = 0;
-            self.int_status = 0;
-            self.int_enable = 0;
-            self.signal_enable = 0;
-            self.acmd_error = 0;
-            self.host_control2 = 0;
-            self.adma_error = 0;
-            self.adma_addr = 0;
+        if bits.is_set(SoftwareReset::ALL) {
+            self.regs = Registers {
+                software_reset: self.regs.software_reset,
+                ..Registers::default()
+            };
             self.cmd_state = CmdLineState::Idle;
             self.data_state = DataLineState::Idle;
             self.clock_stable_at_ns = None;
@@ -673,34 +717,39 @@ impl SdhciController {
             return;
         }
 
-        if bits & SR_CMD != 0 {
+        if bits.is_set(SoftwareReset::CMD) {
             self.cmd_state = CmdLineState::Idle;
-            self.int_status &= !(INT_CMD_COMPLETE | 0x000f_0000);
+            self.regs
+                .int_status
+                .modify(Interrupt::CMD_COMPLETE::CLEAR + Interrupt::CMD_ERRORS::CLEAR);
             self.refresh_error_summary();
         }
-        if bits & SR_DATA != 0 {
+        if bits.is_set(SoftwareReset::DATA) {
             self.data_state = DataLineState::Idle;
             if let Some(card) = &mut self.card {
                 card.abort_transfer();
             }
-            self.int_status &= !(INT_TRANSFER_COMPLETE
-                | INT_DMA_INT
-                | INT_BUF_READ_READY
-                | INT_BUF_WRITE_READY
-                | 0x0270_0000);
+            self.regs.int_status.modify(
+                Interrupt::TRANSFER_COMPLETE::CLEAR
+                    + Interrupt::DMA::CLEAR
+                    + Interrupt::BUFFER_READ_READY::CLEAR
+                    + Interrupt::BUFFER_WRITE_READY::CLEAR
+                    + Interrupt::DATA_ERRORS::CLEAR
+                    + Interrupt::ADMA_ERROR::CLEAR,
+            );
             self.refresh_error_summary();
         }
     }
 
     fn start_command(&mut self, cmd_reg: u16) {
-        if self.software_reset != 0 {
+        if self.regs.software_reset.get() != 0 {
             return;
         }
-        self.command = cmd_reg;
-        let cmd_idx = ((cmd_reg >> 8) & 0x3f) as u8;
-        let resp_type = cmd_reg & 0x03;
-        let has_data = (cmd_reg & CMD_DATA_PRESENT) != 0;
-        let needs_dat = has_data || resp_type == 3; // Short48Busy uses DAT0 busy line
+        let command = Reg::<u16, Command::Register>::new(cmd_reg);
+        self.regs.command = command;
+        let cmd_idx = command.read(Command::INDEX) as u8;
+        let has_data = command.is_set(Command::DATA_PRESENT);
+        let needs_dat = has_data || command.matches_all(Command::RESPONSE::Short48Busy);
 
         if self.cmd_inhibit() {
             self.violations
@@ -710,12 +759,14 @@ impl SdhciController {
             self.violations
                 .push(Violation::CommandWhileDatInhibit { cmd: cmd_idx });
         }
-        if self.power_control & 0x01 == 0 {
+        if !self.regs.power_control.is_set(PowerControl::BUS_POWER) {
             self.violations
                 .push(Violation::CommandWithoutBusPower { cmd: cmd_idx });
         }
-        if (self.clock_control & (CC_INT_CLK_STABLE | CC_SD_CLK_EN))
-            != (CC_INT_CLK_STABLE | CC_SD_CLK_EN)
+        if !self
+            .regs
+            .clock_control
+            .matches_all(ClockControl::INTERNAL_STABLE::SET + ClockControl::SD_CLOCK_EN::SET)
         {
             self.violations
                 .push(Violation::CommandWithoutSdClock { cmd: cmd_idx });
@@ -728,7 +779,7 @@ impl SdhciController {
         let now = self.clock.now();
         self.cmd_state = CmdLineState::Pending(PendingCmd {
             cmd_idx,
-            arg: self.argument,
+            arg: self.regs.argument,
             has_data,
             needs_dat,
             complete_at_ns: now.saturating_add(self.config.cmd_latency_ns),
@@ -746,19 +797,19 @@ impl SdhciController {
         if self.config.faults.inject_cmd_timeout > 0 {
             self.config.faults.inject_cmd_timeout -= 1;
             self.cmd_state = CmdLineState::FaultInhibited;
-            self.set_int_bits(INT_CMD_TIMEOUT);
+            self.set_int_bits(Interrupt::CMD_TIMEOUT::SET);
             return;
         }
         if self.config.faults.inject_cmd_crc > 0 {
             self.config.faults.inject_cmd_crc -= 1;
             self.cmd_state = CmdLineState::FaultInhibited;
-            self.set_int_bits(INT_CMD_CRC);
+            self.set_int_bits(Interrupt::CMD_CRC::SET);
             return;
         }
 
-        let blk_size = u32::from(self.block_size & 0x0fff).max(1);
-        let blk_cnt = if self.transfer_mode & TM_BLKCNT_EN != 0 {
-            u32::from(self.block_count).max(1)
+        let blk_size = u32::from(self.regs.block_size.read(BlockSize::TRANSFER)).max(1);
+        let blk_cnt = if self.regs.transfer_mode.is_set(TransferMode::BLOCK_COUNT_EN) {
+            u32::from(self.regs.block_count).max(1)
         } else {
             1
         };
@@ -766,7 +817,7 @@ impl SdhciController {
         let Some(card) = &mut self.card else {
             // Empty slot -> command timeout; latch CMD_INHIBIT until RESET_CMD.
             self.cmd_state = CmdLineState::FaultInhibited;
-            self.set_int_bits(INT_CMD_TIMEOUT);
+            self.set_int_bits(Interrupt::CMD_TIMEOUT::SET);
             return;
         };
 
@@ -777,7 +828,7 @@ impl SdhciController {
             CardResponse::Timeout => {
                 // Leave CMD_INHIBIT asserted until RESET_CMD.
                 self.cmd_state = CmdLineState::FaultInhibited;
-                self.set_int_bits(INT_CMD_TIMEOUT);
+                self.set_int_bits(Interrupt::CMD_TIMEOUT::SET);
             }
             CardResponse::StateViolation { state } => {
                 self.cmd_state = CmdLineState::FaultInhibited;
@@ -785,29 +836,27 @@ impl SdhciController {
                     cmd: pending.cmd_idx,
                     state,
                 });
-                self.set_int_bits(INT_CMD_TIMEOUT);
+                self.set_int_bits(Interrupt::CMD_TIMEOUT::SET);
             }
             CardResponse::None => {
                 self.release_busy_for_command(pending.needs_dat);
-                self.set_int_bits(INT_CMD_COMPLETE);
+                self.set_int_bits(Interrupt::CMD_COMPLETE::SET);
             }
             CardResponse::Short { resp0, busy } => {
-                self.response[0] = resp0;
+                self.regs.response[0] = resp0;
                 self.release_busy_for_command(pending.needs_dat);
-                let mut bits = INT_CMD_COMPLETE;
-                if busy {
-                    bits |= INT_TRANSFER_COMPLETE;
-                }
-                self.set_int_bits(bits);
+                self.set_int_bits(
+                    Interrupt::CMD_COMPLETE::SET + Interrupt::TRANSFER_COMPLETE.val(busy.into()),
+                );
             }
             CardResponse::Long(words) => {
-                self.response = words;
+                self.regs.response = words;
                 self.release_busy_for_command(pending.needs_dat);
-                self.set_int_bits(INT_CMD_COMPLETE);
+                self.set_int_bits(Interrupt::CMD_COMPLETE::SET);
             }
             CardResponse::DataRead { resp0, data } => {
-                self.response[0] = resp0;
-                self.set_int_bits(INT_CMD_COMPLETE);
+                self.regs.response[0] = resp0;
+                self.set_int_bits(Interrupt::CMD_COMPLETE::SET);
                 if pending.has_data {
                     self.begin_data_transfer(
                         pending.cmd_idx,
@@ -819,8 +868,8 @@ impl SdhciController {
                 }
             }
             CardResponse::DataWrite { resp0, byte_offset } => {
-                self.response[0] = resp0;
-                self.set_int_bits(INT_CMD_COMPLETE);
+                self.regs.response[0] = resp0;
+                self.set_int_bits(Interrupt::CMD_COMPLETE::SET);
                 if pending.has_data {
                     let write_cnt = if pending.cmd_idx == crate::card::cmd::WRITE_SINGLE_BLOCK {
                         1
@@ -847,31 +896,35 @@ impl SdhciController {
     }
 
     fn begin_data_transfer(&mut self, cmd: u8, dir: TransferDir, now: u64) {
-        let auto_cmd12 =
-            (self.transfer_mode & TM_AUTO_CMD12 != 0) && (self.transfer_mode & TM_MULTI_BLOCK != 0);
+        let auto_cmd12 = self
+            .regs
+            .transfer_mode
+            .matches_all(TransferMode::AUTO_CMD12::SET + TransferMode::MULTI_BLOCK::SET);
 
         // Host-injected data faults leave DAT_INHIBIT set until RESET_DATA!
         if self.config.faults.inject_data_timeout > 0 {
             self.config.faults.inject_data_timeout -= 1;
             self.data_state = DataLineState::FaultInhibited;
-            self.set_int_bits(INT_DATA_TIMEOUT);
+            self.set_int_bits(Interrupt::DATA_TIMEOUT::SET);
             return;
         }
         if self.config.faults.inject_data_crc > 0 {
             self.config.faults.inject_data_crc -= 1;
             self.data_state = DataLineState::FaultInhibited;
-            self.set_int_bits(INT_DATA_CRC);
+            self.set_int_bits(Interrupt::DATA_CRC::SET);
             return;
         }
 
-        if self.transfer_mode & TM_DMA_EN != 0 {
-            let dma_sel = (self.host_control >> 3) & 0x03;
+        if self.regs.transfer_mode.is_set(TransferMode::DMA_EN) {
+            let dma_sel = self.regs.host_control.read(HostControl::DMA_SELECT);
             let caps = self.config.capabilities_word();
-            let supported = match dma_sel {
-                0 => caps & CAP_SUPPORT_SDMA != 0,
-                2 => caps & CAP_SUPPORT_ADMA2 != 0,
-                3 => (caps & CAP_SUPPORT_ADMA2 != 0) && (caps & CAP_SUPPORT_64BIT != 0),
-                _ => false,
+            let supported = match self.regs.host_control.read_as_enum(HostControl::DMA_SELECT) {
+                Some(HostControl::DMA_SELECT::Value::Sdma) => caps & CAP_SUPPORT_SDMA != 0,
+                Some(HostControl::DMA_SELECT::Value::Adma2) => caps & CAP_SUPPORT_ADMA2 != 0,
+                Some(HostControl::DMA_SELECT::Value::Adma2Bits64) => {
+                    (caps & CAP_SUPPORT_ADMA2 != 0) && (caps & CAP_SUPPORT_64BIT != 0)
+                }
+                None => false,
             };
             if !supported {
                 self.violations.push(Violation::UnsupportedDmaMode {
@@ -888,10 +941,10 @@ impl SdhciController {
                 ready_at_ns: now.saturating_add(self.config.data_latency_ns),
             };
         } else {
-            let block_size = usize::from((self.block_size & 0x0fff).max(1));
+            let block_size = usize::from(self.regs.block_size.read(BlockSize::TRANSFER).max(1));
             let ready_bit = match &dir {
-                TransferDir::Read { .. } => INT_BUF_READ_READY,
-                TransferDir::Write { .. } => INT_BUF_WRITE_READY,
+                TransferDir::Read { .. } => Interrupt::BUFFER_READ_READY::SET,
+                TransferDir::Write { .. } => Interrupt::BUFFER_WRITE_READY::SET,
             };
             self.data_state = DataLineState::Pio {
                 dir,
@@ -904,8 +957,7 @@ impl SdhciController {
     }
 
     fn sdma_boundary_bytes(&self) -> u64 {
-        let arg = u32::from((self.block_size >> 12) & 0x07);
-        4096u64 << arg
+        4096 << self.regs.block_size.read(BlockSize::SDMA_BOUNDARY)
     }
 
     fn step_dma(&mut self, ram: &mut Ram) {
@@ -928,15 +980,17 @@ impl SdhciController {
             }
         };
 
-        let dma_sel = (self.host_control >> 3) & 0x03;
-        if dma_sel == 2 || dma_sel == 3 {
-            self.execute_adma2(ram, &mut dir, dma_sel == 3, auto_cmd12);
+        use HostControl::DMA_SELECT::Value::{Adma2, Adma2Bits64};
+        let mode = self.regs.host_control.read_as_enum(HostControl::DMA_SELECT);
+        if let Some(mode @ (Adma2 | Adma2Bits64)) = mode {
+            let is_64bit = matches!(mode, Adma2Bits64);
+            self.execute_adma2(ram, &mut dir, is_64bit, auto_cmd12);
             return;
         }
 
         // SDMA (32-bit address, 4-byte aligned, respects SDMA_BOUNDARY).
         let boundary = self.sdma_boundary_bytes();
-        let addr = u64::from(self.sdma_addr);
+        let addr = u64::from(self.regs.sdma_addr);
         let to_boundary = (boundary - (addr & (boundary - 1))) as usize;
 
         match &mut dir {
@@ -956,11 +1010,11 @@ impl SdhciController {
                         if let Some(card) = &mut self.card {
                             card.abort_transfer();
                         }
-                        self.set_int_bits(INT_DATA_TIMEOUT);
+                        self.set_int_bits(Interrupt::DATA_TIMEOUT::SET);
                         return;
                     }
                     *pos += chunk;
-                    self.sdma_addr = self.sdma_addr.wrapping_add(chunk as u32);
+                    self.regs.sdma_addr = self.regs.sdma_addr.wrapping_add(chunk as u32);
                 }
                 if *pos < data.len() {
                     // Hit SDMA buffer boundary! Pause and raise DMA_INT.
@@ -970,18 +1024,15 @@ impl SdhciController {
                         dir,
                         auto_cmd12,
                     };
-                    self.set_int_bits(INT_DMA_INT);
+                    self.set_int_bits(Interrupt::DMA::SET);
                 } else {
-                    let extra_int = if hit_boundary {
+                    if hit_boundary {
                         // SDHCI §2.2.2 / §3.7.2.2: transfer finishing exactly on an SDMA
                         // boundary asserts TRANSFER_COMPLETE and DMA_INT simultaneously.
                         self.sdma_boundary_interrupts =
                             self.sdma_boundary_interrupts.saturating_add(1);
-                        INT_DMA_INT
-                    } else {
-                        0
-                    };
-                    self.finish_transfer(dir, auto_cmd12, extra_int);
+                    }
+                    self.finish_transfer(dir, auto_cmd12, hit_boundary);
                 }
             }
             TransferDir::Write { buf, total, .. } => {
@@ -997,11 +1048,11 @@ impl SdhciController {
                         if let Some(card) = &mut self.card {
                             card.abort_transfer();
                         }
-                        self.set_int_bits(INT_DATA_TIMEOUT);
+                        self.set_int_bits(Interrupt::DATA_TIMEOUT::SET);
                         return;
                     }
                     buf.extend_from_slice(&tmp);
-                    self.sdma_addr = self.sdma_addr.wrapping_add(chunk as u32);
+                    self.regs.sdma_addr = self.regs.sdma_addr.wrapping_add(chunk as u32);
                 }
                 if buf.len() < *total {
                     self.sdma_boundary_interrupts = self.sdma_boundary_interrupts.saturating_add(1);
@@ -1010,16 +1061,13 @@ impl SdhciController {
                         dir,
                         auto_cmd12,
                     };
-                    self.set_int_bits(INT_DMA_INT);
+                    self.set_int_bits(Interrupt::DMA::SET);
                 } else {
-                    let extra_int = if hit_boundary {
+                    if hit_boundary {
                         self.sdma_boundary_interrupts =
                             self.sdma_boundary_interrupts.saturating_add(1);
-                        INT_DMA_INT
-                    } else {
-                        0
-                    };
-                    self.finish_transfer(dir, auto_cmd12, extra_int);
+                    }
+                    self.finish_transfer(dir, auto_cmd12, hit_boundary);
                 }
             }
         }
@@ -1032,8 +1080,8 @@ impl SdhciController {
         is_64bit: bool,
         auto_cmd12: bool,
     ) {
-        let mut desc_addr = self.adma_addr;
-        self.adma_error = 0;
+        let mut desc_addr = self.regs.adma_addr;
+        self.regs.adma_error = 0;
         let desc_size: u64 = if is_64bit { 16 } else { 8 };
         let expected_total = match &*dir {
             TransferDir::Read { data, .. } => data.len(),
@@ -1053,9 +1101,11 @@ impl SdhciController {
                 self.fail_adma(ADMA_ERR_ST_STOP);
                 return;
             };
-            let attr = (word0 & 0xffff) as u16;
-            let raw_len = ((word0 >> 16) & 0xffff) as usize;
-            let len = if raw_len == 0 { 65536 } else { raw_len };
+            let desc = Reg::<u32, AdmaDescriptor::Register>::new(word0);
+            let len = match desc.read(AdmaDescriptor::LENGTH) {
+                0 => 65536,
+                len => len as usize,
+            };
             let target_addr = if is_64bit {
                 let Some(a) = self
                     .dma
@@ -1076,26 +1126,20 @@ impl SdhciController {
                 u64::from(a)
             };
 
-            let valid = (attr & 0x01) != 0;
-            let end = (attr & 0x02) != 0;
-            let act = (attr >> 4) & 0x03;
-
-            if !valid {
+            if !desc.is_set(AdmaDescriptor::VALID) {
                 self.violations.push(Violation::InvalidAdma2Descriptor {
                     addr: desc_addr,
-                    attr,
+                    attr: desc.get() as u16,
                 });
                 self.fail_adma(ADMA_ERR_ST_STOP);
                 return;
             }
 
-            match act {
-                0 => {
-                    // NOP
+            match desc.read_as_enum(AdmaDescriptor::ACTION) {
+                Some(AdmaDescriptor::ACTION::Value::Nop) => {
                     desc_addr = desc_addr.wrapping_add(desc_size);
                 }
-                2 => {
-                    // TRAN
+                Some(AdmaDescriptor::ACTION::Value::Transfer) => {
                     desc_total = desc_total.saturating_add(len);
                     if desc_total > expected_total {
                         // SDHCI §2.2.30: ADMA Length Mismatch Error (bit 2).
@@ -1133,21 +1177,20 @@ impl SdhciController {
                     }
                     desc_addr = desc_addr.wrapping_add(desc_size);
                 }
-                3 => {
-                    // LINK
+                Some(AdmaDescriptor::ACTION::Value::Link) => {
                     desc_addr = target_addr;
                 }
-                _ => {
+                None => {
                     self.violations.push(Violation::InvalidAdma2Descriptor {
                         addr: desc_addr,
-                        attr,
+                        attr: desc.get() as u16,
                     });
                     self.fail_adma(ADMA_ERR_ST_STOP);
                     return;
                 }
             }
 
-            if end {
+            if desc.is_set(AdmaDescriptor::END) {
                 break;
             }
         }
@@ -1166,18 +1209,19 @@ impl SdhciController {
                 pos: 0,
             },
         );
-        self.finish_transfer(finished, auto_cmd12, 0);
+        self.finish_transfer(finished, auto_cmd12, false);
     }
 
     fn fail_adma(&mut self, code: u8) {
         if let Some(card) = &mut self.card {
             card.abort_transfer();
         }
-        self.adma_error = code;
-        self.set_int_bits(INT_ADMA_ERROR);
+        self.regs.adma_error = code;
+        self.set_int_bits(Interrupt::ADMA_ERROR::SET);
     }
 
-    fn finish_transfer(&mut self, dir: TransferDir, auto_cmd12: bool, extra_int: u32) {
+    /// `at_boundary` is whether an SDMA transfer ended on a buffer boundary.
+    fn finish_transfer(&mut self, dir: TransferDir, auto_cmd12: bool, at_boundary: bool) {
         if let TransferDir::Write {
             byte_offset, buf, ..
         } = dir
@@ -1186,13 +1230,15 @@ impl SdhciController {
             card.commit_write(byte_offset, &buf);
         }
         if auto_cmd12 && let Some(card) = &mut self.card {
-            self.response[3] = card.finish_auto_cmd12();
+            self.regs.response[3] = card.finish_auto_cmd12();
         }
-        if self.transfer_mode & TM_BLKCNT_EN != 0 {
-            self.block_count = 0;
+        if self.regs.transfer_mode.is_set(TransferMode::BLOCK_COUNT_EN) {
+            self.regs.block_count = 0;
         }
         self.data_state = DataLineState::Idle;
-        self.set_int_bits(INT_TRANSFER_COMPLETE | extra_int);
+        self.set_int_bits(
+            Interrupt::TRANSFER_COMPLETE::SET + Interrupt::DMA.val(at_boundary.into()),
+        );
     }
 
     fn pio_read_u32(&mut self) -> u32 {
@@ -1218,11 +1264,11 @@ impl SdhciController {
         self.pio_bytes_transferred = self.pio_bytes_transferred.saturating_add(avail as u64);
 
         if new_pos >= data.len() {
-            self.finish_transfer(TransferDir::Read { data, pos: new_pos }, auto_cmd12, 0);
+            self.finish_transfer(TransferDir::Read { data, pos: new_pos }, auto_cmd12, false);
         } else {
             if new_block_pos >= block_size {
                 new_block_pos = 0;
-                self.set_int_bits(INT_BUF_READ_READY);
+                self.set_int_bits(Interrupt::BUFFER_READ_READY::SET);
             }
             self.data_state = DataLineState::Pio {
                 dir: TransferDir::Read { data, pos: new_pos },
@@ -1268,12 +1314,12 @@ impl SdhciController {
                     total,
                 },
                 auto_cmd12,
-                0,
+                false,
             );
         } else {
             if new_block_pos >= block_size {
                 new_block_pos = 0;
-                self.set_int_bits(INT_BUF_WRITE_READY);
+                self.set_int_bits(Interrupt::BUFFER_WRITE_READY::SET);
             }
             self.data_state = DataLineState::Pio {
                 dir: TransferDir::Write {
@@ -1290,37 +1336,42 @@ impl SdhciController {
 
     fn read_dword(&mut self, aligned_off: u64) -> u32 {
         match aligned_off {
-            0x00 => self.sdma_addr,
-            0x04 => u32::from(self.block_size) | (u32::from(self.block_count) << 16),
-            0x08 => self.argument,
-            0x0c => u32::from(self.transfer_mode) | (u32::from(self.command) << 16),
-            0x10 => self.response[0],
-            0x14 => self.response[1],
-            0x18 => self.response[2],
-            0x1c => self.response[3],
+            0x00 => self.regs.sdma_addr,
+            0x04 => {
+                u32::from(self.regs.block_size.get()) | (u32::from(self.regs.block_count) << 16)
+            }
+            0x08 => self.regs.argument,
+            0x0c => {
+                u32::from(self.regs.transfer_mode.get())
+                    | (u32::from(self.regs.command.get()) << 16)
+            }
+            0x10 => self.regs.response[0],
+            0x14 => self.regs.response[1],
+            0x18 => self.regs.response[2],
+            0x1c => self.regs.response[3],
             0x20 => self.pio_read_u32(),
             0x24 => self.present_state(),
             0x28 => {
-                u32::from(self.host_control)
-                    | (u32::from(self.power_control) << 8)
-                    | (u32::from(self.block_gap_control) << 16)
-                    | (u32::from(self.wakeup_control) << 24)
+                u32::from(self.regs.host_control.get())
+                    | (u32::from(self.regs.power_control.get()) << 8)
+                    | (u32::from(self.regs.block_gap_control) << 16)
+                    | (u32::from(self.regs.wakeup_control) << 24)
             }
             0x2c => {
-                u32::from(self.clock_control)
-                    | (u32::from(self.timeout_control) << 16)
-                    | (u32::from(self.software_reset) << 24)
+                u32::from(self.regs.clock_control.get())
+                    | (u32::from(self.regs.timeout_control) << 16)
+                    | (u32::from(self.regs.software_reset.get()) << 24)
             }
-            0x30 => self.int_status,
-            0x34 => self.int_enable,
-            0x38 => self.signal_enable,
-            0x3c => u32::from(self.acmd_error) | (u32::from(self.host_control2) << 16),
+            0x30 => self.regs.int_status.get(),
+            0x34 => self.regs.int_enable,
+            0x38 => self.regs.signal_enable,
+            0x3c => u32::from(self.regs.acmd_error) | (u32::from(self.regs.host_control2) << 16),
             0x40 => self.config.capabilities_word(),
             0x44 => self.config.capabilities_1,
             0x48 => 0x0000_0001, // Max current
-            0x54 => u32::from(self.adma_error),
-            0x58 => self.adma_addr as u32,
-            0x5c => (self.adma_addr >> 32) as u32,
+            0x54 => u32::from(self.regs.adma_error),
+            0x58 => self.regs.adma_addr as u32,
+            0x5c => (self.regs.adma_addr >> 32) as u32,
             0xfc => {
                 let host_ver = u32::from(self.config.spec_version)
                     | (u32::from(self.config.vendor_version) << 8);
@@ -1360,7 +1411,7 @@ impl Device for SdhciController {
         // Dispatch exact register writes (supporting 8/16/32-bit accesses cleanly).
         match (offset, width) {
             (0x00, Width::B4) => {
-                self.sdma_addr = value as u32;
+                self.regs.sdma_addr = value as u32;
                 // Re-arming SDMA_ADDR resumes a boundary-paused SDMA transfer!
                 if matches!(self.data_state, DataLineState::SdmaBoundaryPaused { .. }) {
                     let DataLineState::SdmaBoundaryPaused {
@@ -1380,102 +1431,79 @@ impl Device for SdhciController {
                     };
                 }
             }
-            (0x04, Width::B2) => self.block_size = value as u16,
-            (0x06, Width::B2) => self.block_count = value as u16,
+            (0x04, Width::B2) => self.regs.block_size.set(value as u16),
+            (0x06, Width::B2) => self.regs.block_count = value as u16,
             (0x04, Width::B4) => {
-                self.block_size = value as u16;
-                self.block_count = (value >> 16) as u16;
+                self.regs.block_size.set(value as u16);
+                self.regs.block_count = (value >> 16) as u16;
             }
-            (0x08, Width::B4) => self.argument = value as u32,
-            (0x0c, Width::B2) => self.transfer_mode = value as u16,
+            (0x08, Width::B4) => self.regs.argument = value as u32,
+            (0x0c, Width::B2) => self.regs.transfer_mode.set(value as u16),
             (0x0e, Width::B2) => self.start_command(value as u16),
             (0x0c, Width::B4) => {
-                self.transfer_mode = value as u16;
+                self.regs.transfer_mode.set(value as u16);
                 self.start_command((value >> 16) as u16);
             }
             (0x20, Width::B4) => self.pio_write_u32(value as u32),
-            (0x28, Width::B1) => self.host_control = value as u8,
+            (0x28, Width::B1) => self.regs.host_control.set(value as u8),
             (0x29, Width::B1) => self.handle_power_write(value as u8),
-            (0x2a, Width::B1) => self.block_gap_control = value as u8,
-            (0x2b, Width::B1) => self.wakeup_control = value as u8,
+            (0x2a, Width::B1) => self.regs.block_gap_control = value as u8,
+            (0x2b, Width::B1) => self.regs.wakeup_control = value as u8,
             (0x28, Width::B2) => {
-                self.host_control = value as u8;
+                self.regs.host_control.set(value as u8);
                 self.handle_power_write((value >> 8) as u8);
             }
             (0x28, Width::B4) => {
-                self.host_control = value as u8;
+                self.regs.host_control.set(value as u8);
                 self.handle_power_write((value >> 8) as u8);
-                self.block_gap_control = (value >> 16) as u8;
-                self.wakeup_control = (value >> 24) as u8;
+                self.regs.block_gap_control = (value >> 16) as u8;
+                self.regs.wakeup_control = (value >> 24) as u8;
             }
             (0x2c, Width::B2) => self.handle_clock_write(value as u16),
-            (0x2e, Width::B1) => self.timeout_control = value as u8,
+            (0x2e, Width::B1) => self.regs.timeout_control = value as u8,
             (0x2f, Width::B1) => self.handle_software_reset(value as u8),
             (0x2c, Width::B4) => {
                 self.handle_clock_write(value as u16);
-                self.timeout_control = (value >> 16) as u8;
+                self.regs.timeout_control = (value >> 16) as u8;
                 self.handle_software_reset((value >> 24) as u8);
             }
             (0x30, Width::B4) => {
-                // W1C; bit 15 (ERROR) is read-only summary.
-                self.int_status &= !((value as u32) & !INT_ERROR);
-                self.refresh_error_summary();
+                self.clear_int_status(value as u32);
             }
-            (0x30, Width::B2) => {
-                self.int_status &= !((value as u32) & 0x7fff);
-                self.refresh_error_summary();
-            }
-            (0x32, Width::B2) => {
-                self.int_status &= !((value as u32) << 16);
-                self.refresh_error_summary();
-            }
-            (0x34, Width::B4) => self.int_enable = value as u32,
+            (0x30, Width::B2) => self.clear_int_status(value as u32 & 0xffff),
+            (0x32, Width::B2) => self.clear_int_status((value as u32) << 16),
+            (0x34, Width::B4) => self.regs.int_enable = value as u32,
             (0x34, Width::B2) => {
-                self.int_enable = (self.int_enable & 0xffff_0000) | (value as u32 & 0xffff);
+                self.regs.int_enable =
+                    (self.regs.int_enable & 0xffff_0000) | (value as u32 & 0xffff);
             }
             (0x36, Width::B2) => {
-                self.int_enable = (self.int_enable & 0x0000_ffff) | ((value as u32) << 16);
+                self.regs.int_enable =
+                    (self.regs.int_enable & 0x0000_ffff) | ((value as u32) << 16);
             }
-            (0x38, Width::B4) => self.signal_enable = value as u32,
+            (0x38, Width::B4) => self.regs.signal_enable = value as u32,
             (0x38, Width::B2) => {
-                self.signal_enable = (self.signal_enable & 0xffff_0000) | (value as u32 & 0xffff);
+                self.regs.signal_enable =
+                    (self.regs.signal_enable & 0xffff_0000) | (value as u32 & 0xffff);
             }
             (0x3a, Width::B2) => {
-                self.signal_enable = (self.signal_enable & 0x0000_ffff) | ((value as u32) << 16);
+                self.regs.signal_enable =
+                    (self.regs.signal_enable & 0x0000_ffff) | ((value as u32) << 16);
             }
-            (0x3e, Width::B2) => self.host_control2 = value as u16,
+            (0x3e, Width::B2) => self.regs.host_control2 = value as u16,
             (0x58, Width::B4) => {
-                self.adma_addr = (self.adma_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
+                self.regs.adma_addr =
+                    (self.regs.adma_addr & 0xffff_ffff_0000_0000) | (value & 0xffff_ffff);
             }
             (0x5c, Width::B4) => {
-                self.adma_addr = (self.adma_addr & 0x0000_0000_ffff_ffff) | (value << 32);
+                self.regs.adma_addr = (self.regs.adma_addr & 0x0000_0000_ffff_ffff) | (value << 32);
             }
             _ => {}
         }
     }
 
     fn reset(&mut self) {
-        self.sdma_addr = 0;
-        self.block_size = 0;
-        self.block_count = 0;
-        self.argument = 0;
-        self.transfer_mode = 0;
-        self.command = 0;
-        self.response = [0; 4];
-        self.host_control = 0;
-        self.power_control = 0;
-        self.block_gap_control = 0;
-        self.wakeup_control = 0;
-        self.clock_control = 0;
-        self.timeout_control = 0;
-        self.software_reset = 0;
-        self.int_status = 0;
-        self.int_enable = 0;
-        self.signal_enable = 0;
-        self.acmd_error = 0;
-        self.host_control2 = 0;
-        self.adma_error = 0;
-        self.adma_addr = 0;
+        self.regs = Registers::default();
         self.cmd_state = CmdLineState::Idle;
         self.data_state = DataLineState::Idle;
         self.clock_stable_at_ns = None;
