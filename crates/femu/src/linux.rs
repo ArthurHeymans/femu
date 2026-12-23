@@ -10,6 +10,8 @@ use femu_bus::{Device, Width};
 use femu_intel::ich::IchSouthbridge;
 use femu_pc::{Chipset, Machine};
 use femu_x86::{Segment, Table, seg};
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 const GDT_ADDR: u64 = 0x0000_0500;
 const BOOT_PARAMS_ADDR: u64 = 0x0001_0000;
@@ -25,19 +27,75 @@ fn write_ram(ich: &mut IchSouthbridge, addr: u64, data: &[u8]) {
     }
 }
 
-fn put_u16(buf: &mut [u8], off: usize, val: u16) {
-    buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+/// Where `struct setup_header` starts, in the image and in [`BootParams`].
+const SETUP_HEADER: usize = 0x1f1;
+const TYPE_OF_LOADER_UNDEFINED: u8 = 0xff;
+const LOADED_HIGH: u8 = 1 << 0;
+const CAN_USE_HEAP: u8 = 1 << 7;
+const E820_RAM: u32 = 1;
+
+/// `struct setup_header` of the Linux x86 boot protocol.
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct SetupHeader {
+    setup_sects: u8,
+    root_flags: U16,
+    syssize: U32,
+    ram_size: U16,
+    vid_mode: U16,
+    root_dev: U16,
+    boot_flag: U16,
+    jump: U16,
+    header: [u8; 4],
+    version: U16,
+    realmode_swtch: U32,
+    start_sys_seg: U16,
+    kernel_version: U16,
+    type_of_loader: u8,
+    loadflags: u8,
+    setup_move_size: U16,
+    code32_start: U32,
+    ramdisk_image: U32,
+    ramdisk_size: U32,
+    bootsect_kludge: U32,
+    heap_end_ptr: U16,
+    ext_loader_ver: u8,
+    ext_loader_type: u8,
+    cmd_line_ptr: U32,
+    /// Fields that the loader passes on unchanged.
+    _rest: [u8; 0x64],
 }
 
-fn put_u32(buf: &mut [u8], off: usize, val: u32) {
-    buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+/// `struct boot_e820_entry`.
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct E820Entry {
+    addr: U64,
+    size: U64,
+    kind: U32,
 }
 
-fn put_e820(buf: &mut [u8], index: usize, addr: u64, size: u64, kind: u32) {
-    let off = 0x2d0 + index * 20;
-    buf[off..off + 8].copy_from_slice(&addr.to_le_bytes());
-    buf[off + 8..off + 16].copy_from_slice(&size.to_le_bytes());
-    buf[off + 16..off + 20].copy_from_slice(&kind.to_le_bytes());
+impl E820Entry {
+    fn ram(addr: u64, size: u64) -> Self {
+        Self {
+            addr: addr.into(),
+            size: size.into(),
+            kind: E820_RAM.into(),
+        }
+    }
+}
+
+/// `struct boot_params`, the zero page.
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct BootParams {
+    _screen_to_efi: [u8; 0x1e8],
+    e820_entries: u8,
+    _eddbuf_to_sentinel: [u8; 8],
+    hdr: SetupHeader,
+    _edd_mbr_sig: [u8; 0x40],
+    e820_table: [E820Entry; 128],
+    _tail: [u8; 0x330],
 }
 
 /// Loads `bzimage` (and optional `initrd` + `cmdline`) into `machine`'s RAM and
@@ -52,13 +110,15 @@ pub fn load_bzimage<C>(
 where
     C: Chipset + DerefMut<Target = IchSouthbridge>,
 {
-    if bzimage.len() < 0x260 || &bzimage[0x202..0x206] != b"HdrS" {
-        return Err("not a valid Linux bzImage (missing HdrS signature)".into());
-    }
-    let setup_sects = if bzimage[0x1f1] == 0 {
-        4
-    } else {
-        usize::from(bzimage[0x1f1])
+    let hdr = bzimage
+        .get(SETUP_HEADER..)
+        .and_then(|image| SetupHeader::read_from_prefix(image).ok())
+        .map(|(hdr, _)| hdr)
+        .filter(|hdr| hdr.header == *b"HdrS")
+        .ok_or("not a valid Linux bzImage (missing HdrS signature)")?;
+    let setup_sects = match hdr.setup_sects {
+        0 => 4,
+        sectors => usize::from(sectors),
     };
     let setup_size = (setup_sects + 1) * 512;
     if bzimage.len() <= setup_size {
@@ -82,36 +142,34 @@ where
     write_ram(ich, CMDLINE_ADDR, &cmd);
 
     // Zero page (boot_params) at 0x0001_0000.
-    let mut params = [0u8; 4096];
-    let hdr_end = setup_size.min(0x290);
-    params[0x1f1..hdr_end].copy_from_slice(&bzimage[0x1f1..hdr_end]);
-    params[0x210] = 0xff; // type_of_loader: custom
-    params[0x211] |= 0x81; // LOADED_HIGH | CAN_USE_HEAP
-    put_u16(&mut params, 0x224, 0xfe00); // heap_end_ptr
-    put_u32(&mut params, 0x228, CMDLINE_ADDR as u32);
+    let mut params = BootParams::new_zeroed();
+    params.hdr = hdr;
+    params.hdr.type_of_loader = TYPE_OF_LOADER_UNDEFINED;
+    params.hdr.loadflags |= LOADED_HIGH | CAN_USE_HEAP;
+    params.hdr.heap_end_ptr = 0xfe00.into();
+    params.hdr.cmd_line_ptr = (CMDLINE_ADDR as u32).into();
 
     if let Some(rd) = initrd {
         if INITRD_ADDR + rd.len() as u64 > ram_bytes {
             return Err("initrd does not fit in configured RAM".into());
         }
         write_ram(ich, INITRD_ADDR, rd);
-        put_u32(&mut params, 0x218, INITRD_ADDR as u32);
-        put_u32(&mut params, 0x21c, rd.len() as u32);
+        params.hdr.ramdisk_image = (INITRD_ADDR as u32).into();
+        params.hdr.ramdisk_size = (rd.len() as u32).into();
     }
 
     // E820 memory map: conventional low RAM + high RAM starting at 1 MiB.
-    params[0x1e8] = 2;
-    put_e820(&mut params, 0, 0x0000_0000, 0x0009_fc00, 1);
-    put_e820(&mut params, 1, KERNEL_ADDR, ram_bytes - KERNEL_ADDR, 1);
-    write_ram(ich, BOOT_PARAMS_ADDR, &params);
+    let ranges = [
+        E820Entry::ram(0, 0x0009_fc00),
+        E820Entry::ram(KERNEL_ADDR, ram_bytes - KERNEL_ADDR),
+    ];
+    params.e820_entries = ranges.len() as u8;
+    params.e820_table[..ranges.len()].copy_from_slice(&ranges);
+    write_ram(ich, BOOT_PARAMS_ADDR, params.as_bytes());
 
     // Minimal flat 32-bit GDT: 0x00 null, 0x08 unused, 0x10 code, 0x18 data.
-    let gdt: [u64; 4] = [0, 0, 0x00cf_9a00_0000_ffff, 0x00cf_9200_0000_ffff];
-    let mut gdt_bytes = [0u8; 32];
-    for (i, &desc) in gdt.iter().enumerate() {
-        gdt_bytes[i * 8..(i + 1) * 8].copy_from_slice(&desc.to_le_bytes());
-    }
-    write_ram(ich, GDT_ADDR, &gdt_bytes);
+    let gdt = [0, 0, 0x00cf_9a00_0000_ffff, 0x00cf_9200_0000_ffff].map(U64::new);
+    write_ram(ich, GDT_ADDR, gdt.as_bytes());
 
     let flat = |selector: u16| Segment {
         selector,
@@ -124,7 +182,7 @@ where
     bsp.cr0 = 0x0000_0011; // PE | ET
     bsp.gdtr = Table {
         base: GDT_ADDR,
-        limit: (gdt_bytes.len() - 1) as u16,
+        limit: (size_of_val(&gdt) - 1) as u16,
     };
     bsp.seg[seg::CS] = flat(0x10);
     bsp.seg[seg::DS] = flat(0x18);
