@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{
-    ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed,
-};
+use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::transaction::{self, Pid, Target};
 use crate::violation::Violation;
 
 /// OHCI MMIO BAR0 window size (4 KiB).
@@ -397,10 +396,15 @@ impl OhciController {
         let next_td = self.dma.read_u32(ram, "ohci_td_next", td_addr + 8, 4)?;
         let be = self.dma.read_u32(ram, "ohci_td_be", td_addr + 12, 4)?;
 
-        let dp = if ed_dir == 1 || ed_dir == 2 {
-            ed_dir
-        } else {
-            (ctrl >> 19) & 3
+        let direction = match ed_dir {
+            1 | 2 => ed_dir,
+            _ => (ctrl >> 19) & 3,
+        };
+        let pid = match direction {
+            0 => Some(Pid::Setup),
+            1 => Some(Pid::Out),
+            2 => Some(Pid::In),
+            _ => None,
         };
         let Some(segs) = Self::td_segments(cbp, be) else {
             self.violations
@@ -409,11 +413,27 @@ impl OhciController {
         };
         let total_len = segs[0].1 + segs[1].1;
 
-        let result = self.dispatch_td(ram, dev_addr, endpoint, dp, total_len, &segs);
+        let result = if endpoint == 0 && pid == Some(Pid::Setup) && total_len != 8 {
+            TransferResult::TransactionError
+        } else {
+            transaction::run(
+                &self.bus,
+                &mut self.pipes,
+                &mut self.violations,
+                Target {
+                    owner: self.owner,
+                    address: dev_addr,
+                    endpoint,
+                },
+                pid,
+                total_len,
+                |out| Self::read_segments(&mut self.dma, ram, &segs, out),
+            )
+        };
         match result {
             TransferResult::Nak => None,
             TransferResult::Done(data) => {
-                let new_cbp = if dp == 2 {
+                let new_cbp = if pid == Some(Pid::In) {
                     let copied = data.len().min(total_len);
                     let mut done = 0;
                     for &(addr, seg_len) in &segs {
@@ -464,85 +484,21 @@ impl OhciController {
         }
     }
 
+    /// Fills `out` from the buffer of a TD, which is `out.len()` bytes long.
     fn read_segments(
-        &mut self,
+        dma: &mut DmaBus,
         ram: &mut Ram,
         segs: &[(u64, usize); 2],
-        total: usize,
-    ) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; total];
-        let mut done = 0;
-        for &(addr, seg_len) in segs {
-            if seg_len == 0 {
-                continue;
+        mut out: &mut [u8],
+    ) -> bool {
+        for &(addr, len) in segs.iter().filter(|&&(_, len)| len != 0) {
+            let (segment, rest) = out.split_at_mut(len);
+            if !dma.read_bytes(ram, "ohci_out", addr, 1, segment) {
+                return false;
             }
-            if !self
-                .dma
-                .read_bytes(ram, "ohci_out", addr, 1, &mut out[done..done + seg_len])
-            {
-                return None;
-            }
-            done += seg_len;
+            out = rest;
         }
-        Some(out)
-    }
-
-    fn dispatch_td(
-        &mut self,
-        ram: &mut Ram,
-        dev_addr: u8,
-        endpoint: u8,
-        dp: u32,
-        total_len: usize,
-        segs: &[(u64, usize); 2],
-    ) -> TransferResult {
-        if endpoint == 0 && dp == 0 {
-            if total_len != 8 {
-                return TransferResult::TransactionError;
-            }
-            let Some(raw) = self
-                .read_segments(ram, segs, 8)
-                .and_then(|raw| raw.try_into().ok())
-            else {
-                return TransferResult::TransactionError;
-            };
-            let setup = SetupPacket::from_bytes(raw);
-            return self.pipes.entry(dev_addr).or_default().on_setup(setup);
-        }
-
-        let out_buf = if dp == 1 && total_len > 0 {
-            let Some(out) = self.read_segments(ram, segs, total_len) else {
-                return TransferResult::TransactionError;
-            };
-            out
-        } else {
-            Vec::new()
-        };
-
-        let mut bus = self.bus.borrow_mut();
-        let dev = match bus.find_by_address_for_owner_mut(self.owner, dev_addr) {
-            Ok(Some(d)) => d,
-            Ok(None) => return TransferResult::TransactionError,
-            Err(v) => {
-                self.violations.push(v);
-                return TransferResult::TransactionError;
-            }
-        };
-
-        if endpoint == 0 {
-            let pipe = self.pipes.entry(dev_addr).or_default();
-            match dp {
-                2 => pipe.on_in(dev, total_len),
-                1 => pipe.on_out(dev, &out_buf),
-                _ => TransferResult::TransactionError,
-            }
-        } else {
-            match dp {
-                2 => dev.transfer_in(endpoint, total_len),
-                1 => dev.transfer_out(endpoint, &out_buf),
-                _ => TransferResult::TransactionError,
-            }
-        }
+        true
     }
 }
 

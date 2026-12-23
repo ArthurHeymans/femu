@@ -11,6 +11,7 @@ pub mod hid;
 pub mod hub;
 pub mod mass_storage;
 pub mod ohci;
+mod transaction;
 pub mod uhci;
 pub mod violation;
 pub mod xhci;

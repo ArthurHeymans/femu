@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Width};
 use femu_pci::{Function, Identity};
 
-use crate::bus::{
-    ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus, UsbSpeed,
-};
+use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::transaction::{self, Pid, Target};
 use crate::violation::Violation;
 
 /// EHCI MMIO register window size (1 KiB BAR 0).
@@ -591,7 +590,12 @@ impl EhciController {
                 break;
             }
 
-            let pid = (token >> 8) & 3;
+            let pid = match (token >> 8) & 3 {
+                0 => Some(Pid::Out),
+                1 => Some(Pid::In),
+                2 => Some(Pid::Setup),
+                _ => None,
+            };
             let total_bytes = ((token >> 16) & 0x7fff) as usize;
             let ioc = token & (1 << 15) != 0;
 
@@ -619,14 +623,26 @@ impl EhciController {
                 *slot = (u64::from(hi) << 32) | u64::from(lo);
             }
 
-            let result = self.dispatch_qtd(ram, dev_addr, endpoint, pid, total_bytes, &bufs);
+            let result = transaction::run(
+                &self.bus,
+                &mut self.pipes,
+                &mut self.violations,
+                Target {
+                    owner: PortOwner::Ehci,
+                    address: dev_addr,
+                    endpoint,
+                },
+                pid,
+                total_bytes,
+                |out| Self::read_qtd_buffer(&mut self.dma, ram, &bufs, out),
+            );
 
             match result {
                 TransferResult::Nak => break,
                 TransferResult::Done(data) => {
-                    let (copied, short) = if pid == 1 {
+                    let (copied, short) = if pid == Some(Pid::In) {
                         let c = data.len().min(total_bytes);
-                        if c > 0 && !self.write_qtd_buffer(ram, &bufs, &data[..c]) {
+                        if c > 0 && !Self::write_qtd_buffer(&mut self.dma, ram, &bufs, &data[..c]) {
                             let new_token =
                                 (token & !QTD_STS_CLEAR_MASK) | QTD_STS_HALT | QTD_STS_XACT_ERR;
                             self.dma
@@ -685,105 +701,40 @@ impl EhciController {
         }
     }
 
-    fn dispatch_qtd(
-        &mut self,
-        ram: &mut Ram,
-        dev_addr: u8,
-        endpoint: u8,
-        pid: u32,
-        total_bytes: usize,
-        bufs: &[u64; 5],
-    ) -> TransferResult {
-        if endpoint == 0 && pid == 2 {
-            let mut raw = [0u8; 8];
-            if !self.read_qtd_buffer(ram, bufs, &mut raw) {
-                return TransferResult::TransactionError;
-            }
-            let setup = SetupPacket::from_bytes(raw);
-            return self.pipes.entry(dev_addr).or_default().on_setup(setup);
-        }
-
-        let out_buf = if pid == 0 && total_bytes > 0 {
-            let mut out = vec![0u8; total_bytes];
-            if !self.read_qtd_buffer(ram, bufs, &mut out) {
-                return TransferResult::TransactionError;
-            }
-            out
-        } else {
-            Vec::new()
-        };
-
-        let mut bus = self.bus.borrow_mut();
-        let dev = match bus.find_by_address_for_owner_mut(PortOwner::Ehci, dev_addr) {
-            Ok(Some(d)) => d,
-            Ok(None) => return TransferResult::TransactionError,
-            Err(v) => {
-                self.violations.push(v);
-                return TransferResult::TransactionError;
-            }
-        };
-
-        if endpoint == 0 {
-            let pipe = self.pipes.entry(dev_addr).or_default();
-            match pid {
-                1 => pipe.on_in(dev, total_bytes),
-                0 => pipe.on_out(dev, &out_buf),
-                _ => TransferResult::TransactionError,
-            }
-        } else {
-            match pid {
-                1 => dev.transfer_in(endpoint, total_bytes),
-                0 => dev.transfer_out(endpoint, &out_buf),
-                _ => TransferResult::TransactionError,
-            }
-        }
-    }
-
-    fn read_qtd_buffer(&mut self, ram: &mut Ram, bufs: &[u64; 5], out: &mut [u8]) -> bool {
+    fn read_qtd_buffer(dma: &mut DmaBus, ram: &mut Ram, bufs: &[u64; 5], out: &mut [u8]) -> bool {
         let mut done = 0;
-        let mut page_idx = 0;
-        let mut offset_in_page = (bufs[0] & 0xfff) as usize;
-        while done < out.len() && page_idx < 5 {
-            let page_base = bufs[page_idx] & !0xfff;
-            let chunk = (0x1000 - offset_in_page).min(out.len() - done);
-            if !self.dma.read_bytes(
-                ram,
-                "ehci_data_out",
-                page_base + offset_in_page as u64,
-                1,
-                &mut out[done..done + chunk],
-            ) {
+        for (addr, len) in qtd_chunks(bufs, out.len()) {
+            if !dma.read_bytes(ram, "ehci_data_out", addr, 1, &mut out[done..done + len]) {
                 return false;
             }
-            done += chunk;
-            page_idx += 1;
-            offset_in_page = 0;
+            done += len;
         }
         done == out.len()
     }
 
-    fn write_qtd_buffer(&mut self, ram: &mut Ram, bufs: &[u64; 5], data: &[u8]) -> bool {
+    fn write_qtd_buffer(dma: &mut DmaBus, ram: &mut Ram, bufs: &[u64; 5], data: &[u8]) -> bool {
         let mut done = 0;
-        let mut page_idx = 0;
-        let mut offset_in_page = (bufs[0] & 0xfff) as usize;
-        while done < data.len() && page_idx < 5 {
-            let page_base = bufs[page_idx] & !0xfff;
-            let chunk = (0x1000 - offset_in_page).min(data.len() - done);
-            if !self.dma.write_bytes(
-                ram,
-                "ehci_data_in",
-                page_base + offset_in_page as u64,
-                1,
-                &data[done..done + chunk],
-            ) {
+        for (addr, len) in qtd_chunks(bufs, data.len()) {
+            if !dma.write_bytes(ram, "ehci_data_in", addr, 1, &data[done..done + len]) {
                 return false;
             }
-            done += chunk;
-            page_idx += 1;
-            offset_in_page = 0;
+            done += len;
         }
         done == data.len()
     }
+}
+
+/// The address and length of each piece of the first `len` bytes of a qTD
+/// buffer. The first page has an offset, the others start at zero.
+fn qtd_chunks(bufs: &[u64; 5], mut len: usize) -> impl Iterator<Item = (u64, usize)> {
+    const PAGE: u64 = 0x1000;
+    let first = bufs[0];
+    let pages = bufs[1..].iter().map(|page| page & !(PAGE - 1));
+    std::iter::once(first).chain(pages).map_while(move |addr| {
+        let chunk = len.min((PAGE - addr % PAGE) as usize);
+        len -= chunk;
+        (chunk > 0).then_some((addr, chunk))
+    })
 }
 
 impl Device for EhciController {
