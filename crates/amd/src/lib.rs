@@ -16,6 +16,7 @@ pub mod am4_topology;
 pub mod apob;
 pub mod apob_v2;
 mod brand;
+mod dxio;
 pub mod fabric;
 pub mod fch;
 pub mod gpio;
