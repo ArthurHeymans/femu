@@ -17,21 +17,21 @@ use std::rc::Rc;
 
 use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width};
 
-use super::engine::{TPM_RC_CANCELED, Tpm2Engine};
+use super::engine::{TPM_RC_CANCELED, Tpm2Engine, command_len};
 
-const ACCESS_ESTABLISHMENT: u8 = 1 << 0;
-const ACCESS_REQUEST_USE: u8 = 1 << 1;
+pub(super) const ACCESS_ESTABLISHMENT: u8 = 1 << 0;
+pub(super) const ACCESS_REQUEST_USE: u8 = 1 << 1;
 const ACCESS_PENDING_REQUEST: u8 = 1 << 2;
 const ACCESS_SEIZE: u8 = 1 << 3;
 const ACCESS_BEEN_SEIZED: u8 = 1 << 4;
-const ACCESS_ACTIVE_LOCALITY: u8 = 1 << 5;
-const ACCESS_VALID: u8 = 1 << 7;
+pub(super) const ACCESS_ACTIVE_LOCALITY: u8 = 1 << 5;
+pub(super) const ACCESS_VALID: u8 = 1 << 7;
 
-const STS_EXPECT: u32 = 1 << 3;
-const STS_DATA_AVAIL: u32 = 1 << 4;
-const STS_TPM_GO: u32 = 1 << 5;
-const STS_COMMAND_READY: u32 = 1 << 6;
-const STS_VALID: u32 = 1 << 7;
+pub(super) const STS_EXPECT: u32 = 1 << 3;
+pub(super) const STS_DATA_AVAIL: u32 = 1 << 4;
+pub(super) const STS_TPM_GO: u32 = 1 << 5;
+pub(super) const STS_COMMAND_READY: u32 = 1 << 6;
+pub(super) const STS_VALID: u32 = 1 << 7;
 const STS_CANCEL: u32 = 1 << 24;
 
 /// Protocol violation recorded by a strict TPM 2.0 transport.
@@ -253,14 +253,6 @@ impl Tpm2Tis {
         self.burst_read_since_write = false;
     }
 
-    fn expected_cmd_len(&self) -> Option<usize> {
-        if self.tx.len() >= 6 {
-            Some(u32::from_be_bytes([self.tx[2], self.tx[3], self.tx[4], self.tx[5]]) as usize)
-        } else {
-            None
-        }
-    }
-
     fn next_burst_count(&mut self) -> u16 {
         if self.burst_credit > 0 {
             return self.burst_credit as u16;
@@ -300,7 +292,7 @@ impl Tpm2Tis {
                 if self.tx.is_empty() {
                     s |= STS_COMMAND_READY as u8;
                 }
-                let expect = match self.expected_cmd_len() {
+                let expect = match command_len(&self.tx) {
                     None => true,
                     Some(exp) => self.tx.len() < exp,
                 };
@@ -492,7 +484,7 @@ impl Device for Tpm2Tis {
                     }
                 }
                 if v & STS_TPM_GO != 0 {
-                    let expected = self.expected_cmd_len();
+                    let expected = command_len(&self.tx);
                     if self.state != TisState::Ready
                         || expected.is_none_or(|exp| exp < 10 || self.tx.len() != exp)
                     {
@@ -540,7 +532,7 @@ impl Device for Tpm2Tis {
                         advertised: self.last_burst_advertised,
                     });
                 }
-                let accept = if let Some(exp) = self.expected_cmd_len() {
+                let accept = if let Some(exp) = command_len(&self.tx) {
                     if self.tx.len() + n > exp {
                         self.violations.push(TpmViolation::FifoOverflow {
                             transport: "tis",

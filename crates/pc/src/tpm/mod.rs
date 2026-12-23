@@ -28,16 +28,10 @@ pub use tis::{Tpm2Tis, Tpm2TisConfig, TpmViolation};
 // Legacy TPM 1.2 TIS MMIO device (preserved for x61 / existing callers)
 // ============================================================================
 
-const ACCESS_ESTABLISHMENT: u8 = 1 << 0;
-const ACCESS_REQUEST_USE: u8 = 1 << 1;
-const ACCESS_ACTIVE_LOCALITY: u8 = 1 << 5;
-const ACCESS_VALID: u8 = 1 << 7;
-
-const STS_EXPECT: u32 = 1 << 3;
-const STS_DATA_AVAIL: u32 = 1 << 4;
-const STS_TPM_GO: u32 = 1 << 5;
-const STS_COMMAND_READY: u32 = 1 << 6;
-const STS_VALID: u32 = 1 << 7;
+use tis::{
+    ACCESS_ACTIVE_LOCALITY, ACCESS_ESTABLISHMENT, ACCESS_REQUEST_USE, ACCESS_VALID,
+    STS_COMMAND_READY, STS_DATA_AVAIL, STS_EXPECT, STS_TPM_GO, STS_VALID,
+};
 
 const TPM_ORD_EXTEND: u32 = 0x14;
 const TPM_ORD_PCR_READ: u32 = 0x15;

@@ -16,7 +16,7 @@ use std::rc::Rc;
 use femu_bus::block::Write as BlockWrite;
 use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Ram, Width};
 
-use super::engine::{TPM_RC_CANCELED, Tpm2Engine};
+use super::engine::{TPM_RC_CANCELED, Tpm2Engine, command_len};
 use super::tis::TpmViolation;
 
 const LOC_STATE: u64 = 0x00;
@@ -310,7 +310,7 @@ impl Tpm2Crb {
         } else {
             hdr.copy_from_slice(&self.internal_buf[..6]);
         }
-        let size = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+        let size = command_len(&hdr)?;
         if size < 10 || size > self.cmd_size as usize {
             self.violations.push(TpmViolation::CommandTooLarge {
                 transport: "crb",
