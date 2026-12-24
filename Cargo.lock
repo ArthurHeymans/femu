@@ -136,6 +136,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-aarch64"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+]
+
+[[package]]
 name = "femu-ahci"
 version = "0.1.0"
 dependencies = [
