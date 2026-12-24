@@ -123,3 +123,15 @@ The example requires erased padding and describes only the descriptor and
 BIOS regions. It does not reproduce the board's ME, GbE, straps or access
 permissions. Never flash this image. Use `--save-flash after.rom` and boot
 `after.rom` in a new process to test whether firmware reuses its data.
+
+## Boot an AST2700 BMC
+
+Pass the whole flash image (`.static.mtd`). The silicon revision, A1 or A2,
+follows from its layout. UART12 is the console. Lines from the coprocessors
+start with `[ssp]` or `[tsp]`.
+
+```sh
+cargo run --release -- obmc-phosphor-image-ast2700-dcscm.static.mtd \
+    --machine ast2700 --no-trace --max-instructions 200000000000 \
+    --expect-serial 'login:'
+```
