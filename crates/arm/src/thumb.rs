@@ -235,7 +235,7 @@ pub fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Stop> {
                 if cond == 0xf {
                     cpu.take_exception(Exception::Svc);
                 } else if cond == 0xe {
-                    cpu.take_exception(Exception::Undef);
+                    return Err(Stop::Undefined);
                 } else if cpu.cond_passed(cond) {
                     let off = ((instr & 0xff) as i8 as i32) << 1;
                     let target = cpu.reg(15).wrapping_add(off as u32);

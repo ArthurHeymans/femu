@@ -8,7 +8,7 @@
 use femu_bus::Width;
 
 use crate::Env;
-use crate::cpu::{CPSR_C, CPSR_N, CPSR_V, CPSR_Z, Cpu, Exception, Stop};
+use crate::cpu::{CPSR_C, CPSR_N, CPSR_V, CPSR_Z, Cpu, Stop};
 
 /// Cortex-A7 VFPv4 FPSID (ARM implementer 0x41, VFPv3/v4 subarch 3, part 0x7, rev 5).
 const FPSID_CORTEX_A7: u32 = 0x4102_3075;
@@ -125,8 +125,7 @@ fn vfp_expand_imm_f64(imm8: u32) -> f64 {
 /// Executes a VFP (CP10/CP11) instruction from ARM or 32-bit Thumb-2.
 pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     if !cpu.cp15.is_v7() || !cpacr_allows_vfp(cpu) {
-        cpu.take_exception(Exception::Undef);
-        return Ok(());
+        return Err(Stop::Undefined);
     }
 
     let cp = (instr >> 8) & 0xf; // 10 = SP / sysreg, 11 = DP
@@ -141,8 +140,7 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
         // FPSID(0), MVFR1(6), MVFR0(7), FPEXC(8) are privileged-only, and allowed even when FPEXC.EN==0.
         if reg != 1 {
             if !cpu.privileged() {
-                cpu.take_exception(Exception::Undef);
-                return Ok(());
+                return Err(Stop::Undefined);
             }
             if is_read {
                 let val = match reg {
@@ -162,8 +160,7 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
         }
         // FPSCR (reg == 1) requires FPEXC.EN == 1.
         if (cpu.vfp.fpexc & FPEXC_EN) == 0 {
-            cpu.take_exception(Exception::Undef);
-            return Ok(());
+            return Err(Stop::Undefined);
         }
         if is_read {
             let val = cpu.vfp.fpscr;
@@ -181,8 +178,7 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
 
     // All remaining VFP instructions require FPEXC.EN == 1 (triggers Linux lazy VFP trap when 0).
     if (cpu.vfp.fpexc & FPEXC_EN) == 0 {
-        cpu.take_exception(Exception::Undef);
-        return Ok(());
+        return Err(Stop::Undefined);
     }
 
     // 2. 64-bit transfer: VMOV between two core regs and one D or two S regs (top == 0xc, bits[23:21] == 0b010)

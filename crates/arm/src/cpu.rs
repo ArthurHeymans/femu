@@ -81,6 +81,8 @@ pub enum Exception {
 /// caller gets the trap.
 pub(crate) enum Stop {
     DataAbort(MmuFault),
+    /// The processor does not have the instruction, or not now.
+    Undefined,
     /// Boxed to keep the result of an instruction small.
     Trap(Box<Trap>),
 }
@@ -459,7 +461,7 @@ impl Cpu {
     }
 
     #[inline]
-    fn advance_it(&mut self) {
+    pub(crate) fn advance_it(&mut self) {
         let it = self.it_state();
         if (it & 0x07) == 0 {
             self.set_it_state(0);
@@ -651,9 +653,8 @@ impl Cpu {
         self.halted
     }
 
-    fn step_thumb(&mut self, env: &mut impl Env) -> Result<(), Trap> {
+    pub(crate) fn step_thumb(&mut self, env: &mut impl Env) -> Result<(), Trap> {
         self.cp15.ccnt = self.cp15.ccnt.wrapping_add(1);
-        self.pc_written = false;
         self.previous = 0;
         let privileged = self.privileged();
         let pa =
@@ -671,8 +672,7 @@ impl Cpu {
             return Err(Trap::FetchedUnmapped(pa));
         };
         let hw1 = hw1_raw as u16;
-        let is_thumb32 = self.cp15.is_v7() && hw1 >= 0xe800;
-        let (length, hw2) = if is_thumb32 {
+        let hw2 = if self.is_thumb32(hw1) {
             let va2 = self.r[15].wrapping_add(2);
             let pa2 = match self
                 .tlb
@@ -687,10 +687,31 @@ impl Cpu {
             let Some(hw2_raw) = env.fetch_phys(pa2, Width::B2) else {
                 return Err(Trap::FetchedUnmapped(pa2));
             };
-            (4, hw2_raw as u16)
+            hw2_raw as u16
         } else {
-            (2, 0)
+            0
         };
+        let result = self.execute_thumb(env, hw1, hw2);
+        // The program counter is where it should be.
+        self.finish(result, 0)
+    }
+
+    fn is_thumb32(&self, hw1: u16) -> bool {
+        self.cp15.is_v7() && hw1 >= 0xe800
+    }
+
+    /// Executes one Thumb instruction, whose second halfword only counts if it
+    /// has one, and moves on to the next. Taking exceptions is up to the
+    /// caller, as the profiles differ in that.
+    pub(crate) fn execute_thumb(
+        &mut self,
+        env: &mut impl Env,
+        hw1: u16,
+        hw2: u16,
+    ) -> Result<(), Stop> {
+        self.pc_written = false;
+        let is_thumb32 = self.is_thumb32(hw1);
+        let length = if is_thumb32 { 4 } else { 2 };
         let in_it = self.in_it_block();
         if in_it && !self.cond_passed(u32::from(self.it_state() >> 4)) {
             self.advance_it();
@@ -717,7 +738,10 @@ impl Cpu {
         if in_it && !is_it_instr && result.is_ok() {
             self.advance_it();
         }
-        self.finish(result, length)
+        if result.is_ok() && !self.pc_written {
+            self.r[15] = self.r[15].wrapping_add(length);
+        }
+        result
     }
 
     /// Runs ARM code. [`Env::begin`] was called for the first instruction.
@@ -791,6 +815,7 @@ impl Cpu {
         match result {
             Ok(()) => {}
             Err(Stop::DataAbort(fault)) => self.data_abort(fault),
+            Err(Stop::Undefined) => self.take_exception(Exception::Undef),
             Err(Stop::Trap(trap)) => return Err(*trap),
         }
         if !self.pc_written {
