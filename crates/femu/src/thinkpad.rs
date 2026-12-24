@@ -166,19 +166,12 @@ pub fn attach_peripherals(
         .map(0x15e0, 0x10, "pmh7", Pmh7::default())
         .expect("pmh7");
 
-    let init_h8 = |ec: &mut AcpiEc| {
-        ec.set_self_clearing(0x0b);
-        ec.set_self_clearing(0x3d);
-        ec.ram[0x34] = 0x10;
-        ec.ram[0x35] = 0x04;
-        ec.ram[0x46] = 0x14;
-        ec.ram[0x78..0x80].fill(40);
-        ec.ram[0xeb] = 0x07;
-        ec.ram[0xef] = 0x01;
-        ec.ram[0xf0..0xf8].copy_from_slice(id.ec_build_id);
-    };
     let mut h8_ec2 = AcpiEc::default();
-    init_h8(&mut h8_ec2);
+    init_h8(&mut h8_ec2, id.ec_build_id);
+    h8_ec2.ram[0x34] = 0x10;
+    h8_ec2.ram[0x35] = 0x04;
+    h8_ec2.ram[0x46] = 0x14;
+    h8_ec2.ram[0x78..0x80].fill(40);
     ich.ports.map(0x1600, 5, "h8_ec2", h8_ec2).expect("h8_ec2");
     ich.ports
         .map(0x164c, 1, "sio_pm", SioPm(0))
@@ -197,7 +190,11 @@ pub fn attach_peripherals(
 
     // ThinkPad H8 EC signals power-on readiness with 0x55 on port 62h.
     ich.ec.set_output(0x55);
-    init_h8(&mut ich.ec);
+    init_h8(&mut ich.ec, id.ec_build_id);
+    ich.ec.ram[0x34] = 0x10;
+    ich.ec.ram[0x35] = 0x04;
+    ich.ec.ram[0x46] = 0x14;
+    ich.ec.ram[0x78..0x80].fill(40);
 
     let (bank54, bank56) =
         attach_security_eeprom(&mut ich.smbus, id.part_number, id.serial_number, id.version);
@@ -218,4 +215,15 @@ pub fn attach_peripherals(
     ich.mmio
         .map(0xffd0_0000, 0x1000, "sec_eeprom", sec_eeprom)
         .expect("sec_eeprom");
+}
+
+/// Initializes a Lenovo H8/MEC ACPI EC register bank with common self-clearing
+/// bits, H8 version bytes (`0xeb`/`0xef`), and the 8-byte board build ID.
+pub(crate) fn init_h8(ec: &mut AcpiEc, build_id: &[u8; 8]) {
+    ec.set_self_clearing(0x0b);
+    ec.set_self_clearing(0x3d);
+    ec.set_self_clearing(0x50);
+    ec.ram[0xeb] = 0x07;
+    ec.ram[0xef] = 0x01;
+    ec.ram[0xf0..0xf8].copy_from_slice(build_id);
 }

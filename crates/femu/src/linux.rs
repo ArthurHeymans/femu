@@ -4,10 +4,7 @@
 //! line, optional initrd, and a minimal flat 32-bit GDT, then starts the BSP
 //! at `startup_32` (`0x0010_0000`) with `ESI = boot_params`.
 
-use std::ops::DerefMut;
-
-use femu_bus::{Device, Width};
-use femu_intel::ich::IchSouthbridge;
+use femu_bus::{Device, Ram, Width};
 use femu_pc::{Chipset, Machine};
 use femu_x86::{Segment, Table, seg};
 use zerocopy::little_endian::{U16, U32, U64};
@@ -17,13 +14,12 @@ const GDT_ADDR: u64 = 0x0000_0500;
 const BOOT_PARAMS_ADDR: u64 = 0x0001_0000;
 const CMDLINE_ADDR: u64 = 0x0002_0000;
 const KERNEL_ADDR: u64 = 0x0010_0000;
-const INITRD_ADDR: u64 = 0x0200_0000;
 
-fn write_ram(ich: &mut IchSouthbridge, addr: u64, data: &[u8]) {
+fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
     let end = (addr as usize) + data.len();
-    ich.ram.grow(end);
+    ram.grow(end);
     for (i, &b) in data.iter().enumerate() {
-        ich.ram.write(addr + i as u64, Width::B1, u64::from(b));
+        ram.write(addr + i as u64, Width::B1, u64::from(b));
     }
 }
 
@@ -62,8 +58,9 @@ struct SetupHeader {
     ext_loader_ver: u8,
     ext_loader_type: u8,
     cmd_line_ptr: U32,
+    initrd_addr_max: U32,
     /// Fields that the loader passes on unchanged.
-    _rest: [u8; 0x64],
+    _rest: [u8; 0x60],
 }
 
 /// `struct boot_e820_entry`.
@@ -100,16 +97,15 @@ struct BootParams {
 
 /// Loads `bzimage` (and optional `initrd` + `cmdline`) into `machine`'s RAM and
 /// puts the BSP into 32-bit flat protected mode at `0x0010_0000` (`startup_32`).
-pub fn load_bzimage<C>(
+/// Loads `bzimage` (and optional `initrd` + `cmdline`) into `machine`'s RAM and
+/// puts the BSP into 32-bit flat protected mode at `0x0010_0000` (`startup_32`).
+pub fn load_bzimage<C: Chipset>(
     machine: &mut Machine<C>,
     bzimage: &[u8],
     initrd: Option<&[u8]>,
     cmdline: &str,
     ram_bytes: u64,
-) -> Result<(), String>
-where
-    C: Chipset + DerefMut<Target = IchSouthbridge>,
-{
+) -> Result<(), String> {
     let hdr = bzimage
         .get(SETUP_HEADER..)
         .and_then(|image| SetupHeader::read_from_prefix(image).ok())
@@ -124,22 +120,29 @@ where
     if bzimage.len() <= setup_size {
         return Err("bzImage truncated before protected-mode payload".into());
     }
-    if ram_bytes < KERNEL_ADDR {
+    if ram_bytes <= KERNEL_ADDR {
         return Err(format!(
             "configured RAM ({ram_bytes} bytes) is smaller than kernel load address ({KERNEL_ADDR:#x})"
         ));
     }
+    let payload = &bzimage[setup_size..];
+    let kernel_end = KERNEL_ADDR
+        .checked_add(payload.len() as u64)
+        .ok_or_else(|| "kernel payload overflows address space".to_string())?;
+    if kernel_end > ram_bytes {
+        return Err("kernel payload does not fit in configured RAM".into());
+    }
 
-    let ich: &mut IchSouthbridge = &mut machine.system.chipset;
-    ich.ram.grow(ram_bytes as usize);
+    let ram = machine.system.chipset.ram();
+    ram.grow(ram_bytes as usize);
 
     // Protected-mode kernel payload at 1 MiB.
-    write_ram(ich, KERNEL_ADDR, &bzimage[setup_size..]);
+    write_ram(ram, KERNEL_ADDR, payload);
 
     // Command line at 0x0002_0000 (NUL-terminated).
     let mut cmd = cmdline.as_bytes().to_vec();
     cmd.push(0);
-    write_ram(ich, CMDLINE_ADDR, &cmd);
+    write_ram(ram, CMDLINE_ADDR, &cmd);
 
     // Zero page (boot_params) at 0x0001_0000.
     let mut params = BootParams::new_zeroed();
@@ -150,11 +153,25 @@ where
     params.hdr.cmd_line_ptr = (CMDLINE_ADDR as u32).into();
 
     if let Some(rd) = initrd {
-        if INITRD_ADDR + rd.len() as u64 > ram_bytes {
-            return Err("initrd does not fit in configured RAM".into());
+        let rd_len = rd.len() as u64;
+        // Respect header initrd_addr_max (default 0x37ff_ffff for older kernels)
+        // and place the initrd page-aligned at the top of RAM to avoid overlapping
+        // the kernel or artificially shrinking capacity on smaller machines.
+        let header_max = u64::from(params.hdr.initrd_addr_max.get());
+        let max_end = if header_max != 0 {
+            ram_bytes.min(header_max.saturating_add(1))
+        } else {
+            ram_bytes.min(0x3800_0000)
+        };
+        let initrd_addr = max_end
+            .checked_sub(rd_len)
+            .map(|addr| addr & !0xfff)
+            .ok_or_else(|| "initrd does not fit in configured RAM".to_string())?;
+        if initrd_addr < kernel_end {
+            return Err("initrd overlaps kernel payload in configured RAM".into());
         }
-        write_ram(ich, INITRD_ADDR, rd);
-        params.hdr.ramdisk_image = (INITRD_ADDR as u32).into();
+        write_ram(ram, initrd_addr, rd);
+        params.hdr.ramdisk_image = (initrd_addr as u32).into();
         params.hdr.ramdisk_size = (rd.len() as u32).into();
     }
 
@@ -165,11 +182,11 @@ where
     ];
     params.e820_entries = ranges.len() as u8;
     params.e820_table[..ranges.len()].copy_from_slice(&ranges);
-    write_ram(ich, BOOT_PARAMS_ADDR, params.as_bytes());
+    write_ram(ram, BOOT_PARAMS_ADDR, params.as_bytes());
 
     // Minimal flat 32-bit GDT: 0x00 null, 0x08 unused, 0x10 code, 0x18 data.
     let gdt = [0, 0, 0x00cf_9a00_0000_ffff, 0x00cf_9200_0000_ffff].map(U64::new);
-    write_ram(ich, GDT_ADDR, gdt.as_bytes());
+    write_ram(ram, GDT_ADDR, gdt.as_bytes());
 
     let flat = |selector: u16| Segment {
         selector,

@@ -19,6 +19,7 @@ mod s8030;
 mod setup;
 mod sp5;
 mod summary;
+mod t480;
 mod t480_ec;
 mod thinkpad;
 mod x220;
@@ -203,20 +204,7 @@ where
         setup::attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
     }
     let mut machine = Machine::new(chipset, cpu, clock, trace);
-    if let Some(path) = &options.kernel {
-        let bzimage = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let initrd = match &options.initrd {
-            Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
-            None => None,
-        };
-        linux::load_bzimage(
-            &mut machine,
-            &bzimage,
-            initrd.as_deref(),
-            &options.cmdline,
-            256 << 20,
-        )?;
-    }
+    load_optional_kernel(&mut machine, options, 256 << 20)?;
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
@@ -240,17 +228,15 @@ where
         }
         false
     })?;
-    if let Some(path) = &options.save_flash {
-        std::fs::write(path, machine.system.chipset.flash.snapshot())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    if let Some(path) = &options.save_cmos {
-        std::fs::write(path, machine.system.chipset.cmos.dump())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    if let Some(path) = &options.save_disk {
-        let sata_bdf = Bdf::new(0, 0x1f, 2);
-        let disk_bytes = machine
+    let sata_bdf = Bdf::new(0, 0x1f, 2);
+    let flash_snap = if options.save_flash.is_some() {
+        machine.system.chipset.flash.snapshot()
+    } else {
+        Vec::new()
+    };
+    let cmos_dump = machine.system.chipset.cmos.dump().to_vec();
+    let disk_bytes = options.save_disk.as_ref().and_then(|_| {
+        machine
             .system
             .chipset
             .pci_endpoints
@@ -264,11 +250,9 @@ where
                     .ata_primary
                     .drive(0)
                     .map(AtaDrive::data)
-            });
-        if let Some(bytes) = disk_bytes {
-            std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-    }
+            })
+    });
+    save_run_outputs(options, &flash_snap, &cmos_dump, disk_bytes)?;
     let vga = machine.system.chipset.vga_text();
     if !vga.is_empty() {
         eprintln!("vga text:");
@@ -300,20 +284,7 @@ where
     }
     if options.routes {
         let routes = machine.system.chipset.interrupt_routes();
-        for route in &routes {
-            eprintln!("route: {route}");
-        }
-        if let Some(prt) = femu_pc::acpi::read_prt_from_ram(machine.system.chipset.ram_bytes()) {
-            let mismatches = femu_pc::acpi::verify_root_routes(&routes, &prt);
-            eprintln!(
-                "acpi _PRT: {} entries parsed, {} mismatches",
-                prt.len(),
-                mismatches.len()
-            );
-            for mismatch in mismatches {
-                eprintln!("  mismatch: {mismatch:?}");
-            }
-        }
+        print_and_verify_routes(&routes, Some(machine.system.chipset.ram_bytes()));
     }
     outcome.check(options, &machine.system.trace)
 }
@@ -429,6 +400,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             AmdSoc::Turin,
             sp5::asrock_turin2d24tm3,
         ),
+        Board::T480 => t480::run(options, flash, trace, &spds),
         Board::T480Ec => t480_ec::run(options, flash, trace),
         Board::Ast2500 => ast2500::run(options, flash, trace),
         Board::Mj11 => mj11_run::run(options, flash, trace),
@@ -460,6 +432,67 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("femu: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn load_optional_kernel<C: femu_pc::Chipset>(
+    machine: &mut Machine<C>,
+    options: &Options,
+    ram_bytes: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = &options.kernel {
+        let bzimage = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let initrd = match &options.initrd {
+            Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+            None => None,
+        };
+        linux::load_bzimage(
+            machine,
+            &bzimage,
+            initrd.as_deref(),
+            &options.cmdline,
+            ram_bytes,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save_run_outputs(
+    options: &Options,
+    flash: &[u8],
+    cmos: &[u8],
+    disk: Option<&[u8]>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = &options.save_flash {
+        std::fs::write(path, flash).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(path) = &options.save_cmos {
+        std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(path) = &options.save_disk
+        && let Some(bytes) = disk
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn print_and_verify_routes(routes: &[femu_pci::Route], ram: Option<&[u8]>) {
+    for route in routes {
+        eprintln!("route: {route}");
+    }
+    if let Some(ram) = ram
+        && let Some(prt) = femu_pc::acpi::read_prt_from_ram(ram)
+    {
+        let mismatches = femu_pc::acpi::verify_root_routes(routes, &prt);
+        eprintln!(
+            "acpi _PRT: {} entries parsed, {} mismatches",
+            prt.len(),
+            mismatches.len()
+        );
+        for mismatch in mismatches {
+            eprintln!("  mismatch: {mismatch:?}");
         }
     }
 }

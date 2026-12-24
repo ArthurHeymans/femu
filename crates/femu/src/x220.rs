@@ -218,20 +218,14 @@ fn attach_peripherals(chipset: &mut SandyBridge, console: Box<dyn std::io::Write
         .expect("pmh7");
 
     // H8 EC: the ACPI interface at 62h/66h and the second one at 1600h.
-    let init_h8 = |ec: &mut AcpiEc| {
-        ec.set_self_clearing(0x0b);
-        ec.set_self_clearing(0x3d);
-        ec.set_self_clearing(0x50);
-        ec.ram[0xf0..0xf8].copy_from_slice(b"8DHT34WW");
-    };
     let mut h8_ec2 = AcpiEc::default();
-    init_h8(&mut h8_ec2);
+    thinkpad::init_h8(&mut h8_ec2, b"8DHT34WW");
     chipset
         .ports
         .map(0x1600, 5, "h8_ec2", h8_ec2)
         .expect("h8_ec2");
     chipset.ec.set_output(0x55);
-    init_h8(&mut chipset.ec);
+    thinkpad::init_h8(&mut chipset.ec, b"8DHT34WW");
 
     // STMicro ST33 TPM 1.2 (vendor 104Ah, device 0) at 0xFED4_0000.
     chipset
