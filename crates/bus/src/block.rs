@@ -188,3 +188,77 @@ impl<const N: usize> Device for Latch<N> {
         self.0 = [0; N];
     }
 }
+
+/// Sparse byte-addressed register bank for large MMIO windows (e.g. Intel PCR,
+/// PWRM, or Gen9 graphics apertures) without allocating megabytes up front.
+#[derive(Clone, Debug, Default)]
+pub struct SparseRegs(std::collections::BTreeMap<u32, u8>);
+
+impl SparseRegs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_u32(&self, offset: u32) -> u32 {
+        let bytes = std::array::from_fn::<u8, 4, _>(|i| {
+            self.0
+                .get(&offset.wrapping_add(i as u32))
+                .copied()
+                .unwrap_or(0)
+        });
+        u32::from_le_bytes(bytes)
+    }
+
+    pub fn set_u32(&mut self, offset: u32, value: u32) {
+        for (i, b) in value.to_le_bytes().into_iter().enumerate() {
+            self.0.insert(offset.wrapping_add(i as u32), b);
+        }
+    }
+
+    pub fn read_with(&self, offset: u64, width: Width, mut default: impl FnMut(u32) -> u8) -> u64 {
+        let base = offset as u32;
+        (0..width.bytes() as u32).fold(0u64, |acc, i| {
+            let addr = base.wrapping_add(i);
+            let b = self.0.get(&addr).copied().unwrap_or_else(|| default(addr));
+            acc | (u64::from(b) << (i * 8))
+        })
+    }
+
+    pub fn write_with(
+        &mut self,
+        offset: u64,
+        width: Width,
+        value: u64,
+        mut writable: impl FnMut(u32) -> bool,
+    ) {
+        let base = offset as u32;
+        for i in 0..width.bytes() as u32 {
+            let addr = base.wrapping_add(i);
+            if writable(addr) {
+                self.0.insert(addr, ((value >> (i * 8)) & 0xff) as u8);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Device for SparseRegs {
+    fn storage_only(&self, _offset: u64) -> bool {
+        true
+    }
+
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.read_with(offset, width, |_| 0)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.write_with(offset, width, value, |_| true);
+    }
+
+    fn reset(&mut self) {
+        self.clear();
+    }
+}
