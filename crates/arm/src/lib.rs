@@ -6,6 +6,7 @@ mod arith;
 mod arm;
 pub mod cp15;
 pub mod cpu;
+mod decode;
 pub mod machine;
 pub mod mmu;
 #[cfg(kani)]
@@ -50,6 +51,15 @@ pub trait Env {
         false
     }
     fn fiq_pending(&mut self) -> bool {
+        false
+    }
+    /// The instruction at `pc` starts.
+    fn begin(&mut self, _pc: u32) {}
+    /// It ended.
+    fn retired(&mut self) {}
+    /// Whether the machine wants a look before the next instruction, for
+    /// example because an interrupt may be pending now.
+    fn paused(&self) -> bool {
         false
     }
     fn on_wfi(&mut self) {}

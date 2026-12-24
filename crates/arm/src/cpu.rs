@@ -5,6 +5,7 @@ use std::fmt;
 use femu_bus::Width;
 
 use crate::cp15::{Cp15, SCTLR_U};
+use crate::decode::{DecodeCache, conditions};
 use crate::mmu::{AccessKind, MmuFault, Tlb};
 use crate::{Env, Trap, arm, thumb};
 
@@ -79,7 +80,8 @@ pub enum Exception {
 /// caller gets the trap.
 pub(crate) enum Stop {
     DataAbort(MmuFault),
-    Trap(Trap),
+    /// Boxed to keep the result of an instruction small.
+    Trap(Box<Trap>),
 }
 
 impl From<MmuFault> for Stop {
@@ -90,7 +92,7 @@ impl From<MmuFault> for Stop {
 
 impl From<Trap> for Stop {
     fn from(trap: Trap) -> Self {
-        Self::Trap(trap)
+        Self::Trap(Box::new(trap))
     }
 }
 
@@ -112,6 +114,7 @@ pub struct Cpu {
     pub cp15: Cp15,
     /// Software TLB for v6 MMU.
     pub tlb: Tlb,
+    decoded: DecodeCache,
     /// Exclusive monitor address for `LDREX`/`STREX`.
     pub exclusive_addr: Option<u32>,
     /// True when sleeping in `WFI` waiting for an interrupt.
@@ -120,7 +123,13 @@ pub struct Cpu {
     pub(crate) pc_written: bool,
     /// The ARM instruction that ran last, or zero after an exception.
     pub(crate) previous: u32,
+    /// Set by an instruction that may have changed the mode, the interrupt
+    /// masks, CP15 or [`Self::halted`].
+    pub(crate) context_changed: bool,
 }
+
+/// Size of the smallest part of a page that has its own permissions.
+const SUBPAGE: u32 = 1 << 10;
 
 impl Default for Cpu {
     fn default() -> Self {
@@ -151,10 +160,12 @@ impl Cpu {
             banked_r8_12_fiq: [0; 5],
             cp15: Cp15::default(),
             tlb: Tlb::default(),
+            decoded: DecodeCache::new(),
             exclusive_addr: None,
             halted: false,
             pc_written: false,
             previous: 0,
+            context_changed: false,
         }
     }
 
@@ -299,6 +310,7 @@ impl Cpu {
     pub fn branch_exchange(&mut self, target: u32) {
         if target & 1 != 0 {
             self.cpsr |= CPSR_T;
+            self.context_changed = true;
             self.r[15] = target & !1;
         } else {
             self.cpsr &= !CPSR_T;
@@ -321,6 +333,7 @@ impl Cpu {
 
     /// Switches CPSR (including banked registers if mode changes).
     pub fn write_cpsr(&mut self, new_cpsr: u32) {
+        self.context_changed = true;
         let old_mode = self.mode();
         let new_mode = Mode::from_cpsr(new_cpsr);
         if old_mode != new_mode {
@@ -365,28 +378,7 @@ impl Cpu {
 
     #[inline]
     pub fn cond_passed(&self, cond: u32) -> bool {
-        let n = (self.cpsr & CPSR_N) != 0;
-        let z = (self.cpsr & CPSR_Z) != 0;
-        let c = (self.cpsr & CPSR_C) != 0;
-        let v = (self.cpsr & CPSR_V) != 0;
-        match cond & 0xf {
-            0x0 => z,              // EQ
-            0x1 => !z,             // NE
-            0x2 => c,              // CS/HS
-            0x3 => !c,             // CC/LO
-            0x4 => n,              // MI
-            0x5 => !n,             // PL
-            0x6 => v,              // VS
-            0x7 => !v,             // VC
-            0x8 => c && !z,        // HI
-            0x9 => !c || z,        // LS
-            0xa => n == v,         // GE
-            0xb => n != v,         // LT
-            0xc => !z && (n == v), // GT
-            0xd => z || (n != v),  // LE
-            0xe | 0xf => true,     // AL
-            _ => unreachable!(),
-        }
+        conditions(cond) >> (self.cpsr >> 28) & 1 != 0
     }
 
     #[inline]
@@ -570,35 +562,60 @@ impl Cpu {
 
     /// Executes one instruction (or delivers a pending FIQ/IRQ).
     pub fn step(&mut self, env: &mut impl Env) -> Result<(), Trap> {
-        // Check interrupts first (also wakes from WFI).
+        self.run(env, 1)
+    }
+
+    /// Executes up to `limit` instructions, and at least one. Delivering an
+    /// interrupt and waiting for one count as an instruction.
+    ///
+    /// Stops early once an instruction may have changed what holds for the
+    /// next: the mode, the interrupt masks, CP15, or anything [`Env::paused`]
+    /// knows of. So interrupts and the privilege need one look, at the start.
+    pub(crate) fn run(&mut self, env: &mut impl Env, limit: u64) -> Result<(), Trap> {
+        env.begin(self.r[15]);
+        let result = if self.interrupted(env) {
+            Ok(())
+        } else if self.is_thumb() {
+            self.step_thumb(env)
+        } else {
+            return self.run_arm(env, limit);
+        };
+        env.retired();
+        result
+    }
+
+    /// Takes a pending interrupt, or sleeps until there is one.
+    #[inline]
+    fn interrupted(&mut self, env: &mut impl Env) -> bool {
         if env.fiq_pending() {
             self.halted = false;
             if self.cpsr & CPSR_F == 0 {
                 self.take_exception(Exception::Fiq);
-                return Ok(());
+                return true;
             }
         }
         if env.irq_pending() {
             self.halted = false;
             if self.cpsr & CPSR_I == 0 {
                 self.take_exception(Exception::Irq);
-                return Ok(());
+                return true;
             }
         }
         if self.halted {
             env.on_wfi();
-            return Ok(());
         }
+        self.halted
+    }
 
+    fn step_thumb(&mut self, env: &mut impl Env) -> Result<(), Trap> {
         self.cp15.ccnt = self.cp15.ccnt.wrapping_add(1);
         self.pc_written = false;
-
-        let pc = self.r[15];
-        let priv_mode = self.privileged();
-        let (result, length) = if self.is_thumb() {
-            let pa = match self
+        self.previous = 0;
+        let privileged = self.privileged();
+        let pa =
+            match self
                 .tlb
-                .translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode)
+                .translate(&self.cp15, env, self.r[15], AccessKind::Fetch, privileged)
             {
                 Ok(pa) => pa,
                 Err(fault) => {
@@ -606,34 +623,85 @@ impl Cpu {
                     return Ok(());
                 }
             };
-            let Some(raw) = env.fetch_phys(pa, Width::B2) else {
-                return Err(Trap::FetchedUnmapped(pa));
-            };
-            let instr = raw as u16;
-            self.previous = 0;
-            (thumb::exec(self, env, instr), 2)
-        } else {
-            let pa = match self
-                .tlb
-                .translate(&self.cp15, env, pc, AccessKind::Fetch, priv_mode)
-            {
-                Ok(pa) => pa,
-                Err(fault) => {
-                    self.prefetch_abort(fault);
-                    return Ok(());
-                }
-            };
-            let Some(instr) = env.fetch_phys(pa, Width::B4) else {
-                return Err(Trap::FetchedUnmapped(pa));
-            };
-            let result = arm::exec(self, env, instr);
-            self.previous = instr;
-            (result, 4)
+        let Some(instr) = env.fetch_phys(pa, Width::B2) else {
+            return Err(Trap::FetchedUnmapped(pa));
         };
+        let result = thumb::exec(self, env, instr as u16);
+        self.finish(result, 2)
+    }
+
+    /// Runs ARM code. [`Env::begin`] was called for the first instruction.
+    fn run_arm(&mut self, env: &mut impl Env, limit: u64) -> Result<(), Trap> {
+        // Out of the way, so that an instruction can use both it and the CPU.
+        let mut decoded = std::mem::take(&mut self.decoded);
+        let result = self.run_decoded(&mut decoded, env, limit);
+        self.decoded = decoded;
+        result
+    }
+
+    #[inline]
+    fn run_decoded(
+        &mut self,
+        decoded: &mut DecodeCache,
+        env: &mut impl Env,
+        limit: u64,
+    ) -> Result<(), Trap> {
+        let privileged = self.privileged();
+        self.context_changed = false;
+        let mut left = limit;
+        loop {
+            // Permissions are the same within a subpage, the smallest unit that
+            // has its own.
+            let subpage = self.r[15] & !(SUBPAGE - 1);
+            let frame =
+                match self
+                    .tlb
+                    .translate(&self.cp15, env, self.r[15], AccessKind::Fetch, privileged)
+                {
+                    Ok(pa) => pa & !(SUBPAGE - 1),
+                    Err(fault) => {
+                        self.cp15.ccnt = self.cp15.ccnt.wrapping_add(1);
+                        self.prefetch_abort(fault);
+                        env.retired();
+                        return Ok(());
+                    }
+                };
+            loop {
+                let pc = self.r[15];
+                self.cp15.ccnt = self.cp15.ccnt.wrapping_add(1);
+                let pa = frame | pc & (SUBPAGE - 1);
+                let Some(instr) = env.fetch_phys(pa, Width::B4) else {
+                    env.retired();
+                    return Err(Trap::FetchedUnmapped(pa));
+                };
+                self.pc_written = false;
+                let ended = arm::run(self, env, instr, decoded.get(pc, instr));
+                self.previous = instr;
+                env.retired();
+                if ended.is_err() {
+                    return self.finish(ended, 4);
+                }
+                if !self.pc_written {
+                    self.r[15] = pc.wrapping_add(4);
+                }
+                left -= 1;
+                if left == 0 || self.context_changed || env.paused() {
+                    return Ok(());
+                }
+                env.begin(self.r[15]);
+                if self.r[15] & !(SUBPAGE - 1) != subpage {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Ends an instruction of `length` bytes.
+    fn finish(&mut self, result: Result<(), Stop>, length: u32) -> Result<(), Trap> {
         match result {
             Ok(()) => {}
             Err(Stop::DataAbort(fault)) => self.data_abort(fault),
-            Err(Stop::Trap(trap)) => return Err(trap),
+            Err(Stop::Trap(trap)) => return Err(*trap),
         }
         if !self.pc_written {
             self.r[15] = self.r[15].wrapping_add(length);

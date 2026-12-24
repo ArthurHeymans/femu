@@ -10,6 +10,7 @@ use femu_core::{Recent, Runnable, Trace};
 struct Board {
     ram: Ram,
     event_ns: Option<u64>,
+    irq: bool,
 }
 
 impl Soc for Board {
@@ -24,22 +25,32 @@ impl Soc for Board {
         buf.len()
     }
 
+    fn irq_pending(&mut self) -> bool {
+        self.irq
+    }
+
     fn next_event_ns(&self) -> Option<u64> {
         self.event_ns
     }
 }
 
-/// A board about to run a delay loop of 200 rounds, which sets r1 at its end.
-fn delay(fast_forward: bool, event_ns: Option<u64>) -> Machine<Board> {
-    let code = assemble(
-        "armv6",
-        "mov r0, #200\n1: subs r0, r0, #1\nbhi 1b\nmov r1, #1\nb .\n",
-    );
+fn machine(asm: &str, event_ns: Option<u64>) -> Machine<Board> {
     let mut ram = Ram::new(0x1000);
-    for (at, &byte) in code.iter().enumerate() {
+    for (at, &byte) in assemble("armv6", asm).iter().enumerate() {
         ram.write(at as u64, Width::B1, byte.into());
     }
-    let mut machine = Machine::new(Board { ram, event_ns }, Clock::new(), Trace::discard());
+    let board = Board {
+        ram,
+        event_ns,
+        irq: false,
+    };
+    Machine::new(board, Clock::new(), Trace::discard())
+}
+
+/// A board about to run a delay loop of 200 rounds, which sets r1 at its end.
+fn delay(fast_forward: bool, event_ns: Option<u64>) -> Machine<Board> {
+    let asm = "mov r0, #200\n1: subs r0, r0, #1\nbhi 1b\nmov r1, #1\nb .\n";
+    let mut machine = machine(asm, event_ns);
     machine.fast_forward = fast_forward;
     machine
 }
@@ -91,4 +102,19 @@ fn a_burst_runs_what_steps_would() {
     }
     assert_eq!(steps.clock.now(), bursts.clock.now());
     assert_eq!(steps.cpu.r, bursts.cpu.r);
+}
+
+#[test]
+fn an_interrupt_is_taken_right_after_it_is_unmasked() {
+    let mut machine = machine("nop\ncpsie i\nmov r1, #1\nb .\n", None);
+    machine.soc.irq = true;
+    machine.step().unwrap();
+    machine.burst(3, &mut Recent::default()).unwrap();
+    machine.burst(3, &mut Recent::default()).unwrap();
+    assert_eq!(
+        machine.cpu.r[1], 0,
+        "the instruction after cpsie did not run"
+    );
+    assert_eq!(machine.cpu.r[15], 0x18, "the IRQ vector");
+    assert_eq!(machine.cpu.r[14], 0xc, "returns to the mov");
 }
