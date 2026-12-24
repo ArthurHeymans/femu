@@ -38,9 +38,9 @@ use crate::brand::BrandString;
 use crate::dxio::Dxio;
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
-    FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio, SharedFchMmioView,
-    SharedPmioPort, SwSmiState,
+    AbPort, AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio,
+    FchUarts, FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio,
+    SharedFchMmioView, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -1178,6 +1178,7 @@ pub struct Am4 {
     apm_port: ApmPort,
     fch_smi_sts: FchSmiStatusMmio,
     port61: Port61,
+    ab: AbPort,
     pub smbus0: AmdSmbus,
     pub smbus1: AmdSmbus,
     cf9: Cf9Reset,
@@ -1449,6 +1450,7 @@ impl Am4 {
             apm_port,
             fch_smi_sts,
             port61: Port61::new(clock),
+            ab: AbPort::default(),
             smbus0,
             smbus1: AmdSmbus::default(),
             cf9,
@@ -1900,6 +1902,7 @@ impl Chipset for Am4 {
                 u64::from(port - 0xcd6),
                 "pmio",
             )),
+            0x0cd8..=0x0cdf => Some(Hit::new(&mut self.ab, u64::from(port - 0xcd8), "ab")),
             0x0cf9 if width == Width::B1 => Some(Hit::new(&mut self.cf9, 0, "cf9")),
             0x0cf8..=0x0cfb => Some(Hit::new(
                 &mut self.pci_address,

@@ -1010,6 +1010,52 @@ impl Device for AmdTpm {
     }
 }
 
+/// The A-Link bridge registers behind the index and data ports at `cd8h`.
+#[derive(Default)]
+pub(crate) struct AbPort {
+    index: u32,
+    regs: BTreeMap<u32, u32>,
+}
+
+impl AbPort {
+    const DATA: u64 = 4;
+
+    /// The register a byte of the ports belongs to, and its place in there.
+    fn byte(&mut self, index: u32, offset: u64) -> (&mut u32, u64) {
+        match offset.checked_sub(Self::DATA) {
+            Some(byte) => (self.regs.entry(index).or_default(), 8 * (byte & 3)),
+            None => (&mut self.index, 8 * offset),
+        }
+    }
+}
+
+impl Device for AbPort {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let index = self.index;
+        (0..width.bytes()).fold(0, |value, n| {
+            let (register, shift) = self.byte(index, offset + n);
+            value | u64::from(*register >> shift & 0xff) << (8 * n)
+        })
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let index = self.index;
+        for n in 0..width.bytes() {
+            let (register, shift) = self.byte(index, offset + n);
+            let byte = (value >> (8 * n)) as u32 & 0xff;
+            *register = *register & !(0xff << shift) | byte << shift;
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(if offset < Self::DATA {
+            "ab_index".into()
+        } else {
+            format!("ab[{:#010x}]", self.index)
+        })
+    }
+}
+
 /// Legacy PC speaker / DRAM refresh port `0x61` (bit 4 toggles every ~15.085 µs).
 pub(crate) struct Port61 {
     val: u8,
@@ -1269,6 +1315,20 @@ impl Device for SharedFchMmioView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_a_link_ports_reach_a_register_per_index() {
+        let mut ab = AbPort::default();
+        for (index, value) in [(0x54, 0x1234_5678), (0x9c, 0x0000_0001)] {
+            ab.write(0, Width::B4, index);
+            ab.write(4, Width::B4, value);
+        }
+        ab.write(0, Width::B4, 0x54);
+        ab.write(5, Width::B1, 0xff);
+        assert_eq!(ab.read(4, Width::B4), 0x1234_ff78);
+        assert_eq!(ab.read(6, Width::B2), 0x1234);
+        assert_eq!(ab.read(0, Width::B4), 0x54);
+    }
 
     #[test]
     fn a_routed_uart_interrupt_reaches_its_ioapic_input_and_legacy_decode_maps_com1() {
