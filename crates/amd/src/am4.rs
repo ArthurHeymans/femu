@@ -87,7 +87,10 @@ const NBIO_IOHC3_PSP_BAR_LO: u32 = 0x13e1_02e0;
 const NBIO_IOHC3_PSP_BAR_HI: u32 = 0x13e1_02e4;
 const NBIO_IOHC3_IOAPIC_BAR_LO: u32 = 0x13e1_02f0;
 const NBIO_IOAPIC_ID_REG: u32 = 0x0280_1000;
+/// The IOMMU's configuration space in SMN, of NBIO quadrant 0.
 const IOMMU_CAP_SMN_BASE: u32 = 0x13f0_0000;
+/// From one NBIO quadrant's IOMMU to the next one's.
+const IOMMU_SMN_STRIDE: u32 = 0x10_0000;
 const IOMMU_MMIO_LEN: u64 = 0x8_0000;
 const IOHC_DEV_REMAP_BASE: u32 = 0x13b1_00b8;
 const NBIO_BR_INT_ROUTING_BASE: u32 = 0x1430_0040;
@@ -227,6 +230,17 @@ impl Am4Cpu {
                 (0x1480, 0x1481, 0x1482, 0x1483, 0x1484, 0x1440)
             }
             Self::Renoir | Self::Cezanne => (0x1630, 0x1631, 0x1632, 0x1634, 0x1635, 0x1448),
+        }
+    }
+
+    /// The IOMMU's configuration space in SMN: the client I/O die has NBIO
+    /// quadrant 3 of the server one.
+    const fn iommu_smn_base(self) -> u32 {
+        match self {
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => {
+                IOMMU_CAP_SMN_BASE + 3 * IOMMU_SMN_STRIDE
+            }
+            _ => IOMMU_CAP_SMN_BASE,
         }
     }
 
@@ -592,7 +606,7 @@ impl Am4Smn {
             }
         }
         // NBIO IOMMU capability header (D0F2x40 SMN alias)
-        regs.insert(0x13f0_0040, 0x080b_000f);
+        regs.insert(topology.cpu().iommu_smn_base() + 0x40, 0x080b_000f);
         regs.insert(NBIO_IOAPIC_ID_REG, 24);
         // Hardware reset defaults for IOHC_DEV_REMAP (0x13b1_00b8 + idx*4) and
         // NBIO_BR_INT_ROUTING (0x1430_0040 + idx*4) matching AMD NBIO PPR bridge indices
@@ -1231,7 +1245,7 @@ impl Am4 {
         let (rc_did, iommu_did, dummy_did, gpp_did, int_did, _) = cpu.pci_ids();
         let host_bridge = HostBridge::new(rc_did, smn.clone(), 0);
         let iommu_pci =
-            IommuPci::new(iommu_did, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN).with_msi();
+            IommuPci::new(iommu_did, smn.clone(), cpu.iommu_smn_base(), IOMMU_MMIO_LEN).with_msi();
 
         let df = Rc::new(RefCell::new(Am4Df::new(topology)));
         let df_views = std::array::from_fn(|f| Am4DfView {
@@ -2242,18 +2256,18 @@ mod tests {
 
     #[test]
     fn iommu_pci_aliases_smn() {
+        let base = Am4Cpu::Vermeer.iommu_smn_base();
+        assert_eq!(base, 0x1420_0000);
         let smn = Rc::new(RefCell::new(Am4Smn::new(
             Am4Topology::new(Am4Cpu::Vermeer, 4, false).unwrap(),
         )));
-        let mut iommu =
-            IommuPci::new(0x1481, smn.clone(), IOMMU_CAP_SMN_BASE, IOMMU_MMIO_LEN).with_msi();
+        let mut iommu = IommuPci::new(0x1481, smn.clone(), base, IOMMU_MMIO_LEN).with_msi();
         assert_eq!(iommu.read(0x06, Width::B2) & 0x10, 0x10);
         assert_eq!(iommu.read(0x34, Width::B1), 0x40);
         assert_eq!(iommu.read(0x41, Width::B1), 0x64);
         assert_eq!(iommu.read(0x64, Width::B2), 0x05, "MSI ends the list");
         // Writing IOMMU BAR via SMN is visible via PCI config 0x44 and mmio_base().
-        smn.borrow_mut()
-            .write(IOMMU_CAP_SMN_BASE + 0x44, 0xfeb0_0001, None);
+        smn.borrow_mut().write(base + 0x44, 0xfeb0_0001, None);
         assert_eq!(iommu.read(0x44, Width::B4), 0xfeb0_0001);
         assert_eq!(iommu.mmio_base(), Some(0xfeb0_0000));
     }
