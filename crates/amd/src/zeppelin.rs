@@ -2156,13 +2156,8 @@ impl Chipset for Zeppelin {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if let Some(bytes) = self.ram.bytes()
-            && (addr as usize) < bytes.len()
-        {
-            let slice = &bytes[addr as usize..];
-            let len = slice.len().min(buf.len());
-            buf[..len].copy_from_slice(&slice[..len]);
-            return len;
+        if addr < self.ram.len() as u64 {
+            return self.ram.load(addr as usize, buf);
         }
         if let Some(off) = self.flash_offset(addr) {
             return self.flash.peek_range(off as usize, self.flash.len(), buf);
