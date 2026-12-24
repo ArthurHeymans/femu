@@ -1102,7 +1102,54 @@ impl IchSouthbridge {
             .map(|igd| igd.specific.read(0x1c, Width::B4) & 0xfff0_0000)
             .unwrap_or(0)
     }
+}
 
+/// Common RAM/SMRAM/PAM offset resolution given `top`, `tseg_range`, `smramc`, and `pam`.
+pub(crate) fn resolve_ram_offset(
+    ram: &mut Ram,
+    addr: u64,
+    access: Access,
+    top: u64,
+    tseg_range: Option<(u64, u64)>,
+    smramc: &Reg<u8, SMRAMC::Register>,
+    pam: &[Reg<u8>; 7],
+) -> Option<u64> {
+    if addr >= top {
+        return None;
+    }
+    ram.grow(top as usize);
+
+    let smram_enabled = smramc.is_set(SMRAMC::G_SMRAME);
+    let smram_open = smramc.is_set(SMRAMC::D_OPEN);
+    let smram_closed = smramc.is_set(SMRAMC::D_CLS);
+
+    if (0xa_0000..0xc_0000).contains(&addr) {
+        if !smram_enabled {
+            return None;
+        }
+        let allowed = if access.smm {
+            !(smram_closed && !access.fetch)
+        } else {
+            smram_open && !smram_closed
+        };
+        return allowed.then_some(addr);
+    }
+
+    if smram_enabled
+        && let Some((base, limit)) = tseg_range
+        && (base..limit).contains(&addr)
+    {
+        // D_CLS closes compatible SMRAM (0xa0000..0xc0000), not TSEG
+        // (fstart skylake/sa_registers.rs:21-22).
+        let allowed = access.smm || (smram_open && !smram_closed);
+        return allowed.then_some(addr);
+    }
+
+    let pam_bytes = pam.each_ref().map(|r| r.get());
+    pam_allows(addr, access.write, &pam_bytes).then_some(addr)
+}
+
+impl IchSouthbridge {
     /// Common RAM/SMRAM/PAM offset resolution given `top`, `tseg_range`, `smramc`, and `pam`.
     pub fn resolve_ram_offset(
         &mut self,
@@ -1113,37 +1160,7 @@ impl IchSouthbridge {
         smramc: &Reg<u8, SMRAMC::Register>,
         pam: &[Reg<u8>; 7],
     ) -> Option<u64> {
-        if addr >= top {
-            return None;
-        }
-        self.ram.grow(top as usize);
-
-        let smram_enabled = smramc.is_set(SMRAMC::G_SMRAME);
-        let smram_open = smramc.is_set(SMRAMC::D_OPEN);
-        let smram_closed = smramc.is_set(SMRAMC::D_CLS);
-
-        if (0xa_0000..0xc_0000).contains(&addr) {
-            if !smram_enabled {
-                return None;
-            }
-            let allowed = if access.smm {
-                !(smram_closed && !access.fetch)
-            } else {
-                smram_open && !smram_closed
-            };
-            return allowed.then_some(addr);
-        }
-
-        if smram_enabled
-            && let Some((base, limit)) = tseg_range
-            && (base..limit).contains(&addr)
-        {
-            let allowed = access.smm || (smram_open && !smram_closed);
-            return allowed.then_some(addr);
-        }
-
-        let pam_bytes = pam.each_ref().map(|r| r.get());
-        pam_allows(addr, access.write, &pam_bytes).then_some(addr)
+        resolve_ram_offset(&mut self.ram, addr, access, top, tseg_range, smramc, pam)
     }
 
     /// Returns a handle to ISA PIC IRQ line `irq` (`0..16`).

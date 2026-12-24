@@ -136,21 +136,66 @@ fn gmbus_offset(offset: u64) -> Option<u64> {
         .then(|| offset - PCH_GMBUS + GMA950_GMBUS)
 }
 
+/// Read from a graphics indirect `IOBASE` index/data pair mapped at `IO_INDEX`.
+pub(crate) fn read_indirect_io<D: Device + ?Sized>(
+    dev: &mut D,
+    io_index: u32,
+    rel: u64,
+    mmio_len: u64,
+    width: Width,
+    oob: u64,
+) -> u64 {
+    match rel {
+        0..4 => (u64::from(io_index) >> ((rel & 3) * 8)) & width.mask(),
+        4..8 => {
+            let target = (u64::from(io_index) & (mmio_len - 1)) + (rel & 3);
+            if target + width.bytes() <= mmio_len {
+                dev.read(target, width)
+            } else {
+                0
+            }
+        }
+        _ => oob,
+    }
+}
+
+/// Write to a graphics indirect `IOBASE` index/data pair mapped at `IO_INDEX`.
+pub(crate) fn write_indirect_io<D: Device + ?Sized>(
+    dev: &mut D,
+    io_index: &mut u32,
+    rel: u64,
+    mmio_len: u64,
+    width: Width,
+    value: u64,
+) {
+    match rel {
+        0..4 => {
+            let shift = (rel & 3) * 8;
+            let mask = width.mask() << shift;
+            let merged = (u64::from(*io_index) & !mask) | ((value & width.mask()) << shift);
+            *io_index = merged as u32;
+        }
+        4..8 => {
+            let target = (u64::from(*io_index) & (mmio_len - 1)) + (rel & 3);
+            if target + width.bytes() <= mmio_len {
+                dev.write(target, width, value);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Device for SnbIgd {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         if offset >= IO_INDEX {
-            return match offset - IO_INDEX {
-                0..4 => (u64::from(self.io_index) >> ((offset & 3) * 8)) & width.mask(),
-                4..8 => {
-                    let target = (u64::from(self.io_index) & (MMIO_LEN - 1)) + (offset & 3);
-                    if target + width.bytes() <= MMIO_LEN {
-                        self.read(target, width)
-                    } else {
-                        0
-                    }
-                }
-                _ => width.mask(),
-            };
+            return read_indirect_io(
+                self,
+                self.io_index,
+                offset - IO_INDEX,
+                MMIO_LEN,
+                width,
+                width.mask(),
+            );
         }
         if let Some(gmbus) = gmbus_offset(offset) {
             return self.gmbus.read(gmbus, width);
@@ -165,22 +210,9 @@ impl Device for SnbIgd {
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         if offset >= IO_INDEX {
-            match offset - IO_INDEX {
-                0..4 => {
-                    let shift = (offset & 3) * 8;
-                    let mask = width.mask() << shift;
-                    let merged =
-                        (u64::from(self.io_index) & !mask) | ((value & width.mask()) << shift);
-                    self.io_index = merged as u32;
-                }
-                4..8 => {
-                    let target = (u64::from(self.io_index) & (MMIO_LEN - 1)) + (offset & 3);
-                    if target + width.bytes() <= MMIO_LEN {
-                        self.write(target, width, value);
-                    }
-                }
-                _ => {}
-            }
+            let mut idx = self.io_index;
+            write_indirect_io(self, &mut idx, offset - IO_INDEX, MMIO_LEN, width, value);
+            self.io_index = idx;
             return;
         }
         if let Some(gmbus) = gmbus_offset(offset) {
