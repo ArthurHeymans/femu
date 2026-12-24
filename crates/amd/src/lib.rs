@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use femu_bus::Ram;
+use femu_bus::{Device, Ram, Width};
 use femu_spi::{AmdSpi100Controller, NorFlash};
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::little_endian::{U32, U64};
@@ -110,6 +110,20 @@ pub(crate) fn parse_mmio_conf_base(value: u64, profile: MmconfProfile) -> Mmconf
         base,
         bus_bits,
         len,
+    }
+}
+
+/// Reads guest RAM from `base`; what is past its end stays as it was.
+pub(crate) fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
+    let ram_len = ram.len() as u64;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(addr) = base.checked_add(i as u64) else {
+            break;
+        };
+        if addr >= ram_len {
+            break;
+        }
+        *slot = ram.read(addr, Width::B1) as u8;
     }
 }
 
