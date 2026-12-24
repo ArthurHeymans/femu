@@ -93,9 +93,41 @@ impl Device for FrameQueues {
     }
 }
 
+/// The host's end of a connection. Reads and writes do not block.
+pub trait HostStream: Read + Write {
+    /// Tells the host that the guest sends nothing more.
+    fn finish(&mut self);
+}
+
+impl HostStream for TcpStream {
+    fn finish(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// Where the connections to the guest come from.
+pub trait HostSide {
+    /// The next connection and the guest port it is for.
+    fn accept(&mut self) -> Option<(Box<dyn HostStream>, u16)>;
+}
+
+/// Listening sockets, each for a port of the guest.
+struct Listeners(Vec<(TcpListener, u16)>);
+
+impl HostSide for Listeners {
+    fn accept(&mut self) -> Option<(Box<dyn HostStream>, u16)> {
+        self.0.iter().find_map(|(listener, guest_port)| {
+            let (stream, _) = listener.accept().ok()?;
+            stream.set_nonblocking(true).ok()?;
+            stream.set_nodelay(true).ok()?;
+            Some((Box::new(stream) as Box<dyn HostStream>, *guest_port))
+        })
+    }
+}
+
 /// One host connection and the stack socket that carries it to the guest.
 struct Connection {
-    stream: TcpStream,
+    stream: Box<dyn HostStream>,
     handle: SocketHandle,
     /// Bytes the guest sent that the host socket did not take yet.
     to_host: Vec<u8>,
@@ -149,7 +181,7 @@ impl Connection {
         let delivered = guest_finished && !sock.can_recv() && self.to_host.is_empty();
         if delivered && !self.shut_host_write {
             self.shut_host_write = true;
-            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+            self.stream.finish();
         }
 
         // Host to guest; `close` ends `can_send`.
@@ -184,7 +216,7 @@ pub struct UserWire {
     iface: Interface,
     sockets: SocketSet<'static>,
     guest: Ipv4Addr,
-    listeners: Vec<(TcpListener, u16)>,
+    host: Box<dyn HostSide>,
     connections: Vec<Connection>,
     next_port: u16,
     polls: u32,
@@ -194,6 +226,17 @@ impl UserWire {
     /// Builds the wire with the addresses of `cfg` and listens for every forward. The listeners
     /// are non-blocking; binding fails if a port is taken.
     pub fn new(cfg: PxeConfig, clock: Clock, forwards: &[HostForward]) -> std::io::Result<Self> {
+        let mut listeners = Vec::new();
+        for f in forwards {
+            let listener = TcpListener::bind(f.bind)?;
+            listener.set_nonblocking(true)?;
+            listeners.push((listener, f.guest_port));
+        }
+        Ok(Self::with_host(cfg, clock, Box::new(Listeners(listeners))))
+    }
+
+    /// The same wire for connections that `host` hands over.
+    pub fn with_host(cfg: PxeConfig, clock: Clock, host: Box<dyn HostSide>) -> Self {
         let server_ip = Ipv4Address::from(cfg.server_ip);
         let guest = Ipv4Addr::from(cfg.client_ip);
         let prefix = cfg.netmask.iter().map(|b| b.count_ones()).sum::<u32>() as u8;
@@ -206,24 +249,18 @@ impl UserWire {
                 .push(IpCidr::new(IpAddress::Ipv4(server_ip), prefix))
                 .expect("one address fits");
         });
-        let mut listeners = Vec::new();
-        for f in forwards {
-            let listener = TcpListener::bind(f.bind)?;
-            listener.set_nonblocking(true)?;
-            listeners.push((listener, f.guest_port));
-        }
-        Ok(Self {
+        Self {
             dhcp: PxeWire::new(cfg),
             clock,
             frames,
             iface,
             sockets: SocketSet::new(Vec::new()),
             guest,
-            listeners,
+            host,
             connections: Vec::new(),
             next_port: FIRST_PORT,
             polls: 0,
-        })
+        }
     }
 
     /// The next local port that no open connection uses.
@@ -242,37 +279,29 @@ impl UserWire {
     }
 
     fn accept(&mut self) {
-        for i in 0..self.listeners.len() {
-            while self.connections.len() < MAX_CONNECTIONS {
-                let (stream, _) = match self.listeners[i].0.accept() {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                let guest_port = self.listeners[i].1;
-                if stream.set_nonblocking(true).is_err() || stream.set_nodelay(true).is_err() {
-                    continue;
-                }
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0; BUFFER]),
-                    tcp::SocketBuffer::new(vec![0; BUFFER]),
-                );
-                socket.set_nagle_enabled(false);
-                // The acknowledgement of the guest's FIN must be out when TIME-WAIT is cut short.
-                socket.set_ack_delay(None);
-                socket.set_timeout(Some(CONNECT_TIMEOUT));
-                let port = self.local_port();
-                let remote = (IpAddress::Ipv4(self.guest), guest_port);
-                if socket.connect(self.iface.context(), remote, port).is_err() {
-                    continue;
-                }
-                let handle = self.sockets.add(socket);
-                self.connections.push(Connection {
-                    stream,
-                    handle,
-                    to_host: Vec::new(),
-                    shut_host_write: false,
-                });
+        while self.connections.len() < MAX_CONNECTIONS
+            && let Some((stream, guest_port)) = self.host.accept()
+        {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; BUFFER]),
+                tcp::SocketBuffer::new(vec![0; BUFFER]),
+            );
+            socket.set_nagle_enabled(false);
+            // The acknowledgement of the guest's FIN must be out when TIME-WAIT is cut short.
+            socket.set_ack_delay(None);
+            socket.set_timeout(Some(CONNECT_TIMEOUT));
+            let port = self.local_port();
+            let remote = (IpAddress::Ipv4(self.guest), guest_port);
+            if socket.connect(self.iface.context(), remote, port).is_err() {
+                continue;
             }
+            let handle = self.sockets.add(socket);
+            self.connections.push(Connection {
+                stream,
+                handle,
+                to_host: Vec::new(),
+                shut_host_write: false,
+            });
         }
     }
 
@@ -351,6 +380,7 @@ impl WireBackend for UserWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Connector;
     use crate::frame::transport;
     use smoltcp::socket::dhcpv4;
     use smoltcp::wire::TcpPacket;
@@ -417,7 +447,8 @@ mod tests {
             }
             let mut buf = [0u8; 4096];
             while s.can_recv() && s.can_send() {
-                let n = s.recv_slice(&mut buf).unwrap();
+                let room = s.send_capacity() - s.send_queue();
+                let n = s.recv_slice(&mut buf[..room.min(4096)]).unwrap();
                 s.send_slice(&buf[..n]).unwrap();
             }
             if !s.may_recv() && s.may_send() {
@@ -474,8 +505,23 @@ mod tests {
         }
     }
 
-    fn user_wire(clock: &Clock, forwards: &[HostForward]) -> UserWire {
-        UserWire::new(PxeConfig::new("", Vec::new()), clock.clone(), forwards).unwrap()
+    /// A wire, and the address it listens on for its first forward.
+    fn user_wire(clock: &Clock, forwards: &[HostForward]) -> (UserWire, SocketAddr) {
+        let listeners: Vec<_> = forwards
+            .iter()
+            .map(|f| {
+                let listener = TcpListener::bind(f.bind).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                (listener, f.guest_port)
+            })
+            .collect();
+        let address = listeners[0].0.local_addr().unwrap();
+        let wire = UserWire::with_host(
+            PxeConfig::new("", Vec::new()),
+            clock.clone(),
+            Box::new(Listeners(listeners)),
+        );
+        (wire, address)
     }
 
     fn loopback_forward(guest_port: u16) -> HostForward {
@@ -489,8 +535,7 @@ mod tests {
     fn forwards_a_connection_both_ways() {
         let clock = Clock::new();
         let fwd = loopback_forward(4433);
-        let mut wire = user_wire(&clock, &[fwd]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[fwd]);
         let mut guest = Guest::new(clock.clone(), 4433);
 
         let mut client = TcpStream::connect(host).unwrap();
@@ -528,8 +573,7 @@ mod tests {
     #[test]
     fn a_host_reset_reaches_an_idle_guest() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[loopback_forward(4433)]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[loopback_forward(4433)]);
         let mut guest = Guest::new(clock.clone(), 4433);
         let mut client = TcpStream::connect(host).unwrap();
         client.write_all(b"ping").unwrap();
@@ -547,8 +591,7 @@ mod tests {
     #[test]
     fn a_guest_that_greets_and_closes_at_once_ends_the_host_stream() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[loopback_forward(22)]);
         let mut guest = Guest::new(clock.clone(), 22);
         guest.greeting = Some(b"busy");
         let mut client = TcpStream::connect(host).unwrap();
@@ -563,8 +606,7 @@ mod tests {
     #[test]
     fn closed_connections_free_their_slots_at_once() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[loopback_forward(4433)]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[loopback_forward(4433)]);
         let mut guest = Guest::new(clock.clone(), 4433);
         drop(TcpStream::connect(host).unwrap());
         run(&mut wire, &mut guest, &clock, |w, g| {
@@ -578,8 +620,7 @@ mod tests {
     #[test]
     fn an_absent_guest_frees_the_slot() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[loopback_forward(22)]);
         let _client = TcpStream::connect(host).unwrap();
         while wire.connections.is_empty() {
             wire.poll_rx();
@@ -596,8 +637,7 @@ mod tests {
     #[test]
     fn an_idle_connection_outlives_the_connect_timeout() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[loopback_forward(22)]);
         let mut guest = Guest::new(clock.clone(), 22);
         let mut client = TcpStream::connect(host).unwrap();
         client.set_nonblocking(true).unwrap();
@@ -618,9 +658,40 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_skips_closed_connections_and_makes_the_guest_wait() {
+        let clock = Clock::new();
+        let connector = Connector::default();
+        let mut wire = UserWire::with_host(
+            PxeConfig::new("", Vec::new()),
+            clock.clone(),
+            Box::new(connector.clone()),
+        );
+        let mut guest = Guest::new(clock.clone(), 80);
+        let cancelled = connector.connect(80);
+        let id = connector.connect(80);
+        connector.close(cancelled);
+
+        let payload: Vec<u8> = (0..=250).cycle().take(1 << 20).collect();
+        connector.send(id, &payload);
+        // Nobody reads for long enough to echo all of it.
+        let mut rounds = 0;
+        run(&mut wire, &mut guest, &clock, |_, _| {
+            rounds += 1;
+            rounds > 5_000
+        });
+        let mut echoed = connector.receive(id).unwrap();
+        assert!(!echoed.is_empty() && echoed.len() < payload.len() / 2);
+        run(&mut wire, &mut guest, &clock, |_, _| {
+            echoed.extend(connector.receive(id).unwrap());
+            echoed.len() >= payload.len()
+        });
+        assert_eq!(echoed, payload);
+    }
+
+    #[test]
     fn a_guest_gets_a_dhcp_lease() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[]);
+        let mut wire = UserWire::new(PxeConfig::new("", Vec::new()), clock.clone(), &[]).unwrap();
         let mut guest = Guest::new(clock.clone(), 22);
         guest.iface.update_ip_addrs(|a| a.clear());
         let dhcp = guest.sockets.add(dhcpv4::Socket::new());
@@ -638,8 +709,7 @@ mod tests {
     #[test]
     fn a_wrapped_port_skips_a_live_connection() {
         let clock = Clock::new();
-        let mut wire = user_wire(&clock, &[loopback_forward(22)]);
-        let host = wire.listeners[0].0.local_addr().unwrap();
+        let (mut wire, host) = user_wire(&clock, &[loopback_forward(22)]);
         let _live = TcpStream::connect(host).unwrap();
         while wire.connections.is_empty() {
             wire.poll_rx();
