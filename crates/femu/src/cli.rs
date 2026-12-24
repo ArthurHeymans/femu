@@ -20,7 +20,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
+  --machine <x60|x61|x220|t480|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
@@ -36,6 +36,7 @@ options:
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
   --ec-button-ms <ms>      assert the ThinkEngine button wake latch at <ms> (t480-ec only)
+  --ec-flash <file>        attach a live ARC600 MEC1653 EC image to --machine t480
   --trace <file>           write the access log to a file instead of stdout;
                            the serial console always goes to stderr
   --no-trace               discard the access log
@@ -144,6 +145,7 @@ pub enum Board {
     Fw16,
     Mj11,
     Ast2500,
+    T480,
     T480Ec,
     S8030Rome,
     S8030Milan,
@@ -212,10 +214,11 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 34] = [
+    const ALL: [Self; 35] = [
         Self::X60,
         Self::X61,
         Self::X220,
+        Self::T480,
         Self::T480Ec,
         Self::Leopard,
         Self::K11,
@@ -333,6 +336,17 @@ impl Board {
                 boot_slot: true,
                 spi_lock: true,
                 spi_protect: true,
+                ..BoardCaps::NONE
+            },
+            Self::T480 => BoardCaps {
+                name: "t480",
+                direct_kernel: true,
+                ps2_keys: true,
+                routes: true,
+                spd: true,
+                integrated_nic: true,
+                pxe: true,
+                usb_host: true,
                 ..BoardCaps::NONE
             },
             Self::T480Ec => BoardCaps {
@@ -577,6 +591,7 @@ pub struct Options {
     /// AST2500 BMC options (`--bmc-*`).
     pub bmc: BmcOptions,
     pub ec_button_ms: Option<u32>,
+    pub ec_flash: Option<PathBuf>,
 }
 
 /// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
@@ -791,6 +806,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut bmc = BmcOptions::default();
     let mut hostfwd = Vec::new();
     let mut ec_button_ms = None;
+    let mut ec_flash = None;
 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -847,6 +863,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             }
             "--ec-button-ms" => {
                 ec_button_ms = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
+            }
+            "--ec-flash" => {
+                ec_flash = Some(PathBuf::from(value()?));
             }
             "--max-instructions" => {
                 max_instructions = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -1078,6 +1097,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         tpm,
         bmc,
         ec_button_ms,
+        ec_flash,
     };
     validate(&options, nic_link.is_some())?;
     Ok(CliAction::Run(Box::new(options)))
@@ -1087,6 +1107,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     let caps = options.board.caps();
     if options.ec_button_ms.is_some() && options.board != Board::T480Ec {
         return Err("--ec-button-ms requires --machine t480-ec".into());
+    }
+    if options.ec_flash.is_some() && options.board != Board::T480 {
+        return Err("--ec-flash requires --machine t480".into());
     }
     let name = caps.name;
 

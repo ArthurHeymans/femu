@@ -544,6 +544,10 @@ impl Machine {
     pub fn vci_effective_strobes(&self) -> u64 {
         self.dev.board.effective_strobes()
     }
+    /// Returns the owning host interface label if an open LPC BAR uniquely claims `port`.
+    pub fn claims_port(&self, port: u16) -> Option<&'static str> {
+        self.dev.host.claims_port(port)
+    }
     pub fn inb(&mut self, port: u16) -> Result<u8, String> {
         self.dev
             .host
@@ -556,6 +560,17 @@ impl Machine {
         } else {
             Err(format!("host write {port:#x} rejected"))
         }
+    }
+
+    /// Notifies the EC of a host platform reset (`PLTRST#`), resetting LPC host
+    /// buffers without tearing down battery, thermal, or EC SRAM state.
+    pub fn pltrst(&mut self) {
+        self.dev.host.pltrst();
+    }
+
+    /// Next EC wake deadline in nanoseconds so a halted host CPU wakes for EC work.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        Some(self.now_ns().saturating_add(1_000_000))
     }
 
     pub fn reset(&mut self, cause: Reset) {

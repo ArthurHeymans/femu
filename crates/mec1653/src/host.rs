@@ -199,6 +199,12 @@ mod ec0 {
     }
 
     impl Ec0 {
+        pub(super) fn pltrst(&self) -> Self {
+            Self {
+                bar: self.bar,
+                ..Self::default()
+            }
+        }
         pub const fn is_ready(&self) -> bool {
             self.bar.is_open()
         }
@@ -419,6 +425,19 @@ mod kbc {
     }
 
     impl Kbc {
+        pub(super) fn pltrst(&self) -> Self {
+            Self {
+                bar: self.bar,
+                ec_to_host: OutputBuffer::Empty,
+                host_to_ec: None,
+                last_write_kind: HostWriteKind::Data,
+                sw_status: 0,
+                last_output_source: OutputSource::Keyboard,
+                pcobf_fw: false,
+                ctrl: self.ctrl,
+            }
+        }
+
         pub const fn is_ready(&self) -> bool {
             self.bar.is_open()
         }
@@ -839,6 +858,22 @@ impl Host {
         };
     }
 
+    /// Host `PLTRST#`: clears pending host-facing EC0/KBC buffers and edges while
+    /// keeping EC-owned LPC BARs, KBC control bits (`OBFEN`, etc.), and KSC scanner
+    /// state + pending GIRQ18 edge intact until a `PLTRST#` interrupt into the
+    /// ARC600 core is modeled (`guess`).
+    pub(crate) fn pltrst(&mut self) {
+        *self = Self {
+            ec0: self.ec0.pltrst(),
+            kbc: self.kbc.pltrst(),
+            ksc: self.ksc.clone(),
+            irqs: IrqEdges {
+                girq18: self.irqs.girq18,
+                ..IrqEdges::default()
+            },
+        };
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -892,6 +927,17 @@ impl Host {
     /// Drain pending edge-triggered interrupt masks for `[GIRQ18, GIRQ19, GIRQ20]`.
     pub fn take_irqs(&mut self) -> [u32; 3] {
         self.irqs.take()
+    }
+
+    /// Returns the owning host interface label if an open LPC BAR uniquely claims `port`.
+    pub fn claims_port(&self, port: u16) -> Option<&'static str> {
+        match (self.ec0.match_port(port), self.kbc.match_port(port)) {
+            (Some(0), None) => Some("ec0_data"),
+            (Some(_), None) => Some("ec0_cmd"),
+            (None, Some(0)) => Some("ec_kbc_data"),
+            (None, Some(_)) => Some("ec_kbc_cmd"),
+            _ => None,
+        }
     }
 
     /// Host x86/LPC I/O port read (`inb`).
