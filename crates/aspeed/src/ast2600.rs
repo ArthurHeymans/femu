@@ -571,18 +571,21 @@ impl Ast2600Hace {
             }
         }
 
-        // AST2600 HACE_HASH_CMD bits[6:4]: 0=MD5, 2=SHA1, 4=SHA224, 5=SHA256, 6=SHA512, 7=SHA384.
+        // AST2600 HACE_HASH_CMD (Linux aspeed-hace.h):
+        //   bits[6:4]: 0=MD5, 2=SHA1, 4=SHA224, 5=SHA256, 6=SHA512 series
+        //   bits[11:10] (for SHA512 series): 0=SHA512, 1=SHA384, 2=SHA512/256, 3=SHA512/224
         // In accumulative mode (bit 8), software supplies the SHA padding block directly,
         // so we compress 64-byte blocks without adding a second padding block.
         let algo = (self.hash_cmd >> 4) & 0x7;
+        let sha512_sub = (self.hash_cmd >> 10) & 0x3;
         let acc_mode = (self.hash_cmd & Self::CMD_ACC_MODE) != 0;
-        let digest: Vec<u8> = match (algo, acc_mode) {
-            (5, true) => sha256_raw_blocks(&data).to_vec(),
-            (2, _) => sha1::Sha1::digest(&data).to_vec(),
-            (4, _) => sha2::Sha224::digest(&data).to_vec(),
-            (5, false) => sha2::Sha256::digest(&data).to_vec(),
-            (6, _) => sha2::Sha512::digest(&data).to_vec(),
-            (7, _) => sha2::Sha384::digest(&data).to_vec(),
+        let digest: Vec<u8> = match (algo, sha512_sub, acc_mode) {
+            (5, _, true) => sha256_raw_blocks(&data).to_vec(),
+            (2, _, _) => sha1::Sha1::digest(&data).to_vec(),
+            (4, _, _) => sha2::Sha224::digest(&data).to_vec(),
+            (5, _, false) => sha2::Sha256::digest(&data).to_vec(),
+            (6, 0, _) => sha2::Sha512::digest(&data).to_vec(),
+            (6, 1, _) => sha2::Sha384::digest(&data).to_vec(),
             _ => Vec::new(),
         };
 
