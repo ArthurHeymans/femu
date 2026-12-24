@@ -77,6 +77,17 @@ impl<S: Soc> Machine<S> {
         }
     }
 
+    /// Until when the processor sleeps if nobody wakes it. `None` if it is
+    /// awake.
+    pub fn sleeps_until_ns(&mut self) -> Option<u64> {
+        if !self.cpu.halted || self.soc.irq_pending() || self.soc.fiq_pending() {
+            return None;
+        }
+        let timer = self.cpu.cp15.next_timer_ns(self.clock.now());
+        let events = [self.soc.next_event_ns(), timer];
+        Some(events.into_iter().flatten().min().unwrap_or(u64::MAX))
+    }
+
     pub fn step_once(&mut self) -> Result<(), StopReason> {
         if self.cpu.halted || self.instructions & (self.quantum - 1) == 0 {
             self.cpu.cp15.tick_timers(self.clock.now());

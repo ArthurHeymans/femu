@@ -294,6 +294,9 @@ impl<H: ServerHost, S: Soc, B: BoardSurroundings<S>> Runnable for DualMachine<H,
         if self.kcs_active() {
             return Ok(());
         }
+        // The host may skip its waits while the BMC sleeps.
+        self.host
+            .limit_fast_forward(self.bmc.sleeps_until_ns().unwrap_or(0));
         let before = self.host.instructions();
         let ran = self.host.burst(before.saturating_add(room), recent);
         self.after_host(ran)?;

@@ -227,6 +227,7 @@ impl Mj11Parts {
         let reset_base = chipset.boot.reset_cs_base;
         let cpu = zeppelin::epyc_3151_with_cores(CoreCount::ONE);
         let mut host = Machine::new(chipset, cpu, self.clock.clone(), Trace::discard());
+        host.set_fast_forward(true);
         host.set_reset_cs_base(reset_base);
         Ok(host)
     }
@@ -281,6 +282,7 @@ impl S8030Parts {
             Sp3Gen::Milan => sp3::epyc_7543p_with_sockets(SocketCount::One, CoreCount::ONE),
         };
         let mut host = Machine::new(chipset, cpu, self.clock.clone(), Trace::discard());
+        host.set_fast_forward(true);
         host.set_reset_cs_base(reset_base);
         Ok(host)
     }
@@ -372,6 +374,7 @@ impl Sp5Parts {
             .map_err(|error| format!("USB keyboard: {error}"))?;
         let reset_base = chipset.boot.reset_cs_base;
         let mut host = Machine::new(chipset, cpu, self.clock.clone(), Trace::discard());
+        host.set_fast_forward(true);
         host.set_reset_cs_base(reset_base);
         Ok(host)
     }

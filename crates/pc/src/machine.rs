@@ -137,6 +137,8 @@ pub struct System<C: Chipset> {
     /// been spent executing.
     pub instructions: u64,
     fast_forward: bool,
+    /// Waiting may move the clock no further than this.
+    skip_limit_ns: u64,
     idle_time_reads: u32,
     fetched_unmapped: Option<u64>,
     /// WRMSR wrote `SMM_BASE`, which the processor holds a copy of.
@@ -214,6 +216,7 @@ impl<C: Chipset> Machine<C> {
                 trace,
                 instructions: 0,
                 fast_forward: false,
+                skip_limit_ns: u64::MAX,
                 idle_time_reads: 0,
                 fetched_unmapped: None,
                 smbase_written: false,
@@ -231,6 +234,12 @@ impl<C: Chipset> Machine<C> {
     pub fn set_fast_forward(&mut self, enabled: bool) {
         self.system.fast_forward = enabled;
         self.system.idle_time_reads = 0;
+    }
+
+    /// Lets fast-forwarding move the clock up to `limit_ns`, when something
+    /// else that shares the clock has to run. A limit in the past suspends it.
+    pub fn limit_fast_forward(&mut self, limit_ns: u64) {
+        self.system.skip_limit_ns = limit_ns;
     }
 
     /// Runs one instruction on every running processor, advances the shared
@@ -301,6 +310,7 @@ impl<C: Chipset> Machine<C> {
             if self.system.fast_forward {
                 let now = self.system.clock.now();
                 if let Some(next) = self.system.next_event_ns()
+                    && let next = next.min(self.system.skip_limit_ns)
                     && next > now
                 {
                     self.system.instructions += QUANTUM;
@@ -1117,7 +1127,8 @@ impl<C: Chipset> Env for System<C> {
     }
 
     fn rdtsc(&mut self) -> u64 {
-        if !self.fast_forward {
+        let now = self.clock.now();
+        if !self.fast_forward || self.skip_limit_ns <= now {
             self.clock.advance(NANOSECONDS_PER_IO);
         } else {
             self.idle_time_reads = self.idle_time_reads.saturating_add(1);
@@ -1126,8 +1137,8 @@ impl<C: Chipset> Env for System<C> {
                 16..=31 => 10_000,
                 32..=63 => 100_000,
                 _ => 1_000_000,
-            };
-            let now = self.clock.now();
+            }
+            .min(self.skip_limit_ns - now);
             match self.next_event_ns() {
                 Some(next) if next <= now => {
                     self.tick_chipset();
