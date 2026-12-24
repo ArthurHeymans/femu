@@ -315,6 +315,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-riscv"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+]
+
+[[package]]
 name = "femu-sdhci"
 version = "0.1.0"
 dependencies = [
