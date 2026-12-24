@@ -1,0 +1,27 @@
+[package]
+name = "femu-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "femu as a WebAssembly module"
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+femu.workspace = true
+femu-amd.workspace = true
+femu-arm.workspace = true
+femu-aspeed.workspace = true
+femu-bus.workspace = true
+femu-core.workspace = true
+femu-net.workspace = true
+femu-pc.workspace = true
+femu-spi.workspace = true
+femu-usb.workspace = true
+wasm-bindgen = "=0.2.130"
+
+[lints]
+workspace = true

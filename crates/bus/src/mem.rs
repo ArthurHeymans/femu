@@ -110,6 +110,15 @@ impl Ram {
         }
     }
 
+    /// Zeroes the memory. Writes only to pages that hold something, so that
+    /// memory nobody used stays free.
+    pub fn clear(&mut self) {
+        let pages = self.0.iter_mut().flat_map(|bank| bank.chunks_mut(4096));
+        for page in pages.filter(|page| page.iter().any(|&byte| byte != 0)) {
+            page.fill(0);
+        }
+    }
+
     /// Makes the memory at least `len` bytes long, keeping its contents.
     pub fn grow(&mut self, len: usize) {
         if len > self.len() {

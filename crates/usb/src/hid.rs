@@ -277,6 +277,25 @@ pub fn ps2_set1_to_hid_usage(scancode: u8) -> Option<u8> {
     Some(usage)
 }
 
+/// The usage of a set 1 scancode that follows an `E0` prefix.
+pub fn ps2_extended_to_hid_usage(scancode: u8) -> Option<u8> {
+    Some(match scancode {
+        0x1c => 0x58, // keypad Enter
+        0x35 => 0x54, // keypad /
+        0x47 => 0x4a, // Home
+        0x48 => 0x52, // Up
+        0x49 => 0x4b, // Page up
+        0x4b => 0x50, // Left
+        0x4d => 0x4f, // Right
+        0x4f => 0x4d, // End
+        0x50 => 0x51, // Down
+        0x51 => 0x4e, // Page down
+        0x52 => 0x49, // Insert
+        0x53 => 0x4c, // Delete
+        _ => return None,
+    })
+}
+
 /// Configuration options for [`HidKeyboard`].
 #[derive(Debug, Clone, Copy)]
 pub struct KeyboardProfile {
