@@ -95,6 +95,7 @@ impl Tlb {
 
     /// Translates `va` to a physical address, consulting the TLB first and walking
     /// ARMv6 page tables on miss.
+    #[inline]
     pub fn translate(
         &mut self,
         cp15: &Cp15,
@@ -134,6 +135,27 @@ impl Tlb {
             }
         }
 
+        self.fill(cp15, env, mva, kind, privileged)
+    }
+
+    /// Walks the page tables for an address the TLB did not answer.
+    #[cold]
+    fn fill(
+        &mut self,
+        cp15: &Cp15,
+        env: &mut impl Env,
+        mva: u32,
+        kind: AccessKind,
+        privileged: bool,
+    ) -> Result<u32, MmuFault> {
+        let vpn = mva >> 12;
+        let mask = TLB_SIZE - 1;
+        let idx = (vpn as usize) & mask;
+        #[cfg(verus_only)]
+        proof! {
+            assert(idx <= mask) by (bit_vector)
+                requires idx == (vpn as usize) & mask;
+        }
         let is_write = kind == AccessKind::Write;
         let (pfn, perms, domain, is_page, cacheable) = walk(cp15, env, mva, is_write)?;
         let dom_ctrl = (cp15.dacr >> (domain * 2)) & 0x3;

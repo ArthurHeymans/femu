@@ -1154,8 +1154,9 @@ impl From<Stop> for StopReason {
 }
 
 impl<C: Chipset> Runnable for Machine<C> {
-    fn burst(&mut self, limit: u64, recent: &mut Recent) {
+    fn burst(&mut self, limit: u64, recent: &mut Recent) -> Result<(), StopReason> {
         self.run_burst(limit, recent);
+        Ok(())
     }
 
     fn step(&mut self) -> Result<(), StopReason> {

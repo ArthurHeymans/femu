@@ -68,9 +68,12 @@ pub trait Runnable {
 
     /// May run some ordinary instructions at once, as [`step`](Self::step)
     /// would one by one, and adds the program counter of each to `recent`.
-    /// It stops at `limit` total instructions and before anything the caller
-    /// could observe: a device access, a trace event or an error.
-    fn burst(&mut self, _limit: u64, _recent: &mut Recent) {}
+    /// It stops at `limit` total instructions, and no later than right after
+    /// one that did something the caller could observe: a device access or a
+    /// trace event.
+    fn burst(&mut self, _limit: u64, _recent: &mut Recent) -> Result<(), StopReason> {
+        Ok(())
+    }
 
     /// Current program counter of the primary processor (for tracing and history).
     fn pc(&self) -> Pc;

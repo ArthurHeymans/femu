@@ -1,5 +1,7 @@
 //! ASPEED AST2500 64-source Vector Interrupt Controller (`0x1e6c_0000`).
 
+use std::cell::Cell;
+
 use femu_bus::block::{Part, Read, Write};
 use femu_bus::{Device, Line, Width};
 
@@ -20,6 +22,8 @@ pub const IRQ_UART4: u32 = 34;
 pub struct Vic {
     /// Connected external interrupt lines (0..64).
     lines: Vec<Line>,
+    /// The lines a device got to drive.
+    wired: Cell<u64>,
     /// Latched edge-triggered interrupts.
     pub(crate) edge_latched: u64,
     /// Software-triggered interrupts.
@@ -50,6 +54,7 @@ impl Vic {
     pub fn new() -> Self {
         Self {
             lines: (0..64).map(|_| Line::new()).collect(),
+            wired: Cell::new(0),
             edge_latched: 0,
             soft: 0,
             enable: 0,
@@ -65,14 +70,18 @@ impl Vic {
             (irq as usize) < self.lines.len(),
             "AST2500 VIC IRQ {irq} out of range (expected 0..64)"
         );
+        self.wired.set(self.wired.get() | 1 << irq);
         self.lines[irq as usize].clone()
     }
 
-    /// Samples all 64 lines and returns raw active interrupt bitmap.
+    /// Samples the wired lines and returns raw active interrupt bitmap.
     pub(crate) fn raw_status(&mut self) -> u64 {
         let mut level = 0u64;
-        for (i, line) in self.lines.iter().enumerate() {
-            let bit = 1u64 << i;
+        let mut wired = self.wired.get();
+        while wired != 0 {
+            let line = &self.lines[wired.trailing_zeros() as usize];
+            let bit = wired & wired.wrapping_neg();
+            wired ^= bit;
             if line.take_edge() {
                 self.edge_latched |= bit;
             }
