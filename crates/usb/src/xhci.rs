@@ -1804,7 +1804,11 @@ impl Device for XhciController {
             0x08 => {
                 let lo = u32::from(self.config.max_scratchpad & 0x1f);
                 let hi = u32::from((self.config.max_scratchpad >> 5) & 0x1f);
-                0x0000_000f | (lo << 27) | (hi << 21)
+                // HCSPARAMS2 (xHCI §5.3.4): IST (bits 3:0) = 1 (guess; non-isoc),
+                // ERST_MAX (bits 7:4) = 0 (2^0 = 1 segment, matching process_dma).
+                const HCSPARAMS2_IST: u32 = 1;
+                const HCSPARAMS2_ERST_MAX: u32 = 0;
+                HCSPARAMS2_IST | (HCSPARAMS2_ERST_MAX << 4) | (lo << 27) | (hi << 21)
             }
             0x0c => 0,
             0x10 => {
