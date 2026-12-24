@@ -85,6 +85,14 @@ pub trait I2cSlave {
     fn irq_pin(&self) -> Option<u16> {
         None
     }
+
+    /// The registers a driver sets up, for a snapshot.
+    fn registers(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// Takes back what [`Self::registers`] returned.
+    fn restore(&mut self, _registers: &mut dyn Iterator<Item = u8>) {}
 }
 
 /// Wrapper allowing an `Rc<RefCell<T>>` slave to be attached to [`I2cBus`] while
@@ -127,16 +135,34 @@ impl<T: I2cSlave> I2cSlave for SharedSlave<T> {
     fn irq_pin(&self) -> Option<u16> {
         self.0.borrow().irq_pin()
     }
+
+    fn registers(&self) -> Vec<u8> {
+        self.0.borrow().registers()
+    }
+
+    fn restore(&mut self, registers: &mut dyn Iterator<Item = u8>) {
+        self.0.borrow_mut().restore(registers);
+    }
 }
 
 /// Shared handle to a virtual I2C bus.
 pub type SharedI2cBus = Rc<RefCell<I2cBus>>;
+
+/// A PCA954x bus switch. Its one register connects each channel whose bit is
+/// set to the bus the switch is on.
+struct Switch {
+    /// The register, which takes effect at the next STOP.
+    control: u8,
+    connected: u8,
+    channels: Vec<I2cBus>,
+}
 
 /// Virtual I2C bus hosting 7-bit addressed slaves.
 #[derive(Default)]
 pub struct I2cBus {
     isolated: bool,
     slaves: BTreeMap<u8, Box<dyn I2cSlave>>,
+    switches: BTreeMap<u8, Switch>,
     irq_lines: BTreeMap<u8, Line>,
     /// Optional forced arbitration loss on the next `start()` call.
     pub inject_arb_lost_count: u32,
@@ -161,6 +187,81 @@ impl I2cBus {
         self.slaves.insert(addr, slave);
     }
 
+    /// Attach a PCA954x switch at its 7-bit address, with nothing connected.
+    pub fn attach_switch(&mut self, address: u8, channels: Vec<I2cBus>) {
+        assert!(
+            (0x70..0x78).contains(&address) && channels.len() <= 8,
+            "no PCA954x has address {address:#x} and {} channels",
+            channels.len()
+        );
+        let switch = Switch {
+            control: 0,
+            connected: 0,
+            channels,
+        };
+        self.switches.insert(address, switch);
+    }
+
+    /// The bus with the part that `address` reaches: this one, or one behind
+    /// the switches.
+    fn reached(&mut self, address: u8) -> Option<&mut Self> {
+        if self.slaves.contains_key(&address) || self.switches.contains_key(&address) {
+            return Some(self);
+        }
+        self.switches.values_mut().find_map(|switch| {
+            let connected = switch.connected;
+            let mut channels = switch.channels.iter_mut().enumerate();
+            channels.find_map(|(i, bus)| {
+                (connected & 1 << i != 0)
+                    .then(|| bus.reached(address))
+                    .flatten()
+            })
+        })
+    }
+
+    fn channels(&self) -> impl Iterator<Item = &Self> {
+        self.switches.values().flat_map(|switch| &switch.channels)
+    }
+
+    /// The registers of the parts and switches here and behind the switches,
+    /// for a snapshot.
+    pub fn registers(&self) -> Vec<u8> {
+        let parts = self.slaves.values().flat_map(|slave| slave.registers());
+        let mut registers: Vec<_> = parts.collect();
+        for switch in self.switches.values() {
+            registers.push(switch.control);
+            registers.extend(switch.channels.iter().flat_map(Self::registers));
+        }
+        registers
+    }
+
+    /// Puts back what [`Self::registers`] returned for a bus with the same
+    /// parts, between transactions.
+    pub fn restore(&mut self, registers: &mut dyn Iterator<Item = u8>) {
+        for slave in self.slaves.values_mut() {
+            slave.restore(registers);
+        }
+        for switch in self.switches.values_mut() {
+            switch.control = registers.next().unwrap_or(0);
+            switch.connected = switch.control;
+            for bus in &mut switch.channels {
+                bus.restore(registers);
+            }
+        }
+    }
+
+    /// Every switch that sees a STOP connects the channels it was told to.
+    fn stop_switches(&mut self) {
+        for switch in self.switches.values_mut() {
+            for (i, bus) in switch.channels.iter_mut().enumerate() {
+                if switch.connected & 1 << i != 0 {
+                    bus.stop_switches();
+                }
+            }
+            switch.connected = switch.control;
+        }
+    }
+
     /// Attach a shared slave (`Rc<RefCell<T>>`) so the caller keeps a handle for live injection.
     pub fn attach_shared<T: I2cSlave + 'static>(&mut self, slave: Rc<RefCell<T>>) {
         self.attach(Box::new(SharedSlave(slave)));
@@ -181,6 +282,7 @@ impl I2cBus {
                 line.set(slave.irq_asserted());
             }
         }
+        self.channels().for_each(Self::sync_irq_lines);
     }
 
     /// An unselected pad mux isolates the wires, not the controller registers.
@@ -196,19 +298,23 @@ impl I2cBus {
             self.inject_arb_lost_count -= 1;
             return Err(I2cAbort::ArbitrationLost);
         }
-        let Some(slave) = self.slaves.get_mut(&addr) else {
-            return Err(I2cAbort::AddressNack);
-        };
-        slave.start(is_read, now_ns)
+        let bus = self.reached(addr).ok_or(I2cAbort::AddressNack)?;
+        match bus.slaves.get_mut(&addr) {
+            Some(slave) => slave.start(is_read, now_ns),
+            None => Ok(0),
+        }
     }
 
     pub fn write_byte(&mut self, addr: u8, byte: u8, now_ns: u64) -> Result<u64, I2cAbort> {
         if self.isolated {
             return Err(I2cAbort::AddressNack);
         }
-        let Some(slave) = self.slaves.get_mut(&addr) else {
-            return Err(I2cAbort::AddressNack);
-        };
+        let bus = self.reached(addr).ok_or(I2cAbort::AddressNack)?;
+        if let Some(switch) = bus.switches.get_mut(&addr) {
+            switch.control = byte;
+            return Ok(0);
+        }
+        let slave = bus.slaves.get_mut(&addr).ok_or(I2cAbort::AddressNack)?;
         slave.write_byte(byte, now_ns)
     }
 
@@ -216,22 +322,29 @@ impl I2cBus {
         if self.isolated {
             return Err(I2cAbort::AddressNack);
         }
-        let Some(slave) = self.slaves.get_mut(&addr) else {
-            return Err(I2cAbort::AddressNack);
-        };
+        let bus = self.reached(addr).ok_or(I2cAbort::AddressNack)?;
+        if let Some(switch) = bus.switches.get(&addr) {
+            return Ok((switch.control, 0));
+        }
+        let slave = bus.slaves.get_mut(&addr).ok_or(I2cAbort::AddressNack)?;
         slave.read_byte(now_ns)
     }
 
+    /// A STOP on the bus, with `addr` the part addressed last. It reaches every
+    /// switch, also if nothing answered at `addr`.
     pub fn stop(&mut self, addr: u8, now_ns: u64) {
         if self.isolated {
             return;
         }
-        if let Some(slave) = self.slaves.get_mut(&addr) {
+        if let Some(bus) = self.reached(addr)
+            && let Some(slave) = bus.slaves.get_mut(&addr)
+        {
             slave.stop(now_ns);
-            if let Some(line) = self.irq_lines.get(&addr) {
+            if let Some(line) = bus.irq_lines.get(&addr) {
                 line.set(slave.irq_asserted());
             }
         }
+        self.stop_switches();
     }
 
     pub fn tick(&mut self, now_ns: u64) {
@@ -241,10 +354,17 @@ impl I2cBus {
                 line.set(slave.irq_asserted());
             }
         }
+        for switch in self.switches.values_mut() {
+            for bus in &mut switch.channels {
+                bus.tick(now_ns);
+            }
+        }
     }
 
     pub fn next_event_ns(&self) -> Option<u64> {
-        self.slaves.values().filter_map(|s| s.next_event_ns()).min()
+        let here = self.slaves.values().filter_map(|s| s.next_event_ns());
+        here.chain(self.channels().filter_map(Self::next_event_ns))
+            .min()
     }
 
     /// Collect `(gpio_pin, asserted)` states for all slaves with an interrupt pin.
@@ -252,6 +372,7 @@ impl I2cBus {
         self.slaves
             .values()
             .filter_map(|s| s.irq_pin().map(|pin| (pin, s.irq_asserted())))
+            .chain(self.channels().flat_map(Self::irq_states))
             .collect()
     }
 }

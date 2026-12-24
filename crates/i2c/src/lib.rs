@@ -7,6 +7,7 @@ pub mod bus;
 pub mod designware;
 pub mod elan;
 pub mod hid_i2c;
+pub mod server;
 pub mod violation;
 
 pub use bus::{I2cAbort, I2cBus, I2cSlave, I2cSpeed, SharedI2cBus, SharedSlave};
