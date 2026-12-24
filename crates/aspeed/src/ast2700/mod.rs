@@ -8,6 +8,8 @@
 
 pub mod caliptra;
 pub mod dram;
+pub mod gic;
+pub mod intc;
 pub mod ipc;
 pub mod machine;
 pub mod rom;
@@ -26,6 +28,8 @@ use femu_spi::{NorFlash, NorFlashConfig};
 
 use self::caliptra::Caliptra;
 use self::dram::{DdrPhy, Dramc, PhyGate};
+use self::gic::Gic;
+use self::intc::Intc;
 use self::ipc::Ipc;
 use self::scu::{Coprocessor, Revision, Scu0, Scu1, Straps};
 use self::security::{Otp, Trng};
@@ -44,6 +48,8 @@ const SRAM1_BASE: u64 = rom::SRAM_BASE as u64;
 const SRAM1_SIZE: usize = 0x4_0000;
 /// The flash window of the firmware SPI controller.
 const FMC_WINDOW: Range<u64> = 0x1_0000_0000..0x1_1000_0000;
+/// The GIC interrupt that the first output of INTC0 raises.
+const GIC_FROM_INTC: usize = 192;
 const PHY_BASE: u64 = 0x1300_0000;
 
 /// What the board decides about the chip.
@@ -140,10 +146,13 @@ pub struct Ast2700 {
     fmc_ctrl: FmcCtrl,
     fmc_window: FmcFlashWindow,
     pub caliptra: Caliptra,
+    pub gic: Gic,
+    intc0: Intc,
+    intc1: Intc,
     mcu_timer: McuTimer,
     pub mcu_timer_irq: Line,
     watchdogs: Watchdogs,
-    /// The console of the BootMCU.
+    /// The console of the BootMCU, TF-A, U-Boot and Linux.
     pub uart12: Uart,
     otp: Otp,
     trng: Trng,
@@ -157,7 +166,7 @@ pub struct Ast2700 {
 }
 
 impl Ast2700 {
-    pub fn new(config: Config, flash: Vec<u8>, clock: Clock, mcu_console: Box<dyn Write>) -> Self {
+    pub fn new(config: Config, flash: Vec<u8>, clock: Clock, console: Box<dyn Write>) -> Self {
         let mut part = NorFlashConfig::w25q128jv();
         part.jedec_id = config.flash_id;
         let fmc = Fmc::ast2700(
@@ -166,7 +175,20 @@ impl Ast2700 {
             Line::new(),
         );
         let mcu_timer_irq = Line::new();
+        let (mut intc0, mut intc1) = (Intc::cpu_die(), Intc::io_die());
+        let mut gic = Gic::default();
+        for (input, line) in intc1.outputs().into_iter().enumerate() {
+            intc0.connect(0, input as u32, line);
+        }
+        for (output, line) in intc0.outputs().into_iter().enumerate() {
+            gic.connect(GIC_FROM_INTC + output, line);
+        }
+        let uart12_irq = Line::new();
+        intc1.connect(4, 18, uart12_irq.clone());
         Self {
+            gic,
+            intc0,
+            intc1,
             config,
             scu0: Scu0::new(config.revision),
             scu1: Scu1::new(config.revision, config.straps),
@@ -185,7 +207,9 @@ impl Ast2700 {
             trng: Trng::default(),
             ipc1: Ipc::new("ipc1", (0..8).map(|_| Line::new())),
             emmc: SdhciController::new(SdhciConfig::pci_v3(), clock, None),
-            uart12: Uart::new(mcu_console).with_register_shift(2),
+            uart12: Uart::new(console)
+                .with_register_shift(2)
+                .with_interrupt(uart12_irq),
             passive: vec![
                 Passive::new(0x1200_0000, 0x1000, "ahbc0"),
                 Passive::new(0x12c0_1000, 0x1000, "darb"),
@@ -240,6 +264,20 @@ impl Ast2700 {
         }
     }
 
+    #[inline]
+    pub fn dram(&mut self) -> &mut [u8] {
+        self.dram.as_mut_slice()
+    }
+
+    pub fn is_flash(addr: u64) -> bool {
+        FMC_WINDOW.contains(&addr)
+    }
+
+    /// Whether `addr` belongs to the GIC, which only the A35 cores reach.
+    pub fn is_gic(addr: u64) -> bool {
+        (Gic::DISTRIBUTOR..Gic::REDISTRIBUTORS + 0x8_0000).contains(&addr)
+    }
+
     /// The memory at `addr` and the offset of `addr` in it.
     #[inline]
     pub fn memory(&mut self, addr: u64) -> Option<(&mut [u8], usize)> {
@@ -268,6 +306,7 @@ impl Ast2700 {
         }
         let (device, base, name): (&mut dyn Device, u64, &'static str) = match addr {
             0x1209_0100..0x1209_0200 => (&mut self.emmc, 0x1209_0100, "emmc"),
+            0x1210_0000..0x1210_4000 => (&mut self.intc0, 0x1210_0000, "intc0"),
             0x12c0_0000..0x12c0_1000 => (&mut self.dramc, 0x12c0_0000, "dramc"),
             0x12c0_2000..0x12c0_3000 => (&mut self.scu0, 0x12c0_2000, "scu0"),
             0x12c1_7000..0x12c1_7600 => (&mut self.sli, 0x12c1_7000, "sli"),
@@ -279,6 +318,7 @@ impl Ast2700 {
             0x1400_0000..0x1400_0200 => (&mut self.fmc_ctrl, 0x1400_0000, "fmc"),
             0x14c0_2000..0x14c0_3000 => (&mut self.scu1, 0x14c0_2000, "scu1"),
             0x14c0_7000..0x14c0_8000 => (&mut self.otp, 0x14c0_7000, "otp"),
+            0x14c1_8000..0x14c1_9000 => (&mut self.intc1, 0x14c1_8000, "intc1"),
             0x14c3_3b00..0x14c3_3c00 => (&mut self.uart12, 0x14c3_3b00, "uart12"),
             0x14c3_6000..0x14c3_6040 => (&mut self.mcu_timer, 0x14c3_6000, "mcutimer"),
             0x14c3_7000..0x14c3_7400 => (&mut self.watchdogs, 0x14c3_7000, "wdt"),
@@ -298,6 +338,9 @@ impl Ast2700 {
         self.mcu_timer.tick();
         self.watchdogs.tick();
         self.service_flash_dma();
+        self.intc1.sample();
+        self.intc0.sample();
+        self.gic.sample();
     }
 
     fn service_flash_dma(&mut self) {

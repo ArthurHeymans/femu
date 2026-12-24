@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+femu-aarch64.workspace = true
 femu-arm.workspace = true
 femu-bus.workspace = true
 femu-core.workspace = true

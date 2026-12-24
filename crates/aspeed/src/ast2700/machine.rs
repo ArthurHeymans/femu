@@ -5,12 +5,17 @@ use std::io;
 use femu_bus::{Clock, HitKind, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
-use super::{Ast2700, Master};
+use super::{Ast2700, DRAM_BASE, Master};
+use femu_aarch64::{CodeCache, Context, Exit, Features, Interrupts, SysReg, Timer};
 
 /// Machine time of one turn. Every awake processor runs for this long.
 const TURN_NS: u64 = 2_000;
 /// Machine time per instruction of the 200 MHz Ibex, which has no data cache.
 const BOOTMCU_NS: u64 = 10;
+/// Machine time per instruction of a 1.6 GHz Cortex-A35, which runs little
+/// more than one instruction in two cycles from DRAM.
+const CA35_NS: u64 = 1;
+const CA35_CORES: usize = 4;
 /// How far time moves when every processor only waits for it.
 const WAIT_NS: u64 = 1_000;
 /// Device reads in a row, all of the same few registers, that make a loop
@@ -60,16 +65,41 @@ struct Port<'a> {
     trace: &'a mut Trace,
     trace_error: &'a mut Option<io::Error>,
     polls: &'a mut PollWatch,
+    /// A core invalidated translations for the whole cluster.
+    shootdown: &'a mut bool,
     master: Master,
     pc: u64,
+    counter_hz: u64,
+}
+
+/// The private interrupts of the timers of a core.
+fn timer_interrupt(timer: Timer) -> u32 {
+    match timer {
+        Timer::Hypervisor => 26,
+        Timer::Virtual => 27,
+        Timer::Secure => 29,
+        Timer::Physical => 30,
+    }
 }
 
 impl Port<'_> {
+    fn core(&self) -> usize {
+        match self.master {
+            Master::Ca35(core) => core,
+            _ => 0,
+        }
+    }
+
     fn read(&mut self, addr: u64, width: Width) -> u64 {
         if let Some((ram, at)) = self.soc.memory(addr) {
             return load(ram, at, width);
         }
         self.polls.read(addr);
+        if width == Width::B8 && !Ast2700::is_flash(addr) {
+            // The register buses are 32 bits wide.
+            let low = self.access(addr, Width::B4, None);
+            return low | self.access(addr + 4, Width::B4, None) << 32;
+        }
         self.access(addr, width, None)
     }
 
@@ -78,13 +108,17 @@ impl Port<'_> {
             return store(ram, at, width, value);
         }
         self.polls.write();
-        self.access(addr, width, Some(value));
+        if width == Width::B8 && !Ast2700::is_flash(addr) {
+            self.access(addr, Width::B4, Some(value & 0xffff_ffff));
+            self.access(addr + 4, Width::B4, Some(value >> 32));
+        } else {
+            self.access(addr, width, Some(value));
+        }
         // DMA and other work that the write started is done at once.
         self.soc.tick();
     }
 
     fn access(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
-        let _ = self.clock;
         self.trace.at = Pc::Flat(self.pc);
         let is_write = write.is_some();
         let Some(hit) = self.soc.device(addr) else {
@@ -119,7 +153,6 @@ impl Port<'_> {
             .then(|| hit.device.name(hit.offset))
             .flatten();
         let (label, offset) = (hit.label, hit.offset);
-        let register = name.unwrap_or_else(|| format!("{label}+{offset:#x}"));
         if let Some(audit) = &mut self.trace.audit {
             audit.record(AccessEvent {
                 target: &label,
@@ -130,7 +163,10 @@ impl Port<'_> {
                 coverage,
             });
         }
-        self.print(addr, width, is_write, value, coverage, &register);
+        if self.trace.text_enabled() {
+            let register = name.unwrap_or_else(|| format!("{label}+{offset:#x}"));
+            self.print(addr, width, is_write, value, coverage, &register);
+        }
         value
     }
 
@@ -238,8 +274,113 @@ impl femu_riscv::Env for Port<'_> {
     }
 }
 
+impl femu_aarch64::Env for Port<'_> {
+    #[inline]
+    fn ram(&mut self) -> (u64, &mut [u8]) {
+        (DRAM_BASE, self.soc.dram())
+    }
+
+    fn read(&mut self, addr: u64, width: Width, context: Context) -> u64 {
+        if Ast2700::is_gic(addr) {
+            return self.soc.gic.read(addr, width, context.secure);
+        }
+        Port::read(self, addr, width)
+    }
+
+    fn write(&mut self, addr: u64, width: Width, value: u64, context: Context) {
+        if Ast2700::is_gic(addr) {
+            return self.soc.gic.write(addr, width, value, context.secure);
+        }
+        Port::write(self, addr, width, value);
+    }
+
+    fn fetch(&mut self, addr: u64) -> Option<u32> {
+        let (ram, at) = self.soc.memory(addr)?;
+        Some(load(ram, at, Width::B4) as u32)
+    }
+
+    fn interrupts(&mut self, context: Context) -> Interrupts {
+        let core = self.core();
+        self.soc.gic.interrupts(core, context)
+    }
+
+    fn counter(&self) -> u64 {
+        ticks(self.clock.now(), self.counter_hz)
+    }
+
+    fn counter_polled(&mut self) {
+        self.polls.read(u64::MAX);
+    }
+
+    fn paused(&self) -> bool {
+        self.polls.waiting()
+    }
+
+    fn timer_output(&mut self, timer: Timer, level: bool) {
+        let core = self.core();
+        self.soc
+            .gic
+            .set_private(core, timer_interrupt(timer), level);
+    }
+
+    fn read_gic(&mut self, reg: SysReg, context: Context) -> Option<u64> {
+        let core = self.core();
+        self.soc.gic.read_register(core, reg, context)
+    }
+
+    fn write_gic(&mut self, reg: SysReg, value: u64, context: Context) -> Option<()> {
+        let core = self.core();
+        self.soc.gic.write_register(core, reg, value, context)
+    }
+
+    fn unmodelled(&mut self, reg: SysReg, write: bool, value: u64) {
+        self.trace.at = Pc::Flat(self.pc);
+        if let Some(audit) = &mut self.trace.audit {
+            let key = u32::from(reg.0);
+            audit.sysreg("ca35", key, write, value, Coverage::Unmodelled);
+        }
+        let op = if write { "msr" } else { "mrs" };
+        let line = format_args!(
+            "{} {op} {reg} = {value:#x} (unmodelled)",
+            self.master.name()
+        );
+        if let Err(error) = self.trace.event(line) {
+            *self.trace_error = Some(error);
+        }
+    }
+
+    #[inline]
+    fn begin(&mut self, pc: u64) {
+        self.pc = pc;
+    }
+
+    fn broadcast_tlbi(&mut self) {
+        *self.shootdown = true;
+    }
+}
+
+fn ticks(now_ns: u64, hz: u64) -> u64 {
+    (u128::from(now_ns) * u128::from(hz) / 1_000_000_000) as u64
+}
+
+/// The machine time at which the counter reaches `count`.
+fn time_of(count: u64, hz: u64) -> u64 {
+    let ns = (u128::from(count) * 1_000_000_000).div_ceil(u128::from(hz.max(1)));
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// One Cortex-A35.
+struct Ca35 {
+    cpu: femu_aarch64::Cpu,
+    polls: PollWatch,
+    asleep: bool,
+}
+
 pub struct Machine {
     pub soc: Ast2700,
+    /// Empty until the BootMCU releases the cluster.
+    ca35: Vec<Ca35>,
+    code: CodeCache,
     pub bootmcu: femu_riscv::Cpu,
     bootmcu_polls: PollWatch,
     pub clock: Clock,
@@ -254,6 +395,8 @@ impl Machine {
         let entry = soc.boot_rom()?;
         Ok(Self {
             soc,
+            ca35: Vec::new(),
+            code: CodeCache::default(),
             bootmcu: femu_riscv::Cpu::new(entry),
             bootmcu_polls: PollWatch::default(),
             clock,
@@ -271,8 +414,10 @@ impl Machine {
             trace: &mut self.trace,
             trace_error: &mut self.trace_error,
             polls: &mut self.bootmcu_polls,
+            shootdown: &mut false,
             master: Master::BootMcu,
             pc: 0,
+            counter_hz: 0,
         };
         for _ in 0..TURN_NS / BOOTMCU_NS {
             self.bootmcu.step(&mut port).map_err(|trap| match trap {
@@ -289,6 +434,62 @@ impl Machine {
         Ok(Turn::Worked)
     }
 
+    fn run_ca35(&mut self, n: usize) -> Result<Turn, StopReason> {
+        let core = &mut self.ca35[n];
+        core.polls.streak = 0;
+        let counter_hz = self.soc.scu0.counter_hz();
+        let mut shootdown = false;
+        let mut port = Port {
+            soc: &mut self.soc,
+            clock: &self.clock,
+            trace: &mut self.trace,
+            trace_error: &mut self.trace_error,
+            polls: &mut core.polls,
+            shootdown: &mut shootdown,
+            master: Master::Ca35(n),
+            pc: 0,
+            counter_hz,
+        };
+        let budget = TURN_NS / CA35_NS;
+        let mut left = budget;
+        let exit =
+            core.cpu
+                .run(&mut port, &mut self.code, &mut left)
+                .map_err(|trap| match trap {
+                    femu_aarch64::Trap::Unimplemented(what) => {
+                        StopReason::Unimplemented(format!("ca35.{n}: {what}"))
+                    }
+                    femu_aarch64::Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(addr),
+                })?;
+        core.asleep = exit == Exit::Sleeping;
+        self.instructions += budget - left;
+        if shootdown {
+            for (_, other) in self.ca35.iter_mut().enumerate().filter(|(i, _)| *i != n) {
+                other.cpu.flush_tlb();
+            }
+        }
+        Ok(match exit {
+            Exit::Budget => Turn::Worked,
+            Exit::Paused | Exit::Sleeping | Exit::Yielded => Turn::Waited,
+        })
+    }
+
+    /// Starts the cores that firmware released since the last turn.
+    fn release_cores(&mut self) {
+        if self.ca35.is_empty() && self.soc.scu0.ca35_released() {
+            self.ca35 = (0..CA35_CORES)
+                .map(|n| Ca35 {
+                    cpu: femu_aarch64::Cpu::new(Features {
+                        core: n as u8,
+                        reset_vector: self.soc.scu0.reset_vector(n),
+                    }),
+                    polls: PollWatch::default(),
+                    asleep: false,
+                })
+                .collect();
+        }
+    }
+
     /// Gives every processor a turn, then lets the time of it pass.
     fn turn(&mut self) -> Result<(), StopReason> {
         self.soc.tick();
@@ -297,15 +498,20 @@ impl Machine {
                 .firmware_event(format_args!("{event}"))
                 .map_err(StopReason::Trace)?;
         }
-        let turns = [self.run_bootmcu()?];
+        self.release_cores();
+        let mut worked = self.run_bootmcu()? == Turn::Worked;
+        for n in 0..self.ca35.len() {
+            worked |= self.run_ca35(n)? == Turn::Worked;
+        }
         if let Some(error) = self.trace_error.take() {
             return Err(StopReason::Trace(error));
         }
-        let elapsed = if turns.contains(&Turn::Worked) {
+        let all_asleep = self.bootmcu.halted && self.ca35.iter().all(|core| core.asleep);
+        let elapsed = if worked {
             TURN_NS
-        } else if self.bootmcu.halted {
+        } else if all_asleep {
             let now = self.clock.now();
-            let next = self.soc.next_event_ns().ok_or(StopReason::Halted)?;
+            let next = self.next_event_ns().ok_or(StopReason::Halted)?;
             next.saturating_sub(now).max(1)
         } else {
             WAIT_NS
@@ -313,6 +519,13 @@ impl Machine {
         self.instructions += 1;
         self.clock.advance(elapsed);
         Ok(())
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        let hz = self.soc.scu0.counter_hz();
+        let timers = self.ca35.iter().filter_map(|core| core.cpu.next_timer());
+        let timers = timers.map(|count| time_of(count, hz));
+        timers.chain(self.soc.next_event_ns()).min()
     }
 }
 
@@ -326,18 +539,27 @@ impl Runnable for Machine {
             if self.instructions >= limit {
                 break;
             }
-            recent.push(self.pc());
             self.turn()?;
+            recent.push(self.pc());
         }
         Ok(())
     }
 
     fn pc(&self) -> Pc {
-        Pc::Flat(self.bootmcu.pc.into())
+        let main = self.ca35.first().map(|core| core.cpu.pc);
+        Pc::Flat(main.unwrap_or(self.bootmcu.pc.into()))
     }
 
     fn disassemble(&mut self) -> String {
-        format!("bootmcu at {:08x}", self.bootmcu.pc)
+        format!(
+            "{} at {}",
+            if self.ca35.is_empty() {
+                "bootmcu"
+            } else {
+                "ca35.0"
+            },
+            self.pc()
+        )
     }
 
     fn instructions(&self) -> u64 {
@@ -365,5 +587,8 @@ impl Runnable for Machine {
 
     fn dump_state(&self) {
         eprintln!("bootmcu:\n{}", self.bootmcu);
+        for (n, core) in self.ca35.iter().enumerate() {
+            eprintln!("ca35.{n}:\n{}", core.cpu);
+        }
     }
 }

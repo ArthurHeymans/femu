@@ -191,6 +191,7 @@ dependencies = [
 name = "femu-aspeed"
 version = "0.1.0"
 dependencies = [
+ "femu-aarch64",
  "femu-arm",
  "femu-bus",
  "femu-core",
