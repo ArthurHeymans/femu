@@ -264,11 +264,15 @@ mod ec0 {
 
         pub fn host_inb(&mut self, offset: u8, irqs: &mut IrqEdges) -> Option<u8> {
             match offset {
-                0x00 => {
-                    let byte = self.ec_to_host.take()?;
-                    irqs.raise_ec0_obf_cleared();
-                    Some(byte)
-                }
+                0x00 => match self.ec_to_host.take() {
+                    Some(byte) => {
+                        irqs.raise_ec0_obf_cleared();
+                        Some(byte)
+                    }
+                    // guess: returns the latched output byte on empty-OBF reads without raising an IRQ
+                    // (no DS00001592B section cited; avoids rejecting firmware polling reads).
+                    None => Some(self.last_output),
+                },
                 0x04 => Some(self.status()),
                 _ => None,
             }
@@ -395,6 +399,8 @@ mod kbc {
         bar: LpcIoBar,
         /// Pending EC -> Host byte and hardware KIRQ/MIRQ source (`Empty` iff OBF = 0).
         ec_to_host: OutputBuffer,
+        /// Last byte written to `KBC_DATA` or `AUX_DATA` (returned on empty-`OBF` reads).
+        last_output: u8,
         /// Pending Host -> EC byte (`Some` iff IBF = 1).
         host_to_ec: Option<u8>,
         /// Preserved across EC input reads until the next host data or command write.
@@ -414,6 +420,7 @@ mod kbc {
                 // DS00001592B Table 5-6: LDN 1h default 0x0060_0104, mask[6:0] writable.
                 bar: LpcIoBar::new(0x0060, 0x01, 0x04, 0x7f),
                 ec_to_host: OutputBuffer::Empty,
+                last_output: 0,
                 host_to_ec: None,
                 last_write_kind: HostWriteKind::Data,
                 sw_status: 0,
@@ -546,6 +553,7 @@ mod kbc {
             if self.ec_to_host.is_full() {
                 return false;
             }
+            self.last_output = byte;
             self.last_output_source = source;
             self.ec_to_host = match source {
                 OutputSource::Keyboard => OutputBuffer::Keyboard(byte),
@@ -556,11 +564,15 @@ mod kbc {
 
         pub fn host_inb(&mut self, offset: u8, irqs: &mut IrqEdges) -> Option<u8> {
             match offset {
-                0x00 => {
-                    let byte = self.ec_to_host.take()?;
-                    irqs.raise_kbc_obf_cleared();
-                    Some(byte)
-                }
+                0x00 => match self.ec_to_host.take() {
+                    Some(byte) => {
+                        irqs.raise_kbc_obf_cleared();
+                        Some(byte)
+                    }
+                    // guess: returns the latched output byte on empty-OBF reads without raising an IRQ
+                    // (no DS00001592B section cited; avoids rejecting firmware polling reads).
+                    None => Some(self.last_output),
+                },
                 0x04 => Some(self.status()),
                 _ => None,
             }
@@ -941,8 +953,8 @@ impl Host {
     }
 
     /// Host x86/LPC I/O port read (`inb`).
-    /// Returns `None` if no open BAR claims `port`, if BARs conflict, or if reading
-    /// an empty data register (`OBF = 0`).
+    /// Returns `None` only if no open BAR claims `port` or if BARs conflict.
+    /// Reading a data register while `OBF = 0` returns the last latched output byte without side effects.
     pub fn inb(&mut self, port: u16) -> Option<u8> {
         match (self.ec0.match_port(port), self.kbc.match_port(port)) {
             (Some(offset), None) => self.ec0.host_inb(offset, &mut self.irqs),
@@ -1038,8 +1050,9 @@ mod tests {
         assert_eq!(h.inb(0x66), Some(0x00));
         assert_eq!(h.take_irqs(), [0, 0, GIRQ20_OBF]);
         assert_eq!(h.take_irqs(), [0, 0, 0]);
-        // Empty host data read rejected.
-        assert_eq!(h.inb(0x62), None);
+        // Empty host data read returns the last latched byte with no IRQ edge.
+        assert_eq!(h.inb(0x62), Some(0x55));
+        assert_eq!(h.take_irqs(), [0, 0, 0]);
 
         // Guest sets SCI_EVT via RMW; hardware never auto-clears SCI_EVT.
         assert!(h.write(0xff0904, 1, 0x20));
@@ -1123,9 +1136,9 @@ mod tests {
         assert_eq!(h.kbc_host_irqs(), (true, false));
         assert_eq!(h.read(0xff0514, 1), Some(1));
 
-        // Host reads 0x60 -> clears OBF and KIRQ, fires GIRQ19:0.
+        // Host reads 0x60 -> clears OBF and KIRQ, fires GIRQ19:0; empty re-read returns stale byte with no edge.
         assert_eq!(h.inb(0x60), Some(0xaa));
-        assert_eq!(h.inb(0x60), None);
+        assert_eq!(h.inb(0x60), Some(0xaa));
         assert_eq!(h.kbc_host_irqs(), (false, false));
         assert_eq!(h.take_irqs(), [0, GIRQ19_OBF, 0]);
 
