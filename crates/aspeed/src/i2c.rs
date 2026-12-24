@@ -1,7 +1,10 @@
-//! ASPEED AST2500 14-bus I2C controller (`0x1e78_a000`, VIC IRQ 12) with optional
-//! 16-bit-addressed 24Cxx EEPROM slaves (e.g. MJ11 board SKU EEPROM on `i2c-7 @ 0x51`).
+//! ASPEED AST2500 14-bus I2C controller (`0x1e78_a000`, VIC IRQ 12).
 
 use femu_bus::{Device, Line, Width};
+use femu_i2c::I2cBus;
+use femu_i2c::server::Eeprom16;
+
+use crate::snapshot::{r32, w32};
 
 const INTR_TX_ACK: u32 = 1 << 0;
 const INTR_TX_NAK: u32 = 1 << 1;
@@ -24,48 +27,6 @@ struct DmaOp {
     stop: bool,
 }
 
-/// 16-bit-addressed 24Cxx I2C EEPROM slave.
-struct Eeprom24c {
-    addr_7bit: u8,
-    data: Vec<u8>,
-    ptr: usize,
-    addr_bytes: u8,
-}
-
-impl Eeprom24c {
-    fn new(addr_7bit: u8, data: Vec<u8>) -> Self {
-        Self {
-            addr_7bit,
-            data,
-            ptr: 0,
-            addr_bytes: 0,
-        }
-    }
-
-    fn read_byte(&mut self) -> u8 {
-        if self.data.is_empty() {
-            return 0xff;
-        }
-        let b = self.data[self.ptr % self.data.len()];
-        self.ptr = (self.ptr + 1) % self.data.len();
-        b
-    }
-
-    fn write_byte(&mut self, b: u8) {
-        if self.addr_bytes == 0 {
-            self.ptr = (b as usize) << 8;
-            self.addr_bytes = 1;
-        } else if self.addr_bytes == 1 {
-            self.ptr |= b as usize;
-            self.addr_bytes = 2;
-        } else if !self.data.is_empty() {
-            let idx = self.ptr % self.data.len();
-            self.data[idx] = b;
-            self.ptr = (self.ptr + 1) % self.data.len();
-        }
-    }
-}
-
 #[derive(Default)]
 struct BusState {
     fun_ctrl: u32,
@@ -78,8 +39,36 @@ struct BusState {
     dma_addr: u32,
     dma_len: u32,
     pending_dma: Option<DmaOp>,
-    eeprom: Option<Eeprom24c>,
-    active_eeprom: bool,
+    /// What the board has on the bus.
+    parts: I2cBus,
+    /// The part that acknowledged the last START.
+    active: Option<u8>,
+}
+
+impl BusState {
+    fn start(&mut self, address: u8, is_read: bool) -> bool {
+        let found = self.parts.start(address, is_read, 0).is_ok();
+        self.active = found.then_some(address);
+        found
+    }
+
+    /// Whether a part took the byte.
+    fn send(&mut self, byte: u8) -> bool {
+        self.active
+            .is_some_and(|address| self.parts.write_byte(address, byte, 0).is_ok())
+    }
+
+    /// A byte from the active part. Nobody drives the bus without one.
+    fn receive(&mut self) -> u8 {
+        self.active
+            .and_then(|address| self.parts.read_byte(address, 0).ok())
+            .map_or(0xff, |(byte, _)| byte)
+    }
+
+    fn stop(&mut self) {
+        // Switches act on a STOP after a transaction that nobody answered too.
+        self.parts.stop(self.active.take().unwrap_or(0), 0);
+    }
 }
 
 const BUS_COUNT: usize = 14;
@@ -147,7 +136,13 @@ impl AspeedI2c {
 
     /// Attaches a 16-bit-addressed 24Cxx EEPROM at 7-bit `addr` on `bus`.
     pub fn attach_eeprom(&mut self, bus: I2cBusId, addr: Addr7, data: Vec<u8>) {
-        self.buses[bus.get()].eeprom = Some(Eeprom24c::new(addr.get(), data));
+        self.bus(bus)
+            .attach(Box::new(Eeprom16::new(addr.get(), data)));
+    }
+
+    /// The wires of `bus`, to attach the board's parts to.
+    pub fn bus(&mut self, bus: I2cBusId) -> &mut I2cBus {
+        &mut self.buses[bus.get()].parts
     }
 
     /// Services any queued AST2500 I2C DMA transfers against SDRAM.
@@ -171,7 +166,7 @@ impl AspeedI2c {
                     b.intr_sts |= INTR_TX_NAK;
                 }
                 if op.stop {
-                    b.active_eeprom = false;
+                    b.stop();
                     b.intr_sts |= INTR_NORMAL_STOP;
                 }
                 continue;
@@ -179,29 +174,19 @@ impl AspeedI2c {
             let mut sts = 0u32;
             if op.is_rx {
                 for slot in &mut sdram[base..base + len] {
-                    *slot = if b.active_eeprom
-                        && let Some(ee) = &mut b.eeprom
-                    {
-                        ee.read_byte()
-                    } else {
-                        0xff
-                    };
+                    *slot = b.receive();
                 }
                 b.dma_len = 0;
                 sts |= INTR_RX_DONE;
-            } else if b.active_eeprom
-                && let Some(ee) = &mut b.eeprom
+            } else if sdram[base..base + len].iter().all(|&byte| b.send(byte)) && b.active.is_some()
             {
-                for &byte in &sdram[base..base + len] {
-                    ee.write_byte(byte);
-                }
                 b.dma_len = 0;
                 sts |= INTR_TX_ACK;
             } else {
                 sts |= INTR_TX_NAK;
             }
             if op.stop {
-                b.active_eeprom = false;
+                b.stop();
                 sts |= INTR_NORMAL_STOP;
             }
             b.intr_sts |= sts;
@@ -229,6 +214,28 @@ impl AspeedI2c {
         }
     }
 
+    /// Drivers remember how they set up the parts and switches.
+    pub(crate) fn save_parts(&self, out: &mut Vec<u8>) {
+        for bus in &self.buses {
+            let registers = bus.parts.registers();
+            w32(out, registers.len() as u32);
+            out.extend(registers);
+        }
+    }
+
+    /// The board must have its parts attached already.
+    pub(crate) fn load_parts(&mut self, data: &mut &[u8]) -> Result<(), String> {
+        for bus in &mut self.buses {
+            let len = r32(data)? as usize;
+            let (registers, rest) = data
+                .split_at_checked(len)
+                .ok_or("snapshot ends in the I2C parts")?;
+            bus.parts.restore(&mut registers.iter().copied());
+            *data = rest;
+        }
+        Ok(())
+    }
+
     pub(crate) fn load_state(&mut self, data: &mut &[u8]) -> Result<(), String> {
         let r32 = crate::snapshot::r32;
         for b in &mut self.buses {
@@ -242,7 +249,7 @@ impl AspeedI2c {
             b.dma_addr = r32(data)?;
             b.dma_len = r32(data)?;
             b.pending_dma = None;
-            b.active_eeprom = false;
+            b.active = None;
         }
         self.update_irq();
         Ok(())
@@ -321,23 +328,16 @@ impl Device for AspeedI2c {
                     let tx = (b.byte_buf & 0xff) as u8;
                     let addr = tx >> 1;
                     let is_read = (tx & 1) != 0;
-                    if let Some(ee) = &mut b.eeprom
-                        && ee.addr_7bit == addr
-                    {
-                        b.active_eeprom = true;
-                        if !is_read {
-                            ee.addr_bytes = 0;
-                        }
+                    if b.start(addr, is_read) {
                         if (v & (CMD_TX_DMA | CMD_RX_DMA)) == 0 {
                             sts |= INTR_TX_ACK;
                             if is_read && (v & CMD_M_RX != 0) {
-                                let rx = ee.read_byte();
+                                let rx = b.receive();
                                 b.byte_buf = (b.byte_buf & !0xff00) | (u32::from(rx) << 8);
                                 sts |= INTR_RX_DONE;
                             }
                         }
                     } else {
-                        b.active_eeprom = false;
                         sts |= INTR_TX_NAK;
                     }
                 }
@@ -354,28 +354,19 @@ impl Device for AspeedI2c {
                     });
                     defer_stop = true;
                 } else if (v & CMD_M_START == 0) && (v & CMD_M_TX != 0) {
-                    if b.active_eeprom
-                        && let Some(ee) = &mut b.eeprom
-                    {
-                        ee.write_byte((b.byte_buf & 0xff) as u8);
-                        sts |= INTR_TX_ACK;
+                    let byte = (b.byte_buf & 0xff) as u8;
+                    sts |= if b.send(byte) {
+                        INTR_TX_ACK
                     } else {
-                        sts |= INTR_TX_NAK;
-                    }
+                        INTR_TX_NAK
+                    };
                 } else if (v & CMD_M_START == 0) && (v & CMD_M_RX != 0) {
-                    if b.active_eeprom
-                        && let Some(ee) = &mut b.eeprom
-                    {
-                        let rx = ee.read_byte();
-                        b.byte_buf = (b.byte_buf & !0xff00) | (u32::from(rx) << 8);
-                        sts |= INTR_RX_DONE;
-                    } else {
-                        b.byte_buf |= 0xff00;
-                        sts |= INTR_RX_DONE;
-                    }
+                    let rx = b.receive();
+                    b.byte_buf = (b.byte_buf & !0xff00) | (u32::from(rx) << 8);
+                    sts |= INTR_RX_DONE;
                 }
                 if !defer_stop && (v & CMD_M_STOP != 0) {
-                    b.active_eeprom = false;
+                    b.stop();
                     sts |= INTR_NORMAL_STOP;
                 }
                 b.intr_sts |= sts;
@@ -408,13 +399,12 @@ impl Device for AspeedI2c {
 
     fn reset(&mut self) {
         for b in &mut self.buses {
-            let mut eeprom = b.eeprom.take();
-            if let Some(ee) = &mut eeprom {
-                ee.ptr = 0;
-                ee.addr_bytes = 0;
-            }
-            *b = BusState::default();
-            b.eeprom = eeprom;
+            b.stop();
+            let parts = std::mem::take(&mut b.parts);
+            *b = BusState {
+                parts,
+                ..BusState::default()
+            };
         }
         self.update_irq();
     }

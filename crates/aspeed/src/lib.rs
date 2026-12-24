@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adc;
+pub mod fan;
 pub mod fmc;
 pub mod ftgmac100;
 pub mod gpio;
@@ -16,6 +18,8 @@ pub mod vic;
 
 use std::io::Write;
 
+use adc::Adc;
+use fan::FanController;
 use femu_arm::{MemAccess, Soc};
 use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg};
 use femu_core::KcsBmcSide;
@@ -70,22 +74,6 @@ struct SdhciStub {
     high: Latch<0x1d0>,
 }
 
-/// Minimal AST2500 ADC stub (`0x1e6e_9000`): reports Engine Initial Complete (`ADC00` bit 8)
-/// so `adc_hw.ko` finishes initialization instead of polling forever.
-#[derive(Device, Default)]
-struct AdcStub {
-    #[reg(0x00, reset = 0x100, mask = 0xffff_ffef, read = Self::read_ctrl)]
-    ctrl: Reg<u32>,
-    #[block(0x04, len = 0xfc)]
-    rest: Latch<0xfc>,
-}
-
-impl AdcStub {
-    fn read_ctrl(&mut self) -> u32 {
-        self.ctrl.get() | (1 << 8)
-    }
-}
-
 pub struct Ast2500 {
     pub fmc: Fmc,
     fmc_ctrl: FmcCtrl,
@@ -116,7 +104,8 @@ pub struct Ast2500 {
     pub mac1: Ftgmac100,
     /// MAC2 has an RTL8211E at PHY address 0.
     pub mac2: Ftgmac100,
-    adc_stub: AdcStub,
+    pub adc: Adc,
+    pub fans: FanController,
     misc_scratch: ScratchBlock,
 }
 
@@ -155,6 +144,7 @@ impl Ast2500 {
         let mac2 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC2)).with_phy(Rtl8211e::new(0));
         let wdt = Wdt::new(clock.clone());
         let i2c = AspeedI2c::new(vic.line(12));
+        let fans = FanController::new(clock.clone());
         // The board's MT25QL512ABB, 64 MiB, JEDEC ID 0x20 0xba 0x20.
         let fmc = Fmc::ast2500_fmc(bmc_flash, [0x20, 0xba, 0x20], clock);
         let fmc_ctrl = fmc.ctrl_device();
@@ -211,7 +201,8 @@ impl Ast2500 {
             sdhci_scratch: SdhciStub::default(),
             mac1,
             mac2,
-            adc_stub: AdcStub::default(),
+            adc: Adc::default(),
+            fans,
             misc_scratch: ScratchBlock::default(),
         }
     }
@@ -352,6 +343,11 @@ impl Soc for Ast2500 {
                 u64::from(addr - 0x1e78_5000),
                 "wdt",
             )),
+            0x1e78_6000..=0x1e78_607f => Some(Hit::new(
+                &mut self.fans,
+                u64::from(addr - 0x1e78_6000),
+                "fans",
+            )),
             0x1e78_7000..=0x1e78_701f => Some(Hit::new(
                 &mut self.uart2,
                 u64::from(addr - 0x1e78_7000),
@@ -383,7 +379,7 @@ impl Soc for Ast2500 {
                 "gfx",
             )),
             0x1e6e_9000..=0x1e6e_9fff => Some(Hit::new(
-                &mut self.adc_stub,
+                &mut self.adc,
                 u64::from(addr - 0x1e6e_9000),
                 "adc",
             )),
@@ -433,6 +429,7 @@ impl Soc for Ast2500 {
         self.irq_raw = None;
         self.timers.tick();
         self.wdt.tick();
+        self.fans.tick();
         self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.fmc.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.spi1.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
@@ -517,7 +514,8 @@ impl Soc for Ast2500 {
         self.sdhci_scratch.reset();
         self.mac1.reset();
         self.mac2.reset();
-        self.adc_stub.reset();
+        self.adc.reset();
+        self.fans.reset();
         self.misc_scratch.reset();
     }
 

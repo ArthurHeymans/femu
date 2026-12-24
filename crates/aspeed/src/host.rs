@@ -1201,6 +1201,38 @@ impl AstVga {
         Self::new(0x51)
     }
 
+    /// The picture of a 32-bpp graphics mode, as width, height and RGBA.
+    pub fn screen(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let crtc = |index: usize| u32::from(self.mmio.crtc[index]);
+        // Standard VGA CRTC fields with the ASPEED extension bits.
+        let width = ((crtc(0x01) | (crtc(0xac) & 0x04) << 6) + 1) * 8;
+        let height = (crtc(0x12)
+            | (crtc(0x07) & 0x02) << 7
+            | (crtc(0x07) & 0x40) << 3
+            | (crtc(0xae) & 0x02) << 9)
+            + 1;
+        let pitch = (crtc(0x13) | (crtc(0xb0) & 0x3f) << 8) * 8;
+        let start = (crtc(0x0d) | crtc(0x0c) << 8 | (crtc(0xaf) & 0x7f) << 16) * 4;
+        if width < 640 || height < 400 || pitch < width * 4 {
+            return None;
+        }
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        for (y, row) in rgba.chunks_exact_mut(width as usize * 4).enumerate() {
+            let line = u64::from(start) + y as u64 * u64::from(pitch);
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let at = line + x as u64 * 4;
+                *pixel = match self.fb.pages.get(&(at >> 12)) {
+                    Some(page) => {
+                        let at = (at & 0xfff) as usize;
+                        [page[at + 2], page[at + 1], page[at], 0xff]
+                    }
+                    None => [0, 0, 0, 0xff],
+                };
+            }
+        }
+        Some((width, height, rgba))
+    }
+
     /// Creates an AST1150 PCIe-to-PCI bridge (`1a03:1150`) suitable as an upstream bridge for [`AstVga`].
     pub fn ast1150_bridge() -> PcieFunction {
         let mut br = PcieFunction::new(Identity {
