@@ -19,6 +19,7 @@ pub const PPI_PHYS_TIMER: u32 = 30;
 
 /// AST2600 GIC SPI numbers (offset by +32 for GIC INTID).
 pub const SPI_BASE: u32 = 32;
+pub const IRQ_HACE: u32 = SPI_BASE + 4;
 pub const IRQ_MAC1: u32 = SPI_BASE + 2;
 pub const IRQ_MAC2: u32 = SPI_BASE + 3;
 pub const IRQ_MAC3: u32 = SPI_BASE + 32;

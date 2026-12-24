@@ -600,15 +600,6 @@ impl Server {
                     BoardKind::Turin2d24tm3 => soc.mac2.attach_wire(Box::new(wire)),
                     _ => soc.mac1.attach_wire(Box::new(wire)),
                 }
-                let (bus, address) = match kind {
-                    BoardKind::S8040 => S8040_EEPROM,
-                    BoardKind::Turin2d24tm3 => TURIN2D24TM3_EEPROM,
-                    _ => S4056_EEPROM,
-                };
-                if !bmc_eeprom.is_empty() {
-                    soc.i2c
-                        .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
-                }
                 let kcs3 = KcsChannel::new(soc.kcs_irq_line(3));
                 let kcs2 = KcsChannel::new(soc.kcs_irq_line(2));
                 soc.lpc.attach_kcs3(kcs3.bmc_side());
@@ -622,6 +613,17 @@ impl Server {
                     }
                     _ => Box::new(S4056Board::attach(&mut soc, clock.clone())),
                 };
+                // Attach any caller-supplied EEPROM after board setup so it
+                // overrides built-in FRU images (e.g. S4056).
+                let (bus, address) = match kind {
+                    BoardKind::S8040 => S8040_EEPROM,
+                    BoardKind::Turin2d24tm3 => TURIN2D24TM3_EEPROM,
+                    _ => S4056_EEPROM,
+                };
+                if !bmc_eeprom.is_empty() {
+                    soc.i2c
+                        .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
+                }
 
                 let mut bmc = femu_arm::Machine::new_cortex_a7(
                     soc,

@@ -13,13 +13,26 @@ use femu_i2c::server::{PmBus, Reading, RegisterSlave, Registers, SbTsi, reading}
 
 use crate::board::{BoardSurroundings, FanGauge, Gauges, HostPower, PowerPins, ThermalModel};
 
-const FANS: [(&str, usize, u32); 6] = [
+const S8040_FANS: [(&str, usize, u32); 6] = [
     ("FAN0", 0, 9_000),
     ("FAN1", 1, 7_000),
     ("FAN2", 2, 7_000),
     ("FAN3", 3, 7_000),
     ("FAN4", 4, 7_000),
     ("FAN5", 5, 7_000),
+];
+
+/// ASRock Rack TURIN2D24TM3-2L+: 8 PWM fan headers (PWM 0..7), each driving
+/// dual tachometer inputs `2*n` and `2*n + 1`.
+const TURIN2D24TM3_FANS: [(&str, usize, u32); 8] = [
+    ("FAN0", 0, 9_000),
+    ("FAN1", 1, 9_000),
+    ("FAN2", 2, 9_000),
+    ("FAN3", 3, 9_000),
+    ("FAN4", 4, 9_000),
+    ("FAN5", 5, 9_000),
+    ("FAN6", 6, 9_000),
+    ("FAN7", 7, 9_000),
 ];
 
 /// Tyan S8040 power GPIOs.
@@ -60,6 +73,8 @@ pub struct Ast2600Sensors {
     pub load: u32,
     pub inlet: u32,
     pub rail_12v: u32,
+    fans: &'static [(&'static str, usize, u32)],
+    vbat_on_adc0_ch4: bool,
     thermal: ThermalModel,
     cpu: Reading,
     board: Reading,
@@ -70,7 +85,7 @@ pub struct Ast2600Sensors {
 impl Ast2600Sensors {
     /// Fits the Tyan S8040's sensors, GPIOs, and fans around its AST2600 BMC.
     pub fn attach_s8040(soc: &mut Ast2600, clock: Clock) -> Self {
-        let sensors = Self::new(S8040_POWER_PINS, 45.0, 225.0, clock);
+        let sensors = Self::new(S8040_POWER_PINS, &S8040_FANS, false, 45.0, 225.0, clock);
         let bus = |n: usize| I2cBusId::try_from(n).expect("AST2600 has 16 I2C buses");
         // i2c5: CPU SB-TSI @ 0x4c
         soc.i2c
@@ -98,7 +113,14 @@ impl Ast2600Sensors {
 
     /// Fits the ASRock Rack TURIN2D24TM3-2L+ sensors, GPIOs, and fans around its AST2600 BMC.
     pub fn attach_turin2d24tm3(soc: &mut Ast2600, clock: Clock) -> Self {
-        let sensors = Self::new(TURIN2D24TM3_POWER_PINS, 90.0, 500.0, clock);
+        let sensors = Self::new(
+            TURIN2D24TM3_POWER_PINS,
+            &TURIN2D24TM3_FANS,
+            true,
+            90.0,
+            500.0,
+            clock,
+        );
         let bus = |n: usize| I2cBusId::try_from(n).expect("AST2600 has 16 I2C buses");
         // i2c1: PCA9548 @ 0x70
         soc.i2c
@@ -128,16 +150,29 @@ impl Ast2600Sensors {
         for pin in TURIN2D24TM3_IDLE_HIGH {
             soc.gpio0.set_input(pin, true);
         }
+        for n in 0..TURIN2D24TM3_FANS.len() {
+            soc.fans.set_tach_fan(2 * n, n);
+            soc.fans.set_tach_fan(2 * n + 1, n);
+        }
         sensors.attach_common(soc);
         sensors
     }
 
-    fn new(pins: PowerPins, idle_watts: f64, tdp_watts: f64, clock: Clock) -> Self {
+    fn new(
+        pins: PowerPins,
+        fans: &'static [(&'static str, usize, u32)],
+        vbat_on_adc0_ch4: bool,
+        idle_watts: f64,
+        tdp_watts: f64,
+        clock: Clock,
+    ) -> Self {
         Self {
             power: HostPower::new(pins),
             load: 0,
             inlet: 25,
             rail_12v: 12_000,
+            fans,
+            vbat_on_adc0_ch4,
             thermal: ThermalModel::new(idle_watts, tdp_watts, 38.0),
             cpu: reading(38_000),
             board: reading(28_000),
@@ -147,7 +182,7 @@ impl Ast2600Sensors {
     }
 
     fn attach_common(&self, soc: &mut Ast2600) {
-        for &(_, output, max_rpm) in &FANS {
+        for &(_, output, max_rpm) in self.fans {
             soc.fans.attach(output, Fan::new(max_rpm));
         }
         self.drive_rails(soc);
@@ -164,7 +199,11 @@ impl Ast2600Sensors {
         soc.adc0.set_input(0, rail_12v_pin);
         soc.adc0.set_input(1, 1370); // 5V standby
         soc.adc0.set_input(2, 1343); // 3.3V standby
-        soc.adc1.set_input(7, 1013); // VBAT 3.05V
+        if self.vbat_on_adc0_ch4 {
+            soc.adc0.set_input(4, 1013); // TURIN2D24TM3 VBAT 3.05V on ADC0 ch4
+        } else {
+            soc.adc1.set_input(7, 1013); // S8040 VBAT 3.05V on ADC1 ch7
+        }
     }
 }
 
@@ -179,7 +218,7 @@ impl BoardSurroundings<Ast2600> for Ast2600Sensors {
         }
         self.updated_ns = now;
         self.drive_rails(soc);
-        let airflow = soc.fans.fan(FANS[0].1).map_or(0.0, |fan| {
+        let airflow = soc.fans.fan(self.fans[0].1).map_or(0.0, |fan| {
             f64::from(fan.rpm()) / f64::from(fan.max_rpm.max(1))
         });
         self.thermal
@@ -213,7 +252,7 @@ impl BoardSurroundings<Ast2600> for Ast2600Sensors {
     }
 
     fn block_fan(&mut self, soc: &mut Ast2600, fan: usize, blocked: bool) {
-        if let Some(&(_, output, _)) = FANS.get(fan)
+        if let Some(&(_, output, _)) = self.fans.get(fan)
             && let Some(f) = soc.fans.fan(output)
         {
             f.stuck = blocked;
@@ -221,7 +260,8 @@ impl BoardSurroundings<Ast2600> for Ast2600Sensors {
     }
 
     fn gauges(&mut self, soc: &mut Ast2600) -> Gauges {
-        let fans = FANS
+        let fans = self
+            .fans
             .iter()
             .map(|&(name, output, _)| FanGauge {
                 name,

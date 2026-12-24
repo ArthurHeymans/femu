@@ -231,6 +231,8 @@ const AST2600_TACH_HZ: u64 = 200_000_000;
 pub struct Ast2600FanController {
     pub(crate) regs: [u32; AST2600_FANS * 4],
     fans: [Option<Fan>; AST2600_FANS],
+    /// Which PWM/fan index each tachometer input reads (default: 1:1).
+    tach_fan: [usize; AST2600_FANS],
     clock: Clock,
     updated_ns: u64,
 }
@@ -240,8 +242,16 @@ impl Ast2600FanController {
         Self {
             regs: [0; AST2600_FANS * 4],
             fans: [None; AST2600_FANS],
+            tach_fan: std::array::from_fn(|i| i),
             updated_ns: clock.now(),
             clock,
+        }
+    }
+
+    /// Routes tachometer input `tach` to read the fan attached to PWM `pwm`.
+    pub fn set_tach_fan(&mut self, tach: usize, pwm: usize) {
+        if tach < AST2600_FANS && pwm < AST2600_FANS {
+            self.tach_fan[tach] = pwm;
         }
     }
 
@@ -304,7 +314,8 @@ impl Ast2600FanController {
         if tach_ctrl & AST2600_TACH_EN == 0 {
             return 0;
         }
-        let rpm = self.fans[channel].map_or(0, |f| u64::from(f.rpm()));
+        let fan_idx = self.tach_fan[channel];
+        let rpm = self.fans[fan_idx].map_or(0, |f| u64::from(f.rpm()));
         if rpm == 0 {
             return 0;
         }

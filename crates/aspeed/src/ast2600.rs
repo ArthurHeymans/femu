@@ -19,9 +19,9 @@ use crate::fan::Ast2600FanController;
 use crate::fmc::{Fmc, FmcCtrl, FmcFlashWindow};
 use crate::ftgmac100::{DmaMem, Ftgmac100, SharedPhy};
 use crate::gic::{
-    Gic400, Gicc, Gicd, IRQ_GPIO0, IRQ_GPIO1, IRQ_I2C_BASE, IRQ_KCS1, IRQ_KCS2, IRQ_KCS3, IRQ_KCS4,
-    IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_MAC3, IRQ_MAC4, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1,
-    IRQ_UART2, IRQ_UART3, IRQ_UART4, IRQ_UART5, PPI_PHYS_TIMER, PPI_VIRT_TIMER,
+    Gic400, Gicc, Gicd, IRQ_GPIO0, IRQ_GPIO1, IRQ_HACE, IRQ_I2C_BASE, IRQ_KCS1, IRQ_KCS2, IRQ_KCS3,
+    IRQ_KCS4, IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_MAC3, IRQ_MAC4, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3,
+    IRQ_UART1, IRQ_UART2, IRQ_UART3, IRQ_UART4, IRQ_UART5, PPI_PHYS_TIMER, PPI_VIRT_TIMER,
 };
 use crate::gpio::Gpio;
 use crate::i2c::AspeedI2c;
@@ -115,6 +115,9 @@ impl Device for Ast2600Scu {
             0x044 => self.regs[0x040 / 4] &= !v,
             0x050 => self.regs[0x050 / 4] |= v,
             0x054 => self.regs[0x050 / 4] &= !v,
+            // Reset log registers: W1C
+            0x064 => self.regs[0x064 / 4] &= !v,
+            0x074 => self.regs[0x074 / 4] &= !v,
             // Clock stop set (W1S) and clear (W1C) registers
             0x080 => self.regs[0x080 / 4] |= v,
             0x084 => self.regs[0x080 / 4] &= !v,
@@ -131,11 +134,13 @@ impl Device for Ast2600Scu {
         self.set(0x004, AST2600_A3_REV); // Silicon revision ID
         self.set(0x014, AST2600_A3_REV); // Silicon revision ID alias
         self.set(0x040, 0xf7c3_fed8); // Reset control set 1 default (peripherals in reset)
+        self.set(0x050, 0x0dff_fffc); // Reset control set 2 default
         self.set(0x064, 0x0000_0001); // System reset log: power-on reset
         self.set(0x074, 0x0000_0001); // SRST# log
         self.set(0x080, 0xffff_7f8a); // Clock stop set 1 default (clocks gated)
+        self.set(0x090, 0xfff0_fff0); // Clock stop set 2 default
         // HPLL (1200 MHz), APLL (800 MHz), MPLL (400 MHz), DPLL, EPLL
-        self.set(0x200, 0x1000_405f); // HPLL
+        self.set(0x200, 0x1000_408f); // HPLL (1200 MHz)
         self.set(0x210, 0x1000_403f); // APLL
         self.set(0x220, 0x1008_405f); // MPLL
         self.set(0x240, 0x1000_405f); // EPLL
@@ -378,7 +383,8 @@ pub struct Ast2600Wdt {
     pub(crate) regs: [[u32; 16]; 4],
     pub(crate) last_ns: [u64; 4],
     pub reset_requested: bool,
-    pub last_reset_channel: Option<usize>,
+    /// `(channel, reset_mode)` where `reset_mode` is `WDT_CTRL[6:5]` (0=SoC, 1=full chip, 2=ARM).
+    pub last_reset_channel: Option<(usize, u32)>,
 }
 
 impl Ast2600Wdt {
@@ -430,7 +436,7 @@ impl Ast2600Wdt {
                     let mask = self.regs[ch][7];
                     if reset_mode != 0 || (mask & 1) != 0 {
                         self.reset_requested = true;
-                        self.last_reset_channel = Some(ch);
+                        self.last_reset_channel = Some((ch, reset_mode));
                     }
                 }
             } else {
@@ -515,8 +521,8 @@ impl Device for Ast2600Wdt {
 /// AST2600 Hash and Crypto Engine (`0x1e6d_0000`, HACE).
 ///
 /// Models direct and scatter-gather DMA hashing (SHA-1, SHA-224, SHA-256,
-/// SHA-384, SHA-512) used by AST2600 U-Boot FIT verification and Linux crypto.
-#[derive(Default)]
+/// SHA-384, SHA-512) in both one-shot and accumulative mode, raising GIC SPI 4
+/// when `HASH_CMD_INT_ENABLE` (bit 9) is set.
 pub struct Ast2600Hace {
     sts: u32,
     hash_src: u32,
@@ -525,12 +531,27 @@ pub struct Ast2600Hace {
     hash_data_len: u32,
     hash_cmd: u32,
     pending_hash: bool,
+    irq: femu_bus::Line,
 }
 
 impl Ast2600Hace {
     const STS_HASH_INT: u32 = 1 << 9;
     const CMD_ACC_MODE: u32 = 1 << 8;
+    const CMD_IRQ_EN: u32 = 1 << 9;
     const CMD_SG_EN: u32 = 1 << 18;
+
+    pub fn new(irq: femu_bus::Line) -> Self {
+        Self {
+            sts: 0,
+            hash_src: 0,
+            hash_digest: 0,
+            hash_key_buff: 0,
+            hash_data_len: 0,
+            hash_cmd: 0,
+            pending_hash: false,
+            irq,
+        }
+    }
 
     pub fn service_dma(&mut self, sdram_base: u32, sdram: &mut [u8]) {
         if !self.pending_hash {
@@ -541,69 +562,167 @@ impl Ast2600Hace {
         let mut data: Vec<u8> = Vec::new();
         if (self.hash_cmd & Self::CMD_SG_EN) != 0 {
             let mut sg_addr = self.hash_src;
+            let mut saw_last = false;
             for _ in 0..1024 {
                 let Some(off) = sg_addr.checked_sub(sdram_base).map(|o| o as usize) else {
-                    break;
+                    return;
                 };
                 if off + 8 > sdram.len() {
-                    break;
+                    return;
                 }
                 let raw_len = u32::from_le_bytes(sdram[off..off + 4].try_into().unwrap());
                 let addr = u32::from_le_bytes(sdram[off + 4..off + 8].try_into().unwrap());
                 let len = (raw_len & 0x0fff_ffff) as usize;
                 let last = (raw_len & (1 << 31)) != 0;
-                if let Some(data_off) = addr.checked_sub(sdram_base).map(|o| o as usize)
-                    && data_off.checked_add(len).is_some_and(|e| e <= sdram.len())
-                {
-                    data.extend_from_slice(&sdram[data_off..data_off + len]);
+                if len > 0 {
+                    let Some(data_off) = addr.checked_sub(sdram_base).map(|o| o as usize) else {
+                        return;
+                    };
+                    let Some(end) = data_off.checked_add(len) else {
+                        return;
+                    };
+                    if end > sdram.len() {
+                        return;
+                    }
+                    data.extend_from_slice(&sdram[data_off..end]);
                 }
                 if last {
+                    saw_last = true;
                     break;
                 }
                 sg_addr = sg_addr.wrapping_add(8);
             }
+            if !saw_last {
+                return;
+            }
         } else {
             let len = self.hash_data_len as usize;
-            if let Some(off) = self.hash_src.checked_sub(sdram_base).map(|o| o as usize)
-                && off.checked_add(len).is_some_and(|e| e <= sdram.len())
-            {
-                data.extend_from_slice(&sdram[off..off + len]);
+            let Some(off) = self.hash_src.checked_sub(sdram_base).map(|o| o as usize) else {
+                return;
+            };
+            let Some(end) = off.checked_add(len) else {
+                return;
+            };
+            if end > sdram.len() {
+                return;
             }
+            data.extend_from_slice(&sdram[off..end]);
         }
 
         // AST2600 HACE_HASH_CMD (Linux aspeed-hace.h):
-        //   bits[6:4]: 0=MD5, 2=SHA1, 4=SHA224, 5=SHA256, 6=SHA512 series
-        //   bits[11:10] (for SHA512 series): 0=SHA512, 1=SHA384, 2=SHA512/256, 3=SHA512/224
-        // In accumulative mode (bit 8), software supplies the SHA padding block directly,
-        // so we compress 64-byte blocks without adding a second padding block.
+        //   bits[6:4]: 2=SHA1, 4=SHA224, 5=SHA256, 6=SHA512 series
+        //   bits[11:10] (for SHA512 series): 0=SHA512, 1=SHA384
+        // In accumulative mode (bit 8), software writes the current big-endian
+        // IV/state into `hash_digest` and supplies padded blocks; HACE updates
+        // that state in place.
         let algo = (self.hash_cmd >> 4) & 0x7;
         let sha512_sub = (self.hash_cmd >> 10) & 0x3;
         let acc_mode = (self.hash_cmd & Self::CMD_ACC_MODE) != 0;
-        let digest: Vec<u8> = match (algo, sha512_sub, acc_mode) {
-            (5, _, true) => sha256_raw_blocks(&data).to_vec(),
-            (2, _, _) => sha1::Sha1::digest(&data).to_vec(),
-            (4, _, _) => sha2::Sha224::digest(&data).to_vec(),
-            (5, _, false) => sha2::Sha256::digest(&data).to_vec(),
-            (6, 0, _) => sha2::Sha512::digest(&data).to_vec(),
-            (6, 1, _) => sha2::Sha384::digest(&data).to_vec(),
-            _ => Vec::new(),
+
+        let state_len = match (algo, sha512_sub) {
+            (2, _) => 20,
+            (4, _) => {
+                if acc_mode {
+                    32
+                } else {
+                    28
+                }
+            }
+            (5, _) => 32,
+            (6, 0) => 64,
+            (6, 1) => {
+                if acc_mode {
+                    64
+                } else {
+                    48
+                }
+            }
+            _ => return,
+        };
+        let Some(dst_off) = self.hash_digest.checked_sub(sdram_base).map(|o| o as usize) else {
+            return;
+        };
+        let Some(dst_end) = dst_off.checked_add(state_len) else {
+            return;
+        };
+        if dst_end > sdram.len() {
+            return;
+        }
+
+        let digest: Vec<u8> = if acc_mode {
+            let state = &sdram[dst_off..dst_end];
+            match (algo, sha512_sub) {
+                (2, _) => sha1_raw_blocks(state, &data).to_vec(),
+                (4, _) | (5, _) => sha256_raw_blocks(state, &data).to_vec(),
+                (6, 0) | (6, 1) => sha512_raw_blocks(state, &data).to_vec(),
+                _ => return,
+            }
+        } else {
+            match (algo, sha512_sub) {
+                (2, _) => sha1::Sha1::digest(&data).to_vec(),
+                (4, _) => sha2::Sha224::digest(&data).to_vec(),
+                (5, _) => sha2::Sha256::digest(&data).to_vec(),
+                (6, 0) => sha2::Sha512::digest(&data).to_vec(),
+                (6, 1) => sha2::Sha384::digest(&data).to_vec(),
+                _ => return,
+            }
         };
 
-        if !digest.is_empty()
-            && let Some(dst_off) = self.hash_digest.checked_sub(sdram_base).map(|o| o as usize)
-            && dst_off
-                .checked_add(digest.len())
-                .is_some_and(|e| e <= sdram.len())
-        {
-            sdram[dst_off..dst_off + digest.len()].copy_from_slice(&digest);
-        }
+        sdram[dst_off..dst_off + digest.len()].copy_from_slice(&digest);
         self.sts |= Self::STS_HASH_INT;
+        if (self.hash_cmd & Self::CMD_IRQ_EN) != 0 {
+            self.irq.set(true);
+        }
     }
 }
 
-/// Raw SHA-256 block compression without appending a second padding block
-/// (used by AST2600 HACE accumulative mode where firmware supplies the padding).
-fn sha256_raw_blocks(data: &[u8]) -> [u8; 32] {
+/// Raw SHA-1 block compression starting from the 20-byte big-endian state in `init`.
+fn sha1_raw_blocks(init: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut h = [0u32; 5];
+    for (i, word) in h.iter_mut().enumerate() {
+        *word = u32::from_be_bytes(init[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for block in data.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Raw SHA-256/SHA-224 block compression starting from the 32-byte big-endian state in `init`.
+fn sha256_raw_blocks(init: &[u8], data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -616,10 +735,10 @@ fn sha256_raw_blocks(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut h = [0u32; 8];
+    for (i, word) in h.iter_mut().enumerate() {
+        *word = u32::from_be_bytes(init[i * 4..i * 4 + 4].try_into().unwrap());
+    }
     for block in data.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
@@ -665,6 +784,139 @@ fn sha256_raw_blocks(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Raw SHA-512/SHA-384 block compression starting from the 64-byte big-endian state in `init`.
+fn sha512_raw_blocks(init: &[u8], data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a2f98d728ae22,
+        0x7137449123ef65cd,
+        0xb5c0fbcfec4d3b2f,
+        0xe9b5dba58189dbbc,
+        0x3956c25bf348b538,
+        0x59f111f1b605d019,
+        0x923f82a4af194f9b,
+        0xab1c5ed5da6d8118,
+        0xd807aa98a3030242,
+        0x12835b0145706fbe,
+        0x243185be4ee4b28c,
+        0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f,
+        0x80deb1fe3b1696b1,
+        0x9bdc06a725c71235,
+        0xc19bf174cf692694,
+        0xe49b69c19ef14ad2,
+        0xefbe4786384f25e3,
+        0x0fc19dc68b8cd5b5,
+        0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275,
+        0x4a7484aa6ea6e483,
+        0x5cb0a9dcbd41fbd4,
+        0x76f988da831153b5,
+        0x983e5152ee66dfab,
+        0xa831c66d2db43210,
+        0xb00327c898fb213f,
+        0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2,
+        0xd5a79147930aa725,
+        0x06ca6351e003826f,
+        0x142929670a0e6e70,
+        0x27b70a8546d22ffc,
+        0x2e1b21385c26c926,
+        0x4d2c6dfc5ac42aed,
+        0x53380d139d95b3df,
+        0x650a73548baf63de,
+        0x766a0abb3c77b2a8,
+        0x81c2c92e47edaee6,
+        0x92722c851482353b,
+        0xa2bfe8a14cf10364,
+        0xa81a664bbc423001,
+        0xc24b8b70d0f89791,
+        0xc76c51a30654be30,
+        0xd192e819d6ef5218,
+        0xd69906245565a910,
+        0xf40e35855771202a,
+        0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8,
+        0x1e376c085141ab53,
+        0x2748774cdf8eeb99,
+        0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63,
+        0x4ed8aa4ae3418acb,
+        0x5b9cca4f7763e373,
+        0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc,
+        0x78a5636f43172f60,
+        0x84c87814a1f0ab72,
+        0x8cc702081a6439ec,
+        0x90befffa23631e28,
+        0xa4506cebde82bde9,
+        0xbef9a3f7b2c67915,
+        0xc67178f2e372532b,
+        0xca273eceea26619c,
+        0xd186b8c721c0c207,
+        0xeada7dd6cde0eb1e,
+        0xf57d4f7fee6ed178,
+        0x06f067aa72176fba,
+        0x0a637dc5a2c898a6,
+        0x113f9804bef90dae,
+        0x1b710b35131c471b,
+        0x28db77f523047d84,
+        0x32caab7b40c72493,
+        0x3c9ebe0a15c9bebc,
+        0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6,
+        0x597f299cfc657e2a,
+        0x5fcb6fab3ad6faec,
+        0x6c44198c4a475817,
+    ];
+    let mut h = [0u64; 8];
+    for (i, word) in h.iter_mut().enumerate() {
+        *word = u64::from_be_bytes(init[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    for block in data.as_chunks::<128>().0 {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 64];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 impl Device for Ast2600Hace {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         let v = match offset & !3 {
@@ -682,7 +934,12 @@ impl Device for Ast2600Hace {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let v = value as u32;
         match offset & !3 {
-            0x1c => self.sts &= !v, // W1C
+            0x1c => {
+                self.sts &= !v; // W1C
+                if (self.sts & Self::STS_HASH_INT) == 0 {
+                    self.irq.set(false);
+                }
+            }
             0x20 => self.hash_src = v,
             0x24 => self.hash_digest = v,
             0x28 => self.hash_key_buff = v,
@@ -696,7 +953,14 @@ impl Device for Ast2600Hace {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        self.sts = 0;
+        self.hash_src = 0;
+        self.hash_digest = 0;
+        self.hash_key_buff = 0;
+        self.hash_data_len = 0;
+        self.hash_cmd = 0;
+        self.pending_hash = false;
+        self.irq.set(false);
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -837,7 +1101,7 @@ impl Ast2600 {
             adc0: Adc::ast2600(),
             adc1: Adc::ast2600(),
             fans: Ast2600FanController::new(clock),
-            hace: Ast2600Hace::default(),
+            hace: Ast2600Hace::new(gic.line(IRQ_HACE)),
             sdhci_scratch: SdhciStub::default(),
             emmc_scratch: SdhciStub::default(),
             misc_scratch: ScratchBlock::default(),
@@ -1134,9 +1398,15 @@ impl Soc for Ast2600 {
         self.fmc_ctrl.reset();
         self.spi1_ctrl.reset();
         self.scu.reset();
-        if let Some(ch) = wdt_ch {
-            // AST2600 SCU074: WDT1..4 reset event bits live at bits 16 + ch*4 (SOC reset).
-            self.scu.set(0x074, 1u32 << (16 + ch * 4));
+        if let Some((ch, reset_mode)) = wdt_ch {
+            // AST2600 SCU074: WDT1..4 reset event bits start at 16 + ch*4
+            // (bit 0 = SoC reset, bit 1 = full chip reset, bit 2 = ARM CPU reset).
+            let bit = match reset_mode {
+                1 => 1u32 << (16 + ch * 4 + 1),
+                2 => 1u32 << (16 + ch * 4 + 2),
+                _ => 1u32 << (16 + ch * 4),
+            };
+            self.scu.set(0x074, bit);
             self.wdt.reset_preserving_status();
         } else {
             self.sdmc.reset();
@@ -1176,5 +1446,133 @@ impl Soc for Ast2600 {
 
     fn take_trace_events(&mut self) -> Vec<String> {
         self.lpc.take_trace_events()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femu_bus::Line;
+
+    fn sha256_pad(msg: &[u8]) -> Vec<u8> {
+        let mut out = msg.to_vec();
+        out.push(0x80);
+        while out.len() % 64 != 56 {
+            out.push(0);
+        }
+        out.extend_from_slice(&((msg.len() as u64) * 8).to_be_bytes());
+        out
+    }
+
+    fn sha512_pad(msg: &[u8]) -> Vec<u8> {
+        let mut out = msg.to_vec();
+        out.push(0x80);
+        while out.len() % 128 != 112 {
+            out.push(0);
+        }
+        out.extend_from_slice(&((msg.len() as u128) * 8).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn hace_accumulative_multi_chunk_sha256_sha1_sha384_and_irq() {
+        let irq = Line::new();
+        let mut hace = Ast2600Hace::new(irq.clone());
+        let base = 0x8000_0000u32;
+        let mut ram = vec![0u8; 4096];
+
+        // 1. Multi-chunk accumulative SHA-256 (2 chunks of 64 bytes) with IRQ enable.
+        let msg = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefhello";
+        let padded = sha256_pad(msg);
+        assert_eq!(padded.len(), 128);
+        let iv256: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        for (i, w) in iv256.iter().enumerate() {
+            ram[0x200 + i * 4..0x200 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        ram[0x000..0x080].copy_from_slice(&padded);
+
+        // Chunk 1 (first 64 bytes)
+        hace.write(0x20, Width::B4, u64::from(base));
+        hace.write(0x24, Width::B4, u64::from(base + 0x200));
+        hace.write(0x2c, Width::B4, 64);
+        hace.write(0x30, Width::B4, (5 << 4) | (1 << 8) | (1 << 9));
+        hace.service_dma(base, &mut ram);
+        assert!(irq.level(), "HACE SPI 4 must assert when IRQ_EN is set");
+        assert_ne!(hace.read(0x1c, Width::B4) & (1 << 9), 0);
+        hace.write(0x1c, Width::B4, 1 << 9); // W1C
+        assert!(!irq.level(), "W1C of STS_HASH_INT must lower SPI 4");
+
+        // Chunk 2 (second 64 bytes, continues from intermediate state in 0x200)
+        hace.write(0x20, Width::B4, u64::from(base + 64));
+        hace.write(0x2c, Width::B4, 64);
+        hace.write(0x30, Width::B4, (5 << 4) | (1 << 8));
+        hace.service_dma(base, &mut ram);
+        assert_eq!(&ram[0x200..0x220], sha2::Sha256::digest(msg).as_slice());
+
+        // 2. Accumulative SHA-1
+        let padded1 = sha256_pad(b"abc");
+        let iv1: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+        for (i, w) in iv1.iter().enumerate() {
+            ram[0x300 + i * 4..0x300 + i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        ram[0x100..0x140].copy_from_slice(&padded1);
+        hace.write(0x20, Width::B4, u64::from(base + 0x100));
+        hace.write(0x24, Width::B4, u64::from(base + 0x300));
+        hace.write(0x2c, Width::B4, 64);
+        hace.write(0x30, Width::B4, (2 << 4) | (1 << 8));
+        hace.service_dma(base, &mut ram);
+        assert_eq!(&ram[0x300..0x314], sha1::Sha1::digest(b"abc").as_slice());
+
+        // 3. Accumulative SHA-384 (algo=6, sha512_sub=1)
+        let padded384 = sha512_pad(b"abc");
+        let iv384: [u64; 8] = [
+            0xcbbb9d5dc1059ed8,
+            0x629a292a367cd507,
+            0x9159015a3070dd17,
+            0x152fecd8f70e5939,
+            0x67332667ffc00b31,
+            0x8eb44a8768581511,
+            0xdb0c2e0d64f98fa7,
+            0x47b5481dbefa4fa4,
+        ];
+        for (i, w) in iv384.iter().enumerate() {
+            ram[0x400 + i * 8..0x400 + i * 8 + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        ram[0x500..0x580].copy_from_slice(&padded384);
+        hace.write(0x20, Width::B4, u64::from(base + 0x500));
+        hace.write(0x24, Width::B4, u64::from(base + 0x400));
+        hace.write(0x2c, Width::B4, 128);
+        hace.write(0x30, Width::B4, (6 << 4) | (1 << 8) | (1 << 10));
+        hace.service_dma(base, &mut ram);
+        assert_eq!(&ram[0x400..0x430], sha2::Sha384::digest(b"abc").as_slice());
+
+        // 4. Invalid address must NOT report completion.
+        hace.write(0x1c, Width::B4, 1 << 9);
+        hace.write(0x20, Width::B4, 0x1000);
+        hace.write(0x2c, Width::B4, 64);
+        hace.write(0x30, Width::B4, (5 << 4) | (1 << 8));
+        hace.service_dma(base, &mut ram);
+        assert_eq!(hace.read(0x1c, Width::B4) & (1 << 9), 0);
+    }
+
+    #[test]
+    fn scu_reset_defaults_and_w1c_reset_log() {
+        let mut scu = Ast2600Scu::new(0x00c0, 0);
+        assert_eq!(scu.read(0x040, Width::B4), 0xf7c3_fed8);
+        assert_eq!(scu.read(0x050, Width::B4), 0x0dff_fffc);
+        assert_eq!(scu.read(0x080, Width::B4), 0xffff_7f8a);
+        assert_eq!(scu.read(0x090, Width::B4), 0xfff0_fff0);
+        assert_eq!(scu.read(0x200, Width::B4), 0x1000_408f);
+        assert_eq!(scu.read(0x074, Width::B4), 1);
+
+        // Unlock SCU and write 0xf0000 to SCU074 (W1C): must NOT set WDT bits!
+        scu.write(0x000, Width::B4, u64::from(SCU_KEY));
+        scu.write(0x074, Width::B4, 0x000f_0000);
+        assert_eq!(scu.read(0x074, Width::B4), 1);
+        scu.write(0x074, Width::B4, 1);
+        assert_eq!(scu.read(0x074, Width::B4), 0);
     }
 }

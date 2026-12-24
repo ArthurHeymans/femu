@@ -292,6 +292,7 @@ impl<H: ServerHost, S: Soc, B: BoardSurroundings<S>> Runnable for DualMachine<H,
             return result.and_then(|()| self.forward_bmc_events());
         }
         if self.kcs_active() {
+            self.host.limit_fast_forward(0);
             return Ok(());
         }
         // The host may skip its waits while the BMC sleeps.
