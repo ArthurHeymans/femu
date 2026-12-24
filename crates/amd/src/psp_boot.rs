@@ -271,7 +271,8 @@ fn resolve_addr_with_origin(
     flash_len: usize,
 ) -> Result<usize, BootError> {
     let mode = (raw >> 62) & 3;
-    let addr = (raw & 0x3fff_ffff_ffff_ffff) as usize;
+    let addr = usize::try_from(raw & 0x3fff_ffff_ffff_ffff)
+        .map_err(|_| BootError(format!("address {raw:#x} outside flash")))?;
     let resolved = match mode {
         // Mode 0: x86 physical address below 4 GiB (or raw / bank-relative flash offset).
         0 => {
@@ -279,9 +280,10 @@ fn resolve_addr_with_origin(
                 origin + addr
             } else if addr < flash_len {
                 addr
-            } else if let Some(from_top) = 0x1_0000_0000usize.checked_sub(addr) {
-                flash_len
-                    .checked_sub(from_top)
+            } else if let Some(from_top) = 0x1_0000_0000u64.checked_sub(addr as u64) {
+                usize::try_from(from_top)
+                    .ok()
+                    .and_then(|from_top| flash_len.checked_sub(from_top))
                     .ok_or_else(|| BootError(format!("mode 0 address {raw:#x} outside flash")))?
             } else {
                 return Err(BootError(format!("mode 0 address {raw:#x} outside 4 GiB")));
