@@ -76,6 +76,8 @@ pub struct Machine<C: Chipset> {
     /// The state RESET# and INIT leave a processor in, with the model's
     /// signature, vendor, SMM format, XSAVE layout, and ISA features.
     reset_state: Cpu,
+    /// The MSR bank state restored by a platform reset (`RESET#`).
+    reset_msrs: MsrBank,
     /// Initial `CS.base` for cores released at the reset vector (default `0xffff_0000`,
     /// overridden on AMD PSP platforms where the reset image is loaded in RAM).
     reset_cs_base: u64,
@@ -191,6 +193,7 @@ impl<C: Chipset> Machine<C> {
             smi: vec![false; model.cores],
             smi_origin: None,
             reset_state,
+            reset_msrs: msrs.clone(),
             reset_cs_base: 0xffff_0000,
             decode_cache,
             mwait_deadline: 0,
@@ -350,6 +353,7 @@ impl<C: Chipset> Machine<C> {
     fn reset(&mut self, kind: crate::ResetKind) {
         if kind == crate::ResetKind::Platform {
             self.system.chipset.warm_reset();
+            self.system.msrs = self.reset_msrs.clone();
         }
         self.system.pages.forget();
         for (index, cpu) in self.cpus.iter_mut().enumerate() {

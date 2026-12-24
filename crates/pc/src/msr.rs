@@ -118,6 +118,7 @@ impl Entry {
 }
 
 /// All model-specific registers of a multi-core, multi-socket processor.
+#[derive(Clone)]
 pub struct MsrBank {
     packages: Vec<BTreeMap<u32, Entry>>,
     core_sockets: Vec<u8>,
