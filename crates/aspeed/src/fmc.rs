@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, Width};
+use femu_bus::{Clock, Device, Line, Width};
 use femu_spi::{NorFlash, NorFlashConfig, SpiViolation};
 
 /// FMC00 bit 16: writes to CE0 are enabled. The loader clears it, and the
@@ -37,23 +37,40 @@ const DMA_CTRL_ENABLE: u32 = 0b001;
 const DMA_CTRL_DIR_TO_FLASH: u32 = 0b010;
 const DMA_CTRL_CALC_CSUM: u32 = 0b100;
 const DMA_FLASH_ADDR_MASK: u32 = 0x07ff_ffff;
+/// The AST2700 decodes 256 MiB per controller.
+const DMA_FLASH_ADDR_MASK_AST2700: u32 = 0x0fff_ffff;
 const DMA_LEN_MASK: u32 = 0x01ff_ffff;
 
 #[derive(Clone, Copy)]
 struct FmcDmaOp {
     flash_addr: u32,
-    dram_addr: u32,
+    dram_addr: u64,
     len: usize,
     to_flash: bool,
 }
 
-/// Controller variant: generic SPI NOR controller or AST2500 FMC with
-/// `FMC00` bit 16 write gate and `FMCA8` register lock enforcement.
+/// Controller variant: generic SPI NOR controller, AST2500 FMC with
+/// `FMC00` bit 16 write gate and `FMCA8` register lock enforcement, or
+/// AST2700 with 64-bit DMA addresses that software has to request the engine
+/// for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FmcKind {
     Generic,
     Ast2500,
+    Ast2700,
 }
+
+/// AST2700 `SPI7C`: bits 39:32 of the DMA address in memory.
+const DMA_HIGH: usize = 0x7c / 4;
+/// AST2700 `SPI80`: magic numbers in the upper half that request and return
+/// the DMA engine, and the request and grant bits.
+const DMA_REQUEST_MAGIC: u32 = 0xaeed_0000;
+const DMA_DISCARD_MAGIC: u32 = 0xdeea_0000;
+const DMA_REQUEST_GRANTED: u32 = 1 << 31 | 1 << 30;
+/// `SPI08`: enables the interrupt of [`INTR_DMA_DONE`].
+const INTR_DMA_ENABLE: u32 = 1 << 3;
+/// AST2700 `SPI08`: the DMA interrupt itself, cleared by a one.
+const INTR_DMA_IRQ: u32 = 1 << 19;
 
 /// Power cut state for the Nth program or erase, `fraction` of which is done.
 #[derive(Clone, Copy)]
@@ -172,6 +189,9 @@ struct FmcInner {
     addr_filter: u32,
     /// `0xa8`: register lock, write 1 only.
     locks: u32,
+    /// AST2700 registers without a field of their own, by word.
+    extra: [u32; 0x80],
+    irq: Line,
 }
 
 impl FmcInner {
@@ -605,6 +625,8 @@ impl Fmc {
                 cmd_filter: 0,
                 addr_filter: 0,
                 locks: 0,
+                extra: [0; 0x80],
+                irq: Line::new(),
             })),
         }
     }
@@ -625,6 +647,27 @@ impl Fmc {
             s.seg12 = [0x5450_0000, 0x5854_0000];
         }
         fmc
+    }
+
+    /// The AST2700 controller of the firmware SPI bus, with `irq` as its
+    /// interrupt output. Only chip select 0 has a chip.
+    pub fn ast2700(flash: NorFlash, clock: Clock, irq: Line) -> Self {
+        let fmc = Self::from_nor_flash(flash);
+        {
+            let mut s = fmc.inner.borrow_mut();
+            s.clock = Some(clock);
+            s.kind = FmcKind::Ast2700;
+            s.irq = irq;
+        }
+        fmc.ctrl_device().reset();
+        fmc
+    }
+
+    /// The part of the flash window that chip select `cs` answers to.
+    pub(crate) fn segment(&self, cs: usize) -> std::ops::Range<u64> {
+        let s = self.inner.borrow();
+        let range = [s.ce0_seg, s.seg12[0], s.seg12[1]][cs];
+        u64::from(range << 16)..u64::from(range & 0xffff_0000)
     }
 
     /// Lose power after the `n`th program or erase from now, `fraction` of
@@ -676,19 +719,22 @@ impl Fmc {
 
     /// Services any queued FMC SDRAM DMA copy transfer.
     pub fn service_dma(&mut self, sdram_base: u32, sdram: &mut [u8]) {
+        self.service_dma_with(|addr, len| {
+            let start = usize::try_from(addr.checked_sub(u64::from(sdram_base))?).ok()?;
+            sdram.get_mut(start..start.checked_add(len)?)
+        });
+    }
+
+    /// Services any queued DMA. `memory` finds the bytes at a bus address.
+    pub(crate) fn service_dma_with<'m>(
+        &mut self,
+        memory: impl FnOnce(u64, usize) -> Option<&'m mut [u8]>,
+    ) {
         let mut s = self.inner.borrow_mut();
         let Some(op) = s.pending_dma.take() else {
             return;
         };
-        let Some(dram_off) = op
-            .dram_addr
-            .checked_sub(sdram_base)
-            .and_then(|off| usize::try_from(off).ok())
-            .filter(|&off| {
-                off.checked_add(op.len)
-                    .is_some_and(|end| end <= sdram.len())
-            })
-        else {
+        let Some(dram_slice) = memory(op.dram_addr, op.len) else {
             // Out-of-range DRAM address: signal abort instead of silently dropping.
             s.intr_status |= INTR_ABORT;
             return;
@@ -701,7 +747,6 @@ impl Fmc {
             s.intr_status |= INTR_ABORT;
             return;
         }
-        let dram_slice = &mut sdram[dram_off..dram_off + op.len];
         if op.to_flash {
             if !s.commands_enabled() {
                 s.intr_status |= INTR_PROTECTED;
@@ -711,7 +756,7 @@ impl Fmc {
         } else {
             s.flash.read_raw(op.flash_addr, dram_slice);
         }
-        s.intr_status |= INTR_DMA_DONE;
+        s.dma_done();
     }
 
     pub fn ctrl_device(&self) -> FmcCtrl {
@@ -853,6 +898,35 @@ fn lock_bit(offset: u64) -> Option<u32> {
 }
 
 impl FmcInner {
+    fn dma_done(&mut self) {
+        self.intr_status |= INTR_DMA_DONE;
+        if self.kind == FmcKind::Ast2700 && self.intr_status & INTR_DMA_ENABLE != 0 {
+            self.intr_status |= INTR_DMA_IRQ;
+            self.irq.set(true);
+        }
+    }
+
+    /// AST2700 registers that differ from the older controllers. Returns
+    /// whether the write is done with.
+    fn write_ast2700(&mut self, offset: u64, v: u32) -> bool {
+        match (offset, v) {
+            (0x08, _) => {
+                self.intr_status &= !(v & (INTR_DMA_IRQ | INTR_ABORT | INTR_PROTECTED));
+                self.intr_status = self.intr_status & !INTR_DMA_ENABLE | v & INTR_DMA_ENABLE;
+                self.irq.set(self.intr_status & INTR_DMA_IRQ != 0);
+            }
+            (0x80, DMA_REQUEST_MAGIC) => self.dma_ctrl = DMA_REQUEST_GRANTED,
+            (0x80, DMA_DISCARD_MAGIC) => self.dma_ctrl = 0,
+            (0x00..=0x10 | 0x30..=0x38 | 0x80..=0x90, _) => return false,
+            _ => {
+                if let Some(register) = self.extra.get_mut((offset / 4) as usize) {
+                    *register = v;
+                }
+            }
+        }
+        true
+    }
+
     /// A write filter is on, and the controller does not execute user mode.
     fn filtered(&self) -> bool {
         self.cmd_filter & 1 != 0 || (0..5).any(|i| self.addr_filter >> (2 * i + 1) & 1 != 0)
@@ -875,6 +949,9 @@ impl Device for FmcCtrl {
             0x88 => s.dma_dram_addr,
             0x8c => s.dma_len,
             0x90 => s.dma_checksum,
+            _ if s.kind == FmcKind::Ast2700 => {
+                s.extra.get((offset / 4) as usize).copied().unwrap_or(0)
+            }
             0xa0 => s.cmd_filter,
             0xa4 => s.addr_filter,
             0xa8 => s.locks,
@@ -888,6 +965,9 @@ impl Device for FmcCtrl {
         let v = value as u32;
         if s.kind == FmcKind::Ast2500 && lock_bit(offset).is_some_and(|bit| s.locks >> bit & 1 != 0)
         {
+            return;
+        }
+        if s.kind == FmcKind::Ast2700 && s.write_ast2700(offset, v) {
             return;
         }
         match offset {
@@ -910,7 +990,11 @@ impl Device for FmcCtrl {
             0x80 => {
                 s.dma_ctrl = v;
                 if v & DMA_CTRL_ENABLE != 0 {
-                    let start = s.dma_flash_addr & DMA_FLASH_ADDR_MASK;
+                    let window = match s.kind {
+                        FmcKind::Ast2700 => DMA_FLASH_ADDR_MASK_AST2700,
+                        FmcKind::Generic | FmcKind::Ast2500 => DMA_FLASH_ADDR_MASK,
+                    };
+                    let start = s.dma_flash_addr & window;
                     let len = usize::try_from(s.dma_len & DMA_LEN_MASK)
                         .unwrap_or(usize::MAX)
                         .saturating_add(1);
@@ -929,7 +1013,7 @@ impl Device for FmcCtrl {
                                 acc.wrapping_add(u32::from_le_bytes(word))
                             });
                             s.dma_checksum = sum;
-                            s.intr_status |= INTR_DMA_DONE;
+                            s.dma_done();
                         } else {
                             s.intr_status |= INTR_ABORT;
                         }
@@ -937,7 +1021,8 @@ impl Device for FmcCtrl {
                     } else {
                         s.pending_dma = Some(FmcDmaOp {
                             flash_addr: start,
-                            dram_addr: s.dma_dram_addr,
+                            dram_addr: u64::from(s.extra[DMA_HIGH]) << 32
+                                | u64::from(s.dma_dram_addr),
                             len,
                             to_flash: v & DMA_CTRL_DIR_TO_FLASH != 0,
                         });
@@ -984,6 +1069,14 @@ impl Device for FmcCtrl {
                 s.ce_type = 0x8000_002a;
                 s.ce0_seg = 0x5040_0000;
                 s.seg12 = [0x5450_0000, 0x5854_0000];
+            }
+            FmcKind::Ast2700 => {
+                s.ce_type = 0x0000_0002;
+                // 64 MiB for each of the first two, in 64 KiB units.
+                s.ce0_seg = 0x0800_0000;
+                s.seg12 = [0; 2];
+                s.extra = [0; 0x80];
+                s.irq.set(false);
             }
             FmcKind::Generic => {
                 s.ce_type = 0x0000_0002;

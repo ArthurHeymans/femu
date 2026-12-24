@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod ast2500;
+mod ast2700;
 mod b450;
 mod cli;
 mod drives;
@@ -404,6 +405,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::T480Ec => t480_ec::run(options, flash, trace),
         Board::Ast2500 => ast2500::run(options, flash, trace),
         Board::Ast2600 => ast2500::run_ast2600(options, flash, trace),
+        Board::Ast2700 => ast2700::run(options, flash, trace),
         Board::Mj11 => mj11_run::run(options, flash, trace),
         Board::S8030Rome => s8030::run(options, flash, trace, Sp3Gen::Rome),
         Board::S8030Milan => s8030::run(options, flash, trace, Sp3Gen::Milan),

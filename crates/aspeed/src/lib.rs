@@ -4,6 +4,7 @@
 
 pub mod adc;
 pub mod ast2600;
+pub mod ast2700;
 pub mod fan;
 pub mod fmc;
 pub mod ftgmac100;

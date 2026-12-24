@@ -190,6 +190,8 @@ dependencies = [
  "femu-i2c",
  "femu-net",
  "femu-pci",
+ "femu-riscv",
+ "femu-sdhci",
  "femu-spi",
  "miniz_oxide",
  "sha1",
