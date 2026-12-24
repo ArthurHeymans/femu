@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use femu_bus::{
-    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, IdentityDma, Line, Ram, Reg, Width,
+    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, IdentityDma, Line, Ram, Reg,
+    SparseRegs, Width,
 };
 use femu_pci::{Identity, PcieFunction};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
@@ -22,6 +23,15 @@ use wire::{
     UsbCmd, UsbSts, parent_route_string, with_context_entries,
 };
 
+const SPT_SS_ENABLE: u32 = 0x80b8;
+const SPT_DUAL_ROLE_CFG0: u32 = 0x80d8;
+const SPT_DUAL_ROLE_CFG1: u32 = 0x80dc;
+const SPT_DUAL_ROLE_ID: u32 = 1 << 20;
+const SPT_DUAL_ROLE_SW: u32 = 1 << 21;
+const SPT_DUAL_ROLE_HOST_ACTIVE: u32 = 1 << 29;
+const SPT_USB2_PDO: u32 = 0x84f8;
+const SPT_USB3_PDO: u32 = 0x84fc;
+
 /// xHCI MMIO register window size (64 KiB BAR 0).
 pub const XHCI_MMIO_LEN: u64 = 0x1_0000;
 
@@ -31,6 +41,44 @@ const PORT_BASE: u64 = OP_BASE + 0x400;
 const XECP_OFFSET: u64 = 0x800;
 const RTS_OFFSET: u64 = 0x1000;
 const DB_OFFSET: u64 = 0x2000;
+
+/// Register layout offsets for an xHCI controller MMIO aperture.
+#[derive(Debug, Clone, Copy)]
+pub struct XhciLayout {
+    pub cap_len: u64,
+    pub port_base: u64,
+    pub xecp_offset: u64,
+    pub xecp_stride: u64,
+    pub rts_offset: u64,
+    pub db_offset: u64,
+    pub vendor_range: Option<(u64, u64)>,
+}
+
+impl Default for XhciLayout {
+    fn default() -> Self {
+        Self {
+            cap_len: CAP_LEN,
+            port_base: PORT_BASE,
+            xecp_offset: XECP_OFFSET,
+            xecp_stride: 0x10,
+            rts_offset: RTS_OFFSET,
+            db_offset: DB_OFFSET,
+            vendor_range: None,
+        }
+    }
+}
+
+impl XhciLayout {
+    pub const SUNRISE_POINT_LP: Self = Self {
+        cap_len: 0x80,
+        port_base: 0x480,
+        xecp_offset: 0x8000,
+        xecp_stride: 0x20,
+        rts_offset: 0x1000,
+        db_offset: 0x2000,
+        vendor_range: Some((0x8094, 0x8840)),
+    };
+}
 
 /// Configuration for [`XhciController`].
 #[derive(Debug, Clone)]
@@ -50,6 +98,7 @@ pub struct XhciConfig {
     pub short_tx_reports_success: bool,
     /// Expose USBLEGSUP extended cap with BIOS_OWNED=1 until firmware sets OS_OWNED=1.
     pub bios_owned_handoff: bool,
+    pub layout: XhciLayout,
     pub pci_identity: Identity,
 }
 
@@ -66,6 +115,7 @@ impl XhciConfig {
             max_scratchpad: 0,
             short_tx_reports_success: false,
             bios_owned_handoff: false,
+            layout: XhciLayout::default(),
             pci_identity: Identity {
                 vendor: 0x8086,
                 device: 0x1e31,
@@ -73,6 +123,25 @@ impl XhciConfig {
                 class: 0x0c_03_30,
                 header_type: 0,
             },
+        }
+    }
+
+    /// Sunrise Point-LP xHCI (`8086:9d2f`, rev `0x21`, `CAPLENGTH=0x80`,
+    /// `PORTS=0x480`, `xECP=0x8000` with 0x20-byte capability stride).
+    pub fn sunrise_point_lp(usb2_ports: u8, usb3_ports: u8) -> Self {
+        Self {
+            intel_routing: false,
+            usb2_ports,
+            usb3_ports,
+            max_slots: 64,
+            context_size_64: false,
+            ac64: true,
+            hci_version: 0x0100,
+            max_scratchpad: 0,
+            short_tx_reports_success: false,
+            bios_owned_handoff: false,
+            layout: XhciLayout::SUNRISE_POINT_LP,
+            pci_identity: Identity::intel(0x9d2f, 0x21, 0x0c_03_30, 0x80),
         }
     }
 
@@ -88,6 +157,7 @@ impl XhciConfig {
             max_scratchpad: 0,
             short_tx_reports_success: false,
             bios_owned_handoff: false,
+            layout: XhciLayout::default(),
             pci_identity: Identity {
                 vendor: 0x1022,
                 device: 0x15b9,
@@ -110,6 +180,7 @@ impl XhciConfig {
             max_scratchpad: 0,
             short_tx_reports_success: false,
             bios_owned_handoff: false,
+            layout: XhciLayout::default(),
             pci_identity: Identity {
                 vendor: 0x1912,
                 device: 0x0014,
@@ -132,6 +203,7 @@ impl XhciConfig {
             max_scratchpad: 0,
             short_tx_reports_success: false,
             bios_owned_handoff: false,
+            layout: XhciLayout::default(),
             pci_identity: Identity {
                 vendor: 0x1b21,
                 device: 0x2142,
@@ -154,6 +226,7 @@ impl XhciConfig {
             max_scratchpad: 0,
             short_tx_reports_success: false,
             bios_owned_handoff: false,
+            layout: XhciLayout::default(),
             pci_identity: Identity {
                 vendor: 0x1106,
                 device: 0x3483,
@@ -287,6 +360,7 @@ pub struct XhciController {
     last_usb3_pssen: u32,
     usblegsup: u32,
     scratchpad_checked: bool,
+    vendor_regs: SparseRegs,
 }
 
 impl XhciController {
@@ -327,6 +401,8 @@ impl XhciController {
             0
         };
 
+        let vendor_regs = Self::initial_vendor_regs(&config);
+
         Self {
             pci,
             bus,
@@ -361,6 +437,33 @@ impl XhciController {
             last_usb3_pssen: 0,
             usblegsup,
             scratchpad_checked: false,
+            vendor_regs,
+        }
+    }
+
+    fn initial_vendor_regs(config: &XhciConfig) -> SparseRegs {
+        let mut regs = SparseRegs::new();
+        if config.layout.vendor_range.is_some() {
+            // Host-only default: DUAL_ROLE_CFG1.HOST_ACTIVE = 1, all USB3 ports enabled.
+            regs.set_u32(SPT_DUAL_ROLE_CFG1, SPT_DUAL_ROLE_HOST_ACTIVE);
+            let ss_mask = (1u32 << config.usb3_ports).saturating_sub(1);
+            regs.set_u32(SPT_SS_ENABLE, ss_mask);
+        }
+        regs
+    }
+
+    fn port_disabled_by_vendor(&self, index: usize) -> bool {
+        if self.config.layout.vendor_range.is_none() {
+            return false;
+        }
+        let usb2 = usize::from(self.config.usb2_ports);
+        if index < usb2 {
+            self.vendor_regs.get_u32(SPT_USB2_PDO) & (1u32 << index) != 0
+        } else {
+            let ss_idx = index - usb2;
+            let pdo = self.vendor_regs.get_u32(SPT_USB3_PDO) & (1u32 << ss_idx) != 0;
+            let ss_en = self.vendor_regs.get_u32(SPT_SS_ENABLE) & (1u32 << ss_idx) != 0;
+            pdo || !ss_en
         }
     }
 
@@ -504,7 +607,7 @@ impl XhciController {
             return 0;
         };
         let mut val = 1u32 << 9; // HCCPARAMS1.PPC == 0 => PP is read-only 1
-        if port.owner != PortOwner::Xhci {
+        if port.owner != PortOwner::Xhci || self.port_disabled_by_vendor(index) {
             return val | (5 << 5); // PLS=RxDetect
         }
         if port.is_connected() {
@@ -547,6 +650,9 @@ impl XhciController {
                 value,
             });
         }
+        if self.port_disabled_by_vendor(index) {
+            return;
+        }
         let mut bus = self.bus.borrow_mut();
         let Some(port) = bus.ports.get_mut(index) else {
             return;
@@ -586,6 +692,7 @@ impl XhciController {
         self.max_slots_en = 0;
         self.psc_reported.clear();
         self.iman.set(0);
+        self.imod = 0;
         self.erstsz = 0;
         self.erstba = 0;
         self.erdp = 0;
@@ -1639,26 +1746,39 @@ impl XhciController {
     }
 
     fn read_xecp(&self, off: u64) -> u32 {
-        match off {
-            0x00 => 0x0200_0402,
-            0x04 => u32::from_le_bytes(*b"USB "),
-            0x08 => 1 | (u32::from(self.config.usb2_ports) << 8),
-            0x0c => 0,
-            0x10 => {
-                if self.config.bios_owned_handoff {
-                    0x0300_0402 // Next cap at +0x10 (offset 0x20 = USBLEGSUP)
-                } else {
-                    0x0300_0002
-                }
-            }
-            0x14 => u32::from_le_bytes(*b"USB "),
-            0x18 => {
-                u32::from(self.config.usb2_ports + 1) | (u32::from(self.config.usb3_ports) << 8)
-            }
-            0x1c => 0,
-            0x20 if self.config.bios_owned_handoff => self.usblegsup,
-            _ => 0,
+        let stride = self.config.layout.xecp_stride;
+        let next_dw = (stride / 4) as u32;
+        if off < 0x10 {
+            return match off {
+                0x00 => 0x0000_0002 | (next_dw << 8) | (0x0200 << 16),
+                0x04 => u32::from_le_bytes(*b"USB "),
+                0x08 => 1 | (u32::from(self.config.usb2_ports) << 8),
+                0x0c => 0,
+                _ => 0,
+            };
         }
+        if off >= stride && off < stride + 0x10 {
+            return match off - stride {
+                0x00 => {
+                    let next = if self.config.bios_owned_handoff {
+                        next_dw << 8
+                    } else {
+                        0
+                    };
+                    0x0000_0002 | next | (0x0300 << 16)
+                }
+                0x04 => u32::from_le_bytes(*b"USB "),
+                0x08 => {
+                    u32::from(self.config.usb2_ports + 1) | (u32::from(self.config.usb3_ports) << 8)
+                }
+                0x0c => 0,
+                _ => 0,
+            };
+        }
+        if self.config.bios_owned_handoff && off == stride * 2 {
+            return self.usblegsup;
+        }
+        0
     }
 }
 
@@ -1671,8 +1791,11 @@ impl Device for XhciController {
         }
         let reg = offset & !3;
         let shift = (offset & 3) * 8;
+        let layout = self.config.layout;
+        let xecp_end = layout.xecp_offset + layout.xecp_stride * 2 + 0x10;
+        let op = reg.checked_sub(layout.cap_len);
         let val: u32 = match reg {
-            0x00 => (CAP_LEN as u32) | (u32::from(self.config.hci_version) << 16),
+            0x00 => (layout.cap_len as u32) | (u32::from(self.config.hci_version) << 16),
             0x04 => {
                 u32::from(self.config.max_slots)
                     | (1 << 8)
@@ -1687,12 +1810,12 @@ impl Device for XhciController {
             0x10 => {
                 u32::from(self.config.ac64)
                     | (u32::from(self.config.context_size_64) << 2)
-                    | (((XECP_OFFSET / 4) as u32) << 16)
+                    | (((layout.xecp_offset / 4) as u32) << 16)
             }
-            0x14 => DB_OFFSET as u32,
-            0x18 => RTS_OFFSET as u32,
-            0x20 => self.usbcmd.get(),
-            0x24 => {
+            0x14 => layout.db_offset as u32,
+            0x18 => layout.rts_offset as u32,
+            _ if op == Some(0x00) => self.usbcmd.get(),
+            _ if op == Some(0x04) => {
                 let pcd = self.bus.borrow().ports.iter().any(|p| {
                     p.owner == PortOwner::Xhci
                         && (p.connect_change || p.enable_change || p.reset_change)
@@ -1706,31 +1829,40 @@ impl Device for XhciController {
                 );
                 sts.get()
             }
-            0x28 => 1,
-            0x34 => self.dnctrl,
-            0x38 => self.crcr as u32,
-            0x3c => (self.crcr >> 32) as u32,
-            0x50 => self.dcbaap as u32,
-            0x54 => (self.dcbaap >> 32) as u32,
-            0x58 => u32::from(self.max_slots_en),
-            r if (PORT_BASE..PORT_BASE + u64::from(self.config.total_ports()) * 0x10)
+            _ if op == Some(0x08) => 1,
+            _ if op == Some(0x14) => self.dnctrl,
+            _ if op == Some(0x18) => self.crcr as u32,
+            _ if op == Some(0x1c) => (self.crcr >> 32) as u32,
+            _ if op == Some(0x30) => self.dcbaap as u32,
+            _ if op == Some(0x34) => (self.dcbaap >> 32) as u32,
+            _ if op == Some(0x38) => u32::from(self.max_slots_en),
+            r if (layout.port_base
+                ..layout.port_base + u64::from(self.config.total_ports()) * 0x10)
                 .contains(&r) =>
             {
-                let port_idx = ((r - PORT_BASE) / 0x10) as usize;
-                if (r - PORT_BASE).is_multiple_of(0x10) {
+                let port_idx = ((r - layout.port_base) / 0x10) as usize;
+                if (r - layout.port_base).is_multiple_of(0x10) {
                     self.read_portsc(port_idx)
                 } else {
                     0
                 }
             }
-            r if (XECP_OFFSET..XECP_OFFSET + 0x40).contains(&r) => self.read_xecp(r - XECP_OFFSET),
-            r if r == RTS_OFFSET + 0x20 => self.iman.get(),
-            r if r == RTS_OFFSET + 0x24 => self.imod,
-            r if r == RTS_OFFSET + 0x28 => self.erstsz,
-            r if r == RTS_OFFSET + 0x30 => self.erstba as u32,
-            r if r == RTS_OFFSET + 0x34 => (self.erstba >> 32) as u32,
-            r if r == RTS_OFFSET + 0x38 => self.erdp as u32,
-            r if r == RTS_OFFSET + 0x3c => (self.erdp >> 32) as u32,
+            r if (layout.xecp_offset..xecp_end).contains(&r) => {
+                self.read_xecp(r - layout.xecp_offset)
+            }
+            r if r == layout.rts_offset + 0x20 => self.iman.get(),
+            r if r == layout.rts_offset + 0x24 => self.imod,
+            r if r == layout.rts_offset + 0x28 => self.erstsz,
+            r if r == layout.rts_offset + 0x30 => self.erstba as u32,
+            r if r == layout.rts_offset + 0x34 => (self.erstba >> 32) as u32,
+            r if r == layout.rts_offset + 0x38 => self.erdp as u32,
+            r if r == layout.rts_offset + 0x3c => (self.erdp >> 32) as u32,
+            r if layout
+                .vendor_range
+                .is_some_and(|(s, e)| (s..e).contains(&r)) =>
+            {
+                self.vendor_regs.get_u32(r as u32)
+            }
             _ => 0,
         };
         (u64::from(val) >> shift) & width.mask()
@@ -1743,50 +1875,56 @@ impl Device for XhciController {
             return;
         }
         let val = value as u32;
+        let layout = self.config.layout;
+        let leg_offset = layout.xecp_offset + layout.xecp_stride * 2;
+        let op = offset.checked_sub(layout.cap_len);
         match offset {
-            0x20 => {
+            _ if op == Some(0x00) => {
                 if Reg::<u32, UsbCmd::Register>::new(val).is_set(UsbCmd::HCRST) {
                     self.hcrst();
                 } else {
                     self.set_usbcmd(val);
                 }
             }
-            0x24 => {
+            _ if op == Some(0x04) => {
                 let w1c = val & (UsbSts::HSE::SET.value | UsbSts::EINT::SET.value);
                 let next = self.usbsts_w1c.get() & !w1c;
                 self.usbsts_w1c.set(next);
             }
-            0x34 => self.dnctrl = val,
-            0x38 => {
+            _ if op == Some(0x14) => self.dnctrl = val,
+            _ if op == Some(0x18) => {
                 self.crcr = (self.crcr & 0xffff_ffff_0000_0000) | u64::from(val);
                 self.cmd_dequeue = self.crcr & !0x3f;
                 self.cmd_cycle = self.crcr & 1 != 0;
             }
-            0x3c => {
+            _ if op == Some(0x1c) => {
                 self.crcr = (self.crcr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 self.cmd_dequeue = self.crcr & !0x3f;
             }
-            0x50 => self.dcbaap = (self.dcbaap & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f),
-            0x54 => self.dcbaap = (self.dcbaap & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32),
-            0x58 => self.max_slots_en = (val & 0xff) as u8,
-            r if (PORT_BASE..PORT_BASE + u64::from(self.config.total_ports()) * 0x10)
+            _ if op == Some(0x30) => {
+                self.dcbaap = (self.dcbaap & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f);
+            }
+            _ if op == Some(0x34) => {
+                self.dcbaap = (self.dcbaap & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+            }
+            _ if op == Some(0x38) => self.max_slots_en = (val & 0xff) as u8,
+            r if (layout.port_base
+                ..layout.port_base + u64::from(self.config.total_ports()) * 0x10)
                 .contains(&r) =>
             {
-                let port_idx = ((r - PORT_BASE) / 0x10) as usize;
-                if (r - PORT_BASE).is_multiple_of(0x10) {
+                let port_idx = ((r - layout.port_base) / 0x10) as usize;
+                if (r - layout.port_base).is_multiple_of(0x10) {
                     self.write_portsc(port_idx, val);
                 }
             }
-            r if self.config.bios_owned_handoff
-                && (XECP_OFFSET + 0x20..XECP_OFFSET + 0x24).contains(&r) =>
-            {
-                let shift = (r - (XECP_OFFSET + 0x20)) * 8;
+            r if self.config.bios_owned_handoff && (leg_offset..leg_offset + 4).contains(&r) => {
+                let shift = (r - leg_offset) * 8;
                 let os_owned = ((val << shift) & (1 << 24)) != 0;
                 if os_owned {
                     self.usblegsup = (self.usblegsup | (1 << 24)) & !(1 << 16);
                 }
             }
-            r if r == RTS_OFFSET + 0x20 => {
+            r if r == layout.rts_offset + 0x20 => {
                 // IP (bit 0) is W1C; IE (bit 1) is RW.
                 let next = Reg::<u32, Iman::Register>::new(val);
                 let keep_ip = self.iman.is_set(Iman::IP) && !next.is_set(Iman::IP);
@@ -1794,17 +1932,17 @@ impl Device for XhciController {
                     (Iman::IP.val(u32::from(keep_ip)) + Iman::IE.val(next.read(Iman::IE))).value,
                 );
             }
-            r if r == RTS_OFFSET + 0x24 => self.imod = val,
-            r if r == RTS_OFFSET + 0x28 => self.erstsz = val & 0xffff,
-            r if r == RTS_OFFSET + 0x30 => {
+            r if r == layout.rts_offset + 0x24 => self.imod = val,
+            r if r == layout.rts_offset + 0x28 => self.erstsz = val & 0xffff,
+            r if r == layout.rts_offset + 0x30 => {
                 self.erstba = (self.erstba & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f);
                 self.event_ring_base = 0;
             }
-            r if r == RTS_OFFSET + 0x34 => {
+            r if r == layout.rts_offset + 0x34 => {
                 self.erstba = (self.erstba & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 self.event_ring_base = 0;
             }
-            r if r == RTS_OFFSET + 0x38 => {
+            r if r == layout.rts_offset + 0x38 => {
                 // ERDP.EHB (bit 3) is separate from IMAN.IP (bit 0); EHB is not latched.
                 self.erdp = (self.erdp & 0xffff_ffff_0000_0000) | u64::from(val & !0xf);
                 let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
@@ -1812,15 +1950,15 @@ impl Device for XhciController {
                     self.events_since_erdp = 0;
                 }
             }
-            r if r == RTS_OFFSET + 0x3c => {
+            r if r == layout.rts_offset + 0x3c => {
                 self.erdp = (self.erdp & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
                 let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
                 if self.erdp == enq_addr {
                     self.events_since_erdp = 0;
                 }
             }
-            r if (DB_OFFSET..DB_OFFSET + 0x400).contains(&r) => {
-                let slot_id = ((r - DB_OFFSET) / 4) as u8;
+            r if (layout.db_offset..layout.db_offset + 0x400).contains(&r) => {
+                let slot_id = ((r - layout.db_offset) / 4) as u8;
                 let target = (val & 0xff) as u8;
                 if !self.usbcmd.is_set(UsbCmd::RS) {
                     self.violations
@@ -1837,11 +1975,40 @@ impl Device for XhciController {
                     }
                 }
             }
+            _r if layout
+                .vendor_range
+                .is_some_and(|(s, e)| offset >= s && offset + width.bytes() <= e) =>
+            {
+                let cfg1 = u64::from(SPT_DUAL_ROLE_CFG1);
+                // DUAL_ROLE_CFG1 is read-only status derived from DUAL_ROLE_CFG0.
+                self.vendor_regs.write_with(offset, width, value, |addr| {
+                    !(cfg1..cfg1 + 4).contains(&u64::from(addr))
+                });
+                if offset <= u64::from(SPT_DUAL_ROLE_CFG0) + 3
+                    && offset + width.bytes() > u64::from(SPT_DUAL_ROLE_CFG0)
+                {
+                    let cfg0 = self.vendor_regs.get_u32(SPT_DUAL_ROLE_CFG0);
+                    let host_active = if cfg0 & SPT_DUAL_ROLE_SW != 0 {
+                        cfg0 & SPT_DUAL_ROLE_ID == 0
+                    } else {
+                        true
+                    };
+                    self.vendor_regs.set_u32(
+                        SPT_DUAL_ROLE_CFG1,
+                        if host_active {
+                            SPT_DUAL_ROLE_HOST_ACTIVE
+                        } else {
+                            0
+                        },
+                    );
+                }
+            }
             _ => {}
         }
     }
 
     fn reset(&mut self) {
+        self.vendor_regs = Self::initial_vendor_regs(&self.config);
         self.hcrst();
     }
 }

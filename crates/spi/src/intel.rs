@@ -235,7 +235,7 @@ struct IntelSpiState {
     dlock: u32,
     fdata: [u8; 64],
     frap: u32,
-    freg: [u32; 5],
+    freg: [u32; 6],
     pr: [u32; 6], // PR0..PR4 (+ GPR0 at index 5 on PCH100+)
     ssfs: u8,
     ssfc: u32, // 24-bit control in low bits
@@ -245,6 +245,9 @@ struct IntelSpiState {
     fdoc: u32,
     lvscc: u32,
     uvscc: u32,
+    strap_lock: u8,
+    reset_ctrl: u32,
+    reset_data: u32,
     pending: Option<PendingCycle>,
     stats: IntelSpiStats,
     violations: Vec<SpiViolation>,
@@ -255,7 +258,7 @@ const DESCRIPTOR: usize = 0x10;
 
 impl IntelSpiState {
     fn new(config: IntelSpiConfig, flash: NorFlash, clock: Clock) -> Self {
-        let mut freg = [0x0000_7fffu32; 5];
+        let mut freg = [0x0000_7fffu32; 6];
         let mut fdv = false;
         // Parse IFD if present at 0x10
         if let Some(map) = DescriptorMap::read(&flash, DESCRIPTOR) {
@@ -333,6 +336,9 @@ impl IntelSpiState {
             fdoc: 0,
             lvscc: vscc,
             uvscc: vscc,
+            strap_lock: 0,
+            reset_ctrl: 0,
+            reset_data: 0,
             pending: None,
             stats: IntelSpiStats::default(),
             violations: Vec::new(),
@@ -351,8 +357,14 @@ impl IntelSpiState {
         if self.locked() {
             return true;
         }
-        if self.config.personality.is_pch100() && idx < 5 {
-            return self.dlock & (1 << (8 + idx)) != 0;
+        if self.config.personality.is_pch100() {
+            // HSFS.PRR34_LOCKDN (bit 12) locks PR3 and PR4 (coreboot fast_spi_def.h:75).
+            if matches!(idx, 3 | 4) && self.hsfs & (1 << 12) != 0 {
+                return true;
+            }
+            if idx < 5 && self.dlock & (1 << (8 + idx)) != 0 {
+                return true;
+            }
         }
         false
     }
@@ -797,10 +809,13 @@ impl IntelSpiState {
         let pch100 = self.config.personality.is_pch100();
         let pr_base = if pch100 { 0x84 } else { 0x74 };
         let pr_count = if pch100 { 6 } else { 5 };
+        let freg_end = if pch100 { 0x6b } else { 0x67 };
         let ssfsc_base = if pch100 { 0xa0 } else { 0x90 };
         let preop_base = if pch100 { 0xa4 } else { 0x94 };
         let optype_base = if pch100 { 0xa6 } else { 0x96 };
         let opmenu_base = if pch100 { 0xa8 } else { 0x98 };
+        let fdoc_base = if pch100 { 0xb4 } else { 0xb0 };
+        let fdod_base = fdoc_base + 4;
 
         match offset {
             0x00..=0x03 => (self.bfpr >> (offset * 8)) as u8,
@@ -810,9 +825,9 @@ impl IntelSpiState {
             0x0c..=0x0f if pch100 => (self.dlock >> ((offset - 0x0c) * 8)) as u8,
             0x10..=0x4f => self.fdata[offset - 0x10],
             0x50..=0x53 => (self.frap >> ((offset - 0x50) * 8)) as u8,
-            0x54..=0x67 => {
-                let idx = (offset - 0x54) / 4;
-                let shift = ((offset - 0x54) % 4) * 8;
+            o if (0x54..=freg_end).contains(&o) => {
+                let idx = (o - 0x54) / 4;
+                let shift = ((o - 0x54) % 4) * 8;
                 (self.freg[idx] >> shift) as u8
             }
             o if (pr_base..pr_base + pr_count * 4).contains(&o) => {
@@ -832,10 +847,17 @@ impl IntelSpiState {
                 (self.optype >> ((o - optype_base) * 8)) as u8
             }
             o if (opmenu_base..opmenu_base + 8).contains(&o) => self.opmenu[o - opmenu_base],
-            0xb0..=0xb3 => (self.fdoc >> ((offset - 0xb0) * 8)) as u8,
-            0xb4..=0xb7 => (self.read_fdod() >> ((offset - 0xb4) * 8)) as u8,
+            o if (fdoc_base..fdoc_base + 4).contains(&o) => {
+                (self.fdoc >> ((o - fdoc_base) * 8)) as u8
+            }
+            o if (fdod_base..fdod_base + 4).contains(&o) => {
+                (self.read_fdod() >> ((o - fdod_base) * 8)) as u8
+            }
             0xc4..=0xc7 => (self.lvscc >> ((offset - 0xc4) * 8)) as u8,
             0xc8..=0xcb => (self.uvscc >> ((offset - 0xc8) * 8)) as u8,
+            0xf0 if pch100 => self.strap_lock,
+            0xf4..=0xf7 if pch100 => (self.reset_ctrl >> ((offset - 0xf4) * 8)) as u8,
+            0xf8..=0xfb if pch100 => (self.reset_data >> ((offset - 0xf8) * 8)) as u8,
             _ => 0,
         }
     }
@@ -862,9 +884,8 @@ impl IntelSpiState {
                     self.hsfs &= !u16::from(b & 0x07);
                 }
                 0x05 => {
-                    if b & 0x80 != 0 {
-                        self.hsfs |= 1 << 15;
-                    }
+                    let lock_mask = if pch100 { 0x98 } else { 0x80 };
+                    self.hsfs |= u16::from(b & lock_mask) << 8;
                 }
                 // HSFC (0x06..=0x07)
                 0x06 => {
@@ -927,9 +948,40 @@ impl IntelSpiState {
                         self.opmenu[o - opmenu_base] = b;
                     }
                 }
-                0xb0..=0xb3 => {
-                    let shift = (off - 0xb0) * 8;
+                o if (if pch100 { 0xb4..0xb8 } else { 0xb0..0xb4 }).contains(&o) => {
+                    let fdoc_base = if pch100 { 0xb4 } else { 0xb0 };
+                    let shift = (o - fdoc_base) * 8;
                     self.fdoc = (self.fdoc & !(0xff << shift)) | (u32::from(b) << shift);
+                }
+                0xc4..=0xcb => {
+                    // VCL (VSCC0 bit 30 on PCH100+, bit 23 on ICH9/CPT) locks
+                    // both VSCC0 and VSCC1 (coreboot fast_spi.c:195-201).
+                    let vcl = if pch100 { 1u32 << 30 } else { 1u32 << 23 };
+                    if self.lvscc & vcl == 0 {
+                        if off < 0xc8 {
+                            let shift = (off - 0xc4) * 8;
+                            self.lvscc = (self.lvscc & !(0xff << shift)) | (u32::from(b) << shift);
+                        } else {
+                            let shift = (off - 0xc8) * 8;
+                            self.uvscc = (self.uvscc & !(0xff << shift)) | (u32::from(b) << shift);
+                        }
+                    }
+                }
+                0xf0 if pch100 => {
+                    // SPIBAR_RESET_LOCK (write-once bit 0).
+                    self.strap_lock |= b & 1;
+                }
+                0xf4..=0xf7 if pch100 && self.strap_lock & 1 == 0 => {
+                    // SPIBAR_RESET_CTRL (bit 0 = SSMS, survives platform reset).
+                    let shift = (off - 0xf4) * 8;
+                    self.reset_ctrl =
+                        (self.reset_ctrl & !(0xff << shift)) | (u32::from(b) << shift);
+                }
+                0xf8..=0xfb if pch100 && self.strap_lock & 1 == 0 => {
+                    // SPIBAR_RESET_DATA (soft-strap override data, survives platform reset).
+                    let shift = (off - 0xf8) * 8;
+                    self.reset_data =
+                        (self.reset_data & !(0xff << shift)) | (u32::from(b) << shift);
                 }
                 _ => {}
             }
@@ -979,6 +1031,10 @@ impl IntelSpiController {
         self.state.borrow().bios_cntl
     }
 
+    pub fn set_spibar_pci(&self, bar0: u32) {
+        self.state.borrow_mut().spibar_pci = bar0 & 0xffff_f000;
+    }
+
     pub fn set_in_smm(&self, in_smm: bool) {
         self.state.borrow_mut().config.in_smm = in_smm;
     }
@@ -987,10 +1043,14 @@ impl IntelSpiController {
         self.state.borrow_mut().poll_pending();
     }
 
-    /// Resets controller registers while preserving the backing [`NorFlash`].
+    /// Resets controller registers while preserving the backing [`NorFlash`]
+    /// and soft-strap reset override registers (`RESET_CTRL`/`RESET_DATA`).
     pub fn reset_registers(&self) {
         let mut s = self.state.borrow_mut();
-        let fresh = IntelSpiState::new(s.config.clone(), s.flash.clone(), s.clock.clone());
+        let (reset_ctrl, reset_data) = (s.reset_ctrl, s.reset_data);
+        let mut fresh = IntelSpiState::new(s.config.clone(), s.flash.clone(), s.clock.clone());
+        fresh.reset_ctrl = reset_ctrl;
+        fresh.reset_data = reset_data;
         *s = fresh;
     }
 

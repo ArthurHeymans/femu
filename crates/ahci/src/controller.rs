@@ -26,6 +26,7 @@ use crate::wire::{
 /// AHCI ABAR (BAR5) MMIO window size (8 KiB: covers HBA regs + up to 32 ports).
 pub const AHCI_MMIO_LEN: u64 = 0x2000;
 const ICH7_ABAR_LEN: u64 = 1024;
+const SPT_ABAR_LEN: u64 = 0x800;
 const ICH7_MOBILE_PORTS: u32 = 0x5;
 /// Decoy MMIO BAR size (4 KiB) for BAR0/BAR1.
 pub const DECOY_MMIO_LEN: u64 = 0x1000;
@@ -146,6 +147,12 @@ pub struct AhciConfig {
     pub intel_pcs_quirk: bool,
     /// `BAR5` (ABAR) MMIO aperture size in bytes (power of two; default [`AHCI_MMIO_LEN`]).
     pub abar_len: u64,
+    /// Whether `HBA_PI` is writable (e.g. write-once on Sunrise Point-LP) and masked to `num_ports`.
+    pub pi_writable: bool,
+    /// Bitmask of writable port-enable bits in Intel PCS (`0x92`): 6 for CPT, 4 for ICH7, 3 for SPT-LP.
+    pub pcs_enable_mask: u16,
+    /// Preserve bit 15 (`PCS.OOB_RETRY`) on Sunrise Point-LP.
+    pub pcs_oob_retry: bool,
     /// Virtual time for `GHC.HR` HBA reset to complete.
     pub hba_reset_delay_ns: u64,
     /// Virtual time for `BOHC` BIOS/OS handoff (0 = `CAP2.BOH = 0`).
@@ -167,6 +174,19 @@ impl AhciConfig {
 
     /// Intel 6-series Cougar Point Mobile AHCI (`8086:1c03`, e.g. ThinkPad X220):
     /// decoy BAR0..BAR4, Intel PCS quirk, Staggered Spin-Up, 64-bit DMA.
+    /// Sunrise Point-LP AHCI (`8086:9d03`, rev `0x21`, 3 ports, 2 KiB BAR5).
+    /// Timing delays come from [`Self::intel_cougar_point`]; boards that zero
+    /// delays for fast POST polling override them in the board layer.
+    pub fn sunrise_point_lp() -> Self {
+        let mut cfg = Self::intel_cougar_point(3);
+        cfg.pci_identity = Identity::intel(0x9d03, 0x21, 0x01_06_01, 0x00);
+        cfg.abar_len = SPT_ABAR_LEN;
+        cfg.pi_writable = true;
+        cfg.pcs_enable_mask = 0x07;
+        cfg.pcs_oob_retry = true;
+        cfg
+    }
+
     pub fn intel_cougar_point(num_ports: u8) -> Self {
         let ports_implemented = if num_ports >= 32 {
             u32::MAX
@@ -192,6 +212,9 @@ impl AhciConfig {
             decoy_bars: true,
             intel_pcs_quirk: true,
             abar_len: AHCI_MMIO_LEN,
+            pi_writable: false,
+            pcs_enable_mask: 0x3f,
+            pcs_oob_retry: false,
             hba_reset_delay_ns: 5_000_000,
             bios_handoff_delay_ns: 0,
             stop_delay_ns: 1_000_000,
@@ -234,6 +257,8 @@ struct PcsState {
     enabled: bool,
     enable_mask: u16,
     present_mask: u16,
+    writable_mask: u16,
+    oob_retry: bool,
 }
 
 /// PCI configuration space wrapper that intercepts Intel PCS (`0x92`).
@@ -292,8 +317,13 @@ impl AhciPci {
         if self.ich7_map.is_some() {
             return st.enable_mask & 0xf | (st.present_mask & st.enable_mask & 0xf) << 4;
         }
-        let present = (st.present_mask & st.enable_mask) << 8;
-        (st.enable_mask & 0x3f) | present
+        let present = (st.present_mask & st.enable_mask & st.writable_mask) << 8;
+        let retry = if st.oob_retry {
+            st.enable_mask & (1 << 15)
+        } else {
+            0
+        };
+        (st.enable_mask & st.writable_mask) | present | retry
     }
 }
 
@@ -340,10 +370,13 @@ impl Device for AhciPci {
                 if reg == 0x90 && self.ich7_map.is_some() {
                     self.select_map(byte);
                 } else if reg == INTEL_PCS_OFFSET {
-                    let mask = if self.ich7_map.is_some() { 0xf } else { 0x3f };
+                    let mask = self.pcs.borrow().writable_mask as u8;
                     cur_pcs = (cur_pcs & 0xff00) | u16::from(byte & mask);
                 } else if reg == INTEL_PCS_OFFSET + 1 {
-                    // Upper byte (bits 8..13) is read-only port presence.
+                    // Bits 13:8 are read-only port presence; bit 15 is OOB_RETRY on SPT-LP.
+                    if self.pcs.borrow().oob_retry {
+                        cur_pcs = (cur_pcs & !(1 << 15)) | (u16::from(byte & 0x80) << 8);
+                    }
                 } else {
                     self.func.write(reg, Width::B1, u64::from(byte));
                 }
@@ -577,6 +610,8 @@ pub struct AhciController {
     ghc: Reg<u32, Ghc::Register>,
     hba_is: u32,
     bohc: Reg<u32, Bohc::Register>,
+    pi_reset: u32,
+    pi_locked: bool,
     hba_reset_done_ns: Option<u64>,
     bohc_handoff_done_ns: Option<u64>,
 
@@ -593,6 +628,8 @@ impl AhciController {
         cfg.decoy_bars = false;
         cfg.s64a = false;
         cfg.ports_implemented = ICH7_MOBILE_PORTS;
+        cfg.abar_len = ICH7_ABAR_LEN;
+        cfg.pcs_enable_mask = 0x0f;
         let mut hba = Self::new(cfg, clock).with_irq_line(irq);
         hba.pci.select_map(0);
         hba.pci.func.header.set_mmio_bar(5, ICH7_ABAR_LEN as u32);
@@ -606,6 +643,8 @@ impl AhciController {
             enabled: config.intel_pcs_quirk,
             enable_mask: 0,
             present_mask: 0,
+            writable_mask: config.pcs_enable_mask,
+            oob_retry: config.pcs_oob_retry,
         }));
         let pci = AhciPci::new(&config, pcs.clone());
         let dma_cfg = if config.s64a {
@@ -634,6 +673,8 @@ impl AhciController {
             ghc: config.initial_ghc(),
             hba_is: 0,
             bohc: config.initial_bohc(),
+            pi_reset: config.ports_implemented,
+            pi_locked: false,
             hba_reset_done_ns: None,
             bohc_handoff_done_ns: None,
             ports,
@@ -1313,6 +1354,15 @@ impl AhciController {
                 // Firmware can expose a subset of the chipset's SATA ports.
                 self.config.ports_implemented = value & ICH7_MOBILE_PORTS;
             }
+            HBA_PI if self.config.pi_writable && !self.pi_locked => {
+                let mask = 1u32
+                    .checked_shl(u32::from(self.config.num_ports))
+                    .map_or(u32::MAX, |v| v - 1);
+                self.config.ports_implemented = value & mask;
+                // guess: SPT-LP HBA_PI is modeled as write-once after reset;
+                // no public SPT datasheet citation in tree.
+                self.pi_locked = true;
+            }
             HBA_IS => {
                 self.hba_is &= !value;
                 self.update_irq();
@@ -1678,9 +1728,8 @@ impl Device for AhciController {
     }
 
     fn reset(&mut self) {
-        if self.pci.ich7_map.is_some() {
-            self.config.ports_implemented = ICH7_MOBILE_PORTS;
-        }
+        self.config.ports_implemented = self.pi_reset;
+        self.pi_locked = false;
         self.ghc = self.config.initial_ghc();
         self.hba_is = 0;
         self.bohc = self.config.initial_bohc();

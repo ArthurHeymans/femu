@@ -51,6 +51,7 @@ pub fn promontory_xhci_config() -> XhciConfig {
         max_scratchpad: 0,
         short_tx_reports_success: false,
         bios_owned_handoff: false,
+        layout: femu_usb::XhciLayout::default(),
         pci_identity: Identity {
             vendor: AMD_VENDOR,
             device: PROMONTORY_B450_XHCI_DID,
@@ -83,6 +84,9 @@ pub fn promontory_sata_config() -> AhciConfig {
         decoy_bars: false,
         intel_pcs_quirk: false,
         abar_len: femu_ahci::AHCI_MMIO_LEN,
+        pi_writable: false,
+        pcs_enable_mask: 0,
+        pcs_oob_retry: false,
         hba_reset_delay_ns: 0,
         bios_handoff_delay_ns: 0,
         stop_delay_ns: 0,
