@@ -70,6 +70,9 @@ pub struct Machine<C: Chipset> {
     mwait_deadline: u64,
     /// Processors with a system management interrupt to take.
     pub(crate) smi: Vec<bool>,
+    /// CPU that originated the pending chipset SMI (so only it reports a
+    /// synchronous I/O SMI in `io_misc_info`).
+    smi_origin: Option<usize>,
     /// The state RESET# and INIT leave a processor in, with the model's
     /// signature, vendor, SMM format, XSAVE layout, and ISA features.
     reset_state: Cpu,
@@ -186,6 +189,7 @@ impl<C: Chipset> Machine<C> {
             // Only the boot processor runs from the reset vector.
             waiting: (0..model.cores).map(|index| index != 0).collect(),
             smi: vec![false; model.cores],
+            smi_origin: None,
             reset_state,
             reset_cs_base: 0xffff_0000,
             decode_cache,
@@ -355,6 +359,9 @@ impl<C: Chipset> Machine<C> {
             }
             self.waiting[index] = index != 0;
             self.smi[index] = false;
+            if self.smi_origin == Some(index) {
+                self.smi_origin = None;
+            }
             let topology = self.system.cores[index].topology;
             self.system.cores[index] = CoreState::new(
                 topology,
@@ -373,6 +380,11 @@ impl<C: Chipset> Machine<C> {
         system.trace.at = Pc::Segmented(cpu.seg[seg::CS].selector, cpu.ip);
         if self.smi[index] && !cpu.smm {
             self.smi[index] = false;
+            if self.smi_origin == Some(index) {
+                self.smi_origin = None;
+            } else {
+                cpu.clear_last_io();
+            }
             system.set_smm(true);
             system.log(format_args!("SMI"));
             cpu.enter_smm(system);
@@ -446,6 +458,7 @@ impl<C: Chipset> Machine<C> {
         };
         if system.chipset.take_smi() {
             self.smi.fill(true);
+            self.smi_origin = Some(index);
         }
         if let Some(vector) = system.cores[index].lapic.take_eoi() {
             system.chipset.eoi(vector);
@@ -511,7 +524,12 @@ impl<C: Chipset> Machine<C> {
                     self.system.cores[target].cr0 = 0x6000_0010;
                     self.waiting[target] = true;
                 }
-                Some(Mode::Smi) => self.smi[target] = true,
+                Some(Mode::Smi) => {
+                    self.smi[target] = true;
+                    if self.smi_origin == Some(target) {
+                        self.smi_origin = None;
+                    }
+                }
                 Some(Mode::StartUp) if self.waiting[target] => {
                     let cpu = &mut self.cpus[target];
                     cpu.seg[seg::CS] = Segment {
