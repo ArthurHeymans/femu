@@ -45,6 +45,16 @@ impl PowerGpio for femu_aspeed::Ast2500 {
     }
 }
 
+impl PowerGpio for femu_aspeed::ast2600::Ast2600 {
+    fn set_power_input(&mut self, pin: usize, high: bool) {
+        self.gpio0.set_input(pin, high);
+    }
+
+    fn power_output(&self, pin: usize) -> Option<bool> {
+        self.gpio0.output(pin)
+    }
+}
+
 /// A button the BMC can press by pulling its pin low.
 #[derive(Default)]
 pub struct Button {

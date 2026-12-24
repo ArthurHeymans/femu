@@ -1,11 +1,13 @@
 //! A server board: host + BMC running in lockstep in WebAssembly.
 
+use femu::ast2600_sensors::Ast2600Sensors;
 use femu::board::{BoardSurroundings, Gauges, ServerHost};
 use femu::dual::DualMachine;
 use femu::mj11_sensors::Sensors as Mj11Sensors;
 use femu::s8030_board::S8030LiveKcs;
 use femu::s8030_sensors::S8030Sensors;
 use femu_amd::psp_boot::Sp3Gen;
+use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
 use femu_aspeed::{Ast2500, snapshot};
 use femu_bus::Clock;
 use femu_core::{KcsChannel, Trace};
@@ -13,13 +15,17 @@ use femu_net::{Connector, PxeConfig, UserWire};
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    BoardKind, Console, Mj11Parts, S8030Parts, Screen, describe, make_screen, run,
+    BoardKind, Console, Mj11Parts, S8030Parts, Screen, Sp5Parts, describe, make_screen, run,
 };
 
 /// MJ11 configuration EEPROM location (I2C bus 7, address 0x51).
 const MJ11_EEPROM: (usize, u8) = (7, 0x51);
 /// S8030 FRU EEPROM location (I2C bus 2, address 0x50, AT24C256).
 const S8030_EEPROM: (usize, u8) = (2, 0x50);
+/// S8040 MB FRU EEPROM location (I2C bus 1, address 0x50).
+const S8040_EEPROM: (usize, u8) = (1, 0x50);
+/// S4056 DCMHS FRU EEPROM location (I2C bus 11, address 0x50).
+const S4056_EEPROM: (usize, u8) = (11, 0x50);
 
 trait ServerRunner {
     fn run_steps(&mut self, steps: u32) -> Option<String>;
@@ -43,6 +49,91 @@ struct Ast2500Server<H: ServerHost, B: BoardSurroundings<Ast2500>> {
 }
 
 impl<H: ServerHost, B: BoardSurroundings<Ast2500>> ServerRunner for Ast2500Server<H, B> {
+    fn run_steps(&mut self, steps: u32) -> Option<String> {
+        run(&mut self.machine, steps, |_| false)
+    }
+
+    fn type_to_bmc(&mut self, bytes: &[u8]) {
+        self.machine.bmc.soc.uart5.receive(bytes);
+    }
+
+    fn key(&mut self, scancode: u16) {
+        self.machine.host.system.chipset.inject_usb_key(scancode);
+    }
+
+    fn screen(&self) -> Option<Screen> {
+        self.powered()
+            .then(|| make_screen(&self.machine.host))
+            .flatten()
+    }
+
+    fn powered(&self) -> bool {
+        self.machine
+            .board()
+            .expect("build fits it")
+            .sensors
+            .power_is_on()
+    }
+
+    fn host_starts(&self) -> u32 {
+        self.machine.board().expect("build fits it").host_starts
+    }
+
+    fn host_stop_reason(&self) -> Option<String> {
+        self.machine
+            .board()
+            .expect("build fits it")
+            .host_stopped
+            .as_ref()
+            .map(describe)
+    }
+
+    fn set_power(&mut self, on: bool) {
+        self.machine.set_power(on);
+    }
+
+    fn pause_host(&mut self, paused: bool) {
+        self.machine.host_paused = paused;
+    }
+
+    fn set_load(&mut self, percent: u32) {
+        self.machine
+            .board_mut()
+            .expect("build fits it")
+            .sensors
+            .set_load(percent);
+    }
+
+    fn set_inlet(&mut self, celsius: u32) {
+        self.machine
+            .board_mut()
+            .expect("build fits it")
+            .sensors
+            .set_inlet(celsius);
+    }
+
+    fn set_rail(&mut self, millivolts: u32) {
+        self.machine
+            .board_mut()
+            .expect("build fits it")
+            .sensors
+            .set_rail(millivolts);
+    }
+
+    fn block_fan(&mut self, fan: usize, blocked: bool) {
+        self.machine.block_fan(fan, blocked);
+    }
+
+    fn gauges(&mut self) -> Gauges {
+        self.machine.gauges().expect("build fits it")
+    }
+}
+
+struct Ast2600Server<H: ServerHost, B: BoardSurroundings<Ast2600>> {
+    machine: DualMachine<H, Ast2600, B>,
+}
+
+impl<H: ServerHost, B: BoardSurroundings<Ast2600>> ServerRunner for Ast2600Server<H, B> {
     fn run_steps(&mut self, steps: u32) -> Option<String> {
         run(&mut self.machine, steps, |_| false)
     }
@@ -436,10 +527,85 @@ impl Server {
                     stopped: None,
                 })
             }
-            BoardKind::S8040 | BoardKind::S4056Genoa | BoardKind::S4056Turin => Err(format!(
-                "board {} requires AST2600 BMC support (use Emulator.forBoard for host-only)",
-                kind.name()
-            )),
+            BoardKind::S8040 | BoardKind::S4056Genoa | BoardKind::S4056Turin => {
+                if state.is_some() {
+                    return Err("AST2600 BMC snapshots are not yet supported".into());
+                }
+                let is_s8040 = kind == BoardKind::S8040;
+                let parts = Sp5Parts::new(kind, host_flash, clock.clone());
+                let cfg = if is_s8040 {
+                    Ast2600Config::s8040()
+                } else {
+                    Ast2600Config::s4056()
+                };
+                let mut soc = Ast2600::new(
+                    cfg,
+                    bmc_flash,
+                    Some(parts.flash.clone()),
+                    clock.clone(),
+                    Box::new(bmc_console.clone()),
+                    None,
+                    None,
+                );
+                if is_s8040 {
+                    soc.mac0.attach_wire(Box::new(wire));
+                } else {
+                    soc.mac1.attach_wire(Box::new(wire));
+                }
+                let (bus, address) = if is_s8040 { S8040_EEPROM } else { S4056_EEPROM };
+                if !bmc_eeprom.is_empty() {
+                    soc.i2c
+                        .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
+                }
+                let kcs3 = KcsChannel::new(soc.lpc_irq_line());
+                soc.lpc.attach_kcs3(kcs3.bmc_side());
+                let kcs2 = is_s8040.then(|| {
+                    let ch = KcsChannel::new(soc.lpc_irq_line());
+                    soc.lpc.attach_kcs2(ch.bmc_side());
+                    ch
+                });
+                let sensors = if is_s8040 {
+                    Ast2600Sensors::attach_s8040(&mut soc, clock.clone())
+                } else {
+                    Ast2600Sensors::attach_s4056(&mut soc, clock.clone())
+                };
+
+                let mut bmc =
+                    femu_arm::Machine::new_cortex_a7(soc, clock.clone(), Trace::discard(), GIC_BASE);
+                bmc.soc.attach_cpu_timers(&mut bmc.cpu);
+
+                let host_console = parts.console.clone();
+                let make_kcs = |k3: &KcsChannel, k2: &Option<KcsChannel>| {
+                    let mut v = vec![(0x0ca2u16, 1u16, k3.host_side())];
+                    if let Some(k2) = k2 {
+                        v.push((0x0ca8u16, 4u16, k2.host_side_spaced(4)));
+                    }
+                    v
+                };
+                let host = parts.power_on(None, Some(make_kcs(&kcs3, &kcs2)))?;
+                let mut machine = DualMachine::new(host, bmc, 0, None);
+                machine.watch_kcs(kcs3.clone());
+                if let Some(k2) = &kcs2 {
+                    machine.watch_kcs(k2.clone());
+                }
+                machine.fit_board(
+                    sensors,
+                    Box::new(move |ram| {
+                        let host = parts.power_on(Some(ram), Some(make_kcs(&kcs3, &kcs2)));
+                        host.inspect_err(|error| parts.console.print(&format!("{error}\r\n")))
+                            .ok()
+                    }),
+                );
+                Ok(Self {
+                    board: kind,
+                    runner: Box::new(Ast2600Server { machine }),
+                    host_console,
+                    bmc_console,
+                    network,
+                    clock,
+                    stopped: None,
+                })
+            }
         }
     }
 }

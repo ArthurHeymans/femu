@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 pub mod adc;
+pub mod ast2600;
 pub mod fan;
 pub mod fmc;
 pub mod ftgmac100;
+pub mod gic;
 pub mod gpio;
 pub mod host;
 pub mod i2c;
@@ -51,7 +53,7 @@ pub const SPI1_CE0_BASE: u32 = 0x3000_0000;
 
 /// Passive 4 KiB MMIO latch for unmodelled AST2500 blocks.
 #[derive(Device, Default)]
-struct ScratchBlock {
+pub(crate) struct ScratchBlock {
     #[block(0x00, len = 0x1000)]
     regs: Latch<0x1000>,
 }
@@ -59,7 +61,7 @@ struct ScratchBlock {
 /// Minimal AST2500 SDHCI stub (`0x1e74_0000`): self-clears software reset bits
 /// (`+0x00` bit 0, slot `+0x12c`/`+0x22c` bits 26:24) so absent-card probes finish.
 #[derive(Device, Default)]
-struct SdhciStub {
+pub(crate) struct SdhciStub {
     #[reg(0x00, mask = 0xffff_fffe)]
     top_ctrl: Reg<u32>,
     #[block(0x04, len = 0x128)]

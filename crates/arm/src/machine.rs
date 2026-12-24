@@ -38,8 +38,16 @@ pub struct Machine<S: Soc> {
 
 impl<S: Soc> Machine<S> {
     pub fn new(soc: S, clock: Clock, trace: Trace) -> Self {
+        Self::with_cpu(Cpu::reset(), soc, clock, trace)
+    }
+
+    pub fn new_cortex_a7(soc: S, clock: Clock, trace: Trace, cbar: u32) -> Self {
+        Self::with_cpu(Cpu::reset_cortex_a7(cbar), soc, clock, trace)
+    }
+
+    fn with_cpu(cpu: Cpu, soc: S, clock: Clock, trace: Trace) -> Self {
         Self {
-            cpu: Cpu::reset(),
+            cpu,
             soc,
             clock,
             trace,
@@ -53,6 +61,7 @@ impl<S: Soc> Machine<S> {
 
     pub fn step_once(&mut self) -> Result<(), StopReason> {
         if self.cpu.halted || self.instructions.is_multiple_of(QUANTUM) {
+            self.cpu.cp15.tick_timers(self.clock.now());
             self.soc.tick();
             if self.drain_soc_events {
                 for event in self.soc.take_trace_events() {
@@ -62,27 +71,35 @@ impl<S: Soc> Machine<S> {
                 }
             }
             if self.soc.take_reset() {
+                let arch = self.cpu.cp15.arch;
+                let cbar = self.cpu.cp15.cbar;
                 self.soc.reset();
-                self.cpu = Cpu::reset();
+                self.cpu = match arch {
+                    crate::cp15::ArmArch::Armv6 => Cpu::reset(),
+                    crate::cp15::ArmArch::Armv7A => Cpu::reset_cortex_a7(cbar),
+                };
                 if let Err(err) = self.trace.event(format_args!("RESET")) {
                     return Err(StopReason::Trace(err));
                 }
             }
         }
 
-        // On ARMv6, WFI wakes on masked or unmasked pending IRQ/FIQ.
+        // On ARMv6/v7, WFI wakes on masked or unmasked pending IRQ/FIQ.
         if self.cpu.halted
             && !self.soc.irq_pending()
             && !self.soc.fiq_pending()
             && self.fast_forward
         {
             let now = self.clock.now();
-            let target = self
-                .soc
-                .next_event_ns()
-                .filter(|&t| t > now)
-                .unwrap_or(now + 100_000);
+            let soc_next = self.soc.next_event_ns().filter(|&t| t > now);
+            let timer_next = self.cpu.cp15.next_timer_ns(now).filter(|&t| t > now);
+            let target = match (soc_next, timer_next) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => now + 100_000,
+            };
             self.clock.advance(target - now);
+            self.cpu.cp15.tick_timers(self.clock.now());
             self.soc.tick();
             self.instructions += 1;
             return Ok(());
@@ -346,6 +363,10 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         } else {
             None
         }
+    }
+
+    fn clock_now_ns(&self) -> u64 {
+        self.clock.now()
     }
 
     fn irq_pending(&mut self) -> bool {

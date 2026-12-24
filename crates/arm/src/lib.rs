@@ -12,6 +12,7 @@ pub mod mmu;
 #[cfg(kani)]
 mod proofs;
 mod thumb;
+mod thumb2;
 
 use femu_bus::{Hit, Width};
 use femu_core::Audit;
@@ -72,6 +73,10 @@ pub trait Env {
     /// to strongly ordered (MMU off) or shareable memory depend on.
     fn global_exclusive_monitor(&self) -> bool {
         true
+    }
+    /// Current virtual clock time in nanoseconds (used by the ARMv7 Generic Timer).
+    fn clock_now_ns(&self) -> u64 {
+        0
     }
     fn cp15_unmodelled(
         &mut self,

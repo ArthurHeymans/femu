@@ -85,3 +85,38 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
     }
     outcome.check(options, &machine.trace)
 }
+
+/// Runs an ASPEED AST2600 BMC image (Cortex-A7 + GIC-400) on its own.
+pub fn run_ast2600(
+    options: &Options,
+    flash: Vec<u8>,
+    trace: Trace,
+) -> Result<(), Box<dyn Error>> {
+    use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
+    let clock = Clock::new();
+    let cfg = if flash.len() > 64 * 1024 * 1024 {
+        Ast2600Config::s4056()
+    } else {
+        Ast2600Config::s8040()
+    };
+    let soc = Ast2600::new(
+        cfg,
+        flash,
+        None,
+        clock.clone(),
+        options.console.writer(),
+        None,
+        None,
+    );
+    let mut machine = femu_arm::Machine::new_cortex_a7(soc, clock, trace, GIC_BASE);
+    machine.soc.attach_cpu_timers(&mut machine.cpu);
+    let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
+        if m.soc.uart5.rx_empty()
+            && let Some(byte) = options.console.next_input()
+        {
+            m.soc.uart5.receive(&[byte]);
+        }
+        false
+    })?;
+    outcome.check(options, &machine.trace)
+}

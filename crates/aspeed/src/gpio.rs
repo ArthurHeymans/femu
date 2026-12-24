@@ -83,15 +83,9 @@ impl Gpio {
             return;
         }
         let sens0 = (self.regs[irq_base + 1] & bit) != 0;
-        let sens1 = (self.regs[irq_base + 2] & bit) != 0;
         let sens2 = (self.regs[irq_base + 3] & bit) != 0;
-        let trigger = if sens2 {
-            true // dual-edge
-        } else if !sens1 {
-            high == sens0 // rising (sens0=1) or falling (sens0=0)
-        } else {
-            high == sens0 // level-high (sens0=1) or level-low (sens0=0)
-        };
+        // sens2=1: dual-edge; otherwise sens0 selects rising/high (1) vs falling/low (0).
+        let trigger = sens2 || (high == sens0);
         if trigger {
             self.regs[Self::irq_status_idx(bank_idx)] |= bit;
             self.sync_irq();

@@ -2,6 +2,7 @@
 //! other than the command line (such as `femu-web`).
 #![forbid(unsafe_code)]
 
+pub mod ast2600_sensors;
 pub mod board;
 pub mod dual;
 pub mod mj11;

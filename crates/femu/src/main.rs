@@ -403,6 +403,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::T480 => t480::run(options, flash, trace, &spds),
         Board::T480Ec => t480_ec::run(options, flash, trace),
         Board::Ast2500 => ast2500::run(options, flash, trace),
+        Board::Ast2600 => ast2500::run_ast2600(options, flash, trace),
         Board::Mj11 => mj11_run::run(options, flash, trace),
         Board::S8030Rome => s8030::run(options, flash, trace, Sp3Gen::Rome),
         Board::S8030Milan => s8030::run(options, flash, trace, Sp3Gen::Milan),

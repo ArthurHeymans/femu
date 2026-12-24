@@ -1,0 +1,1009 @@
+//! ARMv7-A 32-bit Thumb-2 instruction decoder and executor.
+
+use femu_bus::Width;
+
+use crate::arith::{add_with_carry, shift_imm, shift_reg};
+use crate::arm::{self, rev16, revsh};
+use crate::cpu::{CPSR_C, CPSR_Q, Cpu, Stop};
+use crate::Env;
+
+/// Expands a 12-bit Thumb-2 modified immediate (`i:imm3:imm8`) with carry out.
+fn thumb_expand_imm_c(imm12: u32, carry_in: bool) -> (u32, bool) {
+    let top2 = (imm12 >> 10) & 3;
+    if top2 == 0 {
+        let imm8 = imm12 & 0xff;
+        let val = match (imm12 >> 8) & 3 {
+            0 => imm8,
+            1 => (imm8 << 16) | imm8,
+            2 => (imm8 << 24) | (imm8 << 8),
+            3 => (imm8 << 24) | (imm8 << 16) | (imm8 << 8) | imm8,
+            _ => unreachable!(),
+        };
+        (val, carry_in)
+    } else {
+        let rot = (imm12 >> 7) & 0x1f;
+        let unrotated = 0x80 | (imm12 & 0x7f);
+        let val = unrotated.rotate_right(rot);
+        (val, (val >> 31) != 0)
+    }
+}
+
+/// Executes a 32-bit Thumb-2 instruction `(hw1, hw2)` where `hw1 >= 0xe800`.
+pub fn exec(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op1 = (hw1 >> 11) & 3; // 1=0b01 (0xe800..), 2=0b10 (0xf000..), 3=0b11 (0xf800..)
+    let op2 = (hw1 >> 4) & 0x7f;
+    let op = (hw2 >> 15) & 1;
+
+    match (op1, op) {
+        // op1 == 01 (hw1: 11101...)
+        (1, _) => match op2 {
+            // Load/store multiple (op2 = 00xx_x0x)
+            _ if (op2 & 0x64) == 0x00 => exec_ldm_stm(cpu, env, hw1, hw2),
+            // Load/store dual, exclusive, table branch (op2 = 00xx_x1x)
+            _ if (op2 & 0x64) == 0x04 => exec_ld_st_dual_excl_tb(cpu, env, hw1, hw2),
+            // Data-processing (shifted register) (op2 = 010x_xxx)
+            _ if (op2 & 0x60) == 0x20 => exec_dp_shifted_reg(cpu, hw1, hw2),
+            // Coprocessor (op2 = 1xxx_xxx)
+            _ if (op2 & 0x40) == 0x40 => exec_coproc(cpu, env, hw1, hw2),
+            _ => Err(unimpl(hw1, hw2)),
+        },
+        // op1 == 10 (hw1: 11110...)
+        (2, 0) => {
+            if (op2 & 0x20) == 0 {
+                exec_dp_mod_imm(cpu, hw1, hw2)
+            } else {
+                exec_dp_plain_imm(cpu, hw1, hw2)
+            }
+        }
+        (2, 1) => exec_branch_and_misc(cpu, env, hw1, hw2),
+        // op1 == 11 (hw1: 11111...)
+        (3, _) => match op2 {
+            // Store single data item (op2 = 000x_xx0)
+            _ if (op2 & 0x71) == 0x00 => exec_store_single(cpu, env, hw1, hw2),
+            // Load byte / halfword / word (op2 = 00xx_xx1)
+            _ if (op2 & 0x61) == 0x01 => exec_load_single(cpu, env, hw1, hw2),
+            // Data-processing (register) (op2 = 010x_xxx)
+            _ if (op2 & 0x70) == 0x20 => exec_dp_reg(cpu, hw1, hw2),
+            // Multiply, multiply accumulate, absolute diff (op2 = 0110_xxx)
+            _ if (op2 & 0x78) == 0x30 => exec_mul(cpu, hw1, hw2),
+            // Long multiply, divide (op2 = 0111_xxx)
+            _ if (op2 & 0x78) == 0x38 => exec_long_mul_div(cpu, hw1, hw2),
+            // Coprocessor (op2 = 1xxx_xxx)
+            _ if (op2 & 0x40) == 0x40 => exec_coproc(cpu, env, hw1, hw2),
+            _ => Err(unimpl(hw1, hw2)),
+        },
+        _ => Err(unimpl(hw1, hw2)),
+    }
+}
+
+fn unimpl(hw1: u16, hw2: u16) -> Stop {
+    crate::unimplemented_trap!("Thumb-2 {hw1:04x}_{hw2:04x}").into()
+}
+
+fn exec_dp_mod_imm(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let i = u32::from((hw1 >> 10) & 1);
+    let op = (hw1 >> 5) & 0xf;
+    let s = ((hw1 >> 4) & 1) != 0;
+    let rn = (hw1 & 0xf) as usize;
+    let imm3 = u32::from((hw2 >> 12) & 7);
+    let rd = ((hw2 >> 8) & 0xf) as usize;
+    let imm8 = u32::from(hw2 & 0xff);
+    let imm12 = (i << 11) | (imm3 << 8) | imm8;
+    let carry_in = (cpu.cpsr & CPSR_C) != 0;
+    let (imm32, carry_out) = thumb_expand_imm_c(imm12, carry_in);
+    let rn_val = if rn == 15 { 0 } else { cpu.reg(rn) };
+
+    exec_dp_alu(cpu, op, s, rn, rd, rn_val, imm32, carry_out)
+}
+
+fn exec_dp_shifted_reg(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op = (hw1 >> 5) & 0xf;
+    let s = ((hw1 >> 4) & 1) != 0;
+    let rn = (hw1 & 0xf) as usize;
+    let imm3 = u32::from((hw2 >> 12) & 7);
+    let rd = ((hw2 >> 8) & 0xf) as usize;
+    let imm2 = u32::from((hw2 >> 6) & 3);
+    let stype = u32::from((hw2 >> 4) & 3);
+    let rm = (hw2 & 0xf) as usize;
+    let shift_n = (imm3 << 2) | imm2;
+    let carry_in = (cpu.cpsr & CPSR_C) != 0;
+    let (shifted, carry_out) = shift_imm(cpu.reg(rm), stype, shift_n, carry_in);
+    let rn_val = if rn == 15 { 0 } else { cpu.reg(rn) };
+
+    exec_dp_alu(cpu, op, s, rn, rd, rn_val, shifted, carry_out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decoded Thumb-2 ALU operands passed directly"
+)]
+fn exec_dp_alu(
+    cpu: &mut Cpu,
+    op: u16,
+    s: bool,
+    rn: usize,
+    rd: usize,
+    a: u32,
+    b: u32,
+    carry_out: bool,
+) -> Result<(), Stop> {
+    let carry_in = (cpu.cpsr & CPSR_C) != 0;
+    match op {
+        0x0 => {
+            // AND / TST (rd == 15 && s)
+            let res = a & b;
+            if rd != 15 {
+                cpu.set_reg(rd, res);
+            }
+            if s {
+                cpu.set_nzc(res, carry_out);
+            }
+        }
+        0x1 => {
+            // BIC
+            let res = a & !b;
+            cpu.set_reg(rd, res);
+            if s {
+                cpu.set_nzc(res, carry_out);
+            }
+        }
+        0x2 => {
+            // ORR / MOV (rn == 15)
+            let res = if rn == 15 { b } else { a | b };
+            cpu.set_reg(rd, res);
+            if s {
+                cpu.set_nzc(res, carry_out);
+            }
+        }
+        0x3 => {
+            // ORN / MVN (rn == 15)
+            let res = if rn == 15 { !b } else { a | !b };
+            cpu.set_reg(rd, res);
+            if s {
+                cpu.set_nzc(res, carry_out);
+            }
+        }
+        0x4 => {
+            // EOR / TEQ (rd == 15 && s)
+            let res = a ^ b;
+            if rd != 15 {
+                cpu.set_reg(rd, res);
+            }
+            if s {
+                cpu.set_nzc(res, carry_out);
+            }
+        }
+        0x8 => {
+            // ADD / CMN (rd == 15 && s)
+            let (res, c, v) = add_with_carry(a, b, false);
+            if rd != 15 {
+                cpu.set_reg(rd, res);
+            }
+            if s {
+                cpu.set_nzcv(res, c, v);
+            }
+        }
+        0xa => {
+            // ADC
+            let (res, c, v) = add_with_carry(a, b, carry_in);
+            cpu.set_reg(rd, res);
+            if s {
+                cpu.set_nzcv(res, c, v);
+            }
+        }
+        0xb => {
+            // SBC
+            let (res, c, v) = add_with_carry(a, !b, carry_in);
+            cpu.set_reg(rd, res);
+            if s {
+                cpu.set_nzcv(res, c, v);
+            }
+        }
+        0xd => {
+            // SUB / CMP (rd == 15 && s)
+            let (res, c, v) = add_with_carry(a, !b, true);
+            if rd != 15 {
+                cpu.set_reg(rd, res);
+            }
+            if s {
+                cpu.set_nzcv(res, c, v);
+            }
+        }
+        0xe => {
+            // RSB
+            let (res, c, v) = add_with_carry(!a, b, true);
+            cpu.set_reg(rd, res);
+            if s {
+                cpu.set_nzcv(res, c, v);
+            }
+        }
+        _ => {
+            return Err(crate::unimplemented_trap!("Thumb-2 ALU op {op:#x}").into());
+        }
+    }
+    Ok(())
+}
+
+fn exec_dp_plain_imm(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op = (hw1 >> 4) & 0x1f;
+    let i = u32::from((hw1 >> 10) & 1);
+    let rn = (hw1 & 0xf) as usize;
+    let imm3 = u32::from((hw2 >> 12) & 7);
+    let rd = ((hw2 >> 8) & 0xf) as usize;
+    let imm8 = u32::from(hw2 & 0xff);
+
+    match op {
+        // ADDW / ADR (add)
+        0x00 => {
+            let imm12 = (i << 11) | (imm3 << 8) | imm8;
+            let base = if rn == 15 {
+                cpu.reg(15) & !3
+            } else {
+                cpu.reg(rn)
+            };
+            cpu.set_reg(rd, base.wrapping_add(imm12));
+            Ok(())
+        }
+        // MOVW
+        0x04 => {
+            let imm4 = u32::from(hw1 & 0xf);
+            let imm16 = (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8;
+            cpu.set_reg(rd, imm16);
+            Ok(())
+        }
+        // SUBW / ADR (sub)
+        0x0a => {
+            let imm12 = (i << 11) | (imm3 << 8) | imm8;
+            let base = if rn == 15 {
+                cpu.reg(15) & !3
+            } else {
+                cpu.reg(rn)
+            };
+            cpu.set_reg(rd, base.wrapping_sub(imm12));
+            Ok(())
+        }
+        // MOVT
+        0x0c => {
+            let imm4 = u32::from(hw1 & 0xf);
+            let imm16 = (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8;
+            cpu.set_reg(rd, (imm16 << 16) | (cpu.reg(rd) & 0xffff));
+            Ok(())
+        }
+        // SSAT / USAT
+        0x10 | 0x12 | 0x18 | 0x1a => {
+            let unsigned = op >= 0x18;
+            let sh = (op & 2) != 0;
+            let shift = (imm3 << 2) | u32::from((hw2 >> 6) & 3);
+            let sat_imm = u32::from(hw2 & 0x1f);
+            let raw = cpu.reg(rn) as i32;
+            let val = if sh {
+                i64::from(if shift == 0 { raw >> 31 } else { raw >> shift })
+            } else {
+                i64::from(raw.wrapping_shl(shift))
+            };
+            let res = if unsigned {
+                let max = (1i64 << sat_imm) - 1;
+                if val > max {
+                    cpu.cpsr |= CPSR_Q;
+                    max as u32
+                } else if val < 0 {
+                    cpu.cpsr |= CPSR_Q;
+                    0
+                } else {
+                    val as u32
+                }
+            } else {
+                let max = (1i64 << sat_imm) - 1;
+                let min = -(1i64 << sat_imm);
+                if val > max {
+                    cpu.cpsr |= CPSR_Q;
+                    max as u32
+                } else if val < min {
+                    cpu.cpsr |= CPSR_Q;
+                    min as u32
+                } else {
+                    val as u32
+                }
+            };
+            cpu.set_reg(rd, res);
+            Ok(())
+        }
+        // SBFX / UBFX
+        0x14 | 0x1c => {
+            let lsb = (imm3 << 2) | u32::from((hw2 >> 6) & 3);
+            let width = u32::from(hw2 & 0x1f) + 1;
+            let shifted = cpu.reg(rn) >> lsb;
+            let res = if op == 0x1c {
+                let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                shifted & mask
+            } else {
+                let shift_l = 32u32.saturating_sub(width);
+                (((shifted << shift_l) as i32) >> shift_l) as u32
+            };
+            cpu.set_reg(rd, res);
+            Ok(())
+        }
+        // BFI / BFC
+        0x16 => {
+            let lsb = (imm3 << 2) | u32::from((hw2 >> 6) & 3);
+            let msb = u32::from(hw2 & 0x1f);
+            if msb >= lsb {
+                let width = msb - lsb + 1;
+                let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                let src = if rn == 15 { 0 } else { cpu.reg(rn) };
+                let dst = cpu.reg(rd);
+                cpu.set_reg(rd, (dst & !(mask << lsb)) | ((src & mask) << lsb));
+            }
+            Ok(())
+        }
+        _ => Err(unimpl(hw1, hw2)),
+    }
+}
+
+fn exec_branch_and_misc(cpu: &mut Cpu, _env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op1 = (hw1 >> 4) & 0x7f;
+    let op2 = (hw2 >> 12) & 0x7;
+
+    // BL (op2 = 1x1)
+    if (op2 & 0x5) == 0x5 {
+        let s = u32::from((hw1 >> 10) & 1);
+        let j1 = u32::from((hw2 >> 13) & 1);
+        let j2 = u32::from((hw2 >> 11) & 1);
+        let i1 = (!(j1 ^ s)) & 1;
+        let i2 = (!(j2 ^ s)) & 1;
+        let imm10 = u32::from(hw1 & 0x3ff);
+        let imm11 = u32::from(hw2 & 0x7ff);
+        let raw = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+        let off = (((raw as i32) << 7) >> 7) as u32;
+        let next_pc = cpu.r[15].wrapping_add(4);
+        cpu.r[14] = next_pc | 1;
+        cpu.r[15] = next_pc.wrapping_add(off);
+        cpu.pc_written = true;
+        return Ok(());
+    }
+
+    // BLX (imm) (op2 = 1x0)
+    if (op2 & 0x5) == 0x4 {
+        let s = u32::from((hw1 >> 10) & 1);
+        let j1 = u32::from((hw2 >> 13) & 1);
+        let j2 = u32::from((hw2 >> 11) & 1);
+        let i1 = (!(j1 ^ s)) & 1;
+        let i2 = (!(j2 ^ s)) & 1;
+        let imm10h = u32::from(hw1 & 0x3ff);
+        let imm10l = u32::from((hw2 >> 1) & 0x3ff);
+        let raw = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10h << 12) | (imm10l << 2);
+        let off = (((raw as i32) << 7) >> 7) as u32;
+        let next_pc = cpu.r[15].wrapping_add(4);
+        cpu.r[14] = next_pc | 1;
+        let target = (next_pc & !3).wrapping_add(off);
+        cpu.branch_exchange(target & !3); // target is ARM mode
+        return Ok(());
+    }
+
+    // Unconditional B.W (op2 = 0x1)
+    if (op2 & 0x5) == 0x1 {
+        let s = u32::from((hw1 >> 10) & 1);
+        let j1 = u32::from((hw2 >> 13) & 1);
+        let j2 = u32::from((hw2 >> 11) & 1);
+        let i1 = (!(j1 ^ s)) & 1;
+        let i2 = (!(j2 ^ s)) & 1;
+        let imm10 = u32::from(hw1 & 0x3ff);
+        let imm11 = u32::from(hw2 & 0x7ff);
+        let raw = (s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1);
+        let off = (((raw as i32) << 7) >> 7) as u32;
+        cpu.r[15] = cpu.r[15].wrapping_add(4).wrapping_add(off);
+        cpu.pc_written = true;
+        return Ok(());
+    }
+
+    // Conditional B.W (op2 = 0x0, op1[5:2] != 111x)
+    if (op2 & 0x5) == 0x0 && (op1 & 0x38) != 0x38 {
+        let cond = u32::from((hw1 >> 6) & 0xf);
+        if cpu.cond_passed(cond) {
+            let s = u32::from((hw1 >> 10) & 1);
+            let j1 = u32::from((hw2 >> 13) & 1);
+            let j2 = u32::from((hw2 >> 11) & 1);
+            let imm6 = u32::from(hw1 & 0x3f);
+            let imm11 = u32::from(hw2 & 0x7ff);
+            let raw = (s << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1);
+            let off = (((raw as i32) << 11) >> 11) as u32;
+            cpu.r[15] = cpu.r[15].wrapping_add(4).wrapping_add(off);
+            cpu.pc_written = true;
+        }
+        return Ok(());
+    }
+
+    // Misc control instructions (op2 = 0x0, op1 = 0111_xxx)
+    if (op2 & 0x5) == 0x0 {
+        // MSR (hw1 = 0xf38n / 0xf39n)
+        if (hw1 & 0xffe0) == 0xf380 {
+            let rn = (hw1 & 0xf) as usize;
+            let r = ((hw1 >> 4) & 1) != 0;
+            let mask = u32::from((hw2 >> 8) & 0xf);
+            let val = cpu.reg(rn);
+            let mut bitmask = 0u32;
+            if mask & 1 != 0 {
+                bitmask |= 0x0000_00ff;
+            }
+            if mask & 2 != 0 {
+                bitmask |= 0x0000_ff00;
+            }
+            if mask & 4 != 0 {
+                bitmask |= 0x00ff_0000;
+            }
+            if mask & 8 != 0 {
+                bitmask |= 0xff00_0000;
+            }
+            if !cpu.privileged() {
+                bitmask &= 0xf80f_0000;
+            }
+            if r {
+                let spsr = (cpu.spsr() & !bitmask) | (val & bitmask);
+                cpu.set_spsr(spsr);
+            } else {
+                let new_cpsr = (cpu.cpsr & !bitmask) | (val & bitmask);
+                cpu.write_cpsr(new_cpsr);
+            }
+            cpu.context_changed = true;
+            return Ok(());
+        }
+        // MRS (hw1 = 0xf3ef / 0xf3ff)
+        if (hw1 & 0xffef) == 0xf3ef {
+            let r = ((hw1 >> 4) & 1) != 0;
+            let rd = ((hw2 >> 8) & 0xf) as usize;
+            let val = if r { cpu.spsr() } else { cpu.cpsr };
+            cpu.set_reg(rd, val);
+            return Ok(());
+        }
+        // Hints & CPS (hw1 = 0xf3af)
+        if hw1 == 0xf3af {
+            if (hw2 & 0xff00) == 0x8000 {
+                // NOP / YIELD / WFE / WFI / SEV
+                if (hw2 & 0xff) == 3 {
+                    cpu.halted = true;
+                    cpu.context_changed = true;
+                }
+                return Ok(());
+            }
+            if (hw2 & 0xf800) == 0x8000 {
+                return Ok(());
+            }
+        }
+        // Barriers & CLREX (hw1 = 0xf3bf)
+        if hw1 == 0xf3bf {
+            match (hw2 >> 4) & 0xf {
+                2 => cpu.exclusive_addr = None, // CLREX
+                4..=6 => {} // DSB / DMB / ISB
+                _ => {}
+            }
+            return Ok(());
+        }
+        // SUBS PC, LR, #imm8 (hw1 = 0xf3de)
+        if hw1 == 0xf3de {
+            let imm8 = u32::from(hw2 & 0xff);
+            let target = cpu.reg(14).wrapping_sub(imm8);
+            let spsr = cpu.spsr();
+            cpu.write_cpsr(spsr);
+            cpu.r[15] = target;
+            cpu.pc_written = true;
+            cpu.context_changed = true;
+            return Ok(());
+        }
+    }
+
+    Err(unimpl(hw1, hw2))
+}
+
+fn exec_load_single(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let size = (hw1 >> 5) & 3; // 0=byte, 1=half, 2=word
+    let sign = ((hw1 >> 8) & 1) != 0;
+    let u_imm12 = ((hw1 >> 7) & 1) != 0;
+    let rn = (hw1 & 0xf) as usize;
+    let rt = ((hw2 >> 12) & 0xf) as usize;
+    let width = match size {
+        0 => Width::B1,
+        1 => Width::B2,
+        2 => Width::B4,
+        _ => return Err(unimpl(hw1, hw2)),
+    };
+
+    let (addr, writeback_val) = if rn == 15 {
+        // PC-relative literal load
+        let imm12 = u32::from(hw2 & 0xfff);
+        let base = (cpu.r[15].wrapping_add(4)) & !3;
+        let a = if u_imm12 {
+            base.wrapping_add(imm12)
+        } else {
+            base.wrapping_sub(imm12)
+        };
+        (a, None)
+    } else if u_imm12 {
+        // Unsigned 12-bit offset
+        let imm12 = u32::from(hw2 & 0xfff);
+        (cpu.reg(rn).wrapping_add(imm12), None)
+    } else if (hw2 & 0x0800) != 0 {
+        // Immediate 8-bit with P/U/W (or unprivileged)
+        let p = ((hw2 >> 10) & 1) != 0;
+        let u = ((hw2 >> 9) & 1) != 0;
+        let w = ((hw2 >> 8) & 1) != 0;
+        let imm8 = u32::from(hw2 & 0xff);
+        let base = cpu.reg(rn);
+        let offset_addr = if u {
+            base.wrapping_add(imm8)
+        } else {
+            base.wrapping_sub(imm8)
+        };
+        let a = if p { offset_addr } else { base };
+        (a, w.then_some(offset_addr))
+    } else if (hw2 & 0x0fc0) == 0x0000 {
+        // Shifted register offset
+        let rm = (hw2 & 0xf) as usize;
+        let shift = u32::from((hw2 >> 4) & 3);
+        let a = cpu.reg(rn).wrapping_add(cpu.reg(rm) << shift);
+        (a, None)
+    } else {
+        return Err(unimpl(hw1, hw2));
+    };
+
+    // PLD/PLI hints (rt == 15 on byte/halfword load)
+    if rt == 15 && size != 2 {
+        return Ok(());
+    }
+
+    let raw = cpu.read_mem(env, addr, width, false)?;
+    let val = match (size, sign) {
+        (0, false) => raw & 0xff,
+        (0, true) => ((raw as i8) as i32) as u32,
+        (1, false) => raw & 0xffff,
+        (1, true) => ((raw as i16) as i32) as u32,
+        (2, _) => raw,
+        _ => unreachable!(),
+    };
+    if let Some(wb) = writeback_val {
+        cpu.set_reg(rn, wb);
+    }
+    if rt == 15 {
+        cpu.branch_exchange(val);
+    } else {
+        cpu.set_reg(rt, val);
+    }
+    Ok(())
+}
+
+fn exec_store_single(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let size = (hw1 >> 5) & 3;
+    let u_imm12 = ((hw1 >> 7) & 1) != 0;
+    let rn = (hw1 & 0xf) as usize;
+    let rt = ((hw2 >> 12) & 0xf) as usize;
+    let width = match size {
+        0 => Width::B1,
+        1 => Width::B2,
+        2 => Width::B4,
+        _ => return Err(unimpl(hw1, hw2)),
+    };
+
+    let (addr, writeback_val) = if u_imm12 {
+        let imm12 = u32::from(hw2 & 0xfff);
+        (cpu.reg(rn).wrapping_add(imm12), None)
+    } else if (hw2 & 0x0800) != 0 {
+        let p = ((hw2 >> 10) & 1) != 0;
+        let u = ((hw2 >> 9) & 1) != 0;
+        let w = ((hw2 >> 8) & 1) != 0;
+        let imm8 = u32::from(hw2 & 0xff);
+        let base = cpu.reg(rn);
+        let offset_addr = if u {
+            base.wrapping_add(imm8)
+        } else {
+            base.wrapping_sub(imm8)
+        };
+        let a = if p { offset_addr } else { base };
+        (a, w.then_some(offset_addr))
+    } else if (hw2 & 0x0fc0) == 0x0000 {
+        let rm = (hw2 & 0xf) as usize;
+        let shift = u32::from((hw2 >> 4) & 3);
+        (cpu.reg(rn).wrapping_add(cpu.reg(rm) << shift), None)
+    } else {
+        return Err(unimpl(hw1, hw2));
+    };
+
+    cpu.write_mem(env, addr, width, cpu.reg(rt), false)?;
+    if let Some(wb) = writeback_val {
+        cpu.set_reg(rn, wb);
+    }
+    Ok(())
+}
+
+fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op = (hw1 >> 7) & 3; // 1 = IA, 2 = DB
+    let l = ((hw1 >> 4) & 1) != 0;
+    let w = ((hw1 >> 5) & 1) != 0;
+    let rn = (hw1 & 0xf) as usize;
+    let reglist = hw2;
+    let count = reglist.count_ones();
+    let base = cpu.reg(rn);
+
+    let (mut addr, final_base) = match op {
+        1 => (base, base.wrapping_add(count * 4)), // IA
+        2 => {
+            let start = base.wrapping_sub(count * 4);
+            (start, start)
+        } // DB
+        _ => return Err(unimpl(hw1, hw2)),
+    };
+
+    if l {
+        let mut loaded = [0u32; 16];
+        for (i, slot) in loaded.iter_mut().enumerate() {
+            if (reglist >> i) & 1 != 0 {
+                *slot = cpu.read_mem(env, addr, Width::B4, false)?;
+                addr = addr.wrapping_add(4);
+            }
+        }
+        if w && (reglist >> rn) & 1 == 0 {
+            cpu.set_reg(rn, final_base);
+        }
+        for (i, &val) in loaded.iter().enumerate().take(15) {
+            if (reglist >> i) & 1 != 0 {
+                cpu.set_reg(i, val);
+            }
+        }
+        if (reglist >> 15) & 1 != 0 {
+            cpu.branch_exchange(loaded[15]);
+        }
+    } else {
+        for i in 0..16 {
+            if (reglist >> i) & 1 != 0 {
+                cpu.write_mem(env, addr, Width::B4, cpu.reg(i), false)?;
+                addr = addr.wrapping_add(4);
+            }
+        }
+        if w {
+            cpu.set_reg(rn, final_base);
+        }
+    }
+    Ok(())
+}
+
+fn exec_ld_st_dual_excl_tb(
+    cpu: &mut Cpu,
+    env: &mut impl Env,
+    hw1: u16,
+    hw2: u16,
+) -> Result<(), Stop> {
+    let p = ((hw1 >> 8) & 1) != 0;
+    let u = ((hw1 >> 7) & 1) != 0;
+    let w = ((hw1 >> 5) & 1) != 0;
+    let l = ((hw1 >> 4) & 1) != 0;
+    let rn = (hw1 & 0xf) as usize;
+    let rt = ((hw2 >> 12) & 0xf) as usize;
+    let rt2 = ((hw2 >> 8) & 0xf) as usize;
+
+    // TBB / TBH (p=0, u=1, w=0, l=1, op3=0000/0001)
+    if !p && u && !w && l {
+        let op3 = (hw2 >> 4) & 0xf;
+        let rm = (hw2 & 0xf) as usize;
+        let base = if rn == 15 {
+            cpu.r[15].wrapping_add(4)
+        } else {
+            cpu.reg(rn)
+        };
+        match op3 {
+            0x0 => {
+                // TBB
+                let off = cpu.read_mem(env, base.wrapping_add(cpu.reg(rm)), Width::B1, false)?;
+                cpu.r[15] = cpu.r[15].wrapping_add(4).wrapping_add(off * 2);
+                cpu.pc_written = true;
+                return Ok(());
+            }
+            0x1 => {
+                // TBH
+                let off =
+                    cpu.read_mem(env, base.wrapping_add(cpu.reg(rm) << 1), Width::B2, false)?;
+                cpu.r[15] = cpu.r[15].wrapping_add(4).wrapping_add(off * 2);
+                cpu.pc_written = true;
+                return Ok(());
+            }
+            0x4 => {
+                // LDREXB
+                let v = cpu.read_mem(env, cpu.reg(rn), Width::B1, false)?;
+                cpu.exclusive_addr = Some(cpu.reg(rn));
+                cpu.set_reg(rt, v & 0xff);
+                return Ok(());
+            }
+            0x5 => {
+                // LDREXH
+                let v = cpu.read_mem(env, cpu.reg(rn), Width::B2, false)?;
+                cpu.exclusive_addr = Some(cpu.reg(rn));
+                cpu.set_reg(rt, v & 0xffff);
+                return Ok(());
+            }
+            0x7 => {
+                // LDREXD
+                let a = cpu.reg(rn);
+                let lo = cpu.read_mem(env, a, Width::B4, false)?;
+                let hi = cpu.read_mem(env, a.wrapping_add(4), Width::B4, false)?;
+                cpu.exclusive_addr = Some(a);
+                cpu.set_reg(rt, lo);
+                cpu.set_reg(rt2, hi);
+                return Ok(());
+            }
+            _ => return Err(unimpl(hw1, hw2)),
+        }
+    }
+
+    // STREXB / STREXH / STREXD (p=0, u=1, w=0, l=0)
+    if !p && u && !w && !l {
+        let op3 = (hw2 >> 4) & 0xf;
+        let rd = (hw2 & 0xf) as usize;
+        let a = cpu.reg(rn);
+        match op3 {
+            0x4 | 0x5 => {
+                let width = if op3 == 0x4 { Width::B1 } else { Width::B2 };
+                if cpu.exclusive_monitor_ok(env, a) {
+                    cpu.write_mem(env, a, width, cpu.reg(rt), false)?;
+                    cpu.exclusive_addr = None;
+                    cpu.set_reg(rd, 0);
+                } else {
+                    cpu.set_reg(rd, 1);
+                }
+                return Ok(());
+            }
+            0x7 => {
+                if cpu.exclusive_monitor_ok(env, a) {
+                    cpu.write_mem(env, a, Width::B4, cpu.reg(rt), false)?;
+                    cpu.write_mem(env, a.wrapping_add(4), Width::B4, cpu.reg(rt2), false)?;
+                    cpu.exclusive_addr = None;
+                    cpu.set_reg(rd, 0);
+                } else {
+                    cpu.set_reg(rd, 1);
+                }
+                return Ok(());
+            }
+            _ => return Err(unimpl(hw1, hw2)),
+        }
+    }
+
+    // LDREX / STREX word (p=0, u=0, w=1)
+    if !p && !u && w {
+        let imm8 = u32::from(hw2 & 0xff) << 2;
+        let a = cpu.reg(rn).wrapping_add(imm8);
+        if l {
+            let v = cpu.read_mem(env, a, Width::B4, false)?;
+            cpu.exclusive_addr = Some(a);
+            cpu.set_reg(rt, v);
+        } else {
+            let rd = rt2;
+            if cpu.exclusive_monitor_ok(env, a) {
+                cpu.write_mem(env, a, Width::B4, cpu.reg(rt), false)?;
+                cpu.exclusive_addr = None;
+                cpu.set_reg(rd, 0);
+            } else {
+                cpu.set_reg(rd, 1);
+            }
+        }
+        return Ok(());
+    }
+
+    // LDRD / STRD (p=1 or w=1)
+    if p || w {
+        let imm8 = u32::from(hw2 & 0xff) << 2;
+        let base = if rn == 15 {
+            (cpu.r[15].wrapping_add(4)) & !3
+        } else {
+            cpu.reg(rn)
+        };
+        let offset_addr = if u {
+            base.wrapping_add(imm8)
+        } else {
+            base.wrapping_sub(imm8)
+        };
+        let a = if p { offset_addr } else { base };
+        if l {
+            let lo = cpu.read_mem(env, a, Width::B4, false)?;
+            let hi = cpu.read_mem(env, a.wrapping_add(4), Width::B4, false)?;
+            if w {
+                cpu.set_reg(rn, offset_addr);
+            }
+            cpu.set_reg(rt, lo);
+            cpu.set_reg(rt2, hi);
+        } else {
+            cpu.write_mem(env, a, Width::B4, cpu.reg(rt), false)?;
+            cpu.write_mem(env, a.wrapping_add(4), Width::B4, cpu.reg(rt2), false)?;
+            if w {
+                cpu.set_reg(rn, offset_addr);
+            }
+        }
+        return Ok(());
+    }
+
+    Err(unimpl(hw1, hw2))
+}
+
+fn exec_dp_reg(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op1 = (hw1 >> 4) & 0xf;
+    let rn = (hw1 & 0xf) as usize;
+    let rd = ((hw2 >> 8) & 0xf) as usize;
+    let op2 = (hw2 >> 4) & 0xf;
+    let rm = (hw2 & 0xf) as usize;
+
+    // Register-controlled shifts: LSL/LSR/ASR/ROR (op2 == 0)
+    if op2 == 0 && (op1 <= 7) {
+        let stype = u32::from(op1 >> 1);
+        let s = (op1 & 1) != 0;
+        let carry_in = (cpu.cpsr & CPSR_C) != 0;
+        let (res, carry_out) = shift_reg(cpu.reg(rn), stype, cpu.reg(rm) & 0xff, carry_in);
+        cpu.set_reg(rd, res);
+        if s {
+            cpu.set_nzc(res, carry_out);
+        }
+        return Ok(());
+    }
+
+    // Sign/Zero extend (op2 in 0x8..=0xb)
+    if (0x8..=0xb).contains(&op2) && op1 <= 5 {
+        let rot = u32::from(op2 & 3) * 8;
+        let rotated = cpu.reg(rm).rotate_right(rot);
+        let add = if rn == 15 { 0 } else { cpu.reg(rn) };
+        let ext = match op1 {
+            0 => ((rotated as i16) as i32) as u32, // SXTH / SXTAH
+            1 => rotated & 0xffff,                 // UXTH / UXTAH
+            4 => ((rotated as i8) as i32) as u32,  // SXTB / SXTAB
+            5 => rotated & 0xff,                   // UXTB / UXTAB
+            _ => return Err(unimpl(hw1, hw2)),
+        };
+        cpu.set_reg(rd, add.wrapping_add(ext));
+        return Ok(());
+    }
+
+    // Misc ops: REV/REV16/RBIT/REVSH/CLZ/SEL (op1 == 0x9..=0xb, op2 in 0x8..=0xb)
+    match (op1, op2) {
+        (0x9, 0x8) => {
+            cpu.set_reg(rd, cpu.reg(rm).swap_bytes()); // REV
+            Ok(())
+        }
+        (0x9, 0x9) => {
+            cpu.set_reg(rd, rev16(cpu.reg(rm))); // REV16
+            Ok(())
+        }
+        (0x9, 0xa) => {
+            cpu.set_reg(rd, cpu.reg(rm).reverse_bits()); // RBIT
+            Ok(())
+        }
+        (0x9, 0xb) => {
+            cpu.set_reg(rd, revsh(cpu.reg(rm))); // REVSH
+            Ok(())
+        }
+        (0xb, 0x8) => {
+            cpu.set_reg(rd, cpu.reg(rm).leading_zeros()); // CLZ
+            Ok(())
+        }
+        (0xa, 0x8) => {
+            // SEL
+            let ge = (cpu.cpsr >> 16) & 0xf;
+            let a = cpu.reg(rn);
+            let b = cpu.reg(rm);
+            let mut res = 0u32;
+            for i in 0..4 {
+                let byte = if ge & (1 << i) != 0 {
+                    (a >> (i * 8)) & 0xff
+                } else {
+                    (b >> (i * 8)) & 0xff
+                };
+                res |= byte << (i * 8);
+            }
+            cpu.set_reg(rd, res);
+            Ok(())
+        }
+        _ => Err(unimpl(hw1, hw2)),
+    }
+}
+
+fn exec_mul(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op1 = (hw1 >> 4) & 7;
+    let rn = (hw1 & 0xf) as usize;
+    let ra = ((hw2 >> 12) & 0xf) as usize;
+    let rd = ((hw2 >> 8) & 0xf) as usize;
+    let op2 = (hw2 >> 4) & 3;
+    let rm = (hw2 & 0xf) as usize;
+
+    match (op1, op2) {
+        (0, 0) => {
+            // MUL (ra == 15) / MLA
+            let prod = cpu.reg(rn).wrapping_mul(cpu.reg(rm));
+            let res = if ra == 15 {
+                prod
+            } else {
+                prod.wrapping_add(cpu.reg(ra))
+            };
+            cpu.set_reg(rd, res);
+            Ok(())
+        }
+        (0, 1) => {
+            // MLS
+            let prod = cpu.reg(rn).wrapping_mul(cpu.reg(rm));
+            cpu.set_reg(rd, cpu.reg(ra).wrapping_sub(prod));
+            Ok(())
+        }
+        _ => Err(unimpl(hw1, hw2)),
+    }
+}
+
+fn exec_long_mul_div(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    let op1 = (hw1 >> 4) & 7;
+    let rn = (hw1 & 0xf) as usize;
+    let rd_lo = ((hw2 >> 12) & 0xf) as usize;
+    let rd_hi = ((hw2 >> 8) & 0xf) as usize;
+    let op2 = (hw2 >> 4) & 0xf;
+    let rm = (hw2 & 0xf) as usize;
+
+    match (op1, op2) {
+        (0, 0x0) => {
+            // SMULL
+            let res = (i64::from(cpu.reg(rn) as i32) * i64::from(cpu.reg(rm) as i32)) as u64;
+            cpu.set_reg(rd_lo, res as u32);
+            cpu.set_reg(rd_hi, (res >> 32) as u32);
+            Ok(())
+        }
+        (1, 0xf) => {
+            // SDIV
+            let a = cpu.reg(rn) as i32;
+            let b = cpu.reg(rm) as i32;
+            let res = if b == 0 {
+                0
+            } else if a == i32::MIN && b == -1 {
+                i32::MIN as u32
+            } else {
+                (a / b) as u32
+            };
+            cpu.set_reg(rd_hi, res);
+            Ok(())
+        }
+        (2, 0x0) => {
+            // UMULL
+            let res = u64::from(cpu.reg(rn)) * u64::from(cpu.reg(rm));
+            cpu.set_reg(rd_lo, res as u32);
+            cpu.set_reg(rd_hi, (res >> 32) as u32);
+            Ok(())
+        }
+        (3, 0xf) => {
+            // UDIV
+            let res = cpu.reg(rn).checked_div(cpu.reg(rm)).unwrap_or(0);
+            cpu.set_reg(rd_hi, res);
+            Ok(())
+        }
+        (4, 0x0) => {
+            // SMLAL
+            let acc = ((u64::from(cpu.reg(rd_hi)) << 32) | u64::from(cpu.reg(rd_lo))) as i64;
+            let res = acc
+                .wrapping_add(i64::from(cpu.reg(rn) as i32) * i64::from(cpu.reg(rm) as i32))
+                as u64;
+            cpu.set_reg(rd_lo, res as u32);
+            cpu.set_reg(rd_hi, (res >> 32) as u32);
+            Ok(())
+        }
+        (6, 0x0) => {
+            // UMLAL
+            let acc = (u64::from(cpu.reg(rd_hi)) << 32) | u64::from(cpu.reg(rd_lo));
+            let res = acc.wrapping_add(u64::from(cpu.reg(rn)) * u64::from(cpu.reg(rm)));
+            cpu.set_reg(rd_lo, res as u32);
+            cpu.set_reg(rd_hi, (res >> 32) as u32);
+            Ok(())
+        }
+        (6, 0x6) => {
+            // UMAAL
+            let res = u64::from(cpu.reg(rn)) * u64::from(cpu.reg(rm))
+                + u64::from(cpu.reg(rd_lo))
+                + u64::from(cpu.reg(rd_hi));
+            cpu.set_reg(rd_lo, res as u32);
+            cpu.set_reg(rd_hi, (res >> 32) as u32);
+            Ok(())
+        }
+        _ => Err(unimpl(hw1, hw2)),
+    }
+}
+
+fn exec_coproc(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+    // Thumb-2 MRC/MCR/MRRC/MCRR share the exact lower 28-bit encoding with ARM (cond = 0xe).
+    let arm_word = 0xe000_0000 | (u32::from(hw1 & 0x0fff) << 16) | u32::from(hw2);
+    arm::exec_coproc_or_svc(cpu, env, arm_word).map_err(Stop::from)
+}

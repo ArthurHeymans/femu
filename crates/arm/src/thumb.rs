@@ -511,6 +511,33 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Stop> 
         }
         return Ok(());
     }
+    // CBZ / CBNZ (Thumb-2 16-bit: 0xb1xx, 0xb3xx, 0xb9xx, 0xbbxx)
+    if cpu.cp15.is_v7() && (instr & 0xf500) == 0xb100 {
+        let nonzero = ((instr >> 11) & 1) != 0;
+        let i = u32::from((instr >> 9) & 1);
+        let imm5 = u32::from((instr >> 3) & 0x1f);
+        let rn = (instr & 7) as usize;
+        let val = cpu.reg(rn);
+        if (val != 0) == nonzero {
+            let off = (i << 6) | (imm5 << 1);
+            cpu.set_reg(15, cpu.reg(15).wrapping_add(off));
+        }
+        return Ok(());
+    }
+    // IT / Hints (Thumb-2 16-bit: 0xbfxx)
+    if cpu.cp15.is_v7() && (instr & 0xff00) == 0xbf00 {
+        if (instr & 0x000f) != 0 {
+            cpu.set_it_state((instr & 0xff) as u8);
+        } else {
+            let op = (instr >> 4) & 0xf;
+            if op == 3 {
+                // WFI
+                cpu.halted = true;
+                cpu.context_changed = true;
+            }
+        }
+        return Ok(());
+    }
     // BKPT
     if (instr & 0xff00) == 0xbe00 {
         cpu.take_exception(Exception::PrefetchAbort);

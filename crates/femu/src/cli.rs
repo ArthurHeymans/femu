@@ -20,7 +20,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t480|t480-ec|leopard|k11|fw16|mj11|ast2500|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
+  --machine <x60|x61|x220|t480|t480-ec|leopard|k11|fw16|mj11|ast2500|ast2600|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
@@ -145,6 +145,7 @@ pub enum Board {
     Fw16,
     Mj11,
     Ast2500,
+    Ast2600,
     T480,
     T480Ec,
     S8030Rome,
@@ -214,7 +215,7 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::X60,
         Self::X61,
         Self::X220,
@@ -225,6 +226,7 @@ impl Board {
         Self::Fw16,
         Self::Mj11,
         Self::Ast2500,
+        Self::Ast2600,
         Self::S8030Rome,
         Self::S8030Milan,
         Self::Md25Cg0,
@@ -355,6 +357,11 @@ impl Board {
             },
             Self::Ast2500 => BoardCaps {
                 name: "ast2500",
+                serial_input: true,
+                ..BoardCaps::NONE
+            },
+            Self::Ast2600 => BoardCaps {
+                name: "ast2600",
                 serial_input: true,
                 ..BoardCaps::NONE
             },
@@ -1231,7 +1238,8 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if options.bmc.flash.is_some() && !matches!(options.board, Board::Mj11) {
         return Err("option --bmc-flash is only supported on --machine mj11".into());
     }
-    let has_bmc = matches!(options.board, Board::Ast2500) || options.bmc.flash.is_some();
+    let has_bmc =
+        matches!(options.board, Board::Ast2500 | Board::Ast2600) || options.bmc.flash.is_some();
     if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
         return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
     }
