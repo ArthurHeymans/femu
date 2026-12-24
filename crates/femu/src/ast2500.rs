@@ -3,6 +3,7 @@
 use std::error::Error;
 
 use femu_aspeed::Ast2500;
+use femu_aspeed::fmc::Fmc;
 use femu_bus::Clock;
 use femu_pc::Trace;
 
@@ -65,7 +66,18 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         femu_aspeed::snapshot::save(&machine, path)?;
         eprintln!("[bmc] saved snapshot to {}", path.display());
     }
-    // The end of the run is the power going away.
+    end_flash(&fmc, options, &machine.trace)?;
+    if cut {
+        options.report.finish(&machine.trace)?;
+        eprintln!("[bmc] power cut during the planned flash write");
+        return Ok(());
+    }
+    outcome.check(options, &machine.trace)
+}
+
+/// Takes the power from the flash, as the end of the run does, saves it if asked
+/// to and fails if firmware broke the rules of the chip.
+pub(crate) fn end_flash(fmc: &Fmc, options: &Options, trace: &Trace) -> Result<(), Box<dyn Error>> {
     fmc.power_off();
     if let Some(path) = &options.save_flash {
         std::fs::write(path, fmc.image()).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -74,16 +86,11 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
     for v in &violations {
         eprintln!("[bmc] flash violation: {v}");
     }
-    if !violations.is_empty() {
-        options.report.finish(&machine.trace)?;
-        return Err("flash violations".into());
-    }
-    if cut {
-        options.report.finish(&machine.trace)?;
-        eprintln!("[bmc] power cut during the planned flash write");
+    if violations.is_empty() {
         return Ok(());
     }
-    outcome.check(options, &machine.trace)
+    options.report.finish(trace)?;
+    Err("flash violations".into())
 }
 
 /// Runs an ASPEED AST2600 BMC image (Cortex-A7 + GIC-400) on its own.
@@ -136,17 +143,6 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         femu_aspeed::snapshot::save_ast2600(&machine, path)?;
         eprintln!("[bmc] saved AST2600 snapshot to {}", path.display());
     }
-    fmc.power_off();
-    if let Some(path) = &options.save_flash {
-        std::fs::write(path, fmc.image()).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let violations = fmc.take_violations();
-    for v in &violations {
-        eprintln!("[bmc] flash violation: {v}");
-    }
-    if !violations.is_empty() {
-        options.report.finish(&machine.trace)?;
-        return Err("flash violations".into());
-    }
+    end_flash(&fmc, options, &machine.trace)?;
     outcome.check(options, &machine.trace)
 }

@@ -1,12 +1,15 @@
 //! Runs the processors of an [`Ast2700`] in turns.
 
+use std::cell::Cell;
 use std::io;
 
 use femu_bus::{Clock, HitKind, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
+use super::scu::Coprocessor;
 use super::{Ast2700, DRAM_BASE, Master};
 use femu_aarch64::{CodeCache, Context, Exit, Features, Interrupts, SysReg, Timer};
+use femu_arm::CortexM;
 
 /// Machine time of one turn. Every awake processor runs for this long.
 const TURN_NS: u64 = 2_000;
@@ -16,6 +19,8 @@ const BOOTMCU_NS: u64 = 10;
 /// more than one instruction in two cycles from DRAM.
 const CA35_NS: u64 = 1;
 const CA35_CORES: usize = 4;
+/// Machine time per instruction and SysTick count of a 333 MHz Cortex-M4.
+const M4_NS: u64 = 3;
 /// How far time moves when every processor only waits for it.
 const WAIT_NS: u64 = 1_000;
 /// Device reads in a row, all of the same few registers, that make a loop
@@ -54,8 +59,12 @@ impl PollWatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     Worked,
-    /// Asleep, in reset, or looping until something else happens.
-    Waited,
+    /// Looping until something changes that nobody can foretell.
+    Polled,
+    /// Looping until a device is done, which it will be at this time.
+    AwaitsDevice(u64),
+    /// Only an interrupt goes on from here.
+    Asleep,
 }
 
 /// The bus as one processor sees it for a turn.
@@ -65,11 +74,49 @@ struct Port<'a> {
     trace: &'a mut Trace,
     trace_error: &'a mut Option<io::Error>,
     polls: &'a mut PollWatch,
-    /// A core invalidated translations for the whole cluster.
-    shootdown: &'a mut bool,
+    /// The latest time that a core has read from the system counter.
+    latest_ns: &'a Cell<u64>,
+    /// The core invalidated translations for the whole cluster.
+    shootdown: bool,
+    /// The processor wrote to a device, whose interrupt may have changed.
+    wrote_device: bool,
     master: Master,
     pc: u64,
     counter_hz: u64,
+    /// How far into its turn the processor is.
+    elapsed_ns: u64,
+    /// When the device that software keeps asking will be done.
+    device_done_ns: Option<u64>,
+}
+
+/// What the processors have in common.
+struct Shared {
+    pub soc: Ast2700,
+    pub clock: Clock,
+    pub trace: Trace,
+    trace_error: Option<io::Error>,
+    latest_ns: Cell<u64>,
+}
+
+impl Shared {
+    /// The bus for a turn of `master`.
+    fn port<'a>(&'a mut self, polls: &'a mut PollWatch, master: Master) -> Port<'a> {
+        Port {
+            soc: &mut self.soc,
+            clock: &self.clock,
+            trace: &mut self.trace,
+            trace_error: &mut self.trace_error,
+            polls,
+            latest_ns: &self.latest_ns,
+            shootdown: false,
+            wrote_device: false,
+            master,
+            pc: 0,
+            counter_hz: 0,
+            elapsed_ns: 0,
+            device_done_ns: None,
+        }
+    }
 }
 
 /// The private interrupts of the timers of a core.
@@ -95,7 +142,12 @@ impl Port<'_> {
             return load(ram, at, width);
         }
         self.polls.read(addr);
-        if width == Width::B8 && !Ast2700::is_flash(addr) {
+        if Ast2700::is_flash(addr) {
+            let value = self.access(addr, width, None);
+            self.device_done_ns = self.soc.flash_awaited().or(self.device_done_ns);
+            return value;
+        }
+        if width == Width::B8 {
             // The register buses are 32 bits wide.
             let low = self.access(addr, Width::B4, None);
             return low | self.access(addr + 4, Width::B4, None) << 32;
@@ -103,17 +155,30 @@ impl Port<'_> {
         self.access(addr, width, None)
     }
 
+    /// Why the processor may as well end its turn, if it only waits.
+    fn waiting(&self) -> Option<Turn> {
+        match self.device_done_ns {
+            Some(done) => Some(Turn::AwaitsDevice(done)),
+            None => self.polls.waiting().then_some(Turn::Polled),
+        }
+    }
+
     fn write(&mut self, addr: u64, width: Width, value: u64) {
         if let Some((ram, at)) = self.soc.memory(addr) {
             return store(ram, at, width, value);
         }
         self.polls.write();
-        if width == Width::B8 && !Ast2700::is_flash(addr) {
+        if Ast2700::is_flash(addr) {
+            self.access(addr, width, Some(value));
+            return;
+        }
+        if width == Width::B8 {
             self.access(addr, Width::B4, Some(value & 0xffff_ffff));
             self.access(addr + 4, Width::B4, Some(value >> 32));
         } else {
             self.access(addr, width, Some(value));
         }
+        self.wrote_device = true;
         // DMA and other work that the write started is done at once.
         self.soc.tick();
     }
@@ -187,7 +252,8 @@ impl Port<'_> {
         if let Some(audit) = &mut self.trace.audit {
             audit.record(AccessEvent {
                 target,
-                offset: addr,
+                // By word, so that a scan by bytes does not fill the report.
+                offset: addr & !3,
                 width,
                 write,
                 value,
@@ -274,6 +340,28 @@ impl femu_riscv::Env for Port<'_> {
     }
 }
 
+impl femu_arm::Env for Port<'_> {
+    fn read_phys(&mut self, addr: u32, width: Width) -> u32 {
+        let addr = self.soc.map(self.master, addr);
+        Port::read(self, addr, width) as u32
+    }
+
+    fn write_phys(&mut self, addr: u32, width: Width, value: u32) {
+        let addr = self.soc.map(self.master, addr);
+        Port::write(self, addr, width, value.into());
+    }
+
+    fn fetch_phys(&mut self, addr: u32, width: Width) -> Option<u32> {
+        let addr = self.soc.map(self.master, addr);
+        let (ram, at) = self.soc.memory(addr)?;
+        Some(load(ram, at, width) as u32)
+    }
+
+    fn begin(&mut self, pc: u32) {
+        self.pc = pc.into();
+    }
+}
+
 impl femu_aarch64::Env for Port<'_> {
     #[inline]
     fn ram(&mut self) -> (u64, &mut [u8]) {
@@ -305,7 +393,12 @@ impl femu_aarch64::Env for Port<'_> {
     }
 
     fn counter(&self) -> u64 {
-        ticks(self.clock.now(), self.counter_hz)
+        // The clock stands still for the turn, but the counter must not. Nor
+        // may it be behind what another core read earlier in the same turn.
+        let now = self.clock.now() + self.elapsed_ns;
+        let now = now.max(self.latest_ns.get());
+        self.latest_ns.set(now);
+        ticks(now, self.counter_hz)
     }
 
     fn counter_polled(&mut self) {
@@ -313,7 +406,7 @@ impl femu_aarch64::Env for Port<'_> {
     }
 
     fn paused(&self) -> bool {
-        self.polls.waiting()
+        self.waiting().is_some()
     }
 
     fn timer_output(&mut self, timer: Timer, level: bool) {
@@ -352,10 +445,11 @@ impl femu_aarch64::Env for Port<'_> {
     #[inline]
     fn begin(&mut self, pc: u64) {
         self.pc = pc;
+        self.elapsed_ns += CA35_NS;
     }
 
     fn broadcast_tlbi(&mut self) {
-        *self.shootdown = true;
+        self.shootdown = true;
     }
 }
 
@@ -373,52 +467,54 @@ fn time_of(count: u64, hz: u64) -> u64 {
 struct Ca35 {
     cpu: femu_aarch64::Cpu,
     polls: PollWatch,
-    asleep: bool,
+}
+
+/// A Cortex-M4 that is out of reset.
+struct M4 {
+    which: Coprocessor,
+    cpu: CortexM,
+    polls: PollWatch,
 }
 
 pub struct Machine {
-    pub soc: Ast2700,
+    shared: Shared,
+    m4: Vec<M4>,
     /// Empty until the BootMCU releases the cluster.
     ca35: Vec<Ca35>,
     code: CodeCache,
     pub bootmcu: femu_riscv::Cpu,
     bootmcu_polls: PollWatch,
-    pub clock: Clock,
-    pub trace: Trace,
-    trace_error: Option<io::Error>,
     instructions: u64,
 }
 
 impl Machine {
+    pub fn soc(&mut self) -> &mut Ast2700 {
+        &mut self.shared.soc
+    }
+
     /// Powers the chip on, up to the first instruction from flash.
     pub fn new(mut soc: Ast2700, clock: Clock, trace: Trace) -> Result<Self, String> {
         let entry = soc.boot_rom()?;
         Ok(Self {
-            soc,
+            shared: Shared {
+                latest_ns: Cell::new(0),
+                soc,
+                clock,
+                trace,
+                trace_error: None,
+            },
+            m4: Vec::new(),
             ca35: Vec::new(),
             code: CodeCache::default(),
             bootmcu: femu_riscv::Cpu::new(entry),
             bootmcu_polls: PollWatch::default(),
-            clock,
-            trace,
-            trace_error: None,
             instructions: 0,
         })
     }
 
     fn run_bootmcu(&mut self) -> Result<Turn, StopReason> {
         self.bootmcu_polls.streak = 0;
-        let mut port = Port {
-            soc: &mut self.soc,
-            clock: &self.clock,
-            trace: &mut self.trace,
-            trace_error: &mut self.trace_error,
-            polls: &mut self.bootmcu_polls,
-            shootdown: &mut false,
-            master: Master::BootMcu,
-            pc: 0,
-            counter_hz: 0,
-        };
+        let mut port = self.shared.port(&mut self.bootmcu_polls, Master::BootMcu);
         for _ in 0..TURN_NS / BOOTMCU_NS {
             self.bootmcu.step(&mut port).map_err(|trap| match trap {
                 femu_riscv::Trap::Unimplemented(what) => {
@@ -426,8 +522,11 @@ impl Machine {
                 }
                 femu_riscv::Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(addr.into()),
             })?;
-            if self.bootmcu.halted || port.polls.waiting() {
-                return Ok(Turn::Waited);
+            if self.bootmcu.halted {
+                return Ok(Turn::Asleep);
+            }
+            if let Some(waiting) = port.waiting() {
+                return Ok(waiting);
             }
             self.instructions += 1;
         }
@@ -437,19 +536,9 @@ impl Machine {
     fn run_ca35(&mut self, n: usize) -> Result<Turn, StopReason> {
         let core = &mut self.ca35[n];
         core.polls.streak = 0;
-        let counter_hz = self.soc.scu0.counter_hz();
-        let mut shootdown = false;
-        let mut port = Port {
-            soc: &mut self.soc,
-            clock: &self.clock,
-            trace: &mut self.trace,
-            trace_error: &mut self.trace_error,
-            polls: &mut core.polls,
-            shootdown: &mut shootdown,
-            master: Master::Ca35(n),
-            pc: 0,
-            counter_hz,
-        };
+        let counter_hz = self.shared.soc.scu0.counter_hz();
+        let mut port = self.shared.port(&mut core.polls, Master::Ca35(n));
+        port.counter_hz = counter_hz;
         let budget = TURN_NS / CA35_NS;
         let mut left = budget;
         let exit =
@@ -461,7 +550,8 @@ impl Machine {
                     }
                     femu_aarch64::Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(addr),
                 })?;
-        core.asleep = exit == Exit::Sleeping;
+        let waiting = port.waiting();
+        let shootdown = port.shootdown;
         self.instructions += budget - left;
         if shootdown {
             for (_, other) in self.ca35.iter_mut().enumerate().filter(|(i, _)| *i != n) {
@@ -470,62 +560,161 @@ impl Machine {
         }
         Ok(match exit {
             Exit::Budget => Turn::Worked,
-            Exit::Paused | Exit::Sleeping | Exit::Yielded => Turn::Waited,
+            Exit::Sleeping => Turn::Asleep,
+            Exit::Paused | Exit::Yielded => waiting.unwrap_or(Turn::Polled),
         })
+    }
+
+    fn run_m4(&mut self, n: usize) -> Result<Turn, StopReason> {
+        let core = &mut self.m4[n];
+        core.polls.streak = 0;
+        let now = self.shared.clock.now();
+        core.cpu
+            .update(now, self.shared.soc.nvic_levels(core.which));
+        let master = Master::Coprocessor(core.which);
+        let mut port = self.shared.port(&mut core.polls, master);
+        for _ in 0..TURN_NS / M4_NS {
+            core.cpu.step(&mut port).map_err(|trap| match trap {
+                femu_arm::Trap::Unimplemented(what) => {
+                    StopReason::Unimplemented(format!("{}: {what}", master.name()))
+                }
+                femu_arm::Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(addr.into()),
+            })?;
+            // A handler that quiets its device must not run again.
+            if std::mem::take(&mut port.wrote_device) {
+                core.cpu.update(now, port.soc.nvic_levels(core.which));
+            }
+            if core.cpu.reset_requested() {
+                let what = format!("{}: a reset through AIRCR", master.name());
+                return Err(StopReason::Unimplemented(what));
+            }
+            for report in core.cpu.take_reports() {
+                port.trace.at = Pc::Flat(port.pc);
+                port.trace
+                    .firmware_event(format_args!("{} {report}", master.name()))
+                    .map_err(StopReason::Trace)?;
+            }
+            if core.cpu.sleeping() {
+                return Ok(Turn::Asleep);
+            }
+            if let Some(waiting) = port.waiting() {
+                return Ok(waiting);
+            }
+            self.instructions += 1;
+        }
+        Ok(Turn::Worked)
+    }
+
+    fn release_coprocessors(&mut self) {
+        for which in [Coprocessor::Ssp, Coprocessor::Tsp] {
+            let started = self.m4.iter().any(|core| core.which == which);
+            if self.shared.soc.scu0.coprocessor_running(which) == started {
+                continue;
+            }
+            if started {
+                self.m4.retain(|core| core.which != which);
+                continue;
+            }
+            let mut polls = PollWatch::default();
+            let mut port = self.shared.port(&mut polls, Master::Coprocessor(which));
+            let cpu = CortexM::reset(&mut port, M4_NS);
+            self.m4.push(M4 { which, cpu, polls });
+        }
     }
 
     /// Starts the cores that firmware released since the last turn.
     fn release_cores(&mut self) {
-        if self.ca35.is_empty() && self.soc.scu0.ca35_released() {
+        self.release_coprocessors();
+        if self.ca35.is_empty() && self.shared.soc.scu0.ca35_released() {
             self.ca35 = (0..CA35_CORES)
                 .map(|n| Ca35 {
                     cpu: femu_aarch64::Cpu::new(Features {
                         core: n as u8,
-                        reset_vector: self.soc.scu0.reset_vector(n),
+                        reset_vector: self.shared.soc.scu0.reset_vector(n),
                     }),
                     polls: PollWatch::default(),
-                    asleep: false,
                 })
                 .collect();
         }
     }
 
+    /// Starts over from the mask ROMs if a watchdog ran out.
+    fn reset_if_asked(&mut self) -> Result<(), StopReason> {
+        let Some(cause) = self.shared.soc.take_reset() else {
+            return Ok(());
+        };
+        let extent = if cause.full { "chip" } else { "SoC" };
+        self.shared
+            .trace
+            .firmware_event(format_args!("RESET of the {extent} by WDT{}", cause.number))
+            .map_err(StopReason::Trace)?;
+        self.shared.soc.reset(cause);
+        let entry = self.shared.soc.boot_rom().map_err(StopReason::Fault)?;
+        self.bootmcu = femu_riscv::Cpu::new(entry);
+        self.bootmcu_polls = PollWatch::default();
+        self.ca35.clear();
+        self.m4.clear();
+        self.code = CodeCache::default();
+        Ok(())
+    }
+
     /// Gives every processor a turn, then lets the time of it pass.
     fn turn(&mut self) -> Result<(), StopReason> {
-        self.soc.tick();
-        for event in self.soc.caliptra.take_events() {
-            self.trace
+        self.shared.soc.tick();
+        self.reset_if_asked()?;
+        for event in self.shared.soc.caliptra.take_events() {
+            self.shared
+                .trace
                 .firmware_event(format_args!("{event}"))
                 .map_err(StopReason::Trace)?;
         }
         self.release_cores();
-        let mut worked = self.run_bootmcu()? == Turn::Worked;
-        for n in 0..self.ca35.len() {
-            worked |= self.run_ca35(n)? == Turn::Worked;
+        let mut turns = vec![self.run_bootmcu()?];
+        for n in 0..self.m4.len() {
+            turns.push(self.run_m4(n)?);
         }
-        if let Some(error) = self.trace_error.take() {
+        for n in 0..self.ca35.len() {
+            turns.push(self.run_ca35(n)?);
+        }
+        if let Some(error) = self.shared.trace_error.take() {
             return Err(StopReason::Trace(error));
         }
-        let all_asleep = self.bootmcu.halted && self.ca35.iter().all(|core| core.asleep);
-        let elapsed = if worked {
-            TURN_NS
-        } else if all_asleep {
-            let now = self.clock.now();
-            let next = self.next_event_ns().ok_or(StopReason::Halted)?;
-            next.saturating_sub(now).max(1)
-        } else {
-            WAIT_NS
-        };
+        let elapsed = self.time_to_pass(&turns)?;
         self.instructions += 1;
-        self.clock.advance(elapsed);
+        // No core may see the counter go back.
+        let latest = self.shared.latest_ns.get();
+        let seen = latest.saturating_sub(self.shared.clock.now());
+        self.shared.clock.advance(elapsed.max(seen));
         Ok(())
     }
 
+    /// How long to let pass after everyone had a turn. If all processors only
+    /// wait, that is until the first of them can go on.
+    fn time_to_pass(&self, turns: &[Turn]) -> Result<u64, StopReason> {
+        if turns.contains(&Turn::Worked) {
+            return Ok(TURN_NS);
+        }
+        if turns.contains(&Turn::Polled) {
+            return Ok(WAIT_NS);
+        }
+        let devices = turns.iter().filter_map(|turn| match turn {
+            Turn::AwaitsDevice(done) => Some(*done),
+            _ => None,
+        });
+        let next = devices.chain(self.next_event_ns()).min();
+        let next = next.ok_or(StopReason::Halted)?;
+        Ok(next.saturating_sub(self.shared.clock.now()).max(1))
+    }
+
     fn next_event_ns(&self) -> Option<u64> {
-        let hz = self.soc.scu0.counter_hz();
+        let hz = self.shared.soc.scu0.counter_hz();
         let timers = self.ca35.iter().filter_map(|core| core.cpu.next_timer());
         let timers = timers.map(|count| time_of(count, hz));
-        timers.chain(self.soc.next_event_ns()).min()
+        let ticks = self.m4.iter().filter_map(|core| core.cpu.next_event_ns());
+        timers
+            .chain(ticks)
+            .chain(self.shared.soc.next_event_ns())
+            .min()
     }
 }
 
@@ -567,15 +756,15 @@ impl Runnable for Machine {
     }
 
     fn trace(&self) -> &Trace {
-        &self.trace
+        &self.shared.trace
     }
 
     fn trace_mut(&mut self) -> &mut Trace {
-        &mut self.trace
+        &mut self.shared.trace
     }
 
     fn peek_memory(&mut self, addr: u64, buf: &mut [u8]) -> usize {
-        let Some((ram, at)) = self.soc.memory(addr) else {
+        let Some((ram, at)) = self.shared.soc.memory(addr) else {
             return 0;
         };
         let len = buf.len().min(ram.len().saturating_sub(at));
@@ -583,10 +772,17 @@ impl Runnable for Machine {
         len
     }
 
-    fn report_gaps(&mut self) {}
+    fn report_gaps(&mut self) {
+        if let Some(audit) = &mut self.shared.trace.audit {
+            self.shared.soc.report_gaps(audit);
+        }
+    }
 
     fn dump_state(&self) {
         eprintln!("bootmcu:\n{}", self.bootmcu);
+        for core in &self.m4 {
+            eprintln!("{}:\n{}", Master::Coprocessor(core.which).name(), core.cpu);
+        }
         for (n, core) in self.ca35.iter().enumerate() {
             eprintln!("ca35.{n}:\n{}", core.cpu);
         }

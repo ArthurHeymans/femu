@@ -24,12 +24,18 @@ mod reg {
 }
 
 pub struct Dramc {
+    /// Commands to the DRAM that were done at once, without one.
+    pub(super) assumed_commands: u64,
+    /// Memory tests that passed without a test.
+    pub(super) assumed_tests: u64,
     regs: [u32; 0x1000 / 4],
 }
 
 impl Default for Dramc {
     fn default() -> Self {
         Self {
+            assumed_commands: 0,
+            assumed_tests: 0,
             regs: [0; 0x1000 / 4],
         }
     }
@@ -74,15 +80,18 @@ impl Device for Dramc {
                 const PHY_INIT_START: u32 = 1 << 0;
                 const SELF_REFRESH_START: u32 = 1 << 1;
                 if value & PHY_INIT_START != 0 {
+                    self.assumed_commands += 1;
                     self.raise(irq::PHY_INIT_DONE);
                 }
                 if value & SELF_REFRESH_START != 0 {
+                    self.assumed_commands += 1;
                     self.raise(irq::SELF_REFRESH_DONE);
                 }
                 self.set(offset, value & !(PHY_INIT_START | SELF_REFRESH_START));
             }
             reg::MODE_CONTROL => {
                 if value & 1 != 0 {
+                    self.assumed_commands += 1;
                     self.raise(irq::MODE_REGISTER_DONE);
                 }
                 self.set(offset, value & !1);
@@ -91,6 +100,7 @@ impl Device for Dramc {
                 const START: u32 = 1 << 0;
                 const PASSED: u32 = 1 << 8;
                 if value & START != 0 {
+                    self.assumed_tests += 1;
                     self.set(reg::BIST_RESULT, PASSED);
                     self.raise(irq::BIST_DONE);
                 }
@@ -109,7 +119,12 @@ impl Device for Dramc {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        // The report is about the whole run.
+        *self = Self {
+            assumed_commands: self.assumed_commands,
+            assumed_tests: self.assumed_tests,
+            ..Self::default()
+        };
     }
 }
 
@@ -130,6 +145,8 @@ mod phy {
 /// The PHY. The training firmware that the BootMCU loads is not executed:
 /// the PHY reports success once that firmware is loaded and started.
 pub struct DdrPhy {
+    /// Trainings that succeeded without being run.
+    pub(super) assumed_trainings: u64,
     words: Vec<u16>,
 }
 
@@ -138,7 +155,10 @@ impl Default for DdrPhy {
         let mut words = vec![0; phy::WORDS];
         words[phy::MESSAGE_PENDING_N] = 1;
         words[phy::MICRO_RESET] = 9;
-        Self { words }
+        Self {
+            assumed_trainings: 0,
+            words,
+        }
     }
 }
 
@@ -152,6 +172,7 @@ impl DdrPhy {
         match at {
             phy::MESSAGE_PENDING_N | phy::MESSAGE => self.words[at] = old,
             phy::MICRO_RESET if value == 0 && old != 0 && self.firmware_loaded() => {
+                self.assumed_trainings += 1;
                 self.words[phy::MESSAGE] = phy::TRAINING_PASSED;
                 self.words[phy::MESSAGE_PENDING_N] = 0;
             }
@@ -199,7 +220,10 @@ impl Device for DdrPhy {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            assumed_trainings: self.assumed_trainings,
+            ..Self::default()
+        };
     }
 }
 

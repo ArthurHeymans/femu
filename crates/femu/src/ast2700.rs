@@ -2,36 +2,80 @@
 
 use std::error::Error;
 
-use femu_aspeed::ast2700::{Ast2700, Config, Machine, rom};
-use femu_bus::Clock;
-use femu_core::Trace;
+use std::io::{self, Write};
 
+use femu_aspeed::ast2700::{Ast2700, Config, Consoles, Machine, rom};
+use femu_bus::Clock;
+use femu_core::{Runnable, Trace};
+
+use crate::ast2500::end_flash;
 use crate::cli::Options;
 use crate::runner;
 
-pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
+/// Prints whole lines of a second console with the name of who wrote them.
+struct Prefixed {
+    name: &'static str,
+    line: Vec<u8>,
+}
+
+impl Prefixed {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            line: Vec::new(),
+        }
+    }
+}
+
+impl Write for Prefixed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for &byte in bytes {
+            if byte != b'\n' {
+                self.line.push(byte);
+                continue;
+            }
+            let line = String::from_utf8_lossy(&self.line);
+            eprintln!("[{}] {}", self.name, line.trim_end());
+            self.line.clear();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn run(options: &Options, mut flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
     let revision = rom::revision_of(&flash)
         .ok_or("no AST2700 boot image: expected an A2 container or an A1 firmware header")?;
+    let config = Config::dcscm(revision);
+    if flash.len() > config.flash_size {
+        return Err("the image does not fit the 128 MiB flash of the card".into());
+    }
+    // What the image does not cover stays erased.
+    flash.resize(config.flash_size, 0xff);
     let clock = Clock::new();
     let soc = Ast2700::new(
-        Config::dcscm(revision),
+        config,
         flash,
         clock.clone(),
-        options.console.writer(),
+        Consoles {
+            main: options.console.writer(),
+            ssp: Box::new(Prefixed::new("ssp")),
+            tsp: Box::new(Prefixed::new("tsp")),
+        },
     );
     let mut machine = Machine::new(soc, clock, trace)?;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        if m.soc.uart12.rx_empty()
+        if m.soc().console().rx_empty()
             && let Some(byte) = options.console.next_input()
         {
-            m.soc.uart12.receive(&[byte]);
+            m.soc().console().receive(&[byte]);
         }
         false
     })?;
-    if let Some(path) = &options.save_flash {
-        machine.soc.fmc.power_off();
-        std::fs::write(path, machine.soc.fmc.image())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    outcome.check(options, &machine.trace)
+    let flash = machine.soc().flash().clone();
+    end_flash(&flash, options, machine.trace())?;
+    outcome.check(options, machine.trace())
 }
