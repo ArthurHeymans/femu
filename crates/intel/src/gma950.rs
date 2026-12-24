@@ -9,8 +9,8 @@ use femu_bus::{Device, Width};
 /// Display MMIO BAR 0 size on 945GM (512 KiB).
 pub const MMIO_LEN: u64 = 0x8_0000;
 /// Virtual offsets used by I945Ich7::port() for 00:02.0 BAR 1 (IOBAR index/data).
-pub const IO_INDEX: u64 = MMIO_LEN;
-pub const IO_DATA: u64 = MMIO_LEN + 4;
+pub const IO_INDEX: u64 = 1 << 20;
+pub const IO_DATA: u64 = IO_INDEX + 4;
 
 const GMBUS0: u64 = 0x5100;
 const GMBUS1: u64 = 0x5104;
@@ -113,6 +113,16 @@ impl Gma950 {
             edid_remaining: 0,
             stop_after: false,
         }
+    }
+
+    /// Translates an aperture offset through the GM965 page table in the upper
+    /// half of GTTMMADR. `None` if the page is not mapped.
+    pub(crate) fn gm965_translate(&self, offset: u64) -> Option<u64> {
+        const GTT: u64 = 0x8_0000;
+        let pte = *self.regs.get(&(GTT + (offset >> 12) * 4))?;
+        // Bits 10:4 carry physical address bits 38:32.
+        let high = u64::from(pte >> 4 & 0x7f) << 32;
+        (pte & 1 != 0).then_some(high | u64::from(pte & 0xffff_f000) | offset & 0xfff)
     }
 
     fn write_gmbus1(&mut self, value: u32) {
