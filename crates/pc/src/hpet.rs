@@ -47,7 +47,7 @@ const INT_ROUTE_CAP_0_23: u64 = 0x00ff_ffff;
 const TN_CFG_RW_MASK: u64 = 0x0000_0000_0000_7fcf;
 
 /// HPET timer comparator state.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct HpetTimer {
     config: u64,
     comparator: u64,
@@ -56,6 +56,19 @@ struct HpetTimer {
     /// Set by `VAL_SET_CNF` (bit 6) in periodic mode: the next comparator write
     /// loads the accumulator, and the write after sets the period.
     val_set_next_period: bool,
+}
+
+impl Default for HpetTimer {
+    fn default() -> Self {
+        Self {
+            config: 0,
+            // IA-PC HPET 1.0a §2.3.8: timer comparator resets to all 1s.
+            comparator: u64::MAX,
+            period: 0,
+            armed: false,
+            val_set_next_period: false,
+        }
+    }
 }
 
 /// Decodes a timer register offset into `(timer_index, is_config)`.
@@ -327,6 +340,9 @@ impl Device for Hpet {
                             val
                         }
                     };
+                    let mask_mode = |val: u64| {
+                        if mode32 { u64::from(val as u32) } else { val }
+                    };
                     if periodic && TN_CFG::VAL_SET.is_set(t.config) {
                         // VAL_SET_CNF is set: write loads the comparator (and default period
                         // for single-write callers like AmiHpetTimer), then auto-clears.
@@ -334,20 +350,20 @@ impl Device for Hpet {
                         // without overwriting the initial expiry.
                         let next = (t.comparator & !mask) | shifted;
                         t.comparator = wrap_comparator(next);
-                        t.period = next;
+                        t.period = mask_mode(next);
                         t.val_set_next_period = true;
                         t.config &= !TN_CFG::VAL_SET.val(1).value;
                         t.armed = true;
                     } else if periodic && t.val_set_next_period {
                         // Second write after VAL_SET_CNF loads the period.
-                        t.period = (t.period & !mask) | shifted;
+                        t.period = mask_mode((t.period & !mask) | shifted);
                         t.val_set_next_period = false;
                         t.armed = true;
                     } else {
                         let next = (t.comparator & !mask) | shifted;
                         t.comparator = wrap_comparator(next);
                         if periodic {
-                            t.period = next;
+                            t.period = mask_mode(next);
                         }
                         t.armed = true;
                     }
