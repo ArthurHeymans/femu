@@ -684,6 +684,55 @@ impl Device for PcieFunction {
             self.write_single(addr, Width::B1, u64::from(byte));
         }
     }
+
+    fn reset(&mut self) {
+        let pin = self.header.interrupt_pin.get();
+        let cap_ptr = self.header.capabilities_ptr.get();
+        let cap_status = self.header.status.get() & PCI_STATUS_CAP_LIST;
+        self.header.reset();
+        self.header.interrupt_pin.set(pin);
+        self.header.capabilities_ptr.set(cap_ptr);
+        self.header.status.set(cap_status);
+        self.specific.reset();
+        if let Some((_, msi)) = &mut self.msi {
+            // Preserve RO capability bits (bit 7 = 64-bit, bits 3:1 = MMC);
+            // clear only the writable bits matching #[reg(2, mask = 0x71)].
+            let ctrl = msi.control.get() & !0x71;
+            msi.control.set(ctrl);
+            msi.addr_lo.set(0);
+            msi.addr_hi.set(0);
+            msi.data.set(0);
+        }
+        if let Some((_, pm)) = &mut self.pm {
+            pm.control.set(0);
+        }
+        if let Some(rp) = &mut self.pcie_root_port {
+            rp.root_ctl = 0;
+            let base = rp.cap_offset - HEADER_LEN;
+            self.specific
+                .write(base, Width::B4, u64::from(rp.cap_header));
+            self.specific.write(
+                base + PCIE_CAP_LINK_CAP_OFF,
+                Width::B4,
+                u64::from(rp.link_cap),
+            );
+            self.specific.write(
+                base + PCIE_CAP_LINK_STS_OFF,
+                Width::B2,
+                u64::from(rp.link_status),
+            );
+            self.specific.write(
+                base + PCIE_CAP_SLOT_STS_OFF,
+                Width::B2,
+                u64::from(rp.slot_status),
+            );
+            self.specific.write(
+                base + PCIE_CAP_ROOT_CAP_OFF,
+                Width::B2,
+                u64::from(rp.root_cap),
+            );
+        }
+    }
 }
 
 /// Configuration mechanism #1: the address register at port CF8h. Data

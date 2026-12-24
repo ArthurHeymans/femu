@@ -371,6 +371,14 @@ pub trait PciEndpoint: Any {
         Vec::new()
     }
 
+    /// Resets endpoint configuration and BAR state on platform warm reset.
+    fn reset_endpoint(&mut self) {
+        self.config_mut().reset();
+        if let Some(dev) = self.bar_device() {
+            dev.reset();
+        }
+    }
+
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -1049,6 +1057,23 @@ impl PciFabric {
         }
     }
 
+    pub fn remove_endpoint(&mut self, bdf: Bdf) -> Option<Box<dyn PciEndpoint>> {
+        self.endpoints.remove(&bdf)
+    }
+
+    pub fn bdfs(&self) -> Vec<Bdf> {
+        self.endpoints.keys().copied().collect()
+    }
+
+    pub fn reset_endpoints(&mut self) {
+        self.violations.clear();
+        self.handoff_armed = false;
+        self.dma.set_quiesced(false);
+        for ep in self.endpoints.values_mut() {
+            ep.reset_endpoint();
+        }
+    }
+
     pub fn strict_function(&self, bdf: Bdf) -> Option<&StrictPcieFunction> {
         self.endpoints
             .get(&bdf)
@@ -1187,7 +1212,25 @@ impl PciFabric {
 
     /// Routes an MMIO BAR access, enforcing endpoint decode and ancestor bridge windows.
     pub fn mmio_hit(&mut self, addr: u64) -> Option<Hit<'_>> {
+        self.mmio_hit_except(addr, |_| false)
+    }
+
+    fn reachable_except(&self, bdf: Bdf, skip: &impl Fn(Bdf) -> bool) -> bool {
+        if skip(bdf) {
+            return false;
+        }
+        self.ancestor_bridges(bdf.bus)
+            .is_some_and(|chain| chain.into_iter().all(|bridge| !skip(bridge)))
+    }
+
+    /// Routes an MMIO BAR access, skipping endpoints matched by `skip` (or behind
+    /// a skipped ancestor bridge).
+    pub fn mmio_hit_except(&mut self, addr: u64, skip: impl Fn(Bdf) -> bool) -> Option<Hit<'_>> {
         let target = self.endpoints.iter().find_map(|(&bdf, ep)| {
+            if !self.reachable_except(bdf, &skip) || ep.config().command.get() & CMD_MEM_ENABLE == 0
+            {
+                return None;
+            }
             let (bar, off) = ep.mmio_windows().into_iter().find_map(|(bar, base, len)| {
                 let off = addr.checked_sub(base).filter(|o| *o < len)?;
                 Some((bar, off))
@@ -1204,7 +1247,17 @@ impl PciFabric {
 
     /// Routes an I/O BAR access, enforcing endpoint decode and ancestor bridge I/O windows.
     pub fn pio_hit(&mut self, port: u16) -> Option<Hit<'_>> {
+        self.pio_hit_except(port, |_| false)
+    }
+
+    /// Routes an I/O BAR access, skipping endpoints matched by `skip` (or behind
+    /// a skipped ancestor bridge).
+    pub fn pio_hit_except(&mut self, port: u16, skip: impl Fn(Bdf) -> bool) -> Option<Hit<'_>> {
         let target = self.endpoints.iter().find_map(|(&bdf, ep)| {
+            if !self.reachable_except(bdf, &skip) || ep.config().command.get() & CMD_IO_ENABLE == 0
+            {
+                return None;
+            }
             let (bar, off) = ep.io_windows().into_iter().find_map(|(bar, base, len)| {
                 let off = port.checked_sub(base).filter(|o| *o < len)?;
                 Some((bar, u64::from(off)))
@@ -1242,12 +1295,21 @@ impl PciFabric {
     /// Ticks every endpoint in the fabric, ALWAYS advancing device time while
     /// enforcing endpoint + ancestor-bridge BME permission at the [`PciDma`] boundary.
     pub fn tick_all(&mut self, ram: &mut Ram) {
+        self.tick_all_except(ram, |_| false);
+    }
+
+    /// Ticks every endpoint not matched by `skip`, keeping endpoint time running
+    /// even when an ancestor bridge's bus number is unconfigured, while gating
+    /// BME at the [`PciDma`] boundary.
+    pub fn tick_all_except(&mut self, ram: &mut Ram, skip: impl Fn(Bdf) -> bool) {
         let bdfs: Vec<(Bdf, bool)> = self
             .endpoints
             .iter()
+            .filter(|&(&bdf, _)| !skip(bdf))
             .map(|(&bdf, ep)| {
                 let ep_bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
-                let allowed = ep_bme && self.bme_forwarded(bdf.bus);
+                let ancestor_ok = self.reachable_except(bdf, &skip);
+                let allowed = ep_bme && ancestor_ok && self.bme_forwarded(bdf.bus);
                 (bdf, allowed)
             })
             .collect();

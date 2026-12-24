@@ -104,6 +104,10 @@ impl Device for I8259 {
     fn name(&self, offset: u64) -> Option<String> {
         Some(if offset == 0 { "command" } else { "data" }.into())
     }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Master and slave, with the slave on the master's input 2.
@@ -236,6 +240,15 @@ impl Device for Pic {
             }
             .into(),
         )
+    }
+
+    fn reset(&mut self) {
+        self.master.reset();
+        self.slave.reset();
+        for line in &self.inputs {
+            line.set(false);
+            let _ = line.take_edge();
+        }
     }
 }
 

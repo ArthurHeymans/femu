@@ -44,6 +44,12 @@ impl AddressMap {
         Self::default()
     }
 
+    pub fn reset(&mut self) {
+        for region in &mut self.regions {
+            region.device.reset();
+        }
+    }
+
     pub fn map(
         &mut self,
         base: u64,

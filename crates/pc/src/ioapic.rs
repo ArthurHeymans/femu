@@ -9,8 +9,8 @@ use femu_bus::{Device, Width};
 
 /// Default interrupt inputs (standard 82093AA / FCH IO-APIC).
 pub const PINS: usize = 24;
-/// Maximum supported interrupt inputs (32 for AMD NBIO IO-APICs).
-pub const MAX_PINS: usize = 32;
+/// Maximum supported interrupt inputs (32 for AMD NBIO, 120 for Intel PCH IO-APICs).
+pub const MAX_PINS: usize = 120;
 /// An entry is masked after reset.
 const MASKED: u64 = 1 << 16;
 /// Trigger mode bit in a redirection entry (0 = edge, 1 = level).
@@ -37,18 +37,27 @@ impl IdWidth {
     }
 }
 
+/// Whether `IOAPICVER[23:16]` (max redirection entry) can still be programmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Redirection {
+    Fixed,
+    WriteOnce,
+    Locked,
+}
+
 pub struct IoApic {
     index: u8,
     id: u32,
     id_width: IdWidth,
     pins: usize,
+    redirection_policy: Redirection,
     pub redirection: [u64; MAX_PINS],
     /// Latched pending edge interrupts.
-    pending: u32,
+    pending: u128,
     /// Current asserted level of each input pin.
-    line_level: u32,
+    line_level: u128,
     /// Level-triggered interrupts currently in service awaiting LAPIC EOI.
-    remote_irr: u32,
+    remote_irr: u128,
 }
 
 impl Default for IoApic {
@@ -58,6 +67,7 @@ impl Default for IoApic {
             id: 0,
             id_width: IdWidth::Four,
             pins: PINS,
+            redirection_policy: Redirection::Fixed,
             redirection: [MASKED; MAX_PINS],
             pending: 0,
             line_level: 0,
@@ -77,12 +87,22 @@ impl IoApic {
         Self::with_8bit_id_and_pins(PINS)
     }
 
-    /// An I/O APIC with an 8-bit ID field and `pins` inputs (`1..=32`).
+    /// An I/O APIC with an 8-bit ID field and `pins` inputs (`1..=120`).
     pub fn with_8bit_id_and_pins(pins: usize) -> Self {
         assert!((1..=MAX_PINS).contains(&pins));
         Self {
             id_width: IdWidth::Eight,
             pins,
+            ..Self::default()
+        }
+    }
+
+    /// An Intel PCH I/O APIC with an 8-bit ID field and write-once `IOAPICVER[23:16]`
+    /// (allowing firmware to configure up to 120 redirection entries on 100-series+ PCH).
+    pub fn with_intel_pch() -> Self {
+        Self {
+            id_width: IdWidth::Eight,
+            redirection_policy: Redirection::WriteOnce,
             ..Self::default()
         }
     }
@@ -100,7 +120,7 @@ impl IoApic {
     /// An edge on interrupt input pin (`0..self.pins`).
     pub fn raise(&mut self, pin: u8) {
         if usize::from(pin) < self.pins && self.redirection[usize::from(pin)] & MASKED == 0 {
-            self.pending |= 1u32 << pin;
+            self.pending |= 1u128 << pin;
         }
     }
 
@@ -115,7 +135,7 @@ impl IoApic {
         if idx >= self.pins {
             return;
         }
-        let bit = 1u32 << pin;
+        let bit = 1u128 << pin;
         let was_asserted = (self.line_level & bit) != 0;
         if asserted {
             self.line_level |= bit;
@@ -136,7 +156,7 @@ impl IoApic {
     /// Broadcast EOI for `vector` with an RTE-to-vector resolver (e.g. IOMMU IRTE).
     pub fn eoi_with(&mut self, vector: u8, mut resolve: impl FnMut(u64) -> Option<u8>) {
         for pin in 0..self.pins {
-            let bit = 1u32 << pin;
+            let bit = 1u128 << pin;
             if (self.remote_irr & bit) != 0 && resolve(self.redirection[pin]) == Some(vector) {
                 self.remote_irr &= !bit;
             }
@@ -149,7 +169,7 @@ impl IoApic {
         let mut pins = self.pending | (self.line_level & !self.remote_irr);
         std::iter::from_fn(move || {
             let pin = pins.checked_ilog2()?;
-            pins &= !(1 << pin);
+            pins &= !(1u128 << pin);
             Some(pin as usize)
         })
     }
@@ -163,7 +183,7 @@ impl IoApic {
         if (entry & MASKED) != 0 {
             return None;
         }
-        let bit = 1u32 << pin;
+        let bit = 1u128 << pin;
         let active = if (entry & LEVEL_TRIGGERED) != 0 {
             (self.line_level & bit) != 0 && (self.remote_irr & bit) == 0
         } else {
@@ -223,7 +243,7 @@ impl IoApic {
         let (pin, vec) = (0..self.pins)
             .filter_map(|pin| self.pin_ready_with(pin, &mut resolve).map(|vec| (pin, vec)))
             .max_by_key(|&(_, vec)| vec)?;
-        let bit = 1u32 << pin;
+        let bit = 1u128 << pin;
         if (self.redirection[pin] & LEVEL_TRIGGERED) != 0 {
             self.remote_irr |= bit;
         } else {
@@ -247,7 +267,7 @@ impl Device for IoApic {
             (Self::DATA, 1, _) => u64::from(0x20 | ((self.pins as u32 - 1) << 16)),
             (Self::DATA, _, Some((pin, shift))) => {
                 let mut entry = self.redirection[pin];
-                if (self.remote_irr & (1u32 << pin)) != 0 {
+                if (self.remote_irr & (1u128 << pin)) != 0 {
                     entry |= REMOTE_IRR;
                 }
                 entry >> shift & 0xffff_ffff
@@ -256,11 +276,22 @@ impl Device for IoApic {
         }
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
         match (offset, self.index, self.entry(self.index)) {
             (Self::INDEX, ..) => self.index = value as u8,
-            (Self::DATA, 0, _) => self.id = value as u32 & self.id_width.mask(),
-            (Self::DATA, _, Some((pin, shift))) => {
+            (Self::DATA, 0, _) if width == Width::B4 => {
+                self.id = value as u32 & self.id_width.mask();
+            }
+            (Self::DATA, 1, _)
+                if width == Width::B4 && self.redirection_policy == Redirection::WriteOnce =>
+            {
+                let mre = ((value >> 16) & 0xff) as usize;
+                if mre < MAX_PINS {
+                    self.pins = mre + 1;
+                }
+                self.redirection_policy = Redirection::Locked;
+            }
+            (Self::DATA, _, Some((pin, shift))) if width == Width::B4 => {
                 let writable = ENTRY_WRITABLE & 0xffff_ffff << shift;
                 let entry = &mut self.redirection[pin];
                 *entry = *entry & !writable | value << shift & writable;
@@ -274,10 +305,19 @@ impl Device for IoApic {
 
     fn reset(&mut self) {
         let id_width = self.id_width;
-        let pins = self.pins;
+        let redirection_policy = match self.redirection_policy {
+            Redirection::Fixed => Redirection::Fixed,
+            Redirection::WriteOnce | Redirection::Locked => Redirection::WriteOnce,
+        };
+        let pins = if redirection_policy == Redirection::WriteOnce {
+            PINS
+        } else {
+            self.pins
+        };
         *self = Self {
             id_width,
             pins,
+            redirection_policy,
             ..Self::default()
         };
     }

@@ -237,6 +237,15 @@ impl Device for Pit {
             _ => "system_control".into(),
         })
     }
+
+    fn reset(&mut self) {
+        self.channels = Default::default();
+        self.signalled = 0;
+        self.gate2 = false;
+        self.speaker = false;
+        self.interrupt.set(false);
+        let _ = self.interrupt.take_edge();
+    }
 }
 
 #[cfg(test)]

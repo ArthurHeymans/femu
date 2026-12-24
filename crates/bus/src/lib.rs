@@ -95,7 +95,7 @@ mod peripheral;
 mod reg;
 mod signal;
 
-pub use block::Latch;
+pub use block::{Latch, SparseRegs};
 pub use dma::{DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma};
 /// Implements [`Device`] for a struct from its `#[reg]` and `#[block]`
 /// fields. See the [crate documentation](crate#writing-a-device).
