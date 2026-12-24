@@ -45,10 +45,7 @@ enum HostRelease<H: femu_pc::Chipset, B> {
         released: bool,
     },
     /// Board power/reset GPIOs control the host across power cycles.
-    Board {
-        board: Board<H, B>,
-        running: bool,
-    },
+    Board { board: Board<H, B>, running: bool },
 }
 
 /// Co-simulated server system: x86 host + ARM BMC on one shared clock.

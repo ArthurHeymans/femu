@@ -56,6 +56,7 @@ pub(crate) enum BoardKind {
     S8040,
     S4056Genoa,
     S4056Turin,
+    Turin2d24tm3,
 }
 
 impl BoardKind {
@@ -67,8 +68,9 @@ impl BoardKind {
             "s8040" => Ok(Self::S8040),
             "s4056-genoa" | "s4056" => Ok(Self::S4056Genoa),
             "s4056-turin" => Ok(Self::S4056Turin),
+            "turin2d24tm3" => Ok(Self::Turin2d24tm3),
             other => Err(format!(
-                "unknown board {other:?}; expected one of: mj11, s8030-rome, s8030-milan, s8040, s4056-genoa, s4056-turin"
+                "unknown board {other:?}; expected one of: mj11, s8030-rome, s8030-milan, s8040, s4056-genoa, s4056-turin, turin2d24tm3"
             )),
         }
     }
@@ -81,6 +83,7 @@ impl BoardKind {
             Self::S8040 => "s8040",
             Self::S4056Genoa => "s4056-genoa",
             Self::S4056Turin => "s4056-turin",
+            Self::Turin2d24tm3 => "turin2d24tm3",
         }
     }
 }
@@ -310,13 +313,18 @@ impl Sp5Parts {
         let soc = match self.board {
             BoardKind::S8040 => AmdSoc::Siena,
             BoardKind::S4056Genoa => AmdSoc::Genoa,
-            BoardKind::S4056Turin => AmdSoc::Turin,
+            BoardKind::S4056Turin | BoardKind::Turin2d24tm3 => AmdSoc::Turin,
             _ => return Err("not an SP5/SP6 board".into()),
+        };
+        let sockets = if self.board == BoardKind::Turin2d24tm3 {
+            SocketCount::Two
+        } else {
+            SocketCount::One
         };
         let cpu: CpuModel = phoenix::cpu_model_for(soc, CoreCount::ONE);
         let opts = Sp5BoardOptions {
             soc,
-            sockets: SocketCount::One,
+            sockets,
             cores: CoreCount::ONE,
             slot: None,
             spi_lock: false,
@@ -335,6 +343,14 @@ impl Sp5Parts {
                 live_kcs,
             ),
             BoardKind::S4056Genoa | BoardKind::S4056Turin => sp5_board::msi_s4056(
+                self.flash.clone(),
+                recycled,
+                self.clock.clone(),
+                &writer,
+                opts,
+                live_kcs,
+            ),
+            BoardKind::Turin2d24tm3 => sp5_board::asrock_turin2d24tm3(
                 self.flash.clone(),
                 recycled,
                 self.clock.clone(),
@@ -456,7 +472,10 @@ impl Emulator {
                     power_on: move |ram| parts.power_on(ram, None),
                 })
             }
-            BoardKind::S8040 | BoardKind::S4056Genoa | BoardKind::S4056Turin => {
+            BoardKind::S8040
+            | BoardKind::S4056Genoa
+            | BoardKind::S4056Turin
+            | BoardKind::Turin2d24tm3 => {
                 let parts = Sp5Parts::new(kind, flash, clock);
                 let host = parts.power_on(None, None).map_err(|e| JsError::new(&e))?;
                 let console = parts.console.clone();

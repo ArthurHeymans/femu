@@ -108,6 +108,7 @@ pub struct Ast2500 {
     pub mac2: Ftgmac100,
     pub adc: Adc,
     pub fans: FanController,
+    kcs_irqs: Vec<femu_bus::Line>,
     misc_scratch: ScratchBlock,
 }
 
@@ -240,6 +241,7 @@ impl Ast2500 {
             mac2,
             adc: Adc::default(),
             fans,
+            kcs_irqs: Vec::new(),
             misc_scratch: ScratchBlock::default(),
         }
     }
@@ -306,6 +308,22 @@ impl Ast2500 {
 
     pub fn lpc_irq_line(&self) -> femu_bus::Line {
         self.vic.line(IRQ_LPC)
+    }
+
+    /// Allocates a private per-channel KCS IRQ line that is OR-combined onto
+    /// `IRQ_LPC` so multiple KCS channels (e.g. KCS2 + KCS3 on S8030) never
+    /// clobber each other's interrupt state.
+    pub fn kcs_irq_line(&mut self, _channel: u8) -> femu_bus::Line {
+        let line = femu_bus::Line::new();
+        self.kcs_irqs.push(line.clone());
+        line
+    }
+
+    fn sync_kcs_irqs(&self) {
+        if !self.kcs_irqs.is_empty() {
+            let any = self.kcs_irqs.iter().any(femu_bus::Line::level);
+            self.vic.line(IRQ_LPC).set(any);
+        }
     }
 }
 
@@ -508,6 +526,7 @@ impl Soc for Ast2500 {
             self.sdmc.finish_ecc_init();
         }
         self.irq_raw = None;
+        self.sync_kcs_irqs();
         self.timers.tick();
         self.wdt.tick();
         self.fans.tick();
@@ -539,6 +558,7 @@ impl Soc for Ast2500 {
 
     #[inline]
     fn irq_pending(&mut self) -> bool {
+        self.sync_kcs_irqs();
         let raw = self.sampled_irqs();
         (raw & self.vic.enable & !self.vic.select) != 0
     }

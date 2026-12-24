@@ -1,14 +1,15 @@
-//! AST2600 board surroundings for Tyan S8040 and MSI S4056.
+//! AST2600 board surroundings for Tyan S8040, MSI S4056, and ASRock Rack TURIN2D24TM3-2L+.
 //!
-//! Derived from the S8040 and S4056 OpenBMC device trees
-//! and their `x86-power-control/power-config-host0.json` configs.
+//! Derived from each board's OpenBMC device tree and `x86-power-control/power-config-host0.json`.
+
+use std::collections::BTreeMap;
 
 use femu_aspeed::ast2600::Ast2600;
 use femu_aspeed::fan::Fan;
 use femu_aspeed::i2c::I2cBusId;
 use femu_bus::Clock;
 use femu_i2c::I2cBus;
-use femu_i2c::server::{Reading, RegisterSlave, Registers, SbTsi, Tmp75, reading};
+use femu_i2c::server::{PmBus, Reading, RegisterSlave, Registers, SbTsi, Tmp75, reading};
 
 use crate::board::{BoardSurroundings, FanGauge, Gauges, HostPower, PowerPins, ThermalModel};
 
@@ -44,6 +45,21 @@ const S4056_IDLE_HIGH: [usize; 3] = [
     70,  // I6: SIO_PWR_BTN_IN
     120, // P0: RST_BTN_IN
     122, // P2: PWR_BTN_IN
+];
+
+/// ASRock Rack TURIN2D24TM3-2L+ power GPIOs.
+const TURIN2D24TM3_POWER_PINS: PowerPins = PowerPins {
+    power_good: 47,    // F7: PWROK_PS_BMC (active high)
+    power_button: 123, // P3: PWR_BTN_OUT (active low)
+    reset_button: 121, // P1: RST_BTN_OUT (active low)
+};
+const TURIN2D24TM3_IDLE_HIGH: [usize; 6] = [
+    46,  // F6: UID_LED_BTN
+    120, // P0: RST_BTN_IN
+    122, // P2: PWR_BTN_IN
+    124, // P4: NMI_BTN_IN
+    150, // S6: CPU0_THERMTRIP
+    151, // S7: CPU1_THERMTRIP
 ];
 
 fn part(address: u8, registers: impl Registers + 'static) -> Box<RegisterSlave<impl Registers>> {
@@ -129,6 +145,42 @@ impl Ast2600Sensors {
         sensors
     }
 
+    /// Fits the ASRock Rack TURIN2D24TM3-2L+ sensors, GPIOs, and fans around its AST2600 BMC.
+    pub fn attach_turin2d24tm3(soc: &mut Ast2600, clock: Clock) -> Self {
+        let sensors = Self::new(TURIN2D24TM3_POWER_PINS, 90.0, 500.0, clock);
+        let bus = |n: usize| I2cBusId::try_from(n).expect("AST2600 has 16 I2C buses");
+        // i2c1: PCA9548 @ 0x70
+        soc.i2c
+            .bus(bus(1))
+            .attach_switch(0x70, (0..8).map(|_| I2cBus::new()).collect());
+        // i2c2: CPU0 SB-TSI @ 0x4c; i2c3: CPU1 SB-TSI @ 0x48
+        soc.i2c
+            .bus(bus(2))
+            .attach(part(0x4c, SbTsi(sensors.cpu.clone())));
+        soc.i2c
+            .bus(bus(3))
+            .attach(part(0x48, SbTsi(sensors.cpu.clone())));
+        // i2c10: PCA9548 @ 0x74
+        soc.i2c
+            .bus(bus(10))
+            .attach_switch(0x74, (0..8).map(|_| I2cBus::new()).collect());
+        // i2c12: PSU1 @ 0x58, PSU2 @ 0x59 (PMBus)
+        for addr in [0x58, 0x59] {
+            let psu = BTreeMap::from([
+                (0x88, reading(230_000)), // READ_VIN
+                (0x8b, reading(12_000)),  // READ_VOUT
+                (0x8d, sensors.board.clone()),
+                (0x97, reading(120_000)), // READ_PIN
+            ]);
+            soc.i2c.bus(bus(12)).attach(part(addr, PmBus(psu)));
+        }
+        for pin in TURIN2D24TM3_IDLE_HIGH {
+            soc.gpio0.set_input(pin, true);
+        }
+        sensors.attach_common(soc);
+        sensors
+    }
+
     fn new(pins: PowerPins, idle_watts: f64, tdp_watts: f64, clock: Clock) -> Self {
         Self {
             power: HostPower::new(pins),
@@ -153,8 +205,14 @@ impl Ast2600Sensors {
     fn drive_rails(&self, soc: &mut Ast2600) {
         let on = self.power.is_on();
         // Standby 3.3V / 5V + VBAT stay up; 12V run rail follows host power.
-        soc.adc0
-            .set_input(0, if on { (f64::from(self.rail_12v) / 9.23).round() as u32 } else { 0 });
+        soc.adc0.set_input(
+            0,
+            if on {
+                (f64::from(self.rail_12v) / 9.23).round() as u32
+            } else {
+                0
+            },
+        );
         soc.adc0.set_input(1, 1370); // 5V standby
         soc.adc0.set_input(2, 1343); // 3.3V standby
         soc.adc1.set_input(7, 1013); // VBAT 3.05V

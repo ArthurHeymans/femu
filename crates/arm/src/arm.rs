@@ -1229,7 +1229,11 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             let shifted = src >> lsb;
             let res = if op1 >= 0x1e {
                 // UBFX
-                let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
                 shifted & mask
             } else {
                 // SBFX
@@ -1243,7 +1247,11 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             let msb = (instr >> 16) & 0x1f;
             if msb >= lsb {
                 let width = msb - lsb + 1;
-                let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
                 let src = if rm == 15 { 0 } else { cpu.reg(rm) }; // BFC when Rn(rm)=15
                 let dst = cpu.reg(rd);
                 let res = (dst & !(mask << lsb)) | ((src & mask) << lsb);
@@ -1262,7 +1270,11 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     Err(crate::unimplemented_trap!("ARM media {instr:#010x}"))
 }
 
-pub(crate) fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+pub(crate) fn exec_coproc_or_svc(
+    cpu: &mut Cpu,
+    env: &mut impl Env,
+    instr: u32,
+) -> Result<(), Stop> {
     // SVC (SWI): bits[27:24] == 0b1111
     if (instr & 0x0f00_0000) == 0x0f00_0000 {
         cpu.take_exception(Exception::Svc);
@@ -1360,5 +1372,5 @@ pub(crate) fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) 
         return Ok(());
     }
 
-    Err(crate::unimplemented_trap!("ARM cp15 {instr:#010x}"))
+    Err(crate::unimplemented_trap!("ARM cp15 {instr:#010x}").into())
 }

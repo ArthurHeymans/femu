@@ -142,8 +142,9 @@ impl Device for Lpc {
                 if let Some(k) = &mut self.kcs3 {
                     k.set_irq_enable(en);
                 }
-                self.events
-                    .push(format!("LPC HICR2 <= {v:#010x} (IBFIE2={en2}, IBFIE3={en})"));
+                self.events.push(format!(
+                    "LPC HICR2 <= {v:#010x} (IBFIE2={en2}, IBFIE3={en})"
+                ));
             }
             // ODR2 (+0x34), STR2 (+0x40)
             0x34 => {

@@ -8,8 +8,7 @@
 use femu_bus::Width;
 
 use crate::Env;
-use crate::cpu::{CPSR_C, CPSR_N, CPSR_V, CPSR_Z, Cpu, Exception};
-use crate::Trap;
+use crate::cpu::{CPSR_C, CPSR_N, CPSR_V, CPSR_Z, Cpu, Exception, Stop};
 
 /// Cortex-A7 VFPv4 FPSID (ARM implementer 0x41, VFPv3/v4 subarch 3, part 0x7, rev 5).
 const FPSID_CORTEX_A7: u32 = 0x4102_3075;
@@ -124,7 +123,7 @@ fn vfp_expand_imm_f64(imm8: u32) -> f64 {
 }
 
 /// Executes a VFP (CP10/CP11) instruction from ARM or 32-bit Thumb-2.
-pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Stop> {
     if !cpu.cp15.is_v7() || !cpacr_allows_vfp(cpu) {
         cpu.take_exception(Exception::Undef);
         return Ok(());
@@ -247,26 +246,27 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
             if is_dp {
                 let reg = (d_bit << 4) | vd;
                 if l {
-                    let Ok(lo) = cpu.read_mem(env, addr, Width::B4, false) else {
-                        return Ok(());
-                    };
-                    let Ok(hi) = cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false) else {
-                        return Ok(());
-                    };
+                    let lo = cpu.read_mem(env, addr, Width::B4, false)?;
+                    let hi = cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false)?;
                     cpu.vfp.d[reg] = (u64::from(hi) << 32) | u64::from(lo);
                 } else {
                     let v = cpu.vfp.d[reg];
-                    let _ = cpu.write_mem(env, addr, Width::B4, v as u32, false);
-                    let _ = cpu.write_mem(env, addr.wrapping_add(4), Width::B4, (v >> 32) as u32, false);
+                    cpu.write_mem(env, addr, Width::B4, v as u32, false)?;
+                    cpu.write_mem(
+                        env,
+                        addr.wrapping_add(4),
+                        Width::B4,
+                        (v >> 32) as u32,
+                        false,
+                    )?;
                 }
             } else {
                 let reg = (vd << 1) | d_bit;
                 if l {
-                    if let Ok(v) = cpu.read_mem(env, addr, Width::B4, false) {
-                        cpu.vfp.set_s(reg, v);
-                    }
+                    let v = cpu.read_mem(env, addr, Width::B4, false)?;
+                    cpu.vfp.set_s(reg, v);
                 } else {
-                    let _ = cpu.write_mem(env, addr, Width::B4, cpu.vfp.s(reg), false);
+                    cpu.write_mem(env, addr, Width::B4, cpu.vfp.s(reg), false)?;
                 }
             }
             return Ok(());
@@ -283,20 +283,19 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
             for i in 0..count {
                 let r = (first + i) & 31;
                 if l {
-                    let Ok(lo) = cpu.read_mem(env, addr, Width::B4, false) else {
-                        return Ok(());
-                    };
-                    let Ok(hi) = cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false) else {
-                        return Ok(());
-                    };
+                    let lo = cpu.read_mem(env, addr, Width::B4, false)?;
+                    let hi = cpu.read_mem(env, addr.wrapping_add(4), Width::B4, false)?;
                     cpu.vfp.d[r] = (u64::from(hi) << 32) | u64::from(lo);
                 } else {
                     let v = cpu.vfp.d[r];
-                    if cpu.write_mem(env, addr, Width::B4, v as u32, false).is_err()
-                        || cpu.write_mem(env, addr.wrapping_add(4), Width::B4, (v >> 32) as u32, false).is_err()
-                    {
-                        return Ok(());
-                    }
+                    cpu.write_mem(env, addr, Width::B4, v as u32, false)?;
+                    cpu.write_mem(
+                        env,
+                        addr.wrapping_add(4),
+                        Width::B4,
+                        (v >> 32) as u32,
+                        false,
+                    )?;
                 }
                 addr = addr.wrapping_add(8);
             }
@@ -305,12 +304,10 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
             for i in 0..words {
                 let r = (first + i) & 31;
                 if l {
-                    let Ok(v) = cpu.read_mem(env, addr, Width::B4, false) else {
-                        return Ok(());
-                    };
+                    let v = cpu.read_mem(env, addr, Width::B4, false)?;
                     cpu.vfp.set_s(r, v);
-                } else if cpu.write_mem(env, addr, Width::B4, cpu.vfp.s(r), false).is_err() {
-                    return Ok(());
+                } else {
+                    cpu.write_mem(env, addr, Width::B4, cpu.vfp.s(r), false)?;
                 }
                 addr = addr.wrapping_add(4);
             }
@@ -364,7 +361,7 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
             }
             return Ok(());
         }
-        return Err(crate::unimplemented_trap!("VFP xfer {instr:#010x}"));
+        return Err(crate::unimplemented_trap!("VFP xfer {instr:#010x}").into());
     }
 
     // 5. VFP data-processing (top == 0xe, bit 4 == 0)
@@ -378,45 +375,65 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
         let m_bit = ((instr >> 5) & 1) as usize;
         let vm = (instr & 0xf) as usize;
 
-        let rd = if is_dp { (d_bit << 4) | vd } else { (vd << 1) | d_bit };
-        let rn = if is_dp { (n_bit << 4) | vn } else { (vn << 1) | n_bit };
-        let rm = if is_dp { (m_bit << 4) | vm } else { (vm << 1) | m_bit };
+        let rd = if is_dp {
+            (d_bit << 4) | vd
+        } else {
+            (vd << 1) | d_bit
+        };
+        let rn = if is_dp {
+            (n_bit << 4) | vn
+        } else {
+            (vn << 1) | n_bit
+        };
+        let rm = if is_dp {
+            (m_bit << 4) | vm
+        } else {
+            (vm << 1) | m_bit
+        };
 
         // Three-register arithmetic & FMA (opc1 != 0xb)
         match (opc1, opc3) {
             (0x0, 0) => {
                 // VMLA
                 if is_dp {
-                    cpu.vfp.set_f64(rd, cpu.vfp.f64(rd) + cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
+                    cpu.vfp
+                        .set_f64(rd, cpu.vfp.f64(rd) + cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
                 } else {
-                    cpu.vfp.set_f32(rd, cpu.vfp.f32(rd) + cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
+                    cpu.vfp
+                        .set_f32(rd, cpu.vfp.f32(rd) + cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
                 }
                 return Ok(());
             }
             (0x0, 1) => {
                 // VMLS
                 if is_dp {
-                    cpu.vfp.set_f64(rd, cpu.vfp.f64(rd) - cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
+                    cpu.vfp
+                        .set_f64(rd, cpu.vfp.f64(rd) - cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
                 } else {
-                    cpu.vfp.set_f32(rd, cpu.vfp.f32(rd) - cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
+                    cpu.vfp
+                        .set_f32(rd, cpu.vfp.f32(rd) - cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
                 }
                 return Ok(());
             }
             (0x1, 0) => {
                 // VNMLS
                 if is_dp {
-                    cpu.vfp.set_f64(rd, -cpu.vfp.f64(rd) + cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
+                    cpu.vfp
+                        .set_f64(rd, -cpu.vfp.f64(rd) + cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
                 } else {
-                    cpu.vfp.set_f32(rd, -cpu.vfp.f32(rd) + cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
+                    cpu.vfp
+                        .set_f32(rd, -cpu.vfp.f32(rd) + cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
                 }
                 return Ok(());
             }
             (0x1, 1) => {
                 // VNMLA
                 if is_dp {
-                    cpu.vfp.set_f64(rd, -cpu.vfp.f64(rd) - cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
+                    cpu.vfp
+                        .set_f64(rd, -cpu.vfp.f64(rd) - cpu.vfp.f64(rn) * cpu.vfp.f64(rm));
                 } else {
-                    cpu.vfp.set_f32(rd, -cpu.vfp.f32(rd) - cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
+                    cpu.vfp
+                        .set_f32(rd, -cpu.vfp.f32(rd) - cpu.vfp.f32(rn) * cpu.vfp.f32(rm));
                 }
                 return Ok(());
             }
@@ -466,38 +483,62 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
                 return Ok(());
             }
             (0x9, 0) => {
-                // VFNMA
+                // VFNMS (op=0): (-rd) + (rn * rm)
                 if is_dp {
-                    cpu.vfp.set_f64(rd, (-cpu.vfp.f64(rn)).mul_add(cpu.vfp.f64(rm), -cpu.vfp.f64(rd)));
+                    cpu.vfp.set_f64(
+                        rd,
+                        cpu.vfp.f64(rn).mul_add(cpu.vfp.f64(rm), -cpu.vfp.f64(rd)),
+                    );
                 } else {
-                    cpu.vfp.set_f32(rd, (-cpu.vfp.f32(rn)).mul_add(cpu.vfp.f32(rm), -cpu.vfp.f32(rd)));
+                    cpu.vfp.set_f32(
+                        rd,
+                        cpu.vfp.f32(rn).mul_add(cpu.vfp.f32(rm), -cpu.vfp.f32(rd)),
+                    );
                 }
                 return Ok(());
             }
             (0x9, 1) => {
-                // VFNMS
+                // VFNMA (op=1): (-rd) + (-rn * rm)
                 if is_dp {
-                    cpu.vfp.set_f64(rd, cpu.vfp.f64(rn).mul_add(cpu.vfp.f64(rm), -cpu.vfp.f64(rd)));
+                    cpu.vfp.set_f64(
+                        rd,
+                        (-cpu.vfp.f64(rn)).mul_add(cpu.vfp.f64(rm), -cpu.vfp.f64(rd)),
+                    );
                 } else {
-                    cpu.vfp.set_f32(rd, cpu.vfp.f32(rn).mul_add(cpu.vfp.f32(rm), -cpu.vfp.f32(rd)));
+                    cpu.vfp.set_f32(
+                        rd,
+                        (-cpu.vfp.f32(rn)).mul_add(cpu.vfp.f32(rm), -cpu.vfp.f32(rd)),
+                    );
                 }
                 return Ok(());
             }
             (0xa, 0) => {
                 // VFMA
                 if is_dp {
-                    cpu.vfp.set_f64(rd, cpu.vfp.f64(rn).mul_add(cpu.vfp.f64(rm), cpu.vfp.f64(rd)));
+                    cpu.vfp.set_f64(
+                        rd,
+                        cpu.vfp.f64(rn).mul_add(cpu.vfp.f64(rm), cpu.vfp.f64(rd)),
+                    );
                 } else {
-                    cpu.vfp.set_f32(rd, cpu.vfp.f32(rn).mul_add(cpu.vfp.f32(rm), cpu.vfp.f32(rd)));
+                    cpu.vfp.set_f32(
+                        rd,
+                        cpu.vfp.f32(rn).mul_add(cpu.vfp.f32(rm), cpu.vfp.f32(rd)),
+                    );
                 }
                 return Ok(());
             }
             (0xa, 1) => {
                 // VFMS
                 if is_dp {
-                    cpu.vfp.set_f64(rd, (-cpu.vfp.f64(rn)).mul_add(cpu.vfp.f64(rm), cpu.vfp.f64(rd)));
+                    cpu.vfp.set_f64(
+                        rd,
+                        (-cpu.vfp.f64(rn)).mul_add(cpu.vfp.f64(rm), cpu.vfp.f64(rd)),
+                    );
                 } else {
-                    cpu.vfp.set_f32(rd, (-cpu.vfp.f32(rn)).mul_add(cpu.vfp.f32(rm), cpu.vfp.f32(rd)));
+                    cpu.vfp.set_f32(
+                        rd,
+                        (-cpu.vfp.f32(rn)).mul_add(cpu.vfp.f32(rm), cpu.vfp.f32(rd)),
+                    );
                 }
                 return Ok(());
             }
@@ -611,10 +652,18 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
                         let sd = (vd << 1) | d_bit;
                         let val = if is_dp {
                             let f = cpu.vfp.f64(rm);
-                            if op == 0x19 { f.trunc() } else { f.round_ties_even() }
+                            if op == 0x19 {
+                                f.trunc()
+                            } else {
+                                f.round_ties_even()
+                            }
                         } else {
                             let f = f64::from(cpu.vfp.f32(rm));
-                            if op == 0x19 { f.trunc() } else { f.round_ties_even() }
+                            if op == 0x19 {
+                                f.trunc()
+                            } else {
+                                f.round_ties_even()
+                            }
                         };
                         let u = if val.is_nan() || val <= 0.0 {
                             0u32
@@ -631,10 +680,18 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
                         let sd = (vd << 1) | d_bit;
                         let val = if is_dp {
                             let f = cpu.vfp.f64(rm);
-                            if op == 0x1b { f.trunc() } else { f.round_ties_even() }
+                            if op == 0x1b {
+                                f.trunc()
+                            } else {
+                                f.round_ties_even()
+                            }
                         } else {
                             let f = f64::from(cpu.vfp.f32(rm));
-                            if op == 0x1b { f.trunc() } else { f.round_ties_even() }
+                            if op == 0x1b {
+                                f.trunc()
+                            } else {
+                                f.round_ties_even()
+                            }
                         };
                         let i = if val.is_nan() {
                             0i32
@@ -655,5 +712,5 @@ pub(crate) fn exec(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), 
         }
     }
 
-    Err(crate::unimplemented_trap!("VFP {instr:#010x}"))
+    Err(crate::unimplemented_trap!("VFP {instr:#010x}").into())
 }

@@ -88,13 +88,16 @@ pub struct Cp15 {
     /// Cycle Counter Register (c15, c12, 1).
     pub ccnt: u32,
     // ARMv7 Generic Timer state (Cortex-A7)
+    /// Hardware clock rate of the generic timer counter in Hz (decoupled from `CNTFRQ`,
+    /// which is purely software-programmed informational metadata).
+    pub timer_hz: u32,
     pub cntfrq: u32,
     pub cntp_cval: u64,
     pub cntp_ctl: u32,
     pub cntv_cval: u64,
     pub cntv_ctl: u32,
-    cntp_irq: Option<Line>,
-    cntv_irq: Option<Line>,
+    pub(crate) cntp_irq: Option<Line>,
+    pub(crate) cntv_irq: Option<Line>,
 }
 
 impl Default for Cp15 {
@@ -142,6 +145,7 @@ impl Cp15 {
             ppremap: 0,
             pmnc: 0,
             ccnt: 0,
+            timer_hz: 0,
             cntfrq: 0,
             cntp_cval: 0,
             cntp_ctl: 0,
@@ -182,7 +186,8 @@ impl Cp15 {
             ppremap: 0,
             pmnc: 0,
             ccnt: 0,
-            cntfrq: 24_000_000, // 24 MHz default (AST2600)
+            timer_hz: 24_000_000, // AST2600 generic timer counter rate
+            cntfrq: 24_000_000,   // Default CNTFRQ (software-writable informational reg)
             cntp_cval: 0,
             cntp_ctl: 0,
             cntv_cval: 0,
@@ -216,7 +221,7 @@ impl Cp15 {
 
     /// Current 64-bit generic timer counter value for virtual time `now_ns`.
     pub fn timer_count(&self, now_ns: u64) -> u64 {
-        let freq = u128::from(self.cntfrq.max(1));
+        let freq = u128::from(self.timer_hz.max(1));
         ((u128::from(now_ns) * freq) / 1_000_000_000) as u64
     }
 
@@ -254,17 +259,16 @@ impl Cp15 {
         if !self.is_v7() {
             return None;
         }
-        let freq = u128::from(self.cntfrq.max(1));
+        let freq = u128::from(self.timer_hz.max(1));
         let now = self.timer_count(now_ns);
         let mut earliest: Option<u64> = None;
-        for (ctl, cval) in [(self.cntp_ctl, self.cntp_cval), (self.cntv_ctl, self.cntv_cval)] {
-            if (ctl & TIMER_CTL_ENABLE) != 0 && (ctl & TIMER_CTL_IMASK) == 0 {
-                let target_ns = if cval <= now {
-                    now_ns + 1
-                } else {
-                    let ns = (u128::from(cval) * 1_000_000_000).div_ceil(freq);
-                    u64::try_from(ns).unwrap_or(u64::MAX)
-                };
+        for (ctl, cval) in [
+            (self.cntp_ctl, self.cntp_cval),
+            (self.cntv_ctl, self.cntv_cval),
+        ] {
+            if (ctl & TIMER_CTL_ENABLE) != 0 && (ctl & TIMER_CTL_IMASK) == 0 && cval > now {
+                let ns = (u128::from(cval) * 1_000_000_000).div_ceil(freq);
+                let target_ns = u64::try_from(ns).unwrap_or(u64::MAX);
                 earliest = Some(earliest.map_or(target_ns, |e| e.min(target_ns)));
             }
         }

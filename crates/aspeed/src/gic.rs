@@ -35,6 +35,10 @@ pub const IRQ_TIMER1: u32 = SPI_BASE + 16;
 pub const IRQ_TIMER2: u32 = SPI_BASE + 17;
 pub const IRQ_TIMER3: u32 = SPI_BASE + 18;
 pub const IRQ_I2C_BASE: u32 = SPI_BASE + 110;
+pub const IRQ_KCS1: u32 = SPI_BASE + 138;
+pub const IRQ_KCS2: u32 = SPI_BASE + 139;
+pub const IRQ_KCS3: u32 = SPI_BASE + 140;
+pub const IRQ_KCS4: u32 = SPI_BASE + 141;
 
 struct GicInner {
     lines: Vec<Line>,
@@ -132,6 +136,9 @@ impl GicInner {
                 let bit_idx = ready.trailing_zeros() as usize;
                 ready ^= 1u32 << bit_idx;
                 let intid = word * 32 + bit_idx;
+                if intid >= 32 && (self.targets[intid] & 1) == 0 {
+                    continue;
+                }
                 let prio = self.priority[intid];
                 if u32::from(prio) < self.pmr
                     && prio < running_prio
@@ -365,8 +372,18 @@ impl Device for Gicd {
                 }
             }
             0xf00 => {
-                let intid = (value & 0xf) as usize;
-                g.pending[0] |= 1u32 << intid;
+                // GICD_SGIR: TargetListFilter [25:24]: 0 = CPUTargetList [23:16], 1 = others, 2 = self
+                let filter = (value >> 24) & 3;
+                let target_list = (value >> 16) & 0xff;
+                let targets_cpu0 = match filter {
+                    0 => (target_list & 1) != 0,
+                    2 => true,
+                    _ => false,
+                };
+                if targets_cpu0 {
+                    let intid = (value & 0xf) as usize;
+                    g.pending[0] |= 1u32 << intid;
+                }
             }
             _ => {}
         }

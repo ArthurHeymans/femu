@@ -192,6 +192,8 @@ dependencies = [
  "femu-pci",
  "femu-spi",
  "miniz_oxide",
+ "sha1",
+ "sha2",
  "tock-registers",
  "zerocopy",
 ]

@@ -2,10 +2,10 @@
 
 use femu_bus::Width;
 
+use crate::Env;
 use crate::arith::{add_with_carry, shift_imm, shift_reg};
 use crate::arm::{self, rev16, revsh};
-use crate::cpu::{CPSR_C, CPSR_Q, Cpu, Stop};
-use crate::Env;
+use crate::cpu::{CPSR_C, CPSR_MODE_MASK, CPSR_Q, Cpu, Exception, Stop};
 
 /// Expands a 12-bit Thumb-2 modified immediate (`i:imm3:imm8`) with carry out.
 fn thumb_expand_imm_c(imm12: u32, carry_in: bool) -> (u32, bool) {
@@ -269,15 +269,50 @@ fn exec_dp_plain_imm(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
             cpu.set_reg(rd, (imm16 << 16) | (cpu.reg(rd) & 0xffff));
             Ok(())
         }
-        // SSAT / USAT
+        // SSAT / SSAT16 / USAT / USAT16
         0x10 | 0x12 | 0x18 | 0x1a => {
             let unsigned = op >= 0x18;
             let sh = (op & 2) != 0;
             let shift = (imm3 << 2) | u32::from((hw2 >> 6) & 3);
             let sat_imm = u32::from(hw2 & 0x1f);
+            if sh && shift == 0 {
+                // SSAT16 (op == 0x12) / USAT16 (op == 0x1a): saturate each 16-bit halfword.
+                let raw = cpu.reg(rn);
+                let mut out = 0u32;
+                for i in 0..2 {
+                    let h = i32::from(((raw >> (i * 16)) & 0xffff) as i16);
+                    let sat = if unsigned {
+                        let max = (1i32 << sat_imm) - 1;
+                        if h > max {
+                            cpu.cpsr |= CPSR_Q;
+                            max as u16
+                        } else if h < 0 {
+                            cpu.cpsr |= CPSR_Q;
+                            0
+                        } else {
+                            h as u16
+                        }
+                    } else {
+                        let max = (1i32 << sat_imm) - 1;
+                        let min = -(1i32 << sat_imm);
+                        if h > max {
+                            cpu.cpsr |= CPSR_Q;
+                            max as u16
+                        } else if h < min {
+                            cpu.cpsr |= CPSR_Q;
+                            min as u16
+                        } else {
+                            h as u16
+                        }
+                    };
+                    out |= u32::from(sat) << (i * 16);
+                }
+                cpu.set_reg(rd, out);
+                return Ok(());
+            }
             let raw = cpu.reg(rn) as i32;
             let val = if sh {
-                i64::from(if shift == 0 { raw >> 31 } else { raw >> shift })
+                i64::from(raw >> shift)
             } else {
                 i64::from(raw.wrapping_shl(shift))
             };
@@ -314,7 +349,11 @@ fn exec_dp_plain_imm(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
             let width = u32::from(hw2 & 0x1f) + 1;
             let shifted = cpu.reg(rn) >> lsb;
             let res = if op == 0x1c {
-                let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
                 shifted & mask
             } else {
                 let shift_l = 32u32.saturating_sub(width);
@@ -329,7 +368,11 @@ fn exec_dp_plain_imm(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
             let msb = u32::from(hw2 & 0x1f);
             if msb >= lsb {
                 let width = msb - lsb + 1;
-                let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
                 let src = if rn == 15 { 0 } else { cpu.reg(rn) };
                 let dst = cpu.reg(rd);
                 cpu.set_reg(rd, (dst & !(mask << lsb)) | ((src & mask) << lsb));
@@ -340,7 +383,12 @@ fn exec_dp_plain_imm(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
     }
 }
 
-fn exec_branch_and_misc(cpu: &mut Cpu, _env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
+fn exec_branch_and_misc(
+    cpu: &mut Cpu,
+    _env: &mut impl Env,
+    hw1: u16,
+    hw2: u16,
+) -> Result<(), Stop> {
     let op1 = (hw1 >> 4) & 0x7f;
     let op2 = (hw2 >> 12) & 0x7;
 
@@ -441,7 +489,9 @@ fn exec_branch_and_misc(cpu: &mut Cpu, _env: &mut impl Env, hw1: u16, hw2: u16) 
                 let spsr = (cpu.spsr() & !bitmask) | (val & bitmask);
                 cpu.set_spsr(spsr);
             } else {
-                let new_cpsr = (cpu.cpsr & !bitmask) | (val & bitmask);
+                // MSR CPSR never writes execution-state bits (T=bit 5, IT=bits 15:10 & 26:25, J=bit 24).
+                let cpsr_mask = bitmask & !0x0700_fc20;
+                let new_cpsr = (cpu.cpsr & !cpsr_mask) | (val & cpsr_mask);
                 cpu.write_cpsr(new_cpsr);
             }
             cpu.context_changed = true;
@@ -451,11 +501,16 @@ fn exec_branch_and_misc(cpu: &mut Cpu, _env: &mut impl Env, hw1: u16, hw2: u16) 
         if (hw1 & 0xffef) == 0xf3ef {
             let r = ((hw1 >> 4) & 1) != 0;
             let rd = ((hw2 >> 8) & 0xf) as usize;
-            let val = if r { cpu.spsr() } else { cpu.cpsr };
+            // MRS CPSR reads T, J, and IT bits as zero.
+            let val = if r {
+                cpu.spsr()
+            } else {
+                cpu.cpsr & !0x0700_fc20
+            };
             cpu.set_reg(rd, val);
             return Ok(());
         }
-        // Hints & CPS (hw1 = 0xf3af)
+        // Hints & CPS.W (hw1 = 0xf3af)
         if hw1 == 0xf3af {
             if (hw2 & 0xff00) == 0x8000 {
                 // NOP / YIELD / WFE / WFI / SEV
@@ -466,6 +521,23 @@ fn exec_branch_and_misc(cpu: &mut Cpu, _env: &mut impl Env, hw1: u16, hw2: u16) 
                 return Ok(());
             }
             if (hw2 & 0xf800) == 0x8000 {
+                // CPS.W: imod = hw2[10:9], M = hw2[8], A/I/F = hw2[7:5], mode = hw2[4:0]
+                if cpu.privileged() {
+                    let imod = (hw2 >> 9) & 3;
+                    let mmod = (hw2 >> 8) & 1 != 0;
+                    let aif = u32::from((hw2 >> 5) & 7) << 6;
+                    let mut cpsr = cpu.cpsr;
+                    if imod == 2 {
+                        cpsr &= !aif;
+                    } else if imod == 3 {
+                        cpsr |= aif;
+                    }
+                    if mmod {
+                        cpsr = (cpsr & !CPSR_MODE_MASK) | u32::from(hw2 & 0x1f);
+                    }
+                    cpu.write_cpsr(cpsr);
+                    cpu.context_changed = true;
+                }
                 return Ok(());
             }
         }
@@ -473,7 +545,7 @@ fn exec_branch_and_misc(cpu: &mut Cpu, _env: &mut impl Env, hw1: u16, hw2: u16) 
         if hw1 == 0xf3bf {
             match (hw2 >> 4) & 0xf {
                 2 => cpu.exclusive_addr = None, // CLREX
-                4..=6 => {} // DSB / DMB / ISB
+                4..=6 => {}                     // DSB / DMB / ISB
                 _ => {}
             }
             return Ok(());
@@ -763,8 +835,8 @@ fn exec_ld_st_dual_excl_tb(
         }
     }
 
-    // LDREX / STREX word (p=0, u=0, w=1)
-    if !p && !u && w {
+    // LDREX / STREX word (p=0, u=0, w=0)
+    if !p && !u && !w {
         let imm8 = u32::from(hw2 & 0xff) << 2;
         let a = cpu.reg(rn).wrapping_add(imm8);
         if l {
@@ -1144,7 +1216,13 @@ fn exec_long_mul_div(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
 }
 
 fn exec_coproc(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
-    // Thumb-2 MRC/MCR/MRRC/MCRR share the exact lower 28-bit encoding with ARM (cond = 0xe).
+    // Thumb Advanced SIMD / NEON encodings (`0xefxx` / `0xffxx`) are not supported; take Undef
+    // instead of falling into ARM's `SVC` decode (`bits[27:24] == 0xf`).
+    if (hw1 & 0x0f00) == 0x0f00 {
+        cpu.take_exception(Exception::Undef);
+        return Ok(());
+    }
+    // Thumb-2 MRC/MCR/MRRC/MCRR/VFP share the exact lower 28-bit encoding with ARM (cond = 0xe).
     let arm_word = 0xe000_0000 | (u32::from(hw1 & 0x0fff) << 16) | u32::from(hw2);
-    arm::exec_coproc_or_svc(cpu, env, arm_word).map_err(Stop::from)
+    arm::exec_coproc_or_svc(cpu, env, arm_word)
 }

@@ -26,6 +26,8 @@ const S8030_EEPROM: (usize, u8) = (2, 0x50);
 const S8040_EEPROM: (usize, u8) = (1, 0x50);
 /// S4056 DCMHS FRU EEPROM location (I2C bus 14, address 0x50).
 const S4056_EEPROM: (usize, u8) = (14, 0x50);
+/// ASRock Rack TURIN2D24TM3-2L+ MB FRU EEPROM location (I2C bus 7, address 0x50).
+const TURIN2D24TM3_EEPROM: (usize, u8) = (7, 0x50);
 
 trait ServerRunner {
     fn run_steps(&mut self, steps: u32) -> Option<String>;
@@ -483,8 +485,8 @@ impl Server {
                     soc.i2c
                         .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
                 }
-                let kcs3 = KcsChannel::new(soc.lpc_irq_line());
-                let kcs2 = KcsChannel::new(soc.lpc_irq_line());
+                let kcs3 = KcsChannel::new(soc.kcs_irq_line(3));
+                let kcs2 = KcsChannel::new(soc.kcs_irq_line(2));
                 soc.lpc.attach_kcs3(kcs3.bmc_side());
                 soc.lpc.attach_kcs2(kcs2.bmc_side());
                 let sensors = S8030Sensors::attach(&mut soc, clock.clone());
@@ -527,13 +529,15 @@ impl Server {
                     stopped: None,
                 })
             }
-            BoardKind::S8040 | BoardKind::S4056Genoa | BoardKind::S4056Turin => {
-                let is_s8040 = kind == BoardKind::S8040;
+            BoardKind::S8040
+            | BoardKind::S4056Genoa
+            | BoardKind::S4056Turin
+            | BoardKind::Turin2d24tm3 => {
                 let parts = Sp5Parts::new(kind, host_flash, clock.clone());
-                let cfg = if is_s8040 {
-                    Ast2600Config::s8040()
-                } else {
-                    Ast2600Config::s4056()
+                let cfg = match kind {
+                    BoardKind::S8040 => Ast2600Config::s8040(),
+                    BoardKind::Turin2d24tm3 => Ast2600Config::turin2d24tm3(),
+                    _ => Ast2600Config::s4056(),
                 };
                 let mut soc = Ast2600::new(
                     cfg,
@@ -544,28 +548,38 @@ impl Server {
                     None,
                     None,
                 );
-                if is_s8040 {
-                    soc.mac0.attach_wire(Box::new(wire));
-                } else {
-                    soc.mac1.attach_wire(Box::new(wire));
+                match kind {
+                    BoardKind::S8040 => soc.mac0.attach_wire(Box::new(wire)),
+                    BoardKind::Turin2d24tm3 => soc.mac2.attach_wire(Box::new(wire)),
+                    _ => soc.mac1.attach_wire(Box::new(wire)),
                 }
-                let (bus, address) = if is_s8040 { S8040_EEPROM } else { S4056_EEPROM };
+                let (bus, address) = match kind {
+                    BoardKind::S8040 => S8040_EEPROM,
+                    BoardKind::Turin2d24tm3 => TURIN2D24TM3_EEPROM,
+                    _ => S4056_EEPROM,
+                };
                 if !bmc_eeprom.is_empty() {
                     soc.i2c
                         .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
                 }
-                let kcs3 = KcsChannel::new(soc.lpc_irq_line());
-                let kcs2 = KcsChannel::new(soc.lpc_irq_line());
+                let kcs3 = KcsChannel::new(soc.kcs_irq_line(3));
+                let kcs2 = KcsChannel::new(soc.kcs_irq_line(2));
                 soc.lpc.attach_kcs3(kcs3.bmc_side());
                 soc.lpc.attach_kcs2(kcs2.bmc_side());
-                let sensors = if is_s8040 {
-                    Ast2600Sensors::attach_s8040(&mut soc, clock.clone())
-                } else {
-                    Ast2600Sensors::attach_s4056(&mut soc, clock.clone())
+                let sensors = match kind {
+                    BoardKind::S8040 => Ast2600Sensors::attach_s8040(&mut soc, clock.clone()),
+                    BoardKind::Turin2d24tm3 => {
+                        Ast2600Sensors::attach_turin2d24tm3(&mut soc, clock.clone())
+                    }
+                    _ => Ast2600Sensors::attach_s4056(&mut soc, clock.clone()),
                 };
 
-                let mut bmc =
-                    femu_arm::Machine::new_cortex_a7(soc, clock.clone(), Trace::discard(), GIC_BASE);
+                let mut bmc = femu_arm::Machine::new_cortex_a7(
+                    soc,
+                    clock.clone(),
+                    Trace::discard(),
+                    GIC_BASE,
+                );
                 bmc.soc.attach_cpu_timers(&mut bmc.cpu);
                 if let Some(state) = state {
                     snapshot::restore_ast2600(&mut bmc, &state)?;

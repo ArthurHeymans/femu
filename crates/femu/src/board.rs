@@ -151,7 +151,14 @@ impl ThermalModel {
     }
 
     /// Steps the thermal model by `elapsed` seconds, returning current power in watts.
-    pub fn step(&mut self, elapsed: f64, powered: bool, load_percent: u32, inlet: u32, airflow: f64) -> f64 {
+    pub fn step(
+        &mut self,
+        elapsed: f64,
+        powered: bool,
+        load_percent: u32,
+        inlet: u32,
+        airflow: f64,
+    ) -> f64 {
         let load = f64::from(load_percent.min(100)) / 100.0;
         let watts = if powered {
             self.idle_watts + (self.tdp_watts - self.idle_watts) * load

@@ -87,11 +87,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
 }
 
 /// Runs an ASPEED AST2600 BMC image (Cortex-A7 + GIC-400) on its own.
-pub fn run_ast2600(
-    options: &Options,
-    flash: Vec<u8>,
-    trace: Trace,
-) -> Result<(), Box<dyn Error>> {
+pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
     use femu::ast2600_sensors::Ast2600Sensors;
     use femu::board::BoardSurroundings;
     use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
@@ -120,6 +116,7 @@ pub fn run_ast2600(
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         soc.i2c.attach_eeprom(*bus, *addr, data);
     }
+    let fmc = soc.fmc.clone();
     let mut machine = femu_arm::Machine::new_cortex_a7(soc, clock, trace, GIC_BASE);
     machine.soc.attach_cpu_timers(&mut machine.cpu);
     if let Some(path) = &options.bmc.load {
@@ -137,6 +134,18 @@ pub fn run_ast2600(
     if let Some(path) = &options.bmc.save {
         femu_aspeed::snapshot::save_ast2600(&machine, path)?;
         eprintln!("[bmc] saved AST2600 snapshot to {}", path.display());
+    }
+    fmc.power_off();
+    if let Some(path) = &options.save_flash {
+        std::fs::write(path, fmc.image()).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let violations = fmc.take_violations();
+    for v in &violations {
+        eprintln!("[bmc] flash violation: {v}");
+    }
+    if !violations.is_empty() {
+        options.report.finish(&machine.trace)?;
+        return Err("flash violations".into());
     }
     outcome.check(options, &machine.trace)
 }

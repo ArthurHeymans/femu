@@ -17,5 +17,7 @@ femu-net.workspace = true
 femu-pci.workspace = true
 femu-spi.workspace = true
 miniz_oxide.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tock-registers.workspace = true
 zerocopy.workspace = true

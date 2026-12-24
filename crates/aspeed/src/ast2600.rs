@@ -10,22 +10,23 @@ use femu_arm::{MemAccess, Soc};
 use femu_bus::{Clock, Device, Hit, Latch, Ram, Width};
 use femu_core::KcsBmcSide;
 use femu_core::uart::Uart;
+use sha1::Digest as _;
 
 use crate::adc::Adc;
 use crate::fan::FanController;
 use crate::fmc::{Fmc, FmcCtrl, FmcFlashWindow};
 use crate::ftgmac100::{DmaMem, Ftgmac100};
 use crate::gic::{
-    Gic400, Gicc, Gicd, IRQ_GPIO0, IRQ_GPIO1, IRQ_I2C_BASE, IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_MAC3,
-    IRQ_MAC4, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1, IRQ_UART2, IRQ_UART3, IRQ_UART4,
-    IRQ_UART5, PPI_PHYS_TIMER, PPI_VIRT_TIMER,
+    Gic400, Gicc, Gicd, IRQ_GPIO0, IRQ_GPIO1, IRQ_I2C_BASE, IRQ_KCS1, IRQ_KCS2, IRQ_KCS3, IRQ_KCS4,
+    IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_MAC3, IRQ_MAC4, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1,
+    IRQ_UART2, IRQ_UART3, IRQ_UART4, IRQ_UART5, PPI_PHYS_TIMER, PPI_VIRT_TIMER,
 };
 use crate::gpio::Gpio;
 use crate::i2c::AspeedI2c;
 use crate::lpc::Lpc;
 use crate::rtl8211e::Rtl8211e;
 use crate::timer::Timers;
-use crate::{SdhciStub, ScratchBlock};
+use crate::{ScratchBlock, SdhciStub};
 
 /// AST2600 GIC-400 base address (reported via Cortex-A7 `CBAR`).
 pub const GIC_BASE: u32 = 0x4046_0000;
@@ -79,8 +80,10 @@ impl Device for Ast2600Scu {
         let off = (offset & !3) as usize;
         match off {
             0x000 => u64::from(u32::from(self.unlocked)),
-            // PLL extended parameter registers: bit 31 = PLL locked
-            0x204 | 0x214 | 0x224 | 0x244 | 0x254 => u64::from(self.regs[off / 4] | (1 << 31)),
+            // PLL extended parameter registers: bit 31 = PLL locked (DPLL is at 0x264)
+            0x204 | 0x214 | 0x224 | 0x244 | 0x254 | 0x264 => {
+                u64::from(self.regs[off / 4] | (1 << 31))
+            }
             0x524 => {
                 self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 u64::from(self.rng)
@@ -105,11 +108,15 @@ impl Device for Ast2600Scu {
             0x504 => self.regs[0x500 / 4] &= !v,
             0x510 => self.regs[0x510 / 4] |= v,
             0x514 => self.regs[0x510 / 4] &= !v,
-            // Reset clear registers (W1C on corresponding set register)
+            // Reset set (W1S) and clear (W1C) registers
+            0x040 => self.regs[0x040 / 4] |= v,
             0x044 => self.regs[0x040 / 4] &= !v,
+            0x050 => self.regs[0x050 / 4] |= v,
             0x054 => self.regs[0x050 / 4] &= !v,
-            // Clock stop clear registers
+            // Clock stop set (W1S) and clear (W1C) registers
+            0x080 => self.regs[0x080 / 4] |= v,
             0x084 => self.regs[0x080 / 4] &= !v,
+            0x090 => self.regs[0x090 / 4] |= v,
             0x094 => self.regs[0x090 / 4] &= !v,
             _ if off / 4 < self.regs.len() => self.regs[off / 4] = v,
             _ => {}
@@ -240,6 +247,17 @@ impl Ast2600Config {
             mac_phy_addr: Some((1, 0)),
         }
     }
+
+    /// ASRock Rack TURIN2D24TM3-2L+: 64 MiB BMC flash, 32 MiB host flash, MAC2 RGMII + MDIO0.
+    pub const fn turin2d24tm3() -> Self {
+        Self {
+            hwstrap1: 0x0000_00c0,
+            hwstrap2: 0x0000_0000,
+            fmc_jedec_id: [0x20, 0xba, 0x20], // MT25QL512ABB (64 MiB)
+            spi1_jedec_id: [0xef, 0x40, 0x19],
+            mac_phy_addr: Some((0, 0)),
+        }
+    }
 }
 
 /// AST2600 standalone MDIO controller (`0x1e65_0000`, 4 buses at stride `0x08`).
@@ -338,6 +356,7 @@ pub struct Ast2600Wdt {
     pub(crate) regs: [[u32; 16]; 4],
     pub(crate) last_ns: [u64; 4],
     pub reset_requested: bool,
+    pub last_reset_channel: Option<usize>,
 }
 
 impl Ast2600Wdt {
@@ -347,6 +366,7 @@ impl Ast2600Wdt {
             regs: [[0; 16]; 4],
             last_ns: [0; 4],
             reset_requested: false,
+            last_reset_channel: None,
         };
         s.reset();
         s
@@ -388,11 +408,20 @@ impl Ast2600Wdt {
                     let mask = self.regs[ch][7];
                     if reset_mode != 0 || (mask & 1) != 0 {
                         self.reset_requested = true;
+                        self.last_reset_channel = Some(ch);
                     }
                 }
             } else {
                 self.regs[ch][0] = cur - ticks as u32;
             }
+        }
+    }
+    /// Resets WDT registers while preserving timeout status/counters across a watchdog reset.
+    pub fn reset_preserving_status(&mut self) {
+        let saved: [u32; 4] = std::array::from_fn(|ch| self.regs[ch][4]);
+        self.reset();
+        for ch in 0..4 {
+            self.regs[ch][4] = saved[ch];
         }
     }
 }
@@ -461,6 +490,195 @@ impl Device for Ast2600Wdt {
     }
 }
 
+/// AST2600 Hash and Crypto Engine (`0x1e6d_0000`, HACE).
+///
+/// Models direct and scatter-gather DMA hashing (SHA-1, SHA-224, SHA-256,
+/// SHA-384, SHA-512) used by AST2600 U-Boot FIT verification and Linux crypto.
+#[derive(Default)]
+pub struct Ast2600Hace {
+    sts: u32,
+    hash_src: u32,
+    hash_digest: u32,
+    hash_key_buff: u32,
+    hash_data_len: u32,
+    hash_cmd: u32,
+    pending_hash: bool,
+}
+
+impl Ast2600Hace {
+    const STS_HASH_INT: u32 = 1 << 9;
+    const CMD_ACC_MODE: u32 = 1 << 8;
+    const CMD_SG_EN: u32 = 1 << 18;
+
+    pub fn service_dma(&mut self, sdram_base: u32, sdram: &mut [u8]) {
+        if !self.pending_hash {
+            return;
+        }
+        self.pending_hash = false;
+
+        let mut data: Vec<u8> = Vec::new();
+        if (self.hash_cmd & Self::CMD_SG_EN) != 0 {
+            let mut sg_addr = self.hash_src;
+            for _ in 0..1024 {
+                let Some(off) = sg_addr.checked_sub(sdram_base).map(|o| o as usize) else {
+                    break;
+                };
+                if off + 8 > sdram.len() {
+                    break;
+                }
+                let raw_len = u32::from_le_bytes(sdram[off..off + 4].try_into().unwrap());
+                let addr = u32::from_le_bytes(sdram[off + 4..off + 8].try_into().unwrap());
+                let len = (raw_len & 0x0fff_ffff) as usize;
+                let last = (raw_len & (1 << 31)) != 0;
+                if let Some(data_off) = addr.checked_sub(sdram_base).map(|o| o as usize)
+                    && data_off.checked_add(len).is_some_and(|e| e <= sdram.len())
+                {
+                    data.extend_from_slice(&sdram[data_off..data_off + len]);
+                }
+                if last {
+                    break;
+                }
+                sg_addr = sg_addr.wrapping_add(8);
+            }
+        } else {
+            let len = self.hash_data_len as usize;
+            if let Some(off) = self.hash_src.checked_sub(sdram_base).map(|o| o as usize)
+                && off.checked_add(len).is_some_and(|e| e <= sdram.len())
+            {
+                data.extend_from_slice(&sdram[off..off + len]);
+            }
+        }
+
+        // AST2600 HACE_HASH_CMD bits[6:4]: 0=MD5, 2=SHA1, 4=SHA224, 5=SHA256, 6=SHA512, 7=SHA384.
+        // In accumulative mode (bit 8), software supplies the SHA padding block directly,
+        // so we compress 64-byte blocks without adding a second padding block.
+        let algo = (self.hash_cmd >> 4) & 0x7;
+        let acc_mode = (self.hash_cmd & Self::CMD_ACC_MODE) != 0;
+        let digest: Vec<u8> = match (algo, acc_mode) {
+            (5, true) => sha256_raw_blocks(&data).to_vec(),
+            (2, _) => sha1::Sha1::digest(&data).to_vec(),
+            (4, _) => sha2::Sha224::digest(&data).to_vec(),
+            (5, false) => sha2::Sha256::digest(&data).to_vec(),
+            (6, _) => sha2::Sha512::digest(&data).to_vec(),
+            (7, _) => sha2::Sha384::digest(&data).to_vec(),
+            _ => Vec::new(),
+        };
+
+        if !digest.is_empty()
+            && let Some(dst_off) = self.hash_digest.checked_sub(sdram_base).map(|o| o as usize)
+            && dst_off
+                .checked_add(digest.len())
+                .is_some_and(|e| e <= sdram.len())
+        {
+            sdram[dst_off..dst_off + digest.len()].copy_from_slice(&digest);
+        }
+        self.sts |= Self::STS_HASH_INT;
+    }
+}
+
+/// Raw SHA-256 block compression without appending a second padding block
+/// (used by AST2600 HACE accumulative mode where firmware supplies the padding).
+fn sha256_raw_blocks(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    for block in data.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+impl Device for Ast2600Hace {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        let v = match offset & !3 {
+            0x1c => self.sts,
+            0x20 => self.hash_src,
+            0x24 => self.hash_digest,
+            0x28 => self.hash_key_buff,
+            0x2c => self.hash_data_len,
+            0x30 => self.hash_cmd,
+            _ => 0,
+        };
+        u64::from(v)
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let v = value as u32;
+        match offset & !3 {
+            0x1c => self.sts &= !v, // W1C
+            0x20 => self.hash_src = v,
+            0x24 => self.hash_digest = v,
+            0x28 => self.hash_key_buff = v,
+            0x2c => self.hash_data_len = v,
+            0x30 => {
+                self.hash_cmd = v;
+                self.pending_hash = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("hace+{:#04x}", offset & !3))
+    }
+}
+
 pub struct Ast2600 {
     pub gic: Gic400,
     gicd: Gicd,
@@ -494,7 +712,9 @@ pub struct Ast2600 {
     pub adc0: Adc,
     pub adc1: Adc,
     pub fans: FanController,
+    pub hace: Ast2600Hace,
     sdhci_scratch: SdhciStub,
+    emmc_scratch: SdhciStub,
     misc_scratch: ScratchBlock,
     sbc_scratch: Latch<0x100>,
 }
@@ -593,7 +813,9 @@ impl Ast2600 {
             adc0: Adc::default(),
             adc1: Adc::default(),
             fans: FanController::new(clock),
+            hace: Ast2600Hace::default(),
             sdhci_scratch: SdhciStub::default(),
+            emmc_scratch: SdhciStub::default(),
             misc_scratch: ScratchBlock::default(),
             sbc_scratch: Latch::default(),
             gic,
@@ -608,6 +830,18 @@ impl Ast2600 {
 
     pub fn lpc_irq_line(&self) -> femu_bus::Line {
         self.gic.line(IRQ_LPC)
+    }
+
+    /// Per-channel AST2600 KCS GIC SPI line (1..=4 -> SPIs 138..=141).
+    pub fn kcs_irq_line(&self, channel: u8) -> femu_bus::Line {
+        let irq = match channel {
+            1 => IRQ_KCS1,
+            2 => IRQ_KCS2,
+            3 => IRQ_KCS3,
+            4 => IRQ_KCS4,
+            _ => IRQ_LPC,
+        };
+        self.gic.line(irq)
     }
 }
 
@@ -703,6 +937,11 @@ impl Soc for Ast2600 {
                 u64::from(addr - 0x1e69_0000),
                 "mac3",
             )),
+            0x1e6d_0000..=0x1e6d_00ff => Some(Hit::new(
+                &mut self.hace,
+                u64::from(addr - 0x1e6d_0000),
+                "hace",
+            )),
             0x1e6e_0000..=0x1e6e_0fff => Some(Hit::new(
                 &mut self.sdmc,
                 u64::from(addr - 0x1e6e_0000),
@@ -727,6 +966,11 @@ impl Soc for Ast2600 {
                 &mut self.sdhci_scratch,
                 u64::from(addr - 0x1e74_0000),
                 "sdhci",
+            )),
+            0x1e75_0000..=0x1e75_0fff => Some(Hit::new(
+                &mut self.emmc_scratch,
+                u64::from(addr - 0x1e75_0000),
+                "emmc",
             )),
             0x1e78_0000..=0x1e78_01ff => Some(Hit::new(
                 &mut self.gpio0,
@@ -827,6 +1071,7 @@ impl Soc for Ast2600 {
         self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.fmc.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.spi1.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
+        self.hace.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         let mut dma = DmaMem::new(
             SDRAM_BASE,
             self.sdram.as_mut_slice(),
@@ -852,14 +1097,22 @@ impl Soc for Ast2600 {
     }
 
     fn reset(&mut self) {
+        let wdt_ch = self.wdt.last_reset_channel.take();
         self.gic.reset();
         self.fmc_ctrl.reset();
+        self.spi1_ctrl.reset();
         self.scu.reset();
-        self.sdmc.reset();
+        if let Some(ch) = wdt_ch {
+            // AST2600 SCU074: WDT1..4 reset event bits live at bits 16 + ch*4 (SOC reset).
+            self.scu.set(0x074, 1u32 << (16 + ch * 4));
+            self.wdt.reset_preserving_status();
+        } else {
+            self.sdmc.reset();
+            self.wdt.reset();
+        }
         self.gpio0.reset();
         self.gpio1.reset();
         self.timers.reset();
-        self.wdt.reset();
         self.lpc.reset();
         self.uart1.reset();
         self.uart2.reset();
@@ -875,6 +1128,7 @@ impl Soc for Ast2600 {
         self.adc0.reset();
         self.adc1.reset();
         self.fans.reset();
+        self.hace.reset();
     }
 
     fn next_event_ns(&self) -> Option<u64> {
