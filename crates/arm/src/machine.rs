@@ -73,6 +73,7 @@ impl<S: Soc> Machine<S> {
             if self.soc.take_reset() {
                 let arch = self.cpu.cp15.arch;
                 let cbar = self.cpu.cp15.cbar;
+                let timer_hz = self.cpu.cp15.timer_hz;
                 let cntp_irq = self.cpu.cp15.cntp_irq.clone();
                 let cntv_irq = self.cpu.cp15.cntv_irq.clone();
                 self.soc.reset();
@@ -80,6 +81,7 @@ impl<S: Soc> Machine<S> {
                     crate::cp15::ArmArch::Armv6 => Cpu::reset(),
                     crate::cp15::ArmArch::Armv7A => Cpu::reset_cortex_a7(cbar),
                 };
+                self.cpu.cp15.timer_hz = timer_hz;
                 if let (Some(p), Some(v)) = (cntp_irq, cntv_irq) {
                     self.cpu.cp15.attach_timer_irqs(p, v);
                 }

@@ -13,7 +13,7 @@ use femu_core::uart::Uart;
 use sha1::Digest as _;
 
 use crate::adc::Adc;
-use crate::fan::FanController;
+use crate::fan::Ast2600FanController;
 use crate::fmc::{Fmc, FmcCtrl, FmcFlashWindow};
 use crate::ftgmac100::{DmaMem, Ftgmac100};
 use crate::gic::{
@@ -128,8 +128,10 @@ impl Device for Ast2600Scu {
         self.regs.fill(0);
         self.set(0x004, AST2600_A3_REV); // Silicon revision ID
         self.set(0x014, AST2600_A3_REV); // Silicon revision ID alias
+        self.set(0x040, 0xf7c3_fed8); // Reset control set 1 default (peripherals in reset)
         self.set(0x064, 0x0000_0001); // System reset log: power-on reset
         self.set(0x074, 0x0000_0001); // SRST# log
+        self.set(0x080, 0xffff_7f8a); // Clock stop set 1 default (clocks gated)
         // HPLL (1200 MHz), APLL (800 MHz), MPLL (400 MHz), DPLL, EPLL
         self.set(0x200, 0x1000_405f); // HPLL
         self.set(0x210, 0x1000_403f); // APLL
@@ -711,7 +713,7 @@ pub struct Ast2600 {
     pub mdio: Ast2600Mdio,
     pub adc0: Adc,
     pub adc1: Adc,
-    pub fans: FanController,
+    pub fans: Ast2600FanController,
     pub hace: Ast2600Hace,
     sdhci_scratch: SdhciStub,
     emmc_scratch: SdhciStub,
@@ -810,9 +812,9 @@ impl Ast2600 {
             mac2,
             mac3,
             mdio: Ast2600Mdio::new(config.mac_phy_addr),
-            adc0: Adc::default(),
-            adc1: Adc::default(),
-            fans: FanController::new(clock),
+            adc0: Adc::ast2600(),
+            adc1: Adc::ast2600(),
+            fans: Ast2600FanController::new(clock),
             hace: Ast2600Hace::default(),
             sdhci_scratch: SdhciStub::default(),
             emmc_scratch: SdhciStub::default(),
@@ -822,8 +824,15 @@ impl Ast2600 {
         }
     }
 
-    /// Connects the Cortex-A7 Generic Timer IRQ lines to GIC PPI 30 and PPI 27.
+    /// Connects the Cortex-A7 Generic Timer IRQ lines to GIC PPI 30 and PPI 27,
+    /// and sets the hardware counter rate from `SCU500[10:8]` (HPLL strap, per
+    /// ASPEED U-Boot `platform.S` `timer_init`).
     pub fn attach_cpu_timers(&self, cpu: &mut femu_arm::Cpu) {
+        cpu.cp15.timer_hz = match (self.scu.hwstrap1 >> 8) & 0x7 {
+            0 | 2 => 1_200_000_000,
+            1 | 3 => 1_600_000_000,
+            _ => 800_000_000,
+        };
         cpu.cp15
             .attach_timer_irqs(self.gic.line(PPI_PHYS_TIMER), self.gic.line(PPI_VIRT_TIMER));
     }

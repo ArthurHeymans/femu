@@ -186,8 +186,8 @@ impl Cp15 {
             ppremap: 0,
             pmnc: 0,
             ccnt: 0,
-            timer_hz: 24_000_000, // AST2600 generic timer counter rate
-            cntfrq: 24_000_000,   // Default CNTFRQ (software-writable informational reg)
+            timer_hz: 1_200_000_000, // Default HPLL generic timer rate (overridden by SoC strap)
+            cntfrq: 1_200_000_000,   // Default CNTFRQ (software-writable informational reg)
             cntp_cval: 0,
             cntp_ctl: 0,
             cntv_cval: 0,
