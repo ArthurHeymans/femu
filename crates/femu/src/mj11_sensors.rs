@@ -15,17 +15,21 @@ use femu_i2c::server::{
     DimmSensor, PmBus, Reading, RegisterSlave, Registers, SbTsi, Tmp75, reading,
 };
 
+use crate::board::{BoardSurroundings, FanGauge, Gauges, HostPower, PowerPins, ThermalModel};
+
 /// PWM outputs and tachometer inputs of the board's fan headers.
 pub const CPU_FAN: usize = 0;
 pub const SYSTEM_FANS: [usize; 2] = [2, 3];
 
+const FANS: [(&str, usize); 3] = [
+    ("CPU_FAN", CPU_FAN),
+    ("SYS_FAN1", SYSTEM_FANS[0]),
+    ("SYS_FAN2", SYSTEM_FANS[1]),
+];
+
 /// Power the processor turns into heat, idle and at its TDP.
 const IDLE_WATTS: f64 = 12.0;
 const TDP_WATTS: f64 = 45.0;
-/// How fast the heat sink follows, in seconds.
-const HEAT_SINK_SECONDS: f64 = 8.0;
-/// The model gets no hotter than this.
-const MAX_CELSIUS: f64 = 115.0;
 
 /// Supply rails on the ADC: channel, nominal millivolts, and what the BMC
 /// reads for 1 V on the pin (the board's divider, as the vendor scales it).
@@ -56,82 +60,13 @@ const READ_PIN: u8 = 0x97;
 const READ_CPU_IOUT: u8 = 0xd0;
 
 /// The BMC's pins to the host's power control.
-const POWER_GOOD: usize = 56; // H0
-const POWER_BUTTON: usize = 25; // D1, active low
-const RESET_BUTTON: usize = 27; // D3, active low
+const POWER_PINS: PowerPins = PowerPins {
+    power_good: 56,   // H0
+    power_button: 25, // D1, active low
+    reset_button: 27, // D3, active low
+};
 /// Low while the processor throttles, which the model never does.
 const PROCHOT: usize = 34; // E2
-/// The chipset ignores a button that is down for less than this. The BMC pulls
-/// both low for a moment when it sets up its pins.
-const DEBOUNCE_NS: u64 = 16_000_000;
-/// Holding the button this long cuts the power.
-const FORCE_OFF_NS: u64 = 4_000_000_000;
-
-/// A button the BMC can press by pulling its pin low.
-#[derive(Default)]
-struct Button {
-    down_since_ns: Option<u64>,
-    pressed: bool,
-}
-
-impl Button {
-    /// Whether the button went down for good since the last look.
-    fn pressed(&mut self, down: bool, now_ns: u64) -> bool {
-        if !down {
-            *self = Self::default();
-            return false;
-        }
-        let since = *self.down_since_ns.get_or_insert(now_ns);
-        let first = !self.pressed && now_ns - since >= DEBOUNCE_NS;
-        self.pressed |= first;
-        first
-    }
-
-    fn held_ns(&self, now_ns: u64) -> u64 {
-        self.down_since_ns.map_or(0, |since| now_ns - since)
-    }
-}
-
-/// The host's power supply as its buttons and power-good pin show it.
-#[derive(Default)]
-pub struct HostPower {
-    on: bool,
-    power_button: Button,
-    reset_button: Button,
-    /// The host has to start from its reset vector.
-    start: bool,
-}
-
-impl HostPower {
-    pub fn is_on(&self) -> bool {
-        self.on
-    }
-
-    /// Switches the host on or off, as its front panel button would.
-    pub fn set(&mut self, soc: &mut Ast2500, on: bool) {
-        self.start = on && (self.start || !self.on);
-        self.on = on;
-        soc.gpio.set_input(POWER_GOOD, on);
-    }
-
-    /// Whether the power came on or the reset button was pressed since the
-    /// last call.
-    pub fn take_start(&mut self) -> bool {
-        std::mem::take(&mut self.start)
-    }
-
-    fn tick(&mut self, soc: &mut Ast2500, now_ns: u64) {
-        let reset = soc.gpio.output(RESET_BUTTON) == Some(false);
-        self.start |= self.reset_button.pressed(reset, now_ns) && self.on;
-        let down = soc.gpio.output(POWER_BUTTON) == Some(false);
-        let pressed = self.power_button.pressed(down, now_ns);
-        if pressed && !self.on {
-            self.set(soc, true);
-        } else if self.on && self.power_button.held_ns(now_ns) >= FORCE_OFF_NS {
-            self.set(soc, false);
-        }
-    }
-}
 
 pub struct Sensors {
     pub power: HostPower,
@@ -141,13 +76,13 @@ pub struct Sensors {
     pub inlet: u32,
     /// What the 12 V rail really is, in millivolts.
     pub rail_12v: u32,
+    thermal: ThermalModel,
     cpu: Reading,
     board: Reading,
     dimm: Reading,
     regulator: Reading,
     cpu_amps: Reading,
     supply_watts: Reading,
-    celsius: f64,
     clock: Clock,
     updated_ns: u64,
 }
@@ -160,17 +95,17 @@ impl Sensors {
     /// Fits the sensors, supplies and fans of an MJ11 around its BMC.
     pub fn attach(soc: &mut Ast2500, clock: Clock) -> Self {
         let sensors = Self {
-            power: HostPower::default(),
+            power: HostPower::new(POWER_PINS),
             load: 0,
             inlet: 25,
             rail_12v: 12_000,
+            thermal: ThermalModel::new(IDLE_WATTS, TDP_WATTS, 38.0),
             cpu: reading(38_000),
             board: reading(31_000),
             dimm: reading(34_000),
             regulator: reading(40_000),
             cpu_amps: reading(8_000),
             supply_watts: reading(48_000),
-            celsius: 38.0,
             updated_ns: clock.now(),
             clock,
         };
@@ -233,7 +168,7 @@ impl Sensors {
 
     /// Processor temperature in °C.
     pub fn cpu_celsius(&self) -> f64 {
-        self.celsius
+        self.thermal.celsius
     }
 
     /// Puts the supply voltages on the pins of the ADC.
@@ -242,7 +177,7 @@ impl Sensors {
             // Standby rails and the clock battery stay when the host is off.
             let standby = matches!(channel, 5 | 12 | 14 | 15);
             let rail = match channel {
-                _ if !self.power.on && !standby => 0,
+                _ if !self.power.is_on() && !standby => 0,
                 RAIL_12V => self.rail_12v,
                 _ => nominal,
             };
@@ -265,21 +200,14 @@ impl Sensors {
         let airflow = soc.fans.fan(CPU_FAN).map_or(0.0, |fan| {
             f64::from(fan.rpm()) / f64::from(fan.max_rpm.max(1))
         });
+        let watts = self
+            .thermal
+            .step(elapsed, self.power.is_on(), self.load, self.inlet, airflow);
         let load = f64::from(self.load.min(100)) / 100.0;
-        let watts = if self.power.on {
-            IDLE_WATTS + (TDP_WATTS - IDLE_WATTS) * load
-        } else {
-            0.0
-        };
-        // Heat sink resistance in K/W. A stopped fan leaves some convection.
-        let resistance = 0.45 + 0.44 / airflow.max(0.08);
-        let settled = f64::from(self.inlet) + watts * resistance;
-        let step = 1.0 - (-elapsed / HEAT_SINK_SECONDS).exp();
-        self.celsius = (self.celsius + (settled - self.celsius) * step).min(MAX_CELSIUS);
 
         let milli = |value: f64| (value * 1000.0) as i32;
         let inlet = f64::from(self.inlet);
-        self.cpu.set(milli(self.celsius));
+        self.cpu.set(milli(self.thermal.celsius));
         self.board.set(milli(inlet + 6.0 + watts * 0.08));
         self.dimm.set(milli(inlet + 9.0 + 6.0 * load));
         self.regulator.set(milli(inlet + 12.0 + watts * 0.45));
@@ -288,17 +216,55 @@ impl Sensors {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl BoardSurroundings<Ast2500> for Sensors {
+    fn tick(&mut self, soc: &mut Ast2500) {
+        Sensors::tick(self, soc);
+    }
 
-    #[test]
-    fn a_glitch_does_not_press_a_button() {
-        let mut button = Button::default();
-        assert!(!button.pressed(true, 1_000));
-        assert!(!button.pressed(false, 50_000));
-        assert!(!button.pressed(true, DEBOUNCE_NS));
-        assert!(button.pressed(true, 2 * DEBOUNCE_NS));
-        assert!(!button.pressed(true, 3 * DEBOUNCE_NS));
+    fn power_is_on(&self) -> bool {
+        self.power.is_on()
+    }
+
+    fn set_power(&mut self, soc: &mut Ast2500, on: bool) {
+        self.power.set(soc, on);
+    }
+
+    fn take_host_start(&mut self) -> bool {
+        self.power.take_start()
+    }
+
+    fn set_load(&mut self, percent: u32) {
+        self.load = percent.min(100);
+    }
+
+    fn set_inlet(&mut self, celsius: u32) {
+        self.inlet = celsius.min(60);
+    }
+
+    fn set_rail(&mut self, millivolts: u32) {
+        self.rail_12v = millivolts;
+    }
+
+    fn block_fan(&mut self, soc: &mut Ast2500, fan: usize, blocked: bool) {
+        if let Some(&(_, output)) = FANS.get(fan)
+            && let Some(f) = soc.fans.fan(output)
+        {
+            f.stuck = blocked;
+        }
+    }
+
+    fn gauges(&mut self, soc: &mut Ast2500) -> Gauges {
+        let fans = FANS
+            .iter()
+            .map(|&(name, output)| FanGauge {
+                name,
+                duty: soc.fans.duty(output),
+                rpm: soc.fans.fan(output).as_deref().map_or(0, Fan::rpm),
+            })
+            .collect();
+        Gauges {
+            cpu_celsius: self.thermal.celsius,
+            fans,
+        }
     }
 }

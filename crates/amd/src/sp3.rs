@@ -1118,7 +1118,7 @@ pub struct Sp3 {
     pub io: AddressMap,
     pub extra_events: Rc<RefCell<Vec<String>>>,
     vga_bridge: PcieFunction,
-    vga: AstVga,
+    pub vga: AstVga,
     nvme_bridge: Bdf,
     pub nvme: Option<Nvme>,
     nic_bridge: Bdf,
@@ -1130,6 +1130,16 @@ pub struct Sp3 {
 }
 
 impl Sp3 {
+    /// The flash part a board has for an image of this size.
+    pub fn flash_part(image: Vec<u8>) -> NorFlash {
+        let flash_cfg = if image.len() > 16 * 1024 * 1024 {
+            NorFlashConfig::w25q256jv()
+        } else {
+            NorFlashConfig::w25q128jv()
+        };
+        NorFlash::from_bytes(image, flash_cfg)
+    }
+
     pub fn new(
         flash_bytes: Vec<u8>,
         boot: PspBootImage,
@@ -1137,8 +1147,34 @@ impl Sp3 {
         console: Box<dyn Write>,
         config: Sp3Config,
     ) -> Self {
+        Self::on_flash(
+            Self::flash_part(flash_bytes),
+            None,
+            boot,
+            clock,
+            console,
+            config,
+        )
+    }
+
+    /// Powers on with a flash part that others may share. `recycled` is the
+    /// memory of an earlier machine, which saves allocating it again.
+    pub fn on_flash(
+        flash: NorFlash,
+        recycled: Option<Ram>,
+        boot: PspBootImage,
+        clock: Clock,
+        console: Box<dyn Write>,
+        config: Sp3Config,
+    ) -> Self {
         let cores = config.cores.get();
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
+        let mut ram = match recycled {
+            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
+                ram.clear();
+                ram
+            }
+            _ => Ram::new(DEFAULT_TOM as usize),
+        };
 
         // 1. Copy reset image (0x62) into DRAM at reset_dst.
         write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
@@ -1161,13 +1197,6 @@ impl Sp3 {
             write_ram(&mut ram, apob_dst, &apob_bytes);
         }
 
-        // Shared SPI NOR flash chip (W25Q256JV for 32 MiB, W25Q128JV for 16 MiB).
-        let flash_cfg = if flash_bytes.len() > 16 * 1024 * 1024 {
-            NorFlashConfig::w25q256jv()
-        } else {
-            NorFlashConfig::w25q128jv()
-        };
-        let flash = NorFlash::from_bytes(flash_bytes, flash_cfg);
         if flash.len() > 16 * 1024 * 1024 {
             // On SP3 with 32 MiB flash, PSP enables 4-byte addressing before x86 reset.
             flash.set_four_byte_mode(true);

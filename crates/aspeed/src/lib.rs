@@ -34,8 +34,8 @@ use crate::rtl8211e::Rtl8211e;
 use crate::scu::{Ahbc, Scu, Sdmc, Wdt};
 use crate::timer::Timers;
 use crate::vic::{
-    IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1, IRQ_UART2,
-    IRQ_UART3, IRQ_UART4, IRQ_UART5, Vic,
+    IRQ_GPIO, IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1,
+    IRQ_UART2, IRQ_UART3, IRQ_UART4, IRQ_UART5, Vic,
 };
 
 /// 512 MiB AST2500 SDRAM base and size.
@@ -109,6 +109,41 @@ pub struct Ast2500 {
     misc_scratch: ScratchBlock,
 }
 
+/// Board-specific hardware straps and flash/PHY configuration for [`Ast2500`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ast2500Config {
+    /// Initial `SCU70` hardware strap value.
+    pub hwstrap: u32,
+    /// JEDEC ID of the BMC SPI flash attached to FMC CE0.
+    pub fmc_jedec_id: [u8; 3],
+    /// JEDEC ID of the host SPI flash attached to SPI1 CE0 when not shared.
+    pub spi1_jedec_id: [u8; 3],
+    /// Optional RTL8211E PHY address on MAC2's MDIO bus.
+    pub mac2_phy_addr: Option<u8>,
+}
+
+impl Ast2500Config {
+    /// Gigabyte MJ11-EC1: MT25QL512ABB on FMC, W25Q128JV on SPI1, RTL8211E@0 on MAC2.
+    pub const fn mj11() -> Self {
+        Self {
+            hwstrap: scu::HWSTRAP_AST2500_DEFAULT,
+            fmc_jedec_id: [0x20, 0xba, 0x20],
+            spi1_jedec_id: [0xef, 0x40, 0x18],
+            mac2_phy_addr: Some(0),
+        }
+    }
+
+    /// Tyan S8030GM2NE: 64 MiB N25Q512A on FMC, 32 MiB W25Q256JV on SPI1, RTL8211E@0 on MAC2.
+    pub const fn s8030() -> Self {
+        Self {
+            hwstrap: scu::HWSTRAP_AST2500_DEFAULT,
+            fmc_jedec_id: [0x20, 0xba, 0x20],
+            spi1_jedec_id: [0xef, 0x40, 0x19],
+            mac2_phy_addr: Some(0),
+        }
+    }
+}
+
 impl Ast2500 {
     /// Lines only change on a tick or an MMIO access, so sample them once in between.
     #[inline]
@@ -121,11 +156,9 @@ impl Ast2500 {
         raw
     }
 
-    /// Creates an AST2500 configured for Gigabyte MJ11-EC1.
-    ///
-    /// `bmc_flash` is the 64 MiB BMC SPI flash (`mtd0`); `host_flash` is optional host SPI flash.
-    /// `console` receives UART5 (`ttyS4`, `0x1e78_4000`) output.
-    pub fn mj11(
+    /// Creates an AST2500 configured according to `config`.
+    pub fn new(
+        config: Ast2500Config,
         bmc_flash: Vec<u8>,
         host_flash: Option<femu_spi::NorFlash>,
         clock: Clock,
@@ -141,19 +174,20 @@ impl Ast2500 {
             vic.line(IRQ_TIMER3),
         );
         let mac1 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC1));
-        let mac2 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC2)).with_phy(Rtl8211e::new(0));
+        let mut mac2 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC2));
+        if let Some(phy_addr) = config.mac2_phy_addr {
+            mac2 = mac2.with_phy(Rtl8211e::new(phy_addr));
+        }
         let wdt = Wdt::new(clock.clone());
         let i2c = AspeedI2c::new(vic.line(12));
         let fans = FanController::new(clock.clone());
-        // The board's MT25QL512ABB, 64 MiB, JEDEC ID 0x20 0xba 0x20.
-        let fmc = Fmc::ast2500_fmc(bmc_flash, [0x20, 0xba, 0x20], clock);
+        let fmc = Fmc::ast2500_fmc(bmc_flash, config.fmc_jedec_id, clock);
         let fmc_ctrl = fmc.ctrl_device();
         let fmc_win = fmc.flash_window();
 
-        // Host 16 MiB SPI flash (shared with Zeppelin host when co-simulating).
         let spi1 = match host_flash {
             Some(nor) => Fmc::from_nor_flash(nor),
-            None => Fmc::new(Vec::new(), [0xef, 0x40, 0x18]),
+            None => Fmc::new(Vec::new(), config.spi1_jedec_id),
         };
         let spi1_ctrl = spi1.ctrl_device();
         let spi1_win = spi1.flash_window();
@@ -174,6 +208,7 @@ impl Ast2500 {
             .with_register_shift(2)
             .with_interrupt(vic.line(IRQ_UART5));
 
+        let gpio = Gpio::with_irq(vic.line(IRQ_GPIO));
         Self {
             fmc,
             fmc_ctrl,
@@ -185,9 +220,9 @@ impl Ast2500 {
             vic,
             irq_raw: None,
             sdmc: Sdmc::default(),
-            scu: Scu::mj11(),
+            scu: Scu::with_hwstrap(config.hwstrap),
             sram: Ram::new(SRAM_SIZE),
-            gpio: Gpio::new(),
+            gpio,
             timers,
             wdt,
             lpc: Lpc::new(kcs3, kcs4),
@@ -205,6 +240,49 @@ impl Ast2500 {
             fans,
             misc_scratch: ScratchBlock::default(),
         }
+    }
+
+    /// Creates an AST2500 configured for Gigabyte MJ11-EC1.
+    ///
+    /// `bmc_flash` is the 64 MiB BMC SPI flash (`mtd0`); `host_flash` is optional host SPI flash.
+    /// `console` receives UART5 (`ttyS4`, `0x1e78_4000`) output.
+    pub fn mj11(
+        bmc_flash: Vec<u8>,
+        host_flash: Option<femu_spi::NorFlash>,
+        clock: Clock,
+        console: Box<dyn Write>,
+        kcs3: Option<KcsBmcSide>,
+        kcs4: Option<KcsBmcSide>,
+    ) -> Self {
+        Self::new(
+            Ast2500Config::mj11(),
+            bmc_flash,
+            host_flash,
+            clock,
+            console,
+            kcs3,
+            kcs4,
+        )
+    }
+
+    /// Creates an AST2500 configured for Tyan S8030GM2NE.
+    pub fn s8030(
+        bmc_flash: Vec<u8>,
+        host_flash: Option<femu_spi::NorFlash>,
+        clock: Clock,
+        console: Box<dyn Write>,
+        kcs3: Option<KcsBmcSide>,
+        kcs4: Option<KcsBmcSide>,
+    ) -> Self {
+        Self::new(
+            Ast2500Config::s8030(),
+            bmc_flash,
+            host_flash,
+            clock,
+            console,
+            kcs3,
+            kcs4,
+        )
     }
 
     /// Applies the SCU04 reset and SCU0C clock-stop bits of the two MACs.
@@ -251,8 +329,9 @@ impl Soc for Ast2500 {
                 Hit::new(&mut self.fmc_win, u64::from(addr - FMC_CE0_BASE), "fmc_ce0").quiet(),
             );
         }
-        // SPI1 CE0 window (host SPI flash) at 0x3000_0000..0x3100_0000
-        if (SPI1_CE0_BASE..SPI1_CE0_BASE + 0x0100_0000).contains(&addr) {
+        // SPI1 CE0 window (host SPI flash) at 0x3000_0000.. (16 MiB or 32 MiB)
+        let spi1_len = (self.spi1.len() as u32).clamp(0x0100_0000, 0x0800_0000);
+        if (SPI1_CE0_BASE..SPI1_CE0_BASE + spi1_len).contains(&addr) {
             return Some(Hit::new(
                 &mut self.spi1_win,
                 u64::from(addr - SPI1_CE0_BASE),
@@ -348,9 +427,9 @@ impl Soc for Ast2500 {
                 u64::from(addr - 0x1e78_6000),
                 "fans",
             )),
-            0x1e78_7000..=0x1e78_701f => Some(Hit::new(
+            0x1e78_d000..=0x1e78_d01f => Some(Hit::new(
                 &mut self.uart2,
-                u64::from(addr - 0x1e78_7000),
+                u64::from(addr - 0x1e78_d000),
                 "uart2",
             )),
             0x1e78_9000..=0x1e78_91ff => Some(Hit::new(

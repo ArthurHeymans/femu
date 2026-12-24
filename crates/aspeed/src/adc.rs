@@ -8,8 +8,11 @@ const REFERENCE_MV: u32 = 1800;
 const FULL_SCALE: u32 = 0x3ff;
 
 const CTRL: u64 = 0x00;
+const CLOCK_CTRL: u64 = 0x0c;
 const DATA: std::ops::Range<u64> = 0x10..0x30;
 const COMPENSATION: u64 = 0xc4;
+/// AST2500 v1.6 ADC0C reset value: non-zero clock divisor (Linux clk-divider warns on 0).
+const CLOCK_CTRL_RESET: u32 = 0x0000_000f;
 
 const CTRL_ENABLE: u32 = 1;
 /// Offset calibration; the engine clears it when done.
@@ -28,10 +31,12 @@ pub struct Adc {
 
 impl Default for Adc {
     fn default() -> Self {
-        Self {
+        let mut adc = Self {
             regs: [0; 0x100 / 4],
             inputs: [0; CHANNELS],
-        }
+        };
+        adc.reset();
+        adc
     }
 }
 
@@ -89,6 +94,7 @@ impl Device for Adc {
 
     fn reset(&mut self) {
         self.regs = [0; 0x100 / 4];
+        self.regs[(CLOCK_CTRL / 4) as usize] = CLOCK_CTRL_RESET;
     }
 
     fn name(&self, offset: u64) -> Option<String> {

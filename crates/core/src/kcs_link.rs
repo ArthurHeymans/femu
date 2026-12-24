@@ -94,6 +94,14 @@ impl KcsChannel {
     pub fn host_side(&self) -> KcsHostSide {
         KcsHostSide {
             inner: Rc::clone(&self.inner),
+            spacing: 1,
+        }
+    }
+
+    pub fn host_side_spaced(&self, spacing: u64) -> KcsHostSide {
+        KcsHostSide {
+            inner: Rc::clone(&self.inner),
+            spacing,
         }
     }
 
@@ -102,14 +110,25 @@ impl KcsChannel {
             inner: Rc::clone(&self.inner),
         }
     }
+
+    pub fn is_active(&self) -> bool {
+        let s = self.inner.borrow();
+        (s.str_reg & KCS_STR_IBF) != 0 || (s.str_reg & 0xc0) == 0x40 || (s.str_reg & 0xc0) == 0x80
+    }
 }
 
-/// Host-side KCS I/O port device: offset 0 = Data (ODR/IDR), offset 1 = Cmd/Status.
+/// Host-side KCS I/O port device: offset 0 = Data (ODR/IDR), offset `spacing` = Cmd/Status.
 pub struct KcsHostSide {
     inner: Rc<RefCell<KcsInner>>,
+    spacing: u64,
 }
 
 impl KcsHostSide {
+    pub fn with_spacing(mut self, spacing: u64) -> Self {
+        self.spacing = spacing;
+        self
+    }
+
     pub fn take_trace_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.inner.borrow_mut().events)
     }
@@ -118,42 +137,40 @@ impl KcsHostSide {
 impl Device for KcsHostSide {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         let mut s = self.inner.borrow_mut();
-        match offset {
-            0 => {
-                let v = s.odr;
-                s.str_reg &= !KCS_STR_OBF;
-                u64::from(v)
-            }
-            1 => u64::from(s.str_reg),
-            _ => 0xff,
+        if offset == 0 {
+            let v = s.odr;
+            s.str_reg &= !KCS_STR_OBF;
+            u64::from(v)
+        } else if offset == self.spacing {
+            u64::from(s.str_reg)
+        } else {
+            0xff
         }
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let mut s = self.inner.borrow_mut();
         let byte = value as u8;
-        match offset {
-            0 => {
-                s.idr = byte;
-                s.str_reg = (s.str_reg & !KCS_STR_CMD_DATA) | KCS_STR_IBF;
-                s.push_event(|| format!("KCS host->bmc DATA {byte:#04x}"));
-                s.update_bmc_irq();
-            }
-            1 => {
-                s.idr = byte;
-                s.str_reg |= KCS_STR_CMD_DATA | KCS_STR_IBF;
-                s.push_event(|| format!("KCS host->bmc CMD  {byte:#04x}"));
-                s.update_bmc_irq();
-            }
-            _ => {}
+        if offset == 0 {
+            s.idr = byte;
+            s.str_reg = (s.str_reg & !KCS_STR_CMD_DATA) | KCS_STR_IBF;
+            s.push_event(|| format!("KCS host->bmc DATA {byte:#04x}"));
+            s.update_bmc_irq();
+        } else if offset == self.spacing {
+            s.idr = byte;
+            s.str_reg |= KCS_STR_CMD_DATA | KCS_STR_IBF;
+            s.push_event(|| format!("KCS host->bmc CMD  {byte:#04x}"));
+            s.update_bmc_irq();
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        match offset {
-            0 => Some("kcs_data".into()),
-            1 => Some("kcs_cmd_status".into()),
-            _ => None,
+        if offset == 0 {
+            Some("kcs_data".into())
+        } else if offset == self.spacing {
+            Some("kcs_cmd_status".into())
+        } else {
+            None
         }
     }
 

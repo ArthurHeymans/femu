@@ -1,21 +1,132 @@
-//! A server board: the Gigabyte MJ11 with its EPYC host and AST2500 BMC.
+//! A server board: host + BMC running in lockstep in WebAssembly.
 
-use femu::dual::{Board, DualMachine};
-use femu::mj11_sensors::{CPU_FAN, SYSTEM_FANS, Sensors};
+use femu::board::{BoardSurroundings, Gauges, ServerHost};
+use femu::dual::DualMachine;
+use femu::mj11_sensors::Sensors as Mj11Sensors;
+use femu::s8030_board::S8030LiveKcs;
+use femu::s8030_sensors::S8030Sensors;
+use femu_amd::psp_boot::Sp3Gen;
 use femu_aspeed::{Ast2500, snapshot};
 use femu_bus::Clock;
 use femu_core::{KcsChannel, Trace};
 use femu_net::{Connector, PxeConfig, UserWire};
 use wasm_bindgen::prelude::*;
 
-use crate::{Console, HostParts, Screen, describe, run, screen, type_key};
+use crate::{
+    BoardKind, Console, Mj11Parts, S8030Parts, Screen, describe, make_screen, run,
+};
 
-/// Where the board has its configuration EEPROM.
-const EEPROM: (usize, u8) = (7, 0x51);
+/// MJ11 configuration EEPROM location (I2C bus 7, address 0x51).
+const MJ11_EEPROM: (usize, u8) = (7, 0x51);
+/// S8030 FRU EEPROM location (I2C bus 2, address 0x50, AT24C256).
+const S8030_EEPROM: (usize, u8) = (2, 0x50);
+
+trait ServerRunner {
+    fn run_steps(&mut self, steps: u32) -> Option<String>;
+    fn type_to_bmc(&mut self, bytes: &[u8]);
+    fn key(&mut self, scancode: u16);
+    fn screen(&self) -> Option<Screen>;
+    fn powered(&self) -> bool;
+    fn host_starts(&self) -> u32;
+    fn host_stop_reason(&self) -> Option<String>;
+    fn set_power(&mut self, on: bool);
+    fn pause_host(&mut self, paused: bool);
+    fn set_load(&mut self, percent: u32);
+    fn set_inlet(&mut self, celsius: u32);
+    fn set_rail(&mut self, millivolts: u32);
+    fn block_fan(&mut self, fan: usize, blocked: bool);
+    fn gauges(&mut self) -> Gauges;
+}
+
+struct Ast2500Server<H: ServerHost, B: BoardSurroundings<Ast2500>> {
+    machine: DualMachine<H, Ast2500, B>,
+}
+
+impl<H: ServerHost, B: BoardSurroundings<Ast2500>> ServerRunner for Ast2500Server<H, B> {
+    fn run_steps(&mut self, steps: u32) -> Option<String> {
+        run(&mut self.machine, steps, |_| false)
+    }
+
+    fn type_to_bmc(&mut self, bytes: &[u8]) {
+        self.machine.bmc.soc.uart5.receive(bytes);
+    }
+
+    fn key(&mut self, scancode: u16) {
+        self.machine.host.system.chipset.inject_usb_key(scancode);
+    }
+
+    fn screen(&self) -> Option<Screen> {
+        self.powered()
+            .then(|| make_screen(&self.machine.host))
+            .flatten()
+    }
+
+    fn powered(&self) -> bool {
+        self.machine
+            .board()
+            .expect("build fits it")
+            .sensors
+            .power_is_on()
+    }
+
+    fn host_starts(&self) -> u32 {
+        self.machine.board().expect("build fits it").host_starts
+    }
+
+    fn host_stop_reason(&self) -> Option<String> {
+        self.machine
+            .board()
+            .expect("build fits it")
+            .host_stopped
+            .as_ref()
+            .map(describe)
+    }
+
+    fn set_power(&mut self, on: bool) {
+        self.machine.set_power(on);
+    }
+
+    fn pause_host(&mut self, paused: bool) {
+        self.machine.host_paused = paused;
+    }
+
+    fn set_load(&mut self, percent: u32) {
+        self.machine
+            .board_mut()
+            .expect("build fits it")
+            .sensors
+            .set_load(percent);
+    }
+
+    fn set_inlet(&mut self, celsius: u32) {
+        self.machine
+            .board_mut()
+            .expect("build fits it")
+            .sensors
+            .set_inlet(celsius);
+    }
+
+    fn set_rail(&mut self, millivolts: u32) {
+        self.machine
+            .board_mut()
+            .expect("build fits it")
+            .sensors
+            .set_rail(millivolts);
+    }
+
+    fn block_fan(&mut self, fan: usize, blocked: bool) {
+        self.machine.block_fan(fan, blocked);
+    }
+
+    fn gauges(&mut self) -> Gauges {
+        self.machine.gauges().expect("build fits it")
+    }
+}
 
 #[wasm_bindgen]
 pub struct Server {
-    machine: DualMachine,
+    board: BoardKind,
+    runner: Box<dyn ServerRunner>,
     host_console: Console,
     bmc_console: Console,
     network: Connector,
@@ -34,13 +145,33 @@ impl Server {
         bmc_eeprom: Vec<u8>,
         state: Option<Vec<u8>>,
     ) -> Result<Server, JsError> {
-        Self::build(host_flash, bmc_flash, bmc_eeprom, state).map_err(|error| JsError::new(&error))
+        Self::for_board("mj11", host_flash, bmc_flash, bmc_eeprom, state)
+    }
+
+    /// Creates a host + BMC server for the named board (`mj11`, `s8030-rome`,
+    /// `s8030-milan`, `s8040`, `s4056-genoa`, `s4056-turin`).
+    #[wasm_bindgen(js_name = forBoard)]
+    pub fn for_board(
+        board: &str,
+        host_flash: Vec<u8>,
+        bmc_flash: Vec<u8>,
+        bmc_eeprom: Vec<u8>,
+        state: Option<Vec<u8>>,
+    ) -> Result<Server, JsError> {
+        let kind = BoardKind::parse(board).map_err(|e| JsError::new(&e))?;
+        Self::build(kind, host_flash, bmc_flash, bmc_eeprom, state)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    /// Name of the emulated board.
+    pub fn board(&self) -> String {
+        self.board.name().into()
     }
 
     /// Runs about `steps` steps. False once the board stopped.
     pub fn run(&mut self, steps: u32) -> bool {
         if self.stopped.is_none() {
-            self.stopped = run(&mut self.machine, steps, |_| false);
+            self.stopped = self.runner.run_steps(steps);
         }
         self.stopped.is_none()
     }
@@ -68,91 +199,94 @@ impl Server {
     /// Types on the BMC's serial console.
     #[wasm_bindgen(js_name = typeToBmc)]
     pub fn type_to_bmc(&mut self, bytes: &[u8]) {
-        self.machine.bmc.soc.uart5.receive(bytes);
+        self.runner.type_to_bmc(bytes);
     }
 
     /// Presses and releases a key of the host's USB keyboard.
     pub fn key(&mut self, scancode: u16) {
-        type_key(&self.machine.host, scancode);
+        self.runner.key(scancode);
     }
 
     /// The host's VGA output, which the BMC generates.
     pub fn screen(&self) -> Option<Screen> {
-        self.powered().then(|| screen(&self.machine.host)).flatten()
+        self.runner.screen()
     }
 
     /// Whether the host has power.
     pub fn powered(&self) -> bool {
-        self.sensors().power.is_on()
+        self.runner.powered()
     }
 
     /// How often the host left reset, by its power, its reset button or itself.
     #[wasm_bindgen(js_name = hostStarts)]
     pub fn host_starts(&self) -> u32 {
-        self.board().host_starts
+        self.runner.host_starts()
     }
 
     /// Why the host stopped since it last left reset. Its BMC runs on.
     #[wasm_bindgen(js_name = hostStopReason)]
     pub fn host_stop_reason(&self) -> Option<String> {
-        self.board().host_stopped.as_ref().map(describe)
+        self.runner.host_stop_reason()
     }
 
     /// Switches the host's power as its front panel button does.
     #[wasm_bindgen(js_name = setPower)]
     pub fn set_power(&mut self, on: bool) {
-        let DualMachine { board, bmc, .. } = &mut self.machine;
-        if let Some(board) = board {
-            board.sensors.power.set(&mut bmc.soc, on);
-        }
+        self.runner.set_power(on);
     }
 
     /// Holds the host still, which gives the BMC the whole emulator.
     #[wasm_bindgen(js_name = pauseHost)]
     pub fn pause_host(&mut self, paused: bool) {
-        self.machine.host_paused = paused;
+        self.runner.pause_host(paused);
     }
 
     /// Processor load in percent.
     #[wasm_bindgen(js_name = setLoad)]
     pub fn set_load(&mut self, percent: u32) {
-        self.sensors_mut().load = percent.min(100);
+        self.runner.set_load(percent);
     }
 
     /// Temperature of the air going in, in °C.
     #[wasm_bindgen(js_name = setInlet)]
     pub fn set_inlet(&mut self, celsius: u32) {
-        self.sensors_mut().inlet = celsius.min(60);
+        self.runner.set_inlet(celsius);
     }
 
     /// The 12 V rail in millivolts.
     #[wasm_bindgen(js_name = setRail)]
     pub fn set_rail(&mut self, millivolts: u32) {
-        self.sensors_mut().rail_12v = millivolts;
+        self.runner.set_rail(millivolts);
     }
 
-    /// Blocks or frees the rotor of a fan: 0 is the processor's, 1 and 2 are
-    /// the system's.
+    /// Blocks or frees the rotor of a fan (0 is the processor's).
     #[wasm_bindgen(js_name = blockFan)]
     pub fn block_fan(&mut self, fan: usize, blocked: bool) {
-        if let Some(fan) = FANS
-            .get(fan)
-            .and_then(|&n| self.machine.bmc.soc.fans.fan(n))
-        {
-            fan.stuck = blocked;
-        }
+        self.runner.block_fan(fan, blocked);
+    }
+
+    /// Names of the board's fans in the order returned by `gauges()`.
+    #[wasm_bindgen(js_name = fanNames)]
+    pub fn fan_names(&mut self) -> Vec<String> {
+        self.runner
+            .gauges()
+            .fans
+            .into_iter()
+            .map(|f| f.name.into())
+            .collect()
     }
 
     /// What the board really does now: processor temperature in °C, then the
     /// duty the BMC commands and the speed for each fan.
     pub fn gauges(&mut self) -> Vec<f64> {
-        let mut gauges = vec![self.sensors().cpu_celsius()];
-        let fans = &mut self.machine.bmc.soc.fans;
-        for output in FANS {
-            gauges.push(fans.duty(output).into());
-            gauges.push(fans.fan(output).map_or(0.0, |fan| fan.rpm().into()));
+        let g = self.runner.gauges();
+        let mut out = Vec::with_capacity(1 + g.fans.len() * 2);
+        out.push(g.cpu_celsius);
+        for fan in g.fans {
+            out.push(f64::from(fan.duty));
+            out.push(f64::from(fan.rpm));
         }
-        gauges
+        out
     }
 
     /// Opens a TCP connection to a port of the BMC.
@@ -175,23 +309,9 @@ impl Server {
     }
 }
 
-const FANS: [usize; 3] = [CPU_FAN, SYSTEM_FANS[0], SYSTEM_FANS[1]];
-
 impl Server {
-    fn board(&self) -> &Board {
-        self.machine.board.as_ref().expect("build fits it")
-    }
-
-    fn sensors(&self) -> &Sensors {
-        &self.board().sensors
-    }
-
-    fn sensors_mut(&mut self) -> &mut Sensors {
-        let board = self.machine.board.as_mut().expect("build fits it");
-        &mut board.sensors
-    }
-
     fn build(
+        kind: BoardKind,
         host_flash: Vec<u8>,
         bmc_flash: Vec<u8>,
         bmc_eeprom: Vec<u8>,
@@ -200,50 +320,126 @@ impl Server {
         let bmc_console = Console::default();
         let network = Connector::default();
         let clock = Clock::new();
-        let parts = HostParts::new(host_flash, clock.clone());
-
-        let mut soc = Ast2500::mj11(
-            bmc_flash,
-            Some(parts.flash.clone()),
-            clock.clone(),
-            Box::new(bmc_console.clone()),
-            None,
-            None,
-        );
         let lease = PxeConfig::new("", Vec::new());
         let wire = UserWire::with_host(lease, clock.clone(), Box::new(network.clone()));
-        soc.mac2.attach_wire(Box::new(wire));
-        let (bus, address) = EEPROM;
-        soc.i2c
-            .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
-        let kcs = KcsChannel::new(soc.lpc_irq_line());
-        soc.lpc.attach_kcs3(kcs.bmc_side());
-        let sensors = Sensors::attach(&mut soc, clock.clone());
 
-        let mut bmc = femu_arm::Machine::new(soc, clock.clone(), Trace::discard());
-        if let Some(state) = state {
-            snapshot::restore(&mut bmc, &state)?;
+        match kind {
+            BoardKind::Mj11 => {
+                let parts = Mj11Parts::new(host_flash, clock.clone());
+                let mut soc = Ast2500::mj11(
+                    bmc_flash,
+                    Some(parts.flash.clone()),
+                    clock.clone(),
+                    Box::new(bmc_console.clone()),
+                    None,
+                    None,
+                );
+                soc.mac2.attach_wire(Box::new(wire));
+                let (bus, address) = MJ11_EEPROM;
+                if !bmc_eeprom.is_empty() {
+                    soc.i2c
+                        .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
+                }
+                let kcs = KcsChannel::new(soc.lpc_irq_line());
+                soc.lpc.attach_kcs3(kcs.bmc_side());
+                let sensors = Mj11Sensors::attach(&mut soc, clock.clone());
+
+                let mut bmc = femu_arm::Machine::new(soc, clock.clone(), Trace::discard());
+                if let Some(state) = state {
+                    snapshot::restore(&mut bmc, &state)?;
+                }
+
+                let host_console = parts.console.clone();
+                let host = parts.power_on(None, Some(kcs.host_side()))?;
+                let mut machine = DualMachine::new(host, bmc, 0, None);
+                machine.watch_kcs(kcs.clone());
+                machine.fit_board(
+                    sensors,
+                    Box::new(move |ram| {
+                        let host = parts.power_on(Some(ram), Some(kcs.host_side()));
+                        host.inspect_err(|error| parts.console.print(&format!("{error}\r\n")))
+                            .ok()
+                    }),
+                );
+                Ok(Self {
+                    board: kind,
+                    runner: Box::new(Ast2500Server { machine }),
+                    host_console,
+                    bmc_console,
+                    network,
+                    clock,
+                    stopped: None,
+                })
+            }
+            BoardKind::S8030Rome | BoardKind::S8030Milan => {
+                let generation = if kind == BoardKind::S8030Rome {
+                    Sp3Gen::Rome
+                } else {
+                    Sp3Gen::Milan
+                };
+                let parts = S8030Parts::new(generation, host_flash, clock.clone());
+                let mut soc = Ast2500::s8030(
+                    bmc_flash,
+                    Some(parts.flash.clone()),
+                    clock.clone(),
+                    Box::new(bmc_console.clone()),
+                    None,
+                    None,
+                );
+                soc.mac2.attach_wire(Box::new(wire));
+                let (bus, address) = S8030_EEPROM;
+                if !bmc_eeprom.is_empty() {
+                    soc.i2c
+                        .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
+                }
+                let kcs3 = KcsChannel::new(soc.lpc_irq_line());
+                let kcs2 = KcsChannel::new(soc.lpc_irq_line());
+                soc.lpc.attach_kcs3(kcs3.bmc_side());
+                soc.lpc.attach_kcs2(kcs2.bmc_side());
+                let sensors = S8030Sensors::attach(&mut soc, clock.clone());
+
+                let mut bmc = femu_arm::Machine::new(soc, clock.clone(), Trace::discard());
+                if let Some(state) = state {
+                    snapshot::restore(&mut bmc, &state)?;
+                }
+
+                let host_console = parts.console.clone();
+                let make_kcs = || S8030LiveKcs {
+                    kcs3: kcs3.host_side(),
+                    kcs2: Some(kcs2.host_side_spaced(4)),
+                };
+                let host = parts.power_on(None, Some(make_kcs()))?;
+                let mut machine = DualMachine::new(host, bmc, 0, None);
+                machine.watch_kcs(kcs3.clone());
+                machine.watch_kcs(kcs2.clone());
+                machine.fit_board(
+                    sensors,
+                    Box::new(move |ram| {
+                        let host = parts.power_on(
+                            Some(ram),
+                            Some(S8030LiveKcs {
+                                kcs3: kcs3.host_side(),
+                                kcs2: Some(kcs2.host_side_spaced(4)),
+                            }),
+                        );
+                        host.inspect_err(|error| parts.console.print(&format!("{error}\r\n")))
+                            .ok()
+                    }),
+                );
+                Ok(Self {
+                    board: kind,
+                    runner: Box::new(Ast2500Server { machine }),
+                    host_console,
+                    bmc_console,
+                    network,
+                    clock,
+                    stopped: None,
+                })
+            }
+            BoardKind::S8040 | BoardKind::S4056Genoa | BoardKind::S4056Turin => Err(format!(
+                "board {} requires AST2600 BMC support (use Emulator.forBoard for host-only)",
+                kind.name()
+            )),
         }
-
-        let host_console = parts.console.clone();
-        let host = parts.power_on(None, Some(kcs.host_side()))?;
-        let mut machine = DualMachine::new(host, bmc, 0, None);
-        machine.fit_board(
-            sensors,
-            Box::new(move |ram| {
-                let host = parts.power_on(Some(ram), Some(kcs.host_side()));
-                // The BMC may have left the flash in a state that does not boot.
-                host.inspect_err(|error| parts.console.print(&format!("{error}\r\n")))
-                    .ok()
-            }),
-        );
-        Ok(Self {
-            machine,
-            host_console,
-            bmc_console,
-            network,
-            clock,
-            stopped: None,
-        })
     }
 }

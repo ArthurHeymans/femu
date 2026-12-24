@@ -908,6 +908,137 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     let op2 = (instr >> 5) & 0x7;
     let rm = (instr & 0xf) as usize;
 
+    // Parallel addition and subtraction (ARMv6/v7, op1 in 0x01..=0x07, bits[11:8] == 0xf)
+    if (0x01..=0x07).contains(&op1) && ((instr >> 8) & 0xf) == 0xf {
+        let a = cpu.reg(rn);
+        let b = cpu.reg(rm);
+        let set_ge = |cpu: &mut Cpu, ge: u32| {
+            cpu.cpsr = (cpu.cpsr & !(0xf << 16)) | ((ge & 0xf) << 16);
+        };
+        match (op1, op2) {
+            // SADD8 / SSUB8
+            (0x01, 4 | 7) => {
+                let sub = op2 == 7;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..4 {
+                    let x = ((a >> (i * 8)) as i8) as i32;
+                    let y = ((b >> (i * 8)) as i8) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if sum >= 0 {
+                        ge |= 1 << i;
+                    }
+                    res |= ((sum as u8) as u32) << (i * 8);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // QADD8 / QSUB8 (signed saturating)
+            (0x02, 4 | 7) => {
+                let sub = op2 == 7;
+                let mut res = 0u32;
+                for i in 0..4 {
+                    let x = (a >> (i * 8)) as i8;
+                    let y = (b >> (i * 8)) as i8;
+                    let v = if sub {
+                        x.saturating_sub(y)
+                    } else {
+                        x.saturating_add(y)
+                    };
+                    res |= ((v as u8) as u32) << (i * 8);
+                }
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UADD8 / USUB8
+            (0x05, 4 | 7) => {
+                let sub = op2 == 7;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..4 {
+                    let x = ((a >> (i * 8)) & 0xff) as i32;
+                    let y = ((b >> (i * 8)) & 0xff) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if (sub && sum >= 0) || (!sub && sum >= 0x100) {
+                        ge |= 1 << i;
+                    }
+                    res |= ((sum as u8) as u32) << (i * 8);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UQADD8 / UQSUB8 (unsigned saturating)
+            (0x06, 4 | 7) => {
+                let sub = op2 == 7;
+                let mut res = 0u32;
+                for i in 0..4 {
+                    let x = (a >> (i * 8)) as u8;
+                    let y = (b >> (i * 8)) as u8;
+                    let v = if sub {
+                        x.saturating_sub(y)
+                    } else {
+                        x.saturating_add(y)
+                    };
+                    res |= u32::from(v) << (i * 8);
+                }
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // SADD16 / SSUB16
+            (0x01, 0 | 3) => {
+                let sub = op2 == 3;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..2 {
+                    let x = ((a >> (i * 16)) as i16) as i32;
+                    let y = ((b >> (i * 16)) as i16) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if sum >= 0 {
+                        ge |= 0x3 << (i * 2);
+                    }
+                    res |= ((sum as u16) as u32) << (i * 16);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UADD16 / USUB16
+            (0x05, 0 | 3) => {
+                let sub = op2 == 3;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..2 {
+                    let x = ((a >> (i * 16)) & 0xffff) as i32;
+                    let y = ((b >> (i * 16)) & 0xffff) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if (sub && sum >= 0) || (!sub && sum >= 0x1_0000) {
+                        ge |= 0x3 << (i * 2);
+                    }
+                    res |= ((sum as u16) as u32) << (i * 16);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UQADD16 / UQSUB16
+            (0x06, 0 | 3) => {
+                let sub = op2 == 3;
+                let mut res = 0u32;
+                for i in 0..2 {
+                    let x = (a >> (i * 16)) as u16;
+                    let y = (b >> (i * 16)) as u16;
+                    let v = if sub {
+                        x.saturating_sub(y)
+                    } else {
+                        x.saturating_add(y)
+                    };
+                    res |= u32::from(v) << (i * 16);
+                }
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     // Extend / Pack / Byte reverse (op1 in 0x08..=0x0f)
     if (0x08..=0x0f).contains(&op1) {
         let rm_val = cpu.reg(rm);
@@ -1050,6 +1181,22 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
     }
 
     let cp = (instr >> 8) & 0xf;
+    if cp == 14 && (instr & 0x0f00_0010) == 0x0e00_0010 && cpu.privileged() {
+        let opc1 = ((instr >> 21) & 0x7) as u8;
+        let is_read = (instr >> 20) & 1 != 0;
+        let crn = ((instr >> 16) & 0xf) as u8;
+        let rt = ((instr >> 12) & 0xf) as usize;
+        let opc2 = ((instr >> 5) & 0x7) as u8;
+        let crm = (instr & 0xf) as u8;
+        // CP14 DBGDIDR (c0, 0, c0, 0): report Version=0 (no HW breakpoints) so Linux
+        // hw_breakpoint_slots() disables cleanly without taking an Undef oops.
+        if is_read && (crn, opc1, crm, opc2) == (0, 0, 0, 0) {
+            if rt != 15 {
+                cpu.set_reg(rt, 0);
+            }
+            return Ok(());
+        }
+    }
     if cp != 15 {
         // Non-CP15 coprocessors (e.g. VFP p10/p11) -> Undef exception (Linux probes/emulates cleanly).
         cpu.take_exception(Exception::Undef);

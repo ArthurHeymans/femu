@@ -1766,6 +1766,16 @@ impl Default for PhoenixConfig {
 }
 
 impl Phoenix {
+    /// The flash part a board has for an image of this size.
+    pub fn flash_part(image: Vec<u8>) -> NorFlash {
+        let flash_cfg = if image.len() > 16 * 1024 * 1024 {
+            NorFlashConfig::w25q256jv()
+        } else {
+            NorFlashConfig::w25q128jv()
+        };
+        NorFlash::from_bytes(image, flash_cfg)
+    }
+
     pub fn new(
         flash_bytes: Vec<u8>,
         boot: PspBootImage,
@@ -1782,13 +1792,40 @@ impl Phoenix {
         console: Box<dyn Write>,
         config: PhoenixConfig,
     ) -> Self {
+        Self::on_flash(
+            Self::flash_part(flash_bytes),
+            None,
+            boot,
+            clock,
+            console,
+            config,
+        )
+    }
+
+    /// Powers on with a flash part that others may share. `recycled` is the
+    /// memory of an earlier machine, which saves allocating it again.
+    pub fn on_flash(
+        nor_flash: NorFlash,
+        recycled: Option<Ram>,
+        boot: PspBootImage,
+        clock: Clock,
+        console: Box<dyn Write>,
+        config: PhoenixConfig,
+    ) -> Self {
         let cores = config.cores.get();
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
+        let mut ram = match recycled {
+            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
+                ram.clear();
+                ram
+            }
+            _ => Ram::new(DEFAULT_TOM as usize),
+        };
         let mut espi_mmio = FchEspiMmio::default();
-        if config.soc == AmdSoc::Phoenix
-            && let Some(init) = boot.espi_init(&flash_bytes)
-        {
-            espi_mmio.apply_espi_init(init);
+        if config.soc == AmdSoc::Phoenix {
+            let image = nor_flash.snapshot(0, nor_flash.len());
+            if let Some(init) = boot.espi_init(&image) {
+                espi_mmio.apply_espi_init(init);
+            }
         }
 
         // 1. Copy decompressed BIOS entry 0x62 into RAM at reset_dst.
@@ -2046,13 +2083,7 @@ impl Phoenix {
         fch_mmio.write(0x732, Width::B1, 0x20);
         fch_mmio.write(0x748, Width::B1, 0x20);
 
-        let flash_len = flash_bytes.len();
-        let flash_cfg = if flash_len > 16 * 1024 * 1024 {
-            NorFlashConfig::w25q256jv()
-        } else {
-            NorFlashConfig::w25q128jv()
-        };
-        let nor_flash = NorFlash::from_bytes(flash_bytes, flash_cfg);
+        let flash_len = nor_flash.len();
         let ext_addr =
             if config.soc != AmdSoc::Phoenix && flash_len >= 2 * crate::psp_boot::ROM_HALF_SIZE {
                 (boot.flash_window_base >> 24) as u8
@@ -2566,6 +2597,15 @@ impl Phoenix {
 
     pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
         self.m2.first()?.drive.as_ref().map(Nvme::disk_bytes)
+    }
+
+    /// Returns the framebuffer of the first attached ASPEED VGA endpoint, if enabled.
+    pub fn vga_screen(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.pcie_slots.iter().find_map(|slot| {
+            (&*slot.endpoint as &dyn std::any::Any)
+                .downcast_ref::<femu_aspeed::host::AstVga>()
+                .and_then(femu_aspeed::host::AstVga::screen)
+        })
     }
 
     pub fn reset_pending(&self) -> bool {
