@@ -337,7 +337,7 @@ macro_rules! reboot {
     };
 }
 reboot!(femu_amd::phoenix::Phoenix, xhci);
-reboot!(femu_amd::zeppelin::Zeppelin);
+reboot!(femu_amd::zeppelin::Zeppelin, xhci);
 reboot!(femu_amd::sp3::Sp3);
 reboot!(femu_amd::venice::Venice, xhci);
 reboot!(femu_amd::am4::Am4, xhci);
