@@ -35,7 +35,7 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::am4_topology::Am4Topology;
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
-use crate::dxio::Dxio;
+use crate::dxio::{self, Dxio};
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
@@ -521,8 +521,20 @@ pub fn am4_cpu(topology: Am4Topology) -> CpuModel {
     }
 }
 
-/// A buffer in DRAM the firmware asked the SMU to read.
+/// What the SMU does with a buffer in DRAM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableUse {
+    /// Read a table of the SMU's own, or a DXIO heap of no consequence here.
+    Read,
+    /// Read the DXIO engine list.
+    LoadEngines,
+    /// Write the DXIO engine list back.
+    ReturnEngines,
+}
+
+/// A buffer in DRAM the firmware handed the SMU.
 struct SmuTable {
+    usage: TableUse,
     name: &'static str,
     addr: u64,
     len: usize,
@@ -821,12 +833,14 @@ impl Am4Smn {
             && dwords != 0
             && (request == 0x14 || flags & 1 == 0)
         {
+            let (name, usage) = match request {
+                0x14 => ("DXIO readback", TableUse::ReturnEngines),
+                _ if args[5] == dxio::HEAP_ENGINES => ("DXIO data", TableUse::LoadEngines),
+                _ => ("DXIO data", TableUse::Read),
+            };
             self.pending_tables.push(SmuTable {
-                name: if request == 0x23 {
-                    "DXIO data"
-                } else {
-                    "DXIO readback"
-                },
+                name,
+                usage,
                 addr: u64::from(hi) << 32 | u64::from(lo),
                 len: (dwords as usize).min(0x4000) * 4,
             });
@@ -877,6 +891,7 @@ impl Am4Smn {
                 self.bios_dram = u64::from(self.smu_args[1]) << 32 | u64::from(arg0);
             }
             (Am4SmuGen::V11, 0x10) => self.pending_tables.push(SmuTable {
+                usage: TableUse::Read,
                 name: "SMU table",
                 addr: self.bios_dram,
                 len: (arg0 as usize).min(0x4000),
@@ -884,6 +899,7 @@ impl Am4Smn {
             // TransferCpuLaneMap: the speeds, then the widths of the links
             (Am4SmuGen::V11, 0x11) if self.cpu == Am4Cpu::Matisse => {
                 self.pending_tables.push(SmuTable {
+                    usage: TableUse::Read,
                     name: "SMU lane map",
                     addr: self.bios_dram,
                     len: 0x80,
@@ -1256,10 +1272,20 @@ pub struct Am4 {
 
 use crate::write_ram;
 
+/// Where a root port has its PCI Express capability, and in that the link
+/// status with its "data link layer active".
+const ROOT_PORT_PCIE_CAP: u64 = 0x58;
+const PCIE_LINK_STATUS: u64 = 0x12;
+const PCIE_LINK_ACTIVE: u64 = 1 << 13;
+
+fn link_up(port: &mut PcieFunction) -> bool {
+    port.read(ROOT_PORT_PCIE_CAP + PCIE_LINK_STATUS, Width::B2) & PCIE_LINK_ACTIVE != 0
+}
+
 fn configure_root_port(port: &mut PcieFunction, link_up: bool) {
     port.header.configure_type1_bridge();
     let link_sts = if link_up { 0x2043 } else { 0x0043 };
-    port.configure_pcie_root_port(0x58, 0x0010_0044, link_sts, 0x0040);
+    port.configure_pcie_root_port(ROOT_PORT_PCIE_CAP, 0x0010_0044, link_sts, 0x0040);
 }
 
 impl Am4 {
@@ -1621,11 +1647,32 @@ impl Am4 {
         None
     }
 
-    fn log_smu_tables(&mut self) {
+    /// The DMA of the SMU's messages.
+    fn serve_smu_tables(&mut self) {
         for table in self
             .smn
             .update(|smn| std::mem::take(&mut smn.pending_tables))
         {
+            match table.usage {
+                TableUse::Read => {}
+                TableUse::LoadEngines => {
+                    let mut heap = vec![0; table.len];
+                    crate::read_ram(&mut self.ram, table.addr, &mut heap);
+                    self.smn.update(|smn| smn.dxio.load_engines(heap));
+                }
+                TableUse::ReturnEngines => {
+                    let up: Vec<Bdf> = self
+                        .pci_functions
+                        .iter_mut()
+                        .filter_map(|(&bdf, port)| link_up(port).then_some(bdf))
+                        .collect();
+                    let heap = self.smn.update(|smn| {
+                        smn.assumptions.record("AM4_DXIO_PORTS", 0x14);
+                        smn.dxio.engines(table.len, |bdf| up.contains(&bdf))
+                    });
+                    write_ram(&mut self.ram, table.addr, &heap);
+                }
+            }
             let line = table.describe(self.ram.as_mut_slice());
             self.smn.update(|smn| {
                 smn.pending_events.push(line);
@@ -2043,7 +2090,7 @@ impl Chipset for Am4 {
             ctrl.process();
         }
         self.process_psp_cmd();
-        self.log_smu_tables();
+        self.serve_smu_tables();
         self.tpm.tick(&mut self.ram);
         self.iommu.process_commands(&mut self.ram);
 

@@ -1808,7 +1808,7 @@ impl Zeppelin {
             } => {
                 let byte_len = (dwords as usize).saturating_mul(4).min(64 * 1024);
                 let mut buf = vec![0u8; byte_len];
-                read_ram(&mut self.ram, addr, &mut buf);
+                crate::read_ram(&mut self.ram, addr, &mut buf);
                 if heap_type == 3 {
                     // Engine config heap: 16-byte header + 0x28-byte FwEngine records.
                     let mut smn = self.host_bridge.smn.borrow_mut();
@@ -1951,19 +1951,6 @@ impl Zeppelin {
 }
 
 use crate::write_ram;
-
-fn read_ram(ram: &mut Ram, base: u64, out: &mut [u8]) {
-    let ram_len = ram.len() as u64;
-    for (i, slot) in out.iter_mut().enumerate() {
-        let Some(addr) = base.checked_add(i as u64) else {
-            break;
-        };
-        if addr >= ram_len {
-            break;
-        }
-        *slot = ram.read(addr, Width::B1) as u8;
-    }
-}
 
 impl Chipset for Zeppelin {
     fn ram(&mut self) -> &mut Ram {
