@@ -319,10 +319,14 @@ impl Ast2500 {
         line
     }
 
-    fn sync_kcs_irqs(&self) {
+    fn sync_kcs_irqs(&mut self) {
         if !self.kcs_irqs.is_empty() {
             let any = self.kcs_irqs.iter().any(femu_bus::Line::level);
-            self.vic.line(IRQ_LPC).set(any);
+            let lpc_line = self.vic.line(IRQ_LPC);
+            if lpc_line.level() != any {
+                lpc_line.set(any);
+                self.irq_raw = None;
+            }
         }
     }
 }
