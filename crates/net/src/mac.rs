@@ -2,7 +2,7 @@
 
 use std::any::Any;
 
-use femu_bus::{Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
+use femu_bus::{Device, DmaBus, DmaConfig, Latch, Line, Ram, Reg, Width};
 use femu_pci::{Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue};
 
 use crate::model::{IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind};
@@ -69,12 +69,29 @@ pub enum RetainedRing {
 struct NicConfig {
     #[block(0, len = 0x40)]
     header: Header,
+    /// SPT-LP device-specific PCI config registers (`0x40..0xe4`);
+    /// `IntelGbE::config_mut` exposes this range only for `MacFamily::Spt`.
+    #[block(0x40, len = 0x60)]
+    specific_lo: Latch<0x60>,
+    /// `LANDIS` (`0xa0`, bit 0 disables LAN). Locked by `LOCKLANDIS.LOCK`.
+    #[reg(0xa0, mask = 1, lock = self.landis_locked())]
+    landis: Reg<u32>,
+    /// `LOCKLANDIS` (`0xa4`, bit 0 write-once lock for `LANDIS`).
+    #[reg(0xa4, mask = 1, lock = self.landis_locked())]
+    locklandis: Reg<u32>,
+    /// Remaining SPT-LP config registers (`0xa8..0xe4`, e.g. `LTR`).
+    #[block(0xa8, len = 0x3c)]
+    specific_hi: Latch<0x3c>,
     #[reg(0xe4, ro, read = Self::ring_status)]
     desc_ring_status: Reg<u32>,
     retained: RetainedRing,
 }
 
 impl NicConfig {
+    fn landis_locked(&self) -> bool {
+        self.locklandis.get() & 1 != 0
+    }
+
     fn ring_status(&mut self) -> u32 {
         u32::from(self.retained != RetainedRing::None) << 8
     }
@@ -207,6 +224,10 @@ impl IntelGbE {
             fwsm_rspciphy: config.fwsm_rspciphy,
             pci: NicConfig {
                 header: pci,
+                specific_lo: Latch::default(),
+                landis: Reg::new(0),
+                locklandis: Reg::new(0),
+                specific_hi: Latch::default(),
                 desc_ring_status: Reg::new(0),
                 retained: RetainedRing::None,
             },
@@ -1187,6 +1208,14 @@ impl PciEndpoint for IntelGbE {
 
     fn bar_device(&mut self) -> Option<&mut dyn Device> {
         Some(self)
+    }
+
+    fn reset_endpoint(&mut self) {
+        let pin = self.pci.header.interrupt_pin.get();
+        self.pci.reset();
+        self.pci.header.interrupt_pin.set(pin);
+        self.io_addr = 0;
+        self.hardware_reset();
     }
 
     fn bar_device_for(&mut self, bar: u8) -> Option<&mut dyn Device> {

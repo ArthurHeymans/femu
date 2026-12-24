@@ -33,7 +33,7 @@ pub use mass_storage::{MassStorage, StorageFaults};
 pub use ohci::{OHCI_MMIO_LEN, OhciController};
 pub use uhci::{UHCI_IO_LEN, UhciController};
 pub use violation::Violation;
-pub use xhci::{XHCI_MMIO_LEN, XhciConfig, XhciController};
+pub use xhci::{XHCI_MMIO_LEN, XhciConfig, XhciController, XhciLayout};
 
 #[cfg(test)]
 mod tests {
