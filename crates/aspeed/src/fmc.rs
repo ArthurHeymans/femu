@@ -19,6 +19,9 @@ const ERASE_4K_NS: u64 = 50_000_000;
 const ERASE_32K_NS: u64 = 100_000_000;
 const ERASE_64K_NS: u64 = 150_000_000;
 const CHIP_ERASE_NS: u64 = 153_000_000_000;
+/// Software that found the chip busy this often in a row waits for it. Fewer
+/// may only be a look at what the chip does.
+const BUSY_POLLS: u32 = 8;
 
 /// Program page of the chip: a program wraps inside it.
 const PAGE: usize = 256;
@@ -155,6 +158,8 @@ struct FmcInner {
     /// Controller variant (`Ast2500` enforces `FMC00` bit 16 and `FMCA8` locks).
     kind: FmcKind,
     busy_until: u64,
+    /// Status reads in a row that found the chip busy.
+    busy_polls: u32,
     inflight: Option<InFlight>,
     flag: u8,
     /// Power cut plan/status; once `Fired`, the chip ignores further programs and erases.
@@ -218,6 +223,7 @@ impl FmcInner {
             end: now + duration,
         });
         self.busy_until = now + duration;
+        self.busy_polls = 0;
         for page in (start / 4096)..end.div_ceil(4096) {
             self.dirty_pages.insert(page);
         }
@@ -238,6 +244,7 @@ impl FmcInner {
             end: now + duration,
         });
         self.busy_until = now + duration;
+        self.busy_polls = 0;
         self.dirty_pages.insert(page / 4096);
     }
 
@@ -486,6 +493,18 @@ impl FmcInner {
         }
     }
 
+    /// Notes whether a read of the window asks the chip if it is busy.
+    fn count_poll(&mut self) {
+        self.settle();
+        let status = matches!(
+            self.phase,
+            SpiPhase::ReadStatus { opcode: 0x05 } | SpiPhase::ReadFlag
+        );
+        if status && !self.cs_inactive() {
+            self.busy_polls = if self.busy() { self.busy_polls + 1 } else { 0 };
+        }
+    }
+
     fn spi_read_byte(&mut self) -> u8 {
         if self.cs_inactive() {
             return 0xff;
@@ -578,6 +597,7 @@ impl Fmc {
                 clock: None,
                 kind: FmcKind::Generic,
                 busy_until: 0,
+                busy_polls: 0,
                 inflight: None,
                 flag: 0,
                 cut: CutState::None,
@@ -619,6 +639,15 @@ impl Fmc {
         } else {
             CutState::None
         };
+    }
+
+    /// When the chip will be done, if software does nothing but wait for that.
+    pub(crate) fn take_poll(&mut self) -> Option<u64> {
+        let mut s = self.inner.borrow_mut();
+        (s.busy_polls >= BUSY_POLLS).then(|| {
+            s.busy_polls = 0;
+            s.busy_until
+        })
     }
 
     /// Whether the planned power cut happened.
@@ -984,6 +1013,7 @@ impl Device for FmcFlashWindow {
                 s.intr_status |= INTR_ABORT;
                 return width.mask();
             }
+            s.count_poll();
             let mut val = 0u64;
             for i in 0..width.bytes() {
                 let byte = if s.commands_enabled() {
@@ -1127,6 +1157,21 @@ mod tests {
         );
         clock.advance(PAGE_PROGRAM_NS);
         assert_eq!(status(&mut ctrl, &mut win), 0x00);
+    }
+
+    #[test]
+    fn only_repeated_polls_of_a_busy_chip_are_a_wait() {
+        let (mut fmc, mut ctrl, mut win, clock) = ast2500();
+        ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
+        command(&mut ctrl, &mut win, &[0x06], &mut []);
+        command(&mut ctrl, &mut win, &[0xd8, 0, 0, 0], &mut []);
+        let done = clock.now() + ERASE_64K_NS;
+        for _ in 1..BUSY_POLLS {
+            assert_eq!(status(&mut ctrl, &mut win) & 1, 1);
+            assert_eq!(fmc.take_poll(), None);
+        }
+        assert_eq!(status(&mut ctrl, &mut win) & 1, 1);
+        assert_eq!(fmc.take_poll(), Some(done));
     }
 
     #[test]

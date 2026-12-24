@@ -288,6 +288,27 @@ impl Wdt {
         }
     }
 
+    /// When the first running watchdog times out.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        let running = (0..3).filter(|ch| self.regs[ch * 8 + 3] & 1 != 0);
+        running
+            .map(|ch| {
+                let ticks = u64::from(self.regs[ch * 8]);
+                let left = (ticks * 1_000_000_000).div_ceil(self.freq_hz(ch));
+                self.last_ns[ch] + left
+            })
+            .min()
+    }
+
+    fn freq_hz(&self, ch: usize) -> u64 {
+        // Bit 4 = 1 MHz clock (otherwise PCLK 24 MHz)
+        if self.regs[ch * 8 + 3] & (1 << 4) != 0 {
+            1_000_000
+        } else {
+            24_000_000
+        }
+    }
+
     pub fn tick(&mut self) {
         let now = self.clock.now();
         for ch in 0..3 {
@@ -297,12 +318,7 @@ impl Wdt {
                 self.last_ns[ch] = now;
                 continue;
             }
-            // Bit 4 = 1 MHz clock (otherwise PCLK 24 MHz)
-            let freq_hz: u64 = if ctrl & (1 << 4) != 0 {
-                1_000_000
-            } else {
-                24_000_000
-            };
+            let freq_hz = self.freq_hz(ch);
             let elapsed_ns = now.saturating_sub(self.last_ns[ch]);
             let ticks = (u128::from(elapsed_ns) * u128::from(freq_hz) / 1_000_000_000) as u64;
             if ticks == 0 {

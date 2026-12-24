@@ -70,8 +70,7 @@ impl<S: Soc> Machine<S> {
             }
         }
 
-        // On ARMv6, WFI wakes on masked or unmasked pending IRQ/FIQ, and some
-        // SoCs (e.g. AST2500 WDT) omit wake sources from `next_event_ns()`.
+        // On ARMv6, WFI wakes on masked or unmasked pending IRQ/FIQ.
         if self.cpu.halted
             && !self.soc.irq_pending()
             && !self.soc.fiq_pending()
@@ -123,6 +122,16 @@ struct MachineEnv<'a, S: Soc> {
 }
 
 impl<S: Soc> MachineEnv<'_, S> {
+    /// Moves the clock to `until`, or to the next event if that is earlier.
+    fn wait(&mut self, until: u64) {
+        let now = self.clock.now();
+        let until = self.soc.next_event_ns().map_or(until, |at| at.min(until));
+        if until > now {
+            self.clock.advance(until - now);
+            self.soc.tick();
+        }
+    }
+
     fn log(&mut self, what: Arguments<'_>) {
         if self.trace_error.is_none()
             && let Err(err) = self.trace.event(what)
@@ -231,6 +240,12 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                     self.soc.tick();
                 }
             }
+            let poll = self.soc.take_poll();
+            if self.fast_forward
+                && let Some(done) = poll
+            {
+                self.wait(done);
+            }
             val
         } else {
             let val = width.mask() as u32;
@@ -311,6 +326,21 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                 self.clock.advance(next - now);
             }
         }
+    }
+
+    fn skip_rounds(&mut self, rounds: u32, instructions: u32) -> u32 {
+        if !self.fast_forward {
+            return 0;
+        }
+        let round_ns = u64::from(instructions) * NANOSECONDS_PER_INSTRUCTION;
+        let now = self.clock.now();
+        let rounds = self.soc.next_event_ns().map_or(rounds, |at| {
+            // The running instruction still has to end.
+            let room = at.saturating_sub(now + NANOSECONDS_PER_INSTRUCTION) / round_ns;
+            u32::try_from(room).map_or(rounds, |room| room.min(rounds))
+        });
+        self.clock.advance(u64::from(rounds) * round_ns);
+        rounds
     }
 
     fn global_exclusive_monitor(&self) -> bool {

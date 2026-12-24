@@ -53,6 +53,11 @@ pub trait Env {
         false
     }
     fn on_wfi(&mut self) {}
+    /// Lets the time of up to `rounds` rounds of a loop that only waits pass at
+    /// once. Returns how many passed, which is fewer if an event comes first.
+    fn skip_rounds(&mut self, _rounds: u32, _instructions: u32) -> u32 {
+        0
+    }
     /// Whether the system has a global exclusive monitor, which store-exclusives
     /// to strongly ordered (MMU off) or shareable memory depend on.
     fn global_exclusive_monitor(&self) -> bool {
@@ -98,6 +103,11 @@ pub trait Soc {
     }
     fn fiq_pending(&mut self) -> bool {
         false
+    }
+    /// When a device will be done that software keeps polling. Asked after every
+    /// device read, so that it is about that read.
+    fn take_poll(&mut self) -> Option<u64> {
+        None
     }
     fn take_reset(&mut self) -> bool {
         false

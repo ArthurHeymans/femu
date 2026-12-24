@@ -448,6 +448,7 @@ impl Soc for Ast2500 {
     fn next_event_ns(&self) -> Option<u64> {
         [
             self.timers.next_event_ns(),
+            self.wdt.next_event_ns(),
             self.mac1.next_event_ns(),
             self.mac2.next_event_ns(),
         ]
@@ -464,6 +465,10 @@ impl Soc for Ast2500 {
     fn fiq_pending(&mut self) -> bool {
         let raw = self.sampled_irqs();
         (raw & self.vic.enable & self.vic.select) != 0
+    }
+
+    fn take_poll(&mut self) -> Option<u64> {
+        self.fmc.take_poll()
     }
 
     fn take_reset(&mut self) -> bool {

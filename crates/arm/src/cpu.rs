@@ -118,6 +118,8 @@ pub struct Cpu {
     pub halted: bool,
     /// Set by an instruction that modified PC (branch, LDM pc, exception).
     pub(crate) pc_written: bool,
+    /// The ARM instruction that ran last, or zero after an exception.
+    pub(crate) previous: u32,
 }
 
 impl Default for Cpu {
@@ -152,6 +154,7 @@ impl Cpu {
             exclusive_addr: None,
             halted: false,
             pc_written: false,
+            previous: 0,
         }
     }
 
@@ -252,6 +255,7 @@ impl Cpu {
         *data = &data[1..];
         self.exclusive_addr = None;
         self.tlb.flush();
+        self.previous = 0;
         Ok(())
     }
 
@@ -462,6 +466,7 @@ impl Cpu {
         self.exclusive_addr = None;
         self.halted = false;
         self.pc_written = true;
+        self.previous = 0;
     }
 
     pub fn data_abort(&mut self, fault: MmuFault) {
@@ -603,6 +608,7 @@ impl Cpu {
                 return Err(Trap::FetchedUnmapped(pa));
             };
             let instr = raw as u16;
+            self.previous = 0;
             (thumb::exec(self, env, instr), 2)
         } else {
             let pa = match self
@@ -618,7 +624,9 @@ impl Cpu {
             let Some(instr) = env.fetch_phys(pa, Width::B4) else {
                 return Err(Trap::FetchedUnmapped(pa));
             };
-            (arm::exec(self, env, instr), 4)
+            let result = arm::exec(self, env, instr);
+            self.previous = instr;
+            (result, 4)
         };
         match result {
             Ok(()) => {}
