@@ -5,6 +5,7 @@
 
 use femu::ast2600_sensors::Ast2600Sensors;
 use femu::board::BoardSurroundings;
+use femu::s4056::S4056Board;
 use femu::s8030_sensors::S8030Sensors;
 use femu_arm::Soc;
 use femu_aspeed::ast2600::{Ast2600, Ast2600Config};
@@ -231,7 +232,7 @@ fn s8040_and_turin2d24tm3_power_pwm_and_2v5_adc() {
 fn s4056_power_and_i2c6_nct7363_nct7201_end_to_end() {
     let clock = Clock::new();
     let mut soc = make_ast2600(Ast2600Config::s4056(), &clock);
-    let mut board = Ast2600Sensors::attach_s4056(&mut soc, clock.clone());
+    let mut board = S4056Board::attach(&mut soc, clock.clone());
 
     // Power on via S4056 I5 (69) active-low power button.
     drive_gpio_output(&mut soc.gpio0, 69, true);
@@ -269,10 +270,10 @@ fn s4056_power_and_i2c6_nct7363_nct7201_end_to_end() {
     board.tick(&mut soc);
     let g = board.gauges(&mut soc);
     assert_eq!(g.fans.len(), 8);
-    assert_eq!(g.fans[0].duty, 51);
+    assert_eq!(g.fans[0].duty, 50);
     assert!(
-        g.fans[0].rpm.abs_diff(4_590) < 150,
-        "expected ~4590 RPM, got {}",
+        g.fans[0].rpm.abs_diff(4_500) < 100,
+        "expected ~4500 RPM, got {}",
         g.fans[0].rpm
     );
 
@@ -290,7 +291,7 @@ fn s4056_power_and_i2c6_nct7363_nct7201_end_to_end() {
     };
     assert!(rpm_readback.abs_diff(g.fans[0].rpm) < 50);
 
-    // Switch i2c6 -> 0x70 ch2 and read 12V run rail from NCT7202 @ 0x1e ch0.
+    // Switch i2c6 -> 0x70 ch2 and read the processor core rail from NCT7202 @ 0x1e ch0.
     let read_eadc1_ch0 = |soc: &mut Ast2600| -> u32 {
         let b = soc.i2c.bus(bus6);
         b.start(0x70, false, 0).unwrap();
@@ -307,9 +308,9 @@ fn s4056_power_and_i2c6_nct7363_nct7201_end_to_end() {
         (f64::from(raw) * 0.4995).round() as u32
     };
     let on_mv = read_eadc1_ch0(&mut soc);
-    assert!(on_mv.abs_diff(1300) < 10, "expected ~1300 mV, got {on_mv}");
+    assert!(on_mv.abs_diff(1050) < 5, "expected ~1050 mV, got {on_mv}");
 
-    // Power off -> 12V run rail drops to 0.
+    // Power off -> the core rail drops to 0.
     board.set_power(&mut soc, false);
     clock.advance(100_000_000);
     board.tick(&mut soc);

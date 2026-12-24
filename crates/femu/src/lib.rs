@@ -7,6 +7,7 @@ pub mod board;
 pub mod dual;
 pub mod mj11;
 pub mod mj11_sensors;
+pub mod s4056;
 pub mod s8030_board;
 pub mod s8030_sensors;
 pub mod sp5_board;

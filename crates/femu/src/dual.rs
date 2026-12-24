@@ -58,7 +58,7 @@ pub struct DualMachine<H: ServerHost, S: Soc, B: BoardSurroundings<S>> {
     /// Holds the host still, for a host that only waits for a key.
     pub host_paused: bool,
     /// Number of BMC steps per host step during active co-simulation.
-    bmc_steps_per_host: u32,
+    pub bmc_steps_per_host: u32,
     total_steps: u64,
     /// What the BMC ran while the host ran. Nobody reads it.
     bmc_recent: Recent,

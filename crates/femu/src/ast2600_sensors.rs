@@ -1,4 +1,4 @@
-//! AST2600 board surroundings for Tyan S8040, MSI S4056, and ASRock Rack TURIN2D24TM3-2L+.
+//! AST2600 board surroundings for Tyan S8040 and ASRock Rack TURIN2D24TM3-2L+.
 //!
 //! Derived from each board's OpenBMC device tree and `x86-power-control/power-config-host0.json`.
 
@@ -9,9 +9,7 @@ use femu_aspeed::fan::Fan;
 use femu_aspeed::i2c::I2cBusId;
 use femu_bus::Clock;
 use femu_i2c::I2cBus;
-use femu_i2c::server::{
-    Nct7201, Nct7363, PmBus, Reading, RegisterSlave, Registers, SbTsi, Tmp75, reading,
-};
+use femu_i2c::server::{PmBus, Reading, RegisterSlave, Registers, SbTsi, reading};
 
 use crate::board::{BoardSurroundings, FanGauge, Gauges, HostPower, PowerPins, ThermalModel};
 
@@ -37,18 +35,6 @@ const S8040_IDLE_HIGH: [usize; 4] = [
     124, // P4: BMC_SYS_MON_NMI_BTN
 ];
 
-/// MSI S4056 power GPIOs.
-const S4056_POWER_PINS: PowerPins = PowerPins {
-    power_good: 52,    // G4: BMC_PS_PWROK (active high)
-    power_button: 69,  // I5: SIO_PWR_BTN_OUT (active low)
-    reset_button: 121, // P1: RST_BTN_OUT (active low)
-};
-const S4056_IDLE_HIGH: [usize; 3] = [
-    70,  // I6: SIO_PWR_BTN_IN
-    120, // P0: RST_BTN_IN
-    122, // P2: PWR_BTN_IN
-];
-
 /// ASRock Rack TURIN2D24TM3-2L+ power GPIOs.
 const TURIN2D24TM3_POWER_PINS: PowerPins = PowerPins {
     power_good: 47,    // F7: PWROK_PS_BMC (active high)
@@ -68,21 +54,7 @@ fn part(address: u8, registers: impl Registers + 'static) -> Box<RegisterSlave<i
     Box::new(RegisterSlave::new(address, registers))
 }
 
-struct ExternalFan {
-    name: &'static str,
-    fan: Fan,
-    pwm: Reading,
-    rpm: Reading,
-}
-
-enum FanBackend {
-    /// On-chip AST2600 PWM/tach (`0x1e61_0000`), used by S8040 and TURIN2D24TM3-2L+.
-    OnChip,
-    /// External I2C NCT7363 fan controllers (S4056 `i2c6 -> 0x70 ch4 -> 0x74 ch1`).
-    External(Vec<ExternalFan>),
-}
-
-/// Shared AST2600 server board sensor/power/fan surroundings (S8040, S4056, TURIN2D24TM3-2L+).
+/// Shared AST2600 server board sensor/power/fan surroundings (S8040, TURIN2D24TM3-2L+).
 pub struct Ast2600Sensors {
     pub power: HostPower,
     pub load: u32,
@@ -91,9 +63,6 @@ pub struct Ast2600Sensors {
     thermal: ThermalModel,
     cpu: Reading,
     board: Reading,
-    fans: FanBackend,
-    /// External I2C ADC channels for S4056 (`eadc0` NCT7201, `eadc1` NCT7202).
-    ext_adc: Option<(Vec<Reading>, Vec<Reading>)>,
     clock: Clock,
     updated_ns: u64,
 }
@@ -124,85 +93,6 @@ impl Ast2600Sensors {
             soc.gpio0.set_input(pin, true);
         }
         sensors.attach_common(soc);
-        sensors
-    }
-
-    /// Fits the MSI S4056's sensors, GPIOs, and fans around its AST2600 BMC.
-    pub fn attach_s4056(soc: &mut Ast2600, clock: Clock) -> Self {
-        let mut sensors = Self::new(S4056_POWER_PINS, 60.0, 360.0, clock);
-        let bus = |n: usize| I2cBusId::try_from(n).expect("AST2600 has 16 I2C buses");
-        // i2c3: PCA9543 @ 0x71
-        soc.i2c
-            .bus(bus(3))
-            .attach_switch(0x71, (0..2).map(|_| I2cBus::new()).collect());
-        // i2c4: PCA9546 @ 0x70 (ch3: nested PCA9548 @ 0x71 + PCA9546 @ 0x72)
-        let mut ch3 = I2cBus::new();
-        ch3.attach_switch(0x71, (0..8).map(|_| I2cBus::new()).collect());
-        ch3.attach_switch(0x72, (0..4).map(|_| I2cBus::new()).collect());
-        soc.i2c
-            .bus(bus(4))
-            .attach_switch(0x70, vec![I2cBus::new(), I2cBus::new(), I2cBus::new(), ch3]);
-        // i2c6: LM75 @ 0x4b + PCA9548 @ 0x70:
-        //   ch1: LM75 @ 0x49
-        //   ch2: NCT7201 @ 0x1d (eadc0), NCT7202 @ 0x1e (eadc1)
-        //   ch4: FAB_MUX PCA9546 @ 0x74 -> ch1: NCT7363 @ 0x22 (fanctl0), @ 0x23 (fanctl1)
-        //   ch6: LM75 @ 0x4a, ch7: LM75 @ 0x4f
-        soc.i2c
-            .bus(bus(6))
-            .attach(part(0x4b, Tmp75::new(sensors.board.clone())));
-        let mut i2c6_mux: Vec<I2cBus> = (0..8).map(|_| I2cBus::new()).collect();
-        i2c6_mux[1].attach(part(0x49, Tmp75::new(sensors.board.clone())));
-        let (eadc0, eadc0_ch) = Nct7201::new(8);
-        let (eadc1, eadc1_ch) = Nct7201::new(12);
-        i2c6_mux[2].attach(part(0x1d, eadc0));
-        i2c6_mux[2].attach(part(0x1e, eadc1));
-        sensors.ext_adc = Some((eadc0_ch, eadc1_ch));
-
-        let (fanctl0, pwms0, rpms0) = Nct7363::new();
-        let (fanctl1, pwms1, rpms1) = Nct7363::new();
-        let mut fab_mux: Vec<I2cBus> = (0..4).map(|_| I2cBus::new()).collect();
-        fab_mux[1].attach(part(0x22, fanctl0));
-        fab_mux[1].attach(part(0x23, fanctl1));
-        i2c6_mux[4].attach_switch(0x74, fab_mux);
-
-        // S4056 DTS maps each NCT7363 to 4 fans:
-        // (pwm 0 -> tach 10), (pwm 4 -> tach 14), (pwm 8 -> tach 2), (pwm 12 -> tach 6)
-        const S4056_FAN_PINS: [(usize, usize); 4] = [(0, 10), (4, 14), (8, 2), (12, 6)];
-        const S4056_FAN_NAMES: [&str; 8] = [
-            "FAN0", "FAN1", "FAN2", "FAN3", "FAN4", "FAN5", "FAN6", "FAN7",
-        ];
-        let mut ext_fans = Vec::with_capacity(8);
-        for (i, &(pwm_pin, tach_ch)) in S4056_FAN_PINS.iter().enumerate() {
-            ext_fans.push(ExternalFan {
-                name: S4056_FAN_NAMES[i],
-                fan: Fan::new(9_000),
-                pwm: pwms0[pwm_pin].clone(),
-                rpm: rpms0[tach_ch].clone(),
-            });
-        }
-        for (i, &(pwm_pin, tach_ch)) in S4056_FAN_PINS.iter().enumerate() {
-            ext_fans.push(ExternalFan {
-                name: S4056_FAN_NAMES[4 + i],
-                fan: Fan::new(9_000),
-                pwm: pwms1[pwm_pin].clone(),
-                rpm: rpms1[tach_ch].clone(),
-            });
-        }
-        sensors.fans = FanBackend::External(ext_fans);
-
-        i2c6_mux[6].attach(part(0x4a, Tmp75::new(sensors.board.clone())));
-        i2c6_mux[7].attach(part(0x4f, Tmp75::new(sensors.board.clone())));
-        soc.i2c.bus(bus(6)).attach_switch(0x70, i2c6_mux);
-        // i2c9: PCA9548 @ 0x71, 0x72, 0x73
-        for mux_addr in [0x71, 0x72, 0x73] {
-            soc.i2c
-                .bus(bus(9))
-                .attach_switch(mux_addr, (0..8).map(|_| I2cBus::new()).collect());
-        }
-        for pin in S4056_IDLE_HIGH {
-            soc.gpio0.set_input(pin, true);
-        }
-        sensors.drive_rails(soc);
         sensors
     }
 
@@ -251,8 +141,6 @@ impl Ast2600Sensors {
             thermal: ThermalModel::new(idle_watts, tdp_watts, 38.0),
             cpu: reading(38_000),
             board: reading(28_000),
-            fans: FanBackend::OnChip,
-            ext_adc: None,
             updated_ns: clock.now(),
             clock,
         }
@@ -272,23 +160,6 @@ impl Ast2600Sensors {
         } else {
             0
         };
-        if let Some((eadc0, eadc1)) = &self.ext_adc {
-            // S4056 external NCT7201 (eadc0) and NCT7202 (eadc1) voltage rails (mV after board dividers).
-            eadc0[0].set(1_370); // 5V standby
-            eadc0[1].set(1_343); // 3.3V standby
-            eadc0[2].set(1_013); // VBAT 3.05V
-            eadc1[0].set(rail_12v_pin as i32); // 12V run rail
-            if on {
-                eadc1[1].set(1_370); // 5V run
-                eadc1[2].set(1_343); // 3.3V run
-                eadc1[3].set(1_200); // 1.8V / VDDIO
-            } else {
-                for ch in &eadc1[1..4] {
-                    ch.set(0);
-                }
-            }
-            return;
-        }
         // Standby 3.3V / 5V + VBAT stay up; 12V run rail follows host power.
         soc.adc0.set_input(0, rail_12v_pin);
         soc.adc0.set_input(1, 1370); // 5V standby
@@ -308,21 +179,9 @@ impl BoardSurroundings<Ast2600> for Ast2600Sensors {
         }
         self.updated_ns = now;
         self.drive_rails(soc);
-        let airflow = match &mut self.fans {
-            FanBackend::OnChip => soc.fans.fan(FANS[0].1).map_or(0.0, |fan| {
-                f64::from(fan.rpm()) / f64::from(fan.max_rpm.max(1))
-            }),
-            FanBackend::External(ext_fans) => {
-                for ef in ext_fans.iter_mut() {
-                    let duty = (ef.pwm.get().clamp(0, 255) as u32 * 100).div_ceil(255);
-                    ef.fan.turn(duty, elapsed_ns);
-                    ef.rpm.set(ef.fan.rpm() as i32);
-                }
-                ext_fans.first().map_or(0.0, |ef| {
-                    f64::from(ef.fan.rpm()) / f64::from(ef.fan.max_rpm.max(1))
-                })
-            }
-        };
+        let airflow = soc.fans.fan(FANS[0].1).map_or(0.0, |fan| {
+            f64::from(fan.rpm()) / f64::from(fan.max_rpm.max(1))
+        });
         self.thermal
             .step(elapsed, self.power.is_on(), self.load, self.inlet, airflow);
         self.cpu.set((self.thermal.celsius * 1000.0) as i32);
@@ -354,41 +213,22 @@ impl BoardSurroundings<Ast2600> for Ast2600Sensors {
     }
 
     fn block_fan(&mut self, soc: &mut Ast2600, fan: usize, blocked: bool) {
-        match &mut self.fans {
-            FanBackend::OnChip => {
-                if let Some(&(_, output, _)) = FANS.get(fan)
-                    && let Some(f) = soc.fans.fan(output)
-                {
-                    f.stuck = blocked;
-                }
-            }
-            FanBackend::External(ext_fans) => {
-                if let Some(ef) = ext_fans.get_mut(fan) {
-                    ef.fan.stuck = blocked;
-                }
-            }
+        if let Some(&(_, output, _)) = FANS.get(fan)
+            && let Some(f) = soc.fans.fan(output)
+        {
+            f.stuck = blocked;
         }
     }
 
     fn gauges(&mut self, soc: &mut Ast2600) -> Gauges {
-        let fans = match &self.fans {
-            FanBackend::OnChip => FANS
-                .iter()
-                .map(|&(name, output, _)| FanGauge {
-                    name,
-                    duty: soc.fans.duty(output),
-                    rpm: soc.fans.fan(output).as_deref().map_or(0, Fan::rpm),
-                })
-                .collect(),
-            FanBackend::External(ext_fans) => ext_fans
-                .iter()
-                .map(|ef| FanGauge {
-                    name: ef.name,
-                    duty: (ef.pwm.get().clamp(0, 255) as u32 * 100).div_ceil(255),
-                    rpm: ef.fan.rpm(),
-                })
-                .collect(),
-        };
+        let fans = FANS
+            .iter()
+            .map(|&(name, output, _)| FanGauge {
+                name,
+                duty: soc.fans.duty(output),
+                rpm: soc.fans.fan(output).as_deref().map_or(0, Fan::rpm),
+            })
+            .collect();
         Gauges {
             cpu_celsius: self.thermal.celsius,
             fans,

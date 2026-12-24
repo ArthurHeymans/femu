@@ -3,7 +3,7 @@
 //! Distributor (`GICD`) lives at `+0x1000`; CPU interface (`GICC`) at `+0x2000`.
 //! Supports 256 interrupt IDs: SGIs (0..16), PPIs (16..32), and SPIs (32..256).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use femu_bus::{Device, Line, Width};
@@ -41,6 +41,10 @@ pub const IRQ_KCS3: u32 = SPI_BASE + 140;
 pub const IRQ_KCS4: u32 = SPI_BASE + 141;
 
 struct GicInner {
+    /// A line or register changed since `best` was found.
+    changed: Rc<Cell<bool>>,
+    /// The interrupt the processor would get.
+    best: Option<u32>,
     lines: Vec<Line>,
     wired: [u32; WORDS],
     dist_ctrl: u32,
@@ -58,8 +62,13 @@ struct GicInner {
 
 impl GicInner {
     fn new() -> Self {
+        let changed = Rc::new(Cell::new(true));
         let mut s = Self {
-            lines: (0..NUM_IRQS).map(|_| Line::new()).collect(),
+            lines: (0..NUM_IRQS)
+                .map(|_| Line::with_flag(changed.clone()))
+                .collect(),
+            changed,
+            best: None,
             wired: [0; WORDS],
             dist_ctrl: 0,
             cpu_ctrl: 0,
@@ -78,6 +87,7 @@ impl GicInner {
     }
 
     fn reset(&mut self) {
+        self.changed.set(true);
         self.dist_ctrl = 0;
         self.cpu_ctrl = 0;
         self.pmr = 0;
@@ -124,6 +134,13 @@ impl GicInner {
     }
 
     fn highest_pending(&mut self) -> Option<u32> {
+        if self.changed.replace(false) {
+            self.best = self.find_highest_pending();
+        }
+        self.best
+    }
+
+    fn find_highest_pending(&mut self) -> Option<u32> {
         if (self.dist_ctrl & 3) == 0 || (self.cpu_ctrl & 3) == 0 {
             return None;
         }
@@ -234,6 +251,7 @@ impl Gic400 {
     pub(crate) fn load_state(&self, data: &mut &[u8]) -> Result<(), String> {
         use crate::snapshot::r32;
         let mut g = self.inner.borrow_mut();
+        g.changed.set(true);
         g.dist_ctrl = r32(data)?;
         g.cpu_ctrl = r32(data)?;
         g.pmr = r32(data)?;
@@ -314,6 +332,7 @@ impl Device for Gicd {
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         let mut g = self.inner.borrow_mut();
+        g.changed.set(true);
         let aligned = (offset & !3) as usize;
         let shift = (offset & 3) * 8;
         let mask = (width.mask() << shift) as u32;
@@ -420,6 +439,7 @@ impl Device for Gicc {
             0x00c => {
                 // GICC_IAR: acknowledge highest-priority pending IRQ
                 if let Some(intid) = g.highest_pending() {
+                    g.changed.set(true);
                     let idx = intid as usize;
                     g.active[idx / 32] |= 1u32 << (idx % 32);
                     if g.is_edge(idx) {
@@ -439,6 +459,7 @@ impl Device for Gicc {
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let mut g = self.inner.borrow_mut();
+        g.changed.set(true);
         let v = value as u32;
         match offset & !3 {
             0x000 => g.cpu_ctrl = v & 0x3,

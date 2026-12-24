@@ -4,7 +4,9 @@
 //! SRAM (`0x1000_0000`), FMC/SPI1/SPI2 flash windows, AST2600 SCU/SDMC/WDT, and
 //! shared ASPEED UART/Timer/GPIO/I2C/LPC/FTGMAC100/ADC/Fan peripherals.
 
+use std::cell::RefCell;
 use std::io::Write;
+use std::rc::Rc;
 
 use femu_arm::{MemAccess, Soc};
 use femu_bus::{Clock, Device, Hit, Latch, Ram, Width};
@@ -15,7 +17,7 @@ use sha1::Digest as _;
 use crate::adc::Adc;
 use crate::fan::Ast2600FanController;
 use crate::fmc::{Fmc, FmcCtrl, FmcFlashWindow};
-use crate::ftgmac100::{DmaMem, Ftgmac100};
+use crate::ftgmac100::{DmaMem, Ftgmac100, SharedPhy};
 use crate::gic::{
     Gic400, Gicc, Gicd, IRQ_GPIO0, IRQ_GPIO1, IRQ_I2C_BASE, IRQ_KCS1, IRQ_KCS2, IRQ_KCS3, IRQ_KCS4,
     IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_MAC3, IRQ_MAC4, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1,
@@ -223,7 +225,17 @@ pub struct Ast2600Config {
     pub hwstrap2: u32,
     pub fmc_jedec_id: [u8; 3],
     pub spi1_jedec_id: [u8; 3],
-    pub mac_phy_addr: Option<(usize, u8)>,
+    pub phy: PhyWiring,
+}
+
+/// Where the RTL8211 of the dedicated management port is.
+#[derive(Clone, Copy, Debug)]
+pub struct PhyWiring {
+    /// The MAC its RGMII goes to, 0 to 3.
+    pub mac: usize,
+    /// The MDIO controller it answers on, 0 to 3.
+    pub mdio: usize,
+    pub address: u8,
 }
 
 impl Ast2600Config {
@@ -235,7 +247,11 @@ impl Ast2600Config {
             hwstrap2: 0x0000_0000,
             fmc_jedec_id: [0x20, 0xba, 0x20], // MT25QL512ABB (64 MiB)
             spi1_jedec_id: [0xef, 0x40, 0x19],
-            mac_phy_addr: Some((0, 0)),
+            phy: PhyWiring {
+                mac: 0,
+                mdio: 0,
+                address: 0,
+            },
         }
     }
 
@@ -246,7 +262,11 @@ impl Ast2600Config {
             hwstrap2: 0x0000_0000,
             fmc_jedec_id: [0x20, 0xba, 0x21], // MT25QL01G (128 MiB)
             spi1_jedec_id: [0xef, 0x40, 0x19],
-            mac_phy_addr: Some((1, 0)),
+            phy: PhyWiring {
+                mac: 1,
+                mdio: 1,
+                address: 0,
+            },
         }
     }
 
@@ -257,7 +277,11 @@ impl Ast2600Config {
             hwstrap2: 0x0000_0000,
             fmc_jedec_id: [0x20, 0xba, 0x20], // MT25QL512ABB (64 MiB)
             spi1_jedec_id: [0xef, 0x40, 0x19],
-            mac_phy_addr: Some((0, 0)),
+            phy: PhyWiring {
+                mac: 2,
+                mdio: 0,
+                address: 0,
+            },
         }
     }
 }
@@ -266,17 +290,13 @@ impl Ast2600Config {
 pub struct Ast2600Mdio {
     ctrl: [u32; 4],
     data: [u32; 4],
-    phys: [Option<Rtl8211e>; 4],
+    phys: [Option<SharedPhy>; 4],
 }
 
 impl Ast2600Mdio {
-    pub fn new(mac_phy_addr: Option<(usize, u8)>) -> Self {
-        let mut phys = [None, None, None, None];
-        if let Some((bus, addr)) = mac_phy_addr
-            && bus < 4
-        {
-            phys[bus] = Some(Rtl8211e::new(addr));
-        }
+    fn new(bus: usize, phy: SharedPhy) -> Self {
+        let mut phys = [const { None }; 4];
+        phys[bus] = Some(phy);
         Self {
             ctrl: [0; 4],
             data: [1 << 16; 4], // bit 16 = IDLE
@@ -317,7 +337,7 @@ impl Device for Ast2600Mdio {
         if st == 1 {
             match op {
                 1 => {
-                    if let Some(phy) = &mut self.phys[bus]
+                    if let Some(mut phy) = self.phys[bus].as_ref().map(|phy| phy.borrow_mut())
                         && phy.addr() == phyad
                     {
                         phy.write(regad, wdata);
@@ -325,8 +345,8 @@ impl Device for Ast2600Mdio {
                     self.data[bus] = 1 << 16;
                 }
                 2 => {
-                    let rdata = match &mut self.phys[bus] {
-                        Some(phy) if phy.addr() == phyad => phy.read(regad),
+                    let rdata = match self.phys[bus].as_ref().map(|phy| phy.borrow_mut()) {
+                        Some(mut phy) if phy.addr() == phyad => phy.read(regad),
                         _ => 0xffff,
                     };
                     self.data[bus] = (1 << 16) | u32::from(rdata);
@@ -741,20 +761,19 @@ impl Ast2600 {
             gic.line(IRQ_TIMER2),
             gic.line(IRQ_TIMER3),
         );
-        let mut mac0 = Ftgmac100::new(clock.clone(), gic.line(IRQ_MAC1));
-        let mut mac1 = Ftgmac100::new(clock.clone(), gic.line(IRQ_MAC2));
-        let mut mac2 = Ftgmac100::new(clock.clone(), gic.line(IRQ_MAC3));
-        let mut mac3 = Ftgmac100::new(clock.clone(), gic.line(IRQ_MAC4));
-        if let Some((idx, addr)) = config.mac_phy_addr {
-            let phy = Rtl8211e::new(addr);
-            match idx {
-                0 => mac0 = mac0.with_phy(phy),
-                1 => mac1 = mac1.with_phy(phy),
-                2 => mac2 = mac2.with_phy(phy),
-                3 => mac3 = mac3.with_phy(phy),
-                _ => {}
+        let phy = Rc::new(RefCell::new(Rtl8211e::new(config.phy.address)));
+        let mac = |number: usize, irq| {
+            let mac = Ftgmac100::new(clock.clone(), gic.line(irq));
+            if number == config.phy.mac {
+                mac.with_shared_phy(phy.clone())
+            } else {
+                mac
             }
-        }
+        };
+        let mac0 = mac(0, IRQ_MAC1);
+        let mac1 = mac(1, IRQ_MAC2);
+        let mac2 = mac(2, IRQ_MAC3);
+        let mac3 = mac(3, IRQ_MAC4);
         let fmc = Fmc::ast2500_fmc(bmc_flash, config.fmc_jedec_id, clock.clone());
         let fmc_ctrl = fmc.ctrl_device();
         let fmc_win = fmc.flash_window();
@@ -806,12 +825,12 @@ impl Ast2600 {
             uart3,
             uart4,
             uart5,
-            i2c: AspeedI2c::new_ast2600(i2c_irqs),
+            i2c: AspeedI2c::new_ast2600(i2c_irqs, clock.clone()),
             mac0,
             mac1,
             mac2,
             mac3,
-            mdio: Ast2600Mdio::new(config.mac_phy_addr),
+            mdio: Ast2600Mdio::new(config.phy.mdio, phy),
             adc0: Adc::ast2600(),
             adc1: Adc::ast2600(),
             fans: Ast2600FanController::new(clock),
@@ -1077,6 +1096,7 @@ impl Soc for Ast2600 {
         self.timers.tick();
         self.wdt.tick();
         self.fans.tick();
+        self.i2c.tick();
         self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.fmc.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
         self.spi1.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
@@ -1141,13 +1161,14 @@ impl Soc for Ast2600 {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        let t = self.timers.next_event_ns();
-        let w = self.wdt.next_event_ns();
-        match (t, w) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        [
+            self.timers.next_event_ns(),
+            self.wdt.next_event_ns(),
+            self.i2c.next_event_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {

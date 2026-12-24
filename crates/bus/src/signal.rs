@@ -15,6 +15,8 @@ pub struct Line(Rc<LineState>);
 struct LineState {
     level: Cell<bool>,
     rose: Cell<bool>,
+    /// Set when the level changes.
+    changed: Rc<Cell<bool>>,
 }
 
 impl Line {
@@ -22,11 +24,23 @@ impl Line {
         Self::default()
     }
 
+    /// A line that sets `changed` with every change of its level, so that who
+    /// watches many lines need not look at each.
+    pub fn with_flag(changed: Rc<Cell<bool>>) -> Self {
+        Self(Rc::new(LineState {
+            changed,
+            ..LineState::default()
+        }))
+    }
+
     pub fn set(&self, level: bool) {
-        if level && !self.0.level.get() {
+        if level == self.0.level.replace(level) {
+            return;
+        }
+        if level {
             self.0.rose.set(true);
         }
-        self.0.level.set(level);
+        self.0.changed.set(true);
     }
 
     /// Low then high: one rising edge, leaving the line high.

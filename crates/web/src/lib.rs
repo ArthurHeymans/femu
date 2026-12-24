@@ -11,7 +11,7 @@
 //! worker, and reads what the serial ports printed.
 #![forbid(unsafe_code)]
 
-mod server;
+pub mod server;
 
 use std::cell::RefCell;
 use std::io::{self, Write};

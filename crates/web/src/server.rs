@@ -4,6 +4,7 @@ use femu::ast2600_sensors::Ast2600Sensors;
 use femu::board::{BoardSurroundings, Gauges, ServerHost};
 use femu::dual::DualMachine;
 use femu::mj11_sensors::Sensors as Mj11Sensors;
+use femu::s4056::S4056Board;
 use femu::s8030_board::S8030LiveKcs;
 use femu::s8030_sensors::S8030Sensors;
 use femu_amd::psp_boot::Sp3Gen;
@@ -18,6 +19,9 @@ use crate::{
     BoardKind, Console, Mj11Parts, S8030Parts, Screen, Sp5Parts, describe, make_screen, run,
 };
 
+/// Instructions of a Cortex-A7 in the time the host takes for one. With fewer,
+/// a busy BMC misses the host's IPMI timeouts.
+const CORTEX_A7_STEPS: u32 = 10;
 /// MJ11 configuration EEPROM location (I2C bus 7, address 0x51).
 const MJ11_EEPROM: (usize, u8) = (7, 0x51);
 /// S8030 FRU EEPROM location (I2C bus 2, address 0x50, AT24C256).
@@ -39,11 +43,17 @@ trait ServerRunner {
     fn host_stop_reason(&self) -> Option<String>;
     fn set_power(&mut self, on: bool);
     fn pause_host(&mut self, paused: bool);
+    /// Sets how many steps the BMC gets for each one of the host.
+    fn set_bmc_steps(&mut self, _steps: u32) {}
     fn set_load(&mut self, percent: u32);
     fn set_inlet(&mut self, celsius: u32);
     fn set_rail(&mut self, millivolts: u32);
     fn block_fan(&mut self, fan: usize, blocked: bool);
     fn gauges(&mut self) -> Gauges;
+    /// Saves the state of the BMC, where that is supported.
+    fn save(&self, _path: &std::path::Path) -> Result<(), String> {
+        Err("no snapshots of this BMC".into())
+    }
 }
 
 struct Ast2500Server<H: ServerHost, B: BoardSurroundings<Ast2500>> {
@@ -140,6 +150,10 @@ impl<H: ServerHost, B: BoardSurroundings<Ast2600>> ServerRunner for Ast2600Serve
         run(&mut self.machine, steps, |_| false)
     }
 
+    fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        snapshot::save_ast2600(&self.machine.bmc, path)
+    }
+
     fn type_to_bmc(&mut self, bytes: &[u8]) {
         self.machine.bmc.soc.uart5.receive(bytes);
     }
@@ -177,6 +191,10 @@ impl<H: ServerHost, B: BoardSurroundings<Ast2600>> ServerRunner for Ast2600Serve
 
     fn set_power(&mut self, on: bool) {
         self.machine.set_power(on);
+    }
+
+    fn set_bmc_steps(&mut self, steps: u32) {
+        self.machine.bmc_steps_per_host = steps.max(1);
     }
 
     fn pause_host(&mut self, paused: bool) {
@@ -328,6 +346,13 @@ impl Server {
         self.runner.set_power(on);
     }
 
+    /// Sets how many steps the BMC gets for each one of the host, while both
+    /// run. The host's firmware gives up on a BMC that answers too slowly.
+    #[wasm_bindgen(js_name = setBmcSteps)]
+    pub fn set_bmc_steps(&mut self, steps: u32) {
+        self.runner.set_bmc_steps(steps);
+    }
+
     /// Holds the host still, which gives the BMC the whole emulator.
     #[wasm_bindgen(js_name = pauseHost)]
     pub fn pause_host(&mut self, paused: bool) {
@@ -403,6 +428,28 @@ impl Server {
 }
 
 impl Server {
+    /// [`Server::for_board`] with an error a native program can show.
+    pub fn named(
+        board: &str,
+        host_flash: Vec<u8>,
+        bmc_flash: Vec<u8>,
+        bmc_eeprom: Vec<u8>,
+        state: Option<Vec<u8>>,
+    ) -> Result<Self, String> {
+        Self::build(
+            BoardKind::parse(board)?,
+            host_flash,
+            bmc_flash,
+            bmc_eeprom,
+            state,
+        )
+    }
+
+    /// Saves the state of the BMC, for programs that prepare a demo.
+    pub fn save_bmc(&self, path: &std::path::Path) -> Result<(), String> {
+        self.runner.save(path)
+    }
+
     fn build(
         kind: BoardKind,
         host_flash: Vec<u8>,
@@ -566,12 +613,14 @@ impl Server {
                 let kcs2 = KcsChannel::new(soc.kcs_irq_line(2));
                 soc.lpc.attach_kcs3(kcs3.bmc_side());
                 soc.lpc.attach_kcs2(kcs2.bmc_side());
-                let sensors = match kind {
-                    BoardKind::S8040 => Ast2600Sensors::attach_s8040(&mut soc, clock.clone()),
-                    BoardKind::Turin2d24tm3 => {
-                        Ast2600Sensors::attach_turin2d24tm3(&mut soc, clock.clone())
+                let sensors: Box<dyn BoardSurroundings<Ast2600>> = match kind {
+                    BoardKind::S8040 => {
+                        Box::new(Ast2600Sensors::attach_s8040(&mut soc, clock.clone()))
                     }
-                    _ => Ast2600Sensors::attach_s4056(&mut soc, clock.clone()),
+                    BoardKind::Turin2d24tm3 => {
+                        Box::new(Ast2600Sensors::attach_turin2d24tm3(&mut soc, clock.clone()))
+                    }
+                    _ => Box::new(S4056Board::attach(&mut soc, clock.clone())),
                 };
 
                 let mut bmc = femu_arm::Machine::new_cortex_a7(
@@ -594,6 +643,7 @@ impl Server {
                 };
                 let host = parts.power_on(None, Some(make_kcs(&kcs3, &kcs2)))?;
                 let mut machine = DualMachine::new(host, bmc, 0, None);
+                machine.bmc_steps_per_host = CORTEX_A7_STEPS;
                 machine.watch_kcs(kcs3.clone());
                 machine.watch_kcs(kcs2.clone());
                 machine.fit_board(

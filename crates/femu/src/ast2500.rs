@@ -90,6 +90,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
 pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
     use femu::ast2600_sensors::Ast2600Sensors;
     use femu::board::BoardSurroundings;
+    use femu::s4056::S4056Board;
     use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
     let clock = Clock::new();
     let is_s4056 = flash.len() > 64 * 1024 * 1024;
@@ -107,10 +108,10 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         None,
         None,
     );
-    let mut sensors = if is_s4056 {
-        Ast2600Sensors::attach_s4056(&mut soc, clock.clone())
+    let mut sensors: Box<dyn BoardSurroundings<Ast2600>> = if is_s4056 {
+        Box::new(S4056Board::attach(&mut soc, clock.clone()))
     } else {
-        Ast2600Sensors::attach_s8040(&mut soc, clock.clone())
+        Box::new(Ast2600Sensors::attach_s8040(&mut soc, clock.clone()))
     };
     for (bus, addr, path) in &options.bmc.eeproms {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

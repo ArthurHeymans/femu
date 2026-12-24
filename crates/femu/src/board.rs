@@ -278,6 +278,44 @@ pub trait BoardSurroundings<S> {
     fn gauges(&mut self, soc: &mut S) -> Gauges;
 }
 
+impl<S, B: BoardSurroundings<S> + ?Sized> BoardSurroundings<S> for Box<B> {
+    fn tick(&mut self, soc: &mut S) {
+        (**self).tick(soc)
+    }
+
+    fn power_is_on(&self) -> bool {
+        (**self).power_is_on()
+    }
+
+    fn set_power(&mut self, soc: &mut S, on: bool) {
+        (**self).set_power(soc, on)
+    }
+
+    fn take_host_start(&mut self) -> bool {
+        (**self).take_host_start()
+    }
+
+    fn set_load(&mut self, percent: u32) {
+        (**self).set_load(percent)
+    }
+
+    fn set_inlet(&mut self, celsius: u32) {
+        (**self).set_inlet(celsius)
+    }
+
+    fn set_rail(&mut self, millivolts: u32) {
+        (**self).set_rail(millivolts)
+    }
+
+    fn block_fan(&mut self, soc: &mut S, fan: usize, blocked: bool) {
+        (**self).block_fan(soc, fan, blocked)
+    }
+
+    fn gauges(&mut self, soc: &mut S) -> Gauges {
+        (**self).gauges(soc)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
