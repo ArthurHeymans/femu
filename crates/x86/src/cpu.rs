@@ -447,6 +447,21 @@ pub(crate) struct SmmHidden {
     pub cr3: u64,
 }
 
+/// SMM I/O instruction type encoding for `IO_MISC_INFO` bits 7:4
+/// (Intel SDM Vol 3 Table 34-8 / EDK2 `SmramSaveStateMap.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum SmmIoType {
+    Out = 0x0,
+    In = 0x1,
+    Outs = 0x2,
+    Ins = 0x3,
+    RepOuts = 0x6,
+    RepIns = 0x7,
+    OutImm = 0x8,
+    InImm = 0x9,
+}
+
 /// The registers before an I/O instruction, or before the last iteration of a
 /// repeated one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -455,6 +470,32 @@ pub(crate) struct IoState {
     pub rdi: u64,
     pub rcx: u64,
     pub rsi: u64,
+    pub mem_addr: u64,
+    pub misc_info: u32,
+}
+
+impl IoState {
+    pub(crate) fn record(
+        &self,
+        port: u16,
+        width: Width,
+        io_type: SmmIoType,
+        mem_addr: u64,
+    ) -> Self {
+        let len = match width {
+            Width::B1 => 0x01,
+            Width::B2 => 0x02,
+            Width::B4 | Width::B8 => 0x04,
+        };
+        Self {
+            mem_addr,
+            // Intel SDM Vol 3 Table 34-8 / EDK2 SmramSaveStateMap.h:
+            // bit 0 = synchronous I/O SMI, bits 3:1 = length, bits 7:4 = type,
+            // bits 31:16 = I/O port address.
+            misc_info: 1 | (len << 1) | ((io_type as u32) << 4) | (u32::from(port) << 16),
+            ..*self
+        }
+    }
 }
 
 impl Cpu {
@@ -1045,6 +1086,12 @@ impl Cpu {
         Ok(Outcome::Retired)
     }
 
+    /// Clears recorded I/O instruction state before entering an SMI that this
+    /// CPU did not originate.
+    pub fn clear_last_io(&mut self) {
+        self.last_io = None;
+    }
+
     /// What an SMI handler needs to restart the I/O instruction at `rip`.
     pub(crate) fn io_state(&self, rip: u64) -> IoState {
         IoState {
@@ -1052,6 +1099,8 @@ impl Cpu {
             rdi: self.gpr[gpr::DI],
             rcx: self.gpr[gpr::CX],
             rsi: self.gpr[gpr::SI],
+            mem_addr: 0,
+            misc_info: 0,
         }
     }
 
@@ -1064,7 +1113,15 @@ impl Cpu {
             Ok(()) if self.halted => Ok(Outcome::Halted),
             Ok(()) => {
                 if matches!(instr.mnemonic(), Mnemonic::In | Mnemonic::Out) {
-                    self.last_io = Some(before.io_state(before.ip));
+                    let prev = before.io_state(before.ip);
+                    self.last_io = Some(match self.last_io {
+                        Some(io) => IoState {
+                            mem_addr: io.mem_addr,
+                            misc_info: io.misc_info,
+                            ..prev
+                        },
+                        None => prev,
+                    });
                 }
                 Ok(Outcome::Retired)
             }

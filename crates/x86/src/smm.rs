@@ -132,6 +132,8 @@ mod em64t {
     /// R15 down to R8, then the others in encoding order.
     pub const GPRS: u64 = 0xff1c;
     pub const GPR_ORDER: [usize; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
+    pub const IO_MEM_ADDR: u64 = 0xff9c;
+    pub const IO_MISC_INFO: u64 = 0xffa4;
     pub const LDTR_SELECTOR: u64 = 0xffc0;
     pub const TR_SELECTOR: u64 = 0xffc4;
     pub const DR7: u64 = 0xffc8;
@@ -377,6 +379,9 @@ impl Cpu {
         area.put(em64t::RFLAGS, Width::B8, self.flags);
         area.put(em64t::CR3, Width::B8, self.cr3);
         area.put(em64t::CR0, Width::B8, self.cr0);
+        let io = self.last_io.unwrap_or_default();
+        area.put(em64t::IO_MEM_ADDR, Width::B8, io.mem_addr);
+        area.put(em64t::IO_MISC_INFO, Width::B4, io.misc_info);
     }
 
     fn load_em64t<E: Env>(&mut self, area: &mut SaveArea<E>) {

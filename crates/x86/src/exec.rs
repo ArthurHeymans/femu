@@ -2231,6 +2231,12 @@ impl Cpu {
                 let port = self.read(env, instr, 1)? as u16;
                 self.require_io_permission(env, port, width)?;
                 let value = env.io_read(port, width);
+                let io_type = if instr.op_kind(1) == OpKind::Immediate8 {
+                    crate::cpu::SmmIoType::InImm
+                } else {
+                    crate::cpu::SmmIoType::In
+                };
+                self.last_io = Some(crate::cpu::IoState::default().record(port, width, io_type, 0));
                 self.write(env, instr, 0, value)?;
             }
             M::Out => {
@@ -2238,6 +2244,12 @@ impl Cpu {
                 let port = self.read(env, instr, 0)? as u16;
                 self.require_io_permission(env, port, width)?;
                 let value = self.read(env, instr, 1)?;
+                let io_type = if instr.op_kind(0) == OpKind::Immediate8 {
+                    crate::cpu::SmmIoType::OutImm
+                } else {
+                    crate::cpu::SmmIoType::Out
+                };
+                self.last_io = Some(crate::cpu::IoState::default().record(port, width, io_type, 0));
                 env.io_write(port, width, value);
             }
 
@@ -2776,9 +2788,6 @@ impl Cpu {
             if repeat && self.reg(gpr::CX, aw) == 0 {
                 return Ok(());
             }
-            if matches!(op, StringOp::Ins | StringOp::Outs) {
-                self.last_io = Some(self.io_state(instr.ip()));
-            }
             let si = self.linear(source, self.reg(gpr::SI, aw));
             let di = self.linear(seg::ES, self.reg(gpr::DI, aw));
             let (uses_si, uses_di) = match op {
@@ -2808,11 +2817,23 @@ impl Cpu {
                 }
                 StringOp::Ins => {
                     let value = env.io_read(port, w);
+                    let io_type = if repeat {
+                        crate::cpu::SmmIoType::RepIns
+                    } else {
+                        crate::cpu::SmmIoType::Ins
+                    };
+                    self.last_io = Some(self.io_state(instr.ip()).record(port, w, io_type, di));
                     self.write_linear(env, di, w, value)?;
                     (false, true)
                 }
                 StringOp::Outs => {
                     let value = self.read_linear(env, si, w)?;
+                    let io_type = if repeat {
+                        crate::cpu::SmmIoType::RepOuts
+                    } else {
+                        crate::cpu::SmmIoType::Outs
+                    };
+                    self.last_io = Some(self.io_state(instr.ip()).record(port, w, io_type, si));
                     env.io_write(port, w, value);
                     (true, false)
                 }
