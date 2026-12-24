@@ -30,7 +30,7 @@ use crate::fabric::{
     RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
-    AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
+    AbPort, AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::AmdIommu;
@@ -1105,7 +1105,7 @@ pub struct Sp3 {
     pci_intr: PciIntr,
     post: PostPort,
     pmio: FchPmioPort,
-    abcfg: Latch<8>,
+    abcfg: AbPort,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
@@ -1335,7 +1335,7 @@ impl Sp3 {
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
             pmio: FchPmioPort::with_sp3_defaults(),
-            abcfg: Latch::default(),
+            abcfg: AbPort::default(),
             pm1: Latch::default(),
             pm_tmr: AcpiPmTimer::legacy(clock.clone()),
             hpet: Hpet::new(clock.clone()),
