@@ -535,6 +535,30 @@ pub fn am4_cpu(topology: Am4Topology) -> CpuModel {
     }
 }
 
+/// A buffer in DRAM the firmware asked the SMU to read.
+struct SmuTable {
+    name: &'static str,
+    addr: u64,
+    len: usize,
+}
+
+impl SmuTable {
+    fn describe(&self, ram: &[u8]) -> String {
+        let start = usize::try_from(self.addr).unwrap_or(usize::MAX);
+        let bytes = ram.get(start..start.saturating_add(self.len));
+        let hex = bytes.map_or_else(
+            || "outside RAM".into(),
+            |bytes| {
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            },
+        );
+        format!("{} {:#x}+{:#x}: {hex}", self.name, self.addr, self.len)
+    }
+}
+
 /// AM4 SMN fabric: SMU V9/V10/V11/V12 mailbox, DXIO RPC, PSP C2P mailbox,
 /// NBIO BARs, IOAPIC IRQ routing, and thread-enable AP release.
 pub struct Am4Smn {
@@ -548,6 +572,10 @@ pub struct Am4Smn {
     c2p_buf_lo: u32,
     c2p_buf_hi: u32,
     pending_psp_cmd: Option<(u8, u64)>,
+    /// Buffers the last SMU message named, for the event log.
+    pending_tables: Vec<SmuTable>,
+    /// Where `SetBiosDramAddr` (V11 message 05h) put the next table.
+    bios_dram: u64,
     ftpm_cmd: u32,
     psp_bar_lo: u32,
     psp_bar_hi: u32,
@@ -644,6 +672,8 @@ impl Am4Smn {
             c2p_buf_lo: 0,
             c2p_buf_hi: 0,
             pending_psp_cmd: None,
+            pending_tables: Vec::new(),
+            bios_dram: 0,
             ftpm_cmd: 0,
             psp_bar_lo: 0,
             psp_bar_hi: 0,
@@ -797,11 +827,30 @@ impl Am4Smn {
     }
 
     fn handle_dxio(&mut self) {
-        let request = self.smu_args[0];
-        let (reply, detail) = self.dxio.request(self.smu_args);
+        let args = self.smu_args;
+        let request = args[0];
+        // LOAD_DATA and GET_ENGINE_CFG name a buffer in dwords.
+        // LOAD_DATA has a flag for no data.
+        if let (0x14 | 0x23, [_, hi, lo, dwords, flags, _]) = (request, args)
+            && dwords != 0
+            && (request == 0x14 || flags & 1 == 0)
+        {
+            self.pending_tables.push(SmuTable {
+                name: if request == 0x23 {
+                    "DXIO data"
+                } else {
+                    "DXIO readback"
+                },
+                addr: u64::from(hi) << 32 | u64::from(lo),
+                len: (dwords as usize).min(0x4000) * 4,
+            });
+        }
+        let (reply, detail) = self.dxio.request(args);
         self.smu_args = reply;
-        self.pending_events
-            .push(format!("DXIO req={request:#04x}{detail}"));
+        self.pending_events.push(format!(
+            "DXIO req={request:#04x} args={:x?}{detail}",
+            &args[1..]
+        ));
     }
 
     fn handle_smu_msg(&mut self, msg: u32) {
@@ -837,6 +886,23 @@ impl Am4Smn {
             | (Am4SmuGen::V11, 0x08) => {
                 self.handle_dxio();
             }
+            // SetBiosDramAddr, then TransferTableDram2Smu with the size
+            (Am4SmuGen::V11, 0x05) => {
+                self.bios_dram = u64::from(self.smu_args[1]) << 32 | u64::from(arg0);
+            }
+            (Am4SmuGen::V11, 0x10) => self.pending_tables.push(SmuTable {
+                name: "SMU table",
+                addr: self.bios_dram,
+                len: (arg0 as usize).min(0x4000),
+            }),
+            // TransferCpuLaneMap: the speeds, then the widths of the links
+            (Am4SmuGen::V11, 0x11) if self.cpu == Am4Cpu::Matisse => {
+                self.pending_tables.push(SmuTable {
+                    name: "SMU lane map",
+                    addr: self.bios_dram,
+                    len: 0x80,
+                });
+            }
             // GetSustainedPowerAndThmLimit
             (Am4SmuGen::V9, 0x36) | (Am4SmuGen::V11, 0x23) | (Am4SmuGen::V12, 0x5b) => {
                 let (watts, celsius) = self.cpu.power_limits();
@@ -855,7 +921,12 @@ impl Am4Smn {
             }
             _ => {}
         }
-        self.smu_resp = SMU_RESP_OK;
+        // The answer follows the access to the buffers.
+        self.smu_resp = if self.pending_tables.is_empty() {
+            SMU_RESP_OK
+        } else {
+            0
+        };
         self.pending_events.push(format!(
             "SMU({smu_gen:?}) msg={msg:#04x} arg0={arg0:#x} -> {:#x}",
             self.smu_args[0]
@@ -1566,6 +1637,19 @@ impl Am4 {
         None
     }
 
+    fn log_smu_tables(&mut self) {
+        for table in self
+            .smn
+            .update(|smn| std::mem::take(&mut smn.pending_tables))
+        {
+            let line = table.describe(self.ram.as_mut_slice());
+            self.smn.update(|smn| {
+                smn.pending_events.push(line);
+                smn.smu_resp = SMU_RESP_OK;
+            });
+        }
+    }
+
     fn process_psp_cmd(&mut self) {
         let pending = self.smn.update(|smn| smn.pending_psp_cmd.take());
         if let Some((cmd, buf_addr)) = pending {
@@ -1976,6 +2060,7 @@ impl Chipset for Am4 {
             ctrl.process();
         }
         self.process_psp_cmd();
+        self.log_smu_tables();
         self.tpm.tick(&mut self.ram);
         self.iommu.process_commands(&mut self.ram);
 
