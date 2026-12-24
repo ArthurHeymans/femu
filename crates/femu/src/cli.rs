@@ -1248,6 +1248,16 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
             "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),
         );
     }
+    if !matches!(options.board, Board::Ast2600) {
+        for (bus, _, _) in &options.bmc.eeproms {
+            if bus.get() >= 14 {
+                return Err(format!(
+                    "--bmc-eeprom bus {} out of range for AST2500 (expected 0..14)",
+                    bus.get()
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

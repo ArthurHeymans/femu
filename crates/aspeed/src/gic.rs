@@ -204,6 +204,57 @@ impl Gic400 {
     pub fn reset(&self) {
         self.inner.borrow_mut().reset();
     }
+
+    pub(crate) fn save_state(&self, out: &mut Vec<u8>) {
+        use crate::snapshot::w32;
+        let g = self.inner.borrow();
+        w32(out, g.dist_ctrl);
+        w32(out, g.cpu_ctrl);
+        w32(out, g.pmr);
+        w32(out, g.bpr);
+        for arr in [&g.enable, &g.pending, &g.active, &g.group] {
+            for &w in arr {
+                w32(out, w);
+            }
+        }
+        out.extend_from_slice(&g.priority);
+        out.extend_from_slice(&g.targets);
+        for &w in &g.config {
+            w32(out, w);
+        }
+    }
+
+    pub(crate) fn load_state(&self, data: &mut &[u8]) -> Result<(), String> {
+        use crate::snapshot::r32;
+        let mut g = self.inner.borrow_mut();
+        g.dist_ctrl = r32(data)?;
+        g.cpu_ctrl = r32(data)?;
+        g.pmr = r32(data)?;
+        g.bpr = r32(data)?;
+        for w in &mut g.enable {
+            *w = r32(data)?;
+        }
+        for w in &mut g.pending {
+            *w = r32(data)?;
+        }
+        for w in &mut g.active {
+            *w = r32(data)?;
+        }
+        for w in &mut g.group {
+            *w = r32(data)?;
+        }
+        if data.len() < NUM_IRQS * 2 {
+            return Err("truncated GIC-400 priority/targets in snapshot".into());
+        }
+        g.priority.copy_from_slice(&data[..NUM_IRQS]);
+        *data = &data[NUM_IRQS..];
+        g.targets.copy_from_slice(&data[..NUM_IRQS]);
+        *data = &data[NUM_IRQS..];
+        for w in &mut g.config {
+            *w = r32(data)?;
+        }
+        Ok(())
+    }
 }
 
 /// GIC-400 Distributor MMIO device (`0x4046_1000`, 4 KiB).

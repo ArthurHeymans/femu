@@ -280,9 +280,9 @@ fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<
         }
         return Ok(());
     }
-    // PLD / PLI / DMB / DSB / ISB / CLREX
-    if (instr & 0xfd70_f000) == 0xf550_f000 {
-        // PLD (cache preload) -> NOP
+    // PLD / PLDW / PLI / DMB / DSB / ISB / CLREX
+    if (instr & 0xfd30_f000) == 0xf510_f000 || (instr & 0xfd70_f000) == 0xf450_f000 {
+        // PLD / PLDW / PLI (cache preload hints) -> NOP
         return Ok(());
     }
     if instr == 0xf57f_f01f {
@@ -1270,6 +1270,9 @@ pub(crate) fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) 
     }
 
     let cp = (instr >> 8) & 0xf;
+    if (cp == 10 || cp == 11) && cpu.cp15.is_v7() {
+        return crate::vfp::exec(cpu, env, instr);
+    }
     if cp == 14 && (instr & 0x0f00_0010) == 0x0e00_0010 && cpu.privileged() {
         let opc1 = ((instr >> 21) & 0x7) as u8;
         let is_read = (instr >> 20) & 1 != 0;

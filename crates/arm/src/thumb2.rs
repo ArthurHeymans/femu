@@ -844,14 +844,155 @@ fn exec_dp_reg(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
         let rot = u32::from(op2 & 3) * 8;
         let rotated = cpu.reg(rm).rotate_right(rot);
         let add = if rn == 15 { 0 } else { cpu.reg(rn) };
-        let ext = match op1 {
-            0 => ((rotated as i16) as i32) as u32, // SXTH / SXTAH
-            1 => rotated & 0xffff,                 // UXTH / UXTAH
-            4 => ((rotated as i8) as i32) as u32,  // SXTB / SXTAB
-            5 => rotated & 0xff,                   // UXTB / UXTAB
+        let res = match op1 {
+            0 => add.wrapping_add(((rotated as i16) as i32) as u32), // SXTH / SXTAH
+            1 => add.wrapping_add(rotated & 0xffff),                 // UXTH / UXTAH
+            2 => {
+                // SXTB16 / SXTAB16
+                let lo = ((rotated as i8) as i16) as u16;
+                let hi = (((rotated >> 16) as i8) as i16) as u16;
+                let alo = (add as u16).wrapping_add(lo);
+                let ahi = ((add >> 16) as u16).wrapping_add(hi);
+                u32::from(alo) | (u32::from(ahi) << 16)
+            }
+            3 => {
+                // UXTB16 / UXTAB16
+                let lo = (rotated & 0xff) as u16;
+                let hi = ((rotated >> 16) & 0xff) as u16;
+                let alo = (add as u16).wrapping_add(lo);
+                let ahi = ((add >> 16) as u16).wrapping_add(hi);
+                u32::from(alo) | (u32::from(ahi) << 16)
+            }
+            4 => add.wrapping_add(((rotated as i8) as i32) as u32), // SXTB / SXTAB
+            5 => add.wrapping_add(rotated & 0xff),                  // UXTB / UXTAB
+            _ => unreachable!(),
+        };
+        cpu.set_reg(rd, res);
+        return Ok(());
+    }
+
+    // Parallel addition and subtraction (op1 in 0x8..=0xe, op2 in {0,1,2,4,5,6})
+    if op1 >= 8 && matches!(op2, 0 | 1 | 2 | 4 | 5 | 6) {
+        let a = cpu.reg(rn);
+        let b = cpu.reg(rm);
+        let unsigned = (op2 & 4) != 0;
+        let mode = op2 & 3; // 0 = normal (sets GE), 1 = saturating, 2 = halving
+        let mut ge = (cpu.cpsr >> 16) & 0xf;
+        let res = match op1 & 7 {
+            // ADD8 (0) / SUB8 (4)
+            0 | 4 => {
+                let is_sub = (op1 & 4) != 0;
+                let mut out = 0u32;
+                let mut new_ge = 0u32;
+                for i in 0..4 {
+                    let av = (a >> (i * 8)) & 0xff;
+                    let bv = (b >> (i * 8)) & 0xff;
+                    let byte: u8 = if unsigned {
+                        let d = if is_sub {
+                            (av as i32) - (bv as i32)
+                        } else {
+                            (av as i32) + (bv as i32)
+                        };
+                        match mode {
+                            0 => {
+                                if (is_sub && d >= 0) || (!is_sub && d >= 0x100) {
+                                    new_ge |= 1 << i;
+                                }
+                                d as u8
+                            }
+                            1 => d.clamp(0, 0xff) as u8,
+                            2 => (d >> 1) as u8,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let d = if is_sub {
+                            i32::from(av as i8) - i32::from(bv as i8)
+                        } else {
+                            i32::from(av as i8) + i32::from(bv as i8)
+                        };
+                        match mode {
+                            0 => {
+                                if d >= 0 {
+                                    new_ge |= 1 << i;
+                                }
+                                d as u8
+                            }
+                            1 => d.clamp(-128, 127) as u8,
+                            2 => (d >> 1) as u8,
+                            _ => unreachable!(),
+                        }
+                    };
+                    out |= u32::from(byte) << (i * 8);
+                }
+                if mode == 0 {
+                    ge = new_ge;
+                }
+                out
+            }
+            // ADD16 (1) / ASX (2) / SUB16 (5) / SAX (6)
+            op @ (1 | 2 | 5 | 6) => {
+                let (lo_sub, hi_sub, swap_b) = match op {
+                    1 => (false, false, false), // ADD16
+                    2 => (true, false, true),   // ASX: hi=a_hi+b_lo, lo=a_lo-b_hi
+                    5 => (true, true, false),   // SUB16
+                    6 => (false, true, true),   // SAX: hi=a_hi-b_lo, lo=a_lo+b_hi
+                    _ => unreachable!(),
+                };
+                let mut out = 0u32;
+                let mut new_ge = 0u32;
+                for i in 0..2 {
+                    let av = (a >> (i * 16)) & 0xffff;
+                    let b_idx = if swap_b { 1 - i } else { i };
+                    let bv = (b >> (b_idx * 16)) & 0xffff;
+                    let is_sub = if i == 0 { lo_sub } else { hi_sub };
+                    let hw: u16 = if unsigned {
+                        let d = if is_sub {
+                            (av as i32) - (bv as i32)
+                        } else {
+                            (av as i32) + (bv as i32)
+                        };
+                        match mode {
+                            0 => {
+                                if (is_sub && d >= 0) || (!is_sub && d >= 0x1_0000) {
+                                    new_ge |= 0x3 << (i * 2);
+                                }
+                                d as u16
+                            }
+                            1 => d.clamp(0, 0xffff) as u16,
+                            2 => (d >> 1) as u16,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let d = if is_sub {
+                            i32::from(av as i16) - i32::from(bv as i16)
+                        } else {
+                            i32::from(av as i16) + i32::from(bv as i16)
+                        };
+                        match mode {
+                            0 => {
+                                if d >= 0 {
+                                    new_ge |= 0x3 << (i * 2);
+                                }
+                                d as u16
+                            }
+                            1 => d.clamp(-32768, 32767) as u16,
+                            2 => (d >> 1) as u16,
+                            _ => unreachable!(),
+                        }
+                    };
+                    out |= u32::from(hw) << (i * 16);
+                }
+                if mode == 0 {
+                    ge = new_ge;
+                }
+                out
+            }
             _ => return Err(unimpl(hw1, hw2)),
         };
-        cpu.set_reg(rd, add.wrapping_add(ext));
+        if mode == 0 {
+            cpu.cpsr = (cpu.cpsr & !(0xf << 16)) | (ge << 16);
+        }
+        cpu.set_reg(rd, res);
         return Ok(());
     }
 

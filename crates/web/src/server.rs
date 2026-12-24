@@ -24,8 +24,8 @@ const MJ11_EEPROM: (usize, u8) = (7, 0x51);
 const S8030_EEPROM: (usize, u8) = (2, 0x50);
 /// S8040 MB FRU EEPROM location (I2C bus 1, address 0x50).
 const S8040_EEPROM: (usize, u8) = (1, 0x50);
-/// S4056 DCMHS FRU EEPROM location (I2C bus 11, address 0x50).
-const S4056_EEPROM: (usize, u8) = (11, 0x50);
+/// S4056 DCMHS FRU EEPROM location (I2C bus 14, address 0x50).
+const S4056_EEPROM: (usize, u8) = (14, 0x50);
 
 trait ServerRunner {
     fn run_steps(&mut self, steps: u32) -> Option<String>;
@@ -528,9 +528,6 @@ impl Server {
                 })
             }
             BoardKind::S8040 | BoardKind::S4056Genoa | BoardKind::S4056Turin => {
-                if state.is_some() {
-                    return Err("AST2600 BMC snapshots are not yet supported".into());
-                }
                 let is_s8040 = kind == BoardKind::S8040;
                 let parts = Sp5Parts::new(kind, host_flash, clock.clone());
                 let cfg = if is_s8040 {
@@ -558,12 +555,9 @@ impl Server {
                         .attach_eeprom(bus.try_into()?, address.try_into()?, bmc_eeprom);
                 }
                 let kcs3 = KcsChannel::new(soc.lpc_irq_line());
+                let kcs2 = KcsChannel::new(soc.lpc_irq_line());
                 soc.lpc.attach_kcs3(kcs3.bmc_side());
-                let kcs2 = is_s8040.then(|| {
-                    let ch = KcsChannel::new(soc.lpc_irq_line());
-                    soc.lpc.attach_kcs2(ch.bmc_side());
-                    ch
-                });
+                soc.lpc.attach_kcs2(kcs2.bmc_side());
                 let sensors = if is_s8040 {
                     Ast2600Sensors::attach_s8040(&mut soc, clock.clone())
                 } else {
@@ -573,21 +567,21 @@ impl Server {
                 let mut bmc =
                     femu_arm::Machine::new_cortex_a7(soc, clock.clone(), Trace::discard(), GIC_BASE);
                 bmc.soc.attach_cpu_timers(&mut bmc.cpu);
+                if let Some(state) = state {
+                    snapshot::restore_ast2600(&mut bmc, &state)?;
+                }
 
                 let host_console = parts.console.clone();
-                let make_kcs = |k3: &KcsChannel, k2: &Option<KcsChannel>| {
-                    let mut v = vec![(0x0ca2u16, 1u16, k3.host_side())];
-                    if let Some(k2) = k2 {
-                        v.push((0x0ca8u16, 4u16, k2.host_side_spaced(4)));
-                    }
-                    v
+                let make_kcs = |k3: &KcsChannel, k2: &KcsChannel| {
+                    vec![
+                        (0x0ca2u16, 1u16, k3.host_side()),
+                        (0x0ca8u16, 4u16, k2.host_side_spaced(4)),
+                    ]
                 };
                 let host = parts.power_on(None, Some(make_kcs(&kcs3, &kcs2)))?;
                 let mut machine = DualMachine::new(host, bmc, 0, None);
                 machine.watch_kcs(kcs3.clone());
-                if let Some(k2) = &kcs2 {
-                    machine.watch_kcs(k2.clone());
-                }
+                machine.watch_kcs(kcs2.clone());
                 machine.fit_board(
                     sensors,
                     Box::new(move |ram| {

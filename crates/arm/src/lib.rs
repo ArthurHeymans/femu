@@ -13,6 +13,7 @@ pub mod mmu;
 mod proofs;
 mod thumb;
 mod thumb2;
+pub mod vfp;
 
 use femu_bus::{Hit, Width};
 use femu_core::Audit;
@@ -78,6 +79,9 @@ pub trait Env {
     fn clock_now_ns(&self) -> u64 {
         0
     }
+    /// Called on ARMv7 Generic Timer counter reads (`CNTPCT`/`CNTVCT`) to catch
+    /// up the virtual clock and fast-forward busy-wait polling loops.
+    fn poll_timer(&mut self) {}
     fn cp15_unmodelled(
         &mut self,
         _crn: u8,

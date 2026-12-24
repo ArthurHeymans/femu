@@ -278,11 +278,11 @@ impl Cp15 {
             (0, 0, 0, 1) => self.ctr,
             (0, 0, 0, 2) => 0x0000_0000, // TCM status
             (0, 0, 0, 3) => 0x0000_0000, // TLB type
-            // MPIDR (c0, 0, c0, 5): uniprocessor CPU0 on v7A
-            (0, 0, 0, 5) if self.is_v7() => 0xc000_0000,
+            // MPIDR (c0, 0, c0, 5): multiprocessor extensions, CPU0 on v7A
+            (0, 0, 0, 5) if self.is_v7() => 0x8000_0000,
             (0, 0, 1, 0) => {
                 if self.is_v7() {
-                    0x0000_1131 // ARM + Thumb-2
+                    0x0000_0131 // ARM + Thumb-2 (no ThumbEE)
                 } else {
                     0x0000_0111 // ARM + Thumb
                 }
@@ -397,7 +397,10 @@ impl Cp15 {
     /// 64-bit CP15 read (`MRRC p15, opc1, Rt, Rt2, CRm`), used by the ARMv7 Generic Timer.
     pub fn read64(&self, env: &mut impl Env, opc1: u8, crm: u8) -> u64 {
         match (opc1, crm) {
-            (0, 14) | (1, 14) if self.is_v7() => self.timer_count(env.clock_now_ns()),
+            (0, 14) | (1, 14) if self.is_v7() => {
+                env.poll_timer();
+                self.timer_count(env.clock_now_ns())
+            }
             (2, 14) if self.is_v7() => self.cntp_cval,
             (3, 14) if self.is_v7() => self.cntv_cval,
             _ => {

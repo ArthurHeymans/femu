@@ -7,6 +7,7 @@ use femu_bus::Width;
 use crate::cp15::{Cp15, SCTLR_U};
 use crate::decode::{DecodeCache, conditions};
 use crate::mmu::{AccessKind, MmuFault, Tlb};
+use crate::vfp::Vfp;
 use crate::{Env, Trap, arm, thumb};
 
 /// CPSR flag bit positions.
@@ -112,6 +113,8 @@ pub struct Cpu {
     banked_r8_12_fiq: [u32; 5],
     /// System control coprocessor (CP15).
     pub cp15: Cp15,
+    /// VFPv3/v4 floating-point unit (CP10/CP11, ARMv7-A).
+    pub vfp: Vfp,
     /// Software TLB for v6 MMU.
     pub tlb: Tlb,
     decoded: DecodeCache,
@@ -168,6 +171,7 @@ impl Cpu {
             banked_r8_12_usr: [0; 5],
             banked_r8_12_fiq: [0; 5],
             cp15,
+            vfp: Vfp::default(),
             tlb: Tlb::default(),
             decoded: DecodeCache::new(),
             exclusive_addr: None,

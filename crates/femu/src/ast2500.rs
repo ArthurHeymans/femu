@@ -92,14 +92,17 @@ pub fn run_ast2600(
     flash: Vec<u8>,
     trace: Trace,
 ) -> Result<(), Box<dyn Error>> {
+    use femu::ast2600_sensors::Ast2600Sensors;
+    use femu::board::BoardSurroundings;
     use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
     let clock = Clock::new();
-    let cfg = if flash.len() > 64 * 1024 * 1024 {
+    let is_s4056 = flash.len() > 64 * 1024 * 1024;
+    let cfg = if is_s4056 {
         Ast2600Config::s4056()
     } else {
         Ast2600Config::s8040()
     };
-    let soc = Ast2600::new(
+    let mut soc = Ast2600::new(
         cfg,
         flash,
         None,
@@ -108,9 +111,22 @@ pub fn run_ast2600(
         None,
         None,
     );
+    let mut sensors = if is_s4056 {
+        Ast2600Sensors::attach_s4056(&mut soc, clock.clone())
+    } else {
+        Ast2600Sensors::attach_s8040(&mut soc, clock.clone())
+    };
+    for (bus, addr, path) in &options.bmc.eeproms {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        soc.i2c.attach_eeprom(*bus, *addr, data);
+    }
     let mut machine = femu_arm::Machine::new_cortex_a7(soc, clock, trace, GIC_BASE);
     machine.soc.attach_cpu_timers(&mut machine.cpu);
+    if let Some(path) = &options.bmc.load {
+        femu_aspeed::snapshot::load_ast2600(&mut machine, path)?;
+    }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
+        sensors.tick(&mut m.soc);
         if m.soc.uart5.rx_empty()
             && let Some(byte) = options.console.next_input()
         {
@@ -118,5 +134,9 @@ pub fn run_ast2600(
         }
         false
     })?;
+    if let Some(path) = &options.bmc.save {
+        femu_aspeed::snapshot::save_ast2600(&machine, path)?;
+        eprintln!("[bmc] saved AST2600 snapshot to {}", path.display());
+    }
     outcome.check(options, &machine.trace)
 }

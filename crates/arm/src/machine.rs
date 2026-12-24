@@ -369,6 +369,17 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         self.clock.now()
     }
 
+    fn poll_timer(&mut self) {
+        self.catch_up();
+        if self.fast_forward {
+            *self.idle_timer_reads = self.idle_timer_reads.saturating_add(1);
+            if *self.idle_timer_reads >= 32 {
+                self.clock.advance(50_000);
+                self.soc.tick();
+            }
+        }
+    }
+
     fn irq_pending(&mut self) -> bool {
         self.soc.irq_pending()
     }

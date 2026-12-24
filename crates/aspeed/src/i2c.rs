@@ -71,9 +71,10 @@ impl BusState {
     }
 }
 
-const BUS_COUNT: usize = 14;
+const AST2500_BUS_COUNT: usize = 14;
+const MAX_BUS_COUNT: usize = 16;
 
-/// Valid AST2500 I2C bus index (`0..14`).
+/// Valid ASPEED I2C bus index (`0..14` on AST2500, `0..16` on AST2600).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct I2cBusId(u8);
 
@@ -87,11 +88,11 @@ impl TryFrom<usize> for I2cBusId {
     type Error = String;
 
     fn try_from(bus: usize) -> Result<Self, Self::Error> {
-        if bus < BUS_COUNT {
+        if bus < MAX_BUS_COUNT {
             Ok(Self(bus as u8))
         } else {
             Err(format!(
-                "I2C bus {bus} out of range (expected 0..{BUS_COUNT})"
+                "I2C bus {bus} out of range (expected 0..{MAX_BUS_COUNT})"
             ))
         }
     }
@@ -122,15 +123,38 @@ impl TryFrom<u8> for Addr7 {
 }
 
 pub struct AspeedI2c {
-    buses: [BusState; BUS_COUNT],
-    irq: Line,
+    buses: Vec<BusState>,
+    shared_irq: Option<Line>,
+    bus_irqs: Vec<Line>,
+    ast2600: bool,
+    global_ctrl: u32,
+    global_clk_div: u32,
 }
 
 impl AspeedI2c {
+    /// AST2500 14-bus I2C controller with a single shared VIC IRQ.
     pub fn new(irq: Line) -> Self {
         Self {
-            buses: std::array::from_fn(|_| BusState::default()),
-            irq,
+            buses: (0..AST2500_BUS_COUNT)
+                .map(|_| BusState::default())
+                .collect(),
+            shared_irq: Some(irq),
+            bus_irqs: Vec::new(),
+            ast2600: false,
+            global_ctrl: 0,
+            global_clk_div: 0,
+        }
+    }
+
+    /// AST2600 16-bus I2C controller (`0x080 + bus * 0x80`) with per-bus GIC IRQs.
+    pub fn new_ast2600(bus_irqs: [Line; 16]) -> Self {
+        Self {
+            buses: (0..MAX_BUS_COUNT).map(|_| BusState::default()).collect(),
+            shared_irq: None,
+            bus_irqs: bus_irqs.to_vec(),
+            ast2600: true,
+            global_ctrl: 0,
+            global_clk_div: 0,
         }
     }
 
@@ -266,12 +290,24 @@ impl AspeedI2c {
     }
 
     fn update_irq(&self) {
-        self.irq.set(self.global_status() != 0);
+        if let Some(irq) = &self.shared_irq {
+            irq.set(self.global_status() != 0);
+        }
+        for (b, line) in self.buses.iter().zip(&self.bus_irqs) {
+            line.set((b.intr_sts & b.intr_ctrl) != 0);
+        }
     }
 
-    fn decode_bus(offset: u64) -> Option<(usize, u64)> {
+    fn decode_bus(&self, offset: u64) -> Option<(usize, u64)> {
         let off = offset & !3;
-        if (0x040..0x200).contains(&off) {
+        if self.ast2600 {
+            if (0x080..0x880).contains(&off) {
+                let idx = ((off - 0x080) / 0x80) as usize;
+                Some((idx, off & 0x7f))
+            } else {
+                None
+            }
+        } else if (0x040..0x200).contains(&off) {
             let idx = ((off - 0x040) / 0x40) as usize;
             Some((idx, off & 0x3f))
         } else if (0x300..0x4c0).contains(&off) {
@@ -289,7 +325,15 @@ impl Device for AspeedI2c {
         if off == 0x00 {
             return u64::from(self.global_status());
         }
-        let Some((idx, reg)) = Self::decode_bus(off) else {
+        if self.ast2600 {
+            if off == 0x0c {
+                return u64::from(self.global_ctrl);
+            }
+            if off == 0x10 {
+                return u64::from(self.global_clk_div);
+            }
+        }
+        let Some((idx, reg)) = self.decode_bus(off) else {
             return 0;
         };
         let b = &self.buses[idx];
@@ -311,7 +355,17 @@ impl Device for AspeedI2c {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let off = offset & !3;
         let v = value as u32;
-        let Some((idx, reg)) = Self::decode_bus(off) else {
+        if self.ast2600 {
+            if off == 0x0c {
+                self.global_ctrl = v;
+                return;
+            }
+            if off == 0x10 {
+                self.global_clk_div = v;
+                return;
+            }
+        }
+        let Some((idx, reg)) = self.decode_bus(off) else {
             return;
         };
         let b = &mut self.buses[idx];
@@ -385,7 +439,7 @@ impl Device for AspeedI2c {
         if off == 0x00 {
             return Some("i2c_global_irq".into());
         }
-        let (idx, reg) = Self::decode_bus(off)?;
+        let (idx, reg) = self.decode_bus(off)?;
         let r = match reg {
             0x00 => "fun_ctrl",
             0x0c => "intr_ctrl",

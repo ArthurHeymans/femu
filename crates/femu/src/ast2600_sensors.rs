@@ -7,7 +7,8 @@ use femu_aspeed::ast2600::Ast2600;
 use femu_aspeed::fan::Fan;
 use femu_aspeed::i2c::I2cBusId;
 use femu_bus::Clock;
-use femu_i2c::server::{Reading, RegisterSlave, Registers, SbTsi, reading};
+use femu_i2c::I2cBus;
+use femu_i2c::server::{Reading, RegisterSlave, Registers, SbTsi, Tmp75, reading};
 
 use crate::board::{BoardSurroundings, FanGauge, Gauges, HostPower, PowerPins, ThermalModel};
 
@@ -57,6 +58,7 @@ pub struct Ast2600Sensors {
     pub rail_12v: u32,
     thermal: ThermalModel,
     cpu: Reading,
+    board: Reading,
     clock: Clock,
     updated_ns: u64,
 }
@@ -65,10 +67,24 @@ impl Ast2600Sensors {
     /// Fits the Tyan S8040's sensors, GPIOs, and fans around its AST2600 BMC.
     pub fn attach_s8040(soc: &mut Ast2600, clock: Clock) -> Self {
         let sensors = Self::new(S8040_POWER_PINS, 45.0, 225.0, clock);
-        let bus5 = I2cBusId::try_from(5usize).expect("AST2600 has I2C bus 5");
+        let bus = |n: usize| I2cBusId::try_from(n).expect("AST2600 has 16 I2C buses");
+        // i2c5: CPU SB-TSI @ 0x4c
         soc.i2c
-            .bus(bus5)
+            .bus(bus(5))
             .attach(part(0x4c, SbTsi(sensors.cpu.clone())));
+        // i2c6..9: board I2C muxes per the S8040 OpenBMC device tree
+        soc.i2c
+            .bus(bus(6))
+            .attach_switch(0x71, (0..8).map(|_| I2cBus::new()).collect());
+        soc.i2c
+            .bus(bus(7))
+            .attach_switch(0x72, (0..4).map(|_| I2cBus::new()).collect());
+        soc.i2c
+            .bus(bus(8))
+            .attach_switch(0x72, (0..4).map(|_| I2cBus::new()).collect());
+        soc.i2c
+            .bus(bus(9))
+            .attach_switch(0x71, (0..8).map(|_| I2cBus::new()).collect());
         for pin in S8040_IDLE_HIGH {
             soc.gpio0.set_input(pin, true);
         }
@@ -79,6 +95,33 @@ impl Ast2600Sensors {
     /// Fits the MSI S4056's sensors, GPIOs, and fans around its AST2600 BMC.
     pub fn attach_s4056(soc: &mut Ast2600, clock: Clock) -> Self {
         let sensors = Self::new(S4056_POWER_PINS, 60.0, 360.0, clock);
+        let bus = |n: usize| I2cBusId::try_from(n).expect("AST2600 has 16 I2C buses");
+        // i2c3: PCA9543 @ 0x71
+        soc.i2c
+            .bus(bus(3))
+            .attach_switch(0x71, (0..2).map(|_| I2cBus::new()).collect());
+        // i2c4: PCA9546 @ 0x70 (ch3: nested PCA9548 @ 0x71 + PCA9546 @ 0x72)
+        let mut ch3 = I2cBus::new();
+        ch3.attach_switch(0x71, (0..8).map(|_| I2cBus::new()).collect());
+        ch3.attach_switch(0x72, (0..4).map(|_| I2cBus::new()).collect());
+        soc.i2c
+            .bus(bus(4))
+            .attach_switch(0x70, vec![I2cBus::new(), I2cBus::new(), I2cBus::new(), ch3]);
+        // i2c6: LM75 @ 0x4b + PCA9548 @ 0x70 (ch1: LM75 @ 0x49, ch6: LM75 @ 0x4a, ch7: LM75 @ 0x4f)
+        soc.i2c
+            .bus(bus(6))
+            .attach(part(0x4b, Tmp75::new(sensors.board.clone())));
+        let mut i2c6_mux: Vec<I2cBus> = (0..8).map(|_| I2cBus::new()).collect();
+        i2c6_mux[1].attach(part(0x49, Tmp75::new(sensors.board.clone())));
+        i2c6_mux[6].attach(part(0x4a, Tmp75::new(sensors.board.clone())));
+        i2c6_mux[7].attach(part(0x4f, Tmp75::new(sensors.board.clone())));
+        soc.i2c.bus(bus(6)).attach_switch(0x70, i2c6_mux);
+        // i2c9: PCA9548 @ 0x71, 0x72, 0x73
+        for mux_addr in [0x71, 0x72, 0x73] {
+            soc.i2c
+                .bus(bus(9))
+                .attach_switch(mux_addr, (0..8).map(|_| I2cBus::new()).collect());
+        }
         for pin in S4056_IDLE_HIGH {
             soc.gpio0.set_input(pin, true);
         }
@@ -94,6 +137,7 @@ impl Ast2600Sensors {
             rail_12v: 12_000,
             thermal: ThermalModel::new(idle_watts, tdp_watts, 38.0),
             cpu: reading(38_000),
+            board: reading(28_000),
             updated_ns: clock.now(),
             clock,
         }
@@ -133,6 +177,7 @@ impl BoardSurroundings<Ast2600> for Ast2600Sensors {
         self.thermal
             .step(elapsed, self.power.is_on(), self.load, self.inlet, airflow);
         self.cpu.set((self.thermal.celsius * 1000.0) as i32);
+        self.board.set((self.inlet as i32 + 4) * 1000);
     }
 
     fn power_is_on(&self) -> bool {

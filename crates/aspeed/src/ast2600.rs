@@ -24,7 +24,6 @@ use crate::gpio::Gpio;
 use crate::i2c::AspeedI2c;
 use crate::lpc::Lpc;
 use crate::rtl8211e::Rtl8211e;
-use crate::scu::Wdt;
 use crate::timer::Timers;
 use crate::{SdhciStub, ScratchBlock};
 
@@ -50,9 +49,9 @@ pub const AST2600_A3_REV: u32 = 0x0503_0303;
 
 /// AST2600 System Control Unit (`0x1e6e_2000`, 4 KiB).
 pub struct Ast2600Scu {
-    unlocked: bool,
-    regs: [u32; 0x400],
-    rng: u32,
+    pub(crate) unlocked: bool,
+    pub(crate) regs: [u32; 0x400],
+    pub(crate) rng: u32,
     hwstrap1: u32,
     hwstrap2: u32,
 }
@@ -143,8 +142,8 @@ impl Device for Ast2600Scu {
 
 /// AST2600 SDRAM Memory Controller (`0x1e6e_0000`, 4 KiB).
 pub struct Ast2600Sdmc {
-    unlocked: bool,
-    regs: [u32; 0x200],
+    pub(crate) unlocked: bool,
+    pub(crate) regs: [u32; 0x200],
 }
 
 impl Default for Ast2600Sdmc {
@@ -243,6 +242,225 @@ impl Ast2600Config {
     }
 }
 
+/// AST2600 standalone MDIO controller (`0x1e65_0000`, 4 buses at stride `0x08`).
+pub struct Ast2600Mdio {
+    ctrl: [u32; 4],
+    data: [u32; 4],
+    phys: [Option<Rtl8211e>; 4],
+}
+
+impl Ast2600Mdio {
+    pub fn new(mac_phy_addr: Option<(usize, u8)>) -> Self {
+        let mut phys = [None, None, None, None];
+        if let Some((bus, addr)) = mac_phy_addr
+            && bus < 4
+        {
+            phys[bus] = Some(Rtl8211e::new(addr));
+        }
+        Self {
+            ctrl: [0; 4],
+            data: [1 << 16; 4], // bit 16 = IDLE
+            phys,
+        }
+    }
+}
+
+impl Device for Ast2600Mdio {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        let bus = ((offset & !3) / 8) as usize;
+        if bus >= 4 {
+            return 0;
+        }
+        match offset & 7 {
+            0 => u64::from(self.ctrl[bus]),
+            4 => u64::from(self.data[bus]),
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let bus = ((offset & !3) / 8) as usize;
+        if bus >= 4 || (offset & 7) != 0 {
+            return;
+        }
+        let v = value as u32;
+        if (v & (1 << 31)) == 0 {
+            self.ctrl[bus] = v;
+            return;
+        }
+        // Clause 22 (ST=0b01): OP=0b01 Write, OP=0b10 Read
+        let st = (v >> 28) & 3;
+        let op = (v >> 26) & 3;
+        let phyad = ((v >> 21) & 0x1f) as u8;
+        let regad = ((v >> 16) & 0x1f) as u8;
+        let wdata = (v & 0xffff) as u16;
+        if st == 1 {
+            match op {
+                1 => {
+                    if let Some(phy) = &mut self.phys[bus]
+                        && phy.addr() == phyad
+                    {
+                        phy.write(regad, wdata);
+                    }
+                    self.data[bus] = 1 << 16;
+                }
+                2 => {
+                    let rdata = match &mut self.phys[bus] {
+                        Some(phy) if phy.addr() == phyad => phy.read(regad),
+                        _ => 0xffff,
+                    };
+                    self.data[bus] = (1 << 16) | u32::from(rdata);
+                }
+                _ => self.data[bus] = (1 << 16) | 0xffff,
+            }
+        } else {
+            self.data[bus] = (1 << 16) | 0xffff;
+        }
+        // Clear FIRE bit immediately to signal completion.
+        self.ctrl[bus] = v & !(1 << 31);
+    }
+
+    fn reset(&mut self) {
+        self.ctrl = [0; 4];
+        self.data = [1 << 16; 4];
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        let bus = (offset & !3) / 8;
+        let reg = if (offset & 7) == 0 { "ctrl" } else { "data" };
+        Some(format!("mdio{bus}.{reg}"))
+    }
+}
+
+/// AST2600 4-channel Watchdog Timer (`0x1e78_5000`, stride `0x40`, fixed 1 MHz).
+pub struct Ast2600Wdt {
+    clock: Clock,
+    pub(crate) regs: [[u32; 16]; 4],
+    pub(crate) last_ns: [u64; 4],
+    pub reset_requested: bool,
+}
+
+impl Ast2600Wdt {
+    pub fn new(clock: Clock) -> Self {
+        let mut s = Self {
+            clock,
+            regs: [[0; 16]; 4],
+            last_ns: [0; 4],
+            reset_requested: false,
+        };
+        s.reset();
+        s
+    }
+
+    pub fn next_event_ns(&self) -> Option<u64> {
+        (0..4)
+            .filter(|&ch| self.regs[ch][3] & 1 != 0)
+            .map(|ch| {
+                let ticks = u64::from(self.regs[ch][0]);
+                let left = ticks * 1_000; // 1 MHz -> 1000 ns/tick
+                self.last_ns[ch].saturating_add(left)
+            })
+            .min()
+    }
+
+    pub fn tick(&mut self) {
+        let now = self.clock.now();
+        for ch in 0..4 {
+            let ctrl = self.regs[ch][3];
+            if ctrl & 1 == 0 {
+                self.last_ns[ch] = now;
+                continue;
+            }
+            let elapsed_ns = now.saturating_sub(self.last_ns[ch]);
+            let ticks = elapsed_ns / 1_000; // 1 MHz
+            if ticks == 0 {
+                continue;
+            }
+            self.last_ns[ch] = self.last_ns[ch].saturating_add(ticks * 1_000);
+            let cur = self.regs[ch][0];
+            if ticks >= u64::from(cur) {
+                self.regs[ch][0] = 0;
+                let status = self.regs[ch][4] | 1;
+                self.regs[ch][4] = (status & !0xff00) | (((status >> 8) + 1) & 0xff) << 8;
+                self.regs[ch][3] &= !0x03;
+                if ctrl & (1 << 1) != 0 {
+                    let reset_mode = (ctrl >> 5) & 0x3;
+                    let mask = self.regs[ch][7];
+                    if reset_mode != 0 || (mask & 1) != 0 {
+                        self.reset_requested = true;
+                    }
+                }
+            } else {
+                self.regs[ch][0] = cur - ticks as u32;
+            }
+        }
+    }
+}
+
+impl Device for Ast2600Wdt {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        self.tick();
+        let ch = ((offset & !3) / 0x40) as usize;
+        let reg = (((offset & !3) % 0x40) / 4) as usize;
+        self.regs
+            .get(ch)
+            .and_then(|c| c.get(reg))
+            .copied()
+            .map(u64::from)
+            .unwrap_or(0)
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        self.tick();
+        let ch = ((offset & !3) / 0x40) as usize;
+        let reg_off = (offset & !3) % 0x40;
+        let reg = (reg_off / 4) as usize;
+        if ch >= 4 || reg >= 16 {
+            return;
+        }
+        let v = value as u32;
+        match reg_off {
+            0x08 => {
+                if v == 0x4755 {
+                    self.regs[ch][0] = self.regs[ch][1];
+                    self.last_ns[ch] = self.clock.now();
+                }
+            }
+            0x10 => {}
+            0x14 => {
+                let status = &mut self.regs[ch][4];
+                if v & 1 != 0 {
+                    *status &= !1;
+                }
+                if v & 0xfe == 0x76 {
+                    *status &= !0xff00;
+                }
+            }
+            0x0c => {
+                self.regs[ch][reg] = v;
+                self.last_ns[ch] = self.clock.now();
+            }
+            _ => self.regs[ch][reg] = v,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.regs = [[0; 16]; 4];
+        for ch in &mut self.regs {
+            ch[7] = 0x03ff_ffff;
+            ch[8] = 0x0003_ffff;
+        }
+        self.last_ns = [self.clock.now(); 4];
+        self.reset_requested = false;
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        let ch = (offset & !3) / 0x40 + 1;
+        let reg = (offset & !3) % 0x40;
+        Some(format!("wdt{ch}+{reg:#04x}"))
+    }
+}
+
 pub struct Ast2600 {
     pub gic: Gic400,
     gicd: Gicd,
@@ -260,7 +478,7 @@ pub struct Ast2600 {
     pub gpio0: Gpio,
     pub gpio1: Gpio,
     pub timers: Timers,
-    pub wdt: Wdt,
+    pub wdt: Ast2600Wdt,
     pub lpc: Lpc,
     pub uart1: Uart,
     pub uart2: Uart,
@@ -272,6 +490,7 @@ pub struct Ast2600 {
     pub mac1: Ftgmac100,
     pub mac2: Ftgmac100,
     pub mac3: Ftgmac100,
+    pub mdio: Ast2600Mdio,
     pub adc0: Adc,
     pub adc1: Adc,
     pub fans: FanController,
@@ -340,6 +559,8 @@ impl Ast2600 {
             .with_register_shift(2)
             .with_interrupt(gic.line(IRQ_UART5));
 
+        let i2c_irqs = std::array::from_fn(|bus| gic.line(IRQ_I2C_BASE + bus as u32));
+
         Self {
             gicd,
             gicc,
@@ -356,18 +577,19 @@ impl Ast2600 {
             gpio0: Gpio::with_irq(gic.line(IRQ_GPIO0)),
             gpio1: Gpio::with_irq(gic.line(IRQ_GPIO1)),
             timers,
-            wdt: Wdt::new(clock.clone()),
+            wdt: Ast2600Wdt::new(clock.clone()),
             lpc: Lpc::new(kcs3, kcs4),
             uart1,
             uart2,
             uart3,
             uart4,
             uart5,
-            i2c: AspeedI2c::new(gic.line(IRQ_I2C_BASE)),
+            i2c: AspeedI2c::new_ast2600(i2c_irqs),
             mac0,
             mac1,
             mac2,
             mac3,
+            mdio: Ast2600Mdio::new(config.mac_phy_addr),
             adc0: Adc::default(),
             adc1: Adc::default(),
             fans: FanController::new(clock),
@@ -455,6 +677,11 @@ impl Soc for Ast2600 {
                 &mut self.spi1_ctrl,
                 u64::from(addr - 0x1e63_0000),
                 "spi1",
+            )),
+            0x1e65_0000..=0x1e65_001f => Some(Hit::new(
+                &mut self.mdio,
+                u64::from(addr - 0x1e65_0000),
+                "mdio",
             )),
             0x1e66_0000..=0x1e66_0fff => Some(Hit::new(
                 &mut self.mac0,
@@ -644,6 +871,7 @@ impl Soc for Ast2600 {
         self.mac1.reset();
         self.mac2.reset();
         self.mac3.reset();
+        self.mdio.reset();
         self.adc0.reset();
         self.adc1.reset();
         self.fans.reset();
