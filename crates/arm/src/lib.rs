@@ -4,6 +4,7 @@
 
 mod arith;
 mod arm;
+pub mod cortex_m;
 pub mod cp15;
 pub mod cpu;
 mod decode;
@@ -18,6 +19,7 @@ pub mod vfp;
 use femu_bus::{Hit, Width};
 use femu_core::Audit;
 
+pub use cortex_m::CortexM;
 pub use cpu::{Cpu, Mode};
 pub use machine::{Machine, NANOSECONDS_PER_INSTRUCTION};
 

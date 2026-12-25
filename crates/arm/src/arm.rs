@@ -1303,8 +1303,7 @@ pub(crate) fn exec_coproc_or_svc(
     }
     if cp != 15 {
         // Non-CP15 coprocessors (e.g. VFP p10/p11) -> Undef exception (Linux probes/emulates cleanly).
-        cpu.take_exception(Exception::Undef);
-        return Ok(());
+        return Err(Stop::Undefined);
     }
 
     // MRRC / MCRR p15 (64-bit coprocessor transfer, ARMv7 Generic Timer):
@@ -1317,8 +1316,7 @@ pub(crate) fn exec_coproc_or_svc(
         let crm = (instr & 0xf) as u8;
         // User-mode read of CNTVCT (opc1=1, crm=14) allowed when enabled; kernel always allowed.
         if !cpu.privileged() && !(is_read && crm == 14 && (opc1 == 0 || opc1 == 1)) {
-            cpu.take_exception(Exception::Undef);
-            return Ok(());
+            return Err(Stop::Undefined);
         }
         if is_read {
             let val = cpu.cp15.read64(env, opc1, crm);
@@ -1347,8 +1345,7 @@ pub(crate) fn exec_coproc_or_svc(
             (_, 13, 0, 0, 2) | (true, 13, 0, 0, 3) | (false, 7, 0, 10, 4 | 5) | (false, 7, 0, 5, 4)
         );
         if !cpu.privileged() && !user_allowed {
-            cpu.take_exception(Exception::Undef);
-            return Ok(());
+            return Err(Stop::Undefined);
         }
 
         if is_read {

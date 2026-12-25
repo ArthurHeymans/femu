@@ -5,7 +5,7 @@ use femu_bus::Width;
 use crate::Env;
 use crate::arith::{add_with_carry, shift_imm, shift_reg};
 use crate::arm::{self, rev16, revsh};
-use crate::cpu::{CPSR_C, CPSR_MODE_MASK, CPSR_Q, Cpu, Exception, Stop};
+use crate::cpu::{CPSR_C, CPSR_MODE_MASK, CPSR_Q, Cpu, Stop};
 
 /// Expands a 12-bit Thumb-2 modified immediate (`i:imm3:imm8`) with carry out.
 fn thumb_expand_imm_c(imm12: u32, carry_in: bool) -> (u32, bool) {
@@ -1137,8 +1137,79 @@ fn exec_mul(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
             cpu.set_reg(rd, cpu.reg(ra).wrapping_sub(prod));
             Ok(())
         }
+        (7, 0) => {
+            // USAD8 (ra == 15) / USADA8
+            let (n, m) = (cpu.reg(rn).to_le_bytes(), cpu.reg(rm).to_le_bytes());
+            let sum: u32 = n
+                .iter()
+                .zip(m)
+                .map(|(&n, m)| u32::from(n.abs_diff(m)))
+                .sum();
+            let accumulator = if ra == 15 { 0 } else { cpu.reg(ra) };
+            cpu.set_reg(rd, sum.wrapping_add(accumulator));
+            Ok(())
+        }
+        (1..=6, _) => exec_signed_mul(cpu, op1, op2, rd, rn, rm, ra).ok_or(unimpl(hw1, hw2)),
         _ => Err(unimpl(hw1, hw2)),
     }
+}
+
+/// The upper or lower signed halfword.
+fn half(value: u32, upper: bool) -> i64 {
+    i64::from((value >> if upper { 16 } else { 0 }) as i16)
+}
+
+/// The signed multiplies of the DSP extension, with an accumulator unless
+/// `ra` is 15. `None` if the encoding is not assigned.
+fn exec_signed_mul(
+    cpu: &mut Cpu,
+    op1: u16,
+    op2: u16,
+    rd: usize,
+    rn: usize,
+    rm: usize,
+    ra: usize,
+) -> Option<()> {
+    let (n, m) = (cpu.reg(rn), cpu.reg(rm));
+    let accumulator = if ra == 15 {
+        0
+    } else {
+        i64::from(cpu.reg(ra) as i32)
+    };
+    let (first, second) = (op2 & 2 != 0, op2 & 1 != 0);
+    let word = |value: u32| i64::from(value as i32);
+    let sum = match op1 {
+        // SMULxy, SMLAxy
+        1 => half(n, first) * half(m, second) + accumulator,
+        // SMUAD, SMLAD and SMUSD, SMLSD. Bit 0 swaps the halves of `m`.
+        2 | 4 if !first => {
+            let low = half(n, false) * half(m, second);
+            let high = half(n, true) * half(m, !second);
+            low + if op1 == 2 { high } else { -high } + accumulator
+        }
+        // SMULWy, SMLAWy
+        3 if !first => ((word(n) * half(m, second)) >> 16) + accumulator,
+        // SMMUL, SMMLA, SMMLS. Bit 0 rounds.
+        5 | 6 if !first => {
+            let product = word(n) * word(m);
+            let total = if op1 == 5 {
+                (accumulator << 32).wrapping_add(product)
+            } else {
+                (accumulator << 32).wrapping_sub(product)
+            };
+            let rounding = if second { 1 << 31 } else { 0 };
+            cpu.set_reg(rd, (total.wrapping_add(rounding) >> 32) as u32);
+            return Some(());
+        }
+        _ => return None,
+    };
+    let result = sum as i32;
+    // The others wrap, but note an overflow in Q.
+    if i64::from(result) != sum {
+        cpu.cpsr |= CPSR_Q;
+    }
+    cpu.set_reg(rd, result as u32);
+    Some(())
 }
 
 fn exec_long_mul_div(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
@@ -1176,6 +1247,22 @@ fn exec_long_mul_div(cpu: &mut Cpu, hw1: u16, hw2: u16) -> Result<(), Stop> {
             let res = u64::from(cpu.reg(rn)) * u64::from(cpu.reg(rm));
             cpu.set_reg(rd_lo, res as u32);
             cpu.set_reg(rd_hi, (res >> 32) as u32);
+            Ok(())
+        }
+        (4 | 5, 0x8..=0xf) => {
+            // SMLALxy, SMLALD and SMLSLD
+            let (n, m) = (cpu.reg(rn), cpu.reg(rm));
+            let swap = op2 & 1 != 0;
+            let product = match (op1, op2) {
+                (4, 0x8..=0xb) => half(n, op2 & 2 != 0) * half(m, swap),
+                (4, 0xc | 0xd) => half(n, false) * half(m, swap) + half(n, true) * half(m, !swap),
+                (5, 0xc | 0xd) => half(n, false) * half(m, swap) - half(n, true) * half(m, !swap),
+                _ => return Err(unimpl(hw1, hw2)),
+            };
+            let old = u64::from(cpu.reg(rd_hi)) << 32 | u64::from(cpu.reg(rd_lo));
+            let sum = old.wrapping_add(product as u64);
+            cpu.set_reg(rd_lo, sum as u32);
+            cpu.set_reg(rd_hi, (sum >> 32) as u32);
             Ok(())
         }
         (3, 0xf) => {
@@ -1219,8 +1306,7 @@ fn exec_coproc(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<
     // Thumb Advanced SIMD / NEON encodings (`0xefxx` / `0xffxx`) are not supported; take Undef
     // instead of falling into ARM's `SVC` decode (`bits[27:24] == 0xf`).
     if (hw1 & 0x0f00) == 0x0f00 {
-        cpu.take_exception(Exception::Undef);
-        return Ok(());
+        return Err(Stop::Undefined);
     }
     // Thumb-2 MRC/MCR/MRRC/MCRR/VFP share the exact lower 28-bit encoding with ARM (cond = 0xe).
     let arm_word = 0xe000_0000 | (u32::from(hw1 & 0x0fff) << 16) | u32::from(hw2);
