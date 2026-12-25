@@ -65,6 +65,7 @@ pub fn amd_tpm(kind: TpmKind, clock: Clock) -> AmdTpm {
     match kind {
         TpmKind::Crb => AmdTpm::crb(clock),
         TpmKind::Tis => AmdTpm::tis(clock),
+        TpmKind::Ftpm => unreachable!("cli accepts it on AM4 only"),
     }
 }
 
