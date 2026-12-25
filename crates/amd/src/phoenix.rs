@@ -4159,25 +4159,22 @@ impl Chipset for Phoenix {
         let iommu = self.iommus.get(&0);
         let ram = &mut self.ram;
         self.ioapic.eoi_with(vector, |rte| {
-            iommu.map_or_else(
-                || Some((rte & 0xff) as u8),
-                |i| i.resolve_ioapic_vector(ram, 0x00a0, rte),
-            )
+            iommu.map_or(Some((rte & 0xff) as u8), |i| {
+                i.resolve_ioapic_vector(ram, 0x00a0, rte)
+            })
         });
         self.nbio_ioapic.eoi_with(vector, |rte| {
-            iommu.map_or_else(
-                || Some((rte & 0xff) as u8),
-                |i| i.resolve_ioapic_vector(ram, 0x0001, rte),
-            )
+            iommu.map_or(Some((rte & 0xff) as u8), |i| {
+                i.resolve_ioapic_vector(ram, 0x0001, rte)
+            })
         });
         for (&bus, apic) in &mut self.nbio_ioapics_extra {
             let dev_id = (u16::from(bus) << 8) | 0x0001;
             let rb_iommu = self.iommus.get(&bus);
             apic.eoi_with(vector, |rte| {
-                rb_iommu.map_or_else(
-                    || Some((rte & 0xff) as u8),
-                    |im| im.resolve_ioapic_vector(ram, dev_id, rte),
-                )
+                rb_iommu.map_or(Some((rte & 0xff) as u8), |im| {
+                    im.resolve_ioapic_vector(ram, dev_id, rte)
+                })
             });
         }
         self.peer_fabric.eoi(vector, &mut self.ram);
