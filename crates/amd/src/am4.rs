@@ -28,7 +28,7 @@ use femu_pci::{
     Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Identity, PciEndpoint,
     PcieFunction,
 };
-use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
+use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller, RomProtect};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
@@ -61,6 +61,9 @@ const MSR_MMIO_CONF_BASE: u32 = 0xc001_0058;
 
 /// PSP / MP0 C2P mailbox SMN addresses (and PSP BAR `+0x10570..78`).
 const MP0_FTPM_CMD: u32 = 0x0381_051c;
+/// The LPC bridge, and the ROM protect registers in its configuration space.
+const LPC: Bdf = Bdf::new(0, 0x14, 3);
+const ROM_PROTECT: std::ops::Range<u64> = 0x50..0x60;
 const MP0_C2P_CMD: u32 = 0x0381_0570;
 const MP0_C2P_BUF_LO: u32 = 0x0381_0574;
 const MP0_C2P_BUF_HI: u32 = 0x0381_0578;
@@ -1227,6 +1230,7 @@ pub struct Am4 {
     pub flash: NorFlash,
     flash_mmap: FlashMmapView,
     pub spi: AmdSpi100Controller,
+    rom_protect: RomProtect,
     pub boot: PspBootImage,
     smn: SmnCell,
     pub host_bridge: HostBridge<Am4Smn>,
@@ -1509,6 +1513,7 @@ impl Am4 {
             ram,
             flash,
             flash_mmap,
+            rom_protect: spi.rom_protect(),
             spi,
             boot,
             smn: SmnCell(smn),
@@ -1813,14 +1818,19 @@ impl Chipset for Am4 {
         matches!(self.decode_ecam(addr), Some((_, 0)))
     }
 
-    fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
+    fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
         // 1. Low RAM (below DEFAULT_TOM = 2 GiB)
         if addr < self.ram.len() as u64 {
             return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
 
         // 2. ECAM (MMCONF)
+        self.spi.set_smm(access.smm);
         if let Some((bdf, reg)) = self.decode_ecam(addr) {
+            if bdf == LPC && ROM_PROTECT.contains(&reg) {
+                let offset = reg - ROM_PROTECT.start;
+                return Some(Hit::new(&mut self.rom_protect, offset, "fch_lpc"));
+            }
             return self.pci_device(bdf, reg);
         }
 
@@ -2042,6 +2052,12 @@ impl Chipset for Am4 {
             )),
             0x0cfc..=0x0cff => {
                 let (bdf, reg) = self.pci_address.target(port)?;
+                if bdf == LPC && ROM_PROTECT.contains(&reg) {
+                    // A port access doesn't say whether it comes from SMM.
+                    self.spi.set_smm(false);
+                    let offset = reg - ROM_PROTECT.start;
+                    return Some(Hit::new(&mut self.rom_protect, offset, "fch_lpc"));
+                }
                 self.pci_device(bdf, reg)
             }
             _ => {
