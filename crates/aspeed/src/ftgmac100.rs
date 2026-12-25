@@ -41,6 +41,13 @@ const NPTXPD: usize = 0x18;
 const RXPD: usize = 0x1c;
 const NPTXR_BADR: usize = 0x20;
 const RXR_BADR: usize = 0x24;
+/// AST2700: the ring bases with 64 bits, low word first.
+const TXR_BADR_WIDE: usize = 0x178;
+const HPTXR_BADR_WIDE: usize = 0x180;
+const RXR_BADR_WIDE: usize = 0x188;
+const WIDE_BASES: [usize; 3] = [TXR_BADR_WIDE, HPTXR_BADR_WIDE, RXR_BADR_WIDE];
+/// AST2700: bits 34:32 of the buffer address, in the third descriptor word.
+const DES2_BUFFER_HIGH: u32 = 0b111 << 16;
 const HPTXPD: usize = 0x28;
 const HPTXR_BADR: usize = 0x2c;
 const ITC: usize = 0x30;
@@ -365,6 +372,12 @@ pub type SharedPhy = Rc<RefCell<Rtl8211e>>;
 
 pub struct Ftgmac100 {
     regs: [u32; REG_WORDS],
+    /// AST2700: DMA addresses have more than 32 bits. This is the upper word
+    /// of those that lead to the DRAM.
+    wide_dma: Option<u32>,
+    /// The upper words of the ring bases, in the order of [`WIDE_BASES`]. No
+    /// snapshot has them, as the AST2700 has no snapshots.
+    high_bases: [u32; WIDE_BASES.len()],
     irq: Line,
     clock: Clock,
     wire: Option<Box<dyn WireBackend>>,
@@ -400,6 +413,8 @@ impl Ftgmac100 {
     pub fn new(clock: Clock, irq: Line) -> Self {
         let mut mac = Self {
             regs: [0; REG_WORDS],
+            wide_dma: None,
+            high_bases: [0; WIDE_BASES.len()],
             irq,
             clock,
             wire: None,
@@ -440,6 +455,43 @@ impl Ftgmac100 {
         self.phy = Some(phy);
         self.sync_phy_link();
         self
+    }
+
+    /// Gives the MAC 64-bit DMA addresses, with the DRAM at those whose upper
+    /// word is `high`.
+    pub fn with_wide_dma(mut self, high: u32) -> Self {
+        self.wide_dma = Some(high);
+        self
+    }
+
+    /// Whether the upper word of the ring base in `register` leads to memory.
+    fn ring_reachable(&self, register: usize) -> bool {
+        self.wide_dma
+            .is_none_or(|high| self.high_base(register + 4) == Some(&high))
+    }
+
+    /// The register at `offset`, if it is the upper word of a ring base.
+    fn high_base(&self, offset: usize) -> Option<&u32> {
+        self.wide_dma?;
+        let ring = WIDE_BASES.iter().position(|base| base + 4 == offset)?;
+        self.high_bases.get(ring)
+    }
+
+    /// The same for a buffer, from the third word of its descriptor.
+    fn buffer_reachable(&self, des2: u32) -> bool {
+        self.wide_dma
+            .is_none_or(|high| (des2 & DES2_BUFFER_HIGH) >> 16 == high)
+    }
+
+    /// The 32-bit register behind the low word of a 64-bit ring base.
+    fn narrow_base(&self, offset: usize) -> usize {
+        match offset {
+            _ if self.wide_dma.is_none() => offset,
+            TXR_BADR_WIDE => NPTXR_BADR,
+            HPTXR_BADR_WIDE => HPTXR_BADR,
+            RXR_BADR_WIDE => RXR_BADR,
+            offset => offset,
+        }
     }
 
     /// Cables the MAC to `wire`.
@@ -489,6 +541,7 @@ impl Ftgmac100 {
 
     fn reset_regs(&mut self) {
         self.regs = [0; REG_WORDS];
+        self.high_bases = [0; WIDE_BASES.len()];
         self.regs[DBLAC / 4] = 0x0002_2500;
         self.regs[FEAR / 4] = 0x0000_0100;
         self.regs[TPAFCR / 4] = 0x0000_00f1;
@@ -790,6 +843,11 @@ impl Ftgmac100 {
             self.rx_try = false;
             return;
         }
+        if !self.fifo.is_empty() && !self.ring_reachable(RXR_BADR_WIDE) {
+            self.raise(Interrupt::AHB_ERR::SET);
+            self.rx_try = false;
+            return;
+        }
         let rbsr = ((self.regs[RBSR / 4] & 0x3fff) as usize).max(1);
         while !self.fifo.is_empty() {
             // Compute the on-ring frame size (accounting for optional VLAN strip + FCS)
@@ -837,10 +895,11 @@ impl Ftgmac100 {
             let total = built.data.len();
             for (i, chunk) in built.data.chunks(rbsr).enumerate() {
                 let ptr = self.rx_ptr;
-                let (d0, buf) = mem
-                    .read_desc(ptr)
-                    .map_or((0, 0), |d| (d.d0.get(), d.d3.get()));
-                match mem.region(buf, chunk.len()) {
+                let (d0, high, buf) = mem.read_desc(ptr).map_or((0, 0, 0), |d| {
+                    (d.d0.get(), d.d2.get() & DES2_BUFFER_HIGH, d.d3.get())
+                });
+                let reachable = self.buffer_reachable(high);
+                match mem.region(buf, chunk.len()).filter(|_| reachable) {
                     Some(dst) => dst.copy_from_slice(chunk),
                     None => {
                         self.raise(Interrupt::AHB_ERR::SET);
@@ -861,7 +920,7 @@ impl Ftgmac100 {
                 );
                 if first
                     && (!mem.write_u32(ptr.wrapping_add(4), built.desc1.get())
-                        || !mem.write_u32(ptr.wrapping_add(8), built.desc2))
+                        || !mem.write_u32(ptr.wrapping_add(8), built.desc2 | high))
                 {
                     self.raise(Interrupt::AHB_ERR::SET);
                     self.rx_try = false;
@@ -948,6 +1007,12 @@ impl Ftgmac100 {
                 self.set_tx_demand(ring, false);
                 continue;
             }
+            let wide = if hp { HPTXR_BADR_WIDE } else { TXR_BADR_WIDE };
+            if !self.ring_reachable(wide) {
+                self.raise(Interrupt::AHB_ERR::SET);
+                self.set_tx_demand(ring, false);
+                continue;
+            }
             let base = self.regs[if hp { HPTXR_BADR } else { NPTXR_BADR } / 4];
             let stride = self.tx_stride();
             loop {
@@ -975,6 +1040,7 @@ impl Ftgmac100 {
                 }
                 let d1 = Reg::new(desc.d1.get());
                 let buf = desc.d3.get();
+                let reachable = self.buffer_reachable(desc.d2.get());
                 let (frame_buf, first_desc) = match ring {
                     TxRing::High => (&mut self.htx_frame, &mut self.htx_first),
                     TxRing::Normal => (&mut self.tx_frame, &mut self.tx_first),
@@ -984,7 +1050,7 @@ impl Ftgmac100 {
                     *first_desc = TxFirst { d0, d1 };
                 }
                 let len = d0.read(TxDes0::SIZE) as usize;
-                match mem.region(buf, len) {
+                match mem.region(buf, len).filter(|_| reachable) {
                     Some(src) => frame_buf.extend_from_slice(src),
                     None => {
                         self.raise(Interrupt::AHB_ERR::SET);
@@ -1146,6 +1212,7 @@ impl Ftgmac100 {
             RXR_PTR => self.rx_ptr,
             HPTXR_PTR => self.htx_ptr,
             NPTXPD | RXPD | HPTXPD | DMAFIFOS => 0,
+            _ if let Some(high) = self.high_base(off) => *high,
             _ => self.regs.get(off / 4).copied().unwrap_or(0),
         }
     }
@@ -1154,6 +1221,9 @@ impl Ftgmac100 {
         let now = self.clock.now();
         match off {
             ISR => self.regs[ISR / 4] &= !(v & INT_MASK),
+            _ if self.high_base(off).is_some() => {
+                self.high_bases[(off - TXR_BADR_WIDE) / 8] = v;
+            }
             IER => self.regs[IER / 4] = v & INT_MASK,
             MADR0 => self.regs[MADR0 / 4] = v & 0x8000_ffff,
             _ if EXTRA_ADDRS.iter().any(|&(m, _)| m == off) => {
@@ -1374,7 +1444,7 @@ impl Ftgmac100 {
 
 impl Device for Ftgmac100 {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let off = (offset & !3) as usize;
+        let off = self.narrow_base((offset & !3) as usize);
         let shift = (offset & 3) * 8;
         u64::from(self.read_reg(off)) >> shift & width.mask()
     }
@@ -1383,7 +1453,7 @@ impl Device for Ftgmac100 {
         if self.held {
             return;
         }
-        let off = (offset & !3) as usize;
+        let off = self.narrow_base((offset & !3) as usize);
         let shift = (offset & 3) * 8;
         let mut v = ((value & width.mask()) << shift) as u32;
         if width != Width::B4 {

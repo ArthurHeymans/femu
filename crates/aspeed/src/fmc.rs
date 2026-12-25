@@ -18,6 +18,8 @@ const PAGE_PROGRAM_NS: u64 = 120_000;
 const ERASE_4K_NS: u64 = 50_000_000;
 const ERASE_32K_NS: u64 = 100_000_000;
 const ERASE_64K_NS: u64 = 150_000_000;
+/// From the W25Q01JV datasheet.
+const WRITE_STATUS_NS: u64 = 10_000_000;
 const CHIP_ERASE_NS: u64 = 153_000_000_000;
 /// Software that found the chip busy this often in a row waits for it. Fewer
 /// may only be a look at what the chip does.
@@ -120,6 +122,12 @@ enum SpiPhase {
     ReadStatus {
         opcode: u8,
     },
+    /// Collecting values for the status registers of a Winbond chip, from
+    /// `register` to `last`. The protection bits of the first have no effect.
+    WriteStatus {
+        register: usize,
+        last: usize,
+    },
     /// Streaming SFDP bytes after the address and a dummy byte.
     ReadSfdp {
         addr: usize,
@@ -189,6 +197,9 @@ struct FmcInner {
     addr_filter: u32,
     /// `0xa8`: register lock, write 1 only.
     locks: u32,
+    /// Status registers 2 and 3 of a Winbond chip. The protection bits of the
+    /// first are not modelled and stay clear, which software reads back.
+    status: [u8; 2],
     /// AST2700 registers without a field of their own, by word.
     extra: [u32; 0x80],
     irq: Line,
@@ -197,6 +208,10 @@ struct FmcInner {
 impl FmcInner {
     fn user_mode(&self) -> bool {
         (self.ce0_ctrl & 0x3) == 0x3
+    }
+
+    fn is_winbond(&self) -> bool {
+        self.jedec_id[0] == 0xef
     }
 
     fn cs_inactive(&self) -> bool {
@@ -224,6 +239,12 @@ impl FmcInner {
         if let SpiPhase::Program { addr } = self.phase {
             let data = std::mem::take(&mut self.program);
             self.start_program(addr, &data);
+        }
+        if let SpiPhase::WriteStatus { .. } = self.phase {
+            self.wel = false;
+            if self.clock.is_some() {
+                self.busy_until = self.now() + WRITE_STATUS_NS;
+            }
         }
         self.program.clear();
         self.phase = SpiPhase::Idle;
@@ -430,6 +451,20 @@ impl FmcInner {
                         }
                         SpiPhase::Done
                     }
+                    0x01 | 0x31 | 0x11 if self.is_winbond() => {
+                        if self.wel && !self.busy() {
+                            // `0x01` may go on into the second register. The
+                            // others write only their own.
+                            let (register, last) = match byte {
+                                0x01 => (0, 1),
+                                0x31 => (1, 1),
+                                _ => (2, 2),
+                            };
+                            SpiPhase::WriteStatus { register, last }
+                        } else {
+                            SpiPhase::Done
+                        }
+                    }
                     0x9f => SpiPhase::ReadId { pos: 0 },
                     0x05 | 0x15 | 0x35 => SpiPhase::ReadStatus { opcode: byte },
                     0x70 => SpiPhase::ReadFlag,
@@ -506,6 +541,16 @@ impl FmcInner {
                 }
             }
             SpiPhase::Program { .. } => self.program.push(byte),
+            SpiPhase::WriteStatus { register, last } => {
+                let status = register.checked_sub(1).filter(|_| register <= last);
+                if let Some(status) = status.and_then(|n| self.status.get_mut(n)) {
+                    *status = byte;
+                }
+                self.phase = SpiPhase::WriteStatus {
+                    register: register + 1,
+                    last,
+                };
+            }
             SpiPhase::ReadId { .. }
             | SpiPhase::ReadStatus { .. }
             | SpiPhase::ReadFlag
@@ -539,6 +584,8 @@ impl FmcInner {
             }
             SpiPhase::ReadStatus { opcode } => match opcode {
                 0x05 => u8::from(busy) | u8::from(self.wel) << 1,
+                0x35 => self.status[0],
+                0x15 => self.status[1],
                 _ => 0x00,
             },
             SpiPhase::ReadFlag => self.flag | if busy { 0 } else { FLAG_READY },
@@ -625,6 +672,7 @@ impl Fmc {
                 cmd_filter: 0,
                 addr_filter: 0,
                 locks: 0,
+                status: [0; 2],
                 extra: [0; 0x80],
                 irq: Line::new(),
             })),
@@ -1072,11 +1120,18 @@ impl Device for FmcCtrl {
             }
             FmcKind::Ast2700 => {
                 s.ce_type = 0x0000_0002;
-                // 64 MiB for each of the first two, in 64 KiB units.
+                // 128 MiB for the first chip select, in 64 KiB units.
                 s.ce0_seg = 0x0800_0000;
                 s.seg12 = [0; 2];
                 s.extra = [0; 0x80];
                 s.irq.set(false);
+                s.intr_status = 0;
+                s.dma_ctrl = 0;
+                s.dma_flash_addr = 0;
+                s.dma_dram_addr = 0;
+                s.dma_len = 0;
+                s.dma_checksum = 0;
+                s.pending_dma = None;
             }
             FmcKind::Generic => {
                 s.ce_type = 0x0000_0002;

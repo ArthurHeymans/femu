@@ -299,7 +299,7 @@ pub struct Ast2600Mdio {
 }
 
 impl Ast2600Mdio {
-    fn new(bus: usize, phy: SharedPhy) -> Self {
+    pub(crate) fn new(bus: usize, phy: SharedPhy) -> Self {
         let mut phys = [const { None }; 4];
         phys[bus] = Some(phy);
         Self {

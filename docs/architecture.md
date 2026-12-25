@@ -66,9 +66,15 @@ the DIMMs' SPD images.
 - `crates/mec1653`: the T480 EC machine, peripherals and board signals.
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait.
-- `crates/arm`: ARMv6 (`ARM1176JZF-S`) instruction interpreter, CP15, v6 MMU,
-  and SoC machine loop.
-- `crates/aspeed`: ASPEED AST2500 BMC SoC model implementing `femu_arm::Soc`.
+- `crates/arm`: ARMv6 (`ARM1176JZF-S`) and ARMv7-A (Cortex-A7) instruction
+  interpreter, CP15, MMU, and SoC machine loop. `CortexM` runs the same Thumb-2
+  instructions as a Cortex-M4F.
+- `crates/aarch64`: the Cortex-A35 at EL0 to EL3 with its MMU, timers, SIMD
+  and cryptographic instructions. AArch32 state and stage 2 translation stop
+  the run.
+- `crates/riscv`: RV32IMC with the machine mode of the lowRISC Ibex.
+- `crates/aspeed`: the ASPEED BMC SoCs. The AST2500 and AST2600 implement
+  `femu_arm::Soc`. The [AST2700](#the-ast2700) has a machine loop of its own.
 - `crates/web`: the MJ11 as a WebAssembly module, its host alone or with its
   BMC. The page calls `run` from a worker and moves consoles, pixels, keys and
   TCP bytes. CI builds it for `wasm32-unknown-unknown`.
@@ -91,6 +97,56 @@ the DIMMs' SPD images.
 - `crates/i40e`: polled Intel 700-series PF model for firmware boot.
 - `crates/nvme`, `ahci`, `sdhci`, `net`, `spi`, `usb`: peripheral models.
 - `crates/femu`: board wiring, CLI, execution policy in `runner.rs` and comparison in `report.rs`.
+
+## The AST2700
+
+The chip has seven processors of three instruction sets, all in
+`crates/aspeed/src/ast2700`:
+
+| Processor | Interpreter | Runs |
+|---|---|---|
+| BootMCU (Ibex, RV32IMC) | `femu-riscv` | Zephyr boot firmware |
+| SSP and TSP (Cortex-M4F) | `femu_arm::CortexM` | Zephyr |
+| Four Cortex-A35 | `femu-aarch64` | TF-A, OP-TEE, U-Boot, Linux |
+
+`rom.rs` stands in for the mask ROMs: it checks the BootMCU firmware against
+its signed digest and copies it to SRAM. From there on the firmware does the
+work. It calibrates the link between the dies, starts the DRAM, loads the
+other images and releases their processors through SCU0.
+
+`Machine` gives each processor a turn of 2 microseconds and then moves the
+clock. A processor that only waits ends its turn early. If all of them wait,
+the clock goes straight to the next event.
+
+Each processor sees the devices through its own address map (`Ast2700::map`)
+and its own bank of the interrupt controllers (`intc.rs`).
+
+Stand-ins, which prove nothing about the hardware:
+
+- The DDR PHY reports success without running its training firmware, and the
+  DRAM controller finishes every command and self test at once.
+- The mask ROMs check digests but neither signatures nor the checksums of the
+  flash container.
+- Caliptra compares image digests with the manifest. It does not check the
+  signatures of the manifest, also not of one that the firmware brings, and it
+  fails the commands that it does not model. Its self tests always hold.
+- The link between the dies works inside a fixed window of pad delays. PLLs lock
+  at once.
+- The random number generators repeat the same numbers in every run.
+- The software reset of a watchdog has no effect, and every watchdog reset is at
+  least one of the SoC.
+- The blocks in `PASSIVE` only store what is written. The log marks them
+  `(storage)`.
+
+`--coverage` counts what the DDR PHY, the DRAM controller and unchecked signatures
+let pass as `AssumedSuccess`, and stored registers as `StorageOnly`. The other
+stand-ins do not show up there.
+
+The A35 cores keep to the architecture where software can go wrong, with these
+exceptions: `IC` drops whole pages for all cores, so it hides a missing
+invalidation of a neighbouring line, and `FPSR` only collects saturation. A
+fault on a Cortex-M4 goes to its fault handler. A second one locks that core up,
+which the event log shows, and the others run on.
 
 ## The x86 interpreter
 

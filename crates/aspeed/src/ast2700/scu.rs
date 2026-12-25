@@ -7,6 +7,8 @@
 
 use femu_bus::{Device, Width};
 
+use super::timer::WatchdogReset;
+
 /// Silicon revisions with images for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Revision {
@@ -54,6 +56,12 @@ impl Registers {
         let shift = 8 * (offset & 3);
         let mask = (width.mask() << shift) as u32;
         self.get(offset) & !mask | (value << shift) as u32 & mask
+    }
+
+    /// Acts on a write of any width.
+    fn act_on_part(&mut self, action: Action, offset: u64, width: Width, value: u64) {
+        let shift = 8 * (offset & 3);
+        self.act(action, ((value & width.mask()) << shift) as u32);
     }
 
     fn act(&mut self, action: Action, value: u32) {
@@ -118,6 +126,15 @@ impl Scu0 {
         };
         scu.reset();
         scu
+    }
+
+    /// Resets the unit and logs the watchdog that did it.
+    pub fn watchdog_reset(&mut self, cause: WatchdogReset) {
+        const WATCHDOG_LOG: u64 = 0x070;
+        let log = self.regs.get(WATCHDOG_LOG) | cause.log_bit();
+        self.reset();
+        self.regs.set(0x050, 0);
+        self.regs.set(WATCHDOG_LOG, log);
     }
 
     /// Whether firmware let the Cortex-A35 cluster run.
@@ -214,8 +231,8 @@ impl Device for Scu0 {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if let Some(action) = common_action(offset) {
-            return self.regs.act(action, value as u32);
+        if let Some(action) = common_action(offset & !3) {
+            return self.regs.act_on_part(action, offset, width, value);
         }
         let word = self.regs.merge(offset, width, value);
         match offset & !3 {
@@ -300,6 +317,15 @@ impl Scu1 {
         scu
     }
 
+    /// Resets the unit and logs the watchdog that did it.
+    pub fn watchdog_reset(&mut self, cause: WatchdogReset) {
+        const WATCHDOG_LOG: u64 = 0x080;
+        let log = self.regs.get(WATCHDOG_LOG) | cause.log_bit();
+        self.reset();
+        self.regs.set(0x050, 0);
+        self.regs.set(WATCHDOG_LOG, log);
+    }
+
     /// Where the BootMCU sees the memory bus: one window at `0x8000_0000` and
     /// one at `0xc000_0000`, each 1 GiB.
     pub fn bootmcu_window(&self, upper: bool) -> u64 {
@@ -341,8 +367,8 @@ impl Device for Scu1 {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if let Some(action) = scu1_action(offset) {
-            return self.regs.act(action, value as u32);
+        if let Some(action) = scu1_action(offset & !3) {
+            return self.regs.act_on_part(action, offset, width, value);
         }
         let word = self.regs.merge(offset, width, value);
         if offset & !3 != 0 {
@@ -369,6 +395,18 @@ impl Device for Scu1 {
             (0x010, self.straps.strap1),
             (0x030, self.straps.strap2),
             (0x050, 1),
+            // Clocks that software has to start, and the clock dividers.
+            (0x240, 0xffff_8400),
+            (0x260, 0x0000_5f30),
+            (0x280, 0x8690_0000),
+            (0x284, 0x0040_0000),
+            // The 1 GHz HPLL, the 800 MHz APLL and the DPLL
+            (0x300, 0x1000_0027),
+            (0x310, 0x1000_001f),
+            (0x320, 0x106e_42ce),
+            // The UART clocks of 24 MHz and 192 MHz, divided from these
+            (0x330, 0x0001_4506),
+            (0x334, 0x0001_45c0),
             // Both windows start at the DRAM.
             (Self::MCU_REMAP, 0x0040_4000),
         ] {

@@ -6,6 +6,8 @@
 //! are answered from what the SoC gave it: an image is authorized if its
 //! digest is the one in the manifest that the boot ROM handed over.
 
+use std::collections::BTreeMap;
+
 use femu_bus::{Device, Width};
 use sha2::{Digest, Sha384, Sha512};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, little_endian::U32};
@@ -37,10 +39,16 @@ mod command {
     pub const SET_AUTH_MANIFEST: u32 = u32::from_be_bytes(*b"ATMN");
 }
 
+/// `AUTHORIZE_AND_STASH`: the measurement is in the request.
+const MEASUREMENT_IN_REQUEST: u32 = 1;
+
 /// Results of `AUTHORIZE_AND_STASH`.
 const AUTHORIZED: u32 = 0xdead_c0de;
 const NOT_AUTHORIZED: u32 = 0x2152_3f21;
 const HASH_MISMATCH: u32 = 0x8bfb_95cb;
+
+/// The mailbox memory.
+const MAILBOX_SIZE: usize = 0x4_0000;
 
 /// The low bits of the mailbox status.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -63,23 +71,53 @@ struct Mailbox {
     status: Status,
 }
 
+enum Hash {
+    Sha384(Sha384),
+    Sha512(Sha512),
+}
+
 #[derive(Default)]
 struct ShaAccelerator {
     locked: bool,
     mode: u32,
     length: u32,
-    data: Vec<u8>,
+    /// The message so far and how long that is.
+    hash: Option<Hash>,
+    taken: u32,
     digest: [u32; 16],
     valid: bool,
 }
 
 impl ShaAccelerator {
-    fn execute(&mut self) {
-        self.data.truncate(self.length as usize);
-        let digest = if self.mode & 1 == 0 {
-            Sha384::digest(&self.data).to_vec()
+    fn hash(mode: u32) -> Hash {
+        if mode & 1 == 0 {
+            Hash::Sha384(Sha384::new())
         } else {
-            Sha512::digest(&self.data).to_vec()
+            Hash::Sha512(Sha512::new())
+        }
+    }
+
+    /// Takes the next word of the message, up to its length.
+    fn take(&mut self, word: u32) {
+        let count = (self.length - self.taken).min(4);
+        let bytes = word.to_be_bytes();
+        let bytes = &bytes[..count as usize];
+        let mode = self.mode;
+        match self.hash.get_or_insert_with(|| Self::hash(mode)) {
+            Hash::Sha384(hash) => hash.update(bytes),
+            Hash::Sha512(hash) => hash.update(bytes),
+        }
+        self.taken += count;
+    }
+
+    /// Finishes the digest, if all of the message is here.
+    fn execute(&mut self) {
+        if self.taken != self.length {
+            return;
+        }
+        let digest = match self.hash.take().unwrap_or_else(|| Self::hash(self.mode)) {
+            Hash::Sha384(hash) => hash.finalize().to_vec(),
+            Hash::Sha512(hash) => hash.finalize().to_vec(),
         };
         self.digest = [0; 16];
         for (word, bytes) in self.digest.iter_mut().zip(digest.as_chunks().0) {
@@ -96,6 +134,10 @@ pub struct Caliptra {
     sha: ShaAccelerator,
     /// What the model did that firmware cannot see.
     events: Vec<String>,
+    /// How often each command failed because this model lacks it.
+    pub(super) unmodelled: BTreeMap<String, u64>,
+    /// Manifests that were taken without a look at their signatures.
+    pub(super) assumed_signatures: u64,
 }
 
 impl Caliptra {
@@ -123,13 +165,16 @@ impl Caliptra {
         self.mailbox.data.truncate(self.mailbox.length as usize);
         let input = std::mem::take(&mut self.mailbox.data);
         let output = match self.mailbox.command {
+            command if !checksum_holds(command, &input) => None,
             command::AUTHORIZE_AND_STASH => AuthorizeAndStash::read_from_bytes(&input)
                 .ok()
+                .filter(|request| request.source == MEASUREMENT_IN_REQUEST)
                 .map(|request| self.authorize(&request).to_le_bytes().to_vec()),
             command::SET_AUTH_MANIFEST => {
                 // Checksum and length come first.
                 let manifest = input.get(8..).and_then(parse_manifest);
                 manifest.map(|images| {
+                    self.assumed_signatures += 1;
                     self.images = images;
                     Vec::new()
                 })
@@ -145,8 +190,15 @@ impl Caliptra {
                 self.mailbox.status = Status::DataReady;
             }
             None => {
+                let modelled = [command::AUTHORIZE_AND_STASH, command::SET_AUTH_MANIFEST];
+                let why = if modelled.contains(&self.mailbox.command) {
+                    "malformed"
+                } else {
+                    *self.unmodelled.entry(code.clone()).or_default() += 1;
+                    "not modelled"
+                };
                 self.events
-                    .push(format!("CALIPTRA command {code:?} is not modelled: failed"));
+                    .push(format!("CALIPTRA command {code:?} is {why}: failed"));
                 self.mailbox.status = Status::Failure;
             }
         }
@@ -179,7 +231,9 @@ impl Caliptra {
                 self.mailbox.data.clear();
             }
             0x0c => self.mailbox.length = value,
-            0x10 => self.mailbox.data.extend(value.to_le_bytes()),
+            0x10 if self.mailbox.data.len() < MAILBOX_SIZE => {
+                self.mailbox.data.extend(value.to_le_bytes());
+            }
             0x18 if value & 1 != 0 => {
                 self.mailbox.executing = true;
                 self.execute();
@@ -206,8 +260,12 @@ impl Caliptra {
             // Writing one releases the lock.
             0x00 if value & 1 != 0 => self.sha.locked = false,
             0x08 => self.sha.mode = value,
-            0x10 => self.sha.length = value,
-            0x14 => self.sha.data.extend(value.to_be_bytes()),
+            0x10 => {
+                self.sha.length = value;
+                self.sha.taken = 0;
+                self.sha.hash = None;
+            }
+            0x14 => self.sha.take(value),
             0x18 if value & 1 != 0 => self.sha.execute(),
             0x60 if value & 1 != 0 => {
                 self.sha = ShaAccelerator {
@@ -219,6 +277,20 @@ impl Caliptra {
             _ => {}
         }
     }
+}
+
+/// Whether the first word of a request is minus the sum of all other bytes and
+/// the bytes of the command.
+fn checksum_holds(command: u32, request: &[u8]) -> bool {
+    let Some((checksum, rest)) = request.split_first_chunk() else {
+        return false;
+    };
+    let bytes = command
+        .to_le_bytes()
+        .into_iter()
+        .chain(rest.iter().copied());
+    let sum = bytes.fold(0u32, |sum, byte| sum.wrapping_add(byte.into()));
+    sum.wrapping_add(u32::from_le_bytes(*checksum)) == 0
 }
 
 /// Adds the header of a response: the checksum and the FIPS status, which is
@@ -272,11 +344,17 @@ impl Device for Caliptra {
         Some(match offset {
             0x0000..0x1000 => format!("mbox+{offset:#04x}"),
             0x1000..0x2000 => format!("sha+{:#04x}", offset - 0x1000),
+            0x2000..0x1_0000 => format!("caliptra+{offset:#06x}"),
             _ => format!("ifc+{:#05x}", offset - 0x1_0000),
         })
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        // The report is about the whole run.
+        *self = Self {
+            unmodelled: std::mem::take(&mut self.unmodelled),
+            assumed_signatures: self.assumed_signatures,
+            ..Self::default()
+        };
     }
 }
