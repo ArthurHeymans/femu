@@ -435,13 +435,8 @@ mod kbc {
         pub(super) fn pltrst(&self) -> Self {
             Self {
                 bar: self.bar,
-                ec_to_host: OutputBuffer::Empty,
-                host_to_ec: None,
-                last_write_kind: HostWriteKind::Data,
-                sw_status: 0,
-                last_output_source: OutputSource::Keyboard,
-                pcobf_fw: false,
                 ctrl: self.ctrl,
+                ..Self::default()
             }
         }
 
