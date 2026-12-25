@@ -238,4 +238,48 @@ mod tests {
         spi.write(0x02, Width::B1, 0x80);
         assert_eq!(spi.read(0x02, Width::B1) & 0x80, 0);
     }
+
+    /// The order of MSI's AmdSpiRomProtectDxe, and FlashDriverSmm opening it.
+    #[test]
+    fn only_smm_writes_a_flash_with_locked_protection() {
+        let flash = NorFlash::new_erased(16 << 20, NorFlashConfig::w25q128jv());
+        let mut spi = AmdSpi100Controller::new(AmdSpi100Config::zeppelin(), flash, Clock::new());
+        let mut lpc = spi.rom_protect();
+        spi.write(0x1d, Width::B1, 0x08);
+        spi.write(0x1d, Width::B1, 0x28);
+        lpc.write(0, Width::B4, 0xff00_05ff);
+        let mut erase = |smm: bool, open: bool| {
+            spi.set_smm(smm);
+            if open {
+                lpc.write(0, Width::B4, 0);
+                spi.write(0x1d, Width::B1, 0x08);
+                spi.write(0x1d, Width::B1, 0x00);
+            }
+            let erases = spi.stats().erases_4k;
+            for (opcode, tx) in [(0x06, 0), (0x20, 3)] {
+                spi.write(0x45, Width::B1, opcode);
+                spi.write(0x48, Width::B1, tx);
+                spi.write(0x4b, Width::B1, 0);
+                spi.write(0x47, Width::B1, 0x80);
+            }
+            spi.stats().erases_4k - erases
+        };
+        assert_eq!(erase(false, false), 0);
+        assert_eq!(erase(false, true), 0, "the lock holds outside SMM");
+        assert_eq!(erase(true, false), 0, "SMM has to open it");
+        assert_eq!(erase(true, true), 1);
+
+        // Without ROM access the host can't lift the opcode's restriction.
+        spi.set_smm(false);
+        spi.write(0x09, Width::B1, 0x06);
+        spi.write(0x02, Width::B1, 0x00);
+        spi.write(0x09, Width::B1, 0x00);
+        spi.write(0x02, Width::B1, 0xc0);
+        assert_eq!(spi.read(0x09, Width::B1), 0x06);
+        assert_eq!(spi.read(0x02, Width::B1) & 0xc0, 0);
+        spi.set_smm(true);
+        spi.write(0x02, Width::B1, 0xc0);
+        spi.write(0x09, Width::B1, 0x00);
+        assert_eq!(spi.read(0x09, Width::B1), 0);
+    }
 }

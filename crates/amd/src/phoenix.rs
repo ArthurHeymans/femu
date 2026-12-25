@@ -4967,7 +4967,7 @@ mod tests {
         assert_eq!(read_byte(0x1000), 0xff);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
         // W1C clears ILLEGAL_ACCESS.
-        spi.write(0x02, Width::B1, 1 << 5);
+        spi.write(0x02, Width::B1, 0x80 | 1 << 5);
         assert_eq!(spi.read(0x02, Width::B1) & (1 << 5), 0);
 
         // 2. Writing inside protected active_slot_A fails even with WREN.
@@ -4983,7 +4983,7 @@ mod tests {
         spi.write(0x47, Width::B1, 0x80);
         assert_eq!(read_byte(0x10_0000), 0xff);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
-        spi.write(0x02, Width::B1, 1 << 5);
+        spi.write(0x02, Width::B1, 0x80 | 1 << 5);
 
         // 3. Writing to inactive slot B (0x30_0000) succeeds with WREN.
         spi.write(0x45, Width::B1, 0x06);
@@ -5011,7 +5011,7 @@ mod tests {
         spi.write(0x47, Width::B1, 0x80);
         assert_eq!(read_byte(0x30_0000), 0x55);
         assert_ne!(spi.read(0x02, Width::B1) & (1 << 5), 0);
-        spi.write(0x02, Width::B1, 1 << 5);
+        spi.write(0x02, Width::B1, 0x80 | 1 << 5);
 
         // 5. ROM Armor lockdown blocks all direct MMIO writes even outside protected ranges.
         spi.enable_rom_armor("test");

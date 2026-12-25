@@ -94,6 +94,9 @@ const REG_SPI_CNTRL0_BYTE2: usize = 0x02;
 const REG_SPI_CNTRL0_BYTE3: usize = 0x03;
 const SPI_CNTRL0_ILLEGAL_ACCESS: u8 = 0x20;
 const SPI_CNTRL0_BUSY: u8 = 0x80;
+const ALT_SPI_CS: usize = 0x1d;
+const ALT_SPI_CS_PROTECT_EN0: u8 = 1 << 3;
+const ALT_SPI_CS_PROTECT_LOCK: u8 = 1 << 5;
 const REG_SPI_STATUS_RANGE: std::ops::RangeInclusive<usize> = 0x4c..=0x4f;
 
 struct PendingAmdCmd {
@@ -107,6 +110,10 @@ struct AmdSpi100State {
     flash: NorFlash,
     clock: Clock,
     regs: [u8; 0x100],
+    /// LPC bridge `+50h..5ch`: the ROM protect ranges.
+    rom_protect: [u32; 4],
+    /// The current access comes from SMM.
+    smm: bool,
     pending: Option<PendingAmdCmd>,
     stats: AmdSpi100Stats,
     violations: Vec<SpiViolation>,
@@ -135,6 +142,8 @@ impl AmdSpi100State {
             flash,
             clock,
             regs,
+            rom_protect: [0; 4],
+            smm: false,
             pending: None,
             stats: AmdSpi100Stats::default(),
             violations: Vec::new(),
@@ -209,7 +218,44 @@ impl AmdSpi100State {
             .map(|(name, range)| (name.as_str(), range))
     }
 
+    /// `AltSPICS[SpiProtectLock]` holds against code outside SMM.
+    fn protect_locked(&self) -> bool {
+        self.regs[ALT_SPI_CS] & ALT_SPI_CS_PROTECT_LOCK != 0 && !self.smm
+    }
+
+    /// The write-protected ROM range, by its register, that `[addr, addr +
+    /// len)` touches. The ranges are in the window below 4 GiB.
+    fn rom_protect_hit(&self, addr: u32, len: u32) -> Option<usize> {
+        if self.regs[ALT_SPI_CS] & ALT_SPI_CS_PROTECT_EN0 == 0 {
+            return None;
+        }
+        let window = (1u64 << 32) - (self.flash.len() as u64).min(16 << 20);
+        let start = window + u64::from(addr);
+        self.rom_protect.iter().position(|&range| {
+            let unit = if range & 1 << 8 != 0 {
+                0x1_0000
+            } else {
+                0x1000
+            };
+            let base = u64::from(range & 0xffff_f000);
+            let end = base + (u64::from(range & 0xff) + 1) * unit;
+            range & 1 << 10 != 0 && start < end && start + u64::from(len) > base
+        })
+    }
+
     fn check_write_bounds(&mut self, addr: u32, len: u32) -> bool {
+        if let Some(range) = self.rom_protect_hit(addr, len) {
+            self.regs[0x02] |= SPI_CNTRL0_ILLEGAL_ACCESS;
+            self.stats.illegal_accesses += 1;
+            self.trace_events.push(format!(
+                "SPI100 BLOCKED (ROM protect {range}) addr={addr:#x} len={len:#x}"
+            ));
+            self.violations.push(SpiViolation::WriteWhileProtected {
+                addr,
+                reason: "ROM protect range",
+            });
+            return false;
+        }
         if self.config.write_protected {
             self.regs[0x02] |= 1 << 5; // ILLEGAL_ACCESS (bit 21 = byte 2 bit 5)
             self.stats.illegal_accesses += 1;
@@ -450,6 +496,17 @@ impl AmdSpi100Controller {
         )
     }
 
+    /// Whether the access that follows comes from SMM, which alone opens the
+    /// write protection once it is locked.
+    pub fn set_smm(&self, smm: bool) {
+        self.state.borrow_mut().smm = smm;
+    }
+
+    /// The ROM protect registers in the LPC bridge's configuration space.
+    pub fn rom_protect(&self) -> RomProtect {
+        RomProtect(self.clone())
+    }
+
     pub fn stats(&self) -> AmdSpi100Stats {
         self.state.borrow().stats
     }
@@ -572,6 +629,34 @@ impl AmdSpi100Controller {
     }
 }
 
+/// LPC bridge `+50h..60h`, the FCH's four ROM protect ranges.
+pub struct RomProtect(AmdSpi100Controller);
+
+impl Device for RomProtect {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let s = self.0.state.borrow();
+        let range = s.rom_protect[(offset / 4) as usize & 3];
+        u64::from(range) >> (8 * (offset & 3)) & width.mask()
+    }
+
+    /// A range that is set stays while the protection is locked, but for SMM.
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let mut s = self.0.state.borrow_mut();
+        let locked = s.protect_locked();
+        let range = &mut s.rom_protect[(offset / 4) as usize & 3];
+        if locked && *range != 0 {
+            return;
+        }
+        let shift = 8 * (offset & 3);
+        let mask = (width.mask() << shift) as u32;
+        *range = *range & !mask | (value << shift) as u32 & mask;
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        Some(format!("rom_protect[{}]", offset / 4))
+    }
+}
+
 impl Device for AmdSpi100Controller {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let mut s = self.state.borrow_mut();
@@ -596,16 +681,27 @@ impl Device for AmdSpi100Controller {
                 if off == 0x02 {
                     // ILLEGAL_ACCESS (bit 5) is W1C; SpiAccessMacRomEn (bit 6) and
                     // SpiHostAccessRomEn (bit 7) are write-0-only lockdown bits.
+                    // SMM can set those two again (MSI FlashDriverSmm 0x46ab).
                     s.regs[0x02] &= !(b & (1 << 5));
                     s.regs[0x02] &= b | 0x3f;
+                    if s.smm {
+                        s.regs[0x02] |= b & 0xc0;
+                    }
+                } else if off == ALT_SPI_CS && s.protect_locked() {
+                    const LOCKED: u8 = 0x38;
+                    s.regs[off] = s.regs[off] & LOCKED | b & !LOCKED;
                 } else if off == REG_SPI_CNTRL0_BYTE3 {
                     // Bit 7 (SPI_CNTRL0.BUSY) is read-only.
                     s.regs[REG_SPI_CNTRL0_BYTE3] =
                         (s.regs[REG_SPI_CNTRL0_BYTE3] & SPI_CNTRL0_BUSY) | (b & !SPI_CNTRL0_BUSY);
                 } else if REG_SPI_STATUS_RANGE.contains(&off) {
                     // SPI_STATUS (0x4c..=0x4f) is read-only.
-                } else if (0x04..0x0c).contains(&off) && s.config.write_protected {
-                    // Restricted opcode table is locked once SPI write protection is active.
+                } else if (0x04..0x0c).contains(&off)
+                    && (s.config.write_protected || s.regs[0x02] & 0xc0 == 0 && !s.smm)
+                {
+                    // The restricted opcodes are locked once SPI write protection
+                    // is active, or once the host has lost its ROM access: MSI's
+                    // SMM driver takes that back before it changes them.
                 } else {
                     if off == 0x5c && (s.regs[0x5c] & 0x03) != (b & 0x03) {
                         s.trace_events
