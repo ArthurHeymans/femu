@@ -7,6 +7,7 @@ use std::path::Path;
 
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::zeppelin::{self, Zeppelin};
+use femu_aspeed::host::Ast2500SuperIo;
 use femu_bus::Clock;
 use femu_pc::{CpuModel, Machine, Trace};
 
@@ -60,6 +61,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
                 options.console.writer(),
                 &opts,
                 setup::wire(pxe_payload.as_ref()),
+                Ast2500SuperIo::default(),
             )?;
             attach_usb(&chipset, options)?;
             Ok((chipset, cpu()))
@@ -109,15 +111,7 @@ fn run_with_bmc(
 ) -> Result<(), Box<dyn Error>> {
     let bmc_flash = std::fs::read(bmc_path).map_err(|e| format!("{}: {e}", bmc_path.display()))?;
     let clock = Clock::new();
-    let mut host_chipset = chipset(
-        Zeppelin::flash_part(flash),
-        None,
-        clock.clone(),
-        options.console.writer(),
-        opts,
-        setup::wire(pxe_payload),
-    )?;
-    let shared_host_flash = host_chipset.flash.clone();
+    let host_flash = Zeppelin::flash_part(flash);
     let bmc_out: Box<dyn std::io::Write> = match &options.bmc.console {
         Some(p) => Box::new(File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => Box::new(io::stderr()),
@@ -138,13 +132,22 @@ fn run_with_bmc(
     };
     let mut bmc_soc = femu_aspeed::Ast2500::mj11(
         bmc_flash,
-        Some(shared_host_flash),
+        Some(host_flash.clone()),
         clock.clone(),
         bmc_writer,
         None,
         None,
     );
     ast2500::attach_devices(&mut bmc_soc, options, clock.clone())?;
+    let mut host_chipset = chipset(
+        host_flash,
+        None,
+        clock.clone(),
+        options.console.writer(),
+        opts,
+        setup::wire(pxe_payload),
+        Ast2500SuperIo::wired(bmc_soc.ilpc2ahb()),
+    )?;
     let kcs = femu_core::KcsChannel::new(bmc_soc.lpc_irq_line());
     bmc_soc.lpc.attach_kcs3(kcs.bmc_side());
     host_chipset.attach_live_kcs(kcs.host_side());

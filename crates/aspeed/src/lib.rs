@@ -15,11 +15,14 @@ pub mod i2c;
 pub mod lpc;
 pub mod rtl8211e;
 pub mod scu;
+pub mod shared;
 pub mod snapshot;
 pub mod timer;
 pub mod vic;
 
+use std::cell::Cell;
 use std::io::Write;
+use std::rc::Rc;
 
 use adc::Adc;
 use fan::FanController;
@@ -35,6 +38,7 @@ use crate::i2c::AspeedI2c;
 use crate::lpc::Lpc;
 use crate::rtl8211e::Rtl8211e;
 use crate::scu::{Ahbc, Scu, Sdmc, Wdt};
+use crate::shared::Shared;
 use crate::timer::Timers;
 use crate::vic::{
     IRQ_GPIO, IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1,
@@ -89,7 +93,7 @@ pub struct Ast2500 {
     /// Raw VIC status sampled since the last tick or MMIO access.
     irq_raw: Option<u64>,
     pub sdmc: Sdmc,
-    pub scu: Scu,
+    pub scu: Shared<Scu>,
     pub sram: Ram,
     pub gpio: Gpio,
     pub timers: Timers,
@@ -111,6 +115,15 @@ pub struct Ast2500 {
     pub fans: FanController,
     kcs_irqs: Vec<femu_bus::Line>,
     misc_scratch: ScratchBlock,
+}
+
+/// The iLPC2AHB bridge of an AST2500, as the host's Super I/O sees it. Only the
+/// SCU is behind it.
+#[derive(Clone)]
+pub struct Ilpc2Ahb {
+    pub(crate) scu: Shared<Scu>,
+    /// HICRB bit 6.
+    pub(crate) disabled: Rc<Cell<bool>>,
 }
 
 /// Board-specific hardware straps and flash/PHY configuration for [`Ast2500`].
@@ -224,7 +237,7 @@ impl Ast2500 {
             vic,
             irq_raw: None,
             sdmc: Sdmc::default(),
-            scu: Scu::with_hwstrap(config.hwstrap),
+            scu: Shared::new(Scu::with_hwstrap(config.hwstrap)),
             sram: Ram::new(SRAM_SIZE),
             gpio,
             timers,
@@ -292,7 +305,7 @@ impl Ast2500 {
 
     /// Applies the SCU04 reset and SCU0C clock-stop bits of the two MACs.
     fn sync_macs(&mut self) {
-        let edges = std::mem::take(&mut self.scu.mac_reset_edges);
+        let edges = std::mem::take(&mut self.scu.borrow_mut().mac_reset_edges);
         if edges & 1 != 0 {
             self.mac1.assert_reset();
         }
@@ -300,11 +313,23 @@ impl Ast2500 {
             self.mac2.assert_reset();
         }
         // SCU04 (system reset) and SCU0C (clock stop).
-        let (reset, clock) = (self.scu.regs[1], self.scu.regs[3]);
+        let (reset, clock) = {
+            let scu = self.scu.borrow();
+            (scu.regs[1], scu.regs[3])
+        };
         self.mac1
             .set_power(reset & (1 << 11) != 0, clock & (1 << 20) != 0);
         self.mac2
             .set_power(reset & (1 << 12) != 0, clock & (1 << 21) != 0);
+    }
+
+    /// The way of the host's Super I/O into the BMC, for
+    /// [`crate::host::Ast2500SuperIo::wired`].
+    pub fn ilpc2ahb(&self) -> Ilpc2Ahb {
+        Ilpc2Ahb {
+            scu: self.scu.clone(),
+            disabled: self.lpc.ilpc2ahb_disabled.clone(),
+        }
     }
 
     pub fn lpc_irq_line(&self) -> femu_bus::Line {
@@ -589,8 +614,8 @@ impl Soc for Ast2500 {
         // the SCU's reset flags, which gain the flag of the watchdog.
         let cause = self.wdt.take_cause();
         let keep_sdram = cause.is_some_and(|c| !c.resets_sdram);
-        let flags = self.scu.regs[0x3c / 4];
-        let handshake = self.scu.regs[0x40 / 4];
+        let flags = self.scu.borrow().regs[0x3c / 4];
+        let handshake = self.scu.borrow().regs[0x40 / 4];
 
         self.fmc_ctrl.reset();
         self.spi1_ctrl.reset();
@@ -602,10 +627,10 @@ impl Soc for Ast2500 {
         }
         self.scu.reset();
         if let Some(c) = cause {
-            self.scu.regs[0x3c / 4] = flags | 1 << (2 + c.channel);
+            self.scu.borrow_mut().regs[0x3c / 4] = flags | 1 << (2 + c.channel);
         }
         if keep_sdram {
-            self.scu.regs[0x40 / 4] = handshake;
+            self.scu.borrow_mut().regs[0x40 / 4] = handshake;
         }
         self.gpio.reset();
         self.timers.reset();

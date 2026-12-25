@@ -90,9 +90,9 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
         w64(&mut raw, c.last_tick_ns);
     }
     // SCU, SDMC, WDT, AHBC
-    raw.push(u8::from(soc.scu.unlocked));
-    w32(&mut raw, soc.scu.rng);
-    for &r in &soc.scu.regs {
+    raw.push(u8::from(soc.scu.borrow().unlocked));
+    w32(&mut raw, soc.scu.borrow().rng);
+    for &r in &soc.scu.borrow().regs {
         w32(&mut raw, r);
     }
     raw.push(u8::from(soc.sdmc.unlocked));
@@ -239,9 +239,9 @@ pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), Strin
         c.last_tick_ns = r64(&mut d)?;
     }
 
-    soc.scu.unlocked = rbool(&mut d)?;
-    soc.scu.rng = r32(&mut d)?;
-    for r in &mut soc.scu.regs {
+    soc.scu.borrow_mut().unlocked = rbool(&mut d)?;
+    soc.scu.borrow_mut().rng = r32(&mut d)?;
+    for r in &mut soc.scu.borrow_mut().regs {
         *r = r32(&mut d)?;
     }
     soc.sdmc.unlocked = rbool(&mut d)?;

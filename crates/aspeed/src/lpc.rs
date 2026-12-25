@@ -3,6 +3,9 @@
 //! Wires KCS channel 3 (`IDR3`/`ODR3`/`STR3`) and channel 4 (`IDR4`/`ODR4`/`STR4`)
 //! to a shared [`KcsBmcSide`] so host `0xca2`/`0xca3` traffic reaches the BMC firmware.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use femu_bus::{Device, Width};
 use femu_core::KcsBmcSide;
 
@@ -12,6 +15,8 @@ pub struct Lpc {
     pub(crate) kcs2: Option<KcsBmcSide>,
     pub(crate) kcs3: Option<KcsBmcSide>,
     pub(crate) kcs4: Option<KcsBmcSide>,
+    /// HICRB bit 6, which the host's Super I/O looks at.
+    pub(crate) ilpc2ahb_disabled: Rc<Cell<bool>>,
     events: Vec<String>,
 }
 
@@ -28,6 +33,7 @@ impl Lpc {
             kcs2: None,
             kcs3,
             kcs4,
+            ilpc2ahb_disabled: Rc::default(),
             events: Vec::new(),
         };
         s.reset();
@@ -58,8 +64,10 @@ impl Lpc {
         std::mem::take(&mut self.events)
     }
 
-    /// Re-syncs KCS2/KCS3/KCS4 IRQ enables from `HICR2` and `HICRB` (e.g. after snapshot load).
+    /// Re-syncs what follows from `HICR2` and `HICRB`, the KCS2/KCS3/KCS4 IRQ
+    /// enables and the iLPC2AHB lock (e.g. after snapshot load).
     pub(crate) fn sync_kcs_irq_enables(&mut self) {
+        self.sync_ilpc2ahb();
         let ibfie2 = (self.regs[0x08 / 4] & (1 << 2)) != 0;
         if let Some(k) = &mut self.kcs2 {
             k.set_irq_enable(ibfie2);
@@ -72,6 +80,11 @@ impl Lpc {
         if let Some(k) = &mut self.kcs4 {
             k.set_irq_enable(ibfie4);
         }
+    }
+
+    fn sync_ilpc2ahb(&self) {
+        self.ilpc2ahb_disabled
+            .set(self.regs[0x100 / 4] & 1 << 6 != 0);
     }
 }
 
@@ -174,8 +187,9 @@ impl Device for Lpc {
                     k.write_str(v as u8);
                 }
             }
-            // HICRB (+0x100): bit 1 = IBFIE4
+            // HICRB (+0x100): bit 1 = IBFIE4, bit 6 = iLPC2AHB disable
             0x100 => {
+                self.sync_ilpc2ahb();
                 if let Some(k) = &mut self.kcs4 {
                     k.set_irq_enable((v & (1 << 1)) != 0);
                 }
@@ -227,6 +241,7 @@ impl Device for Lpc {
 
     fn reset(&mut self) {
         self.regs.fill(0);
+        self.sync_ilpc2ahb();
         // Live MJ11 UART routing & LHCR0 defaults from sp4r2 capture.
         self.regs[0x98 / 4] = 0x0000_0a30;
         self.regs[0x9c / 4] = 0x0806_0000;
