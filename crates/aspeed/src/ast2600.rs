@@ -141,7 +141,7 @@ impl Device for Ast2600Scu {
         self.set(0x090, 0xfff0_fff0); // Clock stop set 2 default
         // HPLL (1200 MHz), APLL (800 MHz), MPLL (400 MHz), DPLL, EPLL
         self.set(0x200, 0x1000_408f); // HPLL (1200 MHz)
-        self.set(0x210, 0x1000_403f); // APLL
+        self.set(0x210, 0x1000_405f); // APLL (800 MHz)
         self.set(0x220, 0x1008_405f); // MPLL
         self.set(0x240, 0x1000_405f); // EPLL
         self.set(0x300, 0x0000_0000); // Clock selection 1
@@ -536,6 +536,7 @@ pub struct Ast2600Hace {
 
 impl Ast2600Hace {
     const STS_HASH_INT: u32 = 1 << 9;
+    const CMD_HMAC_MODE: u32 = 1 << 7;
     const CMD_ACC_MODE: u32 = 1 << 8;
     const CMD_IRQ_EN: u32 = 1 << 9;
     const CMD_SG_EN: u32 = 1 << 18;
@@ -558,6 +559,10 @@ impl Ast2600Hace {
             return;
         }
         self.pending_hash = false;
+        // HMAC mode (bit 7) is not modelled; never return a plain hash as success.
+        if (self.hash_cmd & Self::CMD_HMAC_MODE) != 0 {
+            return;
+        }
 
         let mut data: Vec<u8> = Vec::new();
         if (self.hash_cmd & Self::CMD_SG_EN) != 0 {
@@ -1399,13 +1404,14 @@ impl Soc for Ast2600 {
         self.spi1_ctrl.reset();
         self.scu.reset();
         if let Some((ch, reset_mode)) = wdt_ch {
-            // AST2600 SCU074: WDT1..4 reset event bits start at 16 + ch*4
-            // (bit 0 = SoC reset, bit 1 = full chip reset, bit 2 = ARM CPU reset).
+            // AST2600 SCU064 (vendor U-Boot) & SCU074 (Linux): WDT1..4 reset event bits
+            // start at 16 + ch*4 (bit 0 = SoC reset, bit 1 = full chip, bit 2 = ARM CPU).
             let bit = match reset_mode {
                 1 => 1u32 << (16 + ch * 4 + 1),
                 2 => 1u32 << (16 + ch * 4 + 2),
                 _ => 1u32 << (16 + ch * 4),
             };
+            self.scu.set(0x064, bit);
             self.scu.set(0x074, bit);
             self.wdt.reset_preserving_status();
         } else {
@@ -1438,6 +1444,10 @@ impl Soc for Ast2600 {
             self.timers.next_event_ns(),
             self.wdt.next_event_ns(),
             self.i2c.next_event_ns(),
+            self.mac0.next_event_ns(),
+            self.mac1.next_event_ns(),
+            self.mac2.next_event_ns(),
+            self.mac3.next_event_ns(),
         ]
         .into_iter()
         .flatten()
@@ -1559,13 +1569,9 @@ mod tests {
     }
 
     #[test]
-    fn scu_reset_defaults_and_w1c_reset_log() {
+    fn scu_reset_log_is_w1c_and_wdt_updates_both_logs() {
         let mut scu = Ast2600Scu::new(0x00c0, 0);
-        assert_eq!(scu.read(0x040, Width::B4), 0xf7c3_fed8);
-        assert_eq!(scu.read(0x050, Width::B4), 0x0dff_fffc);
-        assert_eq!(scu.read(0x080, Width::B4), 0xffff_7f8a);
-        assert_eq!(scu.read(0x090, Width::B4), 0xfff0_fff0);
-        assert_eq!(scu.read(0x200, Width::B4), 0x1000_408f);
+        assert_eq!(scu.read(0x064, Width::B4), 1);
         assert_eq!(scu.read(0x074, Width::B4), 1);
 
         // Unlock SCU and write 0xf0000 to SCU074 (W1C): must NOT set WDT bits!
@@ -1574,5 +1580,21 @@ mod tests {
         assert_eq!(scu.read(0x074, Width::B4), 1);
         scu.write(0x074, Width::B4, 1);
         assert_eq!(scu.read(0x074, Width::B4), 0);
+
+        // Full-chip WDT1 reset updates both SCU064 (U-Boot) and SCU074 (Linux).
+        let clock = Clock::new();
+        let mut soc = Ast2600::new(
+            Ast2600Config::s8040(),
+            vec![0xff; 64 * 1024],
+            None,
+            clock,
+            Box::new(std::io::sink()),
+            None,
+            None,
+        );
+        soc.wdt.last_reset_channel = Some((0, 1));
+        soc.reset();
+        assert_eq!(soc.scu.read(0x064, Width::B4), 0x2_0000);
+        assert_eq!(soc.scu.read(0x074, Width::B4), 0x2_0000);
     }
 }

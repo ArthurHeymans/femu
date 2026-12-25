@@ -336,6 +336,11 @@ impl<H: ServerHost, S: Soc, B: BoardSurroundings<S>> Runnable for DualMachine<H,
             }
         }
         self.forward_bmc_events()?;
+        self.host.limit_fast_forward(if self.kcs_active() {
+            0
+        } else {
+            self.bmc.sleeps_until_ns().unwrap_or(0)
+        });
         let ran = Runnable::step(&mut self.host);
         self.after_host(ran)?;
         self.total_steps += 1;
