@@ -96,6 +96,7 @@ options:
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
   --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6/SP7 boards
   --tpm <crb|tis>          attach a TPM 2.0 (CRB or TIS at 0xFED4_0000) on AMD boards
+  --tpm ftpm               give the PSP a firmware TPM (b450-*, ms7b90-*)
   --bmc-flash <file>       attach an emulated AST2500 BMC running <file> alongside MJ11 host
   --bmc-console <file>     write BMC UART5 output to <file> (defaults to stderr)
   --bmc-headstart <n>      BMC standby instructions before releasing host from reset (default 0)
@@ -124,6 +125,8 @@ options:
 pub enum TpmKind {
     Crb,
     Tis,
+    /// The PSP's firmware TPM.
+    Ftpm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +180,7 @@ pub struct BoardCaps {
     pub spi_protect: bool,
     pub cxl: bool,
     pub tpm: bool,
+    pub ftpm: bool,
     pub mailbox_log: bool,
     pub x60_options: bool,
     pub usb_host: bool,
@@ -205,6 +209,7 @@ impl BoardCaps {
         spi_protect: false,
         cxl: false,
         tpm: false,
+        ftpm: false,
         mailbox_log: false,
         x60_options: false,
         usb_host: false,
@@ -456,6 +461,7 @@ impl Board {
                 vga_slot: true,
                 spi_lock: true,
                 spi_protect: true,
+                ftpm: true,
                 ..BoardCaps::NONE
             },
         }
@@ -958,7 +964,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 tpm = Some(match value()?.as_str() {
                     "crb" => TpmKind::Crb,
                     "tis" => TpmKind::Tis,
-                    other => return Err(format!("unknown --tpm {other} (expected crb or tis)")),
+                    "ftpm" => TpmKind::Ftpm,
+                    other => {
+                        return Err(format!("unknown --tpm {other} (expected crb, tis or ftpm)"));
+                    }
                 });
             }
             "--bmc-flash" => bmc.flash = Some(PathBuf::from(value()?)),
@@ -1222,7 +1231,12 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if options.cxl && !caps.cxl {
         return Err(format!("option --cxl is not supported on {name}"));
     }
-    if options.tpm.is_some() && !caps.tpm {
+    let tpm = match options.tpm {
+        Some(TpmKind::Ftpm) => caps.ftpm,
+        Some(_) => caps.tpm,
+        None => true,
+    };
+    if !tpm {
         return Err(format!("option --tpm is not supported on {name}"));
     }
     if options.mailbox_log.is_some() && !caps.mailbox_log {

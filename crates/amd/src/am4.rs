@@ -46,6 +46,7 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
+use crate::psp_ftpm::{self, PspFtpm};
 use crate::smn::{INITPKG7, InitPkg7};
 
 const AMD_VENDOR: u16 = 0x1022;
@@ -592,6 +593,8 @@ pub struct Am4Smn {
     /// Where `SetBiosDramAddr` (V11 message 05h) put the next table.
     bios_dram: u64,
     ftpm_cmd: u32,
+    /// The PSP's firmware TPM, if it has one.
+    ftpm: Option<PspFtpm>,
     psp_bar_lo: u32,
     psp_bar_hi: u32,
     ioapic_bar_lo: u32,
@@ -690,6 +693,7 @@ impl Am4Smn {
             pending_tables: Vec::new(),
             bios_dram: 0,
             ftpm_cmd: 0,
+            ftpm: None,
             psp_bar_lo: 0,
             psp_bar_hi: 0,
             ioapic_bar_lo: 0xfec0_1001,
@@ -754,6 +758,11 @@ impl Am4Smn {
         if addr >= arg_base && addr < arg_base + 24 {
             return self.smu_args[((addr - arg_base) / 4) as usize];
         }
+        if let Some(ftpm) = &self.ftpm
+            && psp_ftpm::CONTROL.contains(&addr)
+        {
+            return ftpm.read(addr);
+        }
         match addr {
             MP0_C2P_CMD => self.c2p_cmd,
             MP0_C2P_BUF_LO => self.c2p_buf_lo,
@@ -791,6 +800,12 @@ impl Am4Smn {
         }
         if addr == msg_reg {
             self.handle_smu_msg(val);
+            return;
+        }
+        if let Some(ftpm) = &mut self.ftpm
+            && psp_ftpm::CONTROL.contains(&addr)
+        {
+            ftpm.write(addr, val);
             return;
         }
         match addr {
@@ -1231,6 +1246,11 @@ pub struct Am4 {
     flash_mmap: FlashMmapView,
     pub spi: AmdSpi100Controller,
     rom_protect: RomProtect,
+    clock: Clock,
+    /// The PSP raised its SMI, and no processor took it yet.
+    psp_smi_due: bool,
+    /// Whether it was asserted at the last look.
+    psp_smi_level: bool,
     pub boot: PspBootImage,
     smn: SmnCell,
     pub host_bridge: HostBridge<Am4Smn>,
@@ -1514,6 +1534,8 @@ impl Am4 {
             flash,
             flash_mmap,
             rom_protect: spi.rom_protect(),
+            psp_smi_due: false,
+            psp_smi_level: false,
             spi,
             boot,
             smn: SmnCell(smn),
@@ -1551,7 +1573,8 @@ impl Am4 {
             sw_smi,
             apm_port,
             fch_smi_sts,
-            port61: Port61::new(clock),
+            port61: Port61::new(clock.clone()),
+            clock,
             ab: AbPort::default(),
             smbus0,
             smbus1: AmdSmbus::default(),
@@ -1702,6 +1725,39 @@ impl Am4 {
         }
     }
 
+    /// Give the PSP a firmware TPM.
+    pub fn attach_ftpm(&mut self) {
+        self.smn.update(|smn| smn.ftpm = Some(PspFtpm::new()));
+    }
+
+    /// The firmware TPM, and the SMI it raises for a flash request: SmiTrig0
+    /// bit 25 latches SmiStat1 bit 1.
+    fn run_ftpm(&mut self) {
+        let (ram, now) = (&mut self.ram, self.clock.now());
+        let raised = self.smn.update(|smn| {
+            let Some(ftpm) = &mut smn.ftpm else {
+                return false;
+            };
+            let raised = ftpm.tick(ram, now);
+            smn.pending_events.append(&mut ftpm.events);
+            raised
+        });
+        if raised {
+            let trigger = self.fch_mmio_view.read(0x298, Width::B4) | 1 << 25;
+            self.fch_mmio_view.write(0x298, Width::B4, trigger);
+            self.sw_smi.borrow_mut().smi_status[1] |= 1 << 1;
+            self.psp_smi_due = true;
+        }
+    }
+
+    /// Whether the PSP's source asserts SMI#: pending, routed to SMI and SMIs
+    /// not disabled.
+    fn psp_smi(&mut self) -> bool {
+        self.sw_smi.borrow().smi_status[1] & 1 << 1 != 0
+            && self.fch_mmio_view.read(0x2a8, Width::B4) >> 2 & 3 == 1
+            && self.fch_mmio_view.read(0x298, Width::B4) & 1 << 31 == 0
+    }
+
     fn process_psp_cmd(&mut self) {
         let pending = self.smn.update(|smn| smn.pending_psp_cmd.take());
         if let Some((cmd, buf_addr)) = pending {
@@ -1714,6 +1770,28 @@ impl Am4 {
                 self.ram.write(buf_addr + 4, Width::B4, 0);
             }
             match cmd {
+                // SmmInfo: the P2C buffer is its third quadword.
+                0x02 if buf_addr + 0x28 <= ram_len => {
+                    let p2c = self.ram.read(buf_addr + 0x18, Width::B8);
+                    self.smn.update(|smn| {
+                        if let Some(ftpm) = &mut smn.ftpm {
+                            ftpm.smm_info(p2c);
+                        }
+                    });
+                }
+                0x06 => {
+                    let now = self.clock.now();
+                    self.smn.update(|smn| {
+                        if let Some(ftpm) = &mut smn.ftpm {
+                            ftpm.boot_done(now);
+                        }
+                    });
+                }
+                // QueryCaps: bit 0 is a firmware TPM.
+                0x05 if valid_d2 => {
+                    let caps = self.smn.read(|smn| smn.ftpm.is_some());
+                    self.ram.write(buf_addr + 8, Width::B4, caps.into());
+                }
                 // MBOX_BIOS_CMD_HSTI_QUERY
                 0x14 if valid_d2 => {
                     self.ram.write(buf_addr + 8, Width::B4, 0);
@@ -2123,6 +2201,7 @@ impl Chipset for Am4 {
             ctrl.process();
         }
         self.process_psp_cmd();
+        self.run_ftpm();
         self.serve_smu_tables();
         self.tpm.tick(&mut self.ram);
         self.iommu.process_commands(&mut self.ram);
@@ -2284,8 +2363,12 @@ impl Chipset for Am4 {
     }
 
     fn take_smi(&mut self) -> bool {
-        let mut st = self.sw_smi.borrow_mut();
-        std::mem::take(&mut st.pending)
+        // A new request, or one whose route came back on.
+        let level = self.psp_smi();
+        let psp = level && (self.psp_smi_due || !self.psp_smi_level);
+        self.psp_smi_level = level;
+        self.psp_smi_due &= !psp;
+        std::mem::take(&mut self.sw_smi.borrow_mut().pending) || psp
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {

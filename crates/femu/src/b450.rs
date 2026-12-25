@@ -14,7 +14,7 @@ use femu_bus::Clock;
 use femu_pc::Trace;
 use femu_pc::superio::{NuvotonHwm, SuperIo};
 
-use crate::cli::Options;
+use crate::cli::{Options, TpmKind};
 use crate::runner;
 use crate::summary::{print_nvme, print_spi100, print_violations};
 
@@ -94,6 +94,8 @@ pub struct B450Options {
     pub topology: Am4Topology,
     /// Fit a display card in the x16 slot.
     pub vga: bool,
+    /// The PSP has a firmware TPM.
+    pub ftpm: bool,
     pub spi_locked: bool,
     pub spi_protected_ranges: Vec<(String, Range<u32>)>,
 }
@@ -187,6 +189,9 @@ pub fn chipset(
         .bus
         .attach(0x50, femu_smbus::Eeprom::new(ddr4_spd_256()));
 
+    if opts.ftpm {
+        am4.attach_ftpm();
+    }
     if opts.vga {
         am4.attach_vga(AstVga::ast2600());
     }
@@ -206,6 +211,7 @@ pub fn run(
         board,
         topology,
         vga: options.vga,
+        ftpm: options.tpm == Some(TpmKind::Ftpm),
         spi_locked: options.spi_lock,
         spi_protected_ranges: options.spi_protect.clone(),
     };

@@ -24,6 +24,7 @@ pub mod iommu;
 pub mod phoenix;
 pub mod promontory;
 pub mod psp_boot;
+mod psp_ftpm;
 pub mod smn;
 pub mod sp3;
 pub mod venice;
