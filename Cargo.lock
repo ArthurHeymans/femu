@@ -190,6 +190,8 @@ dependencies = [
  "femu-i2c",
  "femu-net",
  "femu-pci",
+ "femu-riscv",
+ "femu-sdhci",
  "femu-spi",
  "miniz_oxide",
  "sha1",
@@ -309,6 +311,13 @@ dependencies = [
 
 [[package]]
 name = "femu-pci"
+version = "0.1.0"
+dependencies = [
+ "femu-bus",
+]
+
+[[package]]
+name = "femu-riscv"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
