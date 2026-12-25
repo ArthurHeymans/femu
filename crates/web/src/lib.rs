@@ -27,6 +27,8 @@ use femu_amd::psp_boot::Sp3Gen;
 use femu_amd::smn::AmdSoc;
 use femu_amd::sp3::{self, Sp3};
 use femu_amd::zeppelin::{self, Zeppelin};
+use femu_aspeed::Ilpc2Ahb;
+use femu_aspeed::host::Ast2500SuperIo;
 use femu_bus::{Clock, Ram};
 use femu_core::{KcsHostSide, Recent, Runnable, StopReason, Trace};
 use femu_net::{LinkMode, LoopbackWire};
@@ -192,7 +194,7 @@ impl Mj11Parts {
     pub(crate) fn power_on(
         &self,
         recycled: Option<Ram>,
-        kcs: Option<KcsHostSide>,
+        bmc: Option<(KcsHostSide, Ilpc2Ahb)>,
     ) -> Result<Machine<Zeppelin>, String> {
         let options = Mj11Options {
             cores: CoreCount::ONE,
@@ -203,6 +205,10 @@ impl Mj11Parts {
             nic: None,
             nic_link: LinkMode::default(),
         };
+        let (kcs, super_io) = match bmc {
+            Some((kcs, bridge)) => (Some(kcs), Ast2500SuperIo::wired(bridge)),
+            None => (None, Ast2500SuperIo::default()),
+        };
         let mut chipset = mj11::chipset(
             self.flash.clone(),
             recycled,
@@ -210,6 +216,7 @@ impl Mj11Parts {
             Box::new(self.console.clone()),
             &options,
             Box::new(LoopbackWire::new()),
+            super_io,
         )
         .map_err(|error| error.to_string())?;
         if let Some(kcs) = kcs {

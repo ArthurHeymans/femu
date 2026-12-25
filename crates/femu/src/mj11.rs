@@ -24,6 +24,7 @@ pub struct Mj11Options {
 }
 
 /// `recycled` is the memory of an earlier host, see [`Zeppelin::on_flash`].
+/// `super_io` belongs to the BMC, which may run next to the host.
 pub fn chipset(
     flash: NorFlash,
     recycled: Option<Ram>,
@@ -31,6 +32,7 @@ pub fn chipset(
     console: Box<dyn Write>,
     opts: &Mj11Options,
     wire: Box<dyn WireBackend>,
+    super_io: Ast2500SuperIo,
 ) -> Result<Zeppelin, Box<dyn Error>> {
     let image = flash.snapshot(0, flash.len());
     let boot = psp_boot::load_psp_boot_image_with_slot(&image, opts.slot)?;
@@ -70,8 +72,7 @@ pub fn chipset(
     // MJ11 BMC_READY is GPIO149 (fstart polls pin_state == high): drive high so BMC is ready.
     zp.gpio.set_line(149, true);
     // AST2500 Super I/O at 0x2e/0x2f (SUART1 + iLPC2AHB).
-    zp.io
-        .map(0x2e, 2, "ast2500_sio", Ast2500SuperIo::default())?;
+    zp.io.map(0x2e, 2, "ast2500_sio", super_io)?;
 
     // Attach onboard Intel GbE NIC behind 00:01.4 (with PxeWire if --pxe was given).
     let (family, dev_id) = opts.nic.unwrap_or((MacFamily::Discrete82574L, None));
