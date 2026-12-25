@@ -153,6 +153,11 @@ impl Scu0 {
         }
     }
 
+    /// The rate of the system counter, which the MPLL drives.
+    pub fn counter_hz(&self) -> u64 {
+        self.pll_hz(Self::MPLL)
+    }
+
     fn pll_hz(&self, offset: u64) -> u64 {
         let value = u64::from(self.regs.get(offset));
         let m = value & 0x1fff;
@@ -209,10 +214,6 @@ impl Device for Scu0 {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if width == Width::B8 {
-            self.write(offset, Width::B4, value & 0xffff_ffff);
-            return self.write(offset + 4, Width::B4, value >> 32);
-        }
         if let Some(action) = common_action(offset) {
             return self.regs.act(action, value as u32);
         }
@@ -249,9 +250,10 @@ impl Device for Scu0 {
             (0x050, 1),
             (Self::SSP_CTRL, Self::COPROCESSOR_IN_RESET),
             (Self::TSP_CTRL, Self::COPROCESSOR_IN_RESET),
-            // 1.6 GHz from the 25 MHz reference.
-            (0x300, 0x40),
-            (0x308, 0x40),
+            // 1.6 GHz from the 25 MHz reference. These two multiply by half
+            // of M + 1, the MPLL by M.
+            (0x300, 0x7f),
+            (0x308, 0x7f),
             (Self::MPLL, 0x40),
         ] {
             self.regs.set(offset, value);
@@ -339,10 +341,6 @@ impl Device for Scu1 {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if width == Width::B8 {
-            self.write(offset, Width::B4, value & 0xffff_ffff);
-            return self.write(offset + 4, Width::B4, value >> 32);
-        }
         if let Some(action) = scu1_action(offset) {
             return self.regs.act(action, value as u32);
         }

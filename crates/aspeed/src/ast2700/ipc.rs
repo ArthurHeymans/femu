@@ -68,9 +68,6 @@ impl Device for Ipc {
                 let shift = 8 * (offset & 3);
                 let mask = (width.mask() << shift) as u32;
                 *word = *word & !mask | (value << shift) as u32 & mask;
-                if width == Width::B8 {
-                    self.write(offset + 4, Width::B4, value >> 32);
-                }
                 return;
             }
             _ => {}
