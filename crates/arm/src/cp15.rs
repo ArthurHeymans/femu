@@ -1,6 +1,7 @@
 //! ARMv6 (ARM1176JZF-S) and ARMv7-A (Cortex-A7) System Control Coprocessor (CP15)
 //! plus the ARMv7 Generic Timer.
 
+#[cfg(not(verus_only))]
 use femu_bus::Line;
 
 use crate::Env;
@@ -96,7 +97,9 @@ pub struct Cp15 {
     pub cntp_ctl: u32,
     pub cntv_cval: u64,
     pub cntv_ctl: u32,
+    #[cfg(not(verus_only))]
     pub(crate) cntp_irq: Option<Line>,
+    #[cfg(not(verus_only))]
     pub(crate) cntv_irq: Option<Line>,
 }
 
@@ -151,7 +154,9 @@ impl Cp15 {
             cntp_ctl: 0,
             cntv_cval: 0,
             cntv_ctl: 0,
+            #[cfg(not(verus_only))]
             cntp_irq: None,
+            #[cfg(not(verus_only))]
             cntv_irq: None,
         }
     }
@@ -192,12 +197,15 @@ impl Cp15 {
             cntp_ctl: 0,
             cntv_cval: 0,
             cntv_ctl: 0,
+            #[cfg(not(verus_only))]
             cntp_irq: None,
+            #[cfg(not(verus_only))]
             cntv_irq: None,
         }
     }
 
     /// Connects the ARMv7 Generic Timer physical (PPI 30) and virtual (PPI 27) IRQ lines.
+    #[cfg(not(verus_only))]
     pub fn attach_timer_irqs(&mut self, phys: Line, virt: Line) {
         self.cntp_irq = Some(phys);
         self.cntv_irq = Some(virt);
@@ -221,8 +229,8 @@ impl Cp15 {
 
     /// Current 64-bit generic timer counter value for virtual time `now_ns`.
     pub fn timer_count(&self, now_ns: u64) -> u64 {
-        let freq = u128::from(self.timer_hz.max(1));
-        ((u128::from(now_ns) * freq) / 1_000_000_000) as u64
+        let freq = u128::from(if self.timer_hz == 0 { 1 } else { self.timer_hz });
+        (u128::from(now_ns).wrapping_mul(freq) / 1_000_000_000) as u64
     }
 
     /// Updates generic timer ISTATUS and IRQ lines for virtual time `now_ns`.
@@ -238,6 +246,7 @@ impl Cp15 {
         } else {
             self.cntp_ctl &= !TIMER_CTL_ISTATUS;
         }
+        #[cfg(not(verus_only))]
         if let Some(line) = &self.cntp_irq {
             line.set(p_fired && (self.cntp_ctl & TIMER_CTL_IMASK) == 0);
         }
@@ -249,30 +258,35 @@ impl Cp15 {
         } else {
             self.cntv_ctl &= !TIMER_CTL_ISTATUS;
         }
+        #[cfg(not(verus_only))]
         if let Some(line) = &self.cntv_irq {
             line.set(v_fired && (self.cntv_ctl & TIMER_CTL_IMASK) == 0);
         }
     }
 
     /// Earliest virtual timestamp (ns) at which an enabled, unmasked generic timer will fire.
+    #[cfg(not(verus_only))]
     pub fn next_timer_ns(&self, now_ns: u64) -> Option<u64> {
         if !self.is_v7() {
             return None;
         }
         let freq = u128::from(self.timer_hz.max(1));
         let now = self.timer_count(now_ns);
-        let mut earliest: Option<u64> = None;
-        for (ctl, cval) in [
-            (self.cntp_ctl, self.cntp_cval),
-            (self.cntv_ctl, self.cntv_cval),
-        ] {
+        let one = |ctl: u32, cval: u64| -> Option<u64> {
             if (ctl & TIMER_CTL_ENABLE) != 0 && (ctl & TIMER_CTL_IMASK) == 0 && cval > now {
                 let ns = (u128::from(cval) * 1_000_000_000).div_ceil(freq);
-                let target_ns = u64::try_from(ns).unwrap_or(u64::MAX);
-                earliest = Some(earliest.map_or(target_ns, |e| e.min(target_ns)));
+                Some(u64::try_from(ns).unwrap_or(u64::MAX))
+            } else {
+                None
             }
+        };
+        match (
+            one(self.cntp_ctl, self.cntp_cval),
+            one(self.cntv_ctl, self.cntv_cval),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        earliest
     }
 
     pub fn read(&self, env: &mut impl Env, crn: u8, opc1: u8, crm: u8, opc2: u8) -> u32 {
@@ -347,7 +361,8 @@ impl Cp15 {
             // Fault status & address (c5, c6)
             (5, 0, 0, 0) => self.dfsr,
             (5, 0, 0, 1) => self.ifsr,
-            (5, 0, 1, 0 | 1) if self.is_v7() => 0, // ADFSR / AIFSR
+            (5, 0, 1, 0) if self.is_v7() => 0, // ADFSR
+            (5, 0, 1, 1) if self.is_v7() => 0, // AIFSR
             (6, 0, 0, 0) => self.dfar,
             (6, 0, 0, 2) => self.ifar,
             // Cache/branch/TLB ops (c7) - test & clean returns Z=1 (done)
@@ -401,7 +416,11 @@ impl Cp15 {
     /// 64-bit CP15 read (`MRRC p15, opc1, Rt, Rt2, CRm`), used by the ARMv7 Generic Timer.
     pub fn read64(&self, env: &mut impl Env, opc1: u8, crm: u8) -> u64 {
         match (opc1, crm) {
-            (0, 14) | (1, 14) if self.is_v7() => {
+            (0, 14) if self.is_v7() => {
+                env.poll_timer();
+                self.timer_count(env.clock_now_ns())
+            }
+            (1, 14) if self.is_v7() => {
                 env.poll_timer();
                 self.timer_count(env.clock_now_ns())
             }
@@ -489,7 +508,8 @@ impl Cp15 {
                 self.ifsr = val;
                 Cp15Effect::None
             }
-            (5, 0, 1, 0 | 1) if self.is_v7() => Cp15Effect::None,
+            (5, 0, 1, 0) if self.is_v7() => Cp15Effect::None,
+            (5, 0, 1, 1) if self.is_v7() => Cp15Effect::None,
             (6, 0, 0, 0) => {
                 self.dfar = val;
                 Cp15Effect::None

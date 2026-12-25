@@ -5,7 +5,7 @@ use femu_bus::Width;
 
 use crate::arith;
 use crate::arm;
-use crate::cp15::{Cp15, Cp15Effect, SCTLR_M, SCTLR_U, SCTLR_XP};
+use crate::cp15::{ArmArch, Cp15, Cp15Effect, SCTLR_M, SCTLR_U, SCTLR_XP};
 use crate::cpu::{CPSR_A, CPSR_F, CPSR_I, CPSR_MODE_MASK, CPSR_T, Cpu, Exception, Mode};
 use crate::mmu::{self, AccessKind, Tlb};
 use crate::{Env, thumb};
@@ -74,6 +74,7 @@ fn any_access_kind() -> AccessKind {
 
 fn any_cp15_valid() -> Cp15 {
     Cp15 {
+        arch: ArmArch::Armv6,
         midr: kani::any(),
         ctr: kani::any(),
         sctlr: (kani::any::<u32>() & !0x78) | 0x78,
@@ -87,15 +88,27 @@ fn any_cp15_valid() -> Cp15 {
         ifsr: kani::any(),
         dfar: kani::any(),
         ifar: kani::any(),
+        prrr: kani::any(),
+        nmrr: kani::any(),
         vbar: kani::any::<u32>() & !0x1f,
         fcseidr: kani::any::<u32>() & 0xfe00_0000,
         contextidr: kani::any(),
         tpidrurw: kani::any(),
         tpidruro: kani::any(),
         tpidrprw: kani::any(),
+        csselr: kani::any(),
+        cbar: kani::any(),
         ppremap: kani::any(),
         pmnc: kani::any(),
         ccnt: kani::any(),
+        timer_hz: 1_200_000_000,
+        cntfrq: kani::any(),
+        cntp_cval: kani::any(),
+        cntp_ctl: kani::any(),
+        cntv_cval: kani::any(),
+        cntv_ctl: kani::any(),
+        cntp_irq: None,
+        cntv_irq: None,
     }
 }
 
