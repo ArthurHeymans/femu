@@ -7,6 +7,7 @@ pub mod bus;
 pub mod designware;
 pub mod elan;
 pub mod hid_i2c;
+pub mod nuvoton;
 pub mod server;
 pub mod violation;
 

@@ -8,11 +8,17 @@ use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
 use crate::{Cpu, Env, MemAccess, Soc, Trap};
 
-/// Nanoseconds of machine time per ARM instruction executed.
+/// Nanoseconds of machine time per instruction of an ARM11.
 pub const NANOSECONDS_PER_INSTRUCTION: u64 = 10;
+/// The same for a Cortex-A7. The AST2600 has two at 1.2 GHz, and software that
+/// expects both of them runs into its timeouts on much less.
+const CORTEX_A7_NANOSECONDS_PER_INSTRUCTION: u64 = 1;
 
-/// Devices catch up with the clock once per this many instructions.
+/// Devices catch up with the clock once per this many instructions, a power of
+/// two.
 const QUANTUM: u64 = 64;
+/// The same for a Cortex-A7, which runs more instructions in the same time.
+const CORTEX_A7_QUANTUM: u64 = 256;
 
 fn suffix(width: Width) -> char {
     match width {
@@ -30,6 +36,11 @@ pub struct Machine<S: Soc> {
     pub trace: Trace,
     pub instructions: u64,
     pub fast_forward: bool,
+    /// Nanoseconds of machine time per instruction.
+    instruction_ns: u64,
+    quantum: u64,
+    /// When the devices of a sleeping processor need the next look.
+    next_look_ns: u64,
     /// When false (e.g. inside DualMachine), caller drains `soc.take_trace_events()`.
     pub drain_soc_events: bool,
     idle_timer_reads: u32,
@@ -38,22 +49,55 @@ pub struct Machine<S: Soc> {
 
 impl<S: Soc> Machine<S> {
     pub fn new(soc: S, clock: Clock, trace: Trace) -> Self {
+        Self::with_cpu(Cpu::reset(), soc, clock, trace)
+    }
+
+    pub fn new_cortex_a7(soc: S, clock: Clock, trace: Trace, cbar: u32) -> Self {
         Self {
-            cpu: Cpu::reset(),
+            instruction_ns: CORTEX_A7_NANOSECONDS_PER_INSTRUCTION,
+            quantum: CORTEX_A7_QUANTUM,
+            ..Self::with_cpu(Cpu::reset_cortex_a7(cbar), soc, clock, trace)
+        }
+    }
+
+    fn with_cpu(cpu: Cpu, soc: S, clock: Clock, trace: Trace) -> Self {
+        Self {
+            cpu,
             soc,
             clock,
             trace,
             instructions: 0,
             fast_forward: true,
+            instruction_ns: NANOSECONDS_PER_INSTRUCTION,
+            quantum: QUANTUM,
+            next_look_ns: 0,
             drain_soc_events: true,
             idle_timer_reads: 0,
             trace_error: None,
         }
     }
 
+    /// Until when the processor sleeps if nobody wakes it. `None` if it is
+    /// awake.
+    pub fn sleeps_until_ns(&mut self) -> Option<u64> {
+        if !self.cpu.halted {
+            return None;
+        }
+        let now = self.clock.now();
+        self.cpu.cp15.tick_timers(now);
+        if self.soc.irq_pending() || self.soc.fiq_pending() {
+            return None;
+        }
+        let timer = self.cpu.cp15.next_timer_ns(now);
+        let events = [self.soc.next_event_ns(), timer];
+        Some(events.into_iter().flatten().min().unwrap_or(u64::MAX))
+    }
+
     pub fn step_once(&mut self) -> Result<(), StopReason> {
-        if self.cpu.halted || self.instructions.is_multiple_of(QUANTUM) {
+        if self.cpu.halted || self.instructions & (self.quantum - 1) == 0 {
+            self.cpu.cp15.tick_timers(self.clock.now());
             self.soc.tick();
+            self.next_look_ns = self.clock.now() + self.quantum * self.instruction_ns;
             if self.drain_soc_events {
                 for event in self.soc.take_trace_events() {
                     if let Err(err) = self.trace.firmware_event(format_args!("{event}")) {
@@ -62,27 +106,42 @@ impl<S: Soc> Machine<S> {
                 }
             }
             if self.soc.take_reset() {
+                let arch = self.cpu.cp15.arch;
+                let cbar = self.cpu.cp15.cbar;
+                let cntp_irq = self.cpu.cp15.cntp_irq.clone();
+                let cntv_irq = self.cpu.cp15.cntv_irq.clone();
+                let timer_hz = self.cpu.cp15.timer_hz;
                 self.soc.reset();
-                self.cpu = Cpu::reset();
+                self.cpu = match arch {
+                    crate::cp15::ArmArch::Armv6 => Cpu::reset(),
+                    crate::cp15::ArmArch::Armv7A => Cpu::reset_cortex_a7(cbar),
+                };
+                self.cpu.cp15.timer_hz = timer_hz;
+                if let (Some(p), Some(v)) = (cntp_irq, cntv_irq) {
+                    self.cpu.cp15.attach_timer_irqs(p, v);
+                }
                 if let Err(err) = self.trace.event(format_args!("RESET")) {
                     return Err(StopReason::Trace(err));
                 }
             }
         }
 
-        // On ARMv6, WFI wakes on masked or unmasked pending IRQ/FIQ.
+        // On ARMv6/v7, WFI wakes on masked or unmasked pending IRQ/FIQ.
         if self.cpu.halted
             && !self.soc.irq_pending()
             && !self.soc.fiq_pending()
             && self.fast_forward
         {
             let now = self.clock.now();
-            let target = self
-                .soc
-                .next_event_ns()
-                .filter(|&t| t > now)
-                .unwrap_or(now + 100_000);
+            let soc_next = self.soc.next_event_ns().filter(|&t| t > now);
+            let timer_next = self.cpu.cp15.next_timer_ns(now).filter(|&t| t > now);
+            let target = match (soc_next, timer_next) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => now + 100_000,
+            };
             self.clock.advance(target - now);
+            self.cpu.cp15.tick_timers(self.clock.now());
             self.soc.tick();
             self.instructions += 1;
             return Ok(());
@@ -99,6 +158,7 @@ impl<S: Soc> Machine<S> {
             clock: &self.clock,
             trace: &mut self.trace,
             fast_forward: self.fast_forward,
+            instruction_ns: self.instruction_ns,
             idle_timer_reads: &mut self.idle_timer_reads,
             trace_error: &mut self.trace_error,
             recent,
@@ -132,6 +192,7 @@ struct MachineEnv<'a, S: Soc> {
     clock: &'a Clock,
     trace: &'a mut Trace,
     fast_forward: bool,
+    instruction_ns: u64,
     idle_timer_reads: &'a mut u32,
     trace_error: &'a mut Option<io::Error>,
     recent: Option<&'a mut Recent>,
@@ -149,7 +210,7 @@ impl<S: Soc> MachineEnv<'_, S> {
     /// looks at them needs that, not every instruction.
     fn catch_up(&mut self) {
         let behind = self.retired - self.passed;
-        self.clock.advance(behind * NANOSECONDS_PER_INSTRUCTION);
+        self.clock.advance(behind * self.instruction_ns);
         self.passed = self.retired;
         self.trace.at = Pc::Flat(u64::from(self.pc));
     }
@@ -348,6 +409,21 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         }
     }
 
+    fn clock_now_ns(&self) -> u64 {
+        self.clock.now()
+    }
+
+    fn poll_timer(&mut self) {
+        self.catch_up();
+        if self.fast_forward {
+            *self.idle_timer_reads = self.idle_timer_reads.saturating_add(1);
+            if *self.idle_timer_reads >= 32 {
+                self.clock.advance(50_000);
+                self.soc.tick();
+            }
+        }
+    }
+
     fn irq_pending(&mut self) -> bool {
         self.soc.irq_pending()
     }
@@ -391,11 +467,11 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             return 0;
         }
         self.catch_up();
-        let round_ns = u64::from(instructions) * NANOSECONDS_PER_INSTRUCTION;
+        let round_ns = u64::from(instructions) * self.instruction_ns;
         let now = self.clock.now();
         let rounds = self.soc.next_event_ns().map_or(rounds, |at| {
             // The running instruction still has to end.
-            let room = at.saturating_sub(now + NANOSECONDS_PER_INSTRUCTION) / round_ns;
+            let room = at.saturating_sub(now + self.instruction_ns) / round_ns;
             u32::try_from(room).map_or(rounds, |room| room.min(rounds))
         });
         self.clock.advance(u64::from(rounds) * round_ns);
@@ -429,8 +505,20 @@ impl<S: Soc> Runnable for Machine<S> {
 
     fn burst(&mut self, limit: u64, recent: &mut Recent) -> Result<(), StopReason> {
         // The next multiple is the step that ticks the devices.
-        let until = limit.min(self.instructions.next_multiple_of(QUANTUM));
-        if self.instructions >= until || self.cpu.halted {
+        let until = limit.min(self.instructions.next_multiple_of(self.quantum));
+        if self.cpu.halted {
+            // Someone else runs the clock. Sleep until the devices need a look,
+            // which is a step.
+            if !self.fast_forward
+                && self.clock.now() < self.next_look_ns
+                && !self.soc.irq_pending()
+                && !self.soc.fiq_pending()
+            {
+                self.instructions = self.instructions.max(limit);
+            }
+            return Ok(());
+        }
+        if self.instructions >= until {
             return Ok(());
         }
         self.run(until, Some(recent))

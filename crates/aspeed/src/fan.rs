@@ -1,4 +1,4 @@
-//! AST2500 PWM and fan tachometer controller (`0x1e78_6000`), with the fans.
+//! ASPEED PWM and fan tachometer controllers (AST2500 and AST2600), with the fans.
 
 use femu_bus::{Clock, Device, Width};
 
@@ -48,7 +48,7 @@ impl Fan {
     }
 
     /// Moves the speed toward what `duty` percent asks for.
-    fn turn(&mut self, duty: u32, elapsed_ns: u64) {
+    pub fn turn(&mut self, duty: u32, elapsed_ns: u64) {
         const SPIN_UP_NS: f64 = 1.5e9;
         let target = if self.stuck {
             0.0
@@ -211,6 +211,172 @@ impl Device for FanController {
     }
 }
 
+/// AST2600 16-channel PWM and fan tachometer controller (`0x1e61_0000`).
+///
+/// Each channel occupies 0x10 bytes:
+/// - `+0x00`: `PWM_CTRL` (`BIT(16)` clk_en, `BIT(14)` inverse, `BIT(12)` pin_en)
+/// - `+0x04`: `PWM_DUTY_CYCLE` (`[31:24]` period, `[15:8]` falling, `[7:0]` rising)
+/// - `+0x08`: `TACH_CTRL` (`BIT(28)` enable, `[23:20]` clk_div_t -> divisor = 4^n)
+/// - `+0x0c`: `TACH_STS` (`BIT(20)` full_measurement, `[19:0]` counter value)
+pub const AST2600_FANS: usize = 16;
+const AST2600_PWM_CLK_EN: u32 = 1 << 16;
+const AST2600_PWM_INVERSE: u32 = 1 << 14;
+const AST2600_PWM_PIN_EN: u32 = 1 << 12;
+const AST2600_TACH_EN: u32 = 1 << 28;
+const AST2600_TACH_FULL: u32 = 1 << 20;
+const AST2600_TACH_VALUE_MASK: u32 = 0xf_ffff;
+/// AST2600 PWM/tach input clock (AHB = 200 MHz).
+const AST2600_TACH_HZ: u64 = 200_000_000;
+
+pub struct Ast2600FanController {
+    pub(crate) regs: [u32; AST2600_FANS * 4],
+    fans: [Option<Fan>; AST2600_FANS],
+    /// Which PWM/fan index each tachometer input reads (default: 1:1).
+    tach_fan: [usize; AST2600_FANS],
+    clock: Clock,
+    updated_ns: u64,
+}
+
+impl Ast2600FanController {
+    pub fn new(clock: Clock) -> Self {
+        Self {
+            regs: [0; AST2600_FANS * 4],
+            fans: [None; AST2600_FANS],
+            tach_fan: std::array::from_fn(|i| i),
+            updated_ns: clock.now(),
+            clock,
+        }
+    }
+
+    /// Routes tachometer input `tach` to read the fan attached to PWM `pwm`.
+    pub fn set_tach_fan(&mut self, tach: usize, pwm: usize) {
+        if tach < AST2600_FANS && pwm < AST2600_FANS {
+            self.tach_fan[tach] = pwm;
+        }
+    }
+
+    pub fn attach(&mut self, channel: usize, fan: Fan) {
+        if let Some(slot) = self.fans.get_mut(channel) {
+            *slot = Some(fan);
+        }
+    }
+
+    pub fn fan(&mut self, channel: usize) -> Option<&mut Fan> {
+        self.fans.get_mut(channel)?.as_mut()
+    }
+
+    /// Duty cycle of `channel` in percent (0..=100).
+    /// An unenabled pin floats high (100% speed for standard 4-wire fans).
+    pub fn duty(&self, channel: usize) -> u32 {
+        if channel >= AST2600_FANS {
+            return 0;
+        }
+        let ctrl = self.regs[channel * 4];
+        if ctrl & AST2600_PWM_PIN_EN == 0 {
+            return 100;
+        }
+        let raw = if ctrl & AST2600_PWM_CLK_EN == 0 {
+            0
+        } else {
+            let duty_reg = self.regs[channel * 4 + 1];
+            let period = (duty_reg >> 24) & 0xff;
+            let falling = (duty_reg >> 8) & 0xff;
+            let rising = duty_reg & 0xff;
+            match falling.wrapping_sub(rising) & 0xff {
+                0 => 100,
+                on => (on * 100).div_ceil(period + 1).min(100),
+            }
+        };
+        if ctrl & AST2600_PWM_INVERSE != 0 {
+            100 - raw
+        } else {
+            raw
+        }
+    }
+
+    pub fn tick(&mut self) {
+        let now = self.clock.now();
+        let elapsed = now - self.updated_ns;
+        if elapsed < 10_000_000 {
+            return;
+        }
+        self.updated_ns = now;
+        for ch in 0..AST2600_FANS {
+            let duty = self.duty(ch);
+            if let Some(fan) = &mut self.fans[ch] {
+                fan.turn(duty, elapsed);
+            }
+        }
+    }
+
+    fn tach_sts(&self, channel: usize) -> u32 {
+        let tach_ctrl = self.regs[channel * 4 + 2];
+        if tach_ctrl & AST2600_TACH_EN == 0 {
+            return 0;
+        }
+        let fan_idx = self.tach_fan[channel];
+        let rpm = self.fans[fan_idx].map_or(0, |f| u64::from(f.rpm()));
+        if rpm == 0 {
+            return 0;
+        }
+        let div_n = ((tach_ctrl >> 20) & 0xf).min(11);
+        let divisor = 1u64 << (div_n * 2);
+        let count = (AST2600_TACH_HZ * 60)
+            .checked_div(rpm * PULSES * divisor)
+            .map_or(AST2600_TACH_VALUE_MASK, |c| {
+                (c as u32).min(AST2600_TACH_VALUE_MASK)
+            });
+        AST2600_TACH_FULL | count
+    }
+}
+
+impl Device for Ast2600FanController {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let at = (offset & !3) as usize;
+        let idx = at / 4;
+        let word = if idx < self.regs.len() {
+            if idx % 4 == 3 {
+                self.tach_sts(idx / 4)
+            } else {
+                self.regs[idx]
+            }
+        } else {
+            0
+        };
+        u64::from(word) >> ((offset & 3) * 8) & width.mask()
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let idx = (offset as usize) / 4;
+        let Some(reg) = self.regs.get_mut(idx) else {
+            return;
+        };
+        let shift = (offset & 3) * 8;
+        let mask = (width.mask() << shift) as u32;
+        *reg = (*reg & !mask) | ((value << shift) as u32 & mask);
+    }
+
+    fn reset(&mut self) {
+        self.regs = [0; AST2600_FANS * 4];
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        let at = (offset & !3) as usize;
+        let ch = at / 0x10;
+        if ch >= AST2600_FANS {
+            return None;
+        }
+        let reg = match at % 0x10 {
+            0x00 => "pwm_ctrl",
+            0x04 => "pwm_duty",
+            0x08 => "tach_ctrl",
+            0x0c => "tach_sts",
+            _ => return None,
+        };
+        Some(format!("{reg}[{ch}]"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +420,32 @@ mod tests {
         clock.advance(20_000_000_000);
         fans.tick();
         assert!(rpm(&mut fans) < 200);
+    }
+
+    #[test]
+    fn ast2600_fan_follows_duty_and_reports_tach_rpm() {
+        let clock = Clock::new();
+        let mut fans = Ast2600FanController::new(clock.clone());
+        fans.attach(3, Fan::new(10_000));
+        // Channel 3: offset 0x30 (PWM_CTRL), 0x34 (PWM_DUTY), 0x38 (TACH_CTRL), 0x3c (TACH_STS)
+        fans.write(
+            0x30,
+            Width::B4,
+            u64::from(AST2600_PWM_PIN_EN | AST2600_PWM_CLK_EN),
+        );
+        // period = 255, falling = 128, rising = 0 -> 50% duty
+        fans.write(0x34, Width::B4, (0xff << 24) | (128 << 8));
+        assert_eq!(fans.duty(3), 50);
+
+        // Enable tach with divisor = 1024 (div_n = 5 -> 4^5 = 1024)
+        fans.write(0x38, Width::B4, u64::from(AST2600_TACH_EN | (5 << 20)));
+        clock.advance(20_000_000_000);
+        fans.tick();
+
+        let sts = fans.read(0x3c, Width::B4) as u32;
+        assert_ne!(sts & AST2600_TACH_FULL, 0);
+        let count = sts & AST2600_TACH_VALUE_MASK;
+        let rpm = (AST2600_TACH_HZ * 60) / (u64::from(count) * 1024 * 2);
+        assert!(rpm.abs_diff(5_000) < 50, "expected ~5000 RPM, got {rpm}");
     }
 }

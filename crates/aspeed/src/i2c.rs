@@ -1,6 +1,6 @@
 //! ASPEED AST2500 14-bus I2C controller (`0x1e78_a000`, VIC IRQ 12).
 
-use femu_bus::{Device, Line, Width};
+use femu_bus::{Clock, Device, Line, Width};
 use femu_i2c::I2cBus;
 use femu_i2c::server::Eeprom16;
 
@@ -39,6 +39,7 @@ struct BusState {
     dma_addr: u32,
     dma_len: u32,
     pending_dma: Option<DmaOp>,
+    in_flight: Option<InFlight>,
     /// What the board has on the bus.
     parts: I2cBus,
     /// The part that acknowledged the last START.
@@ -71,9 +72,20 @@ impl BusState {
     }
 }
 
-const BUS_COUNT: usize = 14;
+/// Nine bits at 100 kHz, the speed board device trees choose.
+const BYTE_NS: u64 = 90_000;
 
-/// Valid AST2500 I2C bus index (`0..14`).
+/// A command whose bytes are still on the wire.
+#[derive(Clone, Copy)]
+struct InFlight {
+    done_ns: u64,
+    status: u32,
+}
+
+const AST2500_BUS_COUNT: usize = 14;
+const MAX_BUS_COUNT: usize = 16;
+
+/// Valid ASPEED I2C bus index (`0..14` on AST2500, `0..16` on AST2600).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct I2cBusId(u8);
 
@@ -87,11 +99,11 @@ impl TryFrom<usize> for I2cBusId {
     type Error = String;
 
     fn try_from(bus: usize) -> Result<Self, Self::Error> {
-        if bus < BUS_COUNT {
+        if bus < MAX_BUS_COUNT {
             Ok(Self(bus as u8))
         } else {
             Err(format!(
-                "I2C bus {bus} out of range (expected 0..{BUS_COUNT})"
+                "I2C bus {bus} out of range (expected 0..{MAX_BUS_COUNT})"
             ))
         }
     }
@@ -122,15 +134,46 @@ impl TryFrom<u8> for Addr7 {
 }
 
 pub struct AspeedI2c {
-    buses: [BusState; BUS_COUNT],
-    irq: Line,
+    buses: Vec<BusState>,
+    shared_irq: Option<Line>,
+    bus_irqs: Vec<Line>,
+    /// The time bytes take on the wire is counted with this. Without it a
+    /// command completes at once.
+    clock: Option<Clock>,
+    ast2600: bool,
+    global_ctrl: u32,
+    global_clk_div: u32,
 }
 
 impl AspeedI2c {
+    /// AST2500 14-bus I2C controller with a single shared VIC IRQ.
     pub fn new(irq: Line) -> Self {
         Self {
-            buses: std::array::from_fn(|_| BusState::default()),
-            irq,
+            buses: (0..AST2500_BUS_COUNT)
+                .map(|_| BusState::default())
+                .collect(),
+            shared_irq: Some(irq),
+            bus_irqs: Vec::new(),
+            clock: None,
+            ast2600: false,
+            global_ctrl: 0,
+            global_clk_div: 0,
+        }
+    }
+
+    /// AST2600 16-bus I2C controller (`0x080 + bus * 0x80`) with per-bus GIC IRQs.
+    ///
+    /// Linux asks for the next byte before it acknowledges the last one, so the
+    /// next one must not be there already.
+    pub fn new_ast2600(bus_irqs: [Line; 16], clock: Clock) -> Self {
+        Self {
+            buses: (0..MAX_BUS_COUNT).map(|_| BusState::default()).collect(),
+            shared_irq: None,
+            bus_irqs: bus_irqs.to_vec(),
+            clock: Some(clock),
+            ast2600: true,
+            global_ctrl: 0,
+            global_clk_div: 0,
         }
     }
 
@@ -196,15 +239,41 @@ impl AspeedI2c {
         }
     }
 
+    /// Completes the commands whose bytes are through by now.
+    pub fn tick(&mut self) {
+        let Some(now) = self.clock.as_ref().map(Clock::now) else {
+            return;
+        };
+        let mut any = false;
+        for bus in &mut self.buses {
+            if let Some(done) = bus.in_flight.take_if(|command| command.done_ns <= now) {
+                bus.intr_sts |= done.status;
+                bus.cmd_sts = 0;
+                any = true;
+            }
+        }
+        if any {
+            self.update_irq();
+        }
+    }
+
+    pub fn next_event_ns(&self) -> Option<u64> {
+        let commands = self.buses.iter().filter_map(|bus| bus.in_flight);
+        commands.map(|command| command.done_ns).min()
+    }
+
+    /// A command that is still on the wire is saved as completed.
     pub(crate) fn save_state(&self, out: &mut Vec<u8>) {
         for b in &self.buses {
+            let done = b.in_flight.map_or(0, |command| command.status);
+            let cmd_sts = if b.in_flight.is_some() { 0 } else { b.cmd_sts };
             for v in [
                 b.fun_ctrl,
                 b.ac_timing1,
                 b.ac_timing2,
                 b.intr_ctrl,
-                b.intr_sts,
-                b.cmd_sts,
+                b.intr_sts | done,
+                cmd_sts,
                 b.byte_buf,
                 b.dma_addr,
                 b.dma_len,
@@ -249,6 +318,7 @@ impl AspeedI2c {
             b.dma_addr = r32(data)?;
             b.dma_len = r32(data)?;
             b.pending_dma = None;
+            b.in_flight = None;
             b.active = None;
         }
         self.update_irq();
@@ -266,12 +336,24 @@ impl AspeedI2c {
     }
 
     fn update_irq(&self) {
-        self.irq.set(self.global_status() != 0);
+        if let Some(irq) = &self.shared_irq {
+            irq.set(self.global_status() != 0);
+        }
+        for (b, line) in self.buses.iter().zip(&self.bus_irqs) {
+            line.set((b.intr_sts & b.intr_ctrl) != 0);
+        }
     }
 
-    fn decode_bus(offset: u64) -> Option<(usize, u64)> {
+    fn decode_bus(&self, offset: u64) -> Option<(usize, u64)> {
         let off = offset & !3;
-        if (0x040..0x200).contains(&off) {
+        if self.ast2600 {
+            if (0x080..0x880).contains(&off) {
+                let idx = ((off - 0x080) / 0x80) as usize;
+                Some((idx, off & 0x7f))
+            } else {
+                None
+            }
+        } else if (0x040..0x200).contains(&off) {
             let idx = ((off - 0x040) / 0x40) as usize;
             Some((idx, off & 0x3f))
         } else if (0x300..0x4c0).contains(&off) {
@@ -289,7 +371,15 @@ impl Device for AspeedI2c {
         if off == 0x00 {
             return u64::from(self.global_status());
         }
-        let Some((idx, reg)) = Self::decode_bus(off) else {
+        if self.ast2600 {
+            if off == 0x0c {
+                return u64::from(self.global_ctrl);
+            }
+            if off == 0x10 {
+                return u64::from(self.global_clk_div);
+            }
+        }
+        let Some((idx, reg)) = self.decode_bus(off) else {
             return 0;
         };
         let b = &self.buses[idx];
@@ -311,7 +401,17 @@ impl Device for AspeedI2c {
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
         let off = offset & !3;
         let v = value as u32;
-        let Some((idx, reg)) = Self::decode_bus(off) else {
+        if self.ast2600 {
+            if off == 0x0c {
+                self.global_ctrl = v;
+                return;
+            }
+            if off == 0x10 {
+                self.global_clk_div = v;
+                return;
+            }
+        }
+        let Some((idx, reg)) = self.decode_bus(off) else {
             return;
         };
         let b = &mut self.buses[idx];
@@ -369,8 +469,19 @@ impl Device for AspeedI2c {
                     b.stop();
                     sts |= INTR_NORMAL_STOP;
                 }
-                b.intr_sts |= sts;
-                b.cmd_sts = 0;
+                if let Some(clock) = self.clock.as_ref().filter(|_| !defer_stop) {
+                    // START sends the address.
+                    let bytes = [CMD_M_START, CMD_M_RX].map(|bit| u64::from(v & bit != 0));
+                    let bytes = bytes.iter().sum::<u64>().max(1);
+                    b.in_flight = Some(InFlight {
+                        done_ns: clock.now() + bytes * BYTE_NS,
+                        status: sts,
+                    });
+                    b.cmd_sts = v & 0xff;
+                } else {
+                    b.intr_sts |= sts;
+                    b.cmd_sts = 0;
+                }
             }
             0x20 => b.byte_buf = (b.byte_buf & !0xff) | (v & 0xff),
             0x24 => b.dma_addr = v,
@@ -385,7 +496,7 @@ impl Device for AspeedI2c {
         if off == 0x00 {
             return Some("i2c_global_irq".into());
         }
-        let (idx, reg) = Self::decode_bus(off)?;
+        let (idx, reg) = self.decode_bus(off)?;
         let r = match reg {
             0x00 => "fun_ctrl",
             0x0c => "intr_ctrl",
@@ -413,6 +524,30 @@ impl Device for AspeedI2c {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The order in which `i2c-aspeed.c` of Linux reads more than one byte.
+    #[test]
+    fn a_byte_arrives_after_the_last_one_is_acknowledged() {
+        let clock = Clock::new();
+        let lines = std::array::from_fn(|_| Line::default());
+        let mut i2c = AspeedI2c::new_ast2600(lines, clock.clone());
+        let bus = I2cBusId::try_from(14).unwrap();
+        i2c.attach_eeprom(bus, Addr7::try_from(0x50).unwrap(), vec![0x11, 0x22]);
+        let at = 0x80 + 14 * 0x80;
+        i2c.write(at + 0x20, Width::B4, 0xa1);
+        let start = CMD_M_START | CMD_M_TX | CMD_M_RX;
+        i2c.write(at + 0x14, Width::B4, start.into());
+        assert_eq!(i2c.read(at + 0x10, Width::B4), 0);
+        for (byte, next) in [(0x11, CMD_M_RX), (0x22, CMD_M_STOP)] {
+            clock.advance(2 * BYTE_NS);
+            i2c.tick();
+            let status = i2c.read(at + 0x10, Width::B4) as u32;
+            assert_ne!(status & INTR_RX_DONE, 0);
+            assert_eq!(i2c.read(at + 0x20, Width::B4) >> 8, byte);
+            i2c.write(at + 0x14, Width::B4, next.into());
+            i2c.write(at + 0x10, Width::B4, status.into());
+        }
+    }
 
     #[test]
     fn dma_16bit_eeprom_read_on_bus7() {

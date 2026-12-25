@@ -66,6 +66,7 @@ pub const DEFAULT_MMCONF_BASE: u64 = 0xe000_0000;
 const MMCONF_BUS_BITS: u64 = 8; // 256 buses (256 MiB)
 const MMCONF_MSR_RESET: u64 = DEFAULT_MMCONF_BASE | (MMCONF_BUS_BITS << 2) | 1;
 
+const MSR_PSTATE_0: u32 = 0xc001_0064;
 const MSR_MMIO_CONF_BASE: u32 = 0xc001_0058;
 
 const BRAND: BrandString = BrandString::new(b"AMD Ryzen 9 8945HS w/ Radeon 780M Graphics     \0");
@@ -238,17 +239,17 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
         MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
         MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
-        MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_08a0), // PSTATE_0 (En=1, DfsId=8, Fid=0xa0 -> 4000 MHz)
-        MsrSpec::rw(0xc001_0073, 0).with_mask(0xffff),   // CStateBaseAddr
-        MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000), // SMM_BASE
-        MsrSpec::rw(0xc001_0112, 0),                     // SMM_TSEG_BASE
-        MsrSpec::rw(0xc001_0113, 0),                     // SMM_TSEG_MASK
-        MsrSpec::rw(0xc001_0114, 0),                     // VM_CR
-        MsrSpec::rw(0xc001_0115, 0),                     // IGNNE
-        MsrSpec::rw(0xc001_0116, 0),                     // SMM_CTL
-        MsrSpec::rw(0xc001_0117, 0),                     // VM_HSAVE_PA
-        MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO (1.0)
-        MsrSpec::rw(0xc001_0140, 0),                     // OS_VW_ID_LENGTH
+        MsrSpec::rw(MSR_PSTATE_0, 0x8000_0138_0000_08a0), // PSTATE_0 (En=1, DfsId=8, Fid=0xa0 -> 4000 MHz)
+        MsrSpec::rw(0xc001_0073, 0).with_mask(0xffff),    // CStateBaseAddr
+        MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000),  // SMM_BASE
+        MsrSpec::rw(0xc001_0112, 0),                      // SMM_TSEG_BASE
+        MsrSpec::rw(0xc001_0113, 0),                      // SMM_TSEG_MASK
+        MsrSpec::rw(0xc001_0114, 0),                      // VM_CR
+        MsrSpec::rw(0xc001_0115, 0),                      // IGNNE
+        MsrSpec::rw(0xc001_0116, 0),                      // SMM_CTL
+        MsrSpec::rw(0xc001_0117, 0),                      // VM_HSAVE_PA
+        MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000),  // TSC_RATIO (1.0)
+        MsrSpec::rw(0xc001_0140, 0),                      // OS_VW_ID_LENGTH
         // IBS. The registers are there; femu takes no samples, so nothing
         // ever sets their valid bits. IBS_CTL is read-only with the IBS
         // interrupt on extended LVT 0 (APIC500, the PPR's convention):
@@ -501,6 +502,21 @@ pub fn cpu_model_for_sockets(
             MsrSpec::rw(0x83e, 0),           // IA32_X2APIC_DIV_CONF
         ]);
     }
+    let tsc_mhz = match soc {
+        AmdSoc::Phoenix => 4000,
+        AmdSoc::Siena => 2650,
+        AmdSoc::Genoa => 3250,
+        AmdSoc::Turin => 3550,
+    };
+    // PSTATE_0, from which software takes the frequency of the TSC. Zen 5
+    // counts in 5 MHz; before, it is 25 MHz with a divider of 8/8.
+    let pstate = match soc {
+        AmdSoc::Turin => 0x8000_0138_0000_0000 | (tsc_mhz / 5),
+        _ => 0x8000_0138_0000_0800 | (tsc_mhz / 25),
+    };
+    if let Some(spec) = cpu_msrs.iter_mut().find(|m| m.index == MSR_PSTATE_0) {
+        *spec = MsrSpec::rw(MSR_PSTATE_0, pstate);
+    }
     match soc {
         AmdSoc::Phoenix => ryzen_8945hs_with_cores(cores_per_socket),
         AmdSoc::Siena => CpuModel {
@@ -510,7 +526,7 @@ pub fn cpu_model_for_sockets(
             msrs: cpu_msrs,
             cores: total_cores,
             topology,
-            tsc_mhz: 2650,
+            tsc_mhz,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
         AmdSoc::Genoa => CpuModel {
@@ -520,7 +536,7 @@ pub fn cpu_model_for_sockets(
             msrs: cpu_msrs,
             cores: total_cores,
             topology,
-            tsc_mhz: 3250,
+            tsc_mhz,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
         AmdSoc::Turin => CpuModel {
@@ -530,7 +546,7 @@ pub fn cpu_model_for_sockets(
             msrs: cpu_msrs,
             cores: total_cores,
             topology,
-            tsc_mhz: 3550,
+            tsc_mhz,
             smm_format: femu_pc::SmmFormat::Amd64,
         },
     }
@@ -1766,6 +1782,16 @@ impl Default for PhoenixConfig {
 }
 
 impl Phoenix {
+    /// The flash part a board has for an image of this size.
+    pub fn flash_part(image: Vec<u8>) -> NorFlash {
+        let flash_cfg = if image.len() > 16 * 1024 * 1024 {
+            NorFlashConfig::w25q256jv()
+        } else {
+            NorFlashConfig::w25q128jv()
+        };
+        NorFlash::from_bytes(image, flash_cfg)
+    }
+
     pub fn new(
         flash_bytes: Vec<u8>,
         boot: PspBootImage,
@@ -1782,13 +1808,40 @@ impl Phoenix {
         console: Box<dyn Write>,
         config: PhoenixConfig,
     ) -> Self {
+        Self::on_flash(
+            Self::flash_part(flash_bytes),
+            None,
+            boot,
+            clock,
+            console,
+            config,
+        )
+    }
+
+    /// Powers on with a flash part that others may share. `recycled` is the
+    /// memory of an earlier machine, which saves allocating it again.
+    pub fn on_flash(
+        nor_flash: NorFlash,
+        recycled: Option<Ram>,
+        boot: PspBootImage,
+        clock: Clock,
+        console: Box<dyn Write>,
+        config: PhoenixConfig,
+    ) -> Self {
         let cores = config.cores.get();
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
+        let mut ram = match recycled {
+            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
+                ram.clear();
+                ram
+            }
+            _ => Ram::new(DEFAULT_TOM as usize),
+        };
         let mut espi_mmio = FchEspiMmio::default();
-        if config.soc == AmdSoc::Phoenix
-            && let Some(init) = boot.espi_init(&flash_bytes)
-        {
-            espi_mmio.apply_espi_init(init);
+        if config.soc == AmdSoc::Phoenix {
+            let image = nor_flash.snapshot(0, nor_flash.len());
+            if let Some(init) = boot.espi_init(&image) {
+                espi_mmio.apply_espi_init(init);
+            }
         }
 
         // 1. Copy decompressed BIOS entry 0x62 into RAM at reset_dst.
@@ -2046,13 +2099,7 @@ impl Phoenix {
         fch_mmio.write(0x732, Width::B1, 0x20);
         fch_mmio.write(0x748, Width::B1, 0x20);
 
-        let flash_len = flash_bytes.len();
-        let flash_cfg = if flash_len > 16 * 1024 * 1024 {
-            NorFlashConfig::w25q256jv()
-        } else {
-            NorFlashConfig::w25q128jv()
-        };
-        let nor_flash = NorFlash::from_bytes(flash_bytes, flash_cfg);
+        let flash_len = nor_flash.len();
         let ext_addr =
             if config.soc != AmdSoc::Phoenix && flash_len >= 2 * crate::psp_boot::ROM_HALF_SIZE {
                 (boot.flash_window_base >> 24) as u8
@@ -2566,6 +2613,15 @@ impl Phoenix {
 
     pub fn nvme_disk_bytes(&self) -> Option<Vec<u8>> {
         self.m2.first()?.drive.as_ref().map(Nvme::disk_bytes)
+    }
+
+    /// Returns the framebuffer of the first attached ASPEED VGA endpoint, if enabled.
+    pub fn vga_screen(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.pcie_slots.iter().find_map(|slot| {
+            (&*slot.endpoint as &dyn std::any::Any)
+                .downcast_ref::<femu_aspeed::host::AstVga>()
+                .and_then(femu_aspeed::host::AstVga::screen)
+        })
     }
 
     pub fn reset_pending(&self) -> bool {
@@ -4586,6 +4642,21 @@ mod tests {
             "Unmapped read MEM+e0001000/4",
         ] {
             assert_eq!(audit.gaps.get(key), Some(&1), "{key}");
+        }
+    }
+
+    /// The arithmetic of the PPRs' `PStateDef`.
+    #[test]
+    fn software_finds_the_frequency_the_tsc_runs_at() {
+        for soc in [AmdSoc::Phoenix, AmdSoc::Siena, AmdSoc::Genoa, AmdSoc::Turin] {
+            let cpu = cpu_model_for(soc, CoreCount::ONE);
+            let spec = cpu.msrs.iter().find(|m| m.index == MSR_PSTATE_0);
+            let pstate = spec.unwrap().reset;
+            let mhz = match soc {
+                AmdSoc::Turin => (pstate & 0xfff) * 5,
+                _ => (pstate & 0xff) * 25 * 8 / (pstate >> 8 & 0x3f),
+            };
+            assert_eq!(mhz, cpu.tsc_mhz);
         }
     }
 

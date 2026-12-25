@@ -19,19 +19,31 @@ pub struct Scu {
     pub(crate) rng: u32,
     /// SCU04 MAC1 (bit 0) / MAC2 (bit 1) reset bits that rose since the SoC last looked.
     pub(crate) mac_reset_edges: u8,
+    /// Board hardware strap (`SCU70`) latched on reset.
+    initial_hwstrap: u32,
 }
 
+/// Default AST2500 A2 strap value for boards with MAC1=RMII/NC-SI, MAC2=RGMII,
+/// Super I/O enabled at 0x2e, 24 MHz CLKIN, SPI boot (MJ11-EC1, Tyan S8030).
+pub const HWSTRAP_AST2500_DEFAULT: u32 = 0xf100_d28a;
+
 impl Scu {
-    /// Creates an AST2500 SCU seeded with live MJ11-EC1 straps and silicon revision.
-    pub fn mj11() -> Self {
+    /// Creates an AST2500 SCU seeded with the given board hardware straps (`SCU70`).
+    pub fn with_hwstrap(hwstrap: u32) -> Self {
         let mut s = Self {
             unlocked: false,
             regs: [0; 0x80],
             rng: 0x1357_9bdf,
             mac_reset_edges: 0,
+            initial_hwstrap: hwstrap,
         };
         s.reset();
         s
+    }
+
+    /// Creates an AST2500 SCU seeded with live MJ11-EC1 straps and silicon revision.
+    pub fn mj11() -> Self {
+        Self::with_hwstrap(HWSTRAP_AST2500_DEFAULT)
     }
 
     fn set_raw(&mut self, offset: usize, val: u32) {
@@ -120,7 +132,7 @@ impl Device for Scu {
         self.set_raw(0x18, 0x003d_0000); // m_pll
         self.set_raw(0x24, 0x9300_0400); // h_pll (792 MHz)
         self.set_raw(0x3c, 0x0000_0001); // power-on reset flag
-        self.set_raw(0x70, 0xf100_d28a); // MJ11 HWSTRAP
+        self.set_raw(0x70, self.initial_hwstrap);
         self.set_raw(0x74, 0x0000_000e); // RNG enabled, mode 7
         self.set_raw(0x7c, 0x0403_0303); // AST2500 A2 silicon rev
     }
@@ -300,13 +312,10 @@ impl Wdt {
             .min()
     }
 
-    fn freq_hz(&self, ch: usize) -> u64 {
-        // Bit 4 = 1 MHz clock (otherwise PCLK 24 MHz)
-        if self.regs[ch * 8 + 3] & (1 << 4) != 0 {
-            1_000_000
-        } else {
-            24_000_000
-        }
+    fn freq_hz(&self, _ch: usize) -> u64 {
+        // AST2500 WDT is always clocked at 1 MHz (WDT0C bit 4 is reserved on AST2500;
+        // Linux aspeed_wdt does not set bit 4 on AST2500).
+        1_000_000
     }
 
     pub fn tick(&mut self) {

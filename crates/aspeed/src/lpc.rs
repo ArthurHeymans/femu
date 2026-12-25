@@ -8,7 +8,8 @@ use femu_core::KcsBmcSide;
 
 pub struct Lpc {
     pub(crate) regs: [u32; 0x80],
-    /// Live KCS channel linked to the host (wired to KCS3 by default, and KCS4 if host configures it).
+    /// Live KCS channels linked to the host.
+    pub(crate) kcs2: Option<KcsBmcSide>,
     pub(crate) kcs3: Option<KcsBmcSide>,
     pub(crate) kcs4: Option<KcsBmcSide>,
     events: Vec<String>,
@@ -24,6 +25,7 @@ impl Lpc {
     pub fn new(kcs3: Option<KcsBmcSide>, kcs4: Option<KcsBmcSide>) -> Self {
         let mut s = Self {
             regs: [0; 0x80],
+            kcs2: None,
             kcs3,
             kcs4,
             events: Vec::new(),
@@ -32,21 +34,36 @@ impl Lpc {
         s
     }
 
+    pub fn attach_kcs2(&mut self, kcs2: KcsBmcSide) {
+        self.kcs2 = Some(kcs2);
+    }
+
     pub fn attach_kcs3(&mut self, kcs3: KcsBmcSide) {
         self.kcs3 = Some(kcs3);
     }
 
+    /// True while any attached KCS transaction is actively progressing.
+    pub fn kcs_active(&self) -> bool {
+        self.kcs2.as_ref().is_some_and(KcsBmcSide::is_active)
+            || self.kcs3.as_ref().is_some_and(KcsBmcSide::is_active)
+            || self.kcs4.as_ref().is_some_and(KcsBmcSide::is_active)
+    }
+
     /// True while a KCS3 transaction is actively progressing (IBF set, or Read/Write state).
     pub fn kcs3_active(&self) -> bool {
-        self.kcs3.as_ref().is_some_and(KcsBmcSide::is_active)
+        self.kcs_active()
     }
 
     pub fn take_trace_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.events)
     }
 
-    /// Re-syncs KCS3/KCS4 IRQ enables from `HICR2` and `HICRB` (e.g. after snapshot load).
+    /// Re-syncs KCS2/KCS3/KCS4 IRQ enables from `HICR2` and `HICRB` (e.g. after snapshot load).
     pub(crate) fn sync_kcs_irq_enables(&mut self) {
+        let ibfie2 = (self.regs[0x08 / 4] & (1 << 2)) != 0;
+        if let Some(k) = &mut self.kcs2 {
+            k.set_irq_enable(ibfie2);
+        }
         let ibfie3 = (self.regs[0x08 / 4] & (1 << 3)) != 0;
         if let Some(k) = &mut self.kcs3 {
             k.set_irq_enable(ibfie3);
@@ -62,6 +79,17 @@ impl Device for Lpc {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         let off = (offset & !3) as usize;
         match off {
+            // KCS2: IDR2 (+0x28), ODR2 (+0x34), STR2 (+0x40)
+            0x28 => self
+                .kcs2
+                .as_mut()
+                .map(|k| u64::from(k.read_idr()))
+                .unwrap_or_else(|| u64::from(self.regs[off / 4])),
+            0x40 => self
+                .kcs2
+                .as_ref()
+                .map(|k| u64::from(k.read_str()))
+                .unwrap_or_else(|| u64::from(self.regs[off / 4])),
             // KCS3: IDR3 (+0x2c), ODR3 (+0x38), STR3 (+0x44)
             0x2c => {
                 let v = self
@@ -104,14 +132,30 @@ impl Device for Lpc {
             self.regs[off / 4] = v;
         }
         match off {
-            // HICR2 (+0x08): bit 3 = IBFIE3
+            // HICR2 (+0x08): bit 2 = IBFIE2, bit 3 = IBFIE3
             0x08 => {
+                let en2 = (v & (1 << 2)) != 0;
+                if let Some(k) = &mut self.kcs2 {
+                    k.set_irq_enable(en2);
+                }
                 let en = (v & (1 << 3)) != 0;
                 if let Some(k) = &mut self.kcs3 {
                     k.set_irq_enable(en);
                 }
-                self.events
-                    .push(format!("LPC HICR2 <= {v:#010x} (IBFIE3={en})"));
+                self.events.push(format!(
+                    "LPC HICR2 <= {v:#010x} (IBFIE2={en2}, IBFIE3={en})"
+                ));
+            }
+            // ODR2 (+0x34), STR2 (+0x40)
+            0x34 => {
+                if let Some(k) = &mut self.kcs2 {
+                    k.write_odr(v as u8);
+                }
+            }
+            0x40 => {
+                if let Some(k) = &mut self.kcs2 {
+                    k.write_str(v as u8);
+                }
             }
             // LADR3H (+0x14) / LADR3L (+0x18)
             0x14 | 0x18 => {
@@ -162,8 +206,11 @@ impl Device for Lpc {
             0x10 => "hicr4",
             0x14 => "ladr3h",
             0x18 => "ladr3l",
+            0x28 => "idr2",
             0x2c => "idr3",
+            0x34 => "odr2",
             0x38 => "odr3",
+            0x40 => "str2",
             0x44 => "str3",
             0x98 => "hicr9_uart_route",
             0x9c => "hicra_uart_route",
@@ -184,6 +231,9 @@ impl Device for Lpc {
         self.regs[0x98 / 4] = 0x0000_0a30;
         self.regs[0x9c / 4] = 0x0806_0000;
         self.regs[0xa0 / 4] = 0x4040_ff00;
+        if let Some(k) = &mut self.kcs2 {
+            k.reset();
+        }
         if let Some(k) = &mut self.kcs3 {
             k.reset();
         }

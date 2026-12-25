@@ -104,12 +104,18 @@ fn read(cpu: &Cpu, reg: u8) -> u32 {
     value.wrapping_add(if reg == 15 { 8 } else { 0 })
 }
 
-/// Writes a register from an ARM instruction, without interworking.
+/// Writes a register from an ARM data-processing instruction (`ALUWritePC`).
+/// On ARMv7-A, `ALUWritePC` interworks (switches to Thumb if bit 0 is set).
 #[inline]
 fn write(cpu: &mut Cpu, reg: u8, value: u32) {
     if reg == 15 {
-        cpu.r[15] = value & !3;
-        cpu.pc_written = true;
+        if cpu.cp15.is_v7() {
+            cpu.branch_exchange(value);
+            cpu.context_changed = true;
+        } else {
+            cpu.r[15] = value & !3;
+            cpu.pc_written = true;
+        }
     } else {
         cpu.r[usize::from(reg & 0xf)] = value;
     }
@@ -274,9 +280,9 @@ fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<
         }
         return Ok(());
     }
-    // PLD / PLI / DMB / DSB / ISB / CLREX
-    if (instr & 0xfd70_f000) == 0xf550_f000 {
-        // PLD (cache preload) -> NOP
+    // PLD / PLDW / PLI / DMB / DSB / ISB / CLREX
+    if (instr & 0xfd30_f000) == 0xf510_f000 || (instr & 0xfd70_f000) == 0xf450_f000 {
+        // PLD / PLDW / PLI (cache preload hints) -> NOP
         return Ok(());
     }
     if instr == 0xf57f_f01f {
@@ -293,8 +299,24 @@ fn exec_unconditional(cpu: &mut Cpu, _env: &mut impl Env, instr: u32) -> Result<
 
 /// Hints and MSR with an immediate.
 fn exec_misc_imm(cpu: &mut Cpu, instr: u32) {
+    // MOVW (0x0300_0000) / MOVT (0x0340_0000) on ARMv7-A
+    let op = (instr >> 20) & 0xff;
+    if op == 0x30 || op == 0x34 {
+        if !cpu.cp15.is_v7() {
+            cpu.take_exception(Exception::Undef);
+            return;
+        }
+        let rd = ((instr >> 12) & 0xf) as usize;
+        let imm16 = ((instr >> 4) & 0xf000) | (instr & 0x0fff);
+        if op == 0x30 {
+            cpu.set_reg(rd, imm16);
+        } else {
+            let low = cpu.reg(rd) & 0xffff;
+            cpu.set_reg(rd, (imm16 << 16) | low);
+        }
+        return;
+    }
     if (instr & 0x0fb0_0000) != 0x0320_0000 {
-        // MOVW / MOVT (ARMv6T2, unlikely on ARM1176, undef)
         cpu.take_exception(Exception::Undef);
         return;
     }
@@ -652,6 +674,11 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             cpu.set_reg(rd, (res >> 32) as u32);
         }
         2 => cpu.take_exception(Exception::Undef),
+        3 if !s && cpu.cp15.is_v7() => {
+            // MLS: Rd = Rn - (Rm * Rs)
+            let prod = cpu.reg(rm).wrapping_mul(cpu.reg(rs));
+            cpu.set_reg(rd, cpu.reg(rn).wrapping_sub(prod));
+        }
         4 => {
             // UMULL
             let res = u64::from(cpu.reg(rm)) * u64::from(cpu.reg(rs));
@@ -908,6 +935,137 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     let op2 = (instr >> 5) & 0x7;
     let rm = (instr & 0xf) as usize;
 
+    // Parallel addition and subtraction (ARMv6/v7, op1 in 0x01..=0x07, bits[11:8] == 0xf)
+    if (0x01..=0x07).contains(&op1) && ((instr >> 8) & 0xf) == 0xf {
+        let a = cpu.reg(rn);
+        let b = cpu.reg(rm);
+        let set_ge = |cpu: &mut Cpu, ge: u32| {
+            cpu.cpsr = (cpu.cpsr & !(0xf << 16)) | ((ge & 0xf) << 16);
+        };
+        match (op1, op2) {
+            // SADD8 / SSUB8
+            (0x01, 4 | 7) => {
+                let sub = op2 == 7;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..4 {
+                    let x = ((a >> (i * 8)) as i8) as i32;
+                    let y = ((b >> (i * 8)) as i8) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if sum >= 0 {
+                        ge |= 1 << i;
+                    }
+                    res |= ((sum as u8) as u32) << (i * 8);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // QADD8 / QSUB8 (signed saturating)
+            (0x02, 4 | 7) => {
+                let sub = op2 == 7;
+                let mut res = 0u32;
+                for i in 0..4 {
+                    let x = (a >> (i * 8)) as i8;
+                    let y = (b >> (i * 8)) as i8;
+                    let v = if sub {
+                        x.saturating_sub(y)
+                    } else {
+                        x.saturating_add(y)
+                    };
+                    res |= ((v as u8) as u32) << (i * 8);
+                }
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UADD8 / USUB8
+            (0x05, 4 | 7) => {
+                let sub = op2 == 7;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..4 {
+                    let x = ((a >> (i * 8)) & 0xff) as i32;
+                    let y = ((b >> (i * 8)) & 0xff) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if (sub && sum >= 0) || (!sub && sum >= 0x100) {
+                        ge |= 1 << i;
+                    }
+                    res |= ((sum as u8) as u32) << (i * 8);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UQADD8 / UQSUB8 (unsigned saturating)
+            (0x06, 4 | 7) => {
+                let sub = op2 == 7;
+                let mut res = 0u32;
+                for i in 0..4 {
+                    let x = (a >> (i * 8)) as u8;
+                    let y = (b >> (i * 8)) as u8;
+                    let v = if sub {
+                        x.saturating_sub(y)
+                    } else {
+                        x.saturating_add(y)
+                    };
+                    res |= u32::from(v) << (i * 8);
+                }
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // SADD16 / SSUB16
+            (0x01, 0 | 3) => {
+                let sub = op2 == 3;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..2 {
+                    let x = ((a >> (i * 16)) as i16) as i32;
+                    let y = ((b >> (i * 16)) as i16) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if sum >= 0 {
+                        ge |= 0x3 << (i * 2);
+                    }
+                    res |= ((sum as u16) as u32) << (i * 16);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UADD16 / USUB16
+            (0x05, 0 | 3) => {
+                let sub = op2 == 3;
+                let (mut res, mut ge) = (0u32, 0u32);
+                for i in 0..2 {
+                    let x = ((a >> (i * 16)) & 0xffff) as i32;
+                    let y = ((b >> (i * 16)) & 0xffff) as i32;
+                    let sum = if sub { x - y } else { x + y };
+                    if (sub && sum >= 0) || (!sub && sum >= 0x1_0000) {
+                        ge |= 0x3 << (i * 2);
+                    }
+                    res |= ((sum as u16) as u32) << (i * 16);
+                }
+                set_ge(cpu, ge);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            // UQADD16 / UQSUB16
+            (0x06, 0 | 3) => {
+                let sub = op2 == 3;
+                let mut res = 0u32;
+                for i in 0..2 {
+                    let x = (a >> (i * 16)) as u16;
+                    let y = (b >> (i * 16)) as u16;
+                    let v = if sub {
+                        x.saturating_sub(y)
+                    } else {
+                        x.saturating_add(y)
+                    };
+                    res |= u32::from(v) << (i * 16);
+                }
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     // Extend / Pack / Byte reverse (op1 in 0x08..=0x0f)
     if (0x08..=0x0f).contains(&op1) {
         let rm_val = cpu.reg(rm);
@@ -964,6 +1122,11 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             // REV16
             (0x0b, 5) => {
                 cpu.set_reg(rd, rev16(rm_val));
+                return Ok(());
+            }
+            // RBIT (ARMv7-A)
+            (0x0f, 1) if cpu.cp15.is_v7() => {
+                cpu.set_reg(rd, rm_val.reverse_bits());
                 return Ok(());
             }
             // REVSH
@@ -1033,6 +1196,71 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
         return Ok(());
     }
 
+    // ARMv7-A SDIV (op1=0x11) / UDIV (op1=0x13), bits[15:12] == 0xf, bits[7:4] == 0x1
+    if cpu.cp15.is_v7() && (op1 == 0x11 || op1 == 0x13) && rd == 0xf && op2 == 0 {
+        let dest = rn;
+        let divisor_reg = ((instr >> 8) & 0xf) as usize;
+        let dividend = cpu.reg(rm);
+        let divisor = cpu.reg(divisor_reg);
+        let res = if divisor == 0 {
+            0
+        } else if op1 == 0x11 {
+            let a = dividend as i32;
+            let b = divisor as i32;
+            if a == i32::MIN && b == -1 {
+                i32::MIN as u32
+            } else {
+                (a / b) as u32
+            }
+        } else {
+            dividend / divisor
+        };
+        cpu.set_reg(dest, res);
+        return Ok(());
+    }
+
+    // ARMv7-A Bitfield instructions: SBFX (0x1a|0x1b, op2=2|6), UBFX (0x1e|0x1f, op2=2|6), BFI/BFC (0x1c|0x1d, op2=0|4)
+    if cpu.cp15.is_v7() {
+        let lsb = (instr >> 7) & 0x1f;
+        if (op1 == 0x1a || op1 == 0x1b || op1 == 0x1e || op1 == 0x1f) && (op2 & 3) == 2 {
+            let width_m1 = (instr >> 16) & 0x1f;
+            let width = width_m1 + 1;
+            let src = cpu.reg(rm);
+            let shifted = src >> lsb;
+            let res = if op1 >= 0x1e {
+                // UBFX
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
+                shifted & mask
+            } else {
+                // SBFX
+                let shift_l = 32u32.saturating_sub(width);
+                (((shifted << shift_l) as i32) >> shift_l) as u32
+            };
+            cpu.set_reg(rd, res);
+            return Ok(());
+        }
+        if (op1 == 0x1c || op1 == 0x1d) && (op2 & 3) == 0 {
+            let msb = (instr >> 16) & 0x1f;
+            if msb >= lsb {
+                let width = msb - lsb + 1;
+                let mask = if width >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << width) - 1
+                };
+                let src = if rm == 15 { 0 } else { cpu.reg(rm) }; // BFC when Rn(rm)=15
+                let dst = cpu.reg(rd);
+                let res = (dst & !(mask << lsb)) | ((src & mask) << lsb);
+                cpu.set_reg(rd, res);
+                return Ok(());
+            }
+        }
+    }
+
     // Architecturally undefined space (0x07f0_00f0, e.g. Linux BUG() / UDF)
     if (instr & 0x0ff0_00f0) == 0x07f0_00f0 {
         cpu.take_exception(Exception::Undef);
@@ -1042,7 +1270,11 @@ fn exec_media(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     Err(crate::unimplemented_trap!("ARM media {instr:#010x}"))
 }
 
-fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Trap> {
+pub(crate) fn exec_coproc_or_svc(
+    cpu: &mut Cpu,
+    env: &mut impl Env,
+    instr: u32,
+) -> Result<(), Stop> {
     // SVC (SWI): bits[27:24] == 0b1111
     if (instr & 0x0f00_0000) == 0x0f00_0000 {
         cpu.take_exception(Exception::Svc);
@@ -1050,9 +1282,52 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
     }
 
     let cp = (instr >> 8) & 0xf;
+    if (cp == 10 || cp == 11) && cpu.cp15.is_v7() {
+        return crate::vfp::exec(cpu, env, instr);
+    }
+    if cp == 14 && (instr & 0x0f00_0010) == 0x0e00_0010 && cpu.privileged() {
+        let opc1 = ((instr >> 21) & 0x7) as u8;
+        let is_read = (instr >> 20) & 1 != 0;
+        let crn = ((instr >> 16) & 0xf) as u8;
+        let rt = ((instr >> 12) & 0xf) as usize;
+        let opc2 = ((instr >> 5) & 0x7) as u8;
+        let crm = (instr & 0xf) as u8;
+        // CP14 DBGDIDR (c0, 0, c0, 0): report Version=0 (no HW breakpoints) so Linux
+        // hw_breakpoint_slots() disables cleanly without taking an Undef oops.
+        if is_read && (crn, opc1, crm, opc2) == (0, 0, 0, 0) {
+            if rt != 15 {
+                cpu.set_reg(rt, 0);
+            }
+            return Ok(());
+        }
+    }
     if cp != 15 {
         // Non-CP15 coprocessors (e.g. VFP p10/p11) -> Undef exception (Linux probes/emulates cleanly).
         cpu.take_exception(Exception::Undef);
+        return Ok(());
+    }
+
+    // MRRC / MCRR p15 (64-bit coprocessor transfer, ARMv7 Generic Timer):
+    // bits[27:21] == 0b1100010 (0x0c40_0000 MCRR / 0x0c50_0000 MRRC)
+    if (instr & 0x0fe0_0000) == 0x0c40_0000 && cpu.cp15.is_v7() {
+        let is_read = (instr >> 20) & 1 != 0;
+        let rt2 = ((instr >> 16) & 0xf) as usize;
+        let rt = ((instr >> 12) & 0xf) as usize;
+        let opc1 = ((instr >> 4) & 0xf) as u8;
+        let crm = (instr & 0xf) as u8;
+        // User-mode read of CNTVCT (opc1=1, crm=14) allowed when enabled; kernel always allowed.
+        if !cpu.privileged() && !(is_read && crm == 14 && (opc1 == 0 || opc1 == 1)) {
+            cpu.take_exception(Exception::Undef);
+            return Ok(());
+        }
+        if is_read {
+            let val = cpu.cp15.read64(env, opc1, crm);
+            cpu.set_reg(rt, val as u32);
+            cpu.set_reg(rt2, (val >> 32) as u32);
+        } else {
+            let val = (u64::from(cpu.reg(rt2)) << 32) | u64::from(cpu.reg(rt));
+            cpu.cp15.write64(env, opc1, crm, val);
+        }
         return Ok(());
     }
 
@@ -1097,5 +1372,5 @@ fn exec_coproc_or_svc(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(
         return Ok(());
     }
 
-    Err(crate::unimplemented_trap!("ARM cp15 {instr:#010x}"))
+    Err(crate::unimplemented_trap!("ARM cp15 {instr:#010x}").into())
 }

@@ -12,6 +12,10 @@ use vstd::prelude::*;
 pub trait Env {
     fn read_phys(&mut self, addr: u32, width: femu_bus::Width) -> u32;
     fn cp15_unmodelled(&mut self, crn: u8, opc1: u8, crm: u8, opc2: u8, write: bool, val: u32);
+    fn clock_now_ns(&self) -> u64 {
+        0
+    }
+    fn poll_timer(&mut self) {}
 }
 
 #[path = "src/arith.rs"]

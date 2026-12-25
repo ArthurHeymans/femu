@@ -7,6 +7,7 @@ use femu_bus::Width;
 use crate::cp15::{Cp15, SCTLR_U};
 use crate::decode::{DecodeCache, conditions};
 use crate::mmu::{AccessKind, MmuFault, Tlb};
+use crate::vfp::Vfp;
 use crate::{Env, Trap, arm, thumb};
 
 /// CPSR flag bit positions.
@@ -112,6 +113,8 @@ pub struct Cpu {
     banked_r8_12_fiq: [u32; 5],
     /// System control coprocessor (CP15).
     pub cp15: Cp15,
+    /// VFPv3/v4 floating-point unit (CP10/CP11, ARMv7-A).
+    pub vfp: Vfp,
     /// Software TLB for v6 MMU.
     pub tlb: Tlb,
     decoded: DecodeCache,
@@ -150,6 +153,15 @@ impl Cpu {
 
     /// ARM1176JZF-S reset state: Supervisor mode, IRQ/FIQ masked, ARM state, PC = 0.
     pub fn reset() -> Self {
+        Self::with_cp15(Cp15::armv6())
+    }
+
+    /// ARM Cortex-A7 (ARMv7-A) reset state with `cbar` GIC peripheral base.
+    pub fn reset_cortex_a7(cbar: u32) -> Self {
+        Self::with_cp15(Cp15::cortex_a7(cbar))
+    }
+
+    fn with_cp15(cp15: Cp15) -> Self {
         Self {
             r: [0; 16],
             cpsr: (Mode::Svc as u32) | CPSR_I | CPSR_F,
@@ -158,7 +170,8 @@ impl Cpu {
             banked_r14: [0; 6],
             banked_r8_12_usr: [0; 5],
             banked_r8_12_fiq: [0; 5],
-            cp15: Cp15::default(),
+            cp15,
+            vfp: Vfp::default(),
             tlb: Tlb::default(),
             decoded: DecodeCache::new(),
             exclusive_addr: None,
@@ -426,6 +439,35 @@ impl Cpu {
         self.cpsr = cpsr;
     }
 
+    /// Unpacks the 8-bit Thumb-2 ITSTATE from CPSR (`IT[7:2]` in bits 15:10, `IT[1:0]` in bits 26:25).
+    #[inline]
+    pub fn it_state(&self) -> u8 {
+        (((self.cpsr >> 8) & 0xfc) | ((self.cpsr >> 25) & 0x03)) as u8
+    }
+
+    /// Packs an 8-bit Thumb-2 ITSTATE into CPSR.
+    #[inline]
+    pub fn set_it_state(&mut self, it: u8) {
+        let clear = (0xfc << 8) | (0x03 << 25);
+        let bits = (u32::from(it & 0xfc) << 8) | (u32::from(it & 0x03) << 25);
+        self.cpsr = (self.cpsr & !clear) | bits;
+    }
+
+    #[inline]
+    pub fn in_it_block(&self) -> bool {
+        (self.it_state() & 0x0f) != 0
+    }
+
+    #[inline]
+    fn advance_it(&mut self) {
+        let it = self.it_state();
+        if (it & 0x07) == 0 {
+            self.set_it_state(0);
+        } else {
+            self.set_it_state((it & 0xe0) | ((it << 1) & 0x1f));
+        }
+    }
+
     pub fn take_exception(&mut self, exc: Exception) {
         let old_cpsr = self.cpsr;
         let thumb = self.is_thumb();
@@ -438,7 +480,9 @@ impl Cpu {
             Exception::Irq => (Mode::Irq, 0x18, self.r[15].wrapping_add(4), false),
             Exception::Fiq => (Mode::Fiq, 0x1c, self.r[15].wrapping_add(4), true),
         };
-        let mut new_cpsr = (old_cpsr & !(CPSR_MODE_MASK | CPSR_T)) | (target_mode as u32) | CPSR_I;
+        let clear_it = (0xfc << 8) | (0x03 << 25);
+        let mut new_cpsr =
+            (old_cpsr & !(CPSR_MODE_MASK | CPSR_T | clear_it)) | (target_mode as u32) | CPSR_I;
         if mask_fiq {
             new_cpsr |= CPSR_F;
         }
@@ -623,11 +667,57 @@ impl Cpu {
                     return Ok(());
                 }
             };
-        let Some(instr) = env.fetch_phys(pa, Width::B2) else {
+        let Some(hw1_raw) = env.fetch_phys(pa, Width::B2) else {
             return Err(Trap::FetchedUnmapped(pa));
         };
-        let result = thumb::exec(self, env, instr as u16);
-        self.finish(result, 2)
+        let hw1 = hw1_raw as u16;
+        let is_thumb32 = self.cp15.is_v7() && hw1 >= 0xe800;
+        let (length, hw2) = if is_thumb32 {
+            let va2 = self.r[15].wrapping_add(2);
+            let pa2 = match self
+                .tlb
+                .translate(&self.cp15, env, va2, AccessKind::Fetch, privileged)
+            {
+                Ok(pa2) => pa2,
+                Err(fault) => {
+                    self.prefetch_abort(fault);
+                    return Ok(());
+                }
+            };
+            let Some(hw2_raw) = env.fetch_phys(pa2, Width::B2) else {
+                return Err(Trap::FetchedUnmapped(pa2));
+            };
+            (4, hw2_raw as u16)
+        } else {
+            (2, 0)
+        };
+        let in_it = self.in_it_block();
+        if in_it && !self.cond_passed(u32::from(self.it_state() >> 4)) {
+            self.advance_it();
+            self.r[15] = self.r[15].wrapping_add(length);
+            return Ok(());
+        }
+        let is_it_instr = !is_thumb32 && (hw1 & 0xff00) == 0xbf00 && (hw1 & 0x000f) != 0;
+        // Inside an IT block, 16-bit Thumb instructions other than CMP/CMN/TST do not update NZCV.
+        let preserve_flags = in_it
+            && !is_thumb32
+            && !((hw1 & 0xf800) == 0x2800
+                || (hw1 & 0xffc0) == 0x4200
+                || (hw1 & 0xff80) == 0x4280
+                || (hw1 & 0xff00) == 0x4500);
+        let saved_nzcv = self.cpsr & (CPSR_N | CPSR_Z | CPSR_C | CPSR_V);
+        let result = if is_thumb32 {
+            crate::thumb2::exec(self, env, hw1, hw2)
+        } else {
+            thumb::exec(self, env, hw1)
+        };
+        if preserve_flags && result.is_ok() {
+            self.cpsr = (self.cpsr & !(CPSR_N | CPSR_Z | CPSR_C | CPSR_V)) | saved_nzcv;
+        }
+        if in_it && !is_it_instr && result.is_ok() {
+            self.advance_it();
+        }
+        self.finish(result, length)
     }
 
     /// Runs ARM code. [`Env::begin`] was called for the first instruction.

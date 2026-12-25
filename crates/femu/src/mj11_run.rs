@@ -164,12 +164,17 @@ fn run_with_bmc(
             bmc_machine.instructions,
         );
     }
-    let mut dual = DualMachine::new(
-        host_machine,
-        bmc_machine,
-        options.bmc.headstart,
-        bmc_ready_flag,
-    );
+    let mut dual: DualMachine<Zeppelin, femu_aspeed::Ast2500, femu::mj11_sensors::Sensors> =
+        DualMachine::new(
+            host_machine,
+            bmc_machine,
+            options.bmc.headstart,
+            bmc_ready_flag,
+        );
+    dual.watch_kcs(kcs);
+    dual.on_release(Box::new(|host| {
+        host.system.chipset.gpio.set_line(149, true);
+    }));
     let outcome = runner::execute(&mut dual, options, options.max_instructions, |d| {
         d.host.system.chipset.reset_pending()
     })?;

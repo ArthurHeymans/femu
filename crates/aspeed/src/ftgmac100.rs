@@ -12,6 +12,9 @@
 //! drop filters (`MACF0..MAC14C` are storage only), collisions and half-duplex rules,
 //! clause 45 MDIO and the debug FSM registers.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use std::collections::VecDeque;
 
 use femu_bus::{Clock, Device, Line, Reg, Width};
@@ -357,12 +360,15 @@ struct Mitigation {
     deadline: Option<u64>,
 }
 
+/// A PHY its MAC gets the link from and an MDIO controller gets the registers of.
+pub type SharedPhy = Rc<RefCell<Rtl8211e>>;
+
 pub struct Ftgmac100 {
     regs: [u32; REG_WORDS],
     irq: Line,
     clock: Clock,
     wire: Option<Box<dyn WireBackend>>,
-    phy: Option<Rtl8211e>,
+    phy: Option<SharedPhy>,
     /// Held in reset through SCU04: registers read as reset values, writes are dropped.
     held: bool,
     /// Stopped through SCU0C: no DMA, no wire, no timers.
@@ -425,7 +431,12 @@ impl Ftgmac100 {
     }
 
     /// Puts a PHY on this MAC's MDIO bus.
-    pub fn with_phy(mut self, phy: Rtl8211e) -> Self {
+    pub fn with_phy(self, phy: Rtl8211e) -> Self {
+        self.with_shared_phy(Rc::new(RefCell::new(phy)))
+    }
+
+    /// Wires the MAC to a PHY that a separate MDIO controller reaches too.
+    pub fn with_shared_phy(mut self, phy: SharedPhy) -> Self {
         self.phy = Some(phy);
         self.sync_phy_link();
         self
@@ -471,8 +482,8 @@ impl Ftgmac100 {
 
     fn sync_phy_link(&mut self) {
         let up = self.link_now();
-        if let Some(phy) = &mut self.phy {
-            phy.set_link(up);
+        if let Some(phy) = &self.phy {
+            phy.borrow_mut().set_link(up);
         }
     }
 
@@ -1065,8 +1076,8 @@ impl Ftgmac100 {
 
     fn phy_read(&mut self, addr: u8, reg: u8) -> u16 {
         let up = self.link_now();
-        match &mut self.phy {
-            Some(p) if p.addr() == addr => {
+        match self.phy.as_ref().map(|phy| phy.borrow_mut()) {
+            Some(mut p) if p.addr() == addr => {
                 p.set_link(up);
                 p.read(reg)
             }
@@ -1077,7 +1088,7 @@ impl Ftgmac100 {
 
     fn phy_write(&mut self, addr: u8, reg: u8, value: u16) {
         let up = self.link_now();
-        if let Some(p) = &mut self.phy
+        if let Some(mut p) = self.phy.as_ref().map(|phy| phy.borrow_mut())
             && p.addr() == addr
         {
             p.set_link(up);
@@ -1255,7 +1266,7 @@ impl Ftgmac100 {
         match &self.phy {
             Some(p) => {
                 out.push(1);
-                p.save_state(out);
+                p.borrow().save_state(out);
             }
             None => out.push(0),
         }
@@ -1342,8 +1353,8 @@ impl Ftgmac100 {
         let has_phy = d[0] != 0;
         *d = &d[1..];
         if has_phy {
-            match &mut self.phy {
-                Some(p) => p.load_state(d)?,
+            match &self.phy {
+                Some(p) => p.borrow_mut().load_state(d)?,
                 None => return Err("snapshot contains PHY state for MAC without a PHY".into()),
             }
         }

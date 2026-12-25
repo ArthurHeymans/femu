@@ -36,7 +36,7 @@ const FLAG_READY: u8 = 1 << 7;
 const DMA_CTRL_ENABLE: u32 = 0b001;
 const DMA_CTRL_DIR_TO_FLASH: u32 = 0b010;
 const DMA_CTRL_CALC_CSUM: u32 = 0b100;
-const DMA_FLASH_ADDR_MASK: u32 = 0x03ff_ffff;
+const DMA_FLASH_ADDR_MASK: u32 = 0x07ff_ffff;
 const DMA_LEN_MASK: u32 = 0x01ff_ffff;
 
 #[derive(Clone, Copy)]

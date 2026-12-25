@@ -1,15 +1,22 @@
-//! AST2500 ADC (`0x1e6e_9000`): sixteen 10-bit channels against 1.8 V.
+//! ASPEED ADC (`0x1e6e_9000` / `0x1e6e_9100`): 10-bit channels.
+//!
+//! AST2500 has 16 channels against a fixed 1.8 V reference; AST2600 has two
+//! 8-channel engines whose internal reference (2.5 V or 1.2 V) is selected by
+//! `ADC00[7:6]`.
 
 use femu_bus::{Device, Width};
 
 pub const CHANNELS: usize = 16;
-/// Full scale in millivolts.
-const REFERENCE_MV: u32 = 1800;
+/// AST2500 fixed full-scale reference in millivolts.
+const AST2500_REFERENCE_MV: u32 = 1800;
 const FULL_SCALE: u32 = 0x3ff;
 
 const CTRL: u64 = 0x00;
+const CLOCK_CTRL: u64 = 0x0c;
 const DATA: std::ops::Range<u64> = 0x10..0x30;
 const COMPENSATION: u64 = 0xc4;
+/// AST2500 v1.6 ADC0C reset value: non-zero clock divisor (Linux clk-divider warns on 0).
+const CLOCK_CTRL_RESET: u32 = 0x0000_000f;
 
 const CTRL_ENABLE: u32 = 1;
 /// Offset calibration; the engine clears it when done.
@@ -24,23 +31,49 @@ pub struct Adc {
     /// What is wired to each pin, in millivolts. Not part of the engine, so
     /// a reset leaves it alone.
     inputs: [u32; CHANNELS],
+    /// AST2600 selects 2.5 V / 1.2 V reference via `ADC00[7:6]`; AST2500 uses fixed 1.8 V.
+    ast2600: bool,
 }
 
 impl Default for Adc {
     fn default() -> Self {
-        Self {
+        let mut adc = Self {
             regs: [0; 0x100 / 4],
             inputs: [0; CHANNELS],
-        }
+            ast2600: false,
+        };
+        adc.reset();
+        adc
     }
 }
 
 impl Adc {
+    /// AST2600 ADC engine whose reference voltage is controlled by `ADC00[7:6]`.
+    pub fn ast2600() -> Self {
+        let mut adc = Self {
+            regs: [0; 0x100 / 4],
+            inputs: [0; CHANNELS],
+            ast2600: true,
+        };
+        adc.reset();
+        adc
+    }
+
+    fn reference_mv(&self) -> u32 {
+        if !self.ast2600 {
+            return AST2500_REFERENCE_MV;
+        }
+        match (self.regs[0] >> 6) & 0x3 {
+            0 | 2 => 2500, // internal 2.5 V or external high
+            _ => 1200,     // internal 1.2 V or external low
+        }
+    }
+
     /// Puts `millivolts` on the pin of `channel`, after the board's divider.
-    /// More than the reference reads as full scale.
+    /// Readings above the active reference saturate at full scale.
     pub fn set_input(&mut self, channel: usize, millivolts: u32) {
         if let Some(input) = self.inputs.get_mut(channel) {
-            *input = millivolts.min(REFERENCE_MV);
+            *input = millivolts;
         }
     }
 
@@ -49,7 +82,8 @@ impl Adc {
         if ctrl & CTRL_ENABLE == 0 || ctrl & 1 << (CTRL_CHANNELS_SHIFT + channel) == 0 {
             return 0;
         }
-        self.inputs[channel] * FULL_SCALE / REFERENCE_MV
+        let vref = self.reference_mv();
+        self.inputs[channel].min(vref) * FULL_SCALE / vref
     }
 
     fn register(&self, offset: u64) -> u32 {
@@ -89,6 +123,7 @@ impl Device for Adc {
 
     fn reset(&mut self) {
         self.regs = [0; 0x100 / 4];
+        self.regs[(CLOCK_CTRL / 4) as usize] = CLOCK_CTRL_RESET;
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -120,5 +155,19 @@ mod tests {
         assert_eq!(adc.read(0x16, Width::B2), 0, "the channel is off");
         adc.write(CTRL, Width::B4, 0xffff_000f);
         assert_eq!(adc.read(0x14, Width::B4), 0x1ff << 16);
+    }
+
+    #[test]
+    fn ast2600_selects_2500mv_and_1200mv_vref() {
+        let mut adc = Adc::ast2600();
+        adc.set_input(0, 1250);
+        // ADC00[7:6] = 0b00 -> 2.5 V internal Vref, channel 0 enabled
+        adc.write(CTRL, Width::B4, (1 << 16) | 1);
+        let raw_2v5 = adc.read(0x10, Width::B2);
+        assert_eq!(raw_2v5, 1250 * 0x3ff / 2500);
+
+        // ADC00[7:6] = 0b01 -> 1.2 V internal Vref -> 1250 mV saturates at 0x3ff
+        adc.write(CTRL, Width::B4, (1 << 16) | (1 << 6) | 1);
+        assert_eq!(adc.read(0x10, Width::B2), 0x3ff);
     }
 }
