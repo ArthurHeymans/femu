@@ -358,6 +358,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
+use crate::Ilpc2Ahb;
 use femu_bus::Latch;
 use femu_pci::{CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
 
@@ -845,12 +846,20 @@ impl Device for Ast2600Kcs {
     }
 }
 
+fn scu_offset(addr: u32) -> Option<u64> {
+    addr.checked_sub(0x1e6e_2000)
+        .filter(|&offset| offset < 0x200)
+        .map(u64::from)
+}
+
 /// ASPEED AST2500 Super I/O (`0x2e`/`0x2f`) supporting unlock (`0xa5, 0xa5`),
 /// lock (`0xaa`), LDN 2 (SUART1), and LDN `0x0d` (iLPC2AHB).
 pub struct Ast2500SuperIo {
     port: SioPort,
     regs: BTreeMap<(u8, u8), u8>,
+    /// What was written through iLPC2AHB where no register is behind it.
     ahb: BTreeMap<u32, u32>,
+    bmc: Option<Ilpc2Ahb>,
 }
 
 impl Default for Ast2500SuperIo {
@@ -872,11 +881,78 @@ impl Default for Ast2500SuperIo {
             port: SioPort::default(),
             regs,
             ahb,
+            bmc: None,
         }
     }
 }
 
 impl Ast2500SuperIo {
+    /// The Super I/O of a BMC that runs next to the host. iLPC2AHB reaches its
+    /// registers, and writes stop when the BMC locks it.
+    pub fn wired(bmc: Ilpc2Ahb) -> Self {
+        Self {
+            ahb: BTreeMap::new(),
+            bmc: Some(bmc),
+            ..Self::default()
+        }
+    }
+
+    /// HICRB bit 6 stops writes through the bridge, not reads.
+    fn ilpc2ahb_disabled(&self) -> bool {
+        self.bmc.as_ref().is_some_and(|bmc| bmc.disabled.get())
+    }
+
+    fn ilpc2ahb_reg(&self, index: u8) -> u8 {
+        self.regs.get(&(0x0d, index)).copied().unwrap_or(0)
+    }
+
+    /// The bytes of an access, from the length in `0xf8` (3 is reserved), or
+    /// none while the host has the bridge disabled.
+    fn ilpc2ahb_bytes(&self) -> Option<u32> {
+        if self.ilpc2ahb_reg(0x30) & 1 == 0 {
+            return None;
+        }
+        match self.ilpc2ahb_reg(0xf8) & 3 {
+            0 => Some(1),
+            1 => Some(2),
+            2 => Some(4),
+            _ => None,
+        }
+    }
+
+    fn ahb_word(&self, addr: u32) -> u32 {
+        match (&self.bmc, scu_offset(addr)) {
+            (Some(bmc), Some(offset)) => bmc.scu.borrow_mut().read(offset, Width::B4) as u32,
+            _ => self.ahb.get(&(addr & !3)).copied().unwrap_or(0),
+        }
+    }
+
+    /// Reads `bytes` at `addr`, into the low bytes of the result.
+    fn ahb_read(&self, addr: u32, bytes: u32) -> u32 {
+        self.ahb_word(addr) >> (8 * (addr & 3)) & u32::MAX >> (32 - 8 * bytes)
+    }
+
+    /// Writes the low `bytes` of `val` to `addr`.
+    fn ahb_write(&mut self, addr: u32, bytes: u32, val: u32) {
+        let shift = 8 * (addr & 3);
+        let lanes = u32::MAX >> (32 - 8 * bytes) << shift;
+        let word = if lanes == u32::MAX {
+            val
+        } else {
+            self.ahb_word(addr) & !lanes | val << shift & lanes
+        };
+        match (&self.bmc, scu_offset(addr)) {
+            (Some(bmc), Some(offset)) => {
+                bmc.scu
+                    .borrow_mut()
+                    .write(offset, Width::B4, u64::from(word));
+            }
+            _ => {
+                self.ahb.insert(addr & !3, word);
+            }
+        }
+    }
+
     fn ilpc2ahb_addr(&self) -> u32 {
         let b3 = u32::from(*self.regs.get(&(0x0d, 0xf0)).unwrap_or(&0));
         let b2 = u32::from(*self.regs.get(&(0x0d, 0xf1)).unwrap_or(&0));
@@ -914,10 +990,25 @@ impl Device for Ast2500SuperIo {
                 ldn: 0x0d,
                 index: 0xfe,
             }) => {
-                let addr = self.ilpc2ahb_addr();
-                let val = self.ahb.get(&addr).copied().unwrap_or(0);
-                self.set_ilpc2ahb_data(val);
+                if let Some(bytes) = self.ilpc2ahb_bytes() {
+                    self.set_ilpc2ahb_data(self.ahb_read(self.ilpc2ahb_addr(), bytes));
+                }
                 return 0;
+            }
+            // Bit 7 tells whether the address fits the length, bit 6 whether
+            // the BMC disabled the bridge.
+            Some(SioReg::Device {
+                ldn: 0x0d,
+                index: 0xf8,
+            }) => {
+                let aligned = self
+                    .ilpc2ahb_bytes()
+                    .is_some_and(|bytes| self.ilpc2ahb_addr().is_multiple_of(bytes));
+                return u64::from(
+                    self.ilpc2ahb_reg(0xf8) & 0x3f
+                        | u8::from(self.ilpc2ahb_disabled()) << 6
+                        | u8::from(aligned) << 7,
+                );
             }
             Some(SioReg::Global(index)) => (0, index),
             Some(SioReg::Device { ldn, index }) => (ldn, index),
@@ -941,10 +1032,12 @@ impl Device for Ast2500SuperIo {
             Some(SioReg::Device { ldn, index }) => (ldn, index),
         };
         self.regs.insert(key, b);
-        if key == (0x0d, 0xfe) && b == 0xcf {
-            let addr = self.ilpc2ahb_addr();
-            let val = self.ilpc2ahb_data();
-            self.ahb.insert(addr, val);
+        if key == (0x0d, 0xfe)
+            && b == 0xcf
+            && !self.ilpc2ahb_disabled()
+            && let Some(bytes) = self.ilpc2ahb_bytes()
+        {
+            self.ahb_write(self.ilpc2ahb_addr(), bytes, self.ilpc2ahb_data());
         }
     }
 

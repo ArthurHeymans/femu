@@ -19,12 +19,14 @@ pub mod snapshot;
 pub mod timer;
 pub mod vic;
 
+use std::cell::{Cell, RefCell};
 use std::io::Write;
+use std::rc::Rc;
 
 use adc::Adc;
 use fan::FanController;
 use femu_arm::{MemAccess, Soc};
-use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg};
+use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
 use femu_core::KcsBmcSide;
 use femu_core::uart::Uart;
 
@@ -47,6 +49,8 @@ pub const SDRAM_SIZE: usize = 512 * 1024 * 1024;
 /// 36 KiB internal SRAM base and size.
 pub const SRAM_BASE: u32 = 0x1e72_0000;
 pub const SRAM_SIZE: usize = 36 * 1024;
+/// The words of SCU80-SCU1DC.
+const SCU_CONFIG: std::ops::RangeInclusive<usize> = 0x80 / 4..=0x1dc / 4;
 /// FMC CE0 flash window base.
 pub const FMC_CE0_BASE: u32 = 0x2000_0000;
 /// SPI1 CE0 (host flash) window base.
@@ -89,7 +93,7 @@ pub struct Ast2500 {
     /// Raw VIC status sampled since the last tick or MMIO access.
     irq_raw: Option<u64>,
     pub sdmc: Sdmc,
-    pub scu: Scu,
+    pub scu: Rc<RefCell<Scu>>,
     pub sram: Ram,
     pub gpio: Gpio,
     pub timers: Timers,
@@ -111,6 +115,15 @@ pub struct Ast2500 {
     pub fans: FanController,
     kcs_irqs: Vec<femu_bus::Line>,
     misc_scratch: ScratchBlock,
+}
+
+/// The iLPC2AHB bridge of an AST2500, as the host's Super I/O sees it. Only the
+/// SCU is behind it.
+#[derive(Clone)]
+pub struct Ilpc2Ahb {
+    pub(crate) scu: Rc<RefCell<Scu>>,
+    /// HICRB bit 6.
+    pub(crate) disabled: Rc<Cell<bool>>,
 }
 
 /// Board-specific hardware straps and flash/PHY configuration for [`Ast2500`].
@@ -224,7 +237,7 @@ impl Ast2500 {
             vic,
             irq_raw: None,
             sdmc: Sdmc::default(),
-            scu: Scu::with_hwstrap(config.hwstrap),
+            scu: Rc::new(RefCell::new(Scu::with_hwstrap(config.hwstrap))),
             sram: Ram::new(SRAM_SIZE),
             gpio,
             timers,
@@ -292,7 +305,7 @@ impl Ast2500 {
 
     /// Applies the SCU04 reset and SCU0C clock-stop bits of the two MACs.
     fn sync_macs(&mut self) {
-        let edges = std::mem::take(&mut self.scu.mac_reset_edges);
+        let edges = std::mem::take(&mut self.scu.borrow_mut().mac_reset_edges);
         if edges & 1 != 0 {
             self.mac1.assert_reset();
         }
@@ -300,11 +313,23 @@ impl Ast2500 {
             self.mac2.assert_reset();
         }
         // SCU04 (system reset) and SCU0C (clock stop).
-        let (reset, clock) = (self.scu.regs[1], self.scu.regs[3]);
+        let (reset, clock) = {
+            let scu = self.scu.borrow();
+            (scu.regs[1], scu.regs[3])
+        };
         self.mac1
             .set_power(reset & (1 << 11) != 0, clock & (1 << 20) != 0);
         self.mac2
             .set_power(reset & (1 << 12) != 0, clock & (1 << 21) != 0);
+    }
+
+    /// The way of the host's Super I/O into the BMC, for
+    /// [`crate::host::Ast2500SuperIo::wired`].
+    pub fn ilpc2ahb(&self) -> Ilpc2Ahb {
+        Ilpc2Ahb {
+            scu: Rc::clone(&self.scu),
+            disabled: self.lpc.ilpc2ahb_disabled.clone(),
+        }
     }
 
     pub fn lpc_irq_line(&self) -> femu_bus::Line {
@@ -589,8 +614,13 @@ impl Soc for Ast2500 {
         // the SCU's reset flags, which gain the flag of the watchdog.
         let cause = self.wdt.take_cause();
         let keep_sdram = cause.is_some_and(|c| !c.resets_sdram);
-        let flags = self.scu.regs[0x3c / 4];
-        let handshake = self.scu.regs[0x40 / 4];
+        let flags = self.scu.borrow().regs[0x3c / 4];
+        let handshake = self.scu.borrow().regs[0x40 / 4];
+        // Only SRST# and a full-chip reset clear SCU80-SCU1DC, the pin muxes,
+        // and HICRB, the lock of iLPC2AHB.
+        let keep_config = cause.is_some_and(|c| !c.full_chip);
+        let pin_muxes = self.scu.borrow().regs[SCU_CONFIG].to_vec();
+        let hicrb = self.lpc.regs[0x100 / 4];
 
         self.fmc_ctrl.reset();
         self.spi1_ctrl.reset();
@@ -602,15 +632,19 @@ impl Soc for Ast2500 {
         }
         self.scu.reset();
         if let Some(c) = cause {
-            self.scu.regs[0x3c / 4] = flags | 1 << (2 + c.channel);
+            self.scu.borrow_mut().regs[0x3c / 4] = flags | 1 << (2 + c.channel);
         }
         if keep_sdram {
-            self.scu.regs[0x40 / 4] = handshake;
+            self.scu.borrow_mut().regs[0x40 / 4] = handshake;
         }
         self.gpio.reset();
         self.timers.reset();
         self.wdt.reset();
         self.lpc.reset();
+        if keep_config {
+            self.scu.borrow_mut().regs[SCU_CONFIG].copy_from_slice(&pin_muxes);
+            self.lpc.write(0x100, Width::B4, hicrb.into());
+        }
         self.uart1.reset();
         self.uart2.reset();
         self.uart3.reset();

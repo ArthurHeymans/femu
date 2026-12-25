@@ -263,6 +263,9 @@ pub struct WdtCause {
     /// Whether the reset takes the SDRAM controller with it: a full-chip reset
     /// does, an SoC reset only if its reset mask (bit 2) says so.
     pub resets_sdram: bool,
+    /// Whether it is a full-chip reset, which also clears what SoC and ARM
+    /// resets leave alone, such as the pin muxes and `HICRB`.
+    pub full_chip: bool,
 }
 
 /// WDTx1C reset mask at reset (AST2500 v1.6 p.647): every block except the
@@ -354,6 +357,7 @@ impl Wdt {
                         self.cause = Some(WdtCause {
                             channel: ch,
                             resets_sdram: reset_mode == 1 || (mask & (1 << 2)) != 0,
+                            full_chip: reset_mode == 1,
                         });
                     }
                 }
@@ -559,7 +563,8 @@ mod tests {
             wdt.take_cause(),
             Some(WdtCause {
                 channel: 1,
-                resets_sdram: false
+                resets_sdram: false,
+                full_chip: false
             })
         );
         time_out(&mut wdt, &clock, 0, 1);
@@ -567,7 +572,8 @@ mod tests {
             wdt.take_cause(),
             Some(WdtCause {
                 channel: 0,
-                resets_sdram: true
+                resets_sdram: true,
+                full_chip: true
             })
         );
         assert_eq!(wdt.take_cause(), None);
