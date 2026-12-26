@@ -86,7 +86,15 @@ impl Device for Ast2600Scu {
             0x204 | 0x214 | 0x224 | 0x244 | 0x254 | 0x264 => {
                 u64::from(self.regs[off / 4] | (1 << 31))
             }
-            0x524 => {
+            // The second generator has a new number whenever it is enabled,
+            // so reading SCU534 does not clear the valid flag. Bit 4 has to be
+            // set for the flag to be valid.
+            0x530 => {
+                let ctrl = self.regs[off / 4];
+                u64::from(ctrl | u32::from(ctrl & 0x11 == 0x10) << 31)
+            }
+            0x534 if self.regs[0x530 / 4] & 1 != 0 => 0,
+            0x524 | 0x534 => {
                 self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 u64::from(self.rng)
             }
@@ -123,6 +131,8 @@ impl Device for Ast2600Scu {
             0x084 => self.regs[0x080 / 4] &= !v,
             0x090 => self.regs[0x090 / 4] |= v,
             0x094 => self.regs[0x090 / 4] &= !v,
+            // Bit 31 is the valid flag, which is read only.
+            0x530 => self.regs[0x530 / 4] = v & 0x3f,
             _ if off / 4 < self.regs.len() => self.regs[off / 4] = v,
             _ => {}
         }
@@ -137,6 +147,8 @@ impl Device for Ast2600Scu {
         self.set(0x050, 0x0dff_fffc); // Reset control set 2 default
         self.set(0x064, 0x0000_0001); // System reset log: power-on reset
         self.set(0x074, 0x0000_0001); // SRST# log
+        self.set(0x520, 0x0000_000e); // random number generator
+        self.set(0x530, 0x0000_000e); // second random number generator
         self.set(0x080, 0xffff_7f8a); // Clock stop set 1 default (clocks gated)
         self.set(0x090, 0xfff0_fff0); // Clock stop set 2 default
         // HPLL (1200 MHz), APLL (800 MHz), MPLL (400 MHz), DPLL, EPLL
@@ -1611,5 +1623,23 @@ mod tests {
         soc.reset();
         assert_eq!(soc.scu.read(0x064, Width::B4), 0x2_0000);
         assert_eq!(soc.scu.read(0x074, Width::B4), 0x2_0000);
+    }
+
+    #[test]
+    fn second_random_number_generator_is_valid_while_enabled() {
+        let mut scu = Ast2600Scu::new(0, 0);
+        scu.write(0x000, Width::B4, u64::from(SCU_KEY));
+        assert_eq!(scu.read(0x530, Width::B4), 0xe);
+        assert_ne!(scu.read(0x534, Width::B4), scu.read(0x534, Width::B4));
+
+        let ctrl = scu.read(0x530, Width::B4);
+        scu.write(0x530, Width::B4, ctrl | 0x30);
+        assert_eq!(scu.read(0x530, Width::B4), 0x8000_003e);
+        assert_ne!(scu.read(0x534, Width::B4), 0);
+
+        let ctrl = scu.read(0x530, Width::B4);
+        scu.write(0x530, Width::B4, ctrl | 1);
+        assert_eq!(scu.read(0x530, Width::B4), 0x3f);
+        assert_eq!(scu.read(0x534, Width::B4), 0);
     }
 }
