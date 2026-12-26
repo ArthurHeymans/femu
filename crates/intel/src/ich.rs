@@ -25,6 +25,7 @@ use crate::ehci::Ehci;
 use crate::gma950::{self, Gma950};
 use crate::hda::Hda;
 use crate::i801::Smbus;
+use crate::iobp::CptIobp;
 use crate::spi::{Ich7Spi, Ich8Spi, SpiFlash};
 
 register_bitfields![u8,
@@ -615,6 +616,8 @@ pub struct IchSouthbridge {
     pub ec: AcpiEc,
     pub ioapic: IoApic,
     pub rcba: Latch<0x4000>,
+    /// Cougar Point IOBP at RCBA + 2330h (PCH6 only).
+    pub iobp: CptIobp,
     pub power_management: PowerManagement,
     pub apm: Apm,
     smi: bool,
@@ -724,6 +727,7 @@ impl IchSouthbridge {
             ec: AcpiEc::default(),
             ioapic: IoApic::default(),
             rcba: Latch::default(),
+            iobp: CptIobp::default(),
             power_management: PowerManagement::new(clock),
             apm: Apm::default(),
             smi: false,
@@ -1390,6 +1394,7 @@ impl IchSouthbridge {
         self.vga_io.reset();
         self.cmos.reset();
         self.rcba.reset();
+        self.iobp.reset();
         self.spi.reset_registers();
         self.init_rcba_straps();
         self.power_management.reset();
@@ -1451,6 +1456,11 @@ impl IchSouthbridge {
             let (spi_base, spi_len) = self.spi.rcba_window();
             if let Some(spi_off) = within(offset, spi_base, spi_len) {
                 return Some(Hit::new(&mut self.spi, spi_off, "spi"));
+            }
+            if self.generation == IchGeneration::Pch6
+                && let Some(iobp_off) = within(offset, CptIobp::RCBA_OFFSET, CptIobp::LEN)
+            {
+                return Some(Hit::new(&mut self.iobp, iobp_off, "iobp"));
             }
             return Some(Hit::new(&mut self.rcba, offset, "rcba"));
         }
