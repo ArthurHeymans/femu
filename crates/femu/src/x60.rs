@@ -1,7 +1,10 @@
 //! Lenovo ThinkPad X60: a 945GM and ICH7-M with a Yonah processor.
 
+use std::{cell::RefCell, rc::Rc};
+
 use femu_bus::Clock;
 use femu_intel::i945::I945Ich7;
+use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
 
 use crate::thinkpad::{self, BoardIdentity};
@@ -88,7 +91,11 @@ const IDENTITY: BoardIdentity<'static> = BoardIdentity {
 /// `console` receives what firmware prints on the serial port. The port is
 /// in the docking station; the model has it present whether or not the dock's
 /// Super I/O was told to enable it.
-pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -> I945Ich7 {
+pub fn chipset(
+    flash: Vec<u8>,
+    clock: Clock,
+    console: Box<dyn std::io::Write>,
+) -> (I945Ich7, Rc<RefCell<Uart>>) {
     let mut chipset = I945Ich7::new(
         flash,
         Identity::intel(0x27a0, 0x03, 0x06_00_00, 0x00),
@@ -97,8 +104,8 @@ pub fn chipset(flash: Vec<u8>, clock: Clock, console: Box<dyn std::io::Write>) -
         clock.clone(),
     );
     attach_usb(&mut chipset, clock);
-    thinkpad::attach_peripherals(&mut chipset, console, &IDENTITY);
-    chipset
+    let uart = thinkpad::attach_peripherals(&mut chipset, console, &IDENTITY);
+    (chipset, uart)
 }
 
 // Eight ICH7 ports shared by one EHCI controller and four UHCI companions.
@@ -203,7 +210,7 @@ mod tests {
     /// operating system is told on the real machine.
     #[test]
     fn fstart_routing_matches_the_interrupts_linux_uses() {
-        let mut chipset = chipset(vec![0; 0x1000], Clock::new(), Box::new(std::io::sink()));
+        let (mut chipset, _) = chipset(vec![0; 0x1000], Clock::new(), Box::new(std::io::sink()));
         for (offset, width, value) in [
             (0x3100, Width::B4, 0x0000_1230), // D31IP
             (0x3140, Width::B2, 0x1007),      // D31IR
@@ -231,7 +238,7 @@ mod tests {
         use femu_intel::ich::SATA;
         use femu_pc::Chipset;
         let clock = Clock::new();
-        let mut pc = chipset(vec![0; 0x1000], clock.clone(), Box::new(std::io::sink()));
+        let (mut pc, _) = chipset(vec![0; 0x1000], clock.clone(), Box::new(std::io::sink()));
         pc.rcba.write(0x3100, Width::B4, 0x1230);
         pc.rcba.write(0x3140, Width::B2, 0x1007);
         let irq = pc.endpoint_irq_line(SATA);
@@ -252,7 +259,7 @@ mod tests {
 
     #[test]
     fn pic_routing_and_bridge_swizzling() {
-        let mut chipset = chipset(vec![0; 0x1000], Clock::new(), Box::new(std::io::sink()));
+        let (mut chipset, _) = chipset(vec![0; 0x1000], Clock::new(), Box::new(std::io::sink()));
         chipset.rcba.write(0x3146, Width::B2, 0x3210);
         chipset.rcba.write(0x3142, Width::B2, 0x7654);
         chipset.lpc.write(0x60, Width::B1, 11);

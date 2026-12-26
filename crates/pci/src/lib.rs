@@ -222,6 +222,8 @@ impl Device for Bars {
 /// hardwired to read-only zero until configured with [`Header::set_io_bar`],
 /// [`Header::set_mmio_bar`], or [`Header::set_mmio64_bar`]. Type 1 bridge
 /// headers keep plain storage in offsets `0x10..0x28` (bus numbers/windows).
+/// Type 2 CardBus bridge headers have their registers up to `0x2b` and Bridge
+/// Control; their I/O windows (`0x2c..0x3c`) are not modelled and read zero.
 #[derive(Device, Default)]
 pub struct Header {
     #[reg(0x00, ro, reset = self.identity.vendor)]
@@ -242,9 +244,10 @@ pub struct Header {
     pub header_type: Reg<u8>,
     #[block(0x10, len = 0x18)]
     pub bar: Bars,
-    #[reg(0x28)]
+    // Memory Limit 1 in a type 2 header: a 4 KiB aligned window like the rest.
+    #[reg(0x28, mask = if self.identity.header_type & 0x7f == 2 { 0xffff_f000 } else { 0xffff_ffff })]
     pub cardbus_cis: Reg<u32>,
-    #[reg(0x2c)]
+    #[reg(0x2c, lock = self.identity.header_type & 0x7f == 2)]
     pub subsystem: Reg<u32>,
     #[reg(0x30, ro)]
     pub expansion_rom: Reg<u32>,
@@ -254,7 +257,7 @@ pub struct Header {
     pub interrupt_line: Reg<u8>,
     #[reg(0x3d)]
     pub interrupt_pin: Reg<u8>,
-    #[reg(0x3e, lock = self.identity.header_type & 0x7f != 1)]
+    #[reg(0x3e, lock = self.identity.header_type & 0x7f == 0)]
     pub bridge_control: Reg<u16>,
 
     identity: Identity,
@@ -266,8 +269,10 @@ impl Header {
             identity,
             ..Self::default()
         };
-        if identity.header_type & 0x7f == 0 {
-            header.bar.mask = [0; 6];
+        match identity.header_type & 0x7f {
+            0 => header.bar.mask = [0; 6],
+            2 => header.configure_cardbus_bridge(),
+            _ => {}
         }
         header.reset();
         header
@@ -324,6 +329,17 @@ impl Header {
         self.bar.mask[index + 1] = 0xffff_ffff;
         self.bar.flags[index + 1] = 0;
         self.bar.regs[index + 1].set(0);
+    }
+
+    /// Lays out `0x10..0x28` of a Type 2 CardBus bridge header: the 4 KiB
+    /// socket register BAR, a read-only zero Capabilities Pointer (`0x14`)
+    /// with W1C Secondary Status (`0x16`), bus numbers (`0x18`), and the
+    /// 4 KiB aligned memory windows (`0x1c`).
+    fn configure_cardbus_bridge(&mut self) {
+        self.set_mmio_bar(0, 0x1000);
+        self.bar.mask[1] = 0;
+        self.bar.w1c[1] = u32::from(STATUS_W1C_MASK) << 16;
+        self.bar.mask[3..].fill(0xffff_f000);
     }
 
     /// Configures Type 1 PCI-to-PCI bridge header fields (`0x10..0x27`):
@@ -871,5 +887,30 @@ mod tests {
         assert_eq!(rp.read(0x68, Width::B2), 0xffff);
         assert_eq!(rp.read(0x6a, Width::B2), 0x2044);
         assert_eq!(rp.read(0x6b, Width::B1) & 0x28, 0x20); // DLLLA=1, LT=0
+    }
+
+    #[test]
+    fn cardbus_bridge_has_type_2_registers() {
+        let mut header = Header::new(Identity {
+            vendor: 0x1180,
+            device: 0x0476,
+            revision: 0,
+            class: 0x06_07_00,
+            header_type: 0x82,
+        });
+        header.write(0x10, Width::B4, 0xffff_ffff);
+        assert_eq!(header.read(0x10, Width::B4), 0xffff_f000);
+        header.write(0x14, Width::B4, 0xffff_ffff);
+        assert_eq!(header.read(0x14, Width::B4), 0);
+        for window in (0x1c..0x2c).step_by(4) {
+            header.write(window, Width::B4, 0xffff_ffff);
+            assert_eq!(header.read(window, Width::B4), 0xffff_f000);
+        }
+        for io_window in (0x2c..0x3c).step_by(4) {
+            header.write(io_window, Width::B4, 0xffff_ffff);
+            assert_eq!(header.read(io_window, Width::B4), 0);
+        }
+        header.write(0x3e, Width::B2, 0x0040);
+        assert_eq!(header.read(0x3e, Width::B2), 0x0040);
     }
 }

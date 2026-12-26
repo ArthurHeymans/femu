@@ -212,9 +212,9 @@ where
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |machine| {
         if let Some(uart) = &serial
             && uart.borrow().rx_empty()
+            && let Some(byte) = options.console.next_input()
         {
-            let input: Vec<u8> = std::iter::from_fn(|| options.console.next_input()).collect();
-            uart.borrow_mut().receive(&input);
+            uart.borrow_mut().receive(&[byte]);
         }
         while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
             let scancode = keys[next_key].1;
@@ -313,7 +313,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
 
     match options.board {
         Board::X60 => {
-            let mut chipset = x60::chipset(flash, clock.clone(), options.console.writer());
+            let (mut chipset, uart) = x60::chipset(flash, clock.clone(), options.console.writer());
             if options.x60_ahci {
                 let disk = options.disk.as_ref().map(std::fs::read).transpose()?;
                 x60::attach_ahci(&mut chipset, clock.clone(), disk);
@@ -326,10 +326,18 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             } else {
                 x60::configure_memory(&mut chipset, &spds, options.x60_preamble.unwrap_or(8))?;
             }
-            run_machine(chipset, spds, yonah::t2400(), clock, trace, options, None)
+            run_machine(
+                chipset,
+                spds,
+                yonah::t2400(),
+                clock,
+                trace,
+                options,
+                Some(uart),
+            )
         }
         Board::X61 => {
-            let mut chipset = x61::chipset(
+            let (mut chipset, uart) = x61::chipset(
                 flash,
                 clock.clone(),
                 options.console.writer(),
@@ -338,7 +346,15 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(chipset, spds, merom::t7300(), clock, trace, options, None)
+            run_machine(
+                chipset,
+                spds,
+                merom::t7300(),
+                clock,
+                trace,
+                options,
+                Some(uart),
+            )
         }
         Board::Leopard => {
             let disk = match &options.disk {

@@ -52,7 +52,7 @@ options:
                            repeatable, in order (both sides take \\r \\n \\t
                            \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
                            --expect-serial then counts only later output
-                           (--machine ast2500, leopard)
+                           (--machine ast2500, ast2600, ast2700, leopard, x60, x61)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
@@ -275,6 +275,7 @@ impl Board {
         match self {
             Self::X60 => BoardCaps {
                 name: "x60",
+                serial_input: true,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
@@ -288,6 +289,7 @@ impl Board {
             },
             Self::X61 => BoardCaps {
                 name: "x61",
+                serial_input: true,
                 direct_kernel: true,
                 ps2_keys: true,
                 routes: true,
@@ -1603,7 +1605,7 @@ mod tests {
         assert!(parse_serial_send(r"a=\x4").is_err());
         parse_ok(&["--machine", "ast2500", "--serial-send", "#=x", "f.bin"]);
         assert!(
-            parse_err(&["--machine", "x60", "--serial-send", "#=x", "f.bin"])
+            parse_err(&["--machine", "x220", "--serial-send", "#=x", "f.bin"])
                 .contains("--serial-send")
         );
     }
