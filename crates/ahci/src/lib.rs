@@ -106,6 +106,43 @@ mod tests {
     }
 
     #[test]
+    fn intel_sir_index_selects_the_strd_dword() {
+        let mut ctrl = AhciController::new(AhciConfig::intel_cougar_point(6), Clock::new());
+        let pci = &mut ctrl.pci;
+        // coreboot bd82x6x sir_write(): byte or dword index, then a dword of data.
+        let sir_write = |pci: &mut controller::AhciPci, index: u64, value: u32| {
+            pci.write(0xa0, Width::B1, index);
+            pci.write(0xa4, Width::B4, value.into());
+        };
+        sir_write(pci, 0x28, 0x0a00_0033);
+        sir_write(pci, 0x54, 0x0055_55aa);
+        // sir_read() + update of 0x68, with a dword index write.
+        pci.write(0xa0, Width::B4, 0x68);
+        let old = pci.read(0xa4, Width::B4) as u32;
+        pci.write(0xa4, Width::B4, u64::from(old & 0xffff_0000 | 0xcccc));
+        assert_eq!(pci.name(0xa4).as_deref(), Some("strd[68]"));
+
+        assert_eq!(pci.sir(0x28), Some(0x0a00_0033));
+        assert_eq!(pci.sir(0x54), Some(0x0055_55aa));
+        assert_eq!(pci.sir(0x68), Some(0x0000_cccc));
+
+        // Index bits 1:0 are reserved; sub-dword data accesses hit byte lanes.
+        pci.write(0xa0, Width::B1, 0x2b);
+        assert_eq!(pci.read(0xa0, Width::B1), 0x28);
+        assert_eq!(pci.read(0xa7, Width::B1), 0x0a);
+        pci.write(0xa6, Width::B2, 0xa000);
+        assert_eq!(pci.sir(0x28), Some(0xa000_0033));
+        assert_eq!(pci.name(0xa0).as_deref(), Some("siri"));
+
+        pci.reset();
+        assert_eq!(pci.sir(0x28), Some(0));
+
+        // Controllers without indexed registers keep plain storage there.
+        let legacy = AhciController::new(AhciConfig::legacy_32bit(1), Clock::new());
+        assert_eq!(legacy.pci.sir(0x28), None);
+    }
+
+    #[test]
     fn intel_pcs_quirk_and_sss_gate_link_until_enabled() {
         let clock = Clock::new();
         let mut ctrl = AhciController::new(AhciConfig::intel_cougar_point(2), clock.clone());

@@ -41,6 +41,10 @@ const MAX_PORTS: usize = 32;
 const INTEL_MAP_OFFSET: u64 = 0x90;
 const INTEL_PCS_OFFSET: u64 = 0x92;
 const INTEL_PCS_WINDOW_END: u64 = 0x94;
+/// Intel `SIRI` (SATA Initialization Register Index, `0xa0`): dword index in bits 7:2.
+const INTEL_SIRI_OFFSET: u64 = 0xa0;
+/// Intel `STRD` (SATA Indexed Register Data, `0xa4`): the register `SIRI` selects.
+const INTEL_STRD_OFFSET: u64 = 0xa4;
 
 // HBA register offsets
 const HBA_CAP: u64 = 0x00;
@@ -153,6 +157,9 @@ pub struct AhciConfig {
     pub pcs_enable_mask: u16,
     /// Preserve bit 15 (`PCS.OOB_RETRY`) on Sunrise Point-LP.
     pub pcs_oob_retry: bool,
+    /// Intel SATA indexed registers: `SIRI` (`0xa0`) selects which of 64 dwords
+    /// `STRD` (`0xa4`) accesses.
+    pub intel_sir: bool,
     /// Virtual time for `GHC.HR` HBA reset to complete.
     pub hba_reset_delay_ns: u64,
     /// Virtual time for `BOHC` BIOS/OS handoff (0 = `CAP2.BOH = 0`).
@@ -215,6 +222,7 @@ impl AhciConfig {
             pi_writable: false,
             pcs_enable_mask: 0x3f,
             pcs_oob_retry: false,
+            intel_sir: true,
             hba_reset_delay_ns: 5_000_000,
             bios_handoff_delay_ns: 0,
             stop_delay_ns: 1_000_000,
@@ -243,6 +251,7 @@ impl AhciConfig {
             header_type: 0,
         };
         cfg.intel_pcs_quirk = false;
+        cfg.intel_sir = false;
         cfg.s64a = false;
         cfg.supports_clo = false;
         cfg.supports_sss = true;
@@ -268,6 +277,9 @@ pub struct AhciPci {
     ich7_map: Option<u8>,
     abar_len: u64,
     pcs: Rc<RefCell<PcsState>>,
+    /// `SIRI` and the dwords behind `STRD`, if the controller has them. Values
+    /// firmware never wrote read 0: the reset values are not documented.
+    sir: Option<(u8, Box<[u32; 64]>)>,
 }
 
 impl AhciPci {
@@ -286,7 +298,15 @@ impl AhciPci {
             pcs,
             ich7_map: None,
             abar_len: cfg.abar_len,
+            sir: cfg.intel_sir.then(|| (0, Box::new([0; 64]))),
         }
+    }
+
+    /// The dword `SIRI` index `index` holds.
+    pub fn sir(&self, index: u8) -> Option<u32> {
+        self.sir
+            .as_ref()
+            .map(|(_, regs)| regs[usize::from(index >> 2)])
     }
 
     fn abar_len(&self) -> u64 {
@@ -329,6 +349,17 @@ impl AhciPci {
 
 impl Device for AhciPci {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if let Some((index, regs)) = &self.sir {
+            let shift = (offset & 3) * 8;
+            match offset & !3 {
+                INTEL_SIRI_OFFSET => return (u64::from(*index) >> shift) & width.mask(),
+                INTEL_STRD_OFFSET => {
+                    let value = regs[usize::from(*index >> 2)];
+                    return (u64::from(value) >> shift) & width.mask();
+                }
+                _ => {}
+            }
+        }
         let pcs_enabled = self.pcs.borrow().enabled;
         let end = offset.saturating_add(width.bytes());
         if pcs_enabled && offset < INTEL_PCS_WINDOW_END && end > INTEL_MAP_OFFSET {
@@ -360,6 +391,26 @@ impl Device for AhciPci {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if let Some((index, regs)) = &mut self.sir {
+            let shift = (offset & 3) * 8;
+            let lanes = (width.mask() << shift) as u32;
+            let written = ((value << shift) as u32) & lanes;
+            match offset & !3 {
+                INTEL_SIRI_OFFSET => {
+                    // Only the low byte holds the index; bits 1:0 are reserved.
+                    if lanes & 0xff != 0 {
+                        *index = (written & 0xfc) as u8;
+                    }
+                    return;
+                }
+                INTEL_STRD_OFFSET => {
+                    let reg = &mut regs[usize::from(*index >> 2)];
+                    *reg = *reg & !lanes | written;
+                    return;
+                }
+                _ => {}
+            }
+        }
         let pcs_enabled = self.pcs.borrow().enabled;
         if pcs_enabled && (0x90..0x94).contains(&offset) {
             let n = width.bytes();
@@ -395,6 +446,18 @@ impl Device for AhciPci {
             self.select_map(0);
         }
         self.pcs.borrow_mut().enable_mask = 0;
+        if let Some((index, regs)) = &mut self.sir {
+            *index = 0;
+            regs.fill(0);
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match (&self.sir, offset & !3) {
+            (Some(_), INTEL_SIRI_OFFSET) => Some("siri".into()),
+            (Some((index, _)), INTEL_STRD_OFFSET) => Some(format!("strd[{index:02x}]")),
+            _ => self.func.name(offset),
+        }
     }
 }
 
