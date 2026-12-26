@@ -1,9 +1,12 @@
 //! Lenovo ThinkPad X61: a GM965 (Crestline) and ICH8-M with a Merom processor.
 
+use std::{cell::RefCell, rc::Rc};
+
 use femu_bus::Clock;
 use femu_intel::gm965::Gm965Ich8;
 use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily};
 use femu_pc::tpm::TpmTis;
+use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
 
 use crate::thinkpad::{self, BoardIdentity};
@@ -96,7 +99,7 @@ pub fn chipset(
     clock: Clock,
     console: Box<dyn std::io::Write>,
     nic_link: LinkMode,
-) -> Gm965Ich8 {
+) -> (Gm965Ich8, Rc<RefCell<Uart>>) {
     let mut chipset = Gm965Ich8::new(
         flash,
         Identity::intel(0x2a00, 0x0c, 0x06_00_00, 0x00), // GM965 host bridge
@@ -104,7 +107,7 @@ pub fn chipset(
         FUNCTIONS.iter().copied(),
         clock,
     );
-    thinkpad::attach_peripherals(&mut chipset, console, &IDENTITY);
+    let uart = thinkpad::attach_peripherals(&mut chipset, console, &IDENTITY);
     // Atmel AT97SC3203 TPM 1.2 TIS at 0xFED4_0000.
     chipset
         .mmio
@@ -122,5 +125,5 @@ pub fn chipset(
     )
     .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
     chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
-    chipset
+    (chipset, uart)
 }

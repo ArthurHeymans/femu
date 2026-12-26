@@ -1,6 +1,8 @@
 //! Shared Lenovo ThinkPad X60/X61 board peripherals: PMH7, H8 EC, Super I/O,
 //! AT24RF08C security/identity EEPROM, CK505 clock generator, and Ricoh SD.
 
+use std::{cell::RefCell, rc::Rc};
+
 use femu_bus::{Device, Latch, Ram, Width};
 use femu_intel::ich::IchSouthbridge;
 use femu_pc::ec::AcpiEc;
@@ -127,11 +129,12 @@ pub fn attach_security_eeprom(
 
 /// Attaches the ThinkPad X6x EC, PMH7, dock UART/SIO, AT24RF08C EEPROM,
 /// CK505 clock generator, and Ricoh R5C822 SD controller to `ich`.
+/// Returns the dock's UART, the console.
 pub fn attach_peripherals(
     ich: &mut IchSouthbridge,
     console: Box<dyn std::io::Write>,
     id: &BoardIdentity<'_>,
-) {
+) -> Rc<RefCell<Uart>> {
     // Ricoh RL5C476 CardBus bridge, function 0 of the device the SD controller
     // is part of: PCI enumeration skips a device without one. The revision is
     // a guess.
@@ -159,14 +162,10 @@ pub fn attach_peripherals(
         },
     );
 
-    let uart_irq = ich.irq_line(4);
+    let uart = Uart::new(console).with_interrupt(ich.irq_line(4));
+    let uart = Rc::new(RefCell::new(uart));
     ich.ports
-        .map(
-            0x3f8,
-            Uart::LEN,
-            "uart",
-            Uart::new(console).with_interrupt(uart_irq),
-        )
+        .map(0x3f8, Uart::LEN, "uart", uart.clone())
         .expect("uart 3f8");
     ich.ports
         .map(
@@ -229,6 +228,7 @@ pub fn attach_peripherals(
     ich.mmio
         .map(0xffd0_0000, 0x1000, "sec_eeprom", sec_eeprom)
         .expect("sec_eeprom");
+    uart
 }
 
 /// Initializes a Lenovo H8/MEC ACPI EC register bank with common self-clearing
