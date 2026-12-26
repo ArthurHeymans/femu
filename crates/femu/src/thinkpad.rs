@@ -132,6 +132,20 @@ pub fn attach_peripherals(
     console: Box<dyn std::io::Write>,
     id: &BoardIdentity<'_>,
 ) {
+    // Ricoh RL5C476 CardBus bridge, function 0 of the device the SD controller
+    // is part of: PCI enumeration skips a device without one. The revision is
+    // a guess.
+    ich.attach_behind_pci_bridge(
+        0,
+        0,
+        Identity {
+            vendor: 0x1180,
+            device: 0x0476,
+            revision: 0xb4,
+            class: 0x06_07_00,
+            header_type: 0x82,
+        },
+    );
     // Ricoh R5C822 SD/MMC host controller behind the ICH PCI bridge (00:1e.0).
     ich.attach_behind_pci_bridge(
         0,
