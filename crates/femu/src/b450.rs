@@ -220,12 +220,13 @@ pub fn run(
         flash,
         trace,
         |current_flash, clock| {
-            let chipset = chipset(
+            let mut chipset = chipset(
                 current_flash,
                 clock.clone(),
                 options.console.writer(),
                 &opts,
             )?;
+            chipset.host_bridge.faults = options.faults.clone();
             Ok((chipset, am4_cpu(topology)))
         },
         |machine| {

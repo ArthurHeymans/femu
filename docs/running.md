@@ -105,6 +105,35 @@ an absent TPM. The direct kernel boot path bypasses firmware raminit.
 and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
 postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
 
+## Breaking the hardware
+
+A boot on a perfect machine says little about what firmware does when a
+register, a link or a timer misbehaves. On most AMD boards `--fault` breaks a
+register for the guest. The addresses are those of a trace, where the host
+bridge names the SMN register behind an access:
+
+```sh
+femu rom.bin --machine ms7b90-vermeer --no-trace --fast-forward \
+    --expect-serial 'starting the payload' \
+    --fault smn:3b1057c=ff          # the SMU refuses every message
+    # mem:fed81e77=stuck            a status that never changes
+    # msr:c0010015=lost             a write that doesn't arrive
+    # io:4f=^ff@12+1                the 13th read inverted, the others right
+```
+
+The counts go on across resets. Firmware should reach its goal or stop with a message. To cover a boot, take
+the registers it reads from one trace and run it once per register and effect:
+without a trace file and with `--fast-forward` a boot of one core takes about
+two seconds.
+
+`--jitter <seed>` stalls single processors, which otherwise run in step and
+always win or lose a race the same way. `--fast-forward` never skips time while
+more than one processor runs. It is for firmware only: Linux hangs in its timer
+check with it.
+
+`--max-instructions` with `--save-flash` cuts the power at any point; boot the
+saved image to see what firmware makes of a half-written flash.
+
 ## Testing Intel flash writes
 
 A BIOS-only build padded with `ff` has no Intel Flash Descriptor. On an X61
