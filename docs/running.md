@@ -87,7 +87,7 @@ These examples show where execution starts and what a passing test can tell you.
 | `k11`, `fw16`, `s8040`, `s4056-genoa`, `s4056-turin` | PSP handoff with preinitialized memory and synthetic platform data. Coverage counts assumed SMU, MPIO and PSP replies across both sockets. |
 | `mj11`, `s8030-rome`, `s8030-milan` | PSP handoff. Selected SMU and PSP acknowledgements appear as `AssumedSuccess` in coverage. |
 | `md25-cg0` | Venice model with a separate mailbox log. |
-| `b450-*`, `ms7b90-*` | ASRock B450 Pro4 and MSI MS-7B90 (B450M-S01, BIOS of the B450M BAZOOKA PLUS). PSP handoff with 2 GiB of preinitialized memory. `*-5950x` has two CCDs and takes `--cores 16 --smt` for the retail part. The MSI BIOS halts at POST code `D6` without a display adapter, so a CPU without graphics needs `--vga`, or "VGA Detection" set to "Ignore" in Setup. |
+| `b450-*`, `ms7b90-*` | ASRock B450 Pro4 and MSI MS-7B90 (B450M-S01, BIOS of the B450M BAZOOKA PLUS). PSP handoff with 2 GiB of preinitialized memory, or what `--dram` says. `*-5950x` has two CCDs and takes `--cores 16 --smt` for the retail part; `--core-map` fuses off cores as other parts have it. The MSI BIOS halts at POST code `D6` without a display adapter, so a CPU without graphics needs `--vga`, or "VGA Detection" set to "Ignore" in Setup. |
 
 For example, `AssumedSuccess SMU(RS) 0x03` means femu acknowledged
 `EnableSmuFeatures` on Siena or Genoa without applying the feature mask.
@@ -104,6 +104,35 @@ an absent TPM. The direct kernel boot path bypasses firmware raminit.
 `bash tests/x60.sh roms` runs local `x60-fstart.rom`, `x60-vendor-full.rom`
 and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
 postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
+
+## Breaking the hardware
+
+A boot on a perfect machine says little about what firmware does when a
+register, a link or a timer misbehaves. On most AMD boards `--fault` breaks a
+register for the guest. The addresses are those of a trace, where the host
+bridge names the SMN register behind an access:
+
+```sh
+femu rom.bin --machine ms7b90-vermeer --no-trace --fast-forward \
+    --expect-serial 'starting the payload' \
+    --fault smn:3b1057c=ff          # the SMU refuses every message
+    # mem:fed81e77=stuck            a status that never changes
+    # msr:c0010015=lost             a write that doesn't arrive
+    # io:4f=^ff@12+1                the 13th read inverted, the others right
+```
+
+The counts go on across resets. Firmware should reach its goal or stop with a message. To cover a boot, take
+the registers it reads from one trace and run it once per register and effect:
+without a trace file and with `--fast-forward` a boot of one core takes about
+two seconds.
+
+`--jitter <seed>` stalls single processors, which otherwise run in step and
+always win or lose a race the same way. `--fast-forward` never skips time while
+more than one processor runs. It is for firmware only: Linux hangs in its timer
+check with it.
+
+`--max-instructions` with `--save-flash` cuts the power at any point; boot the
+saved image to see what firmware makes of a half-written flash.
 
 ## Testing Intel flash writes
 

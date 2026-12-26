@@ -133,7 +133,7 @@ const SMU_THREAD_CONFIG: u32 = 0x0005_a81c;
 // Zen4 PMREG_INITPKG7 (openSIL CcxReg.h and Zen4Reg.h). The fields
 // encode the highest logical indices, not counts. Phoenix has one CCX.
 pub(crate) const INITPKG7: u32 = 0x2000_2fec;
-const CORE_STRIDE: u32 = 0x2_0000;
+pub(crate) const CORE_STRIDE: u32 = 0x2_0000;
 tock_registers::register_bitfields![u32,
     pub(crate) InitPkg7 [
         CORES OFFSET(16) NUMBITS(4) [],

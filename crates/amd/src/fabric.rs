@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, Hit, Latch, Ram, Width};
+use femu_bus::{Device, FaultSpace, Faults, Hit, Latch, Ram, Width};
 use femu_pc::CpuTopology;
 use femu_pc::ioapic::IoApic;
 use femu_pci::{Header, Identity, PcieFunction};
@@ -278,6 +278,8 @@ pub struct HostBridge<S: SmnNode> {
     smn_idx_b8: u32,
     smn_idx_c4: u32,
     extra: Latch<0xfc0>,
+    /// Registers behind it that are broken.
+    pub faults: Faults,
 }
 
 impl<S: SmnNode> HostBridge<S> {
@@ -297,7 +299,30 @@ impl<S: SmnNode> HostBridge<S> {
             smn_idx_b8: 0,
             smn_idx_c4: 0,
             extra: Latch::default(),
+            faults: Faults::default(),
         }
+    }
+
+    fn smn_read(&self, addr: u32) -> u32 {
+        let mut smn = self.smn.borrow_mut();
+        smn.set_active_rb(self.rb_on_node);
+        let value = smn.read(addr).into();
+        self.faults.read(FaultSpace::Smn, addr.into(), value) as u32
+    }
+
+    /// Writes the bits of `mask`.
+    fn smn_write(&self, addr: u32, mask: u32, value: u32) {
+        if self.faults.loses(FaultSpace::Smn, addr.into()) {
+            return;
+        }
+        let mut smn = self.smn.borrow_mut();
+        smn.set_active_rb(self.rb_on_node);
+        let kept = if mask == u32::MAX {
+            0
+        } else {
+            smn.read(addr) & !mask
+        };
+        smn.write(addr, kept | value);
     }
 }
 
@@ -310,24 +335,12 @@ impl<S: SmnNode> Device for HostBridge<S> {
         let shift = (offset & 3) * 8;
         let val = match aligned {
             0x60 => self.smn_idx_60,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                smn.read(self.smn_idx_60)
-            }
+            0x64 => self.smn_read(self.smn_idx_60),
             0x70 => u32::from(self.rb_on_node),
             0xb8 => self.smn_idx_b8,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                smn.read(self.smn_idx_b8)
-            }
+            0xbc => self.smn_read(self.smn_idx_b8),
             0xc4 => self.smn_idx_c4,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                smn.read(self.smn_idx_c4)
-            }
+            0xc8 => self.smn_read(self.smn_idx_c4),
             _ => return self.extra.read(offset - 0x40, width),
         };
         (u64::from(val) >> shift) & width.mask()
@@ -344,38 +357,11 @@ impl<S: SmnNode> Device for HostBridge<S> {
         let shifted = ((value as u32) << shift) & mask;
         match aligned {
             0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_60)
-                };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
+            0x64 => self.smn_write(self.smn_idx_60, mask, shifted),
             0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_b8)
-                };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
+            0xbc => self.smn_write(self.smn_idx_b8, mask, shifted),
             0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_c4)
-                };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
+            0xc8 => self.smn_write(self.smn_idx_c4, mask, shifted),
             _ => self.extra.write(offset - 0x40, width, value),
         }
     }

@@ -375,6 +375,11 @@ pub(super) fn rebooting<C: Reboot>(
         let base = chipset.reset_base();
         let mut machine = Machine::new(chipset, cpu, clock, trace);
         machine.set_reset_cs_base(base);
+        machine.set_fast_forward(options.fast_forward);
+        machine.system.faults = options.faults.clone();
+        if let Some(seed) = options.jitter {
+            machine.set_jitter(seed);
+        }
         let mut keys = options.keys.clone();
         keys.sort_by_key(|&(when, _)| when);
         let mut next_key = 0;
