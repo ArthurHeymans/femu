@@ -5,7 +5,7 @@ use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 
-use femu_amd::am4::{Am4, Am4Config, am4_cpu};
+use femu_amd::am4::{Am4, Am4Config, Am4Memory, am4_cpu};
 use femu_amd::am4_topology::Am4Topology;
 use femu_amd::promontory::Promontory;
 use femu_amd::psp_boot::{self, Am4Cpu};
@@ -89,9 +89,13 @@ impl B450Board {
     }
 }
 
+/// More than the APOB takes.
+const APOB_ROOM: u64 = 0x1_0000;
+
 pub struct B450Options {
     pub board: B450Board,
     pub topology: Am4Topology,
+    pub memory: Am4Memory,
     /// Fit a display card in the x16 slot.
     pub vga: bool,
     /// The PSP has a firmware TPM.
@@ -154,7 +158,17 @@ pub fn chipset(
         opts.topology,
     );
 
+    let loaded = [
+        boot.reset_dst + boot.reset_image.len() as u64,
+        boot.bl2_ram_addr + boot.bl2_bytes.len() as u64,
+        boot.apob_dst.unwrap_or(0) + APOB_ROOM,
+    ];
+    if loaded.iter().any(|&end| end > opts.memory.tom()) {
+        return Err("--dram: too little below 4 GiB for what the PSP loads there".into());
+    }
+
     let mut cfg = Am4Config::new(opts.topology);
+    cfg.memory = opts.memory;
     cfg.spi.write_protected = opts.spi_locked;
     cfg.spi.protected_ranges = opts.spi_protected_ranges.clone();
     let mut am4 = Am4::new(flash, boot, clock.clone(), console, cfg);
@@ -206,10 +220,12 @@ pub fn run(
     board: B450Board,
     cpu: Am4Cpu,
 ) -> Result<(), Box<dyn Error>> {
-    let topology = Am4Topology::new(cpu, options.cores, options.smt).expect("validated by cli");
+    let topology = options.am4_topology(cpu).expect("validated by cli");
+    let memory = options.am4_memory.unwrap_or_default();
     let opts = B450Options {
         board,
         topology,
+        memory,
         vga: options.vga,
         ftpm: options.tpm == Some(TpmKind::Ftpm),
         spi_locked: options.spi_lock,
@@ -227,7 +243,7 @@ pub fn run(
                 &opts,
             )?;
             chipset.host_bridge.faults = options.faults.clone();
-            Ok((chipset, am4_cpu(topology)))
+            Ok((chipset, am4_cpu(topology, memory)))
         },
         |machine| {
             let cs = &mut machine.system.chipset;

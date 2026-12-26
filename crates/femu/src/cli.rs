@@ -25,6 +25,14 @@ options:
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
   --smt                    two threads per core (b450-*, ms7b90-*)
+  --core-map <hex>[,<hex>] the physical cores that work, by physical CCD, instead of
+                           --cores: 77 is a 3600, 0,3f a 5600X with its second CCD
+                           (b450-*, ms7b90-*)
+  --dram <GiB>[:<MiB>]     memory size, and how much is below 4 GiB (default 2:2048)
+                           The host reserves up to 4 GiB more, but only uses what is touched
+                           (b450-*, ms7b90-*)
+  --dram-noise <seed>      fill the memory below 4 GiB with noise at power-on
+                           (b450-*, ms7b90-*)
   --vga                    ASPEED VGA card in the x16 slot (b450-*, ms7b90-*)
   --sockets <1|2>          socket count on AMD server boards (default 1; 2 on turin2d24tm3)
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
@@ -578,6 +586,9 @@ pub struct Options {
     pub board: Board,
     pub cores: usize,
     pub smt: bool,
+    /// The physical cores of each AM4 CCD that work.
+    pub core_map: Option<[u8; 2]>,
+    pub am4_memory: Option<femu_amd::am4::Am4Memory>,
     pub fast_forward: bool,
     pub jitter: Option<u64>,
     pub faults: femu_bus::Faults,
@@ -640,6 +651,43 @@ pub struct Options {
     pub bmc: BmcOptions,
     pub ec_button_ms: Option<u32>,
     pub ec_flash: Option<PathBuf>,
+}
+
+impl Options {
+    pub fn am4_topology(&self, cpu: Am4Cpu) -> Option<Am4Topology> {
+        match self.core_map {
+            Some(cores) => Am4Topology::with_cores(cpu, cores, self.smt),
+            None => Am4Topology::new(cpu, self.cores, self.smt),
+        }
+    }
+}
+
+/// Parse `<hex>[,<hex>]` of `--core-map`.
+fn parse_core_map(raw: &str) -> Result<[u8; 2], String> {
+    let mask = |text: &str| {
+        u8::from_str_radix(strip_hex(text), 16)
+            .map_err(|_| format!("--core-map takes <hex>[,<hex>], not {raw}"))
+    };
+    let (first, second) = raw.split_once(',').unwrap_or((raw, "0"));
+    Ok([mask(first)?, mask(second)?])
+}
+
+/// Parse `<GiB>[:<MiB>]` of `--dram`.
+fn parse_dram(raw: &str) -> Result<femu_amd::am4::Am4Memory, String> {
+    let usage = || {
+        format!("--dram takes 1..=128 GiB, and :256..=3584 MiB below 4 GiB by the 16, not {raw}")
+    };
+    let (size, below) = raw.split_once(':').unwrap_or((raw, "2048"));
+    let size: u64 = size.parse().map_err(|_| usage())?;
+    let below: u64 = below.parse().map_err(|_| usage())?;
+    if !(1..=128).contains(&size) || !(256..=3584).contains(&below) || !below.is_multiple_of(16) {
+        return Err(usage());
+    }
+    Ok(femu_amd::am4::Am4Memory {
+        size: size << 30,
+        below_4g: below << 20,
+        noise: None,
+    })
 }
 
 /// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
@@ -808,6 +856,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut board = Board::X60;
     let mut cores: usize = 1;
     let mut smt = false;
+    let mut core_map = None;
+    let mut dram = None;
+    let mut dram_noise = None;
     let mut fast_forward = false;
     let mut jitter = None;
     let mut faults: Vec<femu_bus::Fault> = Vec::new();
@@ -888,6 +939,11 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
             "--event-log" => event_log = Some(PathBuf::from(value()?)),
             "--smt" => smt = true,
+            "--core-map" => core_map = Some(parse_core_map(&value()?)?),
+            "--dram" => dram = Some(parse_dram(&value()?)?),
+            "--dram-noise" => {
+                dram_noise = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
+            }
             "--fast-forward" => fast_forward = true,
             "--jitter" => jitter = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?),
             "--fault" => faults.push(value()?.parse()?),
@@ -1116,6 +1172,11 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         board,
         cores,
         smt,
+        core_map,
+        am4_memory: (dram.is_some() || dram_noise.is_some()).then(|| femu_amd::am4::Am4Memory {
+            noise: dram_noise,
+            ..dram.unwrap_or_default()
+        }),
         fast_forward,
         jitter,
         faults: femu_bus::Faults::new(faults),
@@ -1193,7 +1254,8 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if let Board::B450(_, cpu) = options.board
         && options.cores <= caps.max_cores
-        && Am4Topology::new(cpu, options.cores, options.smt).is_none()
+        && options.core_map.is_none()
+        && options.am4_topology(cpu).is_none()
     {
         return Err(format!(
             "--cores: the two CCDs of {} need the same number of cores (got {})",
@@ -1205,6 +1267,18 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
             "--cores: {name} supports 1..={} cores (got {})",
             caps.max_cores, options.cores
         ));
+    }
+    match options.board {
+        Board::B450(_, cpu) if options.am4_topology(cpu).is_none() => {
+            return Err(format!("--core-map: no {name} has these cores"));
+        }
+        Board::B450(..) => {}
+        _ if options.core_map.is_some() || options.am4_memory.is_some() => {
+            return Err(format!(
+                "--core-map, --dram and --dram-noise: not on {name}"
+            ));
+        }
+        _ => {}
     }
     if options.sockets == femu_amd::fabric::SocketCount::Two
         && !matches!(

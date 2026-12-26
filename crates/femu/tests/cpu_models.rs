@@ -64,7 +64,10 @@ fn models() -> Vec<(String, CpuModel)> {
     ] {
         for smt in [false, true] {
             let topology = Am4Topology::new(cpu, 4, smt).unwrap();
-            models.push((format!("am4 {topology:?}"), am4::am4_cpu(topology)));
+            models.push((
+                format!("am4 {topology:?}"),
+                am4::am4_cpu(topology, Default::default()),
+            ));
         }
     }
     models

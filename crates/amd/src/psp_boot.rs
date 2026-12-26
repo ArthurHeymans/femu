@@ -99,6 +99,11 @@ impl Am4Cpu {
     }
 
     /// Core dies on the package (an APU or Zen 1 die counts as one).
+    /// Whether the cores are on dies of their own, apart from the I/O die.
+    pub const fn has_ccds(self) -> bool {
+        matches!(self, Self::Matisse | Self::Vermeer | Self::Vermeer5950X)
+    }
+
     pub const fn ccds(self) -> usize {
         match self {
             Self::Vermeer5950X => 2,
