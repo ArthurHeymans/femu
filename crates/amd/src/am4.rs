@@ -1070,7 +1070,8 @@ impl Am4Df {
             func
         });
 
-        match cpu.df_gen() {
+        let generation = cpu.df_gen();
+        match generation {
             Am4DfGen::Df2Zp | Am4DfGen::Df2Rv => {
                 // DF2: CfgAddressMap0 at F0x0a0: RE|WE|DstFabricID=4|BusNumBase=0|BusNumLimit=0x7f
                 funcs[0].write(0x0a0, Width::B4, 0x7f00_0043);
@@ -1094,8 +1095,14 @@ impl Am4Df {
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
             Am4DfGen::Df3Ssp | Am4DfGen::Df3Rn => {
-                // DF3: CfgAddressMap0 at F0x0a0: RE|WE|DstFabricID=4|BusNumBase=0|BusNumLimit=0x7f
-                funcs[0].write(0x0a0, Width::B4, 0x7f00_0043);
+                // The fabric ID of the root bridge. The MSI BIOS looks for these.
+                let root: u64 = if generation == Am4DfGen::Df3Rn {
+                    0x0a
+                } else {
+                    4
+                };
+                // DF3: CfgAddressMap0 at F0x0a0: RE|WE|DstFabricID|BusNumBase=0|BusNumLimit=0x7f
+                funcs[0].write(0x0a0, Width::B4, 0x7f00_0003 | root << 4);
                 // DF3: FabricBlockInstanceCount at F0x040 (total instances)
                 funcs[0].write(0x040, Width::B4, 0x0000_0020);
                 // DF3: SystemCfg at F1x200 (1 node, 1 socket, 1 die, 1 RB)
@@ -1120,11 +1127,11 @@ impl Am4Df {
                 funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
                 // DF3: IO space base/limit
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
-                funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
+                funcs[0].write(0x0c4, Width::B4, 0x0000_f000 | root);
                 // DF3: MMIO base/limit (addr >> 16)
                 funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
                 funcs[0].write(0x204, Width::B4, 0x0000_ffff);
-                funcs[0].write(0x208, Width::B4, 0x0000_0043);
+                funcs[0].write(0x208, Width::B4, 0x0000_0003 | root << 4);
             }
         }
         Self {
