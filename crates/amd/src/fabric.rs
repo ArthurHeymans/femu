@@ -557,9 +557,19 @@ pub struct FabricNode<S: SmnNode, D: DfNode> {
 }
 
 /// Owned PCI function adapter (`0..8`) for a shared [`DfNode`].
-struct DfFunc<D: DfNode> {
+pub(crate) struct DfFunc<D: DfNode> {
     df: Rc<RefCell<D>>,
     func: u8,
+}
+
+impl<D: DfNode> DfFunc<D> {
+    /// The eight functions of `df`.
+    pub(crate) fn all(df: &Rc<RefCell<D>>) -> [Self; 8] {
+        std::array::from_fn(|f| Self {
+            df: Rc::clone(df),
+            func: f as u8,
+        })
+    }
 }
 
 impl<D: DfNode> Device for DfFunc<D> {
@@ -714,10 +724,7 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         let index = self.nodes.len();
         let psp_mmio = PspBarMmio::new(Rc::clone(&smn));
         let df = Rc::new(RefCell::new(df));
-        let df_funcs = std::array::from_fn(|f| DfFunc {
-            df: Rc::clone(&df),
-            func: f as u8,
-        });
+        let df_funcs = DfFunc::all(&df);
         self.nodes.push(FabricNode {
             socket,
             die,

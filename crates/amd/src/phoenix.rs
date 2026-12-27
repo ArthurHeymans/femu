@@ -32,9 +32,9 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
 use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot,
-    PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
-    decode_ecam, resolve_iommu_vector_for,
+    CoreCount, DfFunc, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci,
+    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology,
+    acknowledge_fch_or_nbio, decode_ecam, resolve_iommu_vector_for,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -854,20 +854,6 @@ fn decode_ficaa(raw: u32, data_offset: u64) -> DecodedFicaa {
     }
 }
 
-/// Stateless FICAD device for Turin DF4 DRAM rule registers (`F7x200..33C`).
-struct DfDramRuleSlot {
-    funcs: Rc<RefCell<[PcieFunction; 8]>>,
-    rules: SharedDramRules,
-}
-
-impl DfDramRuleSlot {
-    fn decode(&self, rel_offset: u64) -> DecodedFicaa {
-        let pair = rel_offset / 8;
-        let raw = self.funcs.borrow_mut()[4].read(0x80 + pair * 4, Width::B4) as u32;
-        decode_ficaa(raw, rel_offset)
-    }
-}
-
 fn read_dram_rule(rules: &SharedDramRules, key: (u8, u64), lane: u64, width: Width) -> u64 {
     let val = rules.borrow().get(&key).copied().unwrap_or(0);
     (u64::from(val) >> (lane * 8)) & width.mask()
@@ -880,22 +866,6 @@ fn write_dram_rule(rules: &SharedDramRules, key: (u8, u64), lane: u64, width: Wi
     let mut rules = rules.borrow_mut();
     let entry = rules.entry(key).or_insert(0);
     *entry = (*entry & !mask) | shifted;
-}
-
-impl Device for DfDramRuleSlot {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let d = self.decode(offset);
-        read_dram_rule(&self.rules, (d.inst_id, d.dword_reg), d.lane, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let d = self.decode(offset);
-        write_dram_rule(&self.rules, (d.inst_id, d.dword_reg), d.lane, width, value);
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("df4_dram_rule".to_owned())
-    }
 }
 
 impl DfNode for Df4Node {
@@ -1010,23 +980,6 @@ impl DfNode for Df4Node {
             }
         }
         DfRoute::MasterAbort
-    }
-}
-
-/// One function of the DF4 configuration space (`00:18.0..7`).
-struct DfView(DfFunctions, usize);
-
-impl Device for DfView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.borrow_mut()[self.1].read(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.0.borrow_mut()[self.1].write(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("df_f{}[{offset:#x}]", self.1))
     }
 }
 
@@ -1354,8 +1307,7 @@ pub struct Phoenix {
     flash: SharedFlash,
     pub boot: PspBootImage,
     pub host_bridge: HostBridge<Smn>,
-    df_views: [DfView; 8],
-    df4_dram_slot: DfDramRuleSlot,
+    df_funcs: [DfFunc<Df4Node>; 8],
     rb_layout: RootBridgeLayout,
     /// Secondary socket fabric (Socket 1 DF4 node `00:19.x`, SMN, RBs, IOMMUs, NBIO IOAPICs, PSP BAR).
     pub peer_fabric: ServerFabric<Smn, Df4Node>,
@@ -2014,12 +1966,13 @@ impl Phoenix {
             );
         }
         let mut peer_fabric = ServerFabric::new();
-        peer_fabric.set_routing_df(Rc::new(RefCell::new(Df4Node::from_shared(
+        let df_node = Rc::new(RefCell::new(Df4Node::from_shared(
             config.soc,
             0,
             Rc::clone(&df),
             Rc::clone(&df_dram_rules),
-        ))));
+        )));
+        peer_fabric.set_routing_df(Rc::clone(&df_node));
         if config.sockets == SocketCount::Two && matches!(config.soc, AmdSoc::Genoa | AmdSoc::Turin)
         {
             let mut s1_smn_inner = Smn::with_soc(shared_flash.clone(), cores, config.soc);
@@ -2113,7 +2066,6 @@ impl Phoenix {
             Bdf::new(0, 0x02, 1)
         };
 
-        let df_views = std::array::from_fn(|f| DfView(Rc::clone(&df), f));
         let mut iommu0_pci = IommuPci::new(Rc::clone(&smn));
         if config.soc == AmdSoc::Turin {
             iommu0_pci.write(0x44, Width::B4, 0xfe80_0001);
@@ -2124,11 +2076,7 @@ impl Phoenix {
             flash: SharedFlash(shared_flash),
             boot,
             host_bridge: HostBridge::new(0x14e8, Rc::clone(&smn), 0),
-            df_views,
-            df4_dram_slot: DfDramRuleSlot {
-                funcs: df,
-                rules: df_dram_rules,
-            },
+            df_funcs: DfFunc::all(&df_node),
             rb_layout,
             peer_fabric,
             pci_functions,
@@ -2965,51 +2913,9 @@ impl Phoenix {
         if bdf == Bdf::new(0, 0, 2) {
             return Some(Hit::new(&mut self.iommu0_pci, offset, "iommu_pci"));
         }
-        // AMD DF4 Fabric Indirect Config Access Data (FICAD0..3 at 00:18.4 0xa0..0xc0),
-        // addressed by FICAA0..3 at 00:18.4 0x80..0x90.
-        if bdf == Bdf::new(0, 0x18, 4)
-            && (0xa0..0xc0).contains(&offset)
-            && ((offset - 0xa0) & 4) == 0
-        {
-            let pair = (offset - 0xa0) / 8;
-            let raw = self.df_views[4].read(0x80 + pair * 4, Width::B4) as u32;
-            let d = decode_ficaa(raw, offset);
-            let reg = d.dword_reg + d.lane;
-            let soc = self.host_bridge.smn.borrow().soc();
-            if d.func == 7
-                && d.inst_en
-                && soc == AmdSoc::Turin
-                && (0x200..0x340).contains(&d.dword_reg)
-            {
-                return Some(Hit::new(&mut self.df4_dram_slot, offset - 0xa0, "df_ficad"));
-            }
-            let target = &mut self.df_views[d.func];
-            if d.func == 0 && d.inst_en && (reg == 0x44 || reg == 0x50) {
-                match soc {
-                    AmdSoc::Turin if (0x28u8..=0x2f).contains(&d.inst_id) => {
-                        if reg == 0x44 {
-                            target.write(0x44, Width::B4, 1);
-                        } else {
-                            let fid = u64::from(0x20 + (d.inst_id - 0x28));
-                            target.write(0x50, Width::B4, (fid << 8) | u64::from(d.inst_id));
-                        }
-                    }
-                    AmdSoc::Siena | AmdSoc::Genoa if (0x24u8..=0x27).contains(&d.inst_id) => {
-                        if reg == 0x44 {
-                            target.write(0x44, Width::B4, 1);
-                        } else {
-                            let fid = u64::from(0x20 + (d.inst_id - 0x24));
-                            target.write(0x50, Width::B4, (fid << 8) | u64::from(d.inst_id));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            return Some(Hit::new(target, reg, "df_ficad"));
-        }
         if bdf.bus == 0 && bdf.device == 0x18 && (bdf.function as usize) < 8 {
             return Some(Hit::new(
-                &mut self.df_views[bdf.function as usize],
+                &mut self.df_funcs[bdf.function as usize],
                 offset,
                 "pci df",
             ));
