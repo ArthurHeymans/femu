@@ -153,6 +153,9 @@ pub struct AhciConfig {
     pub pcs_enable_mask: u16,
     /// Preserve bit 15 (`PCS.OOB_RETRY`) on Sunrise Point-LP.
     pub pcs_oob_retry: bool,
+    /// Intel SATA indexed registers: `SIRI` (`0xa0`) selects which of 64 dwords
+    /// `STRD` (`0xa4`) accesses.
+    pub intel_sir: bool,
     /// Virtual time for `GHC.HR` HBA reset to complete.
     pub hba_reset_delay_ns: u64,
     /// Virtual time for `BOHC` BIOS/OS handoff (0 = `CAP2.BOH = 0`).
@@ -215,6 +218,7 @@ impl AhciConfig {
             pi_writable: false,
             pcs_enable_mask: 0x3f,
             pcs_oob_retry: false,
+            intel_sir: true,
             hba_reset_delay_ns: 5_000_000,
             bios_handoff_delay_ns: 0,
             stop_delay_ns: 1_000_000,
@@ -243,6 +247,7 @@ impl AhciConfig {
             header_type: 0,
         };
         cfg.intel_pcs_quirk = false;
+        cfg.intel_sir = false;
         cfg.s64a = false;
         cfg.supports_clo = false;
         cfg.supports_sss = true;
@@ -261,6 +266,55 @@ struct PcsState {
     oob_retry: bool,
 }
 
+/// The Intel SATA initialization registers: 64 dwords behind an index and a
+/// data register. Ones firmware never wrote read 0, as their reset values are
+/// not documented.
+#[derive(Device)]
+#[device(reset = Self::forget)]
+struct SataInit {
+    #[reg(0x0, mask = 0xfc, write = Self::index_written)]
+    siri: Reg<u32>,
+    /// Holds a copy of the selected register.
+    #[reg(0x4, write = Self::data_written, name = Self::data_name)]
+    strd: Reg<u32>,
+
+    registers: [u32; 64],
+}
+
+impl SataInit {
+    const CONFIG_OFFSET: u64 = 0xa0;
+    const LEN: u64 = 8;
+
+    fn new() -> Self {
+        Self {
+            siri: Reg::default(),
+            strd: Reg::default(),
+            registers: [0; 64],
+        }
+    }
+
+    fn selected(&mut self) -> &mut u32 {
+        &mut self.registers[self.siri.get() as usize / 4]
+    }
+
+    fn index_written(&mut self, _old: u32) {
+        let value = *self.selected();
+        self.strd.set(value);
+    }
+
+    fn data_written(&mut self, _old: u32) {
+        *self.selected() = self.strd.get();
+    }
+
+    fn data_name(&self) -> String {
+        format!("strd[{:02x}]", self.siri.get())
+    }
+
+    fn forget(&mut self) {
+        self.registers.fill(0);
+    }
+}
+
 /// PCI configuration space wrapper that intercepts Intel PCS (`0x92`).
 pub struct AhciPci {
     pub func: PcieFunction,
@@ -268,6 +322,7 @@ pub struct AhciPci {
     ich7_map: Option<u8>,
     abar_len: u64,
     pcs: Rc<RefCell<PcsState>>,
+    sata_init: Option<SataInit>,
 }
 
 impl AhciPci {
@@ -286,7 +341,14 @@ impl AhciPci {
             pcs,
             ich7_map: None,
             abar_len: cfg.abar_len,
+            sata_init: cfg.intel_sir.then(SataInit::new),
         }
+    }
+
+    fn sata_init_offset(offset: u64) -> Option<u64> {
+        offset
+            .checked_sub(SataInit::CONFIG_OFFSET)
+            .filter(|at| *at < SataInit::LEN)
     }
 
     fn abar_len(&self) -> u64 {
@@ -329,6 +391,9 @@ impl AhciPci {
 
 impl Device for AhciPci {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if let (Some(init), Some(at)) = (&mut self.sata_init, Self::sata_init_offset(offset)) {
+            return init.read(at, width);
+        }
         let pcs_enabled = self.pcs.borrow().enabled;
         let end = offset.saturating_add(width.bytes());
         if pcs_enabled && offset < INTEL_PCS_WINDOW_END && end > INTEL_MAP_OFFSET {
@@ -360,6 +425,9 @@ impl Device for AhciPci {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if let (Some(init), Some(at)) = (&mut self.sata_init, Self::sata_init_offset(offset)) {
+            return init.write(at, width, value);
+        }
         let pcs_enabled = self.pcs.borrow().enabled;
         if pcs_enabled && (0x90..0x94).contains(&offset) {
             let n = width.bytes();
@@ -395,6 +463,16 @@ impl Device for AhciPci {
             self.select_map(0);
         }
         self.pcs.borrow_mut().enable_mask = 0;
+        if let Some(init) = &mut self.sata_init {
+            init.reset();
+        }
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match (&self.sata_init, Self::sata_init_offset(offset)) {
+            (Some(init), Some(at)) => init.name(at),
+            _ => self.func.name(offset),
+        }
     }
 }
 

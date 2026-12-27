@@ -28,9 +28,20 @@ register_bitfields![u32,
         COMPANIONS OFFSET(12) NUMBITS(4) [],
         DEBUG_PORT OFFSET(20) NUMBITS(4) [],
     ],
+    LegSup [
+        CAPABILITY_ID OFFSET(0) NUMBITS(8) [
+            LegacySupport = 1
+        ],
+        BIOS_OWNED OFFSET(16) NUMBITS(1) [],
+        OS_OWNED OFFSET(24) NUMBITS(1) [],
+    ],
+    LegCtlSts [
+        OS_OWNERSHIP_CHANGE OFFSET(29) NUMBITS(1) [],
+    ],
     HccParams [
         ADDRESS_64BIT OFFSET(0) NUMBITS(1) [],
         PROGRAMMABLE_FRAME_LIST OFFSET(1) NUMBITS(1) [],
+        EECP OFFSET(8) NUMBITS(8) [],
     ],
     UsbCmd [
         RUN OFFSET(0) NUMBITS(1) [],
@@ -114,6 +125,9 @@ pub struct EhciConfig {
     pub port_power_control: bool,
     pub ac64: bool,
     pub debug_port: u8,
+    /// PCI configuration offset of the `USBLEGSUP` extended capability
+    /// (`HCCPARAMS.EECP`), if it has one.
+    pub eecp: Option<u8>,
     pub pci_identity: Identity,
 }
 
@@ -127,6 +141,7 @@ impl EhciConfig {
             port_power_control: true,
             ac64: false,
             debug_port: 1,
+            eecp: Some(INTEL_EECP),
             pci_identity: Identity {
                 vendor: 0x8086,
                 device: 0x1c26,
@@ -146,6 +161,7 @@ impl EhciConfig {
             port_power_control: true,
             ac64: false,
             debug_port: 1,
+            eecp: Some(INTEL_EECP),
             pci_identity: Identity {
                 vendor: 0x8086,
                 device: 0x293a,
@@ -165,6 +181,7 @@ impl EhciConfig {
             port_power_control: true,
             ac64: false,
             debug_port: 1,
+            eecp: None,
             pci_identity: Identity {
                 vendor: 0x1022,
                 device: 0x7808,
@@ -176,9 +193,97 @@ impl EhciConfig {
     }
 }
 
+/// `USBLEGSUP` at D29:F0 and D26:F0, from the ICH and PCH datasheets.
+const INTEL_EECP: u8 = 0x68;
+
+/// The USB legacy support capability (EHCI 1.0 sections 2.1.7 and 2.1.8).
+/// `USBLEGCTLSTS` bits 21:16 mirror `USBSTS` on hardware. Here they read 0,
+/// and no SMI is raised.
+#[derive(Device, Default)]
+struct LegacySupport {
+    #[reg(
+        0x0,
+        mask = (LegSup::BIOS_OWNED::SET + LegSup::OS_OWNED::SET).value,
+        reset = LegSup::CAPABILITY_ID::LegacySupport.value,
+        write = Self::ownership_written
+    )]
+    usblegsup: Reg<u32, LegSup::Register>,
+    /// SMI enables in bits 5:0 and 15:13. Bits 31:29 are the SMI status for
+    /// BAR writes, PCI command writes and OS ownership changes.
+    #[reg(0x4, mask = 0xe03f, w1c = 0xe000_0000)]
+    usblegctlsts: Reg<u32, LegCtlSts::Register>,
+}
+
+impl LegacySupport {
+    const LEN: u64 = 8;
+
+    fn ownership_written(&mut self, old: u32) {
+        let old = Reg::<u32, LegSup::Register>::new(old);
+        if old.read(LegSup::OS_OWNED) != self.usblegsup.read(LegSup::OS_OWNED) {
+            self.usblegctlsts
+                .modify(LegCtlSts::OS_OWNERSHIP_CHANGE::SET);
+        }
+    }
+}
+
+/// EHCI configuration space: a function with the USB legacy support
+/// capability at `EECP`.
+pub struct EhciPci {
+    pub func: Function,
+    eecp: Option<u8>,
+    legacy: LegacySupport,
+}
+
+impl EhciPci {
+    fn new(func: Function, eecp: Option<u8>) -> Self {
+        assert!(eecp.is_none_or(|at| (0x40..=0xf8).contains(&at) && at.is_multiple_of(4)));
+        let mut legacy = LegacySupport::default();
+        legacy.reset();
+        Self { func, eecp, legacy }
+    }
+
+    fn legacy_offset(&self, offset: u64) -> Option<u64> {
+        offset
+            .checked_sub(self.eecp?.into())
+            .filter(|at| *at < LegacySupport::LEN)
+    }
+}
+
+impl Device for EhciPci {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        match self.legacy_offset(offset) {
+            Some(at) => self.legacy.read(at, width),
+            None => self.func.read(offset, width),
+        }
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        match self.legacy_offset(offset) {
+            Some(at) => self.legacy.write(at, width, value),
+            None => self.func.write(offset, width, value),
+        }
+    }
+
+    fn storage_only(&self, offset: u64) -> bool {
+        self.legacy_offset(offset).is_none() && self.func.storage_only(offset)
+    }
+
+    fn name(&self, offset: u64) -> Option<String> {
+        match self.legacy_offset(offset) {
+            Some(at) => self.legacy.name(at),
+            None => self.func.name(offset),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.func.reset();
+        self.legacy.reset();
+    }
+}
+
 /// Strict EHCI host controller attached to a [`SharedBus`].
 pub struct EhciController {
-    pub pci: Function,
+    pub pci: EhciPci,
     pub bus: SharedBus,
     config: EhciConfig,
     clock: Clock,
@@ -217,8 +322,8 @@ impl EhciController {
 
     pub fn with_shared_bus(config: EhciConfig, clock: Clock, bus: SharedBus) -> Self {
         assert!((1..=15).contains(&config.num_ports));
-        let mut pci = Function::new(config.pci_identity);
-        pci.header.set_mmio_bar(0, EHCI_MMIO_LEN as u32);
+        let mut pci = EhciPci::new(Function::new(config.pci_identity), config.eecp);
+        pci.func.header.set_mmio_bar(0, EHCI_MMIO_LEN as u32);
         let dma = DmaBus::new(if config.ac64 {
             DmaConfig::BIT64
         } else {
@@ -272,7 +377,7 @@ impl EhciController {
         femu_pci::update_intx_line(
             self.irq_line.as_ref(),
             self.interrupt_pending(),
-            self.pci.header.command.get(),
+            self.pci.func.header.command.get(),
         );
     }
 
@@ -350,8 +455,9 @@ impl EhciController {
 
     fn hccparams(&self) -> u32 {
         (HccParams::ADDRESS_64BIT.val(self.config.ac64.into())
-            + HccParams::PROGRAMMABLE_FRAME_LIST::SET)
-            .value
+            + HccParams::PROGRAMMABLE_FRAME_LIST::SET
+            + HccParams::EECP.val(self.config.eecp.map_or(0, u32::from)))
+        .value
     }
 
     fn usbsts(&self) -> u32 {
@@ -952,6 +1058,27 @@ mod tests {
         assert!(irq.level());
         ehci.write(0x20, Width::B4, 0x02);
         assert!(!irq.level());
+    }
+
+    #[test]
+    fn legacy_support_capability_at_eecp() {
+        let mut ehci = EhciController::new(EhciConfig::intel_pch(6), Clock::new());
+        let eecp = ehci.read(0x08, Width::B4) >> 8 & 0xff;
+        assert_eq!(ehci.pci.read(eecp, Width::B4), 0x0000_0001);
+
+        // The BIOS takes ownership. The capability ID stays read-only.
+        ehci.pci.write(eecp, Width::B4, 0x0001_00ff);
+        assert_eq!(ehci.pci.read(eecp, Width::B4), 0x0001_0001);
+        ehci.pci.write(eecp + 4, Width::B4, 0x003f_e03f);
+        assert_eq!(ehci.pci.read(eecp + 4, Width::B4), 0x0000_e03f);
+
+        // The OS requests it with a byte write, which latches bit 29 until
+        // firmware writes a one.
+        ehci.pci.write(eecp + 3, Width::B1, 0x01);
+        assert_eq!(ehci.pci.read(eecp, Width::B4), 0x0101_0001);
+        assert_eq!(ehci.pci.read(eecp + 4, Width::B4), 0x2000_e03f);
+        ehci.pci.write(eecp + 4, Width::B4, 0x2000_e03f);
+        assert_eq!(ehci.pci.read(eecp + 4, Width::B4), 0x0000_e03f);
     }
 
     #[test]

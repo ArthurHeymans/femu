@@ -106,6 +106,24 @@ mod tests {
     }
 
     #[test]
+    fn intel_sir_index_selects_the_strd_dword() {
+        let mut ctrl = AhciController::new(AhciConfig::intel_cougar_point(6), Clock::new());
+        let pci = &mut ctrl.pci;
+        // coreboot bd82x6x sir_write().
+        for (index, value) in [(0x28, 0x0a00_0033), (0x54, 0x0055_55aa)] {
+            pci.write(0xa0, Width::B4, index);
+            pci.write(0xa4, Width::B4, value);
+        }
+        // A partial write keeps the other bytes of the dword just selected,
+        // and index bits 1:0 are reserved.
+        pci.write(0xa0, Width::B1, 0x2b);
+        pci.write(0xa6, Width::B2, 0xa000);
+        assert_eq!(pci.read(0xa4, Width::B4), 0xa000_0033);
+        pci.write(0xa0, Width::B1, 0x54);
+        assert_eq!(pci.read(0xa4, Width::B4), 0x0055_55aa);
+    }
+
+    #[test]
     fn intel_pcs_quirk_and_sss_gate_link_until_enabled() {
         let clock = Clock::new();
         let mut ctrl = AhciController::new(AhciConfig::intel_cougar_point(2), clock.clone());

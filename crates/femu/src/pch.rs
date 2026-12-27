@@ -46,7 +46,7 @@ pub fn attach_ehci(ich: &mut IchSouthbridge, ehci1: Identity, ehci2: Identity, c
         };
         let mut ehci =
             EhciController::new(config, clock.clone()).with_irq_line(ich.endpoint_irq_line(bdf));
-        ehci.pci.header.interrupt_pin.set(1);
+        ehci.pci.func.header.interrupt_pin.set(1);
         ich.attach_pci_endpoint(bdf, Box::new(ehci));
     }
 }
