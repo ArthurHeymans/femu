@@ -7,7 +7,7 @@ use std::io::Write;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, IdentityDma, Latch, Line, Ram, Reg, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::Nvme;
 pub mod pcie;
@@ -20,8 +20,7 @@ use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
 use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{
-    Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
-    PcieFunction,
+    Bdf, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PcieFunction,
 };
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
@@ -41,7 +40,7 @@ use crate::fch::{
     FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SerialIrq, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
-use crate::iommu::{AmdIommu, IommuTranslator};
+use crate::iommu::{AmdIommu, Route, forwarding_bus};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
     AmdSoc, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE, PowerTable, Retrain, Sleep, Smn,
@@ -980,25 +979,15 @@ impl InternalXhci {
     fn bar0(&self) -> Option<u64> {
         xhci_bar0(&self.xhci)
     }
-
-    fn process_dma(&mut self, ram: &mut Ram, bus: u8, iommu: Option<&AmdIommu>) {
-        let cmd = self.xhci.pci.header.command.get();
-        self.xhci.set_dma_bme_enabled(cmd & CMD_BUS_MASTER != 0);
-        let dev_id = (u16::from(bus) << 8) | 4;
-        process_xhci_dma(&mut self.xhci, ram, iommu, dev_id);
-    }
 }
 
-fn process_xhci_dma(
-    xhci: &mut XhciController,
-    ram: &mut Ram,
-    iommu: Option<&AmdIommu>,
-    dev_id: u16,
-) {
-    match iommu {
-        Some(iommu) => xhci.process_dma(ram, &IommuTranslator { iommu, dev_id }),
-        None => xhci.process_dma(ram, &IdentityDma),
-    }
+/// The IOMMU of the root bridge at `bus`, on either socket.
+fn iommu_of<'a>(
+    own: &'a BTreeMap<u8, AmdIommu>,
+    peer: &'a ServerFabric<Smn>,
+    bus: u8,
+) -> Option<&'a AmdIommu> {
+    own.get(&bus).or_else(|| peer.iommu(PciSegBus::new(0, bus)))
 }
 
 impl InternalBusC {
@@ -1110,7 +1099,6 @@ pub struct Phoenix {
     /// Optional paired CXL Host Bridge (CHBCR) and Type-3 Memory Expander behind `cxl_bridge`.
     cxl: Option<CxlPort>,
     /// DMA bus used by PCIe endpoints (e.g. NIC).
-    dma_bus: femu_bus::DmaBus,
     /// Internal Phoenix Display Controller (`1002:15bf`) behind `00:08.1` (Internal Bus A).
     igpu: PcieFunction,
     /// Board-attached PCIe endpoints (each behind a root port and optional intermediate bridge).
@@ -1804,7 +1792,6 @@ impl Phoenix {
             nic_irq: Line::new(),
             cxl_bridge: Bdf::new(0, 0x02, 2),
             cxl: None,
-            dma_bus: femu_bus::DmaBus::default(),
             igpu,
             pcie_slots: Vec::new(),
             xhci,
@@ -3356,52 +3343,38 @@ impl Chipset for Phoenix {
         for port in &mut self.m2 {
             port.tick(&mut self.ram, &self.iommus);
         }
-        if self.nic_bus().is_some()
-            && let Some(nic) = &mut self.nic
-        {
-            let bme = nic.config().command.get() & CMD_BUS_MASTER != 0;
-            let mut dma = femu_pci::PciDma::new(&mut self.ram, &mut self.dma_bus, bme);
-            nic.tick(&mut dma);
-        }
         let soc = self.host_bridge.smn.borrow().soc();
-        let bus_a = self.internal_bus_a();
-        let bus_c_num = self.internal_bus_c();
-        let extra_buses: Vec<Option<u8>> = self
-            .extra_xhci
-            .iter()
-            .map(|ex| Self::extra_xhci_bus(&mut self.pci_functions, ex.rb_bus))
-            .collect();
-        let xhci_cmd = self.xhci.pci.header.command.get();
-        if self.xhci_bar0().is_some()
-            && let Some(bus) = bus_a
+        let below = |port: Bdf, function| {
+            let bridge = self.pci_functions.get(&port);
+            Route {
+                iommu: iommu_of(&self.iommus, &self.peer_fabric, port.bus),
+                bus: bridge.and_then(|bridge| forwarding_bus(&bridge.header)),
+                function,
+            }
+        };
+        if let Some(nic) = &mut self.nic
+            && let Some(port) = self.pci_functions.get(&self.nic_bridge)
+            && port.link_active()
         {
-            self.xhci
-                .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
-            let dev_id = (u16::from(bus) << 8) | u16::from(Self::internal_xhci_fn(soc));
-            process_xhci_dma(&mut self.xhci, &mut self.ram, self.iommus.get(&0), dev_id);
+            below(self.nic_bridge, 0).tick(&mut **nic, &mut self.ram);
         }
-        if let Some(bus_c) = &mut self.bus_c
-            && let Some(bus) = bus_c_num
-        {
-            let iommu = self.iommus.get(&0);
-            for (fn_num, xhci) in [(3u16, &mut bus_c.xhci3), (4u16, &mut bus_c.xhci4)] {
+        if xhci_bar0(&self.xhci).is_some() {
+            below(
+                Self::internal_bus_a_bridge(soc),
+                Self::internal_xhci_fn(soc),
+            )
+            .tick(&mut self.xhci, &mut self.ram);
+        }
+        if let Some(bus_c) = &mut self.bus_c {
+            for (function, xhci) in [(3, &mut bus_c.xhci3), (4, &mut bus_c.xhci4)] {
                 if xhci_bar0(xhci).is_some() {
-                    let cmd = xhci.pci.header.command.get();
-                    xhci.set_dma_bme_enabled(cmd & CMD_BUS_MASTER != 0);
-                    let dev_id = (u16::from(bus) << 8) | fn_num;
-                    process_xhci_dma(xhci, &mut self.ram, iommu, dev_id);
+                    below(Bdf::new(0, 8, 3), function).tick(xhci, &mut self.ram);
                 }
             }
         }
-        for (ex, sec_bus) in self.extra_xhci.iter_mut().zip(extra_buses) {
-            if ex.bar0().is_some()
-                && let Some(bus) = sec_bus
-            {
-                let iommu = self
-                    .iommus
-                    .get(&ex.rb_bus)
-                    .or_else(|| self.peer_fabric.iommu(PciSegBus::new(0, ex.rb_bus)));
-                ex.process_dma(&mut self.ram, bus, iommu);
+        for ex in &mut self.extra_xhci {
+            if ex.bar0().is_some() {
+                below(Bdf::new(ex.rb_bus, 7, 1), 4).tick(&mut ex.xhci, &mut self.ram);
             }
         }
         // The INTx pins that functions drive now, by the port above them.

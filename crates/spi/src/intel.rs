@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width};
+use femu_bus::{Clock, Device, DeviceViolation, DmaPort, MmioPeripheral, Width};
 use femu_pci::Bdf;
 
 use crate::flash::NorFlash;
@@ -1225,7 +1225,7 @@ impl MmioPeripheral for IntelSpiController {
         "intel_spi"
     }
 
-    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+    fn tick(&mut self, _dma: &mut DmaPort<'_>) {
         IntelSpiController::tick(self);
     }
 

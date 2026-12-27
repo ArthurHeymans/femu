@@ -18,7 +18,7 @@ pub use violation::Violation;
 
 #[cfg(test)]
 mod tests {
-    use femu_bus::{Clock, Device, DmaBus, DmaContext, MmioPeripheral, Ram, Width};
+    use femu_bus::{Clock, Device, DmaPort, MmioPeripheral, Ram, Width};
     use femu_pci::{Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, PciFabric};
 
     use super::*;
@@ -29,7 +29,7 @@ mod tests {
                 break;
             };
             clock.advance(next.saturating_sub(clock.now()).max(1));
-            ctrl.process(ram);
+            ctrl.process(&mut DmaPort::new(ram, true));
         }
     }
 
@@ -330,7 +330,6 @@ mod tests {
     fn emmc_init_ext_csd_and_switch_via_mmio_peripheral() {
         let clock = Clock::new();
         let mut ram = Ram::new(128 * 1024);
-        let mut dma_bus = DmaBus::default();
         let mut ctrl = SdhciController::new(
             SdhciConfig::amd_fch_emmc(),
             clock.clone(),
@@ -368,7 +367,7 @@ mod tests {
                 break;
             };
             clock.advance(next.saturating_sub(clock.now()).max(1));
-            let mut ctx = DmaContext::new(&mut ram, &mut dma_bus, true);
+            let mut ctx = DmaPort::new(&mut ram, true);
             MmioPeripheral::tick(&mut ctrl, &mut ctx);
         }
         assert_ne!(ctrl.read(0x30, Width::B4) & 0x02, 0);

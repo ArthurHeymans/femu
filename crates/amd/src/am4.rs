@@ -25,8 +25,7 @@ use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::{
-    Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Identity, PciEndpoint,
-    PcieFunction,
+    Bdf, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Identity, PciEndpoint, PcieFunction,
 };
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller, RomProtect};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
@@ -45,7 +44,7 @@ use crate::fch::{
     SharedFchMmioView, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
-use crate::iommu::{AmdIommu, IommuTranslator};
+use crate::iommu::{AmdIommu, Route, forwarding_bus};
 use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
 use crate::psp_ftpm::{self, PspFtpm};
@@ -2068,28 +2067,29 @@ impl Chipset for Am4 {
         let sblink_devfn = (self.sblink_bridge.device << 3) | self.sblink_bridge.function;
         let nvme_devfn = (self.nvme_bridge.device << 3) | self.nvme_bridge.function;
 
-        let chipset_bus = self.bridge_secondary_bus(self.sblink_bridge);
-        let bus_a = self.bridge_secondary_bus(Bdf::new(0, 8, 1));
-        let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
-        // The requester ID of a function on a bus firmware may not have numbered yet.
-        let xlat = |iommu, bus: Option<u8>, function: u16| IommuTranslator {
-            iommu,
-            dev_id: u16::from(bus.unwrap_or(0)) << 8 | function,
+        let xhci_bar0_set = self.xhci_bar0().is_some();
+        let below = |port: Bdf, function| Route {
+            iommu: Some(&self.iommu),
+            bus: self
+                .pci_functions
+                .get(&port)
+                .and_then(|port| forwarding_bus(&port.header)),
+            function,
         };
         let smn = &self.smn;
 
         // Promontory xHCI + SATA behind sblink_bridge (when attached by the board).
         if let Some(ref mut pt) = self.promontory {
-            let (pt_xhci_pin, pt_xhci_irq) = pt
-                .xhci
-                .tick(&mut self.ram, &xlat(&self.iommu, chipset_bus, 0));
+            let (pt_xhci_pin, pt_xhci_irq) =
+                pt.xhci.tick(below(self.sblink_bridge, 0), &mut self.ram);
             if pt_xhci_irq
                 && let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin))
                 && pin < 32
             {
                 nbio_pins_active |= 1u32 << pin;
             }
-            let (pt_sata_pin, pt_sata_irq) = pt.sata.tick(&mut self.ram);
+            let (pt_sata_pin, pt_sata_irq) =
+                pt.sata.tick(below(self.sblink_bridge, 1), &mut self.ram);
             if pt_sata_irq
                 && let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(sblink_devfn, pt_sata_pin))
                 && pin < 32
@@ -2121,12 +2121,8 @@ impl Chipset for Am4 {
         };
 
         // CPU internal xHCI behind 00:08.1 (Bus A:00.3).
-        let xhci_cmd = self.xhci.pci.header.command.get();
-        if self.xhci_bar0().is_some() {
-            self.xhci
-                .set_dma_bme_enabled(xhci_cmd & CMD_BUS_MASTER != 0);
-            self.xhci
-                .process_dma(&mut self.ram, &xlat(&self.iommu, bus_a, 3));
+        if xhci_bar0_set {
+            below(Bdf::new(0, 8, 1), 3).tick(&mut self.xhci, &mut self.ram);
         }
         let xhci_int_pending = self.xhci.interrupt_pending();
         update_pci_intx(
@@ -2139,9 +2135,7 @@ impl Chipset for Am4 {
 
         // NVMe behind nvme_bridge (DMA via IOMMU + INTx delivery).
         if let Some(nvme) = &mut self.nvme {
-            if nvme.has_pending() {
-                nvme.process_dma(&mut self.ram, &xlat(&self.iommu, nvme_bus, 0));
-            }
+            below(self.nvme_bridge, 0).tick(nvme, &mut self.ram);
             let nvme_int_pending = nvme.interrupt_pending();
             update_pci_intx(
                 &mut nvme.pci.header,

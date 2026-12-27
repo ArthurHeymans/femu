@@ -3,7 +3,7 @@
 //! End-to-end driver behavior is exercised by CrabEFI's 12-profile `xtask` net suite;
 //! these tests verify hardware fault/rejection invariants that a happy-path driver avoids.
 
-use femu_bus::{Device, Ram, Reg, Width};
+use femu_bus::{Device, DmaPort, Ram, Reg, Width};
 use femu_net::regs::{CTRL, CTRL_EXT, EXTCNF_CTRL, MDIC};
 use femu_net::{
     IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, MeMode, NetViolation, NvmBank,
@@ -49,7 +49,7 @@ fn igb_queue_enable_gates_dma_and_rejects_bad_formats() {
     nic.write(0xe008, Width::B4, 128);
     nic.write(0xe018, Width::B4, 1);
     nic.write(0x400, Width::B4, 2);
-    nic.process(&mut Ram::new(4096));
+    nic.process(&mut DmaPort::new(&mut Ram::new(4096), true));
     assert_eq!(nic.read(0xe010, Width::B4), 0);
     assert!(nic.take_violations().is_empty());
 }
@@ -260,7 +260,7 @@ fn deterministic_fuzz_enforces_ring_index_and_address_bounds() {
     nic.write(0x3808, Width::B4, 128);
     nic.write(0x3818, Width::B4, 1);
     nic.write(0x0400, Width::B4, 1 << 1); // TCTL.EN
-    nic.process(&mut ram);
+    nic.process(&mut DmaPort::new(&mut ram, true));
     assert!(
         nic.take_violations()
             .iter()
@@ -289,7 +289,7 @@ fn deterministic_fuzz_enforces_ring_index_and_address_bounds() {
             let val = next() & 0xFFFF_FFFF;
             nic.write(off, Width::B4, val);
         }
-        nic.process(&mut ram);
+        nic.process(&mut DmaPort::new(&mut ram, true));
         // Structural invariant: Ring::validate() must never allow dh/dt >= entries
         // or overflowing base+dlen to pass validation.
         let _ = nic.take_violations();

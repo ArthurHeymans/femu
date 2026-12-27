@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DeviceViolation, DmaContext, IoPeripheral, Line, Width};
+use femu_bus::{Clock, Device, DeviceViolation, DmaPort, IoPeripheral, Line, Width};
 use femu_mec1653::Machine as Mec1653Machine;
 use femu_pc::coreboot::test_cpu_model;
 use femu_pc::test_board::TestBoard;
@@ -764,7 +764,7 @@ impl IoPeripheral for Mec1653Ec0Port {
         "mec1653.ec0"
     }
 
-    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+    fn tick(&mut self, _dma: &mut DmaPort<'_>) {
         if matches!(self.channel, Ec0Channel::StatusCommand) {
             self.peer.borrow_mut().tick();
         }

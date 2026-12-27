@@ -2,7 +2,7 @@
 
 use std::any::Any;
 
-use femu_bus::{Device, DmaBus, DmaConfig, Latch, Line, Ram, Reg, Width};
+use femu_bus::{Device, DmaBus, DmaConfig, DmaPort, Latch, Line, Reg, Width};
 use femu_pci::{Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue};
 
 use crate::model::{IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind};
@@ -774,9 +774,9 @@ impl IntelGbE {
     }
 
     /// Run one TX + RX DMA cycle against guest RAM.
-    pub fn process(&mut self, ram: &mut Ram) {
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         self.phy.set_cable(self.wire.link_up());
-        if self.spt.hung || !self.dma_master_enabled() {
+        if self.spt.hung || !self.dma_master_enabled() || !port.is_master() {
             return;
         }
 
@@ -789,7 +789,7 @@ impl IntelGbE {
                 &mut self.tx_ring,
                 pad,
                 &mut self.dma,
-                ram,
+                port,
                 &mut self.violations,
             );
             if self.family.is_spt() && head != self.tx_ring.dh {
@@ -831,7 +831,7 @@ impl IntelGbE {
                 buf_size,
                 extended_rx,
                 &mut self.dma,
-                ram,
+                port,
                 &mut self.violations,
             );
             if self.retain == RetainedRing::Rx
@@ -1269,8 +1269,7 @@ impl PciEndpoint for IntelGbE {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.dma.set_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
         self.update_irq();
     }
 

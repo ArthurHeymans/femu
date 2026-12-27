@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Reg, Width};
+use femu_bus::{Clock, Device, DeviceViolation, DmaPort, MmioPeripheral, Reg, Width};
 use tock_registers::register_bitfields;
 
 use crate::bus::{I2cAbort, I2cSpeed, SharedI2cBus};
@@ -656,7 +656,7 @@ impl MmioPeripheral for DesignWareI2c {
         "designware_i2c"
     }
 
-    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+    fn tick(&mut self, _dma: &mut DmaPort<'_>) {
         self.process();
     }
 

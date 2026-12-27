@@ -19,10 +19,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use femu_ahci::{AhciConfig, AhciController, AhciDevice};
-use femu_bus::{Clock, Device, DmaTranslator, Line, Ram, Width};
-use femu_pci::{
-    CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction,
-};
+use femu_bus::{Clock, Device, Fixed, Line, Width};
+use femu_pci::{CMD_INTX_DISABLE, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction};
+
+use crate::iommu::Route;
 use femu_usb::{SharedBus, XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 const AMD_VENDOR: u16 = 0x1022;
@@ -343,9 +343,9 @@ impl PromontoryXhci {
         &mut self.mmio
     }
 
-    /// Drives the xHCI command/transfer rings against `ram` and updates PCI `Status.IS`.
+    /// Drives the xHCI command/transfer rings against `memory` and updates PCI `Status.IS`.
     /// Returns `(intx_pin_zero_based, irq_active)` for NBIO IOAPIC delivery.
-    pub fn tick(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) -> (u8, bool) {
+    pub(crate) fn tick(&mut self, route: Route, memory: &mut dyn Fixed) -> (u8, bool) {
         let mut xhci = self.xhci.borrow_mut();
         let cmd = xhci.pci.header.command.get();
         let mem_en = cmd & CMD_MEM_ENABLE != 0;
@@ -353,8 +353,7 @@ impl PromontoryXhci {
         let hi = u64::from(xhci.pci.header.bar[1].get());
         let base = lo | (hi << 32);
         if mem_en && base != 0 && base != 0xffff_0000 && base != 0xffff_ffff_ffff_0000 {
-            xhci.set_dma_bme_enabled(cmd & CMD_BUS_MASTER != 0);
-            xhci.process_dma(ram, xlat);
+            route.tick(&mut *xhci, memory);
         }
         let int_pending = xhci.interrupt_pending();
         let status = xhci.pci.header.status.get();
@@ -396,9 +395,9 @@ impl PromontorySata {
     }
 
     /// Drives pending AHCI DMA/state transitions and returns `(intx_pin_zero_based, irq_active)`.
-    pub fn tick(&mut self, ram: &mut Ram) -> (u8, bool) {
-        self.ahci.process(ram);
+    pub(crate) fn tick(&mut self, route: Route, memory: &mut dyn Fixed) -> (u8, bool) {
         let cmd = self.ahci.config().command.get();
+        route.tick(&mut self.ahci, memory);
         let irq_active = self.irq.level() && (cmd & CMD_INTX_DISABLE) == 0;
         let intx_pin = self.ahci.config().interrupt_pin.get().saturating_sub(1);
         (intx_pin, irq_active)

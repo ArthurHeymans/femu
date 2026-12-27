@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
-use femu_bus::{Clock, Device, DmaBus, DmaViolation, Hit, Line, Ram, Width};
+use femu_bus::{Clock, Device, Hit, Line, Ram, Width};
 use femu_pci::{DeviceViolation, EndpointViolation, PciDma, PciFabric, QuiesceIssue};
 
 use crate::pic::Pic;
@@ -45,10 +45,6 @@ pub use femu_bus::{IoPeripheral, MmioPeripheral};
 #[derive(Debug)]
 pub enum BoardViolation {
     Pci(EndpointViolation),
-    PeripheralDma {
-        label: &'static str,
-        violation: DmaViolation,
-    },
     Peripheral {
         label: &'static str,
         detail: Box<dyn DeviceViolation>,
@@ -59,7 +55,6 @@ impl fmt::Display for BoardViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pci(v) => write!(f, "{v}"),
-            Self::PeripheralDma { label, violation } => write!(f, "{label}: {violation}"),
             Self::Peripheral { label, detail } => write!(f, "{label}: {detail}"),
         }
     }
@@ -117,7 +112,6 @@ pub struct TestBoard {
     mmio: Vec<MmioEntry>,
     pio: Vec<IoEntry>,
     irqs: BTreeMap<u8, Line>,
-    dma: DmaBus,
     violations: Vec<BoardViolation>,
     handoff_armed: bool,
     pic: Option<Pic>,
@@ -137,7 +131,6 @@ impl TestBoard {
             mmio: Vec::new(),
             pio: Vec::new(),
             irqs: BTreeMap::new(),
-            dma: DmaBus::default(),
             violations: Vec::new(),
             pic: None,
             handoff_armed: false,
@@ -208,7 +201,6 @@ impl TestBoard {
     /// Arms post-`ExitBootServices` handoff traps on PCI fabric and all fixed peripherals.
     pub fn arm_handoff(&mut self) {
         self.handoff_armed = true;
-        self.dma.set_quiesced(true);
         self.pci.arm_handoff();
         for entry in &mut self.mmio {
             entry.dev.arm_handoff();
@@ -381,25 +373,12 @@ impl Chipset for TestBoard {
 
     fn tick(&mut self) {
         self.pci.tick_all(&mut self.ram);
+        let mut dma = PciDma::new(&mut self.ram, true);
         for entry in &mut self.mmio {
-            self.dma.set_quiesced(self.handoff_armed);
-            let mut dma = PciDma::new(&mut self.ram, &mut self.dma, true);
             entry.dev.tick(&mut dma);
-            let label = entry.dev.label();
-            for violation in self.dma.take_violations() {
-                self.violations
-                    .push(BoardViolation::PeripheralDma { label, violation });
-            }
         }
         for entry in &mut self.pio {
-            self.dma.set_quiesced(self.handoff_armed);
-            let mut dma = PciDma::new(&mut self.ram, &mut self.dma, true);
             entry.dev.tick(&mut dma);
-            let label = entry.dev.label();
-            for violation in self.dma.take_violations() {
-                self.violations
-                    .push(BoardViolation::PeripheralDma { label, violation });
-            }
         }
     }
 
@@ -427,11 +406,13 @@ mod tests {
     use std::any::Any;
 
     use super::*;
+    use femu_bus::{DmaBus, DmaViolation};
     use femu_pci::{
         Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, Header, Identity, PciEndpoint, PcieFunction,
     };
 
     struct DelayedDmaEndpoint {
+        dma: DmaBus,
         pci: PcieFunction,
         clock: Clock,
         fire_at_ns: u64,
@@ -448,6 +429,7 @@ mod tests {
             });
             pci.header.command.set(CMD_MEM_ENABLE | CMD_BUS_MASTER);
             Self {
+                dma: DmaBus::default(),
                 pci,
                 clock,
                 fire_at_ns,
@@ -469,8 +451,18 @@ mod tests {
         fn tick(&mut self, dma: &mut PciDma<'_>) {
             if !self.fired && self.clock.now() >= self.fire_at_ns {
                 self.fired = true;
-                dma.write_u32("delayed_ring", 0x200, 4, 0xdead_beef);
+                self.dma
+                    .write_u32(dma, "delayed_ring", 0x200, 4, 0xdead_beef);
             }
+        }
+        fn arm_handoff(&mut self) {
+            self.dma.set_quiesced(true);
+        }
+        fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
+            let violations = self.dma.take_violations().into_iter();
+            violations
+                .map(|violation| EndpointViolation::Dma { bdf, violation })
+                .collect()
         }
         fn next_event_ns(&self) -> Option<u64> {
             (!self.fired).then_some(self.fire_at_ns)

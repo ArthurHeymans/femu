@@ -8,7 +8,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use femu_aspeed::host::{AstVga, IpmiKcs, KcsUnknownPolicy};
-use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_core::KcsHostSide;
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::IntelGbE;
@@ -20,7 +20,7 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
-use femu_pci::{Bdf, CMD_BUS_MASTER, ConfigAddress, Identity, PciDma, PciEndpoint, PcieFunction};
+use femu_pci::{Bdf, ConfigAddress, Identity, PciEndpoint, PcieFunction};
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XhciConfig, XhciController};
@@ -39,7 +39,7 @@ use crate::fch::{
     SharedFchMmio, SharedFchMmioView, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
-use crate::iommu::{AmdIommu, IommuTranslator};
+use crate::iommu::{AmdIommu, Route, forwarding_bus};
 use crate::psp_boot::PspBootImage;
 
 /// AMD EPYC Embedded 3151 (Zeppelin ZP-B2, Family 17h Model 01h Stepping 2).
@@ -1690,14 +1690,6 @@ impl Zeppelin {
         ));
         smn.complete_psp_cmd(status);
     }
-
-    fn process_nic(nic: &mut IntelGbE, ram: &mut Ram) {
-        let cmd = nic.config().command.get();
-        let bme = cmd & CMD_BUS_MASTER != 0;
-        let mut dma_bus = DmaBus::default();
-        let mut dma = PciDma::new(ram, &mut dma_bus, bme);
-        PciEndpoint::tick(nic, &mut dma);
-    }
 }
 
 use crate::write_ram;
@@ -1954,28 +1946,25 @@ impl Chipset for Zeppelin {
         self.process_psp_cmd();
         self.iommu.process_commands(&mut self.ram);
         self.peer_fabric.tick_iommus(&mut self.ram);
-        let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
-        if let Some(nvme) = &mut self.nvme
-            && nvme.has_pending()
-        {
-            let xlat = IommuTranslator {
-                iommu: &self.iommu,
-                dev_id: u16::from(nvme_bus.unwrap_or(0)) << 8,
-            };
-            nvme.process_dma(&mut self.ram, &xlat);
+        let below = |port: Bdf, function| Route {
+            iommu: Some(&self.iommu),
+            bus: self
+                .pci_functions
+                .get(&port)
+                .and_then(|port| forwarding_bus(&port.header)),
+            function,
+        };
+        if let Some(nvme) = &mut self.nvme {
+            below(self.nvme_bridge, 0).tick(nvme, &mut self.ram);
         }
-        if let Some(dev_id) = self.xhci_dev_id() {
-            let command = self.xhci.pci.header.command.get();
-            self.xhci.set_dma_bme_enabled(command & CMD_BUS_MASTER != 0);
-            let iommu = &self.iommu;
-            self.xhci
-                .process_dma(&mut self.ram, &IommuTranslator { iommu, dev_id });
-        }
-        if let Some(nic) = &mut self.nic1 {
-            Self::process_nic(nic, &mut self.ram);
-        }
-        if let Some(nic) = &mut self.nic2 {
-            Self::process_nic(nic, &mut self.ram);
+        below(INTERNAL_BRIDGE_A, XHCI_FUNCTION).tick(&mut self.xhci, &mut self.ram);
+        for (nic, port) in [
+            (&mut self.nic1, self.nic1_bridge),
+            (&mut self.nic2, self.nic2_bridge),
+        ] {
+            if let Some(nic) = nic {
+                below(port, 0).tick(nic, &mut self.ram);
+            }
         }
     }
 

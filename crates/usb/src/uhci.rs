@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
@@ -190,10 +190,6 @@ impl UhciController {
         }
     }
 
-    pub fn set_dma_bme_enabled(&mut self, enabled: bool) {
-        self.dma.set_bme_enabled(enabled);
-    }
-
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }
@@ -308,7 +304,7 @@ impl UhciController {
         }
     }
 
-    pub fn process(&mut self, ram: &mut Ram) {
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
         if !self.usbcmd.is_set(UsbCmd::RUN) || self.frbaseadd == 0 {
@@ -322,7 +318,7 @@ impl UhciController {
         let frame = u64::from(self.frnum & 0x3ff);
         let Some(mut link) =
             self.dma
-                .read_u32(ram, "uhci_fl", u64::from(self.frbaseadd) + frame * 4, 4)
+                .read_u32(port, "uhci_fl", u64::from(self.frbaseadd) + frame * 4, 4)
         else {
             return;
         };
@@ -334,10 +330,10 @@ impl UhciController {
             }
             let addr = u64::from(link & LINK_ADDRESS);
             if flags.is_set(Link::QUEUE_HEAD) {
-                let Some(hlink) = self.dma.read_u32(ram, "uhci_qh_h", addr, 16) else {
+                let Some(hlink) = self.dma.read_u32(port, "uhci_qh_h", addr, 16) else {
                     break;
                 };
-                let Some(mut elink) = self.dma.read_u32(ram, "uhci_qh_e", addr + 4, 4) else {
+                let Some(mut elink) = self.dma.read_u32(port, "uhci_qh_e", addr + 4, 4) else {
                     break;
                 };
                 for _ in 0..32 {
@@ -346,38 +342,38 @@ impl UhciController {
                         break;
                     }
                     let td_addr = u64::from(elink & LINK_ADDRESS);
-                    let (next_td, retired) = self.execute_td(ram, td_addr);
+                    let (next_td, retired) = self.execute_td(port, td_addr);
                     if !retired {
                         break;
                     }
                     elink = next_td;
-                    self.dma.write_u32(ram, "uhci_qh_e_wb", addr + 4, 4, elink);
+                    self.dma.write_u32(port, "uhci_qh_e_wb", addr + 4, 4, elink);
                 }
                 link = hlink;
             } else {
                 // UHCI 1.1 §3.4.2: standalone inactive or NAK'd TD still follows its link.
-                let (next_link, _) = self.execute_td(ram, addr);
+                let (next_link, _) = self.execute_td(port, addr);
                 link = next_link;
             }
         }
     }
 
     /// Returns `(next_link_pointer, retired)`.
-    fn execute_td(&mut self, ram: &mut Ram, td_addr: u64) -> (u32, bool) {
-        let Some(link) = self.dma.read_u32(ram, "uhci_td_link", td_addr, 16) else {
+    fn execute_td(&mut self, port: &mut DmaPort<'_>, td_addr: u64) -> (u32, bool) {
+        let Some(link) = self.dma.read_u32(port, "uhci_td_link", td_addr, 16) else {
             return (Link::TERMINATE::SET.value, false);
         };
-        let Some(ctrl_sts) = self.dma.read_u32(ram, "uhci_td_cs", td_addr + 4, 4) else {
+        let Some(ctrl_sts) = self.dma.read_u32(port, "uhci_td_cs", td_addr + 4, 4) else {
             return (Link::TERMINATE::SET.value, false);
         };
         let mut status = Reg::<u32, TdStatus::Register>::new(ctrl_sts);
         if !status.is_set(TdStatus::ACTIVE) {
             return (link, false);
         }
-        let Some(token) = self.dma.read_u32(ram, "uhci_td_tok", td_addr + 8, 4) else {
+        let Some(token) = self.dma.read_u32(port, "uhci_td_tok", td_addr + 8, 4) else {
             return (Link::TERMINATE::SET.value, false);
         };
-        let Some(buf) = self.dma.read_u32(ram, "uhci_td_buf", td_addr + 12, 4) else {
+        let Some(buf) = self.dma.read_u32(port, "uhci_td_buf", td_addr + 12, 4) else {
             return (Link::TERMINATE::SET.value, false);
         };
 
@@ -411,7 +407,7 @@ impl UhciController {
                 } else {
                     "uhci_out"
                 };
-                self.dma.read_bytes(ram, label, u64::from(buf), 1, out)
+                self.dma.read_bytes(port, label, u64::from(buf), 1, out)
             },
         );
         match result {
@@ -421,7 +417,7 @@ impl UhciController {
                     let copied = data.len().min(max_len);
                     if copied > 0
                         && !self.dma.write_bytes(
-                            ram,
+                            port,
                             "uhci_td_in",
                             u64::from(buf),
                             1,
@@ -434,7 +430,7 @@ impl UhciController {
                                 + TdStatus::CRC_TIMEOUT::SET,
                         );
                         self.dma
-                            .write_u32(ram, "uhci_td_err", td_addr + 4, 4, status.get());
+                            .write_u32(port, "uhci_td_err", td_addr + 4, 4, status.get());
                         self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                         return (link, false);
                     }
@@ -446,7 +442,7 @@ impl UhciController {
                 let actual = (actual as u32).wrapping_sub(1);
                 status.modify(TdStatus::STATUS.val(0) + TdStatus::ACTUAL_LENGTH.val(actual));
                 self.dma
-                    .write_u32(ram, "uhci_td_wb", td_addr + 4, 4, status.get());
+                    .write_u32(port, "uhci_td_wb", td_addr + 4, 4, status.get());
                 if status.is_set(TdStatus::INTERRUPT) {
                     self.usbsts_w1c.modify(UsbSts::INTERRUPT::SET);
                 }
@@ -460,7 +456,7 @@ impl UhciController {
                     _ => status.modify(TdStatus::CRC_TIMEOUT::SET),
                 }
                 self.dma
-                    .write_u32(ram, "uhci_td_err", td_addr + 4, 4, status.get());
+                    .write_u32(port, "uhci_td_err", td_addr + 4, 4, status.get());
                 self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                 (link, false)
             }

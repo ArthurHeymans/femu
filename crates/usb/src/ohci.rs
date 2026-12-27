@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Reg, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
@@ -189,10 +189,6 @@ impl OhciController {
         }
     }
 
-    pub fn set_dma_bme_enabled(&mut self, enabled: bool) {
-        self.dma.set_bme_enabled(enabled);
-    }
-
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }
@@ -315,7 +311,7 @@ impl OhciController {
         }
     }
 
-    pub fn process(&mut self, ram: &mut Ram) {
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
         if !self.operational() {
@@ -332,7 +328,7 @@ impl OhciController {
             new_frame = true;
             if self.hcca != 0 {
                 self.dma.write_u32(
-                    ram,
+                    port,
                     "ohci_hcca_fn",
                     u64::from(self.hcca) + 0x80,
                     4,
@@ -342,19 +338,19 @@ impl OhciController {
         }
 
         if self.control.is_set(Control::CONTROL_LIST_EN) && self.ctrl_head_ed != 0 {
-            self.process_ed_list(ram, u64::from(self.ctrl_head_ed));
+            self.process_ed_list(port, u64::from(self.ctrl_head_ed));
         }
         if self.control.is_set(Control::BULK_LIST_EN) && self.bulk_head_ed != 0 {
-            self.process_ed_list(ram, u64::from(self.bulk_head_ed));
+            self.process_ed_list(port, u64::from(self.bulk_head_ed));
         }
         if new_frame && self.control.is_set(Control::PERIODIC_LIST_EN) && self.hcca != 0 {
             let slot = u64::from(self.fm_number & 31);
             if let Some(head) =
                 self.dma
-                    .read_u32(ram, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
+                    .read_u32(port, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
                 && head != 0
             {
-                self.process_ed_list(ram, u64::from(head));
+                self.process_ed_list(port, u64::from(head));
             }
         }
 
@@ -365,7 +361,7 @@ impl OhciController {
             && !self.int_status.is_set(Interrupt::DONE_HEAD_WRITTEN)
         {
             self.dma.write_u32(
-                ram,
+                port,
                 "ohci_hcca_dh",
                 u64::from(self.hcca) + 0x84,
                 4,
@@ -376,21 +372,21 @@ impl OhciController {
         }
     }
 
-    fn process_ed_list(&mut self, ram: &mut Ram, mut ed_addr: u64) {
+    fn process_ed_list(&mut self, port: &mut DmaPort<'_>, mut ed_addr: u64) {
         for _ in 0..32 {
             if ed_addr == 0 {
                 break;
             }
-            let Some(flags) = self.dma.read_u32(ram, "ohci_ed_flags", ed_addr, 16) else {
+            let Some(flags) = self.dma.read_u32(port, "ohci_ed_flags", ed_addr, 16) else {
                 break;
             };
-            let Some(tail_p) = self.dma.read_u32(ram, "ohci_ed_tail", ed_addr + 4, 4) else {
+            let Some(tail_p) = self.dma.read_u32(port, "ohci_ed_tail", ed_addr + 4, 4) else {
                 break;
             };
-            let Some(mut head_p) = self.dma.read_u32(ram, "ohci_ed_head", ed_addr + 8, 4) else {
+            let Some(mut head_p) = self.dma.read_u32(port, "ohci_ed_head", ed_addr + 8, 4) else {
                 break;
             };
-            let Some(next_ed) = self.dma.read_u32(ram, "ohci_ed_next", ed_addr + 12, 4) else {
+            let Some(next_ed) = self.dma.read_u32(port, "ohci_ed_next", ed_addr + 12, 4) else {
                 break;
             };
 
@@ -405,12 +401,12 @@ impl OhciController {
                         break;
                     }
                     let td_addr = u64::from(head);
-                    let Some((next_td, halt)) = self.execute_td(ram, td_addr, ed) else {
+                    let Some((next_td, halt)) = self.execute_td(port, td_addr, ed) else {
                         break;
                     };
                     // Link retired TD onto Done Queue.
                     self.dma
-                        .write_u32(ram, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
+                        .write_u32(port, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
                     self.done_head = td_addr as u32;
 
                     let toggle =
@@ -418,7 +414,7 @@ impl OhciController {
                     let flags = EdHead::HALTED.val(halt.into()) + EdHead::TOGGLE_CARRY.val(toggle);
                     head_p = (next_td & LINK_ADDRESS) | flags.value;
                     self.dma
-                        .write_u32(ram, "ohci_ed_head_wb", ed_addr + 8, 4, head_p);
+                        .write_u32(port, "ohci_ed_head_wb", ed_addr + 8, 4, head_p);
                     if halt {
                         break;
                     }
@@ -451,15 +447,15 @@ impl OhciController {
 
     fn execute_td(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         td_addr: u64,
         ed: Reg<u32, EdControl::Register>,
     ) -> Option<(u32, bool)> {
-        let ctrl = self.dma.read_u32(ram, "ohci_td_ctrl", td_addr, 16)?;
+        let ctrl = self.dma.read_u32(port, "ohci_td_ctrl", td_addr, 16)?;
         let mut ctrl = Reg::<u32, TdControl::Register>::new(ctrl);
-        let cbp = self.dma.read_u32(ram, "ohci_td_cbp", td_addr + 4, 4)?;
-        let next_td = self.dma.read_u32(ram, "ohci_td_next", td_addr + 8, 4)?;
-        let be = self.dma.read_u32(ram, "ohci_td_be", td_addr + 12, 4)?;
+        let cbp = self.dma.read_u32(port, "ohci_td_cbp", td_addr + 4, 4)?;
+        let next_td = self.dma.read_u32(port, "ohci_td_next", td_addr + 8, 4)?;
+        let be = self.dma.read_u32(port, "ohci_td_be", td_addr + 12, 4)?;
 
         let pid = match ed.read_as_enum(EdControl::DIRECTION) {
             Some(EdControl::DIRECTION::Value::Out) => Some(Pid::Out),
@@ -494,7 +490,7 @@ impl OhciController {
                 },
                 pid,
                 total_len,
-                |out| Self::read_segments(&mut self.dma, ram, &segs, out),
+                |out| Self::read_segments(&mut self.dma, port, &segs, out),
             )
         };
         match result {
@@ -509,7 +505,7 @@ impl OhciController {
                         }
                         let take = seg_len.min(copied - done);
                         if !self.dma.write_bytes(
-                            ram,
+                            port,
                             "ohci_td_in",
                             addr,
                             1,
@@ -517,7 +513,7 @@ impl OhciController {
                         ) {
                             ctrl.modify(TdControl::CONDITION::DeviceNotResponding);
                             self.dma
-                                .write_u32(ram, "ohci_td_err", td_addr, 4, ctrl.get());
+                                .write_u32(port, "ohci_td_err", td_addr, 4, ctrl.get());
                             return Some((next_td, true));
                         }
                         done += take;
@@ -534,9 +530,9 @@ impl OhciController {
                 };
                 ctrl.modify(TdControl::CONDITION::NoError);
                 self.dma
-                    .write_u32(ram, "ohci_td_wb", td_addr, 4, ctrl.get());
+                    .write_u32(port, "ohci_td_wb", td_addr, 4, ctrl.get());
                 self.dma
-                    .write_u32(ram, "ohci_td_cbp_wb", td_addr + 4, 4, new_cbp);
+                    .write_u32(port, "ohci_td_cbp_wb", td_addr + 4, 4, new_cbp);
                 Some((next_td, false))
             }
             TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
@@ -546,7 +542,7 @@ impl OhciController {
                     _ => TdControl::CONDITION::DeviceNotResponding,
                 });
                 self.dma
-                    .write_u32(ram, "ohci_td_err", td_addr, 4, ctrl.get());
+                    .write_u32(port, "ohci_td_err", td_addr, 4, ctrl.get());
                 Some((next_td, true))
             }
         }
@@ -555,13 +551,13 @@ impl OhciController {
     /// Fills `out` from the buffer of a TD, which is `out.len()` bytes long.
     fn read_segments(
         dma: &mut DmaBus,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         segs: &[(u64, usize); 2],
         mut out: &mut [u8],
     ) -> bool {
         for &(addr, len) in segs.iter().filter(|&&(_, len)| len != 0) {
             let (segment, rest) = out.split_at_mut(len);
-            if !dma.read_bytes(ram, "ohci_out", addr, 1, segment) {
+            if !dma.read_bytes(port, "ohci_out", addr, 1, segment) {
                 return false;
             }
             out = rest;

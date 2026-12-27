@@ -93,19 +93,21 @@ mod dma;
 mod fault;
 mod map;
 mod mem;
+mod memory;
 mod peripheral;
 mod reg;
 mod signal;
 
 pub use block::{Latch, SparseRegs};
-pub use dma::{DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma};
+pub use dma::{DmaBus, DmaConfig, DmaPort, DmaView, DmaViolation};
 pub use fault::{Fault, FaultSpace, Faults};
 /// Implements [`Device`] for a struct from its `#[reg]` and `#[block]`
 /// fields. See the [crate documentation](crate#writing-a-device).
 pub use femu_derive::Device;
 pub use map::{AddressMap, Overlap, Unmapped};
 pub use mem::{Ram, Rom};
-pub use peripheral::{DeviceViolation, DmaContext, IoPeripheral, MmioPeripheral};
+pub use memory::{DmaTranslator, Fixed, Memory, Refused, Translated};
+pub use peripheral::{DeviceViolation, IoPeripheral, MmioPeripheral};
 pub use reg::{Reg, Register, Word};
 pub use signal::{Clock, Hit, HitKind, Line};
 

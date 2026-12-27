@@ -1,6 +1,6 @@
 //! PF Admin Send Queue. One command is consumed per PCI tick.
 use crate::{Fault, I40e, Result};
-use femu_bus::Ram;
+use femu_bus::DmaPort;
 use zerocopy::{
     FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
     byteorder::little_endian::{U16, U32},
@@ -61,9 +61,9 @@ fn put(bytes: &mut [u8], i: usize, v: u16) {
 }
 
 impl I40e {
-    pub(crate) fn admin_tick(&mut self, ram: &mut Ram) -> Result<()> {
+    pub(crate) fn admin_tick(&mut self, port: &mut DmaPort<'_>) -> Result<()> {
         let aq = &self.pf.aq;
-        if aq.len & ENABLE == 0 || aq.head == aq.tail || aq.stalled {
+        if aq.len & ENABLE == 0 || aq.head == aq.tail || aq.stalled || !port.is_master() {
             return Ok(());
         }
         let count = aq.len & 0x3ff;
@@ -80,7 +80,7 @@ impl I40e {
         let mut desc = AqDesc::new_zeroed();
         if !self
             .dma
-            .read_bytes(ram, "ATQ", addr, 32, desc.as_mut_bytes())
+            .read_bytes(port, "ATQ", addr, 32, desc.as_mut_bytes())
         {
             return Err("ATQ descriptor read failed");
         }
@@ -100,7 +100,7 @@ impl I40e {
         if len != 0 && buf == 0 {
             return Err("indirect AQ command has no buffer");
         }
-        if input && !self.dma.read_bytes(ram, "AQ input", buf, 1, &mut data) {
+        if input && !self.dma.read_bytes(port, "AQ input", buf, 1, &mut data) {
             return Err("AQ input DMA failed");
         }
         self.stats.commands += 1;
@@ -185,7 +185,7 @@ impl I40e {
         if len != 0
             && retval == 0
             && (!input || opcode == 0x0250)
-            && !self.dma.write_bytes(ram, "AQ output", buf, 1, &data)
+            && !self.dma.write_bytes(port, "AQ output", buf, 1, &data)
         {
             return Err("AQ response DMA failed");
         }
@@ -193,7 +193,7 @@ impl I40e {
         desc.flags = U16::new(flags | DD_CMP | if retval != 0 { ERR } else { 0 });
         if !self
             .dma
-            .write_bytes(ram, "ATQ completion", addr, 32, desc.as_bytes())
+            .write_bytes(port, "ATQ completion", addr, 32, desc.as_bytes())
         {
             return Err("ATQ completion failed");
         }

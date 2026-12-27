@@ -22,7 +22,7 @@ pub use violation::I2cViolation;
 
 #[cfg(test)]
 mod tests {
-    use femu_bus::{Clock, Device, DmaBus, DmaContext, MmioPeripheral, Ram, Width};
+    use femu_bus::{Clock, Device, DmaPort, MmioPeripheral, Ram, Width};
 
     use super::*;
 
@@ -70,8 +70,7 @@ mod tests {
         dw.write(0x10, Width::B4, 0xaa | (1 << 9));
         clock.advance(50_000);
         let mut ram = Ram::new(4096);
-        let mut dma = DmaBus::default();
-        let mut ctx = DmaContext::new(&mut ram, &mut dma, true);
+        let mut ctx = DmaPort::new(&mut ram, true);
         MmioPeripheral::tick(&mut dw, &mut ctx);
 
         assert_ne!(dw.read(0x34, Width::B4) & (1 << 6), 0); // TX_ABRT

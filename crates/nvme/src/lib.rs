@@ -23,10 +23,7 @@ use zerocopy::{
     little_endian::{U16, U32, U64},
 };
 
-use femu_bus::{
-    Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma, Ram, Reg,
-    Width,
-};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, DmaView, DmaViolation, Reg, Width};
 use femu_pci::{
     Bdf, CMD_MEM_ENABLE, DeviceViolation, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
@@ -1062,12 +1059,6 @@ impl Nvme {
         }
     }
 
-    /// Processes pending submission queue entries using DMA against `ram`
-    /// with identity address translation.
-    pub fn process(&mut self, ram: &mut Ram) {
-        self.process_dma(ram, &IdentityDma);
-    }
-
     /// Returns whether any interrupt-enabled completion queue has unconsumed
     /// entries and legacy pin interrupt vector 0 is unmasked in `INTMS`.
     pub fn interrupt_pending(&self) -> bool {
@@ -1080,20 +1071,19 @@ impl Nvme {
     }
 
     /// Processes up to `Self::MAX_COMMANDS_PER_TICK` pending submission queue
-    /// entries using [`DmaBus`] against `ram`, translating device IOVAs through
-    /// `xlat`. Returns early if PCI Bus Master Enable is off.
-    pub fn process_dma(&mut self, ram: &mut Ram, xlat: &impl DmaTranslator) {
+    /// entries. They wait while the controller cannot be a bus master.
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         self.tick_clock();
         if !self.pending || self.state != CtrlState::Ready {
             return;
         }
-        if self.pci.header.command.get() & 0x4 == 0 {
+        if !port.is_master() {
             return;
         }
         self.pending = false;
         let mut dma_bus = std::mem::take(&mut self.dma);
         {
-            let mut dma = dma_bus.view(ram, xlat);
+            let mut dma = dma_bus.view(port);
             let qids: Vec<u16> = self.sqs.keys().copied().collect();
             let mut budget = Self::MAX_COMMANDS_PER_TICK;
             for qid in qids {
@@ -1157,12 +1147,7 @@ impl Nvme {
             .is_some_and(|cq| cq.size > 0 && (cq.tail + 1) % cq.size == cq.head)
     }
 
-    fn post_cqe<T: DmaTranslator>(
-        &mut self,
-        dma: &mut DmaView<'_, T>,
-        cqid: u16,
-        mut cqe: Completion,
-    ) {
+    fn post_cqe(&mut self, dma: &mut DmaView<'_>, cqid: u16, mut cqe: Completion) {
         let Some(cq) = self.cqs.get_mut(&cqid) else {
             return;
         };
@@ -1196,11 +1181,7 @@ impl Nvme {
         self.namespaces.keys().next_back().copied().unwrap_or(0)
     }
 
-    fn exec_admin<T: DmaTranslator>(
-        &mut self,
-        sqe: &Submission,
-        dma: &mut DmaView<'_, T>,
-    ) -> (Option<u16>, u32) {
+    fn exec_admin(&mut self, sqe: &Submission, dma: &mut DmaView<'_>) -> (Option<u16>, u32) {
         let opcode = sqe.opcode;
         let nsid = sqe.nsid.get();
         let prp1 = sqe.prp1.get();
@@ -1472,11 +1453,7 @@ impl Nvme {
         }
     }
 
-    fn exec_nvm<T: DmaTranslator>(
-        &mut self,
-        sqe: &Submission,
-        dma: &mut DmaView<'_, T>,
-    ) -> (Option<u16>, u32) {
+    fn exec_nvm(&mut self, sqe: &Submission, dma: &mut DmaView<'_>) -> (Option<u16>, u32) {
         let opcode = sqe.opcode;
         let nsid = sqe.nsid.get();
         let prp1 = sqe.prp1.get();
@@ -1626,9 +1603,9 @@ impl PrpBuf<'_> {
         }
     }
 
-    fn transfer<T: DmaTranslator>(
+    fn transfer(
         &mut self,
-        dma: &mut DmaView<'_, T>,
+        dma: &mut DmaView<'_>,
         label: &'static str,
         addr: u64,
         range: std::ops::Range<usize>,
@@ -1665,8 +1642,8 @@ const PRP_LIST_ALIGN_MASK: u64 = 0x7;
 const MAX_PRP_LIST_HOPS: usize = 64;
 
 /// Transfers `buf` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
-fn dma_prp<T: DmaTranslator>(
-    dma: &mut DmaView<'_, T>,
+fn dma_prp(
+    dma: &mut DmaView<'_>,
     prp1: u64,
     prp2: u64,
     mut buf: PrpBuf<'_>,
@@ -1732,9 +1709,9 @@ fn dma_prp<T: DmaTranslator>(
     true
 }
 
-/// Transfers `data` into guest `ram` following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
-fn dma_write_prp<T: DmaTranslator>(
-    dma: &mut DmaView<'_, T>,
+/// Transfers `data` into guest memory following NVMe PRP1 / PRP2 / PRP list rules (4 KiB pages).
+fn dma_write_prp(
+    dma: &mut DmaView<'_>,
     prp1: u64,
     prp2: u64,
     data: &[u8],
@@ -1751,9 +1728,9 @@ fn dma_write_prp<T: DmaTranslator>(
     )
 }
 
-/// Transfers `data.len()` bytes from guest `ram` following NVMe PRP1 / PRP2 / PRP list rules.
-fn dma_read_prp<T: DmaTranslator>(
-    dma: &mut DmaView<'_, T>,
+/// Transfers `data.len()` bytes from guest memory following NVMe PRP1 / PRP2 / PRP list rules.
+fn dma_read_prp(
+    dma: &mut DmaView<'_>,
     prp1: u64,
     prp2: u64,
     data: &mut [u8],
@@ -2049,8 +2026,7 @@ impl PciEndpoint for Nvme {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.dma.set_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -2081,6 +2057,7 @@ impl PciEndpoint for Nvme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use femu_bus::Ram;
     use femu_pc::test_board::{BoardViolation, TestBoard};
     use femu_pc::{Access, Chipset};
 
@@ -2117,7 +2094,10 @@ mod tests {
             }
         }
         nvme.write(0x1000, Width::B4, 3);
-        nvme.process(&mut ram);
+        // They wait for a bridge above it to forward DMA.
+        nvme.process(&mut DmaPort::new(&mut ram, false));
+        assert!(security.commands().is_empty());
+        nvme.process(&mut DmaPort::new(&mut ram, true));
         let seen: Vec<_> = security
             .commands()
             .iter()
