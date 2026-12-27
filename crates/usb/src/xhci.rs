@@ -374,20 +374,28 @@ impl XhciController {
         Self::with_shared_bus(config, clock, bus)
     }
 
+    fn init_intel_routing_regs(pci: &mut PcieFunction, config: &XhciConfig) {
+        if !config.intel_routing {
+            return;
+        }
+        let mask = |ports: u8| {
+            1u32.checked_shl(u32::from(ports))
+                .map_or(u32::MAX, |v| v - 1)
+        };
+        let usb2_mask = mask(config.usb2_ports);
+        let usb3_mask = mask(config.usb3_ports);
+        pci.write(0xd4, Width::B4, u64::from(usb2_mask));
+        pci.write(0xdc, Width::B4, u64::from(usb3_mask));
+        pci.write(0xd0, Width::B4, 0);
+        pci.write(0xd8, Width::B4, 0);
+    }
+
     pub fn with_shared_bus(config: XhciConfig, clock: Clock, bus: SharedBus) -> Self {
         let total = config.total_ports();
         assert!((1..=32).contains(&total));
         let mut pci = PcieFunction::new(config.pci_identity);
         pci.header.set_mmio64_bar(0, XHCI_MMIO_LEN as u32, false);
-
-        if config.intel_routing {
-            let usb2_mask = (1u32 << config.usb2_ports).saturating_sub(1);
-            let usb3_mask = (1u32 << config.usb3_ports).saturating_sub(1);
-            pci.write(0xd4, Width::B4, u64::from(usb2_mask));
-            pci.write(0xdc, Width::B4, u64::from(usb3_mask));
-            pci.write(0xd0, Width::B4, 0);
-            pci.write(0xd8, Width::B4, 0);
-        }
+        Self::init_intel_routing_regs(&mut pci, &config);
 
         let dma = DmaBus::new(if config.ac64 {
             DmaConfig::BIT64
@@ -568,8 +576,10 @@ impl XhciController {
         if !self.config.intel_routing {
             return;
         }
-        let xusb2pr = self.pci.read(0xd0, Width::B4) as u32;
-        let usb3_pssen = self.pci.read(0xd8, Width::B4) as u32;
+        let xusb2prm = self.pci.read(0xd4, Width::B4) as u32;
+        let usb3prm = self.pci.read(0xdc, Width::B4) as u32;
+        let xusb2pr = (self.pci.read(0xd0, Width::B4) as u32) & xusb2prm;
+        let usb3_pssen = (self.pci.read(0xd8, Width::B4) as u32) & usb3prm;
         if xusb2pr == self.last_xusb2pr && usb3_pssen == self.last_usb3_pssen {
             return;
         }
@@ -2013,6 +2023,15 @@ impl Device for XhciController {
 
     fn reset(&mut self) {
         self.vendor_regs = Self::initial_vendor_regs(&self.config);
+        Self::init_intel_routing_regs(&mut self.pci, &self.config);
+        self.last_xusb2pr = 0;
+        self.last_usb3_pssen = 0;
+        if self.config.intel_routing {
+            let mut bus = self.bus.borrow_mut();
+            for i in 0..usize::from(self.config.total_ports()) {
+                bus.set_owner(i, PortOwner::Ehci);
+            }
+        }
         self.hcrst();
     }
 }
@@ -2021,6 +2040,32 @@ mod tests {
     use super::*;
     use crate::MassStorage;
     use crate::bus::{PortPath, UsbSpeed};
+
+    #[test]
+    fn intel_routing_masks_survive_reset_and_gate_port_ownership() {
+        let mut xhci = XhciController::new(XhciConfig::intel_pch(4, 4), Clock::new());
+        // Restrict routing masks to 3 ports, then enable all 4 in XUSB2PR/USB3_PSSEN.
+        xhci.pci.write(0xd4, Width::B4, 0x7);
+        xhci.pci.write(0xdc, Width::B4, 0x7);
+        xhci.pci.write(0xd0, Width::B4, 0xf);
+        xhci.pci.write(0xd8, Width::B4, 0xf);
+        xhci.sync_intel_routing();
+        {
+            let bus = xhci.bus.borrow();
+            assert_eq!(bus.ports[2].owner, PortOwner::Xhci);
+            assert_eq!(bus.ports[3].owner, PortOwner::Ehci);
+            assert_eq!(bus.ports[6].owner, PortOwner::Xhci);
+            assert_eq!(bus.ports[7].owner, PortOwner::Ehci);
+        }
+        // Simulate PCI warm reset clearing the latch, then Device::reset restoring masks.
+        xhci.pci.reset();
+        xhci.reset();
+        assert_eq!(xhci.pci.read(0xd4, Width::B4), 0xf);
+        assert_eq!(xhci.pci.read(0xdc, Width::B4), 0xf);
+        assert_eq!(xhci.pci.read(0xd0, Width::B4), 0);
+        assert_eq!(xhci.pci.read(0xd8, Width::B4), 0);
+        assert_eq!(xhci.bus.borrow().ports[0].owner, PortOwner::Ehci);
+    }
 
     #[test]
     fn intx_line_tracks_inte_iman_cmd_disable_and_reset() {

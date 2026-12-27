@@ -3,7 +3,8 @@
 //!
 //! Register layouts follow coreboot's `northbridge/intel/sandybridge`; reset
 //! values of read-only capability registers were read from an i5-2540M on a
-//! QM67 (ThinkPad X220).
+//! QM67 (ThinkPad X220). The same model serves Ivy Bridge with a 7-series PCH
+//! (Panther Point), configured via [`PlatformIds`].
 
 use std::ops::{Deref, DerefMut};
 
@@ -19,6 +20,38 @@ use crate::ich::{
 };
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
+
+/// Fused host-bridge capability registers (`CAPID0_A` at 0xE4 and `CAPID0_B`
+/// at 0xE8) that tell firmware the supported DRAM frequencies and features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub capid0_a: u32,
+    pub capid0_b: u32,
+}
+
+impl Capabilities {
+    /// Core i5-2540M (Sandy Bridge): ECC disabled, DDR3-1333 max, no 100 MHz refclk ratios.
+    pub const SANDY_BRIDGE: Self = Self {
+        capid0_a: 0xe200_619e,
+        capid0_b: 0x1408_0090,
+    };
+
+    /// Core i5-3320M (Ivy Bridge): write Vref training enabled, DDR3-1600 max
+    /// (DMFC bits 6:4 = 5), no 100 MHz refclk ratios (bits 23:21 = 0).
+    pub const IVY_BRIDGE: Self = Self {
+        capid0_a: 0xe200_619e,
+        capid0_b: 0x1408_00d0,
+    };
+}
+
+/// PCI identities and fused capabilities of a Sandy Bridge or Ivy Bridge platform.
+#[derive(Clone, Copy, Debug)]
+pub struct PlatformIds {
+    pub host: Identity,
+    pub capabilities: Capabilities,
+    pub lpc: Identity,
+    pub mei: Identity,
+}
 
 /// Host bridge configuration registers (`00:00.0`).
 #[derive(Device)]
@@ -104,10 +137,12 @@ pub struct HostBridge {
     pub capid0_b: Reg<u32>,
     #[block(0xec, len = 0x14)]
     pub specific_ec: Latch<0x14>,
+    /// CAPID0_A and CAPID0_B as this processor's fuses set them.
+    capabilities: Capabilities,
 }
 
 impl HostBridge {
-    fn new(identity: Identity) -> Self {
+    fn new(identity: Identity, capabilities: Capabilities) -> Self {
         let mut host = Self {
             header: Header::new(identity),
             epbar: Reg::default(),
@@ -139,9 +174,17 @@ impl HostBridge {
             capid0_a: Reg::default(),
             capid0_b: Reg::default(),
             specific_ec: Latch::default(),
+            capabilities,
         };
-        host.reset();
+        host.platform_reset();
         host
+    }
+
+    /// Resets the registers; the fused capabilities come back as they were.
+    fn platform_reset(&mut self) {
+        self.reset();
+        self.capid0_a.set(self.capabilities.capid0_a);
+        self.capid0_b.set(self.capabilities.capid0_b);
     }
 
     fn smram_locked(&self) -> bool {
@@ -309,24 +352,22 @@ const DMILSTS: u64 = 0x8a;
 impl SandyBridge {
     pub fn new(
         flash: Vec<u8>,
-        host: Identity,
-        lpc: Identity,
-        mei: Identity,
+        ids: PlatformIds,
         panel_edid: [u8; 128],
         functions: impl IntoIterator<Item = (Bdf, Identity)>,
         clock: Clock,
     ) -> Self {
         let mut chipset = Self {
-            host: HostBridge::new(host),
+            host: HostBridge::new(ids.host, ids.capabilities),
             mchbar: Mchbar::new(),
             dmibar: Latch::default(),
             epbar: Latch::default(),
             hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
             reset_control: ResetControl::default(),
-            ich: IchSouthbridge::new(flash, lpc, functions, IchGeneration::Pch6, clock),
+            ich: IchSouthbridge::new(flash, ids.lpc, functions, IchGeneration::Pch6, clock),
         };
-        let mei = Heci::new("mei mmio", mei, MeFirmware::Me7);
+        let mei = Heci::new("mei mmio", ids.mei, MeFirmware::Me7);
         chipset.ich.attach_pci_endpoint(MEI, Box::new(mei));
         chipset.configure();
         chipset
@@ -464,7 +505,7 @@ impl Chipset for SandyBridge {
 
     fn warm_reset(&mut self) {
         let skpad = self.host.skpad.get();
-        self.host.reset();
+        self.host.platform_reset();
         self.host.skpad.set(skpad);
         self.mchbar.warm_reset();
         self.dmibar.reset();
@@ -578,9 +619,12 @@ mod tests {
     fn chipset() -> SandyBridge {
         SandyBridge::new(
             vec![0; 0x1000],
-            id(0x0104, 0x06_00_00),
-            id(0x1c4f, 0x06_01_00),
-            id(0x1c3a, 0x07_80_00),
+            PlatformIds {
+                host: id(0x0104, 0x06_00_00),
+                capabilities: Capabilities::SANDY_BRIDGE,
+                lpc: id(0x1c4f, 0x06_01_00),
+                mei: id(0x1c3a, 0x07_80_00),
+            },
             [0; 128],
             [(IGD, id(0x0126, 0x03_00_00))],
             Clock::new(),

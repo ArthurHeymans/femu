@@ -1,8 +1,12 @@
 //! Intel Sandy Bridge (2nd generation Core, family 6, model 42), the
-//! processor of the ThinkPad X220.
+//! processor of the ThinkPad X220, and its Ivy Bridge die shrink (3rd
+//! generation Core, model 58), the processor of the ThinkPad T430.
 //!
 //! CPUID leaves and MSR reset values were read from a Core i5-2540M
-//! (stepping 7, microcode revision 0x2f) running coreboot.
+//! (stepping 7, microcode revision 0x2f) running coreboot. The Core
+//! i5-3320M has the same core, cache and thread layout; [`i5_3320m`] only
+//! changes what the Ivy Bridge documentation and an Ivy Bridge (306A9)
+//! CPUID dump show to differ.
 
 use femu_pc::{CpuModel, CpuTopology, CpuVendor, MsrSpec};
 
@@ -108,13 +112,32 @@ fn cpuid(leaf: u32, subleaf: u32, _topology: CpuTopology) -> [u32; 4] {
         ..0x8000_0000 if leaf > MAX_BASIC => MAX_BASIC,
         _ => leaf,
     };
-    let subleaf = if matches!(leaf, 4 | 0xb | 0xd) {
+    let subleaf = if matches!(leaf, 4 | 7 | 0xb | 0xd) {
         subleaf
     } else {
         0
     };
     let entry = CPUID.iter().find(|(key, _)| *key == (leaf, subleaf));
     entry.map_or([0; 4], |(_, regs)| *regs)
+}
+
+/// Ivy Bridge E1 stepping (Core i5-3320M).
+const IVB_SIGNATURE: u32 = 0x0003_06a9;
+
+/// The i5-3320M differs from the i5-2540M in its signature, the brand string
+/// and the structured extended features of leaf 7: SMEP (bit 7) and enhanced
+/// REP MOVSB/STOSB (bit 9). FSGSBASE (bit 0), F16C and RDRAND stay clear
+/// like AVX: the interpreter has none of their instructions.
+fn cpuid_ivb(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
+    let mut regs = cpuid(leaf, subleaf, topology);
+    match (leaf, subleaf) {
+        (0x1, _) => regs[0] = IVB_SIGNATURE,
+        (0x7, 0) => regs[1] = 0x0000_0280,
+        // "        Intel(R) Core(TM) i5-3320M CPU @ 2.60GHz"
+        (0x8000_0003, _) => regs[3] = 0x3032_3333,
+        _ => {}
+    }
+    regs
 }
 
 /// Variable-range MTRR pairs (IA32_MTRRCAP.VCNT).
@@ -176,6 +199,16 @@ pub fn i5_2540m() -> CpuModel {
     }
 }
 
+/// A Core i5-3320M (Ivy Bridge): like the i5-2540M two cores with two
+/// threads each, 26 times a 100 MHz base clock.
+pub fn i5_3320m() -> CpuModel {
+    CpuModel {
+        signature: IVB_SIGNATURE,
+        cpuid: cpuid_ivb,
+        ..i5_2540m()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +222,6 @@ mod tests {
         // Leaves past the maximum return the highest basic leaf.
         assert_eq!(cpuid(0x20, 0, topo), cpuid(0xd, 0, topo));
         assert_eq!(cpuid(0x8000_0008, 0, topo)[0] & 0xff, 36);
+        assert_eq!(cpuid_ivb(7, 1, topo), [0; 4]);
     }
 }

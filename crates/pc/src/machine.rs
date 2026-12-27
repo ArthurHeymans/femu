@@ -23,6 +23,8 @@ pub(crate) const QUANTUM: u64 = 64;
 /// same value, so a wake it misses must not last.
 const MWAIT_LIMIT_NS: u64 = 1_000_000;
 const IA32_APIC_BASE: u32 = 0x1b;
+/// Arms the local APIC timer in TSC-deadline mode.
+const IA32_TSC_DEADLINE: u32 = 0x6e0;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
 /// AMD's microcode patch loader (MSR C001_0020).
@@ -112,9 +114,9 @@ pub(crate) struct CoreState {
 }
 
 impl CoreState {
-    fn new(topology: CpuTopology, clock: Clock, amd: bool) -> Self {
+    fn new(topology: CpuTopology, clock: Clock, amd: bool, tsc_deadline: bool) -> Self {
         Self {
-            lapic: LocalApic::new(topology.apic_id, clock, amd),
+            lapic: LocalApic::new(topology.apic_id, clock, amd).with_tsc_deadline(tsc_deadline),
             topology,
             // Caches are off after reset.
             cr0: 0x6000_0010,
@@ -220,10 +222,11 @@ impl<C: Chipset> Machine<C> {
             }
         }
         let is_amd = model.vendor == CpuVendor::Amd;
+        let boot = model.topologies()[0];
+        let has_tsc_deadline = ((model.cpuid)(1, 0, boot)[2] & (1 << 24)) != 0;
         let mut reset_state = Cpu::reset(model.signature);
         reset_state.smm_format = model.smm_format;
         reset_state.vendor = model.vendor;
-        let boot = model.topologies()[0];
         reset_state.xsave = femu_x86::isa::XsaveLayout::from_cpuid(|leaf, subleaf| {
             (model.cpuid)(leaf, subleaf, boot)
         });
@@ -252,7 +255,7 @@ impl<C: Chipset> Machine<C> {
                 chipset,
                 cores: topologies
                     .into_iter()
-                    .map(|topo| CoreState::new(topo, clock.clone(), is_amd))
+                    .map(|topo| CoreState::new(topo, clock.clone(), is_amd, has_tsc_deadline))
                     .collect(),
                 current: 0,
                 smm: false,
@@ -314,11 +317,12 @@ impl<C: Chipset> Machine<C> {
         if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
             self.system.tick_chipset();
             self.drain_chipset_events();
+            let clock_ticks = self.system.clock_ticks();
             for core in &mut self.system.cores {
                 if let Some(vector) = self.system.chipset.take_msi(core.topology.apic_id) {
                     core.lapic.raise(vector);
                 }
-                core.lapic.tick();
+                core.lapic.tick(clock_ticks.wrapping_add(core.tsc_offset));
             }
             // Devices store to memory in the tick above, so nothing is missed by
             // looking at the lines processors sleep on only this often.
@@ -449,10 +453,12 @@ impl<C: Chipset> Machine<C> {
                 self.smi_origin = None;
             }
             let topology = self.system.cores[index].topology;
+            let has_tsc_deadline = self.system.cores[index].lapic.has_tsc_deadline();
             self.system.cores[index] = CoreState::new(
                 topology,
                 self.system.clock.clone(),
                 self.system.vendor == CpuVendor::Amd,
+                has_tsc_deadline,
             );
         }
         self.system.set_smm(false);
@@ -655,16 +661,33 @@ impl<C: Chipset> System<C> {
         (u128::from(self.clock.now()) * u128::from(self.tsc_mhz) / 1000) as u64
     }
 
+    fn core_tsc(&self, core: usize) -> u64 {
+        self.clock_ticks().wrapping_add(self.cores[core].tsc_offset)
+    }
+
     fn tsc(&self) -> u64 {
-        self.clock_ticks()
-            .wrapping_add(self.cores[self.current].tsc_offset)
+        self.core_tsc(self.current)
+    }
+
+    /// The clock time in nanoseconds at which `core`'s TSC reaches `deadline`,
+    /// rounded up; a deadline already reached gives the present.
+    fn tsc_deadline_ns(&self, core: usize, deadline: u64) -> u64 {
+        let now_tsc = self.core_tsc(core);
+        if deadline <= now_tsc {
+            return self.clock.now();
+        }
+        let delta_ticks = deadline - now_tsc;
+        let ns = (u128::from(delta_ticks) * 1000).div_ceil(u128::from(self.tsc_mhz));
+        self.clock
+            .now()
+            .saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        let timers = self
-            .cores
-            .iter()
-            .filter_map(|core| core.lapic.next_event_ns());
+        let timers = self.cores.iter().enumerate().filter_map(|(i, core)| {
+            core.lapic
+                .next_event_ns(|deadline| self.tsc_deadline_ns(i, deadline))
+        });
         self.chipset.next_event_ns().into_iter().chain(timers).min()
     }
 
@@ -1113,7 +1136,10 @@ impl<C: Chipset> Env for System<C> {
         // A register the model does not know reads as zero and is flagged,
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
-        let (value, note) = if let Some(value) = self.chipset.msr_read(index) {
+        let lapic = &self.cores[self.current].lapic;
+        let (value, note) = if index == IA32_TSC_DEADLINE && lapic.has_tsc_deadline() {
+            (lapic.tsc_deadline(), "")
+        } else if let Some(value) = self.chipset.msr_read(index) {
             (value, "")
         } else {
             match self.msrs.read(self.current, index) {
@@ -1171,6 +1197,9 @@ impl<C: Chipset> Env for System<C> {
         let result = if index == 0x10 {
             // IA32_TIME_STAMP_COUNTER changes this core's epoch, not device time.
             self.cores[self.current].tsc_offset = value.wrapping_sub(self.clock_ticks());
+            MsrWrite::Written
+        } else if index == IA32_TSC_DEADLINE && self.cores[self.current].lapic.has_tsc_deadline() {
+            self.cores[self.current].lapic.write_tsc_deadline(value);
             MsrWrite::Written
         } else {
             self.smbase_written |= index == AMD_SMM_BASE;
@@ -1668,5 +1697,41 @@ mod tests {
         system.wrmsr(0x200, CAR | 5);
         system.mem_write(CAR, Width::B1, 0x12);
         assert_eq!(system.mem_read(CAR, Width::B1), 0xff);
+    }
+
+    #[test]
+    fn tsc_deadline_tracks_live_unsigned_tsc() {
+        let mut system = machine(&[]).system;
+        // Default test model has CPUID.1:ECX[24] = 0, so TSC-deadline stays disabled.
+        assert!(!system.cores[0].lapic.has_tsc_deadline());
+
+        system.cores[0].lapic =
+            LocalApic::new(0, system.clock.clone(), false).with_tsc_deadline(true);
+        // Select TSC-deadline mode (bits 18:17 = 10b), vector 0x41, unmasked.
+        system.mem_write(0xfee0_0320, Width::B4, (2 << 17) | 0x41);
+        system.mem_write(0xfee0_0380, Width::B4, 1234);
+        assert_eq!(system.mem_read(0xfee0_0380, Width::B4), 0);
+
+        // Far-future deadline (>= 2^63) must not fire immediately at TSC 0.
+        let far = 0x8000_0000_0000_0000;
+        system.wrmsr(IA32_TSC_DEADLINE, far).unwrap();
+        let now = system.clock.now();
+        assert!(system.next_event_ns().unwrap() > now);
+        let tsc = system.tsc();
+        system.cores[0].lapic.tick(tsc);
+        assert_eq!(system.cores[0].lapic.next_vector(), None);
+
+        // Moving IA32_TIME_STAMP_COUNTER past the armed deadline makes it due immediately.
+        system.wrmsr(0x10, far).unwrap();
+        assert_eq!(system.next_event_ns(), Some(now));
+        let tsc = system.tsc();
+        system.cores[0].lapic.tick(tsc);
+        assert_eq!(system.cores[0].lapic.next_vector(), Some(0x41));
+        assert_eq!(system.rdmsr(IA32_TSC_DEADLINE), Some(0));
+
+        // Near u64::MAX, a small unsigned deadline is already in the past.
+        system.wrmsr(0x10, u64::MAX - 10).unwrap();
+        system.wrmsr(IA32_TSC_DEADLINE, 5).unwrap();
+        assert_eq!(system.next_event_ns(), Some(system.clock.now()));
     }
 }

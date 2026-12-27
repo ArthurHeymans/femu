@@ -3,7 +3,12 @@
 //! An interrupt command completes at once, so the delivery status bit never
 //! reads pending; the machine carries out INIT and start-up commands. The
 //! timer counts on the machine's clock at [`TIMER_HZ`] before the divider,
-//! in one-shot and periodic mode, and interrupts through the IRR.
+//! in one-shot and periodic mode, and interrupts through the IRR. When
+//! `CPUID.01H:ECX[24]` is set, the APIC also supports TSC-deadline mode
+//! (SDM Vol. 3A 11.5.4.1), comparing `IA32_TSC_DEADLINE` against the core's
+//! live unsigned TSC.
+
+use std::num::NonZeroU64;
 
 use femu_bus::{Clock, Device, Reg};
 use tock_registers::register_bitfields;
@@ -99,12 +104,33 @@ register_bitfields![u32,
     ]
 ];
 
+register_bitfields![u32,
+    pub LvtTimer [
+        VECTOR OFFSET(0) NUMBITS(8) [],
+        MASKED OFFSET(16) NUMBITS(1) [],
+        MODE OFFSET(17) NUMBITS(2) [
+            OneShot = 0,
+            Periodic = 1,
+            TscDeadline = 2
+        ]
+    ]
+];
+
 /// A local vector table entry is masked after reset.
 const MASKED: u32 = 1 << 16;
-/// LVT timer mode bits 18:17: periodic is 01b.
-const TIMER_PERIODIC: u32 = 1 << 17;
 /// Writable bits in the low 32-bit interrupt command register.
 const ICR_WRITABLE_MASK: u32 = 0x000c_cfff;
+
+/// Active local APIC timer state; countdown and TSC-deadline cannot coexist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TimerState {
+    #[default]
+    Stopped,
+    /// When the current count was last the initial count, in nanoseconds.
+    Countdown { start_ns: u64 },
+    /// Armed `IA32_TSC_DEADLINE` value.
+    TscDeadline(NonZeroU64),
+}
 
 /// The timer's input clock. AMD's PPR (57019 §2.1.9) has it at 2×CLKIN
 /// without saying what CLKIN is; 100 MHz is an assumption.
@@ -137,8 +163,9 @@ pub struct LocalApic {
     pub interrupt_command: Reg<u32, ICR::Register>,
     #[reg(0x310, mask = 0xff00_0000)]
     pub interrupt_destination: Reg<u32>,
-    #[reg(0x320, mask = 0x0003_00ff, reset = MASKED)]
-    pub lvt_timer: Reg<u32>,
+    /// Bit 18 (TSC-deadline mode) is writable only when `CPUID.01H:ECX[24]` is set.
+    #[reg(0x320, mask = if self.tsc_deadline_capable { 0x0007_00ff } else { 0x0003_00ff }, reset = MASKED, write = Self::lvt_timer_written)]
+    pub lvt_timer: Reg<u32, LvtTimer::Register>,
     #[reg(0x330, mask = 0x0001_07ff, reset = MASKED)]
     pub lvt_thermal: Reg<u32>,
     #[reg(0x340, mask = 0x0001_07ff, reset = MASKED)]
@@ -149,6 +176,7 @@ pub struct LocalApic {
     pub lvt_lint1: Reg<u32>,
     #[reg(0x370, mask = 0x0001_00ff, reset = MASKED)]
     pub lvt_error: Reg<u32>,
+    /// Ignored in TSC-deadline mode.
     #[reg(0x380, write = Self::timer_armed)]
     pub timer_initial_count: Reg<u32>,
     #[reg(0x390, ro, read = Self::timer_count)]
@@ -160,9 +188,9 @@ pub struct LocalApic {
     pub extended: ExtendedApic,
 
     clock: Clock,
-    /// When the current count was last the initial count, in nanoseconds;
-    /// `None` while the timer is stopped.
-    timer_start: Option<u64>,
+    /// Whether `CPUID.01H:ECX[24]` advertises TSC-deadline timer support.
+    tsc_deadline_capable: bool,
+    timer: TimerState,
 
     /// An interrupt command written and not yet carried out by the machine.
     command: Option<u32>,
@@ -272,6 +300,12 @@ impl LocalApic {
         apic
     }
 
+    /// Enables or disables TSC-deadline mode (`CPUID.01H:ECX[24]`).
+    pub fn with_tsc_deadline(mut self, enabled: bool) -> Self {
+        self.tsc_deadline_capable = enabled;
+        self
+    }
+
     /// Full 32-bit x2APIC ID (returned by MSR `0x802`).
     pub fn x2apic_id(&self) -> u32 {
         self.x2apic_id
@@ -307,7 +341,7 @@ impl LocalApic {
     }
 
     fn reset_state(&mut self) {
-        self.timer_start = None;
+        self.timer = TimerState::Stopped;
         self.command = None;
         self.irr = [0; 8];
         self.isr = [0; 8];
@@ -322,18 +356,72 @@ impl LocalApic {
         1e9 * divide as f64 / TIMER_HZ as f64
     }
 
-    fn timer_armed(&mut self, _old: u32) {
-        self.timer_start = (self.timer_initial_count.get() != 0).then(|| self.clock.now());
+    fn timer_mode(&self) -> Option<LvtTimer::MODE::Value> {
+        self.lvt_timer.read_as_enum(LvtTimer::MODE)
+    }
+
+    fn tsc_deadline_mode(&self) -> bool {
+        self.timer_mode() == Some(LvtTimer::MODE::Value::TscDeadline)
+    }
+
+    fn timer_armed(&mut self, old: u32) {
+        if self.tsc_deadline_mode() {
+            // Writes to Initial Count are ignored in TSC-deadline mode (SDM Vol. 3A 11.5.4.1).
+            self.timer_initial_count.set(old);
+            return;
+        }
+        self.timer = if self.timer_initial_count.get() != 0 {
+            TimerState::Countdown {
+                start_ns: self.clock.now(),
+            }
+        } else {
+            TimerState::Stopped
+        };
+    }
+
+    /// Transitions into or out of TSC-deadline mode disarm the timer and clear
+    /// the initial count; one-shot/periodic switches leave an active count running.
+    fn lvt_timer_written(&mut self, old: u32) {
+        let was_deadline = Reg::<u32, LvtTimer::Register>::new(old).read_as_enum(LvtTimer::MODE)
+            == Some(LvtTimer::MODE::Value::TscDeadline);
+        if was_deadline != self.tsc_deadline_mode() {
+            self.timer = TimerState::Stopped;
+            self.timer_initial_count.set(0);
+        }
+    }
+
+    /// Whether the APIC has TSC-deadline mode (`CPUID.01H:ECX[24]`).
+    pub fn has_tsc_deadline(&self) -> bool {
+        self.tsc_deadline_capable
+    }
+
+    /// `IA32_TSC_DEADLINE`: zero once the timer fired or while disarmed.
+    pub fn tsc_deadline(&self) -> u64 {
+        match self.timer {
+            TimerState::TscDeadline(deadline) => deadline.get(),
+            TimerState::Stopped | TimerState::Countdown { .. } => 0,
+        }
+    }
+
+    /// A write to `IA32_TSC_DEADLINE`. Outside TSC-deadline mode the write is
+    /// ignored; zero disarms the timer.
+    pub fn write_tsc_deadline(&mut self, value: u64) {
+        if !self.tsc_deadline_mode() {
+            return;
+        }
+        self.timer = NonZeroU64::new(value).map_or(TimerState::Stopped, TimerState::TscDeadline);
     }
 
     /// A new divider keeps the counts already done.
     fn timer_divided(&mut self, old: u32) {
-        let Some(start) = self.timer_start else {
+        let TimerState::Countdown { start_ns } = self.timer else {
             return;
         };
         let now = self.clock.now();
-        let done = (now - start) as f64 / Self::count_ns(old);
-        self.timer_start = Some(now - (done * Self::count_ns(self.timer_divide.get())) as u64);
+        let done = (now - start_ns) as f64 / Self::count_ns(old);
+        self.timer = TimerState::Countdown {
+            start_ns: now - (done * Self::count_ns(self.timer_divide.get())) as u64,
+        };
     }
 
     /// Counts done since the timer started.
@@ -342,12 +430,12 @@ impl LocalApic {
     }
 
     fn timer_count(&mut self) -> u32 {
-        let Some(start) = self.timer_start else {
+        let TimerState::Countdown { start_ns } = self.timer else {
             return 0;
         };
         let initial = u64::from(self.timer_initial_count.get());
-        let done = self.timer_done(start);
-        let left = if self.lvt_timer.get() & TIMER_PERIODIC != 0 {
+        let done = self.timer_done(start_ns);
+        let left = if self.timer_mode() == Some(LvtTimer::MODE::Value::Periodic) {
             initial - done % initial
         } else {
             initial.saturating_sub(done)
@@ -355,38 +443,60 @@ impl LocalApic {
         left as u32
     }
 
-    /// When the timer reaches zero next, in clock nanoseconds.
-    pub fn next_event_ns(&self) -> Option<u64> {
-        let start = self.timer_start?;
-        let initial = u64::from(self.timer_initial_count.get());
-        let period = initial as f64 * Self::count_ns(self.timer_divide.get());
-        let mut deadline = start + period as u64;
-        if self.lvt_timer.get() & TIMER_PERIODIC != 0 && deadline <= self.clock.now() {
-            let periods = (self.clock.now() - start) as f64 / period;
-            deadline = start + ((periods.floor() + 1.0) * period) as u64;
+    /// When the timer expires next, in clock nanoseconds.
+    pub fn next_event_ns(&self, tsc_to_ns: impl FnOnce(u64) -> u64) -> Option<u64> {
+        match self.timer {
+            TimerState::Stopped => None,
+            TimerState::TscDeadline(deadline) => Some(tsc_to_ns(deadline.get())),
+            TimerState::Countdown { start_ns } => {
+                let initial = u64::from(self.timer_initial_count.get());
+                let period = initial as f64 * Self::count_ns(self.timer_divide.get());
+                let mut deadline = start_ns + period as u64;
+                if self.timer_mode() == Some(LvtTimer::MODE::Value::Periodic)
+                    && deadline <= self.clock.now()
+                {
+                    let periods = (self.clock.now() - start_ns) as f64 / period;
+                    deadline = start_ns + ((periods.floor() + 1.0) * period) as u64;
+                }
+                Some(deadline)
+            }
         }
-        Some(deadline)
     }
 
-    /// Raises the timer interrupt if the count reached zero since the last
-    /// call. A periodic timer starts over; a one-shot timer stops.
-    pub fn tick(&mut self) {
-        let Some(start) = self.timer_start else {
-            return;
-        };
-        let initial = u64::from(self.timer_initial_count.get());
-        let done = self.timer_done(start);
-        if done < initial {
-            return;
+    /// Raises the timer interrupt if the countdown reached zero or `tsc`
+    /// reached the armed deadline. A periodic timer starts over; one-shot and
+    /// TSC-deadline timers stop.
+    pub fn tick(&mut self, tsc: u64) {
+        match self.timer {
+            TimerState::Stopped => {}
+            TimerState::TscDeadline(deadline) => {
+                if tsc >= deadline.get() {
+                    self.timer = TimerState::Stopped;
+                    if !self.lvt_timer.is_set(LvtTimer::MASKED) {
+                        self.raise(self.lvt_timer.read(LvtTimer::VECTOR) as u8);
+                    }
+                }
+            }
+            TimerState::Countdown { start_ns } => {
+                let initial = u64::from(self.timer_initial_count.get());
+                let done = self.timer_done(start_ns);
+                if done < initial {
+                    return;
+                }
+                if !self.lvt_timer.is_set(LvtTimer::MASKED) {
+                    self.raise(self.lvt_timer.read(LvtTimer::VECTOR) as u8);
+                }
+                self.timer = if self.timer_mode() == Some(LvtTimer::MODE::Value::Periodic) {
+                    let periods = done / initial * initial;
+                    TimerState::Countdown {
+                        start_ns: start_ns
+                            + (periods as f64 * Self::count_ns(self.timer_divide.get())) as u64,
+                    }
+                } else {
+                    TimerState::Stopped
+                };
+            }
         }
-        let lvt = self.lvt_timer.get();
-        if lvt & MASKED == 0 {
-            self.raise(lvt as u8);
-        }
-        self.timer_start = (lvt & TIMER_PERIODIC != 0).then(|| {
-            let periods = done / initial * initial;
-            start + (periods as f64 * Self::count_ns(self.timer_divide.get())) as u64
-        });
     }
 
     fn command_written(&mut self, _old: u32) {
@@ -496,18 +606,51 @@ mod tests {
     }
 
     #[test]
+    fn the_tsc_deadline_timer_interrupts_once_at_the_deadline() {
+        let clock = Clock::new();
+        let mut apic = LocalApic::new(0, clock, false).with_tsc_deadline(true);
+        let lvt = (LvtTimer::MODE::TscDeadline + LvtTimer::VECTOR.val(0x41)).value;
+        apic.write(0x320, Width::B4, u64::from(lvt));
+        apic.write(0x380, Width::B4, 1000);
+        assert_eq!(apic.read(0x380, Width::B4), 0, "initial count is ignored");
+        assert_eq!(apic.next_event_ns(|d| d), None);
+        apic.write_tsc_deadline(5_000);
+        assert_eq!(apic.next_event_ns(|d| d), Some(5_000));
+        apic.tick(4_999);
+        assert_eq!(apic.next_vector(), None);
+        apic.tick(5_000);
+        assert_eq!(apic.next_vector(), Some(0x41));
+        assert_eq!(apic.tsc_deadline(), 0, "disarmed after it fired");
+        assert_eq!(apic.next_event_ns(|d| d), None);
+        apic.write_tsc_deadline(9_000);
+        apic.write(0x320, Width::B4, 0x41);
+        assert_eq!(apic.next_event_ns(|d| d), None, "a mode change disarms it");
+        assert_eq!(apic.tsc_deadline(), 0);
+    }
+
+    #[test]
+    fn an_apic_without_tsc_deadline_masks_bit_18() {
+        let mut apic = LocalApic::new(0, Clock::new(), false);
+        let lvt = (LvtTimer::MODE::TscDeadline + LvtTimer::VECTOR.val(0x41)).value;
+        apic.write(0x320, Width::B4, u64::from(lvt));
+        assert_eq!(apic.read(0x320, Width::B4), 0x41);
+        assert!(!apic.has_tsc_deadline());
+    }
+
+    #[test]
     fn the_periodic_timer_counts_down_and_interrupts_every_period() {
         let clock = Clock::new();
         let mut apic = LocalApic::new(0, clock.clone(), false);
         apic.write(0x3e0, Width::B4, 0xb); // divide by 1: 10 ns a count
-        apic.write(0x320, Width::B4, u64::from(TIMER_PERIODIC) | 0x40);
+        let lvt = (LvtTimer::MODE::Periodic + LvtTimer::VECTOR.val(0x40)).value;
+        apic.write(0x320, Width::B4, u64::from(lvt));
         apic.write(0x380, Width::B4, 1000);
         clock.advance(4_000);
         assert_eq!(apic.read(0x390, Width::B4), 600);
-        apic.tick();
+        apic.tick(0);
         assert_eq!(apic.next_vector(), None);
         clock.advance(6_000);
-        apic.tick();
+        apic.tick(0);
         assert_eq!(apic.next_vector(), Some(0x40));
         assert_eq!(apic.read(0x390, Width::B4), 1000, "started over");
     }
