@@ -557,10 +557,11 @@ pub struct Df4Node {
     socket: u8,
     soc: AmdSoc,
     funcs: DfFunctions,
-    dram_rules: SharedDramRules,
+    own_regs: Rc<RefCell<InstanceRegs>>,
 }
 
-type SharedDramRules = Rc<RefCell<BTreeMap<(u8, u64), u32>>>;
+/// `(instance, function, register)` that differ from what the others have.
+type InstanceRegs = BTreeMap<(u8, usize, u64), u32>;
 
 impl Df4Node {
     pub fn new(soc: AmdSoc, socket: u8, sockets: SocketCount, cores: usize) -> Self {
@@ -596,10 +597,10 @@ impl Df4Node {
             single_segment,
             dram,
         );
-        let dram_rules = Rc::new(RefCell::new(BTreeMap::new()));
+        let own_regs = Rc::new(RefCell::new(BTreeMap::new()));
         if soc == AmdSoc::Turin {
-            Self::seed_dram_rules(
-                &mut dram_rules.borrow_mut(),
+            Self::seed_own_regs(
+                &mut own_regs.borrow_mut(),
                 socket,
                 sockets == SocketCount::One,
                 dram,
@@ -609,7 +610,7 @@ impl Df4Node {
             socket,
             soc,
             funcs: Rc::new(RefCell::new(funcs)),
-            dram_rules,
+            own_regs,
         }
     }
 
@@ -617,46 +618,41 @@ impl Df4Node {
         soc: AmdSoc,
         socket: u8,
         funcs: DfFunctions,
-        dram_rules: SharedDramRules,
+        own_regs: Rc<RefCell<InstanceRegs>>,
     ) -> Self {
         Self {
             socket,
             soc,
             funcs,
-            dram_rules,
+            own_regs,
         }
     }
 
     /// Seeds DF4 DRAM locality rule registers (`F7x200..33C`) per instance at reset.
-    fn seed_dram_rules(
-        rules: &mut BTreeMap<(u8, u64), u32>,
-        socket: u8,
-        single_socket: bool,
-        dram: Dram,
-    ) {
+    fn seed_own_regs(rules: &mut InstanceRegs, socket: u8, single_socket: bool, dram: Dram) {
         let top = dram.df_limit();
         let split = top.div_ceil(2);
         let valid = dram.df4_valid();
         // Instance 0x22 carries the system DRAM rules; CS 0 on each socket holds
         // the matching local destination control word.
         if single_socket {
-            rules.insert((0x22, 0x200), 0);
-            rules.insert((0x22, 0x204), top);
-            rules.insert((0x22, 0x208), valid);
+            rules.insert((0x22, 7, 0x200), 0);
+            rules.insert((0x22, 7, 0x204), top);
+            rules.insert((0x22, 7, 0x208), valid);
         } else {
-            rules.insert((0x22, 0x200), 0);
-            rules.insert((0x22, 0x204), split - 1);
-            rules.insert((0x22, 0x208), valid);
-            rules.insert((0x22, 0x210), split);
-            rules.insert((0x22, 0x214), top);
-            rules.insert((0x22, 0x218), (1u32 << 24) | valid);
+            rules.insert((0x22, 7, 0x200), 0);
+            rules.insert((0x22, 7, 0x204), split - 1);
+            rules.insert((0x22, 7, 0x208), valid);
+            rules.insert((0x22, 7, 0x210), split);
+            rules.insert((0x22, 7, 0x214), top);
+            rules.insert((0x22, 7, 0x218), (1u32 << 24) | valid);
         }
         let local_dst = if single_socket || socket == 0 {
             valid
         } else {
             (1u32 << 24) | valid
         };
-        rules.insert((0, 0x208), local_dst);
+        rules.insert((0, 7, 0x208), local_dst);
     }
 
     pub fn populate(
@@ -854,20 +850,6 @@ fn decode_ficaa(raw: u32, data_offset: u64) -> DecodedFicaa {
     }
 }
 
-fn read_dram_rule(rules: &SharedDramRules, key: (u8, u64), lane: u64, width: Width) -> u64 {
-    let val = rules.borrow().get(&key).copied().unwrap_or(0);
-    (u64::from(val) >> (lane * 8)) & width.mask()
-}
-
-fn write_dram_rule(rules: &SharedDramRules, key: (u8, u64), lane: u64, width: Width, value: u64) {
-    let shift = (lane * 8) as u32;
-    let mask = (width.mask() as u32).wrapping_shl(shift);
-    let shifted = (value as u32).wrapping_shl(shift) & mask;
-    let mut rules = rules.borrow_mut();
-    let entry = rules.entry(key).or_insert(0);
-    *entry = (*entry & !mask) | shifted;
-}
-
 impl DfNode for Df4Node {
     fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
         let mut funcs = self.funcs.borrow_mut();
@@ -876,12 +858,11 @@ impl DfNode for Df4Node {
             let raw = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
             let d = decode_ficaa(raw, offset);
             let reg = d.dword_reg + d.lane;
-            if d.func == 7
-                && d.inst_en
-                && self.soc == AmdSoc::Turin
-                && (0x200..0x340).contains(&d.dword_reg)
+            let own = (d.inst_id, d.func, d.dword_reg);
+            if d.inst_en
+                && let Some(&word) = self.own_regs.borrow().get(&own)
             {
-                return read_dram_rule(&self.dram_rules, (d.inst_id, d.dword_reg), d.lane, width);
+                return (u64::from(word) >> (d.lane * 8)) & width.mask();
             }
             if d.func == 0 && d.inst_en && (reg == 0x44 || reg == 0x50) {
                 match self.soc {
@@ -916,18 +897,14 @@ impl DfNode for Df4Node {
             let raw = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
             let d = decode_ficaa(raw, offset);
             let reg = d.dword_reg + d.lane;
-            if d.func == 7
-                && d.inst_en
-                && self.soc == AmdSoc::Turin
-                && (0x200..0x340).contains(&d.dword_reg)
-            {
-                write_dram_rule(
-                    &self.dram_rules,
-                    (d.inst_id, d.dword_reg),
-                    d.lane,
-                    width,
-                    value,
-                );
+            if d.inst_en {
+                let common = funcs[d.func].read(d.dword_reg, Width::B4) as u32;
+                let mut own = self.own_regs.borrow_mut();
+                let word = own
+                    .entry((d.inst_id, d.func, d.dword_reg))
+                    .or_insert(common);
+                let (shift, mask) = (d.lane * 8, width.mask());
+                *word = (u64::from(*word) & !(mask << shift) | (value & mask) << shift) as u32;
                 return;
             }
             funcs[d.func].write(reg, width, value);
@@ -1956,10 +1933,10 @@ impl Phoenix {
         let spi = AmdSpi100Controller::new(spi_cfg, nor_flash.clone(), clock.clone());
         let shared_flash = nor_flash;
 
-        let df_dram_rules = Rc::new(RefCell::new(BTreeMap::new()));
+        let df_own_regs = Rc::new(RefCell::new(BTreeMap::new()));
         if config.soc == AmdSoc::Turin {
-            Df4Node::seed_dram_rules(
-                &mut df_dram_rules.borrow_mut(),
+            Df4Node::seed_own_regs(
+                &mut df_own_regs.borrow_mut(),
                 0,
                 config.sockets == SocketCount::One,
                 boot.dram,
@@ -1970,7 +1947,7 @@ impl Phoenix {
             config.soc,
             0,
             Rc::clone(&df),
-            Rc::clone(&df_dram_rules),
+            Rc::clone(&df_own_regs),
         )));
         peer_fabric.set_routing_df(Rc::clone(&df_node));
         if config.sockets == SocketCount::Two && matches!(config.soc, AmdSoc::Genoa | AmdSoc::Turin)
