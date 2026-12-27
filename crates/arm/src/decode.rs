@@ -1,6 +1,7 @@
 //! ARM instructions with their operands worked out, and a cache of them.
 
 use crate::arm;
+use crate::cp15::ArmArch;
 
 /// How to run a decoded instruction. The common ones have their operands in
 /// [`Decoded`]; the others take them from the instruction word.
@@ -28,6 +29,8 @@ pub(crate) enum Op {
     LdmStm,
     CoprocOrSvc,
     Unconditional,
+    /// The processor does not have it.
+    Undefined,
 }
 
 /// Data processing: the opcode in the low bits, and these.
@@ -78,7 +81,37 @@ pub(crate) const fn conditions(cond: u32) -> u16 {
     if cond & 1 == 0 { holds } else { !holds }
 }
 
+/// Whether ARMv5TE has the instruction.
+const fn is_armv5(instr: u32) -> bool {
+    if instr >> 28 == 0xf {
+        // BLX and PLD, which has bit 4 clear when it takes a register
+        return instr & 0xfe00_0000 == 0xfa00_0000
+            || instr & 0xfd70_f000 == 0xf550_f000 && instr & 0x0200_0010 != 0x0200_0010;
+    }
+    match instr >> 25 & 7 {
+        // Multiplications without UMAAL and MLS, and of the synchronisation
+        // primitives only the swaps
+        0 if instr & 0xf0 == 0x90 => matches!(instr >> 20 & 0x1f, 0..=3 | 8..=0xf | 0x10 | 0x14),
+        // SMC
+        0 => instr & 0x0ff0_00f0 != 0x0160_0070,
+        // MOVW and MOVT
+        1 => instr & 0x0fb0_0000 != 0x0300_0000,
+        // Media
+        3 => instr & 1 << 4 == 0,
+        _ => true,
+    }
+}
+
 impl Decoded {
+    /// Decodes for `arch`. What ARMv7-A added is checked when it runs.
+    fn for_arch(instr: u32, arch: ArmArch) -> Self {
+        let mut decoded = Self::new(instr);
+        if arch == ArmArch::Armv5 && !is_armv5(instr) {
+            decoded.op = Op::Undefined;
+        }
+        decoded
+    }
+
     pub fn new(instr: u32) -> Self {
         let cond = instr >> 28;
         let bit = |n: u32| instr >> n & 1 != 0;
@@ -169,7 +202,8 @@ const LEN: usize = 8192;
 const LEN: usize = 1;
 
 /// Decoded instructions by address. An entry holds for the instruction word
-/// it came from, which is compared on every use, so it never goes stale.
+/// it came from, which is compared on every use, so it never goes stale. A
+/// cache belongs to one processor, whose architecture does not change.
 #[derive(Default)]
 pub(crate) struct DecodeCache(Vec<(u32, Decoded)>);
 
@@ -179,10 +213,10 @@ impl DecodeCache {
     }
 
     #[inline]
-    pub fn get(&mut self, pc: u32, instr: u32) -> &Decoded {
+    pub fn get(&mut self, pc: u32, instr: u32, arch: ArmArch) -> &Decoded {
         let entry = &mut self.0[(pc >> 2) as usize % LEN];
         if entry.0 != instr {
-            *entry = (instr, Decoded::new(instr));
+            *entry = (instr, Decoded::for_arch(instr, arch));
         }
         &entry.1
     }
@@ -195,7 +229,7 @@ mod tests {
     #[test]
     fn a_changed_instruction_is_decoded_again() {
         let mut cache = DecodeCache::new();
-        assert_eq!(cache.get(0x100, 0xe3a0_0001).imm, 1); // mov r0, #1
-        assert_eq!(cache.get(0x100, 0xe3a0_0002).imm, 2); // mov r0, #2
+        assert_eq!(cache.get(0x100, 0xe3a0_0001, ArmArch::Armv6).imm, 1); // mov r0, #1
+        assert_eq!(cache.get(0x100, 0xe3a0_0002, ArmArch::Armv6).imm, 2); // mov r0, #2
     }
 }
