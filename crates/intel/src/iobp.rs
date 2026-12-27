@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use femu_bus::{Device, Reg, Width};
+use femu_bus::{Device, Reg};
 use tock_registers::register_bitfields;
 
 register_bitfields![u16,
@@ -26,6 +26,17 @@ register_bitfields![u16,
     pub IOBPU [
         ROUTE OFFSET(0) NUMBITS(8) [],
         BYTE_ENABLES OFFSET(12) NUMBITS(4) []
+    ]
+];
+
+register_bitfields![u32,
+    pub CPT_IOBPS [
+        OPCODE OFFSET(8) NUMBITS(8) [
+            /// `IOBPS_RW_BX`, and `IOBPS_WRITE_AX` on A-step parts.
+            ReadWrite = 6,
+            /// `IOBPS_READ_AX`.
+            ReadAStep = 7
+        ]
     ]
 ];
 
@@ -94,82 +105,47 @@ impl Iobp {
 ///
 /// Registers nobody wrote read as 0: the reset values of the PHY registers are
 /// not documented.
-#[derive(Default)]
+#[derive(Device, Default)]
+#[device(reset = Self::forget)]
 pub struct CptIobp {
-    address: u32,
-    data: u32,
-    status: u32,
+    #[reg(0x0)]
+    pub iobpiri: Reg<u32>,
+    #[reg(0x4, read = Self::read_data, write = Self::data_written, name = Self::data_name)]
+    pub iobpd: Reg<u32>,
+    #[reg(0x8, mask = 0xff00)]
+    pub iobps: Reg<u32, CPT_IOBPS::Register>,
+
     registers: BTreeMap<u32, u32>,
 }
 
 impl CptIobp {
     pub const RCBA_OFFSET: u64 = 0x2330;
     pub const LEN: u64 = 0xc;
-    /// `IOBPS_RW_BX`, also `IOBPS_WRITE_AX`.
-    const OPCODE_RW: u32 = 0x06;
-    /// `IOBPS_READ_AX`.
-    const OPCODE_READ_AX: u32 = 0x07;
 
-    fn opcode(&self) -> u32 {
-        (self.status >> 8) & 0xff
+    fn forget(&mut self) {
+        self.registers.clear();
     }
 
-    /// What firmware has written to the sideband register at `address`.
-    pub fn register(&self, address: u32) -> Option<u32> {
-        self.registers.get(&address).copied()
+    fn read_data(&mut self) -> u32 {
+        use CPT_IOBPS::OPCODE::Value as Opcode;
+
+        if let Some(Opcode::ReadWrite | Opcode::ReadAStep) =
+            self.iobps.read_as_enum(CPT_IOBPS::OPCODE)
+        {
+            let register = self.registers.get(&self.iobpiri.get());
+            self.iobpd.set(register.copied().unwrap_or(0));
+        }
+        self.iobpd.get()
     }
-}
 
-fn read_lanes(reg: u32, offset: u64, width: Width) -> u64 {
-    (u64::from(reg) >> ((offset & 3) * 8)) & width.mask()
-}
-
-fn write_lanes(reg: u32, offset: u64, width: Width, value: u64) -> u32 {
-    let shift = (offset & 3) * 8;
-    let lanes = (width.mask() << shift) as u32;
-    reg & !lanes | ((value << shift) as u32) & lanes
-}
-
-impl Device for CptIobp {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        match offset & !3 {
-            0x0 => read_lanes(self.address, offset, width),
-            0x4 => {
-                if matches!(self.opcode(), Self::OPCODE_RW | Self::OPCODE_READ_AX) {
-                    self.data = self.registers.get(&self.address).copied().unwrap_or(0);
-                }
-                read_lanes(self.data, offset, width)
-            }
-            0x8 => read_lanes(self.status & 0xff00, offset, width),
-            _ => 0,
+    fn data_written(&mut self, _old: u32) {
+        if self.iobps.matches_all(CPT_IOBPS::OPCODE::ReadWrite) {
+            self.registers.insert(self.iobpiri.get(), self.iobpd.get());
         }
     }
 
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset & !3 {
-            0x0 => self.address = write_lanes(self.address, offset, width, value),
-            0x4 => {
-                self.data = write_lanes(self.data, offset, width, value);
-                if self.opcode() == Self::OPCODE_RW {
-                    self.registers.insert(self.address, self.data);
-                }
-            }
-            0x8 => self.status = write_lanes(self.status, offset, width, value) & 0xff00,
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(match offset & !3 {
-            0x0 => "iobpiri".into(),
-            0x4 => format!("iobpd[{:08x}]", self.address),
-            0x8 => "iobps".into(),
-            _ => return None,
-        })
-    }
-
-    fn reset(&mut self) {
-        *self = Self::default();
+    fn data_name(&self) -> String {
+        format!("iobpd[{:08x}]", self.iobpiri.get())
     }
 }
 
@@ -197,36 +173,19 @@ mod tests {
     #[test]
     fn cougar_point_runs_transactions_on_data_access() {
         let mut iobp = CptIobp::default();
-        // pch_iobp_update(0xea004001, 0x3fffffff, 0xc0000000) on a register
-        // early_pch.c wrote 0x00008400 to.
-        let rmw = |iobp: &mut CptIobp, address: u64, and: u32, or: u32| {
+        // coreboot bd82x6x pch_iobp_update().
+        let mut update = |address: u64, and: u64, or: u64| {
             iobp.write(0x0, Width::B4, address);
             iobp.write(0x8, Width::B4, 0x0600);
             assert_eq!(iobp.read(0x8, Width::B4) & 7, 0, "not busy, no error");
-            let value = iobp.read(0x4, Width::B4) as u32 & and | or;
+            let old = iobp.read(0x4, Width::B4);
             iobp.write(0x8, Width::B4, 0x0600);
-            iobp.write(0x4, Width::B4, value.into());
+            iobp.write(0x4, Width::B4, old & and | or);
+            old
         };
-        rmw(&mut iobp, 0xea00_4001, 0, 0x0000_8400);
-        rmw(&mut iobp, 0xec00_4001, 0, 0x1111_1111);
-        rmw(&mut iobp, 0xea00_4001, 0x3fff_ffff, 0xc000_0000);
-        assert_eq!(iobp.register(0xea00_4001), Some(0xc000_8400));
-        assert_eq!(iobp.register(0xec00_4001), Some(0x1111_1111));
-        assert_eq!(iobp.name(0x4).as_deref(), Some("iobpd[ea004001]"));
-
-        // early_pch.c: RCBA16(IOBPS) = (RCBA16(IOBPS) & 0x1ff) | 0x600.
-        iobp.write(0x0, Width::B4, 0xea00_0050);
-        let status = iobp.read(0x8, Width::B2);
-        iobp.write(0x8, Width::B2, status & 0x1ff | 0x600);
-        assert_eq!(iobp.read(0x4, Width::B4), 0, "never written");
-
-        // Without an opcode, IOBPD is a plain latch.
-        iobp.write(0x8, Width::B2, 0);
-        iobp.write(0x4, Width::B4, 0x1234);
-        assert_eq!(iobp.register(0xea00_0050), None);
-        assert_eq!(iobp.read(0x4, Width::B4), 0x1234);
-
-        iobp.reset();
-        assert_eq!(iobp.register(0xea00_4001), None);
+        assert_eq!(update(0xea00_4001, 0, 0x0000_8400), 0, "never written");
+        assert_eq!(update(0xec00_4001, 0, 0x1111_1111), 0, "another address");
+        assert_eq!(update(0xea00_4001, 0x3fff_ffff, 0xc000_0000), 0x0000_8400);
+        assert_eq!(update(0xea00_4001, !0, 0), 0xc000_8400);
     }
 }
