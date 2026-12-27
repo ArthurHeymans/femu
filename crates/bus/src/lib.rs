@@ -89,6 +89,7 @@ extern crate self as femu_bus;
 
 pub mod block;
 mod dma;
+mod fault;
 mod map;
 mod mem;
 mod peripheral;
@@ -97,6 +98,7 @@ mod signal;
 
 pub use block::{Latch, SparseRegs};
 pub use dma::{DmaBus, DmaConfig, DmaTranslator, DmaView, DmaViolation, IdentityDma};
+pub use fault::{Fault, FaultSpace, Faults};
 /// Implements [`Device`] for a struct from its `#[reg]` and `#[block]`
 /// fields. See the [crate documentation](crate#writing-a-device).
 pub use femu_derive::Device;

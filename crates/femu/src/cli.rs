@@ -118,6 +118,17 @@ options:
                            nothing (default)
   --bmc-flash-cut <n>[:<percent>]  cut the AST2500 BMC's power during its <n>th flash program or
                            erase, <percent> (default 50) of which is done, and stop there
+  --fast-forward           skip the time firmware only waits (AMD boards). Linux hangs
+                           in its timer check with it
+  --jitter <seed>          stall single processors at random, always the same way for
+                           one seed (AMD boards)
+  --fault <register>=<effect>[@<healthy>[+<broken>]]
+                           break a register for the guest (AMD boards); repeatable.
+                           The register is mem:, io:, msr: or smn: and its hex
+                           address. The effect is the hex value it reads,
+                           ^ and the hex bits that read inverted, stuck, or lost for
+                           writes. It begins after <healthy> accesses and ends after
+                           <broken> more
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -189,6 +200,9 @@ pub struct BoardCaps {
     pub sd_slot: bool,
     /// `--serial-send` types on its console.
     pub serial_input: bool,
+    /// An AMD board, whose PSP starts it: `--fast-forward`, `--jitter` and
+    /// `--fault`.
+    pub amd: bool,
 }
 
 impl BoardCaps {
@@ -217,6 +231,7 @@ impl BoardCaps {
         usb_host: false,
         sd_slot: false,
         serial_input: false,
+        amd: false,
     };
 }
 
@@ -320,6 +335,7 @@ impl Board {
             },
             Self::K11 => BoardCaps {
                 name: "k11",
+                amd: true,
                 max_cores: 8,
                 spd: true,
                 custom_nic: true,
@@ -330,6 +346,7 @@ impl Board {
             },
             Self::Fw16 => BoardCaps {
                 name: "fw16",
+                amd: true,
                 max_cores: 8,
                 spd: true,
                 custom_nic: true,
@@ -341,6 +358,7 @@ impl Board {
             Self::Mj11 => BoardCaps {
                 usb_host: true,
                 name: "mj11",
+                amd: true,
                 serial_input: true,
                 max_cores: 8,
                 custom_nic: true,
@@ -383,6 +401,7 @@ impl Board {
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
+                amd: true,
                 serial_input: true,
                 max_cores: 8,
                 custom_nic: true,
@@ -397,6 +416,7 @@ impl Board {
             },
             Self::Md25Cg0 => BoardCaps {
                 name: "md25-cg0",
+                amd: true,
                 max_cores: 16,
                 spd: true,
                 integrated_nic: true,
@@ -411,6 +431,7 @@ impl Board {
             },
             Self::S8040 => BoardCaps {
                 name: "s8040",
+                amd: true,
                 max_cores: 8,
                 spd: true,
                 custom_nic: true,
@@ -426,6 +447,7 @@ impl Board {
             },
             Self::S4056Genoa => BoardCaps {
                 name: "s4056-genoa",
+                amd: true,
                 max_cores: 8,
                 spd: true,
                 custom_nic: true,
@@ -475,6 +497,7 @@ impl Board {
                 spi_lock: true,
                 spi_protect: true,
                 ftpm: true,
+                amd: true,
                 ..BoardCaps::NONE
             },
         }
@@ -559,6 +582,9 @@ pub struct Options {
     pub board: Board,
     pub cores: usize,
     pub smt: bool,
+    pub fast_forward: bool,
+    pub jitter: Option<u64>,
+    pub faults: femu_bus::Faults,
     pub vga: bool,
     pub sockets: femu_amd::fabric::SocketCount,
     pub mmconf_base: Option<u64>,
@@ -786,6 +812,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut board = Board::X60;
     let mut cores: usize = 1;
     let mut smt = false;
+    let mut fast_forward = false;
+    let mut jitter = None;
+    let mut faults: Vec<femu_bus::Fault> = Vec::new();
     let mut vga = false;
     let mut sockets = None;
     let mut mmconf_base = None;
@@ -863,6 +892,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
             "--event-log" => event_log = Some(PathBuf::from(value()?)),
             "--smt" => smt = true,
+            "--fast-forward" => fast_forward = true,
+            "--jitter" => jitter = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?),
+            "--fault" => faults.push(value()?.parse()?),
             "--vga" => vga = true,
             "--cores" => {
                 let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -1076,6 +1108,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             Some(_) => return Err("--bmc-hostfwd needs --bmc-net user".into()),
         }
     }
+    let broken = !faults.is_empty();
     let options = Options {
         bay,
         ec_script,
@@ -1086,6 +1119,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         board,
         cores,
         smt,
+        fast_forward,
+        jitter,
+        faults: femu_bus::Faults::new(faults),
         vga,
         sockets: sockets.unwrap_or(match board {
             Board::Turin2d24tm3 => femu_amd::fabric::SocketCount::Two,
@@ -1128,6 +1164,17 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         ec_button_ms,
         ec_flash,
     };
+    if fast_forward || jitter.is_some() || broken {
+        let name = options.board.caps().name;
+        if !options.board.caps().amd {
+            return Err(format!(
+                "--fast-forward, --jitter and --fault: not on {name}"
+            ));
+        }
+        if options.bmc.flash.is_some() {
+            return Err("--fast-forward, --jitter and --fault: not with --bmc-flash".into());
+        }
+    }
     validate(&options, nic_link.is_some())?;
     Ok(CliAction::Run(Box::new(options)))
 }

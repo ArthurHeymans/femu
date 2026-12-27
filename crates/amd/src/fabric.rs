@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, Hit, Latch, Ram, Width};
+use femu_bus::{Device, FaultSpace, Faults, Hit, Latch, Ram, Width};
 use femu_pc::CpuTopology;
 use femu_pc::ioapic::IoApic;
 use femu_pci::{Header, Identity, PcieFunction};
@@ -278,6 +278,8 @@ pub struct HostBridge<S: SmnNode> {
     smn_idx_b8: u32,
     smn_idx_c4: u32,
     extra: Latch<0xfc0>,
+    /// SMN registers that are broken for the guest.
+    pub faults: Faults,
 }
 
 impl<S: SmnNode> HostBridge<S> {
@@ -297,6 +299,7 @@ impl<S: SmnNode> HostBridge<S> {
             smn_idx_b8: 0,
             smn_idx_c4: 0,
             extra: Latch::default(),
+            faults: Faults::default(),
         }
     }
 
@@ -309,23 +312,27 @@ impl<S: SmnNode> HostBridge<S> {
     pub fn smn_read(&self, addr: u32) -> u32 {
         let mut smn = self.smn.borrow_mut();
         smn.set_active_rb(self.rb_on_node);
-        smn.read(addr)
+        let value = smn.read(addr).into();
+        self.faults.read(FaultSpace::Smn, addr.into(), value) as u32
     }
 
     pub fn smn_write(&self, addr: u32, value: u32) {
-        let mut smn = self.smn.borrow_mut();
-        smn.set_active_rb(self.rb_on_node);
-        smn.write(addr, value);
+        self.smn_update(addr, u32::MAX, value);
     }
 
     /// Writes the bits of `mask`.
     fn smn_update(&self, addr: u32, mask: u32, value: u32) {
+        if self.faults.loses(FaultSpace::Smn, addr.into()) {
+            return;
+        }
+        let mut smn = self.smn.borrow_mut();
+        smn.set_active_rb(self.rb_on_node);
         let kept = if mask == u32::MAX {
             0
         } else {
-            self.smn_read(addr) & !mask
+            smn.read(addr) & !mask
         };
-        self.smn_write(addr, kept | value);
+        smn.write(addr, kept | value);
     }
 }
 
@@ -676,6 +683,13 @@ impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
 impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Breaks SMN registers behind all of its root bridges.
+    pub fn set_smn_faults(&mut self, faults: &Faults) {
+        for slot in self.rbs.values_mut() {
+            slot.host_bridge.faults = faults.clone();
+        }
     }
 
     /// Sets the primary DF node queried for live `CfgAddressMap` and MMIO rules.

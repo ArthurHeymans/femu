@@ -318,13 +318,15 @@ pub(super) trait Reboot: Chipset + Storage {
     fn cmos_image(&mut self) -> [u8; 256];
     fn flash_image(&self) -> Vec<u8>;
     fn inject_usb_key(&mut self, _usage: u8) {}
+    /// Break SMN registers for the guest.
+    fn set_smn_faults(&mut self, faults: &femu_bus::Faults);
     /// The console, if `--serial-send` can type on it.
     fn console(&mut self) -> Option<&mut Uart> {
         None
     }
 }
 macro_rules! reboot {
-    ($ty:ty $(, usb: $usb:ident)? $(, console: $uart:ident)?) => {
+    ($ty:ty $(, bridge: $bridge:ident)? $(, fabric: $fabric:ident)? $(, usb: $usb:ident)? $(, console: $uart:ident)?) => {
         impl Reboot for $ty {
             fn pending(&self) -> bool {
                 self.reset_pending()
@@ -340,6 +342,10 @@ macro_rules! reboot {
             }
             fn flash_image(&self) -> Vec<u8> {
                 self.flash_bytes()
+            }
+            fn set_smn_faults(&mut self, faults: &femu_bus::Faults) {
+                $(self.$bridge.faults = faults.clone();)?
+                $(self.$fabric.set_smn_faults(faults);)?
             }
             $(
                 fn inject_usb_key(&mut self, usage: u8) {
@@ -357,11 +363,11 @@ macro_rules! reboot {
         }
     };
 }
-reboot!(femu_amd::phoenix::Phoenix, usb: xhci);
-reboot!(femu_amd::zeppelin::Zeppelin, usb: xhci, console: com1);
-reboot!(femu_amd::sp3::Sp3, console: com1);
-reboot!(femu_amd::venice::Venice, usb: xhci);
-reboot!(femu_amd::am4::Am4, usb: xhci, console: com1);
+reboot!(femu_amd::phoenix::Phoenix, bridge: host_bridge, fabric: peer_fabric, usb: xhci);
+reboot!(femu_amd::zeppelin::Zeppelin, bridge: host_bridge, fabric: peer_fabric, usb: xhci, console: com1);
+reboot!(femu_amd::sp3::Sp3, fabric: fabric, console: com1);
+reboot!(femu_amd::venice::Venice, fabric: fabric, usb: xhci);
+reboot!(femu_amd::am4::Am4, bridge: host_bridge, usb: xhci, console: com1);
 
 pub(super) fn rebooting<C: Reboot>(
     options: &Options,
@@ -389,9 +395,15 @@ pub(super) fn rebooting<C: Reboot>(
         for (drive, data) in disks.drain(..) {
             chipset.attach(drive, data)?;
         }
+        chipset.set_smn_faults(&options.faults);
         let base = chipset.reset_base();
         let mut machine = Machine::new(chipset, cpu, clock, trace);
         machine.set_reset_cs_base(base);
+        machine.set_fast_forward(options.fast_forward);
+        machine.system.faults = options.faults.clone();
+        if let Some(seed) = options.jitter {
+            machine.set_jitter(seed);
+        }
         let mut keys = options.keys.clone();
         keys.sort_by_key(|&(when, _)| when);
         let mut next_key = 0;
