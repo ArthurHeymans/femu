@@ -111,6 +111,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
     let reset = options.value("reset")?;
     let read_hook = options.value("read")?;
     let write_hook = options.value("write")?;
+    let name_hook = options.value("name")?;
     // While the lock expression holds, writes change nothing.
     let unlocked = match options.value("lock")? {
         Some(lock) => quote!(!(#lock)),
@@ -143,7 +144,7 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
     );
 
     if let Some(count) = count {
-        if let Some(hook) = read_hook.or(write_hook) {
+        if let Some(hook) = read_hook.or(write_hook).or(name_hook) {
             return Err(Error::new_spanned(
                 hook,
                 "an array of registers cannot have hooks",
@@ -208,7 +209,10 @@ fn register(index: usize, field: &syn::Field, args: Args) -> Result<Member> {
             }
         },
         storage: None,
-        describe: quote!(return Some(::std::string::String::from(#label));),
+        describe: match name_hook {
+            Some(hook) => quote!(return Some(#hook(self));),
+            None => quote!(return Some(::std::string::String::from(#label));),
+        },
         reset: quote! {
             let value = #reset;
             ::femu_bus::Register::store(&mut self.#name, value);

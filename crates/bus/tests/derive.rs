@@ -19,7 +19,7 @@ struct Timer {
     control: Reg<u16, CONTROL::Register>,
     #[reg(0x06, w1c = 0x00ff)]
     status: Reg<u16>,
-    #[reg(0x08, ro, read = Self::read_count)]
+    #[reg(0x08, ro, read = Self::read_count, name = Self::count_name)]
     count: Reg<u32>,
     #[reg(0x10, reset = 0x11)]
     compare: [Reg<u8>; 4],
@@ -47,6 +47,10 @@ impl Timer {
     fn read_count(&mut self) -> u32 {
         self.reads += 1;
         0xc0de_0000 | self.reads
+    }
+
+    fn count_name(&self) -> String {
+        format!("count[{}]", self.reads)
     }
 
     fn control_written(&mut self, old: u16) {
@@ -146,9 +150,11 @@ fn arrays_and_nested_blocks() {
 
 #[test]
 fn register_names() {
-    let timer = Timer::new();
+    let mut timer = Timer::new();
     assert_eq!(timer.name(0x00).as_deref(), Some("id"));
     assert_eq!(timer.name(0x07).as_deref(), Some("status"));
+    timer.read(0x08, Width::B4);
+    assert_eq!(timer.name(0x08).as_deref(), Some("count[1]"));
     assert_eq!(timer.name(0x12).as_deref(), Some("compare[2]"));
     // The nested latch names nothing, so neither does the block.
     assert_eq!(timer.name(0x24), None);

@@ -66,6 +66,7 @@
 //! | `lock = expr` | while the expression, which may read `self`, is true, writes are ignored |
 //! | `read = path` | `fn(&mut self) -> T` supplies the value read |
 //! | `write = path` | `fn(&mut self, old: T)` runs after a write is stored |
+//! | `name = path` | `fn(&self) -> String` names it in the access log |
 //!
 //! `#[block(offset, len = bytes)]` places another device inside this one. An
 //! array of devices is laid out back to back, `len` bytes each.
