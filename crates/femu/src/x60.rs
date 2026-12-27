@@ -132,7 +132,7 @@ fn attach_usb(chipset: &mut I945Ich7, clock: Clock) {
         uhci.pci.header.interrupt_pin.set(bdf.function + 1);
         chipset.attach_pci_endpoint(bdf, Box::new(uhci));
     }
-    ehci.pci.header.interrupt_pin.set(4);
+    ehci.pci.func.header.interrupt_pin.set(4);
     chipset.attach_pci_endpoint(ehci_bdf, Box::new(ehci));
 }
 

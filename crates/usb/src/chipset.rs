@@ -87,7 +87,7 @@ impl PciEndpoint for EhciController {
     }
 
     fn config(&self) -> &Header {
-        &self.pci.header
+        &self.pci.func.header
     }
 
     fn config_mut(&mut self) -> &mut dyn Device {
@@ -95,10 +95,10 @@ impl PciEndpoint for EhciController {
     }
 
     fn mmio_window(&self) -> Option<(u64, u64)> {
-        if self.pci.header.command.get() & CMD_MEM_ENABLE == 0 {
+        if self.pci.func.header.command.get() & CMD_MEM_ENABLE == 0 {
             return None;
         }
-        let base = u64::from(self.pci.header.bar[0].get() & !0xf);
+        let base = u64::from(self.pci.func.header.bar[0].get() & !0xf);
         (base != 0).then_some((base, EHCI_MMIO_LEN))
     }
 

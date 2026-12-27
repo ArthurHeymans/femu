@@ -22,7 +22,7 @@ pub use bus::{
 };
 #[cfg(test)]
 pub use chipset::{SerialCapture, TestBoard};
-pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController, EhciPciConfig};
+pub use ehci::{EHCI_MMIO_LEN, EhciConfig, EhciController, EhciPci};
 pub use fault::{FaultEvent, FaultScript};
 pub use hid::{
     HidKeyboard, HidMouse, KeyboardProfile, KeyboardReportMode, MouseProfile, MouseReportMode,
