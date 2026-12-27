@@ -191,6 +191,8 @@ struct FmcInner {
     cut: CutState,
     /// `0x34`, `0x38`: CE1 and CE2 address decoding ranges.
     seg12: [u32; 2],
+    /// What `0x30`, `0x34` and `0x38` hold after a reset, of an AST2500 or AST2400.
+    reset_segments: [u32; 3],
     /// `0xa0`: write command filter control; `0xa4`: write address filter
     /// control. Either one turns user mode off.
     cmd_filter: u32,
@@ -669,6 +671,7 @@ impl Fmc {
                 flag: 0,
                 cut: CutState::None,
                 seg12: [0; 2],
+                reset_segments: SEGMENTS_AST2500,
                 cmd_filter: 0,
                 addr_filter: 0,
                 locks: 0,
@@ -691,8 +694,21 @@ impl Fmc {
             s.clock = Some(clock);
             s.kind = FmcKind::Ast2500;
             s.ce_type = 0x8000_002a;
-            s.ce0_seg = 0x5040_0000;
-            s.seg12 = [0x5450_0000, 0x5854_0000];
+            s.ce0_seg = SEGMENTS_AST2500[0];
+            s.seg12 = [SEGMENTS_AST2500[1], SEGMENTS_AST2500[2]];
+        }
+        fmc
+    }
+
+    /// The same for the AST2400, whose chip select 0 decodes 64 MiB and the
+    /// others 32 MiB.
+    pub fn ast2400_fmc(flash: Vec<u8>, jedec_id: [u8; 3], clock: Clock) -> Self {
+        let fmc = Self::ast2500_fmc(flash, jedec_id, clock);
+        {
+            let mut s = fmc.inner.borrow_mut();
+            s.reset_segments = SEGMENTS_AST2400;
+            s.ce0_seg = SEGMENTS_AST2400[0];
+            s.seg12 = [SEGMENTS_AST2400[1], SEGMENTS_AST2400[2]];
         }
         fmc
     }
@@ -925,6 +941,10 @@ pub struct FmcCtrl {
     inner: Rc<RefCell<FmcInner>>,
 }
 
+/// FMC30, FMC34 and FMC38 after a reset: the end and start of each chip select, in 8 MiB.
+const SEGMENTS_AST2500: [u32; 3] = [0x5040_0000, 0x5450_0000, 0x5854_0000];
+const SEGMENTS_AST2400: [u32; 3] = [0x4840_0000, 0x4c48_0000, 0x504c_0000];
+
 /// Bits of FMC08: write address protected, command abort, DMA done.
 const INTR_PROTECTED: u32 = 1 << 9;
 const INTR_ABORT: u32 = 1 << 10;
@@ -1115,8 +1135,9 @@ impl Device for FmcCtrl {
         match s.kind {
             FmcKind::Ast2500 => {
                 s.ce_type = 0x8000_002a;
-                s.ce0_seg = 0x5040_0000;
-                s.seg12 = [0x5450_0000, 0x5854_0000];
+                let [ce0, ce1, ce2] = s.reset_segments;
+                s.ce0_seg = ce0;
+                s.seg12 = [ce1, ce2];
             }
             FmcKind::Ast2700 => {
                 s.ce_type = 0x0000_0002;
@@ -1255,6 +1276,23 @@ mod tests {
         assert_eq!(ctrl.read(0x30, Width::B4), 0x5040_0000);
         assert_eq!(ctrl.read(0x34, Width::B4), 0x5450_0000);
         assert_eq!(ctrl.read(0x38, Width::B4), 0x5854_0000);
+    }
+
+    #[test]
+    fn the_ast2400_fmc_decodes_64_mib_for_its_first_chip_select() {
+        let fmc = Fmc::ast2400_fmc(vec![0xff; 64 << 20], [0xc2, 0x20, 0x19], Clock::new());
+        let mut ctrl = fmc.ctrl_device();
+        for _ in 0..2 {
+            for (offset, value) in [
+                (0x30, 0x4840_0000),
+                (0x34, 0x4c48_0000),
+                (0x38, 0x504c_0000),
+            ] {
+                assert_eq!(ctrl.read(offset, Width::B4), value);
+            }
+            ctrl.write(0x30, Width::B4, 0);
+            ctrl.reset();
+        }
     }
 
     #[test]
