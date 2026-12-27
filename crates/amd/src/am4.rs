@@ -1072,8 +1072,8 @@ impl Am4Df {
 
         match cpu.df_gen() {
             Am4DfGen::Df2Zp | Am4DfGen::Df2Rv => {
-                // DF2: CfgAddressMap0 at F0x080: RE|WE|DstFabricID=4|BusNumBase=0|BusNumLimit=0x7f
-                funcs[0].write(0x080, Width::B4, 0x7f00_0043);
+                // DF2: CfgAddressMap0 at F0x0a0: RE|WE|DstFabricID=4|BusNumBase=0|BusNumLimit=0x7f
+                funcs[0].write(0x0a0, Width::B4, 0x7f00_0043);
                 // DF2: SystemCfg at F1x200 (1 node, 1 socket, 1 die)
                 funcs[1].write(0x200, Width::B4, 0x0000_0001);
                 // DF2: SystemComponentCnt at F1x204 (bits[7:0]=1 die, bits[23:16]=1 root bridge)
