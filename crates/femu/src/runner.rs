@@ -2,7 +2,7 @@
 use crate::{cli::Options, drives::Drive};
 use femu_bus::Clock;
 use femu_core::{Audit, Recent, Runnable, StopReason, Trace};
-use femu_pc::{Chipset, CpuModel, Machine};
+use femu_pc::{Chipset, CpuModel, Machine, uart::Uart};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -84,8 +84,16 @@ impl Console {
         !self.steps.is_empty()
     }
     /// The next byte of console input that is due, if any.
-    pub fn next_input(&self) -> Option<u8> {
+    fn next_input(&self) -> Option<u8> {
         self.input.borrow_mut().pop_front()
+    }
+    /// Types the next due byte on `uart` once the firmware took the last one.
+    pub fn type_on(&self, uart: &mut Uart) {
+        if uart.rx_empty()
+            && let Some(byte) = self.next_input()
+        {
+            uart.receive(&[byte]);
+        }
     }
 }
 
@@ -310,9 +318,13 @@ pub(super) trait Reboot: Chipset + Storage {
     fn cmos_image(&mut self) -> [u8; 256];
     fn flash_image(&self) -> Vec<u8>;
     fn inject_usb_key(&mut self, _usage: u8) {}
+    /// The console, if `--serial-send` can type on it.
+    fn console(&mut self) -> Option<&mut Uart> {
+        None
+    }
 }
 macro_rules! reboot {
-    ($ty:ty $(, $usb:ident)?) => {
+    ($ty:ty $(, usb: $usb:ident)? $(, console: $uart:ident)?) => {
         impl Reboot for $ty {
             fn pending(&self) -> bool {
                 self.reset_pending()
@@ -337,14 +349,19 @@ macro_rules! reboot {
                         .inject_key(&femu_usb::PortPath(vec![2]), 0, usage);
                 }
             )?
+            $(
+                fn console(&mut self) -> Option<&mut Uart> {
+                    Some(&mut self.$uart)
+                }
+            )?
         }
     };
 }
-reboot!(femu_amd::phoenix::Phoenix, xhci);
-reboot!(femu_amd::zeppelin::Zeppelin, xhci);
-reboot!(femu_amd::sp3::Sp3);
-reboot!(femu_amd::venice::Venice, xhci);
-reboot!(femu_amd::am4::Am4, xhci);
+reboot!(femu_amd::phoenix::Phoenix, usb: xhci);
+reboot!(femu_amd::zeppelin::Zeppelin, usb: xhci, console: com1);
+reboot!(femu_amd::sp3::Sp3, console: com1);
+reboot!(femu_amd::venice::Venice, usb: xhci);
+reboot!(femu_amd::am4::Am4, usb: xhci, console: com1);
 
 pub(super) fn rebooting<C: Reboot>(
     options: &Options,
@@ -379,6 +396,9 @@ pub(super) fn rebooting<C: Reboot>(
         keys.sort_by_key(|&(when, _)| when);
         let mut next_key = 0;
         let outcome = execute(&mut machine, options, remaining, |m| {
+            if let Some(uart) = m.system.chipset.console() {
+                options.console.type_on(uart);
+            }
             while next_key < keys.len() && m.system.instructions >= keys[next_key].0 {
                 if let Some(usage) = femu_usb::ps2_set1_to_hid_usage(keys[next_key].1) {
                     m.system.chipset.inject_usb_key(usage);

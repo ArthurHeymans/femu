@@ -49,11 +49,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
     }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
         sensors.tick(&mut m.soc);
-        if m.soc.uart5.rx_empty()
-            && let Some(byte) = options.console.next_input()
-        {
-            m.soc.uart5.receive(&[byte]);
-        }
+        options.console.type_on(&mut m.soc.uart5);
         fmc.cut_happened()
     })?;
     let cut = fmc.cut_happened();
@@ -132,11 +128,7 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
     }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
         sensors.tick(&mut m.soc);
-        if m.soc.uart5.rx_empty()
-            && let Some(byte) = options.console.next_input()
-        {
-            m.soc.uart5.receive(&[byte]);
-        }
+        options.console.type_on(&mut m.soc.uart5);
         false
     })?;
     if let Some(path) = &options.bmc.save {

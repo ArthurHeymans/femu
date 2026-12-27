@@ -68,11 +68,7 @@ pub fn run(options: &Options, mut flash: Vec<u8>, trace: Trace) -> Result<(), Bo
     );
     let mut machine = Machine::new(soc, clock, trace)?;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        if m.soc().console().rx_empty()
-            && let Some(byte) = options.console.next_input()
-        {
-            m.soc().console().receive(&[byte]);
-        }
+        options.console.type_on(m.soc().console());
         false
     })?;
     let flash = machine.soc().flash().clone();

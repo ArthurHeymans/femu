@@ -52,7 +52,8 @@ options:
                            repeatable, in order (both sides take \\r \\n \\t
                            \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
                            --expect-serial then counts only later output
-                           (--machine ast2500, ast2600, ast2700, leopard, x60, x61)
+                           (--machine ast2500, ast2600, ast2700, leopard, x60, x61,
+                           mj11, s8030-*, b450-*, ms7b90-*)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
@@ -340,6 +341,7 @@ impl Board {
             Self::Mj11 => BoardCaps {
                 usb_host: true,
                 name: "mj11",
+                serial_input: true,
                 max_cores: 8,
                 custom_nic: true,
                 integrated_nic: true,
@@ -381,6 +383,7 @@ impl Board {
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",
+                serial_input: true,
                 max_cores: 8,
                 custom_nic: true,
                 pxe: true,
@@ -445,6 +448,7 @@ impl Board {
                 ..Self::S4056Genoa.caps()
             },
             Self::B450(board, cpu) => BoardCaps {
+                serial_input: true,
                 name: match (board, cpu) {
                     (B450Board::AsrockPro4, Am4Cpu::Summit) => "b450-summit",
                     (B450Board::AsrockPro4, Am4Cpu::Pinnacle) => "b450-pinnacle",
@@ -1603,7 +1607,9 @@ mod tests {
         assert!(parse_serial_send("no-equals").is_err());
         assert!(parse_serial_send(r"a=\q").is_err());
         assert!(parse_serial_send(r"a=\x4").is_err());
-        parse_ok(&["--machine", "ast2500", "--serial-send", "#=x", "f.bin"]);
+        for machine in ["ast2500", "mj11", "s8030-milan", "b450-matisse"] {
+            parse_ok(&["--machine", machine, "--serial-send", "#=x", "f.bin"]);
+        }
         assert!(
             parse_err(&["--machine", "x220", "--serial-send", "#=x", "f.bin"])
                 .contains("--serial-send")
