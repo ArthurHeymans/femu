@@ -768,11 +768,11 @@ impl Df3Node {
         funcs[0].write(0x204, Width::B4, 0x0000_dfff); // MMIO limit 0xdfff_ffff
         funcs[0].write(0x208, Width::B4, (0x1b << 4) | 0x3); // -> IOMS 0x1b
 
-        // DF3 F1: F1x200[27]=OtherSocketPresent, F1x200[11:8]=NodeId, F1x200[7:0]=DiePresent bitmask;
+        // DF3 F1: F1x200[27]=OtherSocketPresent, F1x200[7:0]=DiePresent bitmask. The number of the
+        // node is there as well; its place isn't known, and vendor firmware doesn't read it.
         // F1x204[23:16]=total root bridges, F1x204[7:0]=total dies.
         let die_present_mask = (1u32 << total_sockets) - 1;
-        let f1_200 =
-            (u32::from(total_sockets > 1) << 27) | (u32::from(socket) << 8) | die_present_mask;
+        let f1_200 = (u32::from(total_sockets > 1) << 27) | die_present_mask;
         let f1_204 = (u32::from(total_rbs) << 16) | u32::from(total_sockets);
         funcs[1].write(0x200, Width::B4, u64::from(f1_200));
         funcs[1].write(0x204, Width::B4, u64::from(f1_204));
