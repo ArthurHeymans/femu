@@ -176,6 +176,7 @@ fn run_with_bmc(
         host.system.chipset.gpio.set_line(149, true);
     }));
     let outcome = runner::execute(&mut dual, options, options.max_instructions, |d| {
+        options.console.type_on(&mut d.host.system.chipset.com1);
         d.host.system.chipset.reset_pending()
     })?;
     if let Some(path) = &options.bmc.save {

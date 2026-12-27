@@ -210,11 +210,8 @@ where
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |machine| {
-        if let Some(uart) = &serial
-            && uart.borrow().rx_empty()
-            && let Some(byte) = options.console.next_input()
-        {
-            uart.borrow_mut().receive(&[byte]);
+        if let Some(uart) = &serial {
+            options.console.type_on(&mut uart.borrow_mut());
         }
         while next_key < keys.len() && machine.system.instructions >= keys[next_key].0 {
             let scancode = keys[next_key].1;
