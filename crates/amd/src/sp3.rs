@@ -1036,7 +1036,13 @@ impl Sp3 {
             }
             let smn = Rc::new(RefCell::new(smn_inner));
             let df = data_fabric(config.generation, sockets, &bridges, own, boot.dram);
-            let node_idx = fabric.add_node(s, 0, usize::from(s) * cores, Rc::clone(&smn), df);
+            let node_idx = fabric.add_node(
+                s,
+                0,
+                usize::from(s) * cores,
+                Rc::clone(&smn),
+                Rc::new(RefCell::new(df)),
+            );
             for bridge in own {
                 let bus = *bridge.buses.start();
                 // NBIO/IOHC SMN bank ordinal is `ioms - 0x18` (IOMS 0x1B -> bank 3, 0x18 -> 0, ...).

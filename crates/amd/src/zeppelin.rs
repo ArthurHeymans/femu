@@ -1320,7 +1320,7 @@ impl Zeppelin {
                     d,
                     usize::from(die_global) * cores,
                     Rc::clone(&peer_smn),
-                    peer_df,
+                    Rc::new(RefCell::new(peer_df)),
                 );
                 peer_fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),

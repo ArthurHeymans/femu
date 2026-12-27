@@ -1964,7 +1964,13 @@ impl Phoenix {
                 boot.dram,
             );
             s1_smn.borrow_mut().df = Some(Rc::clone(&s1_df.funcs));
-            let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
+            let node_idx = peer_fabric.add_node(
+                1,
+                0,
+                cores,
+                Rc::clone(&s1_smn),
+                Rc::new(RefCell::new(s1_df)),
+            );
             match config.soc {
                 AmdSoc::Genoa => {
                     const GENOA_IOS_ORDER: [u8; 4] = [0x22, 0x20, 0x21, 0x23];

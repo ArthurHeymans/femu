@@ -852,7 +852,8 @@ impl Venice {
                 let smn = Rc::new(RefCell::new(smn_val));
                 let df = DataFabricIod::new(s, d, sockets, dies_per_socket, boot.dram);
                 let base_cpu = usize::from(s) * cores_per_socket;
-                let node_idx = fabric.add_node(s, d, base_cpu, Rc::clone(&smn), df);
+                let node_idx =
+                    fabric.add_node(s, d, base_cpu, Rc::clone(&smn), Rc::new(RefCell::new(df)));
                 let die_base_bus = d.wrapping_mul(0x80);
                 for rb in 0..3u8 {
                     let bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));

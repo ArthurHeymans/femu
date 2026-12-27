@@ -719,11 +719,10 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         die: u8,
         base_cpu: usize,
         smn: Rc<RefCell<S>>,
-        df: D,
+        df: Rc<RefCell<D>>,
     ) -> usize {
         let index = self.nodes.len();
         let psp_mmio = PspBarMmio::new(Rc::clone(&smn));
-        let df = Rc::new(RefCell::new(df));
         let df_funcs = DfFunc::all(&df);
         self.nodes.push(FabricNode {
             socket,
