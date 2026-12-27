@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use femu_bus::{Device, DmaBus, Ram, Width};
+use femu_bus::{Device, DmaBus, DmaPort, Width};
 
 use crate::regs::{
     RXD_ERR_RXE, RXD_STAT_DD, RXD_STAT_EOP, RxWriteback, TXD_CMD_EOP, TXD_CMD_IFCS, TXD_STAT_DD,
@@ -245,7 +245,7 @@ impl TxAssembler {
         ring: &mut Ring,
         pad_short: bool,
         dma: &mut DmaBus,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         violations: &mut Vec<NetViolation>,
     ) -> TxPassResult {
         let mut res = TxPassResult::default();
@@ -265,7 +265,7 @@ impl TxAssembler {
             budget -= 1;
             let desc_addr = base + u64::from(ring.dh) * 16;
             let mut raw = [0u8; 16];
-            if !dma.read_bytes(ram, "tx-desc", desc_addr, 16, &mut raw) {
+            if !dma.read_bytes(port, "tx-desc", desc_addr, 16, &mut raw) {
                 break;
             }
 
@@ -274,7 +274,7 @@ impl TxAssembler {
 
             match desc {
                 TxDesc::Legacy { addr, len, cmd } => {
-                    self.append_segment(addr, len, dma, ram, violations);
+                    self.append_segment(addr, len, dma, port, violations);
                     if cmd & TXD_CMD_EOP != 0
                         && let Some(frame) = self.finish_frame(pad_short, cmd & TXD_CMD_IFCS != 0)
                     {
@@ -294,7 +294,7 @@ impl TxAssembler {
                         });
                         self.aborted = true;
                     } else {
-                        self.append_segment(addr, len, dma, ram, violations);
+                        self.append_segment(addr, len, dma, port, violations);
                     }
                     if dcmd & TXD_CMD_EOP != 0
                         && let Some(frame) = self.finish_frame(pad_short, dcmd & TXD_CMD_IFCS != 0)
@@ -320,7 +320,7 @@ impl TxAssembler {
 
             if writeback_dd && desc.wants_rs() {
                 raw[12] |= TXD_STAT_DD;
-                if dma.write_bytes(ram, "tx-desc-wb", desc_addr, 16, &raw) {
+                if dma.write_bytes(port, "tx-desc-wb", desc_addr, 16, &raw) {
                     res.txdw = true;
                 }
             }
@@ -339,7 +339,7 @@ impl TxAssembler {
         addr: u64,
         len: usize,
         dma: &mut DmaBus,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         violations: &mut Vec<NetViolation>,
     ) {
         if self.aborted || len == 0 {
@@ -354,7 +354,7 @@ impl TxAssembler {
         }
         let start = self.buf.len();
         self.buf.resize(start + len, 0);
-        if !dma.read_bytes(ram, "tx-buf", addr, 1, &mut self.buf[start..start + len]) {
+        if !dma.read_bytes(port, "tx-buf", addr, 1, &mut self.buf[start..start + len]) {
             violations.push(NetViolation::MalformedTxFrame {
                 reason: "TX buffer DMA read failed",
             });
@@ -409,7 +409,7 @@ impl RxEngine {
         buf_size: usize,
         extended_rx: bool,
         dma: &mut DmaBus,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         violations: &mut Vec<NetViolation>,
     ) -> RxPassResult {
         let mut res = RxPassResult::default();
@@ -451,14 +451,14 @@ impl RxEngine {
                 }
                 let desc_addr = base + u64::from(ring.dh) * 16;
                 let mut raw = [0u8; 16];
-                if !dma.read_bytes(ram, "rx-desc", desc_addr, 16, &mut raw) {
+                if !dma.read_bytes(port, "rx-desc", desc_addr, 16, &mut raw) {
                     truncated = true;
                     break;
                 }
                 let buf_addr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
                 let chunk_len = (frame.len() - offset).min(buf_size);
                 if !dma.write_bytes(
-                    ram,
+                    port,
                     "rx-buf",
                     buf_addr,
                     1,
@@ -496,7 +496,7 @@ impl RxEngine {
                     }
                 };
                 let encoded = wb.encode(raw);
-                if !dma.write_bytes(ram, "rx-desc-wb", desc_addr, 16, &encoded) {
+                if !dma.write_bytes(port, "rx-desc-wb", desc_addr, 16, &encoded) {
                     truncated = true;
                     break;
                 }

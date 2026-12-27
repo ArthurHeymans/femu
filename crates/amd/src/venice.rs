@@ -24,8 +24,8 @@ use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
 use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{
-    Bdf, CMD_BUS_MASTER, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity,
-    PciEndpoint, PcieFunction,
+    Bdf, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PciEndpoint,
+    PcieFunction,
 };
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
@@ -44,7 +44,7 @@ use crate::fch::{
     FlashMmapView, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
-use crate::iommu::{AmdIommu, IommuTranslator};
+use crate::iommu::{AmdIommu, Route, forwarding_bus};
 use crate::phoenix::CXL_CHBCR_BASE;
 use crate::psp_boot::PspBootImage;
 use crate::venice_smn::{C2P_STATUS_INVALID_PARAM, MailboxLogEntry, VeniceSmn};
@@ -540,10 +540,6 @@ impl GppBridge {
 
     fn forwards_mem_addr(&self, addr: u64) -> bool {
         bridge_forwards_mmio(&self.header, addr)
-    }
-
-    fn forwards_dma(&self) -> bool {
-        (self.header.command.get() & CMD_BUS_MASTER) != 0
     }
 }
 
@@ -1541,37 +1537,21 @@ impl Chipset for Venice {
         self.handle_pending_mpio_get_ask();
         self.handle_pending_psp_armor();
         // Process IOMMU command buffers across all root bridges.
-        for slot in self.fabric.rbs.values_mut() {
-            if let Some(iommu) = slot.iommu.as_mut() {
-                iommu.iommu.process_commands(&mut self.ram);
-            }
-        }
+        self.fabric.tick_iommus(&mut self.ram);
         // Tick NVMe DMA (gated by root port Command.BME, translated through IOD0 RB0 IOMMU).
-        let nvme_bus = self.gpp_nvme.secondary_bus();
-        if nvme_bus != 0
-            && self.gpp_nvme.forwards_dma()
-            && let Some(nvme) = &mut self.nvme
-            && nvme.has_pending()
-            && let Some(slot) = self
-                .fabric
-                .rbs
-                .get(&PciSegBus::new(0, 0))
-                .and_then(|rb| rb.iommu.as_ref())
-        {
-            let xlat = IommuTranslator {
-                iommu: &slot.iommu,
-                dev_id: u16::from(nvme_bus) << 8,
-            };
-            nvme.process_dma(&mut self.ram, &xlat);
+        let below = |port: &GppBridge, function| Route {
+            iommu: self.fabric.iommu(PciSegBus::new(0, 0)),
+            bus: forwarding_bus(&port.header),
+            function,
+        };
+        if let Some(nvme) = &mut self.nvme {
+            below(&self.gpp_nvme, 0).tick(nvme, &mut self.ram);
         }
         // Tick internal FCH xHCI0 DMA (gated by Bus Master Enable, independent of MSE)
         // and mirror PCI Status.IS / INTx.
         let xhci_cmd = self.xhci.pci.header.command.get();
         if self.xhci_bar0().is_some() {
-            self.xhci.set_dma_bme_enabled(
-                self.gpp_bus_a.forwards_dma() && (xhci_cmd & CMD_BUS_MASTER != 0),
-            );
-            self.xhci.process(&mut self.ram);
+            below(&self.gpp_bus_a, 3).tick(&mut self.xhci, &mut self.ram);
         }
         let xhci_int_pending = self.xhci.interrupt_pending();
         let xhci_sts = self.xhci.pci.header.status.get();
@@ -1595,11 +1575,14 @@ impl Chipset for Venice {
                 &self.isa_irqs,
             );
         }
-        // Tick Intel 82574L NIC DMA + wire RX/TX (gated by root port Command.BME)
-        if self.gpp_nic.forwards_dma()
-            && let Some(ref mut nic) = self.nic
-        {
-            nic.process(&mut self.ram);
+        // Tick Intel 82574L NIC DMA + wire RX/TX (gated by Command.BME of the NIC and its root port)
+        if let Some(nic) = &mut self.nic {
+            let route = Route {
+                iommu: self.fabric.iommu(PciSegBus::new(0, 0)),
+                bus: forwarding_bus(&self.gpp_nic.header),
+                function: 0,
+            };
+            route.tick(nic, &mut self.ram);
         }
         self.fch_ioapic.set_level(11, self.nic_irq.level());
         if let Some(tpm) = &mut self.tpm {

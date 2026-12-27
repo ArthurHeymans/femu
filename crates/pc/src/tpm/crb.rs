@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use femu_bus::block::Write as BlockWrite;
-use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Ram, Width};
+use femu_bus::{Clock, Device, DeviceViolation, DmaBus, DmaPort, MmioPeripheral, Ram, Width};
 
 use super::engine::{TPM_RC_CANCELED, Tpm2Engine, command_len};
 use super::tis::TpmViolation;
@@ -136,6 +136,7 @@ pub struct Tpm2Crb {
     rsp_size: u32,
     max_rsp_size: u32,
     internal_buf: Vec<u8>,
+    dma: DmaBus,
     pub violations: Vec<TpmViolation>,
     pub cancel_count: u32,
 }
@@ -185,6 +186,7 @@ impl Tpm2Crb {
             rsp_size,
             max_rsp_size: buf_size,
             internal_buf,
+            dma: DmaBus::default(),
             violations: Vec::new(),
             cancel_count: 0,
         }
@@ -251,28 +253,28 @@ impl Tpm2Crb {
     }
 
     /// Complete pending CRB command execution (reading/writing DRAM buffers if configured).
-    pub fn tick(&mut self, ram: &mut Ram) {
+    pub fn tick(&mut self, dma: &mut DmaPort<'_>) {
         self.advance_timers();
         let now = self.clock.now();
         match self.state {
             CrbState::Cancelling => {
-                self.finish_execution(ram, true);
+                self.finish_execution(dma, true);
             }
             CrbState::Executing {
                 done_at_ns,
                 hung: false,
             } if now >= done_at_ns => {
-                self.finish_execution(ram, false);
+                self.finish_execution(dma, false);
             }
             _ => {}
         }
     }
 
-    fn finish_execution(&mut self, ram: &mut Ram, cancelled: bool) {
+    fn finish_execution(&mut self, dma: &mut DmaPort<'_>, cancelled: bool) {
         let resp = if cancelled {
             Tpm2Engine::error_response(TPM_RC_CANCELED)
         } else {
-            let cmd = self.read_command_buffer(ram);
+            let cmd = self.read_command_buffer(dma);
             match cmd {
                 Some(bytes) => self.engine.borrow_mut().execute(&bytes),
                 None => {
@@ -285,9 +287,9 @@ impl Tpm2Crb {
         let max_rsp = self.max_rsp_size as usize;
         let write_len = resp.len().min(max_rsp);
         if let Some(dram_rsp) = self.config.dram_rsp_addr {
-            for (i, &b) in resp[..write_len].iter().enumerate() {
-                ram.write(dram_rsp + i as u64, Width::B1, u64::from(b));
-            }
+            self.dma
+                .write_bytes(dma, "tpm response", dram_rsp, 1, &resp[..write_len]);
+            self.note_dma();
         } else {
             let cap = write_len.min(self.internal_buf.len());
             self.internal_buf[..cap].copy_from_slice(&resp[..cap]);
@@ -301,12 +303,22 @@ impl Tpm2Crb {
         self.state = CrbState::Ready;
     }
 
-    fn read_command_buffer(&mut self, ram: &mut Ram) -> Option<Vec<u8>> {
+    fn load(&mut self, dma: &mut DmaPort<'_>, addr: u64, buf: &mut [u8]) -> Option<()> {
+        let read = self.dma.read_bytes(dma, "tpm command", addr, 1, buf);
+        self.note_dma();
+        read.then_some(())
+    }
+
+    fn note_dma(&mut self) {
+        let violations = self.dma.take_violations();
+        self.violations
+            .extend(violations.into_iter().map(TpmViolation::Dma));
+    }
+
+    fn read_command_buffer(&mut self, dma: &mut DmaPort<'_>) -> Option<Vec<u8>> {
         let mut hdr = [0u8; 6];
         if let Some(dram_cmd) = self.config.dram_cmd_addr {
-            for (i, b) in hdr.iter_mut().enumerate() {
-                *b = ram.read(dram_cmd + i as u64, Width::B1) as u8;
-            }
+            self.load(dma, dram_cmd, &mut hdr)?;
         } else {
             hdr.copy_from_slice(&self.internal_buf[..6]);
         }
@@ -321,9 +333,7 @@ impl Tpm2Crb {
         }
         let mut cmd = vec![0u8; size];
         if let Some(dram_cmd) = self.config.dram_cmd_addr {
-            for (i, b) in cmd.iter_mut().enumerate() {
-                *b = ram.read(dram_cmd + i as u64, Width::B1) as u8;
-            }
+            self.load(dma, dram_cmd, &mut cmd)?;
         } else {
             cmd.copy_from_slice(&self.internal_buf[..size]);
         }
@@ -601,8 +611,8 @@ impl MmioPeripheral for Tpm2Crb {
         "tpm2_crb"
     }
 
-    fn tick(&mut self, dma: &mut DmaContext<'_>) {
-        Tpm2Crb::tick(self, dma.ram_mut());
+    fn tick(&mut self, dma: &mut DmaPort<'_>) {
+        Tpm2Crb::tick(self, dma);
     }
 
     fn next_event_ns(&self) -> Option<u64> {

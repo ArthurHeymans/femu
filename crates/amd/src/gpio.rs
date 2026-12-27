@@ -11,7 +11,7 @@
 use std::any::Any;
 use std::fmt;
 
-use femu_bus::{Device, DeviceViolation, DmaContext, Line, MmioPeripheral, Width};
+use femu_bus::{Device, DeviceViolation, DmaPort, Line, MmioPeripheral, Width};
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 
 register_bitfields![u32, Pad [
@@ -347,7 +347,7 @@ impl MmioPeripheral for AmdGpio {
         "amd_gpio"
     }
 
-    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+    fn tick(&mut self, _dma: &mut DmaPort<'_>) {
         self.sync_lines();
     }
 

@@ -8,7 +8,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use femu_aspeed::host::AstVga;
-use femu_bus::{AddressMap, Clock, Device, DmaBus, DmaContext, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
 use femu_net::IntelGbE;
 use femu_nvme::Nvme;
 use femu_pc::cmos::Cmos;
@@ -35,7 +35,7 @@ use crate::fch::{
     AbPort, AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
-use crate::iommu::AmdIommu;
+use crate::iommu::{AmdIommu, Route, forwarding_bus};
 use crate::phoenix::DEFAULT_MMCONF_BASE;
 use crate::psp_boot::{PspBootImage, Sp3Gen};
 
@@ -916,7 +916,6 @@ impl Sp3Config {
 pub struct Sp3 {
     pub generation: Sp3Gen,
     pub ram: Ram,
-    dma_bus: DmaBus,
     pub spi: AmdSpi100Controller,
     flash_win: FlashWindow,
     pub boot: PspBootImage,
@@ -1160,7 +1159,6 @@ impl Sp3 {
         Self {
             generation: config.generation,
             ram,
-            dma_bus: DmaBus::default(),
             spi,
             flash_win,
             boot,
@@ -1652,13 +1650,20 @@ impl Chipset for Sp3 {
         }
 
         // Tick NVMe and NIC with DMA access to RAM.
-        if let Some(nvme) = self.nvme.as_mut() {
-            let mut ctx = DmaContext::new(&mut self.ram, &mut self.dma_bus, true);
-            PciEndpoint::tick(nvme, &mut ctx);
-        }
-        if let Some(nic) = self.nic.as_mut() {
-            let mut ctx = DmaContext::new(&mut self.ram, &mut self.dma_bus, true);
-            PciEndpoint::tick(nic, &mut ctx);
+        let nvme = self.nvme.as_mut().map(|nvme| nvme as &mut dyn PciEndpoint);
+        let nic = self.nic.as_mut().map(|nic| nic as &mut dyn PciEndpoint);
+        for (endpoint, port) in [(nvme, self.nvme_bridge), (nic, self.nic_bridge)] {
+            if let Some(endpoint) = endpoint {
+                let route = Route {
+                    iommu: self.fabric.iommu(PciSegBus::new(0, port.bus)),
+                    bus: self
+                        .pci_functions
+                        .get(&port)
+                        .and_then(|port| forwarding_bus(&port.header)),
+                    function: 0,
+                };
+                route.tick(endpoint, &mut self.ram);
+            }
         }
 
         self.pci_intr

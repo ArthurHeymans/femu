@@ -51,8 +51,7 @@ impl PciEndpoint for XhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.set_dma_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
         self.update_irq();
     }
 
@@ -114,8 +113,7 @@ impl PciEndpoint for EhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.set_dma_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
         self.update_irq();
     }
 
@@ -151,8 +149,7 @@ impl MmioPeripheral for EhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.set_dma_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -210,8 +207,7 @@ impl PciEndpoint for OhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.set_dma_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -272,8 +268,7 @@ impl PciEndpoint for UhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.set_dma_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
         self.update_irq();
     }
 
@@ -307,6 +302,5 @@ impl PciEndpoint for UhciController {
 #[cfg(test)]
 pub(crate) fn tick(endpoint: &mut dyn PciEndpoint) {
     let mut ram = femu_bus::Ram::new(0x1000);
-    let mut bus = femu_bus::DmaBus::default();
-    endpoint.tick(&mut PciDma::new(&mut ram, &mut bus, true));
+    endpoint.tick(&mut PciDma::new(&mut ram, true));
 }

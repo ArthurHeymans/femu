@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DeviceViolation, DmaContext, MmioPeripheral, Width};
+use femu_bus::{Clock, Device, DeviceViolation, DmaPort, MmioPeripheral, Width};
 
 use super::engine::{TPM_RC_CANCELED, Tpm2Engine, command_len};
 
@@ -37,6 +37,8 @@ const STS_CANCEL: u32 = 1 << 24;
 /// Protocol violation recorded by a strict TPM 2.0 transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpmViolation {
+    /// A command or response buffer in memory.
+    Dma(femu_bus::DmaViolation),
     AccessWithoutLocality {
         transport: &'static str,
         reg: u64,
@@ -78,6 +80,13 @@ pub enum TpmViolation {
 impl DeviceViolation for TpmViolation {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn dma(&self) -> Option<&femu_bus::DmaViolation> {
+        match self {
+            Self::Dma(violation) => Some(violation),
+            _ => None,
+        }
     }
 }
 
@@ -575,7 +584,7 @@ impl MmioPeripheral for Tpm2Tis {
         "tpm2_tis"
     }
 
-    fn tick(&mut self, _dma: &mut DmaContext<'_>) {
+    fn tick(&mut self, _dma: &mut DmaPort<'_>) {
         Tpm2Tis::tick(self);
     }
 

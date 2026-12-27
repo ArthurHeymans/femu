@@ -1,6 +1,6 @@
 //! Paged HMC translation and the PF's single LAN queue pair.
 use crate::{Fault, I40e, Result, admin::HANDLE};
-use femu_bus::{DmaBus, Ram};
+use femu_bus::{DmaBus, DmaPort};
 
 #[derive(Default)]
 pub(crate) struct Hmc {
@@ -54,7 +54,7 @@ fn bits(data: &[u8], start: usize, width: usize) -> u64 {
 }
 
 impl Hmc {
-    fn load(&self, dma: &mut DmaBus, ram: &mut Ram, tx: bool) -> Result<Ring> {
+    fn load(&self, dma: &mut DmaBus, port: &mut DmaPort<'_>, tx: bool) -> Result<Ring> {
         let (base, count, size) = if tx {
             (self.tx_base, self.tx_count, 128)
         } else {
@@ -70,14 +70,14 @@ impl Hmc {
         }
         let table = self.segment & !4095;
         let pde = dma
-            .read_u64(ram, "HMC PD", table + page * 8, 8)
+            .read_u64(port, "HMC PD", table + page * 8, 8)
             .ok_or("HMC page lookup failed")?;
         if pde & 1 == 0 {
             return Err("absent HMC backing page");
         }
         let mut context = [0; 128];
         if !dma.read_bytes(
-            ram,
+            port,
             "HMC LAN context",
             (pde & !4095) + (offset % 4096),
             512,
@@ -119,7 +119,7 @@ impl Hmc {
 }
 
 impl I40e {
-    pub(crate) fn queue_tick(&mut self, ram: &mut Ram) -> Result<()> {
+    pub(crate) fn queue_tick(&mut self, port: &mut DmaPort<'_>) -> Result<()> {
         for tx in [true, false] {
             let q = if tx { &self.pf.tx } else { &self.pf.rx };
             if q.request == q.ring.is_some() {
@@ -137,40 +137,44 @@ impl I40e {
                 q.ring = None;
                 continue;
             }
-            if self.inject(if tx { Fault::TxEnable } else { Fault::RxEnable }) {
+            if !port.is_master() || self.inject(if tx { Fault::TxEnable } else { Fault::RxEnable })
+            {
                 continue;
             }
             if !self.pf.aq.mapped || (tx && (self.pf.tx_ctl & 0x3f != 2 || !self.pf.tx_allowed)) {
                 return Err("queue enabled without PF ownership or VSI mapping");
             }
-            let ring = self.pf.hmc.load(&mut self.dma, ram, tx)?;
+            let ring = self.pf.hmc.load(&mut self.dma, port, tx)?;
             let q = if tx { &mut self.pf.tx } else { &mut self.pf.rx };
             q.ring = Some(ring);
+        }
+        if !port.is_master() {
+            return Ok(());
         }
         if let Some(addr) = self.pf.tx.next()?
             && !self.inject(Fault::TxStall)
         {
             let buf = self
                 .dma
-                .read_u64(ram, "TX descriptor", addr, 16)
+                .read_u64(port, "TX descriptor", addr, 16)
                 .ok_or("TX descriptor DMA")?;
             let cmd = self
                 .dma
-                .read_u64(ram, "TX command", addr + 8, 8)
+                .read_u64(port, "TX command", addr + 8, 8)
                 .ok_or("TX command DMA")?;
             let len = ((cmd >> 34) & 0x3fff) as usize;
             if cmd & 0x1f != 0x10 || len < 14 {
                 return Err("unsupported TX type, segmentation or length");
             }
             let mut packet = vec![0; len];
-            if !self.dma.read_bytes(ram, "TX packet", buf, 1, &mut packet) {
+            if !self.dma.read_bytes(port, "TX packet", buf, 1, &mut packet) {
                 return Err("TX payload DMA");
             }
             if self.wire.link_up() && self.fault != Fault::NoLink {
                 self.wire.on_tx(&packet);
                 self.stats.tx += 1;
             }
-            if cmd & 0x20 != 0 && !self.dma.write_u64(ram, "TX DD", addr + 8, 8, cmd | 15) {
+            if cmd & 0x20 != 0 && !self.dma.write_u64(port, "TX DD", addr + 8, 8, cmd | 15) {
                 return Err("TX completion DMA");
             }
             self.pf.tx.advance();
@@ -198,14 +202,14 @@ impl I40e {
             }
             let buf = self
                 .dma
-                .read_u64(ram, "RX descriptor", addr, 16)
+                .read_u64(port, "RX descriptor", addr, 16)
                 .ok_or("RX descriptor DMA")?;
-            if !self.dma.write_bytes(ram, "RX packet", buf, 1, &packet) {
+            if !self.dma.write_bytes(port, "RX packet", buf, 1, &packet) {
                 return Err("RX payload DMA");
             }
             let rxe = u64::from(self.inject(Fault::RxError)) << 19;
             let status = 3 | rxe | ((packet.len() as u64) << 38);
-            if !self.dma.write_u64(ram, "RX DD", addr + 8, 8, status) {
+            if !self.dma.write_u64(port, "RX DD", addr + 8, 8, status) {
                 return Err("RX completion DMA");
             }
             self.stats.rx += 1;

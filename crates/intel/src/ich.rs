@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use femu_bus::{AddressMap, Clock, Device, DmaBus, Hit, Latch, Line, Ram, Reg, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
 use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
 use femu_pc::cmos::Cmos;
@@ -594,7 +594,6 @@ pub struct IchSouthbridge {
     pub pci_endpoints: BTreeMap<Bdf, Box<dyn PciEndpoint>>,
     /// Per-endpoint interrupt lines routed dynamically through RCBA `DxxIP`/`DxxIR`.
     endpoint_irqs: BTreeMap<Bdf, (Line, Option<usize>)>,
-    dma_bus: DmaBus,
     /// Devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`), keyed by `(dev, func)`.
     pci_bridge_children: BTreeMap<(u8, u8), Function>,
     /// Rich [`PciEndpoint`] devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`).
@@ -707,7 +706,6 @@ impl IchSouthbridge {
                 .collect(),
             pci_endpoints: BTreeMap::new(),
             endpoint_irqs: BTreeMap::new(),
-            dma_bus: DmaBus::default(),
             pci_bridge_children: BTreeMap::new(),
             pci_bridge_endpoints: BTreeMap::new(),
             absent: Absent,
@@ -1205,7 +1203,7 @@ impl IchSouthbridge {
             .chain(self.pci_bridge_endpoints.values_mut())
         {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
-            let mut dma = PciDma::new(&mut self.ram, &mut self.dma_bus, bme);
+            let mut dma = PciDma::new(&mut self.ram, bme);
             ep.tick(&mut dma);
         }
         self.poll_endpoint_irqs();
