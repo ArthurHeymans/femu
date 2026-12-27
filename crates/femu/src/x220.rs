@@ -3,21 +3,10 @@
 //!
 //! The PCI functions and their IDs are those of a running X220.
 
-use femu_ahci::AhciConfig;
-use femu_bus::Clock;
-use femu_intel::ich::SATA;
-use femu_intel::sandybridge::SandyBridge;
-use femu_intel::snb_dram::{Calibration, RankTiming};
-use femu_net::{
-    IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
-};
-use femu_pc::ec::AcpiEc;
-use femu_pc::tpm::TpmTis;
-use femu_pc::uart::Uart;
+use femu_intel::sandybridge::{Capabilities, PlatformIds};
 use femu_pci::{Bdf, Identity};
 
-use crate::pch;
-use crate::thinkpad::{self, Pmh7};
+use crate::thinkpad::SnbThinkPadSpec;
 
 /// PCH stepping B3 reports revision 05h; its PCIe root ports B5h.
 const PCH_REVISION: u8 = 0x05;
@@ -75,164 +64,26 @@ const FUNCTIONS: &[(Bdf, Identity)] = &[
     ), // Thermal
 ];
 
-/// EDID of the X220's 12.5" 1366x768 panel (Samsung LTN125AT01).
-pub(crate) const PANEL_EDID: [u8; 128] = [
-    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x4c, 0xa3, 0x47, 0x30, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x14, 0x01, 0x03, 0x80, 0x1c, 0x10, 0x78, 0xea, 0x1d, 0x85, 0x91, 0x56, 0x59, 0x8f, 0x26,
-    0x18, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x38, 0x1d, 0x56, 0xd4, 0x50, 0x00, 0x16, 0x30, 0x30, 0x20,
-    0x25, 0x00, 0x15, 0x9c, 0x10, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0xd9, 0x06, 0x6a, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x00, 0x53,
-    0x41, 0x4d, 0x53, 0x55, 0x4e, 0x47, 0x0a, 0x20, 0x4c, 0xa3, 0x41, 0x54, 0x00, 0x00, 0x00, 0xfe,
-    0x00, 0x4c, 0x54, 0x4e, 0x31, 0x32, 0x35, 0x41, 0x54, 0x30, 0x31, 0x34, 0x30, 0x31, 0x00, 0x5d,
-];
-
-pub struct X220Options {
-    pub disk: Option<Vec<u8>>,
-    pub pxe: Option<(String, Vec<u8>)>,
-    pub nic_link: LinkMode,
-}
-
-pub fn chipset(
-    flash: Vec<u8>,
-    clock: Clock,
-    console: Box<dyn std::io::Write>,
-    opts: X220Options,
-) -> SandyBridge {
-    let mut chipset = SandyBridge::new(
-        flash,
-        Identity::intel(0x0104, 0x09, 0x06_00_00, 0x00), // Sandy Bridge mobile host bridge
-        Identity::intel(0x1c4f, PCH_REVISION, 0x06_01_00, 0x80), // QM67 LPC
-        Identity::intel(0x1c3a, 0x04, 0x07_80_00, 0x80), // MEI #1
-        PANEL_EDID,
-        FUNCTIONS.iter().copied(),
-        clock.clone(),
-    );
-    chipset.mchbar.dram.calibration = calibration();
+pub const SPEC: SnbThinkPadSpec = SnbThinkPadSpec {
+    ids: PlatformIds {
+        host: Identity::intel(0x0104, 0x09, 0x06_00_00, 0x00),
+        capabilities: Capabilities::SANDY_BRIDGE,
+        lpc: Identity::intel(0x1c4f, PCH_REVISION, 0x06_01_00, 0x80),
+        mei: Identity::intel(0x1c3a, 0x04, 0x07_80_00, 0x80),
+    },
+    pch_revision: PCH_REVISION,
+    functions: FUNCTIONS,
     // GPIO22 is the active-low ThinkPad BIOS recovery / clear-NVRAM strap; pull high for normal boot.
-    chipset.set_gpio_lvl_strap(1 << 22);
-    attach_peripherals(&mut chipset, console);
-
-    // QM67 Cougar Point AHCI at 00:1f.2 (6 ports; --disk attaches to port 0).
-    let mut ahci = AhciConfig::intel_cougar_point(6);
-    ahci.pci_identity.revision = PCH_REVISION;
-    pch::attach_ahci(&mut chipset, SATA, ahci, Some(2), opts.disk, clock.clone());
-    let ehci = |device| Identity::intel(device, PCH_REVISION, 0x0c_03_20, 0x00);
-    pch::attach_ehci(&mut chipset, ehci(0x1c26), ehci(0x1c2d), &clock);
-
-    // QM67 PCH2 integrated 82579LM GbE at 00:19.0 (BARs left at 0 for firmware allocation).
-    let nic_bdf = Bdf::new(0, 0x19, 0);
-    let wire: Box<dyn WireBackend> = match opts.pxe {
-        Some((name, data)) => Box::new(PxeWire::new(PxeConfig::new(name, data))),
-        None => Box::new(LoopbackWire::new()),
-    };
-    let gbe = IntelGbE::new(
-        IntelGbEConfig::new(MacFamily::Pch2)
-            .with_mac([0x00, 0x16, 0x3E, 0x52, 0x54, 0x20])
-            .with_link(opts.nic_link)
-            .with_bar0_base(0)
-            .with_bar1_base(0),
-        wire,
-    )
-    .with_irq_line(chipset.endpoint_irq_line(nic_bdf));
-    chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
-    chipset
-}
-
-/// The DRAM signal timings of the X220 this machine was modelled on (two
-/// 4 GiB dual-rank DDR3-1333 SO-DIMMs), as its coreboot native raminit
-/// trained them. Per lane: receive enable, read DQS P/N, write DQS, write DQ.
-pub(crate) fn calibration() -> Calibration {
-    type Lane = (i32, i32, i32, i32, i32);
-    // No ECC: the ninth lane is never trained; repeat lane 0.
-    fn lanes(l: [Lane; 8]) -> [Lane; 9] {
-        [l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[0]]
-    }
-    let ch0_r0 = lanes([
-        (110, 31, 33, 195, 36),
-        (91, 29, 33, 193, 30),
-        (120, 29, 31, 221, 61),
-        (60, 28, 35, 171, 73),
-        (193, 28, 32, 301, 76),
-        (139, 28, 32, 248, 87),
-        (171, 29, 31, 278, 53),
-        (162, 30, 34, 253, 93),
-    ]);
-    let ch0_r1 = lanes([
-        (108, 30, 33, 196, 36),
-        (89, 29, 33, 192, 30),
-        (120, 27, 32, 221, 61),
-        (60, 30, 32, 170, 73),
-        (194, 29, 29, 301, 76),
-        (137, 30, 31, 246, 85),
-        (171, 29, 31, 280, 55),
-        (162, 31, 33, 251, 91),
-    ]);
-    let ch1_r0 = lanes([
-        (49, 31, 31, 196, 36),
-        (33, 32, 33, 188, 90),
-        (63, 31, 33, 217, 54),
-        (2, 31, 31, 172, 74),
-        (140, 31, 30, 299, 72),
-        (92, 30, 33, 239, 77),
-        (123, 34, 32, 269, 43),
-        (112, 31, 33, 250, 87),
-    ]);
-    let ch1_r1 = lanes([
-        (52, 30, 32, 198, 37),
-        (35, 33, 34, 189, 90),
-        (66, 33, 32, 219, 56),
-        (1, 30, 32, 172, 74),
-        (142, 30, 32, 299, 72),
-        (94, 31, 32, 239, 77),
-        (125, 34, 34, 271, 45),
-        (113, 32, 33, 251, 90),
-    ]);
-    // Roundtrip and I/O latency per channel; clock PI per rank; command PI 0.
-    let ch0 = |clock, lanes| RankTiming::from_trained(35, 3, clock, 0, lanes);
-    let ch1 = |clock, lanes| RankTiming::from_trained(35, 2, clock, 0, lanes);
-    let mut calibration = Calibration::default();
-    calibration.channels[0][0] = ch0(10, ch0_r0);
-    calibration.channels[0][1] = ch0(10, ch0_r1);
-    calibration.channels[1][0] = ch1(12, ch1_r0);
-    calibration.channels[1][1] = ch1(10, ch1_r1);
-    calibration
-}
-
-/// The LPC devices of the X220: H8 embedded controller, PMH7, TPM, and a
-/// 16550 at 3F8h standing in for the dock's serial port (the console).
-fn attach_peripherals(chipset: &mut SandyBridge, console: Box<dyn std::io::Write>) {
-    let uart_irq = chipset.irq_line(4);
-    chipset
-        .ports
-        .map(
-            0x3f8,
-            Uart::LEN,
-            "uart",
-            Uart::new(console).with_interrupt(uart_irq),
-        )
-        .expect("uart 3f8");
-    chipset
-        .ports
-        .map(0x15e0, 0x10, "pmh7", Pmh7::default())
-        .expect("pmh7");
-
-    // H8 EC: the ACPI interface at 62h/66h and the second one at 1600h.
-    let mut h8_ec2 = AcpiEc::default();
-    thinkpad::init_h8(&mut h8_ec2, b"8DHT34WW");
-    chipset
-        .ports
-        .map(0x1600, 5, "h8_ec2", h8_ec2)
-        .expect("h8_ec2");
-    chipset.ec.set_output(0x55);
-    thinkpad::init_h8(&mut chipset.ec, b"8DHT34WW");
-
-    // STMicro ST33 TPM 1.2 (vendor 104Ah, device 0) at 0xFED4_0000.
-    chipset
-        .mmio
-        .map(TpmTis::BASE, TpmTis::LEN, "tpm", TpmTis::new(0x0000_104a))
-        .expect("tpm");
-
-    // ThinkPad AT24RF08C security + DMI EEPROM on SMBus 0x54..0x57, 0x5c..0x5f.
-    thinkpad::attach_security_eeprom(&mut chipset.smbus, b"42912WU", b"R9A1234", b"ThinkPad X220");
-}
+    gpio_lvl_strap: 1 << 22,
+    sata_device: 0x1c03,
+    sata_ports_implemented: 0x3f,
+    xhci: None,
+    ehci_devices: [0x1c26, 0x1c2d],
+    mac: [0x00, 0x16, 0x3E, 0x52, 0x54, 0x20],
+    ec_build_id: b"8DHT34WW",
+    // STMicro ST33 TPM 1.2 (vendor 104Ah, device 0).
+    tpm_did_vid: 0x0000_104a,
+    part_number: b"42912WU",
+    serial_number: b"R9A1234",
+    version: b"ThinkPad X220",
+};

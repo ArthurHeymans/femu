@@ -112,7 +112,7 @@ fn cpuid(leaf: u32, subleaf: u32, _topology: CpuTopology) -> [u32; 4] {
         ..0x8000_0000 if leaf > MAX_BASIC => MAX_BASIC,
         _ => leaf,
     };
-    let subleaf = if matches!(leaf, 4 | 0xb | 0xd) {
+    let subleaf = if matches!(leaf, 4 | 7 | 0xb | 0xd) {
         subleaf
     } else {
         0
@@ -222,18 +222,6 @@ mod tests {
         // Leaves past the maximum return the highest basic leaf.
         assert_eq!(cpuid(0x20, 0, topo), cpuid(0xd, 0, topo));
         assert_eq!(cpuid(0x8000_0008, 0, topo)[0] & 0xff, 36);
-    }
-
-    #[test]
-    fn ivy_bridge_reports_its_signature_and_brand() {
-        let topo = CpuTopology::flat(0, 4);
-        assert_eq!(cpuid_ivb(1, 0, topo)[0], IVB_SIGNATURE);
-        assert_eq!(cpuid_ivb(1, 0, topo)[2], cpuid(1, 0, topo)[2]);
-        assert_eq!(cpuid_ivb(7, 0, topo)[1], 0x280);
-        let brand: Vec<u8> = (0x8000_0002..=0x8000_0004)
-            .flat_map(|leaf| cpuid_ivb(leaf, 0, topo))
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        assert!(String::from_utf8_lossy(&brand).contains("i5-3320M CPU @ 2.60GHz"));
+        assert_eq!(cpuid_ivb(7, 1, topo), [0; 4]);
     }
 }

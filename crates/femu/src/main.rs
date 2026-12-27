@@ -377,16 +377,22 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             let spds = Vec::new();
             run_machine(chipset, spds, cpu, clock, trace, options, Some(com1))
         }
-        Board::X220 => {
+        Board::X220 | Board::T430 => {
+            let (spec, cpu) = if options.board == Board::X220 {
+                (&x220::SPEC, model_206ax::i5_2540m())
+            } else {
+                (&t430::SPEC, model_206ax::i5_3320m())
+            };
             let disk = match &options.disk {
                 Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
                 None => None,
             };
-            let mut chipset = x220::chipset(
+            let mut chipset = thinkpad::build_snb_thinkpad(
+                spec,
                 flash,
                 clock.clone(),
                 options.console.writer(),
-                x220::X220Options {
+                thinkpad::SnbThinkPadOptions {
                     disk,
                     pxe: setup::read_pxe(options, "boot.efi")?,
                     nic_link: options.nic_link,
@@ -395,43 +401,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             if options.kernel.is_some() {
                 chipset.enable_direct_ram(256);
             }
-            run_machine(
-                chipset,
-                spds,
-                model_206ax::i5_2540m(),
-                clock,
-                trace,
-                options,
-                None,
-            )
-        }
-        Board::T430 => {
-            let disk = match &options.disk {
-                Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
-                None => None,
-            };
-            let mut chipset = t430::chipset(
-                flash,
-                clock.clone(),
-                options.console.writer(),
-                t430::T430Options {
-                    disk,
-                    pxe: setup::read_pxe(options, "boot.efi")?,
-                    nic_link: options.nic_link,
-                },
-            );
-            if options.kernel.is_some() {
-                chipset.enable_direct_ram(256);
-            }
-            run_machine(
-                chipset,
-                spds,
-                model_206ax::i5_3320m(),
-                clock,
-                trace,
-                options,
-                None,
-            )
+            run_machine(chipset, spds, cpu, clock, trace, options, None)
         }
         Board::K11 => k11::run(options, flash, trace, &spds),
         Board::Fw16 => fw16::run(options, flash, trace, &spds),
