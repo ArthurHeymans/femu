@@ -3,6 +3,23 @@
 Run these commands from the repository root. For a first run without local
 images, follow the [reset ROM example](../README.md#try-it-without-a-firmware-image).
 
+## Boot published firmware
+
+```sh
+cargo build --release -p femu
+bash tests/firmware.sh
+```
+
+This downloads about 700 MB: Libreboot for the ThinkPad X60 and X220, and ASPEED's
+OpenBMC for the AST2500, AST2600 and AST2700. The X60 boots until SeaBIOS probes
+the disks, the X220 until coreboot starts its payload, and the BMCs until Linux
+finds its flash or, on the AST2700, all of its processors. CI runs it too.
+
+A boot also fails if its model gaps are not those in `tests/firmware/*.gaps`, or
+if devices report other violations than those in `*.violations`.
+After a deliberate change to them, run it with `GAPS=save` and review the
+difference: a register that is missing there may now go to the wrong device.
+
 ## Trace a ThinkPad X60 boot
 
 Use an X60 fstart flash image and a dump of the DIMM's serial presence
@@ -63,8 +80,10 @@ Snapshots include partial runs, so check the exit code before comparing them.
 `--coverage` counts uncompressed accesses including unmapped probes, passive
 latches, unmodelled MSRs, ignored MSR writes and selected assumed mailbox
 replies. `--strict` rejects any reported gap. `--allow-gaps path` implies
-strict mode and accepts exact keys, one per line without the count, for example
-`Unmapped write IO+00000080/1`. It does not check every device's internal
+strict mode and takes the gaps to expect, one per line without the count, for
+example `Unmapped write IO+00000080/1`, or for evenly spaced accesses
+`Unmapped read BUS+00400000-0041ffff/1`. A listed gap that does not occur also
+fails the run. `--save-gaps path` writes such a list if the run passes. It does not check every device's internal
 violations. A decoded access alone does not establish hardware fidelity.
 On AMD, an unanswered 16- or 32-bit read of the vendor ID in an enabled
 ECAM window is a PCI enumeration probe. It still returns all ones. The

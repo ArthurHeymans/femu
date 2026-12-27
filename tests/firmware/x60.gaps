@@ -1,0 +1,361 @@
+AssumedSuccess write cpu0.msr+00000079/8
+AssumedSuccess write cpu1.msr+00000079/8
+StorageOnly read dmibar+00000032/1
+StorageOnly read dmibar+00000026/2
+StorageOnly read dmibar+00000004/4
+StorageOnly read dmibar+00000014/4
+StorageOnly read dmibar+00000020/4
+StorageOnly read dmibar+00000050/4
+StorageOnly read dmibar+00000060/4
+StorageOnly read dmibar+00000084-00000088/4
+StorageOnly read dmibar+000000f0/4
+StorageOnly read dmibar+000000fc/4
+StorageOnly read dmibar+00000200-00000208/4
+StorageOnly read dmibar+00000308/4
+StorageOnly read dmibar+00000314/4
+StorageOnly read dmibar+00000324-00000328/4
+StorageOnly read dmibar+00000334-00000338/4
+StorageOnly read dmibar+00000eb4/4
+StorageOnly read dmibar+00000ec0-00000efc:14/4
+StorageOnly read epbar+00000026/2
+StorageOnly read epbar+00000004/4
+StorageOnly read epbar+00000014/4
+StorageOnly read epbar+0000001c-00000020/4
+StorageOnly read epbar+0000002c/4
+StorageOnly read epbar+00000044/4
+StorageOnly read epbar+00000050/4
+StorageOnly read epbar+00000060/4
+StorageOnly read hda+0000000e/4
+StorageOnly read mchbar+00000340/1
+StorageOnly read mchbar+0000037c/1
+StorageOnly read mchbar+000003c0/1
+StorageOnly read mchbar+000003fc/1
+StorageOnly read mchbar+00000b00/1
+StorageOnly read mchbar+00000f14/1
+StorageOnly read mchbar+0000010e/2
+StorageOnly read mchbar+0000018e/2
+StorageOnly read mchbar+000002f4/2
+StorageOnly read mchbar+00000360/2
+StorageOnly read mchbar+00000c14-00000c16/2
+StorageOnly read mchbar+00000c20/2
+StorageOnly read mchbar+00000040-00000048/4
+StorageOnly read mchbar+00000114-00000128/4
+StorageOnly read mchbar+00000164-0000016c/4
+StorageOnly read mchbar+00000194-00000198/4
+StorageOnly read mchbar+000001a0-000001a8/4
+StorageOnly read mchbar+000001e4-000001ec/4
+StorageOnly read mchbar+00000218/4
+StorageOnly read mchbar+00000220-00000224/4
+StorageOnly read mchbar+00000230/4
+StorageOnly read mchbar+00000238/4
+StorageOnly read mchbar+00000284/4
+StorageOnly read mchbar+000002a0/4
+StorageOnly read mchbar+000002a8/4
+StorageOnly read mchbar+000002e0/4
+StorageOnly read mchbar+00000400/4
+StorageOnly read mchbar+00000408/4
+StorageOnly read mchbar+00000b18/4
+StorageOnly read mchbar+00000bd8/4
+StorageOnly read mchbar+00000c30/4
+StorageOnly read mchbar+00000e08/4
+StorageOnly read mchbar+00000f00-00000f04/4
+StorageOnly read mchbar+00000f10/4
+StorageOnly read mchbar+00000fc0/4
+StorageOnly read mchbar+00000ffc/4
+StorageOnly read pci 00:00.0+00000054/1
+StorageOnly read pci 00:00.0+000000e3-000000e5/1
+StorageOnly read pci 00:00.0+000000e7/1
+StorageOnly read pci 00:00.0+000000fc/1
+StorageOnly read pci 00:00.0+00000054/2
+StorageOnly read pci 00:00.0+000000e4/4
+StorageOnly read pci 00:01.0+0000003e/2
+StorageOnly read pci 00:01.0+000000ba/2
+StorageOnly read pci 00:01.0+00000208/4
+StorageOnly read pci 00:01.0+00000214/4
+StorageOnly read pci 00:01.0+00000224/4
+StorageOnly read pci 00:02.0+00000062/1
+StorageOnly read pci 00:02.0+000000c0-000000c1/1
+StorageOnly read pci 00:02.0+000000f0-000000f1/1
+StorageOnly read pci 00:02.0+00000052/2
+StorageOnly read pci 00:02.0+000000e8/2
+StorageOnly read pci 00:02.0+000000f0/2
+StorageOnly read pci 00:1b.0+00000040/1
+StorageOnly read pci 00:1b.0+00000044/1
+StorageOnly read pci 00:1b.0+0000004d/1
+StorageOnly read pci 00:1c.0+00000050/2
+StorageOnly read pci 00:1c.0+000000d8/4
+StorageOnly read pci 00:1c.0+000000e0/4
+StorageOnly read pci 00:1c.1+00000050/2
+StorageOnly read pci 00:1c.1+000000d8/4
+StorageOnly read pci 00:1c.1+000000e0/4
+StorageOnly read pci 00:1c.2+00000050/2
+StorageOnly read pci 00:1c.2+000000d8/4
+StorageOnly read pci 00:1c.2+000000e0/4
+StorageOnly read pci 00:1c.3+00000050/2
+StorageOnly read pci 00:1c.3+000000d8/4
+StorageOnly read pci 00:1c.3+000000e0/4
+StorageOnly read pci 00:1d.0+000000ca/1
+StorageOnly read pci 00:1d.1+000000ca/1
+StorageOnly read pci 00:1d.2+000000ca/1
+StorageOnly read pci 00:1d.3+000000ca/1
+StorageOnly read pci 00:1d.7+00000080/1
+StorageOnly read pci 00:1d.7+00000084/1
+StorageOnly read pci 00:1d.7+000000dc/4
+StorageOnly read pci 00:1d.7+000000fc/4
+StorageOnly read pci 00:1f.0+000000a2/1
+StorageOnly read pci 00:1f.0+000000a4/1
+StorageOnly read pci 00:1f.0+000000a9-000000aa/1
+StorageOnly read pci 00:1f.0+000000ad/1
+StorageOnly read pci 00:1f.0+000000a0/2
+StorageOnly read pci 00:1f.0+00000084-00000090/4
+StorageOnly read pci 00:1f.0+000000b8/4
+StorageOnly read pci 00:1f.0+000000e4/4
+StorageOnly read pci 00:1f.1+00000040-00000042/2
+StorageOnly read pci 00:1f.2+00000090/1
+StorageOnly read pci 00:1f.2+00000094/4
+StorageOnly read pci 00:1f.2+000000a4/4
+StorageOnly read pci 05:00.0+00000082/2
+StorageOnly read pci 05:00.2+000000fa/1
+StorageOnly read pm+00000002/2
+StorageOnly read pm+00000068/2
+StorageOnly read pm+00000004/4
+StorageOnly read pm+0000002c/4
+StorageOnly read pm+00000064/4
+StorageOnly read rcba+000031ff/1
+StorageOnly read rcba+000001a8/2
+StorageOnly read rcba+00003140/2
+StorageOnly read rcba+00003144/2
+StorageOnly read rcba+00003e08/2
+StorageOnly read rcba+00003e48/2
+StorageOnly read rcba+00000020/4
+StorageOnly read rcba+00000104/4
+StorageOnly read rcba+00000110-00000180:10/4
+StorageOnly read rcba+000001a4/4
+StorageOnly read rcba+00000238/4
+StorageOnly read rcba+00001d40/4
+StorageOnly read rcba+00002010/4
+StorageOnly read rcba+00002034/4
+StorageOnly read rcba+00003404/4
+StorageOnly read rcba+00003410/4
+StorageOnly read rcba+00003418-0000341c/4
+StorageOnly read rcba+00003430/4
+StorageOnly read rcba+00003e0e/4
+StorageOnly read rcba+00003e4e/4
+StorageOnly write cpu0.msr+00000250-00000258/8
+StorageOnly write cpu0.msr+00000259/8
+StorageOnly write cpu0.msr+00000268-0000026f:1/8
+StorageOnly write cpu1.msr+00000250-00000258/8
+StorageOnly write cpu1.msr+00000259/8
+StorageOnly write cpu1.msr+00000268-0000026f:1/8
+StorageOnly write dmibar+00000004/4
+StorageOnly write dmibar+00000014-0000002c:c/4
+StorageOnly write dmibar+00000050-00000068:8/4
+StorageOnly write dmibar+00000084-00000088/4
+StorageOnly write dmibar+000000f0/4
+StorageOnly write dmibar+000000fc/4
+StorageOnly write dmibar+000001c4/4
+StorageOnly write dmibar+000001d0/4
+StorageOnly write dmibar+00000200-00000208/4
+StorageOnly write dmibar+00000228/4
+StorageOnly write dmibar+00000308/4
+StorageOnly write dmibar+00000314/4
+StorageOnly write dmibar+00000324-00000328/4
+StorageOnly write dmibar+00000334-00000338/4
+StorageOnly write dmibar+00000eb4/4
+StorageOnly write dmibar+00000ec0-00000efc:14/4
+StorageOnly write epbar+00000004/4
+StorageOnly write epbar+00000014/4
+StorageOnly write epbar+0000001c-00000020/4
+StorageOnly write epbar+00000028-0000002c/4
+StorageOnly write epbar+00000038-0000003c/4
+StorageOnly write epbar+00000044/4
+StorageOnly write epbar+00000050-00000060:8/4
+StorageOnly write epbar+00000100-0000011c/4
+StorageOnly write mchbar+0000010c/1
+StorageOnly write mchbar+0000018c/1
+StorageOnly write mchbar+00000340/1
+StorageOnly write mchbar+0000036c/1
+StorageOnly write mchbar+0000037c/1
+StorageOnly write mchbar+000003ec/1
+StorageOnly write mchbar+000003fc/1
+StorageOnly write mchbar+00000410-00000438:8/1
+StorageOnly write mchbar+00000490/1
+StorageOnly write mchbar+00000498/1
+StorageOnly write mchbar+00000b00/1
+StorageOnly write mchbar+00000c16/1
+StorageOnly write mchbar+00000c92/1
+StorageOnly write mchbar+00000ce2/1
+StorageOnly write mchbar+00000f14/1
+StorageOnly write mchbar+00000108/2
+StorageOnly write mchbar+0000010e/2
+StorageOnly write mchbar+00000188/2
+StorageOnly write mchbar+0000018e/2
+StorageOnly write mchbar+000002f4/2
+StorageOnly write mchbar+00000360/2
+StorageOnly write mchbar+0000040c/2
+StorageOnly write mchbar+0000048c/2
+StorageOnly write mchbar+00000c14-00000c16/2
+StorageOnly write mchbar+00000c1c/2
+StorageOnly write mchbar+00000c20/2
+StorageOnly write mchbar+00000f08-00000f0c/2
+StorageOnly write mchbar+00000040-00000048/4
+StorageOnly write mchbar+00000110-00000128/4
+StorageOnly write mchbar+00000130-0000013c/4
+StorageOnly write mchbar+00000164-0000016c/4
+StorageOnly write mchbar+00000190-000001a8/4
+StorageOnly write mchbar+000001b0-000001bc/4
+StorageOnly write mchbar+000001e4-000001ec/4
+StorageOnly write mchbar+00000208-0000020c/4
+StorageOnly write mchbar+00000218/4
+StorageOnly write mchbar+00000220-00000224/4
+StorageOnly write mchbar+00000230/4
+StorageOnly write mchbar+00000238/4
+StorageOnly write mchbar+00000284/4
+StorageOnly write mchbar+000002a0/4
+StorageOnly write mchbar+000002a8/4
+StorageOnly write mchbar+000002e0/4
+StorageOnly write mchbar+00000300-00000304/4
+StorageOnly write mchbar+00000310-00000314/4
+StorageOnly write mchbar+00000320-00000324/4
+StorageOnly write mchbar+00000330-00000334/4
+StorageOnly write mchbar+00000380-00000384/4
+StorageOnly write mchbar+00000390-00000394/4
+StorageOnly write mchbar+000003a0-000003a4/4
+StorageOnly write mchbar+000003b0-000003b4/4
+StorageOnly write mchbar+00000400/4
+StorageOnly write mchbar+00000408/4
+StorageOnly write mchbar+00000500-000006fc/4
+StorageOnly write mchbar+00000b18/4
+StorageOnly write mchbar+00000bd8/4
+StorageOnly write mchbar+00000c30-00000c38/4
+StorageOnly write mchbar+00000f00-00000f04/4
+StorageOnly write mchbar+00000f10/4
+StorageOnly write mchbar+00000fb0-00000fc0:8/4
+StorageOnly write mchbar+00000ffc/4
+StorageOnly write pci 00:00.0+000000fc/1
+StorageOnly write pci 00:00.0+00000052-00000054/2
+StorageOnly write pci 00:00.0+000000a0/2
+StorageOnly write pci 00:00.0+00000060/4
+StorageOnly write pci 00:01.0+0000003e/2
+StorageOnly write pci 00:01.0+00000208/4
+StorageOnly write pci 00:01.0+00000224/4
+StorageOnly write pci 00:02.0+00000062/1
+StorageOnly write pci 00:02.0+000000c0-000000c1/1
+StorageOnly write pci 00:02.0+000000f0-000000f1/1
+StorageOnly write pci 00:02.0+000000e8/2
+StorageOnly write pci 00:02.0+000000f0/2
+StorageOnly write pci 00:02.0+000000fc/4
+StorageOnly write pci 00:02.1+000000f4/1
+StorageOnly write pci 00:1b.0+00000040/1
+StorageOnly write pci 00:1b.0+00000044/1
+StorageOnly write pci 00:1b.0+0000004d/1
+StorageOnly write pci 00:1c.0+00000042/2
+StorageOnly write pci 00:1c.0+00000050/2
+StorageOnly write pci 00:1c.0+00000054/4
+StorageOnly write pci 00:1c.0+000000d8/4
+StorageOnly write pci 00:1c.0+000000e0/4
+StorageOnly write pci 00:1c.1+00000050/2
+StorageOnly write pci 00:1c.1+000000d8/4
+StorageOnly write pci 00:1c.1+000000e0/4
+StorageOnly write pci 00:1c.2+00000050/2
+StorageOnly write pci 00:1c.2+000000d8/4
+StorageOnly write pci 00:1c.2+000000e0/4
+StorageOnly write pci 00:1c.3+00000050/2
+StorageOnly write pci 00:1c.3+000000d8/4
+StorageOnly write pci 00:1c.3+000000e0/4
+StorageOnly write pci 00:1d.0+000000ca/1
+StorageOnly write pci 00:1d.0+000000c0/2
+StorageOnly write pci 00:1d.1+000000ca/1
+StorageOnly write pci 00:1d.1+000000c0/2
+StorageOnly write pci 00:1d.2+000000ca/1
+StorageOnly write pci 00:1d.2+000000c0/2
+StorageOnly write pci 00:1d.3+000000ca/1
+StorageOnly write pci 00:1d.3+000000c0/2
+StorageOnly write pci 00:1d.7+00000080/1
+StorageOnly write pci 00:1d.7+00000084/1
+StorageOnly write pci 00:1d.7+000000dc/4
+StorageOnly write pci 00:1d.7+000000fc/4
+StorageOnly write pci 00:1f.0+00000064/1
+StorageOnly write pci 00:1f.0+000000a2/1
+StorageOnly write pci 00:1f.0+000000a4/1
+StorageOnly write pci 00:1f.0+000000a9-000000aa/1
+StorageOnly write pci 00:1f.0+000000ad/1
+StorageOnly write pci 00:1f.0+00000080-00000082/2
+StorageOnly write pci 00:1f.0+000000a0/2
+StorageOnly write pci 00:1f.0+00000084-00000090/4
+StorageOnly write pci 00:1f.0+000000b8/4
+StorageOnly write pci 00:1f.1+00000040-00000042/2
+StorageOnly write pci 00:1f.1+00000054/4
+StorageOnly write pci 00:1f.2+00000090/1
+StorageOnly write pci 00:1f.2+00000092/1
+StorageOnly write pci 00:1f.2+000000a0/1
+StorageOnly write pci 00:1f.2+000000a6/1
+StorageOnly write pci 00:1f.2+00000094/4
+StorageOnly write pci 00:1f.2+000000a4/4
+StorageOnly write pci 00:1f.3+00000040/1
+StorageOnly write pci 05:00.0+00000082/2
+StorageOnly write pci 05:00.0+00000040/4
+StorageOnly write pci 05:00.2+000000f9-000000fa/1
+StorageOnly write pm+00000002/2
+StorageOnly write pm+00000064-00000068/2
+StorageOnly write pm+00000004/4
+StorageOnly write pm+0000002c/4
+StorageOnly write pm+00000064/4
+StorageOnly write rcba+00000220/1
+StorageOnly write rcba+00002027/1
+StorageOnly write rcba+000031ff/1
+StorageOnly write rcba+000001a8/2
+StorageOnly write rcba+000001fc/2
+StorageOnly write rcba+00000200/2
+StorageOnly write rcba+00003140-00003148/2
+StorageOnly write rcba+00003e08/2
+StorageOnly write rcba+00003e48/2
+StorageOnly write rcba+00000014/4
+StorageOnly write rcba+0000001c-00000020/4
+StorageOnly write rcba+00000088/4
+StorageOnly write rcba+00000104/4
+StorageOnly write rcba+00000110-00000120:8/4
+StorageOnly write rcba+00000130-00000180:10/4
+StorageOnly write rcba+000001a4/4
+StorageOnly write rcba+000001f4/4
+StorageOnly write rcba+00000214-00000218/4
+StorageOnly write rcba+00001d40/4
+StorageOnly write rcba+00001e98-00001e9c/4
+StorageOnly write rcba+00002010/4
+StorageOnly write rcba+00002034/4
+StorageOnly write rcba+00003100/4
+StorageOnly write rcba+00003108-00003110/4
+StorageOnly write rcba+00003400-00003404/4
+StorageOnly write rcba+00003410/4
+StorageOnly write rcba+00003418-0000341c/4
+StorageOnly write rcba+00003430/4
+StorageOnly write rcba+00003e0e/4
+StorageOnly write rcba+00003e4e/4
+Unmapped read IO+00000092/1
+Unmapped read IO+00001621/1
+Unmapped read IO+00001628/1
+Unmapped read IO+000005c8/2
+Unmapped read MEM+fed40000/1
+Unmapped read MEM+fed14c1c/2
+Unmapped write IO+0000000d/1
+Unmapped write IO+00000080/1
+Unmapped write IO+000000d4/1
+Unmapped write IO+000000d6/1
+Unmapped write IO+000000da/1
+Unmapped write IO+00001622-00001624/1
+Unmapped write IO+00001628/1
+Unmapped write IO+00001680/1
+Unmapped write IO+000005c8/2
+Unmapped write MEM+540d400c/4
+Unmodelled read cpu0.msr+000000e2/8
+Unmodelled read cpu0.msr+000000ee/8
+Unmodelled read cpu0.msr+0000011e/8
+Unmodelled read cpu0.msr+0000019d/8
+Unmodelled read cpu0.msr+000001aa/8
+Unmodelled read cpu1.msr+000000e2/8
+Unmodelled read cpu1.msr+000001aa/8
+Unmodelled write cpu0.msr+000000e2-000000e4:1/8
+Unmodelled write cpu0.msr+0000011e/8
+Unmodelled write cpu0.msr+000001aa/8
+Unmodelled write cpu1.msr+000000e2-000000e4:1/8
+Unmodelled write cpu1.msr+000001aa/8

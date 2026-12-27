@@ -1,5 +1,6 @@
 //! Stable, sorted device-relative write sets. Never read a register to
 //! construct a snapshot: even a read can acknowledge a pending interrupt.
+use crate::gaps;
 use femu_core::{Audit, Trace};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,6 +16,7 @@ pub(super) struct Report {
     pub coverage: bool,
     pub strict: bool,
     pub allow: Option<PathBuf>,
+    pub save_gaps: Option<PathBuf>,
     pub snapshot: Option<PathBuf>,
     pub compare: Option<PathBuf>,
 }
@@ -23,14 +25,20 @@ impl Report {
     pub fn audit(&self) -> Option<Audit> {
         if self.snapshot.is_some() || self.compare.is_some() {
             Some(Audit::new(self.checkpoint.clone()))
-        } else if self.coverage || self.strict || self.checkpoint.is_some() {
+        } else if self.coverage
+            || self.strict
+            || self.save_gaps.is_some()
+            || self.checkpoint.is_some()
+        {
             Some(Audit::without_snapshot(self.checkpoint.clone()))
         } else {
             None
         }
     }
 
-    pub fn finish(&self, trace: &Trace) -> Result<(), Box<dyn Error>> {
+    /// `passed` is whether the run did what it was to do. The gaps of one
+    /// that did not are no reference.
+    pub fn finish(&self, trace: &Trace, passed: bool) -> Result<(), Box<dyn Error>> {
         let Some(audit) = &trace.audit else {
             return Ok(());
         };
@@ -38,6 +46,7 @@ impl Report {
             return Err("too many distinct accesses for a complete report".into());
         }
         let mut unexpected = 0;
+        let mut gone = 0;
         if self.coverage || self.strict {
             if audit.absent_pci_probes != 0 {
                 eprintln!("absent PCI function probes: {}", audit.absent_pci_probes);
@@ -45,17 +54,29 @@ impl Report {
             let allowed = self
                 .allow
                 .as_ref()
-                .map(fs::read_to_string)
+                .map(|path| {
+                    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+                })
                 .transpose()?
                 .unwrap_or_default();
-            let allowed: BTreeSet<_> = allowed.lines().map(str::trim).collect();
+            let lines = allowed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty());
+            let keys: Vec<_> = lines.map(gaps::from_line).collect::<Result<_, _>>()?;
+            let mut allowed: BTreeSet<_> = keys.into_iter().flatten().collect();
             eprintln!("model gaps (count, classification, target+offset/bytes):");
             for (key, n) in &audit.gaps {
-                let known = allowed.contains(key.as_str());
+                let known = allowed.remove(key);
                 if !known {
                     unexpected += 1;
                 }
                 eprintln!("{n:9} {key}{}", if known { " [allowed]" } else { "" });
+            }
+            // An entry for a gap that was closed would hide its return.
+            gone = allowed.len();
+            for line in gaps::to_lines(allowed.iter().map(String::as_str)) {
+                eprintln!("allowed gap did not occur: {line}");
             }
         }
         if let Some(path) = &self.compare {
@@ -88,8 +109,19 @@ impl Report {
             }
             fs::write(path, text)?;
         }
-        if self.strict && unexpected > 0 {
-            return Err(format!("{unexpected} unexpected model gaps").into());
+        if self.strict && unexpected + gone > 0 {
+            let gone = match gone {
+                0 => String::new(),
+                n => format!(", {n} allowed ones did not occur"),
+            };
+            return Err(format!("{unexpected} unexpected model gaps{gone}").into());
+        }
+        if let Some(path) = &self.save_gaps
+            && passed
+        {
+            let lines = gaps::to_lines(audit.gaps.keys().map(String::as_str));
+            let text: String = lines.into_iter().map(|line| line + "\n").collect();
+            fs::write(path, text)?;
         }
         Ok(())
     }

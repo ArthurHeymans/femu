@@ -64,7 +64,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
     }
     end_flash(&fmc, options, &machine.trace)?;
     if cut {
-        options.report.finish(&machine.trace)?;
+        options.report.finish(&machine.trace, true)?;
         eprintln!("[bmc] power cut during the planned flash write");
         return Ok(());
     }
@@ -85,7 +85,9 @@ pub(crate) fn end_flash(fmc: &Fmc, options: &Options, trace: &Trace) -> Result<(
     if violations.is_empty() {
         return Ok(());
     }
-    options.report.finish(trace)?;
+    if let Err(why) = options.report.finish(trace, false) {
+        eprintln!("{why}");
+    }
     Err("flash violations".into())
 }
 

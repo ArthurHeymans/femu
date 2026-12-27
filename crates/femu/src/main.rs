@@ -7,6 +7,7 @@ mod b450;
 mod cli;
 mod drives;
 mod fw16;
+mod gaps;
 mod k11;
 mod leopard;
 mod linux;

@@ -1,0 +1,4 @@
+Unmapped read ARM_MEM+a0100000/4
+Unmapped write ARM_MEM+a0100000/4
+Unmodelled read arm.cp15+00000027/4
+Unmodelled read arm.cp15+00000034/4

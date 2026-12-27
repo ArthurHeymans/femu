@@ -38,6 +38,15 @@ echo 'Unmapped write IO+00000080/1' >"$tmp/allow"
 run --allow-gaps "$tmp/allow" --expect-write IO+00000080/1=80 --compare "$tmp/writes"
 grep -q 'write milestone reached' "$tmp/log"
 grep -q '^missing uart+' "$tmp/log"
+run --expect-serial OK --save-gaps "$tmp/gaps"
+run --expect-serial OK --allow-gaps "$tmp/gaps"
+echo 'Unmapped read IO+00000080/1' >>"$tmp/gaps"
+if run --expect-serial OK --allow-gaps "$tmp/gaps" 2>/dev/null; then exit 1; fi
+grep -q '1 allowed ones did not occur' "$tmp/log"
+# A run that fails must not become its own reference.
+: >"$tmp/none"
+if run --expect-serial OK --allow-gaps "$tmp/none" --save-gaps "$tmp/none" 2>/dev/null; then exit 1; fi
+[ ! -s "$tmp/none" ]
 "$femu" --help | grep -q 'usage: femu'
 "$femu" --version | grep -Eq '^femu [0-9]+\.[0-9]+\.[0-9]+'
 run --expect-serial OK --save-flash "$tmp/saved.rom" --save-cmos "$tmp/saved.cmos"
