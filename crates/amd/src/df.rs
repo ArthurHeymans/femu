@@ -15,6 +15,9 @@ use tock_registers::{LocalRegisterCopy, RegisterLongName};
 
 use crate::dram::Dram;
 
+/// The registers of a function, in bytes.
+const FUNCTION_LEN: u64 = 0x1000;
+
 /// How a fabric lays out its registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DfGen {
@@ -50,7 +53,7 @@ pub(crate) struct DfReg<R: RegisterLongName = ()> {
 
 impl<R: RegisterLongName> DfReg<R> {
     pub const fn new(func: u8, offset: u16) -> Self {
-        assert!(func < 8 && offset < 0x1000 && offset.is_multiple_of(4));
+        assert!(func < 8 && (offset as u64) < FUNCTION_LEN && offset.is_multiple_of(4));
         Self {
             func,
             offset,
@@ -603,6 +606,11 @@ impl DataFabric {
     /// Reads registers as the processors do.
     pub(crate) fn read(&mut self, func: u8, offset: u64, width: Width) -> u64 {
         let lane = offset & 3;
+        if lane + width as u64 > 4 {
+            return (offset..FUNCTION_LEN.min(offset + width as u64))
+                .rev()
+                .fold(0, |value, at| value << 8 | self.read(func, at, Width::B1));
+        }
         let word = match self.window(func, offset) {
             Some(Window::Address(pair)) => self.ficaa[pair],
             Some(Window::Data(target)) => self.target_word(target),
@@ -614,6 +622,12 @@ impl DataFabric {
     /// Writes registers as the processors do.
     pub(crate) fn write(&mut self, func: u8, offset: u64, width: Width, value: u64) {
         let lane = offset & 3;
+        if lane + width as u64 > 4 {
+            for at in offset..FUNCTION_LEN.min(offset + width as u64) {
+                self.write(func, at, Width::B1, value >> ((at - offset) * 8));
+            }
+            return;
+        }
         let mask = (width.mask() << (lane * 8)) as u32;
         let merge = |old: u32, new: u32| old & !mask | new & mask;
         let new = (value << (lane * 8)) as u32;
@@ -686,6 +700,16 @@ mod tests {
             (first_bus(&mut df, ONE), first_bus(&mut df, 0)),
             (0x20, 0x20)
         );
+    }
+
+    #[test]
+    fn wide_accesses_reach_the_next_register_but_not_the_next_function() {
+        let mut df = DataFabric::new(DfGen::Df4, 0x14f0);
+        df.write(4, 0x80, Width::B8, 0x2222_2222_1111_1111);
+        assert_eq!(df.read(4, 0x84, Width::B4), 0x2222_2222);
+        assert_eq!(df.read(4, 0x7e, Width::B8), 0x2222_1111_1111_0000);
+        df.write(0, 0xffe, Width::B4, 0x4444_3333);
+        assert_eq!(df.read(0, 0xffe, Width::B4), 0x3333);
     }
 
     /// Bit 12 is of the destination on DF3 only, and it takes both enables to
