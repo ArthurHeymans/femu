@@ -676,8 +676,9 @@ fn map_local_dram(df: &mut DataFabric, socket: u8, sockets: SocketCount, dram: D
     let last = dram.df_limit();
     let split = last.div_ceil(2);
     let parts: &[(u32, u32)] = match sockets {
-        SocketCount::One => &[(0, last)],
-        SocketCount::Two => &[(0, split - 1), (split, last)],
+        SocketCount::Two if split > 0 => &[(0, split - 1), (split, last)],
+        // The first socket has it all, also if it is too little to split.
+        _ => &[(0, last)],
     };
     for (slot, &(first, last)) in parts.iter().enumerate() {
         df.set_instance(0x22, v4::LOCAL_DRAM_BASE.of(slot, 16), word(first));
@@ -688,7 +689,9 @@ fn map_local_dram(df: &mut DataFabric, socket: u8, sockets: SocketCount, dram: D
             to(first_cs(slot as u8)),
         );
     }
-    df.set_instance(0, v4::LOCAL_DRAM_CONTROL, to(first_cs(socket)));
+    if usize::from(socket) < parts.len() {
+        df.set_instance(0, v4::LOCAL_DRAM_CONTROL, to(first_cs(socket)));
+    }
 }
 
 /// Read-only MMIO view of the shared mutable SPI flash (for ROM2 `0xff00_0000..`).
