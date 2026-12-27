@@ -20,7 +20,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t480|t480-ec|leopard|k11|fw16|mj11|ast2500|ast2600|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
+  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2500|ast2600|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
@@ -61,7 +61,7 @@ options:
                            Leopard has every address twice: the second module at one
                            goes on channels 2 and 3
   --disk <file>            attach a raw disk image (ATA HDD0 on X60/X61, AHCI
-                           port 0 on X220/Leopard, NVMe on AMD boards); writes stay in memory
+                           port 0 on X220/T430/Leopard, NVMe on AMD boards); writes stay in memory
   --save-disk <file>       save the (possibly modified) primary disk after the run
   --fw16-bay <mode>        empty (default), dual-x4, gpu, gpu-timeout
   --fw16-lid <state>       open or close; append @text or +<ms>ms@text to any EC
@@ -90,7 +90,7 @@ options:
   --nic-link <down|10|100|1000>
                            link speed/state for the NIC (default 1000)
   --nic-ulp                enable SPT ULP boot mode for --nic i219lm/i219v
-  --pxe, --pxe-file <file> serve <file> over in-process DHCP+ARP+TFTP (x220/AMD server boards)
+  --pxe, --pxe-file <file> serve <file> over in-process DHCP+ARP+TFTP (x220/t430/AMD server boards)
   --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0/s8040/s4056)
   --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030/s8040/s4056)
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
@@ -143,6 +143,7 @@ pub enum Board {
     X60,
     X61,
     X220,
+    T430,
     Leopard,
     K11,
     Fw16,
@@ -221,10 +222,11 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::X60,
         Self::X61,
         Self::X220,
+        Self::T430,
         Self::T480,
         Self::T480Ec,
         Self::Leopard,
@@ -307,6 +309,16 @@ impl Board {
                 integrated_nic: true,
                 pxe: true,
                 sd_slot: true,
+                ..BoardCaps::NONE
+            },
+            Self::T430 => BoardCaps {
+                name: "t430",
+                direct_kernel: true,
+                ps2_keys: true,
+                routes: true,
+                spd: true,
+                integrated_nic: true,
+                pxe: true,
                 ..BoardCaps::NONE
             },
             Self::Leopard => BoardCaps {

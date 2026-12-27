@@ -3,7 +3,9 @@
 //!
 //! Register layouts follow coreboot's `northbridge/intel/sandybridge`; reset
 //! values of read-only capability registers were read from an i5-2540M on a
-//! QM67 (ThinkPad X220).
+//! QM67 (ThinkPad X220). The same model serves Ivy Bridge with a 7-series PCH
+//! (Panther Point): its host bridge differs in identity and capabilities
+//! ([`SandyBridge::set_capabilities`]).
 
 use std::ops::{Deref, DerefMut};
 
@@ -104,6 +106,8 @@ pub struct HostBridge {
     pub capid0_b: Reg<u32>,
     #[block(0xec, len = 0x14)]
     pub specific_ec: Latch<0x14>,
+    /// CAPID0_A and CAPID0_B as this processor's fuses set them.
+    capabilities: (u32, u32),
 }
 
 impl HostBridge {
@@ -139,9 +143,17 @@ impl HostBridge {
             capid0_a: Reg::default(),
             capid0_b: Reg::default(),
             specific_ec: Latch::default(),
+            capabilities: (0xe200_619e, 0x1408_0090),
         };
-        host.reset();
+        host.platform_reset();
         host
+    }
+
+    /// Resets the registers; the fused capabilities come back as they were.
+    fn platform_reset(&mut self) {
+        self.reset();
+        self.capid0_a.set(self.capabilities.0);
+        self.capid0_b.set(self.capabilities.1);
     }
 
     fn smram_locked(&self) -> bool {
@@ -345,6 +357,14 @@ impl SandyBridge {
         self.dmibar.write(DMILSTS, Width::B2, 0x0042);
     }
 
+    /// Sets the fused capability registers CAPID0_A and CAPID0_B, which tell
+    /// firmware the supported DRAM frequencies and features of the processor.
+    pub fn set_capabilities(&mut self, capid0_a: u32, capid0_b: u32) {
+        self.host.capabilities = (capid0_a, capid0_b);
+        self.host.capid0_a.set(capid0_a);
+        self.host.capid0_b.set(capid0_b);
+    }
+
     /// Pre-programs the memory map for a direct kernel boot without running
     /// firmware raminit: `ram_mb` of DRAM on channel 0, PAM0..6 to DRAM.
     pub fn enable_direct_ram(&mut self, ram_mb: u16) {
@@ -464,7 +484,7 @@ impl Chipset for SandyBridge {
 
     fn warm_reset(&mut self) {
         let skpad = self.host.skpad.get();
-        self.host.reset();
+        self.host.platform_reset();
         self.host.skpad.set(skpad);
         self.mchbar.warm_reset();
         self.dmibar.reset();

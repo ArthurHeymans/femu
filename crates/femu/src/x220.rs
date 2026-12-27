@@ -76,7 +76,7 @@ const FUNCTIONS: &[(Bdf, Identity)] = &[
 ];
 
 /// EDID of the X220's 12.5" 1366x768 panel (Samsung LTN125AT01).
-const PANEL_EDID: [u8; 128] = [
+pub(crate) const PANEL_EDID: [u8; 128] = [
     0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x4c, 0xa3, 0x47, 0x30, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x14, 0x01, 0x03, 0x80, 0x1c, 0x10, 0x78, 0xea, 0x1d, 0x85, 0x91, 0x56, 0x59, 0x8f, 0x26,
     0x18, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
@@ -142,7 +142,7 @@ pub fn chipset(
 /// The DRAM signal timings of the X220 this machine was modelled on (two
 /// 4 GiB dual-rank DDR3-1333 SO-DIMMs), as its coreboot native raminit
 /// trained them. Per lane: receive enable, read DQS P/N, write DQS, write DQ.
-fn calibration() -> Calibration {
+pub(crate) fn calibration() -> Calibration {
     type Lane = (i32, i32, i32, i32, i32);
     // No ECC: the ninth lane is never trained; repeat lane 0.
     fn lanes(l: [Lane; 8]) -> [Lane; 9] {

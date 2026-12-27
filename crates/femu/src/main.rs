@@ -20,6 +20,7 @@ mod s8030;
 mod setup;
 mod sp5;
 mod summary;
+mod t430;
 mod t480;
 mod t480_ec;
 mod thinkpad;
@@ -398,6 +399,34 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 chipset,
                 spds,
                 model_206ax::i5_2540m(),
+                clock,
+                trace,
+                options,
+                None,
+            )
+        }
+        Board::T430 => {
+            let disk = match &options.disk {
+                Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+                None => None,
+            };
+            let mut chipset = t430::chipset(
+                flash,
+                clock.clone(),
+                options.console.writer(),
+                t430::T430Options {
+                    disk,
+                    pxe: setup::read_pxe(options, "boot.efi")?,
+                    nic_link: options.nic_link,
+                },
+            );
+            if options.kernel.is_some() {
+                chipset.enable_direct_ram(256);
+            }
+            run_machine(
+                chipset,
+                spds,
+                model_206ax::i5_3320m(),
                 clock,
                 trace,
                 options,
