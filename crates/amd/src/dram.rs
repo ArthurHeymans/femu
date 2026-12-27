@@ -140,25 +140,9 @@ impl Dram {
         }
     }
 
-    /// DramHoleControl of the data fabric: DramHoleBase and DramHoleValid.
-    pub fn df_hole(self) -> u32 {
-        self.tom() as u32 | 1
-    }
-
-    /// The low bits of a DF4 DRAM rule's control: valid, and with the hole if
-    /// DRAM goes on behind it.
-    pub fn df4_valid(self) -> u32 {
-        1 | u32::from(self.tom2().is_some()) << 1
-    }
-
     /// The last address in the fabric's units of 256 MiB.
     pub fn df_limit(self) -> u32 {
         ((self.top() - 1) >> 28) as u32
-    }
-
-    /// Where the fabric's MMIO below 4 GiB begins, in its units of 64 KiB.
-    pub fn df_mmio_base(self) -> u32 {
-        (self.tom() >> 16) as u32
     }
 }
 

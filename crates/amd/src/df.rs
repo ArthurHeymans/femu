@@ -50,7 +50,7 @@ pub(crate) struct DfReg<R: RegisterLongName = ()> {
 }
 
 impl<R: RegisterLongName> DfReg<R> {
-    const fn new(func: u8, offset: u16) -> Self {
+    pub const fn new(func: u8, offset: u16) -> Self {
         assert!(func < 8 && offset < 0x1000 && offset.is_multiple_of(4));
         Self {
             func,
@@ -152,7 +152,7 @@ pub(crate) mod v2 {
     pub(super) const BUS_MAP: DfReg<BusMap::Register> = DfReg::new(0, 0xa0);
     pub(super) const PORT_BASE: DfReg<PortBase::Register> = DfReg::new(0, 0xc0);
     pub(super) const PORT_LIMIT: DfReg<PortLimit::Register> = DfReg::new(0, 0xc4);
-    pub(super) const DRAM_HOLE: DfReg<DramHole::Register> = DfReg::new(0, 0x104);
+    pub const DRAM_HOLE: DfReg<DramHole::Register> = DfReg::new(0, 0x104);
     pub(super) const DRAM_BASE: DfReg<DramBase::Register> = DfReg::new(0, 0x110);
     pub(super) const DRAM_LIMIT: DfReg<DramLimit::Register> = DfReg::new(0, 0x114);
     /// Address bits 47:16, as of the limit.
@@ -242,7 +242,7 @@ pub(crate) mod v4 {
     pub const SYSTEM_CFG: DfReg<SystemCfg::Register> = DfReg::new(4, 0x180);
     pub const COMPONENTS: DfReg<Components::Register> = DfReg::new(4, 0x184);
     pub const SOCKET_ID: DfReg = DfReg::new(4, 0x1a8);
-    pub(super) const DRAM_HOLE: DfReg<super::v2::DramHole::Register> = DfReg::new(7, 0x104);
+    pub const DRAM_HOLE: DfReg<super::v2::DramHole::Register> = DfReg::new(7, 0x104);
     /// DRAM rules of single instances on Turin, 16 bytes apart. The base and
     /// the limit count in 256 MiB.
     pub const LOCAL_DRAM_BASE: DfReg = DfReg::new(7, 0x200);
