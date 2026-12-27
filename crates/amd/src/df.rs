@@ -206,6 +206,17 @@ impl DataFabric {
         func.write(reg.offset.into(), Width::B4, value.value.into());
     }
 
+    /// Gives one instance a value of its own.
+    pub(crate) fn set_instance<R: RegisterLongName>(
+        &mut self,
+        instance: u8,
+        reg: DfReg<R>,
+        value: FieldValue<u32, R>,
+    ) {
+        let key = (instance, reg.func, reg.offset);
+        self.own.insert(key, value.value);
+    }
+
     fn get<R: RegisterLongName>(&mut self, reg: DfReg<R>) -> LocalRegisterCopy<u32, R> {
         let func = &mut self.funcs[usize::from(reg.func)];
         LocalRegisterCopy::new(func.read(reg.offset.into(), Width::B4) as u32)
