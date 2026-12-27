@@ -35,9 +35,10 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::am4_topology::{Am4Topology, MAX_CCDS};
 use crate::apob;
 use crate::brand::BrandString;
+use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v2, word};
 use crate::dram::Dram;
 use crate::dxio::{self, Dxio};
-use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
+use crate::fabric::{DfFunc, HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
     AbPort, AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio,
     FchUarts, FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio,
@@ -118,19 +119,6 @@ pub enum Am4SmuGen {
     V11,
     /// Renoir / Cezanne: MSG `3b10528`, RESP `3b10564`, ARGS `3b10998`.
     V12,
-}
-
-/// Data Fabric generation for an AM4 CPU family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Am4DfGen {
-    /// DF2 (Summit / Pinnacle: `1022:1460..1467`).
-    Df2Zp,
-    /// DF2 (Raven / Picasso: `1022:15e8..15ef`).
-    Df2Rv,
-    /// DF3 (Matisse / Vermeer: `1022:1440..1447`).
-    Df3Ssp,
-    /// DF3 (Renoir / Cezanne: `1022:1448..144f`).
-    Df3Rn,
 }
 
 impl Am4Cpu {
@@ -218,12 +206,20 @@ impl Am4Cpu {
         matches!(self, Self::Vermeer | Self::Vermeer5950X)
     }
 
-    pub const fn df_gen(self) -> Am4DfGen {
+    pub const fn df_gen(self) -> DfGen {
         match self {
-            Self::Summit | Self::Pinnacle => Am4DfGen::Df2Zp,
-            Self::Raven | Self::Picasso => Am4DfGen::Df2Rv,
-            Self::Matisse | Self::Vermeer | Self::Vermeer5950X => Am4DfGen::Df3Ssp,
-            Self::Renoir | Self::Cezanne => Am4DfGen::Df3Rn,
+            Self::Summit | Self::Pinnacle | Self::Raven | Self::Picasso => DfGen::Df2,
+            Self::Matisse | Self::Vermeer | Self::Vermeer5950X | Self::Renoir | Self::Cezanne => {
+                DfGen::Df3
+            }
+        }
+    }
+
+    /// The root bridge in the data fabric. The MSI BIOS looks for these IDs.
+    const fn root_bridge(self) -> FabricId {
+        match self {
+            Self::Renoir | Self::Cezanne => FabricId(0x0a),
+            _ => FabricId(4),
         }
     }
 
@@ -1042,168 +1038,40 @@ impl SmnNode for Am4Smn {
     }
 }
 
-/// AM4 Data Fabric (`00:18.0..7`) supporting both DF2 (ZP/RV) and DF3 (SSP/RN).
-struct Am4Df {
-    funcs: [PcieFunction; 8],
-    ficaa: u32,
-    /// Per-instance overrides for targeted (non-broadcast) FICAA accesses:
-    /// `(instance_id, target_fn, target_reg) -> value`.
-    instance_regs: BTreeMap<(u8, u8, u16), u32>,
-}
-
-impl Am4Df {
-    fn new(topology: Am4Topology, dram: Dram) -> Self {
-        let cpu = topology.cpu();
-        let (_, _, _, _, _, df_f0) = cpu.pci_ids();
-        let mut funcs = std::array::from_fn(|f| {
-            let hdr = if f == 0 { 0x80 } else { 0x00 };
-            let mut func = PcieFunction::new(Identity {
-                vendor: AMD_VENDOR,
-                device: df_f0 + f as u16,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: hdr,
-            });
-            for i in 0..6 {
-                func.header.set_unused_bar(i);
-            }
-            func
-        });
-
-        match cpu.df_gen() {
-            Am4DfGen::Df2Zp | Am4DfGen::Df2Rv => {
-                // DF2: CfgAddressMap0 at F0x080: RE|WE|DstFabricID=4|BusNumBase=0|BusNumLimit=0x7f
-                funcs[0].write(0x080, Width::B4, 0x7f00_0043);
-                // DF2: SystemCfg at F1x200 (1 node, 1 socket, 1 die)
-                funcs[1].write(0x200, Width::B4, 0x0000_0001);
-                // DF2: SystemComponentCnt at F1x204 (bits[7:0]=1 die, bits[23:16]=1 root bridge)
-                funcs[1].write(0x204, Width::B4, 0x0001_0001);
-                // DF2: SystemFabricIdMask at F1x208
-                funcs[1].write(0x208, Width::B4, 0x0000_0000);
-                // DF2: DramHoleControl
-                funcs[0].write(0x104, Width::B4, dram.df_hole().into());
-                // DF2: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])
-                funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
-                // DF2: IO space base/limit (0..0xffff -> IOMS 4)
-                funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
-                funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF2: MMIO base/limit (addr >> 16)
-                funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
-                funcs[0].write(0x204, Width::B4, 0x0000_ffff);
-                funcs[0].write(0x208, Width::B4, 0x0000_0043);
-            }
-            Am4DfGen::Df3Ssp | Am4DfGen::Df3Rn => {
-                // DF3: CfgAddressMap0 at F0x0a0: RE|WE|DstFabricID=4|BusNumBase=0|BusNumLimit=0x7f
-                funcs[0].write(0x0a0, Width::B4, 0x7f00_0043);
-                // DF3: FabricBlockInstanceCount at F0x040 (total instances)
-                funcs[0].write(0x040, Width::B4, 0x0000_0020);
-                // DF3: SystemCfg at F1x200 (1 node, 1 socket, 1 die, 1 RB)
-                funcs[1].write(0x200, Width::B4, 0x0000_0001);
-                // DF3: ComponentIdMask at F1x204 (1 root bridge)
-                funcs[1].write(0x204, Width::B4, 0x0001_0001);
-                // DF3: SystemFabricIdMask0 at F1x208
-                funcs[1].write(0x208, Width::B4, 0x0000_0000);
-                // DF3: PhysicalCoreEnable0 at F1x300, eight cores per CCD. Zen 3 DXE turns
-                // the first set bit into the core whose SMN 0x2000_2fec it reads.
-                let cores_enabled = topology
-                    .physical_ccds()
-                    .fold(0, |bits, ccd| bits | (topology.core_mask(ccd) << (8 * ccd)));
-                funcs[1].write(0x300, Width::B4, u64::from(cores_enabled));
-                // DF3: F1x330 bits 15:8 are the CCDs `SmuV11` walks to down-core or
-                // disable SMT.
-                funcs[1].write(0x330, Width::B4, u64::from(topology.ccd_mask()) << 8);
-                // DF3: DramHoleControl
-                funcs[0].write(0x104, Width::B4, dram.df_hole().into());
-                // DF3: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])
-                funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
-                // DF3: IO space base/limit
-                funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
-                funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF3: MMIO base/limit (addr >> 16)
-                funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
-                funcs[0].write(0x204, Width::B4, 0x0000_ffff);
-                funcs[0].write(0x208, Width::B4, 0x0000_0043);
-            }
-        }
-        Self {
-            funcs,
-            ficaa: 0,
-            instance_regs: BTreeMap::new(),
-        }
+/// The data fabric as the PSP leaves it: all to the one root bridge.
+fn data_fabric(topology: Am4Topology, dram: Dram) -> DataFabric {
+    let cpu = topology.cpu();
+    let (_, _, _, _, _, device) = cpu.pci_ids();
+    let generation = cpu.df_gen();
+    let root = cpu.root_bridge();
+    let mut df = DataFabric::new(generation, device);
+    df.map_buses(&[RootBridge {
+        segment: 0,
+        buses: 0..=0x7f,
+        id: root,
+    }]);
+    df.map_ports(&[(0..=0xffff, root)]);
+    df.map_mmio(&[(dram.tom() as u32..=0xffff_ffff, root)]);
+    df.map_dram(dram);
+    df.set(
+        v2::COMPONENTS,
+        v2::Components::DIES.val(1) + v2::Components::ROOT_BRIDGES.val(1),
+    );
+    if generation == DfGen::Df2 {
+        df.set(v2::SYSTEM_CFG_DF2, v2::SystemCfg2::DIES_PRESENT.val(1));
+        return df;
     }
-
-    fn read(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        if func == 4 && (offset & !3) == 0x05c {
-            let shift = (offset & 3) * 8;
-            return (u64::from(self.ficaa) >> shift) & width.mask();
-        }
-        if func == 4 && (offset & !3) == 0x098 {
-            // FICAD data: route to target DF function/register encoded in FICAA.
-            let targeted = (self.ficaa & 1) != 0;
-            let inst_id = ((self.ficaa >> 16) & 0xff) as u8;
-            let target_fn = ((self.ficaa >> 11) & 0x7) as u8;
-            let target_reg = (self.ficaa & 0x7fc) as u16;
-            if targeted
-                && let Some(&val) = self.instance_regs.get(&(inst_id, target_fn, target_reg))
-            {
-                let shift = (offset & 3) * 8;
-                return (u64::from(val) >> shift) & width.mask();
-            }
-            return self.funcs[usize::from(target_fn)].read(u64::from(target_reg), width);
-        }
-        self.funcs[usize::from(func)].read(offset, width)
-    }
-
-    fn write(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        if func == 4 && (offset & !3) == 0x05c {
-            let shift = (offset & 3) * 8;
-            let mask = (width.mask() << shift) as u32;
-            self.ficaa = (self.ficaa & !mask) | (((value & width.mask()) as u32) << shift);
-            return;
-        }
-        if func == 4 && (offset & !3) == 0x098 {
-            let targeted = (self.ficaa & 1) != 0;
-            let inst_id = ((self.ficaa >> 16) & 0xff) as u8;
-            let target_fn = ((self.ficaa >> 11) & 0x7) as u8;
-            let target_reg = (self.ficaa & 0x7fc) as u16;
-            if targeted {
-                let shift = (offset & 3) * 8;
-                let mask = (width.mask() << shift) as u32;
-                let cur = self
-                    .instance_regs
-                    .get(&(inst_id, target_fn, target_reg))
-                    .copied()
-                    .unwrap_or_else(|| {
-                        self.funcs[usize::from(target_fn)].read(u64::from(target_reg), Width::B4)
-                            as u32
-                    });
-                let next = (cur & !mask) | (((value & width.mask()) as u32) << shift);
-                self.instance_regs
-                    .insert((inst_id, target_fn, target_reg), next);
-            } else {
-                self.funcs[usize::from(target_fn)].write(u64::from(target_reg), width, value);
-            }
-            return;
-        }
-        self.funcs[usize::from(func)].write(offset, width, value);
-    }
-}
-
-struct Am4DfView {
-    df: Rc<RefCell<Am4Df>>,
-    func: u8,
-}
-
-impl Device for Am4DfView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.df.borrow_mut().read(self.func, offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.df.borrow_mut().write(self.func, offset, width, value);
-    }
+    df.set(v2::SYSTEM_CFG_DF3, v2::SystemCfg3::DIES_PRESENT.val(1));
+    df.set(v2::INSTANCES, word(0x20));
+    // Zen 3 DXE turns the first set bit into the core whose SMN 0x2000_2fec it
+    // reads.
+    let cores = topology
+        .physical_ccds()
+        .fold(0, |bits, ccd| bits | (topology.core_mask(ccd) << (8 * ccd)));
+    df.set(v2::CORE_ENABLE, word(cores));
+    // `SmuV11` walks these to down-core or disable SMT.
+    df.set(v2::CCD_ENABLE, v2::CcdEnable::CCDS.val(topology.ccd_mask()));
+    df
 }
 
 /// PC/AT Port `0x61` (NMI Status and Control) with 15.085 us refresh toggle on bit 4.
@@ -1265,7 +1133,7 @@ pub struct Am4 {
     smn: SmnCell,
     pub host_bridge: HostBridge<Am4Smn>,
     pub iommu_pci: IommuPci<Am4Smn>,
-    df_views: [Am4DfView; 8],
+    df_funcs: [DfFunc; 8],
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     bus_a_fn0: PcieFunction,
     pub xhci: XhciController,
@@ -1366,11 +1234,7 @@ impl Am4 {
         let iommu_pci =
             IommuPci::new(iommu_did, smn.clone(), cpu.iommu_smn_base(), IOMMU_MMIO_LEN).with_msi();
 
-        let df = Rc::new(RefCell::new(Am4Df::new(topology, boot.dram)));
-        let df_views = std::array::from_fn(|f| Am4DfView {
-            df: df.clone(),
-            func: f as u8,
-        });
+        let df = Rc::new(RefCell::new(data_fabric(topology, boot.dram)));
 
         let mut pci_functions = BTreeMap::new();
         let mut add_fn = |bdf: Bdf, id: Identity, populated_rp: bool| {
@@ -1538,7 +1402,7 @@ impl Am4 {
             smn: SmnCell(smn),
             host_bridge,
             iommu_pci,
-            df_views,
+            df_funcs: DfFunc::all(&df),
             pci_functions,
             bus_a_fn0,
             xhci,
@@ -1823,7 +1687,7 @@ impl Am4 {
         }
         if bdf.bus == 0 && bdf.device == 0x18 && bdf.function < 8 {
             return Some(Hit::new(
-                &mut self.df_views[usize::from(bdf.function)],
+                &mut self.df_funcs[usize::from(bdf.function)],
                 reg,
                 "am4-df",
             ));

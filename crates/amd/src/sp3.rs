@@ -24,11 +24,12 @@ use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
 use crate::apob;
 use crate::brand::BrandString;
+use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v2, word};
 use crate::dram::Dram;
 use crate::dxio::Dxio;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus,
-    RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, decode_ecam,
+    CoreCount, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
+    SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
     AbPort, AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
@@ -714,228 +715,61 @@ impl SmnNode for Sp3Smn {
     }
 }
 
-/// Per-socket DF3 PCI node (`00:18.0..7` for Socket 0, `00:19.0..7` for Socket 1)
-/// with broadcast F0..F7 config space and F4 FICAA (`0x5c`) / FICAD (`0x98`).
-pub struct Df3Node {
-    funcs: [PcieFunction; 8],
-    indirect: Df3Indirect,
+/// The root bridges of all sockets, four each. Bus 0 and the FCH are at the
+/// last IOMS of the first.
+fn root_bridges(sockets: SocketCount) -> Vec<RootBridge> {
+    let step = 0x40 / sockets.get();
+    let ids = (0..u16::from(sockets.get()))
+        .flat_map(|socket| [0x1b, 0x18, 0x19, 0x1a].map(|ioms| FabricId(socket << 5 | ioms)));
+    ids.zip(0..)
+        .map(|(id, i)| RootBridge {
+            segment: 0,
+            buses: i * step..=i * step + (step - 1),
+            id,
+        })
+        .collect()
 }
 
-impl Df3Node {
-    pub fn new(generation: Sp3Gen, socket: u8, sockets: SocketCount, dram: Dram) -> Self {
-        let df_base_id: u16 = match generation {
+/// The data fabric of `socket`, whose root bridges are `own`, as the PSP
+/// leaves it.
+fn data_fabric(
+    generation: Sp3Gen,
+    sockets: SocketCount,
+    bridges: &[RootBridge],
+    own: &[RootBridge],
+    dram: Dram,
+) -> DataFabric {
+    let mut df = DataFabric::new(
+        DfGen::Df3,
+        match generation {
             Sp3Gen::Rome => 0x1490,
             Sp3Gen::Milan => 0x1650,
-        };
-        let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
-            let hdr = if f == 0 { 0x80 } else { 0x00 };
-            let mut func =
-                PcieFunction::new(Identity::amd(df_base_id + f as u16, 0x00, 0x06_00_00, hdr));
-            for i in 0..6 {
-                func.header.set_unused_bar(i);
-            }
-            func
-        });
-
-        let total_sockets = sockets.get();
-        let total_rbs = 4 * total_sockets;
-        let per_rb: u32 = 256 / u32::from(total_rbs);
-        let cfg_map = |dst: u32, base: u32, limit: u32| {
-            3 | ((dst & 0x3ff) << 4) | ((base & 0xff) << 16) | ((limit & 0xff) << 24)
-        };
-        // IOMS order matches 1P/2P SP3: primary FCH is IOMS 3 (0x1B) on bus 0x00.
-        let ioms_order: [u8; 4] = [0x1b, 0x18, 0x19, 0x1a];
-
-        funcs[0].write(0x040, Width::B4, 0x0000_0025); // FabricBlockInstanceCount
-        let mut k = 0u32;
-        for s in 0..total_sockets {
-            for &inst in &ioms_order {
-                let base = k * per_rb;
-                let limit = base + per_rb - 1;
-                let fid = (u32::from(s) << 5) | u32::from(inst);
-                funcs[0].write(
-                    0x0a0 + u64::from(k) * 4,
-                    Width::B4,
-                    u64::from(cfg_map(fid, base, limit)),
-                );
-                k += 1;
-            }
-        }
-        funcs[0].write(0x104, Width::B4, dram.df_hole().into());
-        funcs[0].write(0x110, Width::B4, 0x0000_0003); // DRAM base 0
-        funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
-        funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
-        funcs[0].write(0x204, Width::B4, 0x0000_dfff); // MMIO limit 0xdfff_ffff
-        funcs[0].write(0x208, Width::B4, (0x1b << 4) | 0x3); // -> IOMS 0x1b
-
-        // DF3 F1: F1x200[27]=OtherSocketPresent, F1x200[11:8]=NodeId, F1x200[7:0]=DiePresent bitmask;
-        // F1x204[23:16]=total root bridges, F1x204[7:0]=total dies.
-        let die_present_mask = (1u32 << total_sockets) - 1;
-        let f1_200 =
-            (u32::from(total_sockets > 1) << 27) | (u32::from(socket) << 8) | die_present_mask;
-        let f1_204 = (u32::from(total_rbs) << 16) | u32::from(total_sockets);
-        funcs[1].write(0x200, Width::B4, u64::from(f1_200));
-        funcs[1].write(0x204, Width::B4, u64::from(f1_204));
-
-        Self {
-            funcs,
-            indirect: Df3Indirect::new(socket, sockets, dram),
-        }
+        },
+    );
+    df.map_buses(bridges);
+    df.map_dram(dram);
+    df.map_mmio(&[(dram.tom() as u32..=0xdfff_ffff, bridges[0].id)]);
+    df.set(v2::INSTANCES, word(0x25));
+    for bridge in own {
+        df.set_instance(
+            (bridge.id.0 & 0x1f) as u8,
+            v2::FIRST_BUS,
+            word((*bridge.buses.start()).into()),
+        );
     }
-}
-
-impl DfNode for Df3Node {
-    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        if func == 4 && ((0x5c..0x60).contains(&offset) || (0x98..0x9c).contains(&offset)) {
-            return match offset & !3 {
-                0x5c => (u64::from(self.indirect.ficaa) >> ((offset & 3) * 8)) & width.mask(),
-                0x98 => self.indirect.read_ficad(offset, width),
-                _ => 0,
-            };
-        }
-        self.funcs[usize::from(func)].read(offset, width)
-    }
-
-    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        if func == 4 && ((0x5c..0x60).contains(&offset) || (0x98..0x9c).contains(&offset)) {
-            match offset & !3 {
-                0x5c => {
-                    let shift = (offset & 3) * 8;
-                    let mask = (width.mask() as u32) << shift;
-                    self.indirect.ficaa =
-                        (self.indirect.ficaa & !mask) | (((value as u32) << shift) & mask);
-                }
-                0x98 => self.indirect.write_ficad(offset, width, value),
-                _ => {}
-            }
-            return;
-        }
-        self.funcs[usize::from(func)].write(offset, width, value);
-    }
-
-    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
-        if func == 4 {
-            match offset & !3 {
-                0x5c => return Some("df3_ficaa".into()),
-                0x98 => {
-                    let (inst, f, reg) = self.indirect.target();
-                    return Some(format!("df3_ficad[inst={inst:#x},f{f},r={reg:#x}]"));
-                }
-                _ => {}
-            }
-        }
-        self.funcs[usize::from(func)].name(offset)
-    }
-
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
-        if seg != 0 {
-            return DfRoute::MasterAbort;
-        }
-        for i in 0..8u64 {
-            let val = self.funcs[0].read(0x0a0 + i * 4, Width::B4) as u32;
-            if (val & 3) != 3 {
-                continue;
-            }
-            let base = ((val >> 16) & 0xff) as u8;
-            let limit = ((val >> 24) & 0xff) as u8;
-            if bus >= base && bus <= limit {
-                let dst = ((val >> 4) & 0x3ff) as u16;
-                return DfRoute::Target((dst, base));
-            }
-        }
-        DfRoute::MasterAbort
-    }
-
-    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
-        for i in 0..16u64 {
-            let ctrl = self.funcs[0].read(0x208 + i * 16, Width::B4) as u32;
-            if (ctrl & 3) == 0 {
-                continue;
-            }
-            let ext = self.funcs[0].read(0x20c + i * 16, Width::B4) as u32;
-            let base = (self.funcs[0].read(0x200 + i * 16, Width::B4) << 16)
-                | (u64::from(ext & 0xff) << 48);
-            let limit = (self.funcs[0].read(0x204 + i * 16, Width::B4) << 16)
-                | 0xffff
-                | (u64::from((ext >> 16) & 0xff) << 48);
-            if addr >= base && addr <= limit {
-                let dst = ((ctrl >> 4) & 0x3ff) as u16;
-                return DfRoute::Target(dst);
-            }
-        }
-        DfRoute::MasterAbort
-    }
-}
-
-/// Per-instance DF3 indirect register store (`00:18/19.4` FICAA `0x5c` / FICAD `0x98`).
-struct Df3Indirect {
-    /// `(instance_id, func, aligned_reg) -> value`
-    regs: BTreeMap<(u8, u8, u16), u32>,
-    /// Current FICAA register value.
-    ficaa: u32,
-}
-
-impl Df3Indirect {
-    fn new(socket: u8, sockets: SocketCount, dram: Dram) -> Self {
-        let mut regs = BTreeMap::new();
-        let total_sockets = sockets.get();
-        let total_rbs = 4 * total_sockets;
-        let per_rb: u32 = 256 / u32::from(total_rbs);
-        let ioms_order: [u8; 4] = [0x1b, 0x18, 0x19, 0x1a];
-
-        // This socket's 4 IOMS bus bases at F0x84[7:0]:
-        for (rb_idx, &inst) in ioms_order.iter().enumerate() {
-            let global_rb = u32::from(socket) * 4 + rb_idx as u32;
-            regs.insert((inst, 0, 0x084), global_rb * per_rb);
-        }
-        // CCM0 (inst 0x10) F0xA0..BC CfgAddressMap[0..total_rbs]:
-        let cfg_map = |dst: u32, base: u32, limit: u32| {
-            3 | ((dst & 0x3ff) << 4) | ((base & 0xff) << 16) | ((limit & 0xff) << 24)
-        };
-        let mut k = 0u32;
-        for s in 0..total_sockets {
-            for &inst in &ioms_order {
-                let base = k * per_rb;
-                let limit = base + per_rb - 1;
-                let fid = (u32::from(s) << 5) | u32::from(inst);
-                regs.insert((0x10, 0, 0x0a0 + (k as u16) * 4), cfg_map(fid, base, limit));
-                k += 1;
-            }
-        }
-        // DRAM hole control (inst 0x1e, F0x104)
-        regs.insert((0x1e, 0, 0x104), dram.df_hole());
-        // DRAM base/limit 0 (inst 0x1e, F0x110/0x114)
-        regs.insert((0x1e, 0, 0x110), 0x0000_0003);
-        regs.insert((0x1e, 0, 0x114), dram.df_limit() << 12);
-        Self { regs, ficaa: 0 }
-    }
-
-    fn target(&self) -> (u8, u8, u16) {
-        let inst = ((self.ficaa >> 16) & 0xff) as u8;
-        let func = ((self.ficaa >> 11) & 0x7) as u8;
-        let reg = (self.ficaa & 0x7fc) as u16;
-        (inst, func, reg)
-    }
-
-    fn read_ficad(&self, offset: u64, width: Width) -> u64 {
-        let key = self.target();
-        let val = self.regs.get(&key).copied().unwrap_or(0);
-        let shift = (offset & 3) * 8;
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write_ficad(&mut self, offset: u64, width: Width, value: u64) {
-        let key = self.target();
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        let cur = if width == Width::B4 {
-            0
-        } else {
-            self.regs.get(&key).copied().unwrap_or(0)
-        };
-        self.regs.insert(key, (cur & !mask) | shifted);
-    }
+    // The number of the node is in SystemCfg as well. Its place isn't known, and
+    // vendor firmware doesn't read it.
+    let nodes = u32::from(sockets.get());
+    df.set(
+        v2::SYSTEM_CFG_DF3,
+        v2::SystemCfg3::DIES_PRESENT.val((1 << nodes) - 1)
+            + v2::SystemCfg3::OTHER_SOCKET.val(nodes - 1),
+    );
+    df.set(
+        v2::COMPONENTS,
+        v2::Components::DIES.val(nodes) + v2::Components::ROOT_BRIDGES.val(bridges.len() as u32),
+    );
+    df
 }
 
 /// FCH ACPI MMIO (`0xfed8_0000`, 8 KiB) with SMI status/control and PM registers.
@@ -1086,7 +920,7 @@ pub struct Sp3 {
     pub spi: AmdSpi100Controller,
     flash_win: FlashWindow,
     pub boot: PspBootImage,
-    pub fabric: ServerFabric<Sp3Smn, Df3Node>,
+    pub fabric: ServerFabric<Sp3Smn>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     mmconf_base: u64,
@@ -1195,25 +1029,29 @@ impl Sp3 {
         let total_rbs = 4 * sockets.get();
         let per_rb: u8 = (256u16 / u16::from(total_rbs)) as u8;
         let mut fabric = ServerFabric::new();
-        for s in 0..sockets.get() {
+        let bridges = root_bridges(sockets);
+        for (s, own) in (0..).zip(bridges.chunks(4)) {
             let mut smn_inner = Sp3Smn::new(config.generation, flash.clone(), cores);
             if s > 0 {
                 smn_inner.set_peer_socket();
             }
             let smn = Rc::new(RefCell::new(smn_inner));
-            let df = Df3Node::new(config.generation, s, sockets, boot.dram);
-            let node_idx = fabric.add_node(s, 0, usize::from(s) * cores, Rc::clone(&smn), df);
-            const IOMS_ORDER: [u16; 4] = [0x1b, 0x18, 0x19, 0x1a];
-            for rb in 0..4u8 {
-                let bus = (s * 4 + rb).wrapping_mul(per_rb);
-                let ioms = IOMS_ORDER[usize::from(rb)];
+            let df = data_fabric(config.generation, sockets, &bridges, own, boot.dram);
+            let node_idx = fabric.add_node(
+                s,
+                0,
+                usize::from(s) * cores,
+                Rc::clone(&smn),
+                Rc::new(RefCell::new(df)),
+            );
+            for bridge in own {
+                let bus = *bridge.buses.start();
                 // NBIO/IOHC SMN bank ordinal is `ioms - 0x18` (IOMS 0x1B -> bank 3, 0x18 -> 0, ...).
-                let bank = (ioms - 0x18) as u8;
+                let bank = (bridge.id.0 & 0x1f) as u8 - 0x18;
                 let smn_base = 0x13f0_0000 + u32::from(bank) * 0x10_0000;
-                let fabric_id = (u16::from(s) << 5) | ioms;
                 fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
-                    fabric_id,
+                    bridge.id,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: bank,

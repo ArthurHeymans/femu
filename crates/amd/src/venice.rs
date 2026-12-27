@@ -6,7 +6,6 @@
 //! SMU, MPIO, PSP, SPI, CXL, IPMI, and PXE activity.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -34,10 +33,11 @@ use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 use crate::apob::CxlApobRegion;
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
 use crate::brand::BrandString;
+use crate::df::{DataFabric, DfGen, DfReg, FabricId, RootBridge, v2, v4, word};
 use crate::dram::Dram;
 use crate::fabric::{
-    DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
-    ServerFabric, SocketCount, SocketTopology, decode_ecam,
+    EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric,
+    SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchPmioPort, FchSmiStatusMmio,
@@ -375,216 +375,86 @@ impl Device for S5ResetStatus {
     }
 }
 
-/// Data Fabric v4.5 (Wh) PCI device group (`00:18..1B.0..7` per IOD).
-///
-/// Supports direct broadcast accesses and FICAA (`F4x08C`) / FICAD (`F4x0B8`)
-/// instance-targeted indirect accesses, pre-populated with Venice topology and
-/// 32-slot 56-bit `F7x200` DRAM address maps.
-pub struct DataFabricIod {
-    socket: u8,
-    die: u8,
-    ficaa: u32,
-    /// Broadcast registers keyed by `(func, offset)`.
-    regs: BTreeMap<(u8, u16), u32>,
-    /// Instance-specific registers keyed by `(instance, func, offset)`.
-    inst_regs: BTreeMap<(u8, u8, u16), u32>,
+/// The DRAM rule of Venice, with whole addresses in two words each: base, limit
+/// and control.
+const DRAM_LIMIT_LOW: DfReg = DfReg::new(7, 0x208);
+const DRAM_LIMIT_HIGH: DfReg = DfReg::new(7, 0x20c);
+const DRAM_CONTROL: DfReg<v4::DramControl::Register> = DfReg::new(7, 0x210);
+
+/// SystemFabricIdMask1 and 2: where the socket is in a fabric ID.
+const ID_SHIFTS: DfReg = DfReg::new(4, 0x1b4);
+const ID_MASKS: DfReg = DfReg::new(4, 0x1b8);
+
+/// What the IDs of a die's components begin with.
+fn die_id(socket: u8, die: u8) -> u16 {
+    u16::from(socket) << 7 | u16::from(die) << 6
 }
 
-impl DataFabricIod {
-    fn new(socket: u8, die: u8, total_sockets: u8, dies_per_socket: u8, dram: Dram) -> Self {
-        let mut regs = BTreeMap::new();
-        let mut inst_regs = BTreeMap::new();
-
-        // SystemCfg (F4x180): OtherSocketPresent in bit 8.
-        regs.insert((4, 0x180), u32::from(total_sockets > 1) << 8);
-        // SystemFabricIdMask1 (F4x1B4: SocketIdShift=7 in [11:8]) &
-        // SystemFabricIdMask2 (F4x1B8: SocketIdMask=0x80 in [31:16]).
-        regs.insert((4, 0x1b4), (7 << 8) | 6);
-        regs.insert((4, 0x1b8), (0x0080 << 16) | 0x0040);
-
-        // SystemCfg (F0x44): broadcast value
-        let total_nodes = u32::from(total_sockets) * u32::from(dies_per_socket);
-        regs.insert((0, 0x44), (1 << 6) | total_nodes);
-
-        // Pre-populate F0x44 (enabled bit 6) and F0x50 (FabricID in [15:8])
-        // for IOS/IOM/CCM/CS instances (matches Venice B0/A0 DFv4.5).
-        let die_fid_base = (u32::from(socket) << 7) | (u32::from(die) << 6);
-        for inst in 0..0x40u8 {
-            let fid = die_fid_base | u32::from(inst);
-            inst_regs.insert((inst, 0, 0x44), 1 << 6);
-            inst_regs.insert((inst, 0, 0x50), (fid << 8) | 0x0e);
-        }
-
-        // Pre-populate CfgAddrMap (F0xC80..F0xCFF) for all 3 SP7 IOS root bridges per IOD
-        // across all sockets (socket s uses PCI segment s):
-        //   IOD0 (IOS 0x26..0x28): buses 0x00..0x1F, 0x20..0x3F, 0x40..0x7F
-        //   IOD1 (IOS 0x66..0x68): buses 0x80..0x9F, 0xA0..0xBF, 0xC0..0xFF
-        let rbs_per_iod: u32 = 3;
-        let mut pair = 0u16;
-        for s in 0..u32::from(total_sockets.max(1)) {
-            for d in 0..u32::from(dies_per_socket.max(1)) {
-                let die_base = d * 0x80;
-                for rb in 0..rbs_per_iod {
-                    let bus_base = die_base + rb * 0x20;
-                    let bus_lim = if rb + 1 == rbs_per_iod {
-                        die_base + 0x7f
-                    } else {
-                        bus_base + 0x1f
-                    };
-                    let dst_fid = (s << 7) | (d << 6) | (0x26 + rb);
-                    regs.insert((0, 0xc80 + pair * 8), (bus_base << 16) | (s << 8) | 3);
-                    regs.insert((0, 0xc84 + pair * 8), (bus_lim << 16) | dst_fid);
-                    pair += 1;
-                }
-            }
-        }
-
-        // Pre-populate Venice DramHoleControl (F7x104 & F0x104): DramHoleValid=1, Base=TOM[31:24].
-        // Also pre-populate default MMIO rule 0 (below-4G MMIO -> primary IOS 0x26) as ABL leaves it.
-        regs.insert((0, 0xd80), dram.df_mmio_base());
-        regs.insert((0, 0xd84), 0x0000_ffff);
-        regs.insert((0, 0xd88), (0x26 << 16) | 0x3);
-        let dram_hole_ctl = dram.df_hole();
-        regs.insert((7, 0x104), dram_hole_ctl);
-        regs.insert((0, 0x104), dram_hole_ctl);
-
-        // Pre-populate Venice 56-bit DRAM Address Map slot 0 at F7x200..F7x210 (stride 0x20):
-        //   +0x00 DramBaseLow  = 0
-        //   +0x04 DramBaseHigh = 0
-        //   +0x08 DramLimitLow = (top - 1) low 32
-        //   +0x0C DramLimitHigh = (top - 1) high 24
-        //   +0x10 DramAddressCtl = AddrRngVal (bit 0) | the hole (bit 1, assumed
-        //           to be as before Venice) | DstFabricID << 16
-        let limit = dram.top() - 1;
-        regs.insert((7, 0x200), 0);
-        regs.insert((7, 0x204), 0);
-        regs.insert((7, 0x208), limit as u32);
-        regs.insert((7, 0x20c), ((limit >> 32) & 0x00ff_ffff) as u32);
-        regs.insert((7, 0x210), dram.df4_valid() | (die_fid_base << 16));
-
-        Self {
-            socket,
-            die,
-            ficaa: 0,
-            regs,
-            inst_regs,
-        }
-    }
-
-    fn read_func(&self, func: u8, offset: u16) -> u32 {
-        match (func, offset) {
-            (f, 0x00) => {
-                // AMD Venice Data Fabric PCI device IDs (1022:166A + func)
-                let dev_id = 0x166au32 + u32::from(f);
-                (dev_id << 16) | u32::from(AMD_VENDOR)
-            }
-            (_, 0x08) => 0x0600_0000, // Host bridge class
-            (_, 0x0c) => 0x0080_0000, // Multi-function
-            (4, 0x8c) => self.ficaa,
-            (4, 0xb8) => {
-                let target_off = (((self.ficaa >> 1) & 0x3ff) << 2) as u16;
-                let target_func = ((self.ficaa >> 11) & 7) as u8;
-                let inst = ((self.ficaa >> 16) & 0xff) as u8;
-                if let Some(&v) = self.inst_regs.get(&(inst, target_func, target_off)) {
-                    v
-                } else {
-                    self.regs
-                        .get(&(target_func, target_off))
-                        .copied()
-                        .unwrap_or(0)
-                }
-            }
-            _ => self.regs.get(&(func, offset)).copied().unwrap_or(0),
-        }
-    }
-
-    fn write_func(&mut self, func: u8, offset: u16, value: u32) {
-        match (func, offset) {
-            (4, 0x8c) => self.ficaa = value,
-            (4, 0xb8) => {
-                let target_off = (((self.ficaa >> 1) & 0x3ff) << 2) as u16;
-                let target_func = ((self.ficaa >> 11) & 7) as u8;
-                let inst = ((self.ficaa >> 16) & 0xff) as u8;
-                if (self.ficaa & 1) != 0 {
-                    self.inst_regs
-                        .insert((inst, target_func, target_off), value);
-                } else {
-                    self.regs.insert((target_func, target_off), value);
-                }
-            }
-            _ => {
-                self.regs.insert((func, offset), value);
-            }
-        }
-    }
-
-    fn label(&self, func: u8, offset: u16) -> String {
-        format!("df_s{}d{}_f{func}[{offset:#05x}]", self.socket, self.die)
-    }
+/// The root bridges of all I/O dies, three each. A socket has a segment.
+fn root_bridges(sockets: u8, dies_per_socket: u8) -> Vec<RootBridge> {
+    let dies = (0..sockets).flat_map(|s| (0..dies_per_socket).map(move |d| (s, d)));
+    dies.flat_map(|(socket, die)| {
+        let first = die * 0x80;
+        let buses = [
+            first..=first + 0x1f,
+            first + 0x20..=first + 0x3f,
+            first + 0x40..=first + 0x7f,
+        ];
+        (0x26..).zip(buses).map(move |(ios, buses)| RootBridge {
+            segment: socket.into(),
+            buses,
+            id: FabricId(die_id(socket, die) | ios),
+        })
+    })
+    .collect()
 }
 
-impl DfNode for DataFabricIod {
-    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        let aligned = (offset & !3) as u16;
-        let shift = (offset & 3) * 8;
-        let v = DataFabricIod::read_func(self, func, aligned);
-        (u64::from(v) >> shift) & width.mask()
-    }
+/// The data fabric of an I/O die as the PSP leaves it. No vendor firmware has
+/// confirmed it.
+fn data_fabric(
+    (socket, die): (u8, u8),
+    (sockets, dies_per_socket): (u8, u8),
+    bridges: &[RootBridge],
+    dram: Dram,
+) -> DataFabric {
+    let mut df = DataFabric::new(DfGen::Df45, 0x166a);
+    df.map_buses(bridges);
+    df.map_mmio(&[(dram.tom() as u32..=0xffff_ffff, bridges[0].id)]);
 
-    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        let aligned = (offset & !3) as u16;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let cur = if width == Width::B4 {
-            0
-        } else {
-            DataFabricIod::read_func(self, func, aligned)
-        };
-        let next = (cur & !mask) | (((value as u32) << shift) & mask);
-        DataFabricIod::write_func(self, func, aligned, next);
-    }
+    let hole = || v2::DramHole::VALID::SET + v2::DramHole::BASE.val((dram.tom() >> 24) as u32);
+    df.set(v2::DRAM_HOLE, hole());
+    df.set(v4::DRAM_HOLE, hole());
+    let last = dram.top() - 1;
+    df.set(DRAM_LIMIT_LOW, word(last as u32));
+    df.set(DRAM_LIMIT_HIGH, word((last >> 32) as u32));
+    df.set(
+        DRAM_CONTROL,
+        // The hole is assumed to be where it was before Venice.
+        v4::DramControl::VALID::SET
+            + v4::DramControl::HOLE.val(dram.tom2().is_some().into())
+            + v4::DramControl::DESTINATION.val(die_id(socket, die).into()),
+    );
 
-    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
-        Some(self.label(func, (offset & !3) as u16))
+    df.set(
+        v4::SYSTEM_CFG,
+        v4::SystemCfg::OTHER_SOCKET.val((sockets > 1).into()),
+    );
+    df.set(ID_SHIFTS, word(7 << 8 | 6));
+    df.set(ID_MASKS, word(0x0080 << 16 | 0x0040));
+    // Bit 6: the instance is there.
+    let nodes = u32::from(sockets) * u32::from(dies_per_socket);
+    df.set(v4::INSTANCE_INFO, word(1 << 6 | nodes));
+    for instance in 0..0x40 {
+        let id = die_id(socket, die) | u16::from(instance);
+        df.set_instance(instance, v4::INSTANCE_INFO, word(1 << 6));
+        df.set_instance(
+            instance,
+            v4::INSTANCE_ID,
+            // Turin has the instance here. Why Venice should have 0Eh isn't known.
+            v4::InstanceId::FABRIC_ID.val(id.into()) + v4::InstanceId::INSTANCE.val(0x0e),
+        );
     }
-
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
-        for i in 0..16u16 {
-            let base_reg = DataFabricIod::read_func(self, 0, 0xc80 + i * 8);
-            if (base_reg & 3) != 3 {
-                continue;
-            }
-            let r_seg = ((base_reg >> 8) & 0xff) as u16;
-            let r_base = ((base_reg >> 16) & 0xff) as u8;
-            let limit_reg = DataFabricIod::read_func(self, 0, 0xc84 + i * 8);
-            let r_limit = ((limit_reg >> 16) & 0xff) as u8;
-            if r_seg == seg && bus >= r_base && bus <= r_limit {
-                let dst = (limit_reg & 0xff) as u16;
-                return DfRoute::Target((dst, r_base));
-            }
-        }
-        DfRoute::MasterAbort
-    }
-
-    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
-        for i in 0..32u16 {
-            let ctrl = DataFabricIod::read_func(self, 0, 0xd88 + i * 16);
-            if (ctrl & 3) == 0 {
-                continue;
-            }
-            let ext = DataFabricIod::read_func(self, 0, 0xd8c + i * 16);
-            let base = (u64::from(DataFabricIod::read_func(self, 0, 0xd80 + i * 16)) << 16)
-                | (u64::from(ext & 0xff) << 48);
-            let limit = (u64::from(DataFabricIod::read_func(self, 0, 0xd84 + i * 16)) << 16)
-                | 0xffff
-                | (u64::from((ext >> 16) & 0xff) << 48);
-            if addr >= base && addr <= limit {
-                let dst = ((ctrl >> 16) & 0xff) as u16;
-                return DfRoute::Target(dst);
-            }
-        }
-        DfRoute::MasterAbort
-    }
+    df
 }
 
 /// PCI Device handle for Qilian FCH SMBus (`00:14.0`) and LPC/eSPI (`00:14.3`).
@@ -710,7 +580,7 @@ pub struct Venice {
     pub flash: NorFlash,
     pub boot: PspBootImage,
     /// Multi-socket/multi-IOD Venice fabric (DF nodes, SMNs, Host Bridges, IOMMUs, NBIO IOAPICs, PSP BARs, secondary FCHs).
-    pub fabric: ServerFabric<VeniceSmn, DataFabricIod>,
+    pub fabric: ServerFabric<VeniceSmn>,
     /// Qilian FCH PCI config functions (`00:14.0` SMBus, `00:14.3` LPC/eSPI).
     fch_smbus: FchPciFunc,
     fch_lpc: FchPciFunc,
@@ -842,6 +712,7 @@ impl Venice {
         let sockets = config.sockets.max(1);
         let dies_per_socket = config.dies_per_socket.max(1);
         let cores_per_socket = config.cores.clamp(1, MAX_CORES);
+        let bridges = root_bridges(sockets, dies_per_socket);
         let mut fabric = ServerFabric::new();
         for s in 0..sockets {
             for d in 0..dies_per_socket {
@@ -850,19 +721,17 @@ impl Venice {
                 // Only IOD0 carries CCDs in the synthetic APOB; IOD1 must not alias IOD0's cores.
                 smn_val.cores_per_ccd = if d == 0 { cores_per_socket as u32 } else { 0 };
                 let smn = Rc::new(RefCell::new(smn_val));
-                let df = DataFabricIod::new(s, d, sockets, dies_per_socket, boot.dram);
+                let df = data_fabric((s, d), (sockets, dies_per_socket), &bridges, boot.dram);
                 let base_cpu = usize::from(s) * cores_per_socket;
-                let node_idx = fabric.add_node(s, d, base_cpu, Rc::clone(&smn), df);
-                let die_base_bus = d.wrapping_mul(0x80);
-                for rb in 0..3u8 {
-                    let bus = die_base_bus.wrapping_add(rb.wrapping_mul(0x20));
-                    let seg_bus = PciSegBus::new(u16::from(s), bus);
+                let node_idx =
+                    fabric.add_node(s, d, base_cpu, Rc::clone(&smn), Rc::new(RefCell::new(df)));
+                for (rb, bridge) in (0u8..).zip(bridges.iter().skip(idx * 3).take(3)) {
+                    let bus = *bridge.buses.start();
+                    let seg_bus = PciSegBus::new(bridge.segment, bus);
                     let smn_base = VENICE_IOMMU_SMN_BASE + u32::from(rb) * 0x10_0000;
-                    let fabric_id =
-                        (u16::from(s) << 7) | (u16::from(d) << 6) | u16::from(0x26 + rb);
                     fabric.add_root_bridge_routed(
                         seg_bus,
-                        fabric_id,
+                        bridge.id,
                         RootBridgeSlot {
                             node: node_idx,
                             rb_on_node: rb,

@@ -16,6 +16,7 @@ pub mod am4_topology;
 pub mod apob;
 pub mod apob_v2;
 mod brand;
+pub mod df;
 pub mod dram;
 mod dxio;
 pub mod fabric;
