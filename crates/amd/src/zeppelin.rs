@@ -948,22 +948,27 @@ impl DataFabric {
         }
     }
 
+    /// What FICAA names: the instance, unless it is all of them, the function
+    /// and the register.
+    fn target(&self) -> (Option<u8>, u8, u16) {
+        let inst = (self.ficaa & 1 != 0).then_some((self.ficaa >> 16) as u8);
+        let func = ((self.ficaa >> 11) & 0x7) as u8;
+        (inst, func, (self.ficaa & 0x7fc) as u16)
+    }
+
+    fn indirect_word(&mut self) -> u32 {
+        let (inst, func, reg) = self.target();
+        let own = inst.and_then(|inst| self.indirect.get(&(inst, func, reg)).copied());
+        own.unwrap_or_else(|| self.funcs[usize::from(func)].read(reg.into(), Width::B4) as u32)
+    }
+
     fn read_fn(&mut self, func: usize, offset: u64, width: Width) -> u64 {
         if func == 4 && (offset & !3) == 0x5c {
             let shift = (offset & 3) * 8;
             return (u64::from(self.ficaa) >> shift) & width.mask();
         }
         if func == 4 && (offset & !3) == 0x98 {
-            let inst = ((self.ficaa >> 16) & 0xff) as u8;
-            let target_fn = ((self.ficaa >> 11) & 0x7) as u8;
-            let target_reg = (self.ficaa & 0x7fc) as u16;
-            let val = self
-                .indirect
-                .get(&(inst, target_fn, target_reg))
-                .copied()
-                .unwrap_or_else(|| {
-                    self.funcs[target_fn as usize].read(u64::from(target_reg), Width::B4) as u32
-                });
+            let val = self.indirect_word();
             let shift = (offset & 3) * 8;
             return (u64::from(val) >> shift) & width.mask();
         }
@@ -978,18 +983,22 @@ impl DataFabric {
             return;
         }
         if func == 4 && (offset & !3) == 0x98 {
-            let inst = ((self.ficaa >> 16) & 0xff) as u8;
-            let target_fn = ((self.ficaa >> 11) & 0x7) as u8;
-            let target_reg = (self.ficaa & 0x7fc) as u16;
+            let (inst, target_fn, target_reg) = self.target();
             let shift = (offset & 3) * 8;
             let mask = (width.mask() as u32) << shift;
-            let cur = self
-                .indirect
-                .get(&(inst, target_fn, target_reg))
-                .copied()
-                .unwrap_or(0);
-            let next = (cur & !mask) | (((value as u32) << shift) & mask);
-            self.indirect.insert((inst, target_fn, target_reg), next);
+            let next = self.indirect_word() & !mask | ((value as u32) << shift) & mask;
+            match inst {
+                Some(inst) => {
+                    self.indirect.insert((inst, target_fn, target_reg), next);
+                }
+                None => {
+                    self.funcs[usize::from(target_fn)].write(
+                        target_reg.into(),
+                        Width::B4,
+                        next.into(),
+                    );
+                }
+            }
             return;
         }
         self.funcs[func].write(offset, width, value);
