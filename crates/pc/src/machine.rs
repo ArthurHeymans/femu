@@ -3,7 +3,7 @@
 
 use std::io;
 
-use femu_bus::{Clock, Device, Hit, HitKind, Width};
+use femu_bus::{Clock, Device, FaultSpace, Faults, Hit, HitKind, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
@@ -44,6 +44,15 @@ enum Space {
     Io,
 }
 
+impl From<Space> for FaultSpace {
+    fn from(space: Space) -> Self {
+        match space {
+            Space::Memory => Self::Memory,
+            Space::Io => Self::Io,
+        }
+    }
+}
+
 enum Target<'a> {
     Device(Hit<'a>),
     AbsentPciFunction,
@@ -82,6 +91,7 @@ pub struct Machine<C: Chipset> {
     /// overridden on AMD PSP platforms where the reset image is loaded in RAM).
     reset_cs_base: u64,
     pub(crate) decode_cache: DecodeCache,
+    jitter: Option<Jitter>,
     pub system: System<C>,
 }
 
@@ -140,10 +150,48 @@ pub struct System<C: Chipset> {
     /// Waiting may move the clock no further than this.
     skip_limit_ns: u64,
     idle_time_reads: u32,
+    /// Whether processors besides the current one execute instructions.
+    others_run: bool,
     fetched_unmapped: Option<u64>,
     /// WRMSR wrote `SMM_BASE`, which the processor holds a copy of.
     smbase_written: bool,
     trace_error: Option<io::Error>,
+    /// Registers that are broken.
+    pub faults: Faults,
+}
+
+/// Stalls of single processors at random, as cache misses, SMIs and different
+/// clocks cause them. Without, all run in step and a race always ends the
+/// same way.
+struct Jitter {
+    /// The xorshift generator's state, never 0.
+    state: u64,
+    /// Steps each processor still sits out.
+    stalled: Vec<u32>,
+}
+
+impl Jitter {
+    /// A processor stalls once in this many steps on average.
+    const EVERY: u64 = 1 << 9;
+    /// The longest stall is two to this power of steps.
+    const LONGEST: u64 = 14;
+
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    fn stalls(&mut self, index: usize) -> bool {
+        if self.stalled[index] == 0 && self.next().is_multiple_of(Self::EVERY) {
+            let length = 1 << (self.next() % (Self::LONGEST + 1));
+            self.stalled[index] = (self.next() % length) as u32 + 1;
+        }
+        let stalls = self.stalled[index] != 0;
+        self.stalled[index] = self.stalled[index].saturating_sub(1);
+        stalls
+    }
 }
 
 impl<C: Chipset> Machine<C> {
@@ -198,6 +246,7 @@ impl<C: Chipset> Machine<C> {
             reset_msrs: msrs.clone(),
             reset_cs_base: 0xffff_0000,
             decode_cache,
+            jitter: None,
             mwait_deadline: 0,
             system: System {
                 chipset,
@@ -218,9 +267,11 @@ impl<C: Chipset> Machine<C> {
                 fast_forward: false,
                 skip_limit_ns: u64::MAX,
                 idle_time_reads: 0,
+                others_run: false,
                 fetched_unmapped: None,
                 smbase_written: false,
                 trace_error: None,
+                faults: Faults::default(),
             },
         }
     }
@@ -234,6 +285,15 @@ impl<C: Chipset> Machine<C> {
     pub fn set_fast_forward(&mut self, enabled: bool) {
         self.system.fast_forward = enabled;
         self.system.idle_time_reads = 0;
+    }
+
+    /// Stalls single processors at random from now on. A seed always gives the
+    /// same stalls.
+    pub fn set_jitter(&mut self, seed: u64) {
+        self.jitter = Some(Jitter {
+            state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            stalled: vec![0; self.cpus.len()],
+        });
     }
 
     /// Lets fast-forwarding move the clock up to `limit_ns`, when something
@@ -277,10 +337,22 @@ impl<C: Chipset> Machine<C> {
             }
         }
 
+        let running = (self.waiting.iter().zip(&self.cpus))
+            .zip(&self.system.cores)
+            .filter(|((waiting, cpu), core)| !**waiting && !cpu.halted && !core.cc6)
+            .count();
+        self.system.others_run = running > 1;
         let mut any_retired = false;
         let mut any_interruptible_halt = false;
         for index in 0..self.cpus.len() {
             if self.waiting[index] {
+                continue;
+            }
+            if let Some(jitter) = &mut self.jitter
+                && !self.cpus[index].halted
+                && jitter.stalls(index)
+            {
+                any_retired = true;
                 continue;
             }
             match self.step_cpu(index)? {
@@ -786,6 +858,7 @@ impl<C: Chipset> System<C> {
             Space::Memory => ("MEM", 8),
             Space::Io => ("IO ", 4),
         };
+        let mut lost = false;
         let (value, target) = match hit {
             Some(hit) => {
                 match (hit.kind, write) {
@@ -804,10 +877,17 @@ impl<C: Chipset> System<C> {
                 }
                 let value = match write {
                     Some(value) => {
-                        hit.device.write(hit.offset, width, value & width.mask());
+                        lost = hit.kind != HitKind::Ram && self.faults.loses(space.into(), addr);
+                        if !lost {
+                            hit.device.write(hit.offset, width, value & width.mask());
+                        }
                         value
                     }
-                    None => hit.device.read(hit.offset, width),
+                    None if hit.kind == HitKind::Ram => hit.device.read(hit.offset, width),
+                    None => {
+                        let value = hit.device.read(hit.offset, width);
+                        self.faults.read(space.into(), addr, value)
+                    }
                 };
                 if hit.kind != HitKind::Register {
                     return value & width.mask();
@@ -878,8 +958,9 @@ impl<C: Chipset> System<C> {
         };
         let op = format!("{op}{}", suffix(width));
         let value_digits = width.bytes() as usize * 2;
+        let note = if lost { "  (lost)" } else { "" };
         self.log(format_args!(
-            "{name} {op:6} {addr:0digits$x} {arrow} {value:0value_digits$x}  {target}"
+            "{name} {op:6} {addr:0digits$x} {arrow} {value:0value_digits$x}  {target}{note}"
         ));
         value
     }
@@ -1046,12 +1127,19 @@ impl<C: Chipset> Env for System<C> {
                 }
             }
         };
+        let value = self.faults.read(FaultSpace::Msr, index.into(), value);
         self.log(format_args!("MSR read   {index:08x} => {value:016x}{note}"));
         Some(value)
     }
 
     fn wrmsr(&mut self, index: u32, value: u64) -> Option<()> {
         self.pages.forget();
+        if self.faults.loses(FaultSpace::Msr, index.into()) {
+            self.log(format_args!(
+                "MSR write  {index:08x} <= {value:016x}  (lost)"
+            ));
+            return Some(());
+        }
         if (0x800..=0x83f).contains(&index) {
             let apic_base = self.msrs.read(self.current, IA32_APIC_BASE).unwrap_or(0);
             if ApicMode::from_msr(apic_base) != ApicMode::X2Apic {
@@ -1128,7 +1216,8 @@ impl<C: Chipset> Env for System<C> {
 
     fn rdtsc(&mut self) -> u64 {
         let now = self.clock.now();
-        if !self.fast_forward || self.skip_limit_ns <= now {
+        // The time another processor needs for its work must not be skipped.
+        if !self.fast_forward || self.others_run || self.skip_limit_ns <= now {
             self.clock.advance(NANOSECONDS_PER_IO);
         } else {
             self.idle_time_reads = self.idle_time_reads.saturating_add(1);

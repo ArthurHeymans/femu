@@ -5,6 +5,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::rc::Rc;
 
+use femu_amd::dram::Dram;
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::{self, Sp3Gen};
 use femu_amd::sp3::{Sp3, Sp3Config};
@@ -15,6 +16,7 @@ use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily, WireBackend};
 use femu_spi::NorFlash;
 
 pub struct S8030Options {
+    pub dram: Dram,
     pub generation: Sp3Gen,
     pub sockets: SocketCount,
     pub cores: CoreCount,
@@ -43,7 +45,7 @@ pub fn chipset(
     live_kcs: Option<S8030LiveKcs>,
 ) -> Result<Sp3, Box<dyn Error>> {
     let image = flash.snapshot(0, flash.len());
-    let boot = psp_boot::load_sp3_boot_image(&image, opts.generation)?;
+    let boot = psp_boot::load_sp3_boot_image(&image, opts.generation)?.with_dram(opts.dram)?;
     eprintln!(
         "s8030 ({:?}): EFS@{:#x} rom_page={} loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x}, APOB at {:?}, cores={}",
         opts.generation,

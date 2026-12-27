@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io::Write;
 use std::ops::Range;
 
+use femu_amd::dram::Dram;
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::psp_boot::{self, PspBootSlot};
 use femu_amd::zeppelin::{Zeppelin, ZeppelinConfig};
@@ -14,6 +15,7 @@ use femu_spi::amd::AmdSpi100Config;
 use femu_spi::flash::NorFlash;
 
 pub struct Mj11Options {
+    pub dram: Dram,
     pub cores: CoreCount,
     pub sockets: SocketCount,
     pub slot: Option<PspBootSlot>,
@@ -33,7 +35,7 @@ pub fn chipset(
     wire: Box<dyn WireBackend>,
 ) -> Result<Zeppelin, Box<dyn Error>> {
     let image = flash.snapshot(0, flash.len());
-    let boot = psp_boot::load_psp_boot_image_with_slot(&image, opts.slot)?;
+    let boot = psp_boot::load_psp_boot_image_with_slot(&image, opts.slot)?.with_dram(opts.dram)?;
     eprintln!(
         "mj11: PSP loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x} (flash {:#x}, slot={:?}), APOB at {:?}, cores={}",
         boot.reset_image.len(),

@@ -31,9 +31,10 @@ use femu_pci::{
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
-use crate::apob::{CxlApobRegion, HoleType, MemoryHole};
+use crate::apob::CxlApobRegion;
 use crate::apob_v2::{VeniceApobConfig, build_venice_apob_v2};
 use crate::brand::BrandString;
+use crate::dram::Dram;
 use crate::fabric::{
     DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus, RootBridgeSlot,
     ServerFabric, SocketCount, SocketTopology, decode_ecam,
@@ -65,9 +66,6 @@ const I2C_SOURCES: [u8; 4] = [0x70, 0x71, 0x72, 0x73];
 pub const SIGNATURE: u32 = 0x00b5_0f01;
 
 const AMD_VENDOR: u16 = 0x1022;
-
-/// Default low RAM size (2 GiB).
-pub const DEFAULT_TOM: u64 = 0x8000_0000;
 
 /// Maximum supported cores per CCD in this model (shared by CPU and APOB V2).
 const MAX_CORES: usize = 16;
@@ -214,11 +212,8 @@ fn venice_msrs(sockets: SocketCount) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO
         // AMD Family 1Ah MSRs
-        MsrSpec::rw(0xc001_0010, 0x001c_0000), // SYS_CFG
         MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM), // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),           // TOP_MEM2
-        MsrSpec::rw(0xc001_0020, 0),           // PATCH_LOADER
+        MsrSpec::rw(0xc001_0020, 0),                     // PATCH_LOADER
         MsrSpec::rw(
             MSR_MMIO_CONF_BASE,
             if sockets == SocketCount::Two {
@@ -228,8 +223,8 @@ fn venice_msrs(sockets: SocketCount) -> Vec<MsrSpec> {
             },
         ), // MMIO_CONF_BASE (BusRange=9 for 2P 2 segments, else BusRange=8 disabled)
         MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
-        MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
-        MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
+        MsrSpec::rw(0xc001_0062, 0),                     // PSTATE_CTL
+        MsrSpec::ro(0xc001_0063, 0),                     // PSTATE_STAT
         MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_0002), // PSTATE_0 (Family 1Ah FID=2 -> 10 MHz for fast sim delays)
         MsrSpec::rw(0xc001_0073, 0),                     // CSTATE_BASE_ADDR
         MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000), // SMM_BASE
@@ -254,6 +249,7 @@ fn venice_msrs(sockets: SocketCount) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_102f, 0),                     // EX_CFG
         MsrSpec::rw(0xc001_103a, 0x0000_0100),           // IBS_CTL (LvtOffsetVal=1, LvtOffset=0)
     ];
+    msrs.extend(Dram::default().msrs());
     // Fixed + 8 variable MTRRs
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
     msrs.push(MsrSpec::rw(0x258, 0x1e1e_1e1e_1e1e_1e1e));
@@ -395,7 +391,7 @@ pub struct DataFabricIod {
 }
 
 impl DataFabricIod {
-    fn new(socket: u8, die: u8, total_sockets: u8, dies_per_socket: u8, tom: u64) -> Self {
+    fn new(socket: u8, die: u8, total_sockets: u8, dies_per_socket: u8, dram: Dram) -> Self {
         let mut regs = BTreeMap::new();
         let mut inst_regs = BTreeMap::new();
 
@@ -445,25 +441,26 @@ impl DataFabricIod {
 
         // Pre-populate Venice DramHoleControl (F7x104 & F0x104): DramHoleValid=1, Base=TOM[31:24].
         // Also pre-populate default MMIO rule 0 (below-4G MMIO -> primary IOS 0x26) as ABL leaves it.
-        regs.insert((0, 0xd80), (tom >> 16) as u32);
+        regs.insert((0, 0xd80), dram.df_mmio_base());
         regs.insert((0, 0xd84), 0x0000_ffff);
         regs.insert((0, 0xd88), (0x26 << 16) | 0x3);
-        let dram_hole_ctl = ((tom as u32) & 0xff00_0000) | 1;
+        let dram_hole_ctl = dram.df_hole();
         regs.insert((7, 0x104), dram_hole_ctl);
         regs.insert((0, 0x104), dram_hole_ctl);
 
         // Pre-populate Venice 56-bit DRAM Address Map slot 0 at F7x200..F7x210 (stride 0x20):
         //   +0x00 DramBaseLow  = 0
         //   +0x04 DramBaseHigh = 0
-        //   +0x08 DramLimitLow = (tom - 1) low 32
-        //   +0x0C DramLimitHigh = (tom - 1) high 24
-        //   +0x10 DramAddressCtl = AddrRngVal (bit 0) | DstFabricID << 16
-        let limit = tom.saturating_sub(1);
+        //   +0x08 DramLimitLow = (top - 1) low 32
+        //   +0x0C DramLimitHigh = (top - 1) high 24
+        //   +0x10 DramAddressCtl = AddrRngVal (bit 0) | the hole (bit 1, assumed
+        //           to be as before Venice) | DstFabricID << 16
+        let limit = dram.top() - 1;
         regs.insert((7, 0x200), 0);
         regs.insert((7, 0x204), 0);
         regs.insert((7, 0x208), limit as u32);
         regs.insert((7, 0x20c), ((limit >> 32) & 0x00ff_ffff) as u32);
-        regs.insert((7, 0x210), 1 | (die_fid_base << 16));
+        regs.insert((7, 0x210), dram.df4_valid() | (die_fid_base << 16));
 
         Self {
             socket,
@@ -789,25 +786,7 @@ impl Venice {
         console: Box<dyn Write>,
         config: VeniceConfig,
     ) -> Self {
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
-        let load_ram = |ram: &mut Ram, base: u64, data: &[u8]| {
-            let mut off = 0usize;
-            while off + 8 <= data.len() {
-                let v = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-                ram.write(base + off as u64, Width::B8, v);
-                off += 8;
-            }
-            while off < data.len() {
-                ram.write(base + off as u64, Width::B1, u64::from(data[off]));
-                off += 1;
-            }
-        };
-        // Load PSP-prepared 0x62 reset image and $BL2 table into DRAM.
-        load_ram(&mut ram, boot.reset_dst, &boot.reset_image);
-        load_ram(&mut ram, boot.bl2_ram_addr, &boot.bl2_bytes);
-
-        // Populate synthetic APOB V2 at entry 0x61 destination.
-        if let Some(apob_dst) = boot.apob_dst {
+        let ram = boot.load_dram(None, |dram| {
             let cxl_regions = if config.enable_cxl && config.cxl_capacity > 0 {
                 vec![CxlApobRegion {
                     base: DEFAULT_CXL_HPA_BASE,
@@ -821,7 +800,7 @@ impl Venice {
                 Vec::new()
             };
             let apob_cfg = VeniceApobConfig {
-                top_of_system_memory: DEFAULT_TOM,
+                top_of_system_memory: dram.top(),
                 sockets: config.sockets,
                 dies_per_socket: config.dies_per_socket,
                 ccds_per_die: 1,
@@ -830,14 +809,8 @@ impl Venice {
                 cxl_regions,
                 ..Default::default()
             };
-            let holes = [MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
-            let apob_bytes = build_venice_apob_v2(&apob_cfg, &holes);
-            load_ram(&mut ram, apob_dst, &apob_bytes);
-        }
+            build_venice_apob_v2(&apob_cfg, &dram.holes(0))
+        });
 
         // Single shared NorFlash backing SPI100, ROM2/ROM3 MMIO, SMN ROM window, and peek.
         let nor_cfg = if raw_flash.len() > 32 * 1024 * 1024 {
@@ -877,7 +850,7 @@ impl Venice {
                 // Only IOD0 carries CCDs in the synthetic APOB; IOD1 must not alias IOD0's cores.
                 smn_val.cores_per_ccd = if d == 0 { cores_per_socket as u32 } else { 0 };
                 let smn = Rc::new(RefCell::new(smn_val));
-                let df = DataFabricIod::new(s, d, sockets, dies_per_socket, DEFAULT_TOM);
+                let df = DataFabricIod::new(s, d, sockets, dies_per_socket, boot.dram);
                 let base_cpu = usize::from(s) * cores_per_socket;
                 let node_idx = fabric.add_node(s, d, base_cpu, Rc::clone(&smn), df);
                 let die_base_bus = d.wrapping_mul(0x80);
@@ -1351,8 +1324,8 @@ impl Chipset for Venice {
     }
 
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
-        // 1. DRAM (0..DEFAULT_TOM)
-        if addr < self.ram.len() as u64 {
+        // 1. DRAM
+        if self.boot.dram.decodes(addr) {
             return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
 
@@ -1659,7 +1632,7 @@ impl Chipset for Venice {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             let start = addr as usize;
             let avail = (self.ram.len() - start).min(buf.len());
             for (i, slot) in buf[..avail].iter_mut().enumerate() {
@@ -1874,6 +1847,7 @@ mod tests {
 
     fn test_venice(gpio_default_high: bool) -> Venice {
         let mut boot = PspBootImage {
+            dram: Dram::default(),
             efs_off: 0,
             efs_gen_word: 0,
             flash_window_base: 0,
@@ -2086,6 +2060,7 @@ mod tests {
     #[test]
     fn venice_2p_exposes_four_iods_two_segments_and_socket1_aps() {
         let boot = PspBootImage {
+            dram: Dram::default(),
             efs_off: 0,
             efs_gen_word: 0,
             flash_window_base: 0,

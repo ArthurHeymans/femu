@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::error::Error;
-use std::io::Write;
 use std::rc::Rc;
 
 use femu_amd::fabric::CoreCount;
@@ -295,13 +294,18 @@ impl GeventSource for LotusEc {
 pub fn chipset(
     flash: Vec<u8>,
     clock: Clock,
-    console: Box<dyn Write>,
     cores: CoreCount,
-    script: &EcScript,
-    bay: Bay,
-    phoenix_map: femu_amd::apob::PhoenixMap,
+    options: &Options,
 ) -> Result<Phoenix, Box<dyn Error>> {
-    let boot = psp_boot::load_psp_boot_image(&flash)?;
+    let &Options {
+        dram,
+        bay,
+        phoenix_map,
+        ec_script: ref script,
+        ..
+    } = options;
+    let console = options.console.writer();
+    let boot = psp_boot::load_psp_boot_image(&flash)?.with_dram(dram)?;
     eprintln!(
         "fw16: PSP loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x}, APOB at {:?}, cores={}",
         boot.reset_image.len(),
@@ -415,16 +419,6 @@ pub fn run(
         trace,
         spds,
         AmdSoc::Phoenix,
-        |flash, clock, cores| {
-            chipset(
-                flash,
-                clock,
-                options.console.writer(),
-                cores,
-                &options.ec_script,
-                options.bay,
-                options.phoenix_map,
-            )
-        },
+        |flash, clock, cores| chipset(flash, clock, cores, options),
     )
 }

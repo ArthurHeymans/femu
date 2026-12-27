@@ -547,7 +547,7 @@ pub fn build_am4_apob(
     mem_cfg[0xa4] = 1; // channel 0 populated (entry+0xd4 != 0)
     push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
 
-    let per_ccx = topology.cores_per_ccx();
+    let ccds: Vec<usize> = topology.physical_ccds().collect();
     let thread1 = u8::from(topology.threads_per_core() > 1);
 
     match cpu {
@@ -555,20 +555,16 @@ pub fn build_am4_apob(
             // Group 3 / Type 1: ZP/RV complex map (2 complexes × 0x0d bytes:
             // phys_complex + 4 × { phys_core, thread0_en, thread1_en }).
             let mut map = Vec::with_capacity(2 * 0x0d);
-            for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
-                if ccx_cores > 0 {
-                    map.push(ccx as u8);
-                    for c in 0..4u8 {
-                        if usize::from(c) < ccx_cores {
-                            map.extend_from_slice(&[c, 1, thread1]);
-                        } else {
-                            map.extend_from_slice(&[0xff, 0, 0]);
-                        }
-                    }
-                } else {
-                    map.extend_from_slice(&[0xff; 0x0d]);
+            for (ccx, cores) in topology.complexes(ccds[0]) {
+                map.push(ccx as u8);
+                for slot in 0..4 {
+                    map.extend(match cores.get(slot) {
+                        Some(&core) => [core as u8, 1, thread1],
+                        None => [0xff, 0, 0],
+                    });
                 }
             }
+            map.resize(2 * 0x0d, 0xff);
             push_entry(&mut out, GROUP_CCX, 1, 0, &map);
         }
         Am4Cpu::Matisse
@@ -580,18 +576,18 @@ pub fn build_am4_apob(
             // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
             const SLOTS_PER_CCX: usize = 8;
             let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + SLOTS_PER_CCX * 3)));
-            for ccd in 0..8u8 {
-                let on = usize::from(ccd) < topology.ccds();
-                map.push(if on { ccd } else { 0xff });
-                for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
-                    let ccx_on = on && ccx_cores > 0;
-                    map.push(if ccx_on { ccx as u8 } else { 0xff });
+            // What is there comes first; the bytes name the physical units.
+            for ccd in (0..8).map(|ccd| ccds.get(ccd)) {
+                map.push(ccd.map_or(0xff, |&ccd| ccd as u8));
+                let complexes: Vec<_> =
+                    ccd.map_or_else(Vec::new, |&ccd| topology.complexes(ccd).collect());
+                for ccx in (0..2).map(|ccx| complexes.get(ccx)) {
+                    map.push(ccx.map_or(0xff, |(ccx, _)| *ccx as u8));
                     for slot in 0..SLOTS_PER_CCX {
-                        if ccx_on && slot < ccx_cores {
-                            map.extend_from_slice(&[slot as u8, 1, thread1]);
-                        } else {
-                            map.extend_from_slice(&[0xff, 0, 0]);
-                        }
+                        map.extend(match ccx.and_then(|(_, cores)| cores.get(slot)) {
+                            Some(&core) => [core as u8, 1, thread1],
+                            None => [0xff, 0, 0],
+                        });
                     }
                 }
             }

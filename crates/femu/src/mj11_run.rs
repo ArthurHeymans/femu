@@ -29,6 +29,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         }
     };
     let opts = Mj11Options {
+        dram: options.dram,
         cores,
         sockets: options.sockets,
         slot: options.boot_slot,

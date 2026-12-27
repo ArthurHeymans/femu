@@ -32,9 +32,10 @@ use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller, RomProtect};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
-use crate::am4_topology::Am4Topology;
-use crate::apob::{self, HoleType, MemoryHole};
+use crate::am4_topology::{Am4Topology, MAX_CCDS};
+use crate::apob;
 use crate::brand::BrandString;
+use crate::dram::Dram;
 use crate::dxio::{self, Dxio};
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
@@ -47,12 +48,12 @@ use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
 use crate::psp_ftpm::{self, PspFtpm};
-use crate::smn::{INITPKG7, InitPkg7};
+use crate::smn::{CORE_STRIDE, INITPKG7, InitPkg7};
 
 const AMD_VENDOR: u16 = 0x1022;
 
-/// Default low RAM size (2 GiB).
-pub const DEFAULT_TOM: u64 = 0x8000_0000;
+/// DRAM at the end of the memory above 4 GiB that the PSP keeps. Assumed.
+const PSP_KEEPS: u64 = 0xcc_0000;
 
 /// Default ECAM (MMCONF) base on ASRock B450 Pro4 (128 buses at `0xf000_0000`).
 pub const DEFAULT_MMCONF_BASE: u64 = 0xf000_0000;
@@ -80,8 +81,9 @@ const SMU_DOWNCORE_LEGACY: u32 = 0x0005_a860;
 const SMU_DOWNCORE_SSP: u32 = 0x3008_1020;
 /// Distance between the per-CCD SMN blocks on Matisse and Vermeer.
 const CCD_SMN_STRIDE: u32 = 0x0200_0000;
-/// Core dies on the largest AM4 package.
-const MAX_CCDS: usize = 2;
+/// That between the SMN blocks of their cores: `AmdCcxZen3Dxe` reads `2082_2fec`
+/// for core 1 of CCD 1.
+const CCD_CORES_STRIDE: u32 = 0x0080_0000;
 
 /// NBIO PSP BAR and IOAPIC BAR SMN addresses (IOHC0 = `13b0_0000`, IOHC3 = `13e0_0000`).
 const NBIO_IOHC0_PSP_BAR_LO: u32 = 0x13b1_02e0;
@@ -417,10 +419,7 @@ fn am4_msrs(cpu: Am4Cpu) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc000_0102, 0),              // KERNEL_GS_BASE
         MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO
-        MsrSpec::rw(0xc001_0010, 0x001c_0000),    // SYS_CFG
         MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM),    // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),              // TOP_MEM2
         MsrSpec::rw(0xc001_0020, 0),              // PATCH_LOADER
         MsrSpec::rw(0xc001_0030, 0),              // CPU_NAME_STRING0..5
         MsrSpec::rw(0xc001_0031, 0),
@@ -504,6 +503,7 @@ fn am4_msrs(cpu: Am4Cpu) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_103c, 0),
         MsrSpec::ro(0x8b, cpu.microcode_patch()),
     ];
+    msrs.extend(Dram::default().msrs());
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
     msrs.push(MsrSpec::rw(0x258, 0x1e1e_1e1e_1e1e_1e1e));
@@ -616,11 +616,12 @@ impl Am4Smn {
         // RV/PCO 0x0005_d254). AGESA resets to turn SMT on when the APOB core map has
         // two threads per core and this bit is clear.
         let smt = u32::from(topology.threads_per_core() > 1);
-        let disabled = 0xff & !topology.core_mask();
+        let physical = topology.physical_ccds().next().unwrap_or(0);
+        let disabled = 0xff & !topology.core_mask(physical);
         regs.insert(0x0005_d25c, disabled | (smt << 8));
         regs.insert(0x0005_d254, (disabled & 0xf) | (smt << 8));
         // SSP/VMR CCD present (bits 29:22 of 0x5d218 / 0x5d228).
-        let ccds_present = ((1 << topology.ccds()) - 1) << 22;
+        let ccds_present = topology.ccd_mask() << 22;
         regs.insert(0x0005_d218, ccds_present | 1);
         regs.insert(0x0005_d21c, 0);
         regs.insert(0x0005_d228, ccds_present);
@@ -628,27 +629,35 @@ impl Am4Smn {
         // Renoir (0x5d3e8) and Cezanne (0x5d448) core fuses: bit 10 = SMT capable, bits[18:11] = CoreDis.
         regs.insert(0x0005_d3e8, (disabled << 11) | (smt << 10));
         regs.insert(0x0005_d448, (disabled << 11) | (smt << 10));
-        // AGESA derives the APIC ID field widths from these highest indices.
-        regs.insert(
-            INITPKG7,
-            (InitPkg7::CORES.val(topology.cores_per_ccd() as u32 - 1)
-                + InitPkg7::CCDS.val(topology.ccds() as u32 - 1))
-            .value,
-        );
+        // AGESA derives the APIC ID field widths from these highest indices, which
+        // it reads from the first core that works.
+        let highest = InitPkg7::CORES.val(topology.last_core() as u32)
+            + InitPkg7::CCDS.val(topology.ccds() as u32 - 1);
+        for ccd in 0..MAX_CCDS {
+            for core in (0..8).filter(|core| topology.core_mask(ccd) & 1 << core != 0) {
+                regs.insert(
+                    INITPKG7 + ccd as u32 * CCD_CORES_STRIDE + core * CORE_STRIDE,
+                    highest.value,
+                );
+            }
+        }
         // SMU_THREAD_CONFIG: bits 3:0 = cores per CCX - 1, 7:4 = CCXs - 1, 8 = NOT_SMT
         // (`SmuV9GetCoreTopologyOnDie`).
-        let [ccx0, ccx1] = topology.cores_per_ccx();
-        let thread_cfg = (ccx0 as u32 - 1) | (u32::from(ccx1 > 0) << 4) | ((smt ^ 1) << 8);
-        regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg);
+        let thread_cfg = |ccd| {
+            let complexes: Vec<_> = topology.complexes(ccd).collect();
+            let cores = complexes.first().map_or(1, |(_, cores)| cores.len()) as u32;
+            (cores - 1) | (complexes.len().max(1) as u32 - 1) << 4 | (smt ^ 1) << 8
+        };
+        regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg(physical));
         for ccd in 0..MAX_CCDS {
             let block = ccd as u32 * CCD_SMN_STRIDE;
-            let present = ccd < topology.ccds();
+            let present = topology.core_mask(ccd) != 0;
             // Per-CCD core fuses (Matisse 1a38, Vermeer 1d98).
-            let fuse = if present { disabled | (smt << 8) } else { 0xff };
+            let fuse = 0xff & !topology.core_mask(ccd) | if present { smt << 8 } else { 0 };
             regs.insert(0x3008_1a38 + block, fuse);
             regs.insert(0x3008_1d98 + block, fuse);
             if present {
-                regs.insert(SMU_THREAD_CONFIG_SSP + block, thread_cfg);
+                regs.insert(SMU_THREAD_CONFIG_SSP + block, thread_cfg(ccd));
             }
         }
         // NBIO IOMMU capability header (D0F2x40 SMN alias)
@@ -699,7 +708,7 @@ impl Am4Smn {
             ioapic_bar_lo: 0xfec0_1001,
             pending_nbio_ioapic_id: Some(24),
             // The PSP released the boot thread.
-            thread_enable: [1, 0],
+            thread_enable: std::array::from_fn(|ccd| u32::from(ccd == physical)),
             pending_aps: Vec::new(),
             pending_events: Vec::new(),
             assumptions: crate::Assumptions::default(),
@@ -779,8 +788,8 @@ impl Am4Smn {
         let addr = addr & !3;
         if let Some(ccd) = Self::thread_enable_ccd(addr) {
             let newly_set = val & !std::mem::replace(&mut self.thread_enable[ccd], val);
-            for (cpu, thread) in self.topology.threads().enumerate().skip(1) {
-                if thread.ccd == ccd
+            for (cpu, thread) in self.topology.threads().into_iter().enumerate().skip(1) {
+                if thread.physical_ccd == ccd
                     && newly_set & thread.launch_bit(self.topology) != 0
                     && !self.pending_aps.contains(&cpu)
                 {
@@ -1043,7 +1052,7 @@ struct Am4Df {
 }
 
 impl Am4Df {
-    fn new(topology: Am4Topology) -> Self {
+    fn new(topology: Am4Topology, dram: Dram) -> Self {
         let cpu = topology.cpu();
         let (_, _, _, _, _, df_f0) = cpu.pci_ids();
         let mut funcs = std::array::from_fn(|f| {
@@ -1071,16 +1080,16 @@ impl Am4Df {
                 funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF2: SystemFabricIdMask at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
-                // DF2: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
-                funcs[0].write(0x104, Width::B4, 0x8000_0001);
-                // DF2: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7 -> 0x7fff_ffff)
+                // DF2: DramHoleControl
+                funcs[0].write(0x104, Width::B4, dram.df_hole().into());
+                // DF2: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, 0x0000_7000);
+                funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
                 // DF2: IO space base/limit (0..0xffff -> IOMS 4)
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
                 funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF2: MMIO base/limit (0x8000_0000..0xffff_ffff: addr >> 16)
-                funcs[0].write(0x200, Width::B4, 0x0000_8000);
+                // DF2: MMIO base/limit (addr >> 16)
+                funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
                 funcs[0].write(0x204, Width::B4, 0x0000_ffff);
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
@@ -1097,22 +1106,23 @@ impl Am4Df {
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
                 // DF3: PhysicalCoreEnable0 at F1x300, eight cores per CCD. Zen 3 DXE turns
                 // the first set bit into the core whose SMN 0x2000_2fec it reads.
-                let cores_enabled = (0..topology.ccds())
-                    .fold(0, |bits, ccd| bits | (topology.core_mask() << (8 * ccd)));
+                let cores_enabled = topology
+                    .physical_ccds()
+                    .fold(0, |bits, ccd| bits | (topology.core_mask(ccd) << (8 * ccd)));
                 funcs[1].write(0x300, Width::B4, u64::from(cores_enabled));
                 // DF3: F1x330 bits 15:8 are the CCDs `SmuV11` walks to down-core or
                 // disable SMT.
-                funcs[1].write(0x330, Width::B4, ((1 << topology.ccds()) - 1) << 8);
-                // DF3: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
-                funcs[0].write(0x104, Width::B4, 0x8000_0001);
-                // DF3: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7)
+                funcs[1].write(0x330, Width::B4, u64::from(topology.ccd_mask()) << 8);
+                // DF3: DramHoleControl
+                funcs[0].write(0x104, Width::B4, dram.df_hole().into());
+                // DF3: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, 0x0000_7000);
+                funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
                 // DF3: IO space base/limit
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
                 funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF3: MMIO base/limit (0x8000_0000..0xffff_ffff: addr >> 16)
-                funcs[0].write(0x200, Width::B4, 0x0000_8000);
+                // DF3: MMIO base/limit (addr >> 16)
+                funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
                 funcs[0].write(0x204, Width::B4, 0x0000_ffff);
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
@@ -1337,22 +1347,9 @@ impl Am4 {
     ) -> Self {
         let topology = config.topology;
         let cpu = topology.cpu();
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
-
-        // 1. Copy BIOS reset image (entry 0x62) into DRAM at reset_dst.
-        write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
-        // 2. Copy $BL2/$BHD directory table right after reset image.
-        write_ram(&mut ram, boot.bl2_ram_addr, &boot.bl2_bytes);
-        // 3. Populate family-specific synthetic APOB at entry 0x61 destination.
-        if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
-            let apob_bytes = apob::build_am4_apob(topology, DEFAULT_TOM, &holes);
-            write_ram(&mut ram, apob_dst, &apob_bytes);
-        }
+        let ram = boot.load_dram(None, |dram| {
+            apob::build_am4_apob(topology, dram.top(), &dram.holes(PSP_KEEPS))
+        });
 
         let flash_cfg = if flash_bytes.len() > 16 * 1024 * 1024 {
             NorFlashConfig::w25q256jv()
@@ -1369,7 +1366,7 @@ impl Am4 {
         let iommu_pci =
             IommuPci::new(iommu_did, smn.clone(), cpu.iommu_smn_base(), IOMMU_MMIO_LEN).with_msi();
 
-        let df = Rc::new(RefCell::new(Am4Df::new(topology)));
+        let df = Rc::new(RefCell::new(Am4Df::new(topology, boot.dram)));
         let df_views = std::array::from_fn(|f| Am4DfView {
             df: df.clone(),
             func: f as u8,
@@ -1897,8 +1894,8 @@ impl Chipset for Am4 {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        // 1. Low RAM (below DEFAULT_TOM = 2 GiB)
-        if addr < self.ram.len() as u64 {
+        // 1. RAM
+        if self.boot.dram.decodes(addr) {
             return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
 
@@ -2179,7 +2176,7 @@ impl Chipset for Am4 {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             return self.ram.load(addr as usize, buf);
         }
         if let Some(off) = self.flash_offset(addr) {
@@ -2443,7 +2440,7 @@ mod tests {
                 let Some(topology) = Am4Topology::new(cpu, cores, smt) else {
                     continue;
                 };
-                let apob = apob::build_am4_apob(topology, DEFAULT_TOM, &[]);
+                let apob = apob::build_am4_apob(topology, Dram::default().top(), &[]);
                 let mut off = 0x10;
                 let map = loop {
                     let field = |at: usize| {

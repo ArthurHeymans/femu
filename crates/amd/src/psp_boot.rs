@@ -10,8 +10,12 @@
 use std::fmt;
 use std::ops::Range;
 
+use femu_bus::Ram;
 use femu_spi::{ImageSlotHeader, fletcher32};
 use zerocopy::FromBytes;
+
+use crate::dram::Dram;
+use crate::write_ram;
 
 /// 16 MiB flash half size on 32 MiB paired SP5/SP6 ROMs (e.g. Genoa + Turin).
 pub const ROM_HALF_SIZE: usize = 16 * 1024 * 1024;
@@ -99,6 +103,11 @@ impl Am4Cpu {
     }
 
     /// Core dies on the package (an APU or Zen 1 die counts as one).
+    /// Whether the cores are on dies of their own, apart from the I/O die.
+    pub const fn has_ccds(self) -> bool {
+        matches!(self, Self::Matisse | Self::Vermeer | Self::Vermeer5950X)
+    }
+
     pub const fn ccds(self) -> usize {
         match self {
             Self::Vermeer5950X => 2,
@@ -228,6 +237,43 @@ pub struct PspBootImage {
     pub flash_window_base: usize,
     /// Active A/B slot flash range (for SPI lockdown protection).
     pub active_slot_range: Option<Range<u32>>,
+    /// The memory the PSP trained.
+    pub dram: Dram,
+}
+
+impl PspBootImage {
+    /// The image on a machine with `dram`. An error if what the PSP loads
+    /// doesn't fit below its MMIO.
+    pub fn with_dram(self, dram: Dram) -> Result<Self, BootError> {
+        let bl2_end = self.bl2_ram_addr + self.bl2_bytes.len() as u64;
+        if bl2_end > dram.tom() {
+            return Err(BootError(format!(
+                "reset image + $BL2 ({:#x}..{bl2_end:#x}) exceeds DRAM ({:#x})",
+                self.reset_dst,
+                dram.tom()
+            )));
+        }
+        if let Some(apob) = self.apob_dst.filter(|&apob| apob >= dram.tom()) {
+            return Err(BootError(format!(
+                "APOB destination {apob:#x} exceeds DRAM ({:#x})",
+                dram.tom()
+            )));
+        }
+        Ok(Self { dram, ..self })
+    }
+
+    /// The DRAM when the PSP starts the x86 cores: the reset image, the `$BL2`
+    /// directory after it, and the APOB, of which `apob` makes the bytes.
+    /// `recycled` as for [`Dram::power_on`].
+    pub fn load_dram(&self, recycled: Option<Ram>, apob: impl FnOnce(Dram) -> Vec<u8>) -> Ram {
+        let mut ram = self.dram.power_on(recycled);
+        write_ram(&mut ram, self.reset_dst, &self.reset_image);
+        write_ram(&mut ram, self.bl2_ram_addr, &self.bl2_bytes);
+        if let Some(apob_dst) = self.apob_dst {
+            write_ram(&mut ram, apob_dst, &apob(self.dram));
+        }
+        ram
+    }
 }
 
 #[derive(Debug)]
@@ -950,23 +996,8 @@ fn load_from_bios_dir(
     let end = reset_dst
         .checked_add(reset_image.len() as u64)
         .ok_or_else(|| BootError("reset image end overflow".into()))?;
-    let bl2_end = end
-        .checked_add(bl2_bytes.len() as u64)
+    end.checked_add(bl2_bytes.len() as u64)
         .ok_or_else(|| BootError("$BL2 copy end overflow".into()))?;
-    if bl2_end > crate::phoenix::DEFAULT_TOM {
-        return Err(BootError(format!(
-            "reset image + $BL2 ({reset_dst:#x}..{bl2_end:#x}) exceeds DRAM ({:#x})",
-            crate::phoenix::DEFAULT_TOM
-        )));
-    }
-    if let Some(apob) = apob_dst
-        && apob >= crate::phoenix::DEFAULT_TOM
-    {
-        return Err(BootError(format!(
-            "APOB destination {apob:#x} exceeds DRAM ({:#x})",
-            crate::phoenix::DEFAULT_TOM
-        )));
-    }
     let reset_cs_base = end - 0x1_0000;
 
     let efs_gen_word = read_u32(flash, efs_off + 0x24).unwrap_or(0);
@@ -980,7 +1011,7 @@ fn load_from_bios_dir(
         }
     };
 
-    Ok(PspBootImage {
+    PspBootImage {
         reset_image,
         reset_dst,
         reset_cs_base,
@@ -994,5 +1025,7 @@ fn load_from_bios_dir(
         efs_gen_word,
         flash_window_base,
         active_slot_range,
-    })
+        dram: Dram::default(),
+    }
+    .with_dram(Dram::default())
 }

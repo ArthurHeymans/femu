@@ -20,19 +20,18 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
-use femu_pci::{
-    Bdf, CMD_BUS_MASTER, ConfigAddress, Header, Identity, PciDma, PciEndpoint, PcieFunction,
-};
+use femu_pci::{Bdf, CMD_BUS_MASTER, ConfigAddress, Identity, PciDma, PciEndpoint, PcieFunction};
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XhciConfig, XhciController};
 
-use crate::apob::{self, HoleType, MemoryHole};
+use crate::apob;
 use crate::brand::BrandString;
+use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
-    IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode,
-    SocketCount, SocketTopology, acknowledge_fch_or_nbio,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot,
+    PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
+    acknowledge_fch_or_nbio,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -48,9 +47,6 @@ pub const SIGNATURE: u32 = 0x0080_0f12;
 const BRAND: BrandString = BrandString::new(b"AMD EPYC 3151 4-Core Processor                  ");
 
 const AMD_VENDOR: u16 = 0x1022;
-
-/// Default low RAM size (2 GiB). Linux demand-pages the backing `Vec<u8>`.
-pub const DEFAULT_TOM: u64 = 0x8000_0000;
 
 /// Default ECAM (MMCONF) base on Zeppelin (128 buses at `0xf000_0000`).
 pub const DEFAULT_MMCONF_BASE: u64 = 0xf000_0000;
@@ -236,12 +232,9 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO (1.0)
         // AMD Family 17h (Zeppelin) MSRs
-        MsrSpec::rw(0xc001_0010, 0x001c_0000), // SYS_CFG (MtrrFixDramEn|ModEn|VarDramEn)
         MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM), // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),           // TOP_MEM2
-        MsrSpec::rw(0xc001_0020, 0),           // PATCH_LOADER
-        MsrSpec::rw(0xc001_0030, 0),           // PROG_NAME_0
+        MsrSpec::rw(0xc001_0020, 0),                     // PATCH_LOADER
+        MsrSpec::rw(0xc001_0030, 0),                     // PROG_NAME_0
         MsrSpec::rw(0xc001_0031, 0),
         MsrSpec::rw(0xc001_0032, 0),
         MsrSpec::rw(0xc001_0033, 0),
@@ -291,6 +284,7 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_102d, 0), // LS_CFG2
         MsrSpec::rw(0xc001_10a2, 0), // PSP_ADDR (RdRand BAR)
     ];
+    msrs.extend(Dram::default().msrs());
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
     msrs.push(MsrSpec::rw(0x258, 0x1e1e_1e1e_1e1e_1e1e));
@@ -861,112 +855,6 @@ impl SmnNode for ZpSmn {
     }
 }
 
-/// Zeppelin Host Bridge (`00:00.0`, `1022:1450`) with SMN index/data pairs.
-pub struct ZpHostBridge {
-    header: Header,
-    extra: Latch<0xc0>,
-    smn_idx_60: u32,
-    smn_idx_b8: u32,
-    smn_idx_c4: u32,
-    pub smn: Rc<RefCell<ZpSmn>>,
-}
-
-impl ZpHostBridge {
-    pub fn new(smn: Rc<RefCell<ZpSmn>>) -> Self {
-        Self {
-            header: Header::new(Identity {
-                vendor: AMD_VENDOR,
-                device: 0x1450,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: 0x80,
-            }),
-            extra: Latch::default(),
-            smn_idx_60: 0,
-            smn_idx_b8: 0,
-            smn_idx_c4: 0,
-            smn,
-        }
-    }
-}
-
-impl Device for ZpHostBridge {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if offset < 0x40 {
-            return self.header.read(offset, width);
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x60 => self.smn_idx_60,
-            0x64 => self.smn.borrow_mut().read(self.smn_idx_60),
-            0xb8 => self.smn_idx_b8,
-            0xbc => self.smn.borrow_mut().read(self.smn_idx_b8),
-            0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn.borrow_mut().read(self.smn_idx_c4),
-            _ => return self.extra.read(offset - 0x40, width),
-        };
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset < 0x40 {
-            self.header.write(offset, width, value);
-            return;
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        match aligned {
-            0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_60)
-                };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
-            0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_b8)
-                };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
-            0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_c4)
-                };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
-            _ => self.extra.write(offset - 0x40, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x60 => Some("smn_index_60".into()),
-            0x64 => Some(format!("smn[{:#010x}]", self.smn_idx_60)),
-            0xb8 => Some("smn_index".into()),
-            0xbc => Some(format!("smn[{:#010x}]", self.smn_idx_b8)),
-            0xc4 => Some("smn_index_c4".into()),
-            0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
-            _ if offset < 0x40 => self.header.name(offset),
-            _ => None,
-        }
-    }
-}
-
 /// Thin wrapper forwarding PSP BAR MMIO (`+0..+0x10_0000`) to `ZpSmn` (`0x0380_0000 + off`).
 struct ZpPspBarProxy {
     smn: Rc<RefCell<ZpSmn>>,
@@ -1009,7 +897,7 @@ pub struct DataFabric {
 }
 
 impl DataFabric {
-    fn new_for(socket: u8, die: u8, sockets: SocketCount, dies_per_socket: u8) -> Self {
+    fn new_for(socket: u8, die: u8, sockets: SocketCount, dies_per_socket: u8, dram: Dram) -> Self {
         let mut funcs = std::array::from_fn(|f| {
             PcieFunction::new(Identity {
                 vendor: AMD_VENDOR,
@@ -1028,6 +916,10 @@ impl DataFabric {
         } else {
             256 / u32::from(total_dies)
         };
+        // The DRAM's hole, base and limit (DramLimitAddr[31:12] = addr[47:28])
+        funcs[0].write(0x104, Width::B4, dram.df_hole().into());
+        funcs[0].write(0x110, Width::B4, 0x0000_0003);
+        funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
         // F0x40 = 19 instances per die
         funcs[0].write(0x40, Width::B4, 19);
         // F0x84 = this die's bus base
@@ -1382,7 +1274,7 @@ pub struct Zeppelin {
     flash_mmap: FlashMmapView,
     pub spi: AmdSpi100Controller,
     pub boot: PspBootImage,
-    pub host_bridge: ZpHostBridge,
+    pub host_bridge: HostBridge<ZpSmn>,
     iommu_pci: ZpIommuPci,
     df_views: [DataFabricView; 8],
     /// Secondary dies (`1..total_dies`) for multi-die / 2P Naples (DF `00:19..1F.x`, SMN, RBs, IOMMUs, IOAPICs).
@@ -1470,28 +1362,9 @@ impl Zeppelin {
         config: ZeppelinConfig,
     ) -> Self {
         let cores = config.cores.get();
-        let mut ram = match recycled {
-            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
-                ram.clear();
-                ram
-            }
-            _ => Ram::new(DEFAULT_TOM as usize),
-        };
-
-        // 1. Copy BIOS reset image (entry 0x62) into DRAM at reset_dst.
-        write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
-        // 2. Copy $BL2 directory table right after reset image.
-        write_ram(&mut ram, boot.bl2_ram_addr, &boot.bl2_bytes);
-        // 3. Populate synthetic Zeppelin APOB at entry 0x61 destination.
-        if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
-            let apob_bytes = apob::build_zeppelin_apob(DEFAULT_TOM, &holes);
-            write_ram(&mut ram, apob_dst, &apob_bytes);
-        }
+        let ram = boot.load_dram(recycled, |dram| {
+            apob::build_zeppelin_apob(dram.top(), &dram.holes(0))
+        });
 
         let flash_mmap = FlashMmapView(flash.clone());
         let spi = AmdSpi100Controller::new(config.spi.clone(), flash.clone(), clock.clone());
@@ -1501,7 +1374,7 @@ impl Zeppelin {
             clock.clone(),
             cores,
         )));
-        let host_bridge = ZpHostBridge::new(Rc::clone(&smn));
+        let host_bridge = HostBridge::new(0x1450, Rc::clone(&smn), 0);
         let iommu_pci = ZpIommuPci::new(Rc::clone(&smn));
         let psp_mmio_proxy = ZpPspBarProxy { smn };
 
@@ -1568,6 +1441,7 @@ impl Zeppelin {
             0,
             sockets,
             dies_per_socket,
+            boot.dram,
         )));
         let df_views = std::array::from_fn(|f| DataFabricView(Rc::clone(&df), f));
 
@@ -1583,7 +1457,7 @@ impl Zeppelin {
                 let mut peer_smn_inner = ZpSmn::new(flash.clone(), clock.clone(), cores);
                 peer_smn_inner.set_peer_die();
                 let peer_smn = Rc::new(RefCell::new(peer_smn_inner));
-                let peer_df = DataFabric::new_for(s, d, sockets, dies_per_socket);
+                let peer_df = DataFabric::new_for(s, d, sockets, dies_per_socket, boot.dram);
                 let node_idx = peer_fabric.add_node(
                     s,
                     d,
@@ -1598,7 +1472,7 @@ impl Zeppelin {
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: 0,
-                        host_bridge: FabricHostBridge::new(0x1450, Rc::clone(&peer_smn), 0),
+                        host_bridge: HostBridge::new(0x1450, Rc::clone(&peer_smn), 0),
                         iommu: Some(IommuSlot {
                             pci: FabricIommuPci::new(
                                 0x1451,
@@ -1990,7 +1864,7 @@ impl Chipset for Zeppelin {
 
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
         // ECAM / MMCONF
@@ -2207,7 +2081,7 @@ impl Chipset for Zeppelin {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             return self.ram.load(addr as usize, buf);
         }
         if let Some(off) = self.flash_offset(addr) {
@@ -2430,6 +2304,7 @@ mod tests {
     #[test]
     fn psp_lock_spi_enforces_spi100_write_protection() {
         let boot = PspBootImage {
+            dram: Dram::default(),
             reset_image: vec![0x90; 0x1_0000],
             reset_dst: 0x76ff_0000,
             reset_cs_base: 0x76ff_0000,
@@ -2529,6 +2404,7 @@ mod tests {
     #[test]
     fn dxio_get_engine_cfg_holds_smu_resp_until_dma_completes() {
         let boot = PspBootImage {
+            dram: Dram::default(),
             reset_image: vec![0x90; 0x1_0000],
             reset_dst: 0x76ff_0000,
             reset_cs_base: 0x76ff_0000,
@@ -2598,6 +2474,7 @@ mod tests {
     #[test]
     fn psp_c2p_overflowing_buf_addr_fails_cleanly() {
         let boot = PspBootImage {
+            dram: Dram::default(),
             reset_image: vec![0x90; 0x1_0000],
             reset_dst: 0x76ff_0000,
             reset_cs_base: 0x76ff_0000,
@@ -2634,6 +2511,7 @@ mod tests {
     #[test]
     fn naples_2p_exposes_eight_dies_df2_nodes_and_peer_rbs() {
         let boot = PspBootImage {
+            dram: Dram::default(),
             efs_off: 0,
             efs_gen_word: 0,
             flash_window_base: 0,

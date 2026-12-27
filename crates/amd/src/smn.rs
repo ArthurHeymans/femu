@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use femu_bus::{Device, Latch, Width};
+use femu_pci::PcieFunction;
 use femu_spi::NorFlash;
 
 /// AMD Zen SoC generation, selecting SMU/PSP/MPIO mailbox SMN addresses,
@@ -133,7 +134,7 @@ const SMU_THREAD_CONFIG: u32 = 0x0005_a81c;
 // Zen4 PMREG_INITPKG7 (openSIL CcxReg.h and Zen4Reg.h). The fields
 // encode the highest logical indices, not counts. Phoenix has one CCX.
 pub(crate) const INITPKG7: u32 = 0x2000_2fec;
-const CORE_STRIDE: u32 = 0x2_0000;
+pub(crate) const CORE_STRIDE: u32 = 0x2_0000;
 tock_registers::register_bitfields![u32,
     pub(crate) InitPkg7 [
         CORES OFFSET(16) NUMBITS(4) [],
@@ -414,6 +415,11 @@ pub(crate) enum Retrain {
     Os,
 }
 
+/// The data fabric's functions 0..=7 (`00:18`), shared by all ways to them.
+pub(crate) type DfFunctions = Rc<RefCell<[PcieFunction; 8]>>;
+/// DF4's configuration space in SMN, 4 KiB per function.
+const DF_CONFIG: u32 = 0x4900_0000;
+
 /// State of the SMN register fabric for one die.
 pub struct Smn {
     soc: AmdSoc,
@@ -423,6 +429,8 @@ pub struct Smn {
     assumptions: crate::Assumptions,
     /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
     flash: NorFlash,
+    /// The data fabric's configuration space, which DF4 also has in SMN.
+    pub(crate) df: Option<DfFunctions>,
     /// PSP C2P mailbox command/status register.
     pub psp_cmd: u32,
     pub psp_buf_lo: u32,
@@ -451,6 +459,8 @@ pub struct Smn {
     cores: usize,
     /// True when this SMN belongs to a peer socket (no BSP, no primary EINJ/SPI).
     is_peer: bool,
+    /// Where the PSP takes errors to inject from, on Turin.
+    pub(crate) einj_buffer: u64,
     /// Bitmask of enabled threads in `SMU::THREAD_ENABLE` (`0x0005_a818`), bit 0 = BSP.
     thread_enable: u32,
     /// Newly enabled AP thread bits waiting to be released by `Machine`.
@@ -523,6 +533,7 @@ impl Smn {
         regs.insert(IOMMU_CAP_RANGE, 0);
         regs.insert(IOMMU_CAP_MISC, IOMMU_CAP_MISC_DEFAULT);
         Self {
+            df: None,
             soc,
             regs,
             power: PhoenixPower::default(),
@@ -546,6 +557,7 @@ impl Smn {
             pending_nbio_ioapic_id: None,
             cores,
             is_peer: false,
+            einj_buffer: 0,
             thread_enable: 1,
             pending_released_cores: 0,
             trace_events: Vec::new(),
@@ -781,7 +793,17 @@ impl Default for Smn {
 }
 
 impl Smn {
+    /// The data fabric's register at `addr` and the function it is of.
+    fn df_register(&self, addr: u32) -> Option<(&DfFunctions, usize, u64)> {
+        let df = self.df.as_ref()?;
+        let offset = addr.checked_sub(DF_CONFIG).filter(|&at| at < 0x8000)?;
+        Some((df, (offset >> 12) as usize, u64::from(offset & 0xffc)))
+    }
+
     pub fn read(&mut self, addr: u32) -> u32 {
+        if let Some((df, function, reg)) = self.df_register(addr) {
+            return df.borrow_mut()[function].read(reg, Width::B4) as u32;
+        }
         let aligned = addr & !3;
         // 64 MiB SMN SPI ROM window (0x4400_0000..0x4800_0000), wrapping at flash size.
         if (0x4400_0000..0x4800_0000).contains(&aligned) {
@@ -816,6 +838,10 @@ impl Smn {
     }
 
     pub fn write(&mut self, addr: u32, value: u32) {
+        if let Some((df, function, reg)) = self.df_register(addr) {
+            df.borrow_mut()[function].write(reg, Width::B4, value.into());
+            return;
+        }
         let aligned = addr & !3;
         match aligned {
             0x02d0_1d00..=0x02d0_1dff if self.soc == AmdSoc::Phoenix => {
@@ -851,12 +877,11 @@ impl Smn {
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo = value,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi = value,
             MP0_C2P_RAS | MP0_C2P_RAS_BRH => {
-                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
                 const MBOX_STATUS_UNSUPPORTED: u32 = 0x11 << 24;
                 let cmd = (value >> 16) & 0xf;
                 let reply = if !self.is_peer && self.soc == AmdSoc::Turin {
                     let reply_data = if cmd < 4 {
-                        ((EINJ_BUF_BASE >> (cmd * 16)) & 0xffff) as u32
+                        ((self.einj_buffer >> (cmd * 16)) & 0xffff) as u32
                     } else {
                         0
                     };

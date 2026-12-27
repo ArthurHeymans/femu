@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, Hit, Latch, Ram, Width};
+use femu_bus::{Device, FaultSpace, Faults, Hit, Latch, Ram, Width};
 use femu_pc::CpuTopology;
 use femu_pc::ioapic::IoApic;
 use femu_pci::{Header, Identity, PcieFunction};
@@ -272,12 +272,14 @@ pub trait DfNode {
 /// (`0x60/0x64`, `0xB8/0xBC`, `0xC4/0xC8`) to its node's [`SmnNode`].
 pub struct HostBridge<S: SmnNode> {
     header: Header,
-    smn: Rc<RefCell<S>>,
+    pub smn: Rc<RefCell<S>>,
     rb_on_node: u8,
     smn_idx_60: u32,
     smn_idx_b8: u32,
     smn_idx_c4: u32,
     extra: Latch<0xfc0>,
+    /// SMN registers that are broken for the guest.
+    pub faults: Faults,
 }
 
 impl<S: SmnNode> HostBridge<S> {
@@ -297,7 +299,40 @@ impl<S: SmnNode> HostBridge<S> {
             smn_idx_b8: 0,
             smn_idx_c4: 0,
             extra: Latch::default(),
+            faults: Faults::default(),
         }
+    }
+
+    /// The root bridge it is seen as from now on, on models with one bridge
+    /// for several.
+    pub fn set_rb(&mut self, rb_on_node: u8) {
+        self.rb_on_node = rb_on_node;
+    }
+
+    pub fn smn_read(&self, addr: u32) -> u32 {
+        let mut smn = self.smn.borrow_mut();
+        smn.set_active_rb(self.rb_on_node);
+        let value = smn.read(addr).into();
+        self.faults.read(FaultSpace::Smn, addr.into(), value) as u32
+    }
+
+    pub fn smn_write(&self, addr: u32, value: u32) {
+        self.smn_update(addr, u32::MAX, value);
+    }
+
+    /// Writes the bits of `mask`.
+    fn smn_update(&self, addr: u32, mask: u32, value: u32) {
+        if self.faults.loses(FaultSpace::Smn, addr.into()) {
+            return;
+        }
+        let mut smn = self.smn.borrow_mut();
+        smn.set_active_rb(self.rb_on_node);
+        let kept = if mask == u32::MAX {
+            0
+        } else {
+            smn.read(addr) & !mask
+        };
+        smn.write(addr, kept | value);
     }
 }
 
@@ -310,24 +345,12 @@ impl<S: SmnNode> Device for HostBridge<S> {
         let shift = (offset & 3) * 8;
         let val = match aligned {
             0x60 => self.smn_idx_60,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                smn.read(self.smn_idx_60)
-            }
+            0x64 => self.smn_read(self.smn_idx_60),
             0x70 => u32::from(self.rb_on_node),
             0xb8 => self.smn_idx_b8,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                smn.read(self.smn_idx_b8)
-            }
+            0xbc => self.smn_read(self.smn_idx_b8),
             0xc4 => self.smn_idx_c4,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                smn.read(self.smn_idx_c4)
-            }
+            0xc8 => self.smn_read(self.smn_idx_c4),
             _ => return self.extra.read(offset - 0x40, width),
         };
         (u64::from(val) >> shift) & width.mask()
@@ -344,38 +367,11 @@ impl<S: SmnNode> Device for HostBridge<S> {
         let shifted = ((value as u32) << shift) & mask;
         match aligned {
             0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_60)
-                };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
+            0x64 => self.smn_update(self.smn_idx_60, mask, shifted),
             0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_b8)
-                };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
+            0xbc => self.smn_update(self.smn_idx_b8, mask, shifted),
             0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                smn.set_active_rb(self.rb_on_node);
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_c4)
-                };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
+            0xc8 => self.smn_update(self.smn_idx_c4, mask, shifted),
             _ => self.extra.write(offset - 0x40, width, value),
         }
     }
@@ -687,6 +683,13 @@ impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
 impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Breaks SMN registers behind all of its root bridges.
+    pub fn set_smn_faults(&mut self, faults: &Faults) {
+        for slot in self.rbs.values_mut() {
+            slot.host_bridge.faults = faults.clone();
+        }
     }
 
     /// Sets the primary DF node queried for live `CfgAddressMap` and MMIO rules.

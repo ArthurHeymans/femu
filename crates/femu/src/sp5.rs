@@ -44,6 +44,7 @@ pub fn run(
             clock,
             &|| options.console.writer(),
             Sp5BoardOptions {
+                dram: options.dram,
                 soc,
                 sockets: options.sockets,
                 cores,
@@ -70,6 +71,7 @@ mod tests {
             Clock::new(),
             &|| Box::new(std::io::sink()),
             Sp5BoardOptions {
+                dram: Default::default(),
                 soc: AmdSoc::Turin,
                 sockets: SocketCount::Two,
                 cores: CoreCount::new(1).unwrap(),

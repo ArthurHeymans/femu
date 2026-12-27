@@ -30,10 +30,11 @@ use pcie::{LinkFault, M2Slot, Port};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
+use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
-    IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount,
-    SocketTopology, acknowledge_fch_or_nbio, decode_ecam, resolve_iommu_vector_for,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot,
+    PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
+    decode_ecam, resolve_iommu_vector_for,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -43,8 +44,8 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
-    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
-    PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
+    AmdSoc, DfFunctions, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE,
+    PMC_BASE, PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -58,8 +59,8 @@ pub const SIGNATURE: u32 = 0x00a7_0f52;
 
 const AMD_VENDOR: u16 = 0x1022;
 
-/// Default low RAM size (2 GiB). Linux demand-pages the backing `Vec<u8>`.
-pub const DEFAULT_TOM: u64 = 0x8000_0000;
+/// Turin's buffer for injected errors: this far below TOP_MEM.
+const EINJ_BUFFER_BELOW_TOM: u64 = 0x0901_0000;
 
 /// Default ECAM (MMCONF) base programmed into `MSR_MMIO_CONF_BASE`.
 pub const DEFAULT_MMCONF_BASE: u64 = 0xe000_0000;
@@ -230,15 +231,12 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc000_0102, 0),              // KERNEL_GS_BASE
         MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         // AMD Family 19h MSRs (PSP leaves DRAM + MTRRs + MMCONF initialized)
-        MsrSpec::rw(0xc001_0010, 0x001c_0000), // SYS_CFG (MtrrFixDramEn|ModEn|VarDramEn)
         MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM), // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),           // TOP_MEM2
-        MsrSpec::rw(0xc001_0020, 0),           // PATCH_LOADER
+        MsrSpec::rw(0xc001_0020, 0),                     // PATCH_LOADER
         MsrSpec::rw(MSR_MMIO_CONF_BASE, MMCONF_MSR_RESET), // MMIO_CONF_BASE
         MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
-        MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
-        MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
+        MsrSpec::rw(0xc001_0062, 0),                     // PSTATE_CTL
+        MsrSpec::ro(0xc001_0063, 0),                     // PSTATE_STAT
         MsrSpec::rw(MSR_PSTATE_0, 0x8000_0138_0000_08a0), // PSTATE_0 (En=1, DfsId=8, Fid=0xa0 -> 4000 MHz)
         MsrSpec::rw(0xc001_0073, 0).with_mask(0xffff),    // CStateBaseAddr
         MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000),  // SMM_BASE
@@ -269,6 +267,7 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_103b, 0),     // BP_IBSTGT_RIP
         MsrSpec::rw(0xc001_103c, 0),     // IC_IBS_EXTD_CTL
     ];
+    msrs.extend(Dram::default().msrs());
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
     msrs.push(MsrSpec::rw(0x258, 0x1e1e_1e1e_1e1e_1e1e));
@@ -557,7 +556,7 @@ pub fn cpu_model_for_sockets(
 pub struct Df4Node {
     socket: u8,
     soc: AmdSoc,
-    funcs: SharedDf,
+    funcs: DfFunctions,
     dram_rules: SharedDramRules,
 }
 
@@ -565,7 +564,7 @@ type SharedDramRules = Rc<RefCell<BTreeMap<(u8, u64), u32>>>;
 
 impl Df4Node {
     pub fn new(soc: AmdSoc, socket: u8, sockets: SocketCount, cores: usize) -> Self {
-        Self::new_with_mmconf(soc, socket, sockets, cores, false)
+        Self::new_with_mmconf(soc, socket, sockets, cores, false, Dram::default())
     }
 
     pub fn new_with_mmconf(
@@ -574,6 +573,7 @@ impl Df4Node {
         sockets: SocketCount,
         cores: usize,
         single_segment: bool,
+        dram: Dram,
     ) -> Self {
         let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
             let mut func = PcieFunction::new(Identity::amd(
@@ -587,13 +587,22 @@ impl Df4Node {
             }
             func
         });
-        Self::populate_with_mmconf(&mut funcs, soc, socket, sockets, cores, single_segment);
+        Self::populate_with_mmconf(
+            &mut funcs,
+            soc,
+            socket,
+            sockets,
+            cores,
+            single_segment,
+            dram,
+        );
         let dram_rules = Rc::new(RefCell::new(BTreeMap::new()));
         if soc == AmdSoc::Turin {
             Self::seed_dram_rules(
                 &mut dram_rules.borrow_mut(),
                 socket,
                 sockets == SocketCount::One,
+                dram,
             );
         }
         Self {
@@ -607,7 +616,7 @@ impl Df4Node {
     pub fn from_shared(
         soc: AmdSoc,
         socket: u8,
-        funcs: SharedDf,
+        funcs: DfFunctions,
         dram_rules: SharedDramRules,
     ) -> Self {
         Self {
@@ -619,27 +628,33 @@ impl Df4Node {
     }
 
     /// Seeds DF4 DRAM locality rule registers (`F7x200..33C`) per instance at reset.
-    fn seed_dram_rules(rules: &mut BTreeMap<(u8, u64), u32>, socket: u8, single_socket: bool) {
-        let split = (DEFAULT_TOM >> 28) as u32 / 2;
-        let top = (DEFAULT_TOM >> 28) as u32 - 1;
+    fn seed_dram_rules(
+        rules: &mut BTreeMap<(u8, u64), u32>,
+        socket: u8,
+        single_socket: bool,
+        dram: Dram,
+    ) {
+        let top = dram.df_limit();
+        let split = top.div_ceil(2);
+        let valid = dram.df4_valid();
         // Instance 0x22 carries the system DRAM rules; CS 0 on each socket holds
         // the matching local destination control word.
         if single_socket {
             rules.insert((0x22, 0x200), 0);
             rules.insert((0x22, 0x204), top);
-            rules.insert((0x22, 0x208), 1);
+            rules.insert((0x22, 0x208), valid);
         } else {
             rules.insert((0x22, 0x200), 0);
             rules.insert((0x22, 0x204), split - 1);
-            rules.insert((0x22, 0x208), 1);
+            rules.insert((0x22, 0x208), valid);
             rules.insert((0x22, 0x210), split);
             rules.insert((0x22, 0x214), top);
-            rules.insert((0x22, 0x218), (1u32 << 24) | 1);
+            rules.insert((0x22, 0x218), (1u32 << 24) | valid);
         }
         let local_dst = if single_socket || socket == 0 {
-            1
+            valid
         } else {
-            (1u32 << 24) | 1
+            (1u32 << 24) | valid
         };
         rules.insert((0, 0x208), local_dst);
     }
@@ -651,7 +666,7 @@ impl Df4Node {
         sockets: SocketCount,
         cores: usize,
     ) {
-        Self::populate_with_mmconf(df_ref, soc, socket, sockets, cores, false);
+        Self::populate_with_mmconf(df_ref, soc, socket, sockets, cores, false, Dram::default());
     }
 
     pub fn populate_with_mmconf(
@@ -661,6 +676,7 @@ impl Df4Node {
         sockets: SocketCount,
         cores: usize,
         single_segment: bool,
+        dram: Dram,
     ) {
         let primary_fabric_id: u64 = (u64::from(socket) << 8)
             | match soc {
@@ -668,6 +684,9 @@ impl Df4Node {
                 AmdSoc::Siena | AmdSoc::Genoa => 0x22,
                 AmdSoc::Turin => 0x24,
             };
+        // From the DRAM to the ECAM at 0xe000_0000, in units of 64 KiB.
+        let (mmio_base, mmio_end) = (u64::from(dram.df_mmio_base()), 0xe000);
+        let mmio = mmio_end - mmio_base;
         let df0 = &mut df_ref[0];
         df0.write(0x40, Width::B4, 0x0400_0040);
         df0.write(0x44, Width::B4, 0x0000_0001);
@@ -741,11 +760,14 @@ impl Df4Node {
                     df0.write(off, Width::B4, (base_4k << 16) | flags);
                     df0.write(off + 4, Width::B4, (limit_4k << 16) | fid);
                 }
-                let mmio_rules: [(u64, u64, u64); 4] = [
-                    (0x0000_8000, 0x0000_afff, 0x22),
-                    (0x0000_b000, 0x0000_bfff, 0x20),
-                    (0x0000_c000, 0x0000_cfff, 0x21),
-                    (0x0000_d000, 0x0000_dfff, 0x23),
+                // The primary root bridge has half of the MMIO, the others a sixth.
+                let sixth = (mmio / 6) & !0xf;
+                let others = mmio_end - 3 * sixth;
+                let mmio_rules = [
+                    (mmio_base, others - 1, 0x22),
+                    (others, others + sixth - 1, 0x20),
+                    (others + sixth, others + 2 * sixth - 1, 0x21),
+                    (others + 2 * sixth, mmio_end - 1, 0x23),
                 ];
                 for (i, (base, limit, fid)) in mmio_rules.into_iter().enumerate() {
                     let off = 0xd80 + (i as u64) * 0x10;
@@ -765,8 +787,9 @@ impl Df4Node {
                     df0.write(io_off + 4, Width::B4, (limit_4k << 16) | fid);
 
                     let mmio_off = 0xd80 + (i as u64) * 0x10;
-                    let m_base = 0x8000 + (i as u64) * 0x0c00;
-                    let m_limit = m_base + 0x0bff;
+                    let share = (mmio / 8) & !0xf;
+                    let m_base = mmio_base + (i as u64) * share;
+                    let m_limit = m_base + share - 1;
                     df0.write(mmio_off, Width::B4, m_base);
                     df0.write(mmio_off + 4, Width::B4, m_limit);
                     df0.write(mmio_off + 8, Width::B4, (fid << 16) | 0x3);
@@ -775,7 +798,7 @@ impl Df4Node {
             AmdSoc::Phoenix => {
                 df0.write(0xd00, Width::B4, 0x0000_0023);
                 df0.write(0xd04, Width::B4, 0x000f_0000 | primary_fabric_id);
-                df0.write(0xd80, Width::B4, 0x0000_8000);
+                df0.write(0xd80, Width::B4, dram.df_mmio_base().into());
                 df0.write(0xd84, Width::B4, 0x0000_dfff);
                 df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
             }
@@ -783,9 +806,9 @@ impl Df4Node {
         let core_mask = 1u64.wrapping_shl(cores.min(32) as u32).wrapping_sub(1) as u32;
         df_ref[1].write(0x104, Width::B4, 0x0000_0001);
         df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
-        df_ref[7].write(0x104, Width::B4, 0x8000_0001);
+        df_ref[7].write(0x104, Width::B4, dram.df_hole().into());
         df_ref[7].write(0xe00, Width::B4, 0x0000_0000);
-        df_ref[7].write(0xe04, Width::B4, 0x0000_0007);
+        df_ref[7].write(0xe04, Width::B4, dram.df_limit().into());
         df_ref[7].write(0xe08, Width::B4, 0x0000_0003);
         let ioms_count: u64 = match soc {
             AmdSoc::Phoenix => 1,
@@ -990,10 +1013,8 @@ impl DfNode for Df4Node {
     }
 }
 
-/// Shared DF4 (`00:18.0..7`) PCI config space, aliased into SMN at `0x4900_0000..0x4900_7fff`.
-type SharedDf = Rc<RefCell<[PcieFunction; 8]>>;
-
-struct DfView(SharedDf, usize);
+/// One function of the DF4 configuration space (`00:18.0..7`).
+struct DfView(DfFunctions, usize);
 
 impl Device for DfView {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
@@ -1009,7 +1030,7 @@ impl Device for DfView {
     }
 }
 
-fn default_df_functions() -> SharedDf {
+fn default_df_functions() -> DfFunctions {
     let funcs = std::array::from_fn(|f| {
         let mut func = PcieFunction::new(Identity::amd(
             0x14f0 + f as u16,
@@ -1023,142 +1044,6 @@ fn default_df_functions() -> SharedDf {
         func
     });
     Rc::new(RefCell::new(funcs))
-}
-
-/// AMD Phoenix Host Bridge (`00:00.0`, `1022:14e8`) with SMN index/data pairs
-/// and DF4 SMN alias (`0x4900_0000..0x4900_7fff` -> `00:18.0..7`).
-pub struct HostBridge {
-    header: Header,
-    extra: Latch<0xc0>,
-    smn_idx_60: u32,
-    smn_idx_b8: u32,
-    smn_idx_c4: u32,
-    rb_index: u8,
-    pub smn: Rc<RefCell<Smn>>,
-    df: SharedDf,
-}
-
-impl HostBridge {
-    pub fn new(smn: Rc<RefCell<Smn>>) -> Self {
-        Self::with_df(smn, default_df_functions())
-    }
-
-    fn with_df(smn: Rc<RefCell<Smn>>, df: SharedDf) -> Self {
-        Self {
-            header: Header::new(Identity {
-                vendor: AMD_VENDOR,
-                device: 0x14e8,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: 0x80,
-            }),
-            extra: Latch::default(),
-            smn_idx_60: 0,
-            smn_idx_b8: 0,
-            smn_idx_c4: 0,
-            rb_index: 0,
-            smn,
-            df,
-        }
-    }
-
-    pub fn set_rb_index(&mut self, rb: u8) {
-        self.rb_index = rb;
-    }
-
-    fn smn_read(&self, addr: u32) -> u32 {
-        if (0x4900_0000..0x4900_8000).contains(&addr) {
-            let func = ((addr >> 12) & 7) as usize;
-            let reg = u64::from(addr & 0xffc);
-            return self.df.borrow_mut()[func].read(reg, Width::B4) as u32;
-        }
-        self.smn.borrow_mut().read(addr)
-    }
-
-    fn smn_write(&self, addr: u32, val: u32) {
-        if (0x4900_0000..0x4900_8000).contains(&addr) {
-            let func = ((addr >> 12) & 7) as usize;
-            let reg = u64::from(addr & 0xffc);
-            self.df.borrow_mut()[func].write(reg, Width::B4, u64::from(val));
-            return;
-        }
-        self.smn.borrow_mut().write(addr, val);
-    }
-}
-
-impl Device for HostBridge {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if offset < 0x40 {
-            return self.header.read(offset, width);
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x60 => self.smn_idx_60,
-            0x64 => self.smn_read(self.smn_idx_60),
-            0x70 => u32::from(self.rb_index),
-            0xb8 => self.smn_idx_b8,
-            0xbc => self.smn_read(self.smn_idx_b8),
-            0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn_read(self.smn_idx_c4),
-            _ => return self.extra.read(offset - 0x40, width),
-        };
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset < 0x40 {
-            self.header.write(offset, width, value);
-            return;
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        match aligned {
-            0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    self.smn_read(self.smn_idx_60)
-                };
-                self.smn_write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
-            0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    self.smn_read(self.smn_idx_b8)
-                };
-                self.smn_write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
-            0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    self.smn_read(self.smn_idx_c4)
-                };
-                self.smn_write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
-            _ => self.extra.write(offset - 0x40, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x60 => Some("smn_index_60".into()),
-            0x64 => Some(format!("smn[{:#010x}]", self.smn_idx_60)),
-            0xb8 => Some("smn_index".into()),
-            0xbc => Some(format!("smn[{:#010x}]", self.smn_idx_b8)),
-            0xc4 => Some("smn_index_c4".into()),
-            0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
-            _ if offset < 0x40 => self.header.name(offset),
-            _ => None,
-        }
-    }
 }
 
 /// Read-only MMIO view of the shared mutable SPI flash (for ROM2 `0xff00_0000..`).
@@ -1468,7 +1353,7 @@ pub struct Phoenix {
     pub ram: Ram,
     flash: SharedFlash,
     pub boot: PspBootImage,
-    pub host_bridge: HostBridge,
+    pub host_bridge: HostBridge<Smn>,
     df_views: [DfView; 8],
     df4_dram_slot: DfDramRuleSlot,
     rb_layout: RootBridgeLayout,
@@ -1829,13 +1714,6 @@ impl Phoenix {
         config: PhoenixConfig,
     ) -> Self {
         let cores = config.cores.get();
-        let mut ram = match recycled {
-            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
-                ram.clear();
-                ram
-            }
-            _ => Ram::new(DEFAULT_TOM as usize),
-        };
         let mut espi_mmio = FchEspiMmio::default();
         if config.soc == AmdSoc::Phoenix {
             let image = nor_flash.snapshot(0, nor_flash.len());
@@ -1844,40 +1722,31 @@ impl Phoenix {
             }
         }
 
-        // 1. Copy decompressed BIOS entry 0x62 into RAM at reset_dst.
-        write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
-        // 2. Copy $BL2 directory table immediately after the reset image.
-        write_ram(&mut ram, boot.bl2_ram_addr, &boot.bl2_bytes);
-        // 3. Populate synthetic APOB at entry 0x61 destination.
-        //    Only the TOM..4G MMIO window is an APOB memory hole (reset_dst and
-        //    apob_dst live in normal DRAM; reporting them as APOB ReservedBios
-        //    holes causes MemDetect's [1M..TOM-TSEG) SystemMemory HOB to overlap
-        //    and get dropped by DxeCore GCD init).
-        if let Some(apob_dst) = boot.apob_dst {
-            let mut holes = vec![MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
-            if config.soc == AmdSoc::Turin {
-                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
-                holes.push(MemoryHole {
-                    base: EINJ_BUF_BASE,
-                    size: 0x1_0000,
-                    kind: HoleType::ReservedRasEinj,
-                });
-                // Supported error types (Memory Correctable) at Buffer+0x00.
-                write_ram(&mut ram, EINJ_BUF_BASE, &0x0000_0008u32.to_le_bytes());
-            }
-            let apob_bytes = apob::build_for_board(
+        // Only the MMIO below 4 GiB is an APOB memory hole. The reset image and
+        // the APOB are in normal DRAM: with ReservedBios holes for them,
+        // MemDetect's [1M..TOM-TSEG) SystemMemory HOB overlaps those and
+        // DxeCore's GCD init drops it.
+        let einj_buffer = (config.soc == AmdSoc::Turin && boot.apob_dst.is_some())
+            .then(|| boot.dram.tom() - EINJ_BUFFER_BELOW_TOM);
+        let mut ram = boot.load_dram(recycled, |dram| {
+            let mut holes = dram.holes(0);
+            holes.extend(einj_buffer.map(|base| MemoryHole {
+                base,
+                size: 0x1_0000,
+                kind: HoleType::ReservedRasEinj,
+            }));
+            apob::build_for_board(
                 config.soc,
-                DEFAULT_TOM,
+                dram.top(),
                 &holes,
                 cores,
                 config.sockets.get(),
                 config.phoenix_map,
-            );
-            write_ram(&mut ram, apob_dst, &apob_bytes);
+            )
+        });
+        if let Some(buffer) = einj_buffer {
+            // Supported error types (Memory Correctable) at Buffer+0x00.
+            write_ram(&mut ram, buffer, &0x0000_0008u32.to_le_bytes());
         }
 
         let irq_lines: [Line; 16] = std::array::from_fn(|_| Line::new());
@@ -1940,6 +1809,7 @@ impl Phoenix {
                 config.sockets,
                 cores,
                 rb_layout.single_seg_2p,
+                boot.dram,
             );
         }
         // IOMMU (00:00.2 via `iommu0_pci`, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU
@@ -2115,6 +1985,8 @@ impl Phoenix {
             cores,
             config.soc,
         )));
+        smn.borrow_mut().df = Some(Rc::clone(&df));
+        smn.borrow_mut().einj_buffer = einj_buffer.unwrap_or(0);
         fch_mmio.iomux = smn.borrow().iomux.clone();
         let mut protected = config.spi_protected_ranges;
         if config.spi_lock
@@ -2138,6 +2010,7 @@ impl Phoenix {
                 &mut df_dram_rules.borrow_mut(),
                 0,
                 config.sockets == SocketCount::One,
+                boot.dram,
             );
         }
         let mut peer_fabric = ServerFabric::new();
@@ -2158,7 +2031,9 @@ impl Phoenix {
                 config.sockets,
                 cores,
                 rb_layout.single_seg_2p,
+                boot.dram,
             );
+            s1_smn.borrow_mut().df = Some(Rc::clone(&s1_df.funcs));
             let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
             match config.soc {
                 AmdSoc::Genoa => {
@@ -2174,7 +2049,7 @@ impl Phoenix {
                             RootBridgeSlot {
                                 node: node_idx,
                                 rb_on_node: rb,
-                                host_bridge: FabricHostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                                host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
                                 iommu: Some(IommuSlot {
                                     pci: FabricIommuPci::new(
                                         0x14e9,
@@ -2212,7 +2087,7 @@ impl Phoenix {
                             RootBridgeSlot {
                                 node: node_idx,
                                 rb_on_node: rb,
-                                host_bridge: FabricHostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                                host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
                                 iommu: Some(IommuSlot {
                                     pci: FabricIommuPci::new(
                                         0x14e9,
@@ -2248,7 +2123,7 @@ impl Phoenix {
             ram,
             flash: SharedFlash(shared_flash),
             boot,
-            host_bridge: HostBridge::with_df(Rc::clone(&smn), Rc::clone(&df)),
+            host_bridge: HostBridge::new(0x14e8, Rc::clone(&smn), 0),
             df_views,
             df4_dram_slot: DfDramRuleSlot {
                 funcs: df,
@@ -2763,8 +2638,8 @@ impl Phoenix {
         // 49005300, through the DF alias, not the SMN scratch registers.
         let df = &table[0xdc..=0xe2];
         match df {
-            [1, 1, 0, 0, 1, 1, 1] => self.host_bridge.smn_write(0x4900_5300, 0x3500),
-            [0, 0, 0, 0, 0, 0, 0] => self.host_bridge.smn_write(0x4900_5300, 0x3d00),
+            [1, 1, 0, 0, 1, 1, 1] => smn.write(0x4900_5300, 0x3500),
+            [0, 0, 0, 0, 0, 0, 0] => smn.write(0x4900_5300, 0x3d00),
             _ => smn.unmodelled_table("SMU.PPTable.DF_CSTATE"),
         }
         smn.push_trace(format!(
@@ -3080,7 +2955,7 @@ impl Phoenix {
                 && !is_extra_xhci_bus);
         if is_root_host_bridge {
             let rb = rb_layout.rb_of_bus(bdf.bus);
-            self.host_bridge.set_rb_index(rb);
+            self.host_bridge.set_rb(rb);
             self.host_bridge
                 .smn
                 .borrow_mut()
@@ -3278,7 +3153,7 @@ impl Chipset for Phoenix {
 
     fn memory(&mut self, addr: u64, _access: Access) -> Option<Hit<'_>> {
         // Low DRAM (0 .. TOM)
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
         // ECAM / MMCONF (segment-aware)
@@ -3292,7 +3167,7 @@ impl Chipset for Phoenix {
                 // 1P Turin Segment 1 (RBs 4..7): expose root host bridges at <rb_bus>:00.0
                 // and their IOMMUs at <rb_bus>:00.2 (backed by the 0x20/0x60/0xa0/0xe0 slots).
                 if ecam.dev == 0 && ecam.func == 0 && (ecam.bus & 0x3f) == 0 {
-                    self.host_bridge.set_rb_index(4 + (ecam.bus >> 6));
+                    self.host_bridge.set_rb(4 + (ecam.bus >> 6));
                     return Some(Hit::new(
                         &mut self.host_bridge,
                         u64::from(ecam.reg),
@@ -3673,7 +3548,7 @@ impl Chipset for Phoenix {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             return self.ram.load(addr as usize, buf);
         }
         if let Some(off) = self.flash_offset(addr) {
@@ -4475,7 +4350,7 @@ mod tests {
 
     #[test]
     fn apob_encodes_configured_core_count() {
-        let bytes = apob::build_apob_with_cores(DEFAULT_TOM, &[], 4);
+        let bytes = apob::build_apob_with_cores(Dram::default().top(), &[], 4);
         // Header (0x10) + Group 9 Type 9 (0x40 with 0 holes) + Group 3 Type 3 header (0x30).
         let ccx = &bytes[0x10 + 0x40..];
         let size = u32::from_le_bytes(ccx[12..16].try_into().unwrap()) as usize;
@@ -4493,7 +4368,7 @@ mod tests {
 
         let lotus = apob::build_for_board(
             AmdSoc::Phoenix,
-            DEFAULT_TOM,
+            Dram::default().top(),
             &[],
             4,
             1,
@@ -4524,6 +4399,7 @@ mod tests {
 
     fn test_chipset(config: PhoenixConfig, clock: Clock) -> Phoenix {
         let boot = PspBootImage {
+            dram: Dram::default(),
             reset_image: Vec::new(),
             reset_dst: 0x0100_0000,
             reset_cs_base: 0x0100_0000,
@@ -5032,6 +4908,7 @@ mod tests {
     #[test]
     fn iommu_capability_aliases_smn_and_decodes_512k_mmio() {
         let boot = PspBootImage {
+            dram: Dram::default(),
             reset_image: Vec::new(),
             reset_dst: 0x0100_0000,
             reset_cs_base: 0x0100_0000,
@@ -5110,6 +4987,7 @@ mod tests {
     #[test]
     fn genoa_and_turin_2p_expose_peer_df4_rbs_segments_and_aps() {
         let dummy_boot = || PspBootImage {
+            dram: Dram::default(),
             efs_off: 0,
             efs_gen_word: 0,
             flash_window_base: 0,
@@ -5311,6 +5189,7 @@ mod tests {
             ..PhoenixConfig::default()
         };
         let boot = PspBootImage {
+            dram: Dram::default(),
             efs_off: 0,
             efs_gen_word: 0,
             flash_window_base: 0,

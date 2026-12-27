@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use femu_amd::am4::{Am4, Am4Config, am4_cpu};
 use femu_amd::am4_topology::Am4Topology;
+use femu_amd::dram::Dram;
 use femu_amd::promontory::Promontory;
 use femu_amd::psp_boot::{self, Am4Cpu};
 use femu_aspeed::host::AstVga;
@@ -90,6 +91,7 @@ impl B450Board {
 }
 
 pub struct B450Options {
+    pub dram: Dram,
     pub board: B450Board,
     pub topology: Am4Topology,
     /// Fit a display card in the x16 slot.
@@ -140,7 +142,7 @@ pub fn chipset(
     console: Box<dyn Write>,
     opts: &B450Options,
 ) -> Result<Am4, Box<dyn Error>> {
-    let boot = psp_boot::load_am4_boot_image(&flash, opts.topology.cpu())?;
+    let boot = psp_boot::load_am4_boot_image(&flash, opts.topology.cpu())?.with_dram(opts.dram)?;
     eprintln!(
         "b450 ({:?}): EFS@{:#x} loaded 0x62 ({:#x} bytes) at {:#010x}, CS.base={:#010x}, $BL2 at {:#010x} (flash {:#x}), APOB at {:?}, {:?}",
         opts.topology.cpu(),
@@ -206,8 +208,9 @@ pub fn run(
     board: B450Board,
     cpu: Am4Cpu,
 ) -> Result<(), Box<dyn Error>> {
-    let topology = Am4Topology::new(cpu, options.cores, options.smt).expect("validated by cli");
+    let topology = options.am4_topology(cpu).expect("validated by cli");
     let opts = B450Options {
+        dram: options.dram,
         board,
         topology,
         vga: options.vga,
