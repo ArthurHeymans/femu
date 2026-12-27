@@ -32,7 +32,7 @@ use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller, RomProtect};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
-use crate::am4_topology::Am4Topology;
+use crate::am4_topology::{Am4Topology, MAX_CCDS};
 use crate::apob;
 use crate::brand::BrandString;
 use crate::dram::Dram;
@@ -48,7 +48,7 @@ use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::promontory::{PROMONTORY_GPIO_BASE, PROMONTORY_GPIO_LEN, Promontory};
 use crate::psp_boot::{Am4Cpu, PspBootImage};
 use crate::psp_ftpm::{self, PspFtpm};
-use crate::smn::{INITPKG7, InitPkg7};
+use crate::smn::{CORE_STRIDE, INITPKG7, InitPkg7};
 
 const AMD_VENDOR: u16 = 0x1022;
 
@@ -81,8 +81,9 @@ const SMU_DOWNCORE_LEGACY: u32 = 0x0005_a860;
 const SMU_DOWNCORE_SSP: u32 = 0x3008_1020;
 /// Distance between the per-CCD SMN blocks on Matisse and Vermeer.
 const CCD_SMN_STRIDE: u32 = 0x0200_0000;
-/// Core dies on the largest AM4 package.
-const MAX_CCDS: usize = 2;
+/// That between the SMN blocks of their cores: `AmdCcxZen3Dxe` reads `2082_2fec`
+/// for core 1 of CCD 1.
+const CCD_CORES_STRIDE: u32 = 0x0080_0000;
 
 /// NBIO PSP BAR and IOAPIC BAR SMN addresses (IOHC0 = `13b0_0000`, IOHC3 = `13e0_0000`).
 const NBIO_IOHC0_PSP_BAR_LO: u32 = 0x13b1_02e0;
@@ -615,11 +616,12 @@ impl Am4Smn {
         // RV/PCO 0x0005_d254). AGESA resets to turn SMT on when the APOB core map has
         // two threads per core and this bit is clear.
         let smt = u32::from(topology.threads_per_core() > 1);
-        let disabled = 0xff & !topology.core_mask();
+        let physical = topology.physical_ccds().next().unwrap_or(0);
+        let disabled = 0xff & !topology.core_mask(physical);
         regs.insert(0x0005_d25c, disabled | (smt << 8));
         regs.insert(0x0005_d254, (disabled & 0xf) | (smt << 8));
         // SSP/VMR CCD present (bits 29:22 of 0x5d218 / 0x5d228).
-        let ccds_present = ((1 << topology.ccds()) - 1) << 22;
+        let ccds_present = topology.ccd_mask() << 22;
         regs.insert(0x0005_d218, ccds_present | 1);
         regs.insert(0x0005_d21c, 0);
         regs.insert(0x0005_d228, ccds_present);
@@ -627,27 +629,35 @@ impl Am4Smn {
         // Renoir (0x5d3e8) and Cezanne (0x5d448) core fuses: bit 10 = SMT capable, bits[18:11] = CoreDis.
         regs.insert(0x0005_d3e8, (disabled << 11) | (smt << 10));
         regs.insert(0x0005_d448, (disabled << 11) | (smt << 10));
-        // AGESA derives the APIC ID field widths from these highest indices.
-        regs.insert(
-            INITPKG7,
-            (InitPkg7::CORES.val(topology.cores_per_ccd() as u32 - 1)
-                + InitPkg7::CCDS.val(topology.ccds() as u32 - 1))
-            .value,
-        );
+        // AGESA derives the APIC ID field widths from these highest indices, which
+        // it reads from the first core that works.
+        let highest = InitPkg7::CORES.val(topology.last_core() as u32)
+            + InitPkg7::CCDS.val(topology.ccds() as u32 - 1);
+        for ccd in 0..MAX_CCDS {
+            for core in (0..8).filter(|core| topology.core_mask(ccd) & 1 << core != 0) {
+                regs.insert(
+                    INITPKG7 + ccd as u32 * CCD_CORES_STRIDE + core * CORE_STRIDE,
+                    highest.value,
+                );
+            }
+        }
         // SMU_THREAD_CONFIG: bits 3:0 = cores per CCX - 1, 7:4 = CCXs - 1, 8 = NOT_SMT
         // (`SmuV9GetCoreTopologyOnDie`).
-        let [ccx0, ccx1] = topology.cores_per_ccx();
-        let thread_cfg = (ccx0 as u32 - 1) | (u32::from(ccx1 > 0) << 4) | ((smt ^ 1) << 8);
-        regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg);
+        let thread_cfg = |ccd| {
+            let complexes: Vec<_> = topology.complexes(ccd).collect();
+            let cores = complexes.first().map_or(1, |(_, cores)| cores.len()) as u32;
+            (cores - 1) | (complexes.len().max(1) as u32 - 1) << 4 | (smt ^ 1) << 8
+        };
+        regs.insert(SMU_THREAD_CONFIG_LEGACY, thread_cfg(physical));
         for ccd in 0..MAX_CCDS {
             let block = ccd as u32 * CCD_SMN_STRIDE;
-            let present = ccd < topology.ccds();
+            let present = topology.core_mask(ccd) != 0;
             // Per-CCD core fuses (Matisse 1a38, Vermeer 1d98).
-            let fuse = if present { disabled | (smt << 8) } else { 0xff };
+            let fuse = 0xff & !topology.core_mask(ccd) | if present { smt << 8 } else { 0 };
             regs.insert(0x3008_1a38 + block, fuse);
             regs.insert(0x3008_1d98 + block, fuse);
             if present {
-                regs.insert(SMU_THREAD_CONFIG_SSP + block, thread_cfg);
+                regs.insert(SMU_THREAD_CONFIG_SSP + block, thread_cfg(ccd));
             }
         }
         // NBIO IOMMU capability header (D0F2x40 SMN alias)
@@ -698,7 +708,7 @@ impl Am4Smn {
             ioapic_bar_lo: 0xfec0_1001,
             pending_nbio_ioapic_id: Some(24),
             // The PSP released the boot thread.
-            thread_enable: [1, 0],
+            thread_enable: std::array::from_fn(|ccd| u32::from(ccd == physical)),
             pending_aps: Vec::new(),
             pending_events: Vec::new(),
             assumptions: crate::Assumptions::default(),
@@ -778,8 +788,8 @@ impl Am4Smn {
         let addr = addr & !3;
         if let Some(ccd) = Self::thread_enable_ccd(addr) {
             let newly_set = val & !std::mem::replace(&mut self.thread_enable[ccd], val);
-            for (cpu, thread) in self.topology.threads().enumerate().skip(1) {
-                if thread.ccd == ccd
+            for (cpu, thread) in self.topology.threads().into_iter().enumerate().skip(1) {
+                if thread.physical_ccd == ccd
                     && newly_set & thread.launch_bit(self.topology) != 0
                     && !self.pending_aps.contains(&cpu)
                 {
@@ -1096,12 +1106,13 @@ impl Am4Df {
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
                 // DF3: PhysicalCoreEnable0 at F1x300, eight cores per CCD. Zen 3 DXE turns
                 // the first set bit into the core whose SMN 0x2000_2fec it reads.
-                let cores_enabled = (0..topology.ccds())
-                    .fold(0, |bits, ccd| bits | (topology.core_mask() << (8 * ccd)));
+                let cores_enabled = topology
+                    .physical_ccds()
+                    .fold(0, |bits, ccd| bits | (topology.core_mask(ccd) << (8 * ccd)));
                 funcs[1].write(0x300, Width::B4, u64::from(cores_enabled));
                 // DF3: F1x330 bits 15:8 are the CCDs `SmuV11` walks to down-core or
                 // disable SMT.
-                funcs[1].write(0x330, Width::B4, ((1 << topology.ccds()) - 1) << 8);
+                funcs[1].write(0x330, Width::B4, u64::from(topology.ccd_mask()) << 8);
                 // DF3: DramHoleControl
                 funcs[0].write(0x104, Width::B4, dram.df_hole().into());
                 // DF3: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])

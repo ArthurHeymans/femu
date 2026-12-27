@@ -208,7 +208,7 @@ pub fn run(
     board: B450Board,
     cpu: Am4Cpu,
 ) -> Result<(), Box<dyn Error>> {
-    let topology = Am4Topology::new(cpu, options.cores, options.smt).expect("validated by cli");
+    let topology = options.am4_topology(cpu).expect("validated by cli");
     let opts = B450Options {
         dram: options.dram,
         board,

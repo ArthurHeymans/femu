@@ -26,6 +26,9 @@ options:
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
   --smt                    two threads per core (b450-*, ms7b90-*)
+  --core-map <hex>[,<hex>] the physical cores that work, by physical CCD, instead of
+                           --cores: 77 is a 3600, 0,3f a 5600X with its second CCD
+                           (b450-*, ms7b90-*)
   --vga                    ASPEED VGA card in the x16 slot (b450-*, ms7b90-*)
   --sockets <1|2>          socket count on AMD server boards (default 1; 2 on turin2d24tm3)
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
@@ -587,6 +590,8 @@ pub struct Options {
     pub board: Board,
     pub cores: usize,
     pub smt: bool,
+    /// The physical cores of each AM4 CCD that work.
+    pub core_map: Option<[u8; 2]>,
     pub dram: Dram,
     pub fast_forward: bool,
     pub jitter: Option<u64>,
@@ -650,6 +655,25 @@ pub struct Options {
     pub bmc: BmcOptions,
     pub ec_button_ms: Option<u32>,
     pub ec_flash: Option<PathBuf>,
+}
+
+impl Options {
+    pub fn am4_topology(&self, cpu: Am4Cpu) -> Option<Am4Topology> {
+        match self.core_map {
+            Some(cores) => Am4Topology::with_cores(cpu, cores, self.smt),
+            None => Am4Topology::new(cpu, self.cores, self.smt),
+        }
+    }
+}
+
+/// Parse `<hex>[,<hex>]` of `--core-map`.
+fn parse_core_map(raw: &str) -> Result<[u8; 2], String> {
+    let mask = |text: &str| {
+        u8::from_str_radix(strip_hex(text), 16)
+            .map_err(|_| format!("--core-map takes <hex>[,<hex>], not {raw}"))
+    };
+    let (first, second) = raw.split_once(',').unwrap_or((raw, "0"));
+    Ok([mask(first)?, mask(second)?])
 }
 
 /// Parse `<GiB>[:<MiB>]` of `--dram`: all of it, and the most below 4 GiB.
@@ -834,6 +858,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut board = Board::X60;
     let mut cores: usize = 1;
     let mut smt = false;
+    let mut core_map = None;
     let mut dram = None;
     let mut dram_noise = None;
     let mut fast_forward = false;
@@ -916,6 +941,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
             "--event-log" => event_log = Some(PathBuf::from(value()?)),
             "--smt" => smt = true,
+            "--core-map" => core_map = Some(parse_core_map(&value()?)?),
             "--dram" => dram = Some(parse_dram(&value()?)?),
             "--dram-noise" => {
                 dram_noise = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
@@ -1147,6 +1173,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         board,
         cores,
         smt,
+        core_map,
         dram: dram.unwrap_or_default().with_noise(dram_noise),
         fast_forward,
         jitter,
@@ -1233,7 +1260,8 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if let Board::B450(_, cpu) = options.board
         && options.cores <= caps.max_cores
-        && Am4Topology::new(cpu, options.cores, options.smt).is_none()
+        && options.core_map.is_none()
+        && options.am4_topology(cpu).is_none()
     {
         return Err(format!(
             "--cores: the two CCDs of {} need the same number of cores (got {})",
@@ -1245,6 +1273,14 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
             "--cores: {name} supports 1..={} cores (got {})",
             caps.max_cores, options.cores
         ));
+    }
+    match options.board {
+        Board::B450(_, cpu) if options.am4_topology(cpu).is_none() => {
+            return Err(format!("--core-map: no {name} has these cores"));
+        }
+        Board::B450(..) => {}
+        _ if options.core_map.is_some() => return Err(format!("--core-map: not on {name}")),
+        _ => {}
     }
     if options.sockets == femu_amd::fabric::SocketCount::Two
         && !matches!(
