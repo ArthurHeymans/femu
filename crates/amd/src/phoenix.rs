@@ -4,13 +4,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 use femu_bus::{AddressMap, Clock, Device, Hit, IdentityDma, Latch, Line, Ram, Reg, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::Nvme;
-use tock_registers::register_bitfields;
 pub mod pcie;
 use femu_pc::cmos::Cmos;
 use femu_pc::hpet::Hpet;
@@ -30,11 +29,12 @@ use pcie::{LinkFault, M2Slot, Port};
 
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
+use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v4, word};
 use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfFunc, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci,
-    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology,
-    acknowledge_fch_or_nbio, decode_ecam, resolve_iommu_vector_for,
+    CoreCount, DfFunc, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot, PciSegBus,
+    RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
+    decode_ecam, resolve_iommu_vector_for,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -44,8 +44,8 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
-    AmdSoc, DfFunctions, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE,
-    PMC_BASE, PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
+    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
+    PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -551,429 +551,144 @@ pub fn cpu_model_for_sockets(
     }
 }
 
-/// Per-socket DF4 / DF4.5 PCI node (`00:18.0..7` Socket 0, `00:19.0..7` Socket 1)
-/// with FICAA (`F4x80..90`) / FICAD (`F4xA0..C0`) synthesis for Genoa and Turin.
-pub struct Df4Node {
-    socket: u8,
+/// The data fabric of `socket` as the PSP leaves it. `bridges` are the root
+/// bridges of all sockets.
+fn data_fabric(
     soc: AmdSoc,
-    funcs: DfFunctions,
-    own_regs: Rc<RefCell<InstanceRegs>>,
-}
+    socket: u8,
+    sockets: SocketCount,
+    bridges: &[RootBridge],
+    cores: usize,
+    dram: Dram,
+) -> DataFabric {
+    let generation = match soc {
+        AmdSoc::Phoenix | AmdSoc::Siena | AmdSoc::Genoa => DfGen::Df4,
+        AmdSoc::Turin => DfGen::Df45,
+    };
+    let mut df = DataFabric::new(generation, 0x14f0);
+    df.map_dram(dram);
+    df.map_buses(bridges);
+    // The other maps lead to the first socket.
+    let local = &bridges[..bridges.len() / usize::from(sockets.get())];
+    df.map_ports(&ports(soc, local));
+    df.map_mmio(&mmio(soc, local, dram));
 
-/// `(instance, function, register)` that differ from what the others have.
-type InstanceRegs = BTreeMap<(u8, usize, u64), u32>;
-
-impl Df4Node {
-    pub fn new(soc: AmdSoc, socket: u8, sockets: SocketCount, cores: usize) -> Self {
-        Self::new_with_mmconf(soc, socket, sockets, cores, false, Dram::default())
-    }
-
-    pub fn new_with_mmconf(
-        soc: AmdSoc,
-        socket: u8,
-        sockets: SocketCount,
-        cores: usize,
-        single_segment: bool,
-        dram: Dram,
-    ) -> Self {
-        let mut funcs: [PcieFunction; 8] = std::array::from_fn(|f| {
-            let mut func = PcieFunction::new(Identity::amd(
-                0x14f0 + f as u16,
-                0x00,
-                0x06_00_00,
-                if f == 0 { 0x80 } else { 0x00 },
-            ));
-            for i in 0..6 {
-                func.header.set_unused_bar(i);
-            }
-            func
-        });
-        Self::populate_with_mmconf(
-            &mut funcs,
-            soc,
-            socket,
-            sockets,
-            cores,
-            single_segment,
-            dram,
-        );
-        let own_regs = Rc::new(RefCell::new(BTreeMap::new()));
-        if soc == AmdSoc::Turin {
-            Self::seed_own_regs(
-                &mut own_regs.borrow_mut(),
-                socket,
-                sockets == SocketCount::One,
-                dram,
+    df.set(v4::INSTANCES, word(0x0400_0040));
+    df.set(v4::INSTANCE_INFO, word(1));
+    let on_socket = |id: u16| FabricId(u16::from(socket) << 8 | id);
+    let id = |FabricId(id)| v4::InstanceId::FABRIC_ID.val(id.into());
+    df.set(v4::INSTANCE_ID, id(on_socket(local[0].id.0)));
+    // The instances of the root bridges follow those of their IDs, from 20h on.
+    let first_instance = match soc {
+        AmdSoc::Phoenix => None,
+        AmdSoc::Siena | AmdSoc::Genoa => Some(0x24),
+        AmdSoc::Turin => Some(0x28),
+    };
+    if let Some(first) = first_instance {
+        for i in 0..local.len() as u8 {
+            let instance = first + i;
+            df.set_instance(instance, v4::INSTANCE_INFO, word(1));
+            df.set_instance(
+                instance,
+                v4::INSTANCE_ID,
+                id(on_socket(0x20 + u16::from(i))) + v4::InstanceId::INSTANCE.val(instance.into()),
             );
         }
-        Self {
-            socket,
-            soc,
-            funcs: Rc::new(RefCell::new(funcs)),
-            own_regs,
-        }
+    }
+    if soc == AmdSoc::Turin {
+        map_local_dram(&mut df, socket, sockets, dram);
     }
 
-    pub fn from_shared(
-        soc: AmdSoc,
-        socket: u8,
-        funcs: DfFunctions,
-        own_regs: Rc<RefCell<InstanceRegs>>,
-    ) -> Self {
-        Self {
-            socket,
-            soc,
-            funcs,
-            own_regs,
-        }
-    }
+    let core_mask = 1u64.wrapping_shl(cores.min(32) as u32).wrapping_sub(1) as u32;
+    df.set(v4::CCD_ENABLE, word(1));
+    df.set(v4::CORE_ENABLE, word(core_mask));
+    let others = u32::from(sockets.get() - 1);
+    df.set(v4::SYSTEM_CFG, v4::SystemCfg::OTHER_SOCKET.val(others));
+    df.set(
+        v4::COMPONENTS,
+        v4::Components::SOCKETS.val(sockets.get().into())
+            + v4::Components::ROOT_BRIDGES.val(local.len() as u32),
+    );
+    df.set(v4::SOCKET_ID, word(others << 30));
+    df
+}
 
-    /// Seeds DF4 DRAM locality rule registers (`F7x200..33C`) per instance at reset.
-    fn seed_own_regs(rules: &mut InstanceRegs, socket: u8, single_socket: bool, dram: Dram) {
-        let top = dram.df_limit();
-        let split = top.div_ceil(2);
-        let valid = dram.df4_valid();
-        // Instance 0x22 carries the system DRAM rules; CS 0 on each socket holds
-        // the matching local destination control word.
-        if single_socket {
-            rules.insert((0x22, 7, 0x200), 0);
-            rules.insert((0x22, 7, 0x204), top);
-            rules.insert((0x22, 7, 0x208), valid);
-        } else {
-            rules.insert((0x22, 7, 0x200), 0);
-            rules.insert((0x22, 7, 0x204), split - 1);
-            rules.insert((0x22, 7, 0x208), valid);
-            rules.insert((0x22, 7, 0x210), split);
-            rules.insert((0x22, 7, 0x214), top);
-            rules.insert((0x22, 7, 0x218), (1u32 << 24) | valid);
-        }
-        let local_dst = if single_socket || socket == 0 {
-            valid
-        } else {
-            (1u32 << 24) | valid
-        };
-        rules.insert((0, 7, 0x208), local_dst);
-    }
+/// The I/O ports of the root bridges `local`.
+fn ports(soc: AmdSoc, local: &[RootBridge]) -> Vec<(RangeInclusive<u16>, FabricId)> {
+    let ranges: &[RangeInclusive<u16>] = match soc {
+        AmdSoc::Phoenix => return vec![(0..=0xffff, local[0].id)],
+        AmdSoc::Siena | AmdSoc::Genoa => &[
+            0..=0x7fff,
+            0x8000..=0x9fff,
+            0xa000..=0xbfff,
+            0xc000..=0xffff,
+        ],
+        AmdSoc::Turin => &[
+            0..=0x1fff,
+            0x2000..=0x3fff,
+            0x4000..=0x5fff,
+            0x6000..=0x7fff,
+            0x8000..=0x9fff,
+            0xa000..=0xbfff,
+            0xc000..=0xdfff,
+            0xe000..=0xffff,
+        ],
+    };
+    ranges
+        .iter()
+        .cloned()
+        .zip(local.iter().map(|b| b.id))
+        .collect()
+}
 
-    pub fn populate(
-        df_ref: &mut [PcieFunction; 8],
-        soc: AmdSoc,
-        socket: u8,
-        sockets: SocketCount,
-        cores: usize,
-    ) {
-        Self::populate_with_mmconf(df_ref, soc, socket, sockets, cores, false, Dram::default());
-    }
+/// The MMIO of the root bridges `local`, from the DRAM to the ECAM at
+/// `0xe000_0000`.
+fn mmio(soc: AmdSoc, local: &[RootBridge], dram: Dram) -> Vec<(RangeInclusive<u32>, FabricId)> {
+    let (base, end) = (dram.tom() as u32, 0xe000_0000);
+    let part = |n: u32| ((end - base) / n) & !0xf_ffff;
+    let (first, others) = match soc {
+        AmdSoc::Phoenix => (end - base, 0),
+        // The primary root bridge has half of it, the others a sixth.
+        AmdSoc::Siena | AmdSoc::Genoa => (end - base - 3 * part(6), part(6)),
+        AmdSoc::Turin => (part(8), part(8)),
+    };
+    let mut next = base;
+    local
+        .iter()
+        .zip(std::iter::once(first).chain(std::iter::repeat(others)))
+        .map(|(bridge, size)| {
+            let start = next;
+            next += size;
+            (start..=next - 1, bridge.id)
+        })
+        .collect()
+}
 
-    pub fn populate_with_mmconf(
-        df_ref: &mut [PcieFunction; 8],
-        soc: AmdSoc,
-        socket: u8,
-        sockets: SocketCount,
-        cores: usize,
-        single_segment: bool,
-        dram: Dram,
-    ) {
-        let primary_fabric_id: u64 = (u64::from(socket) << 8)
-            | match soc {
-                AmdSoc::Phoenix => 0x13,
-                AmdSoc::Siena | AmdSoc::Genoa => 0x22,
-                AmdSoc::Turin => 0x24,
-            };
-        // From the DRAM to the ECAM at 0xe000_0000, in units of 64 KiB.
-        let (mmio_base, mmio_end) = (u64::from(dram.df_mmio_base()), 0xe000);
-        let mmio = mmio_end - mmio_base;
-        let df0 = &mut df_ref[0];
-        df0.write(0x40, Width::B4, 0x0400_0040);
-        df0.write(0x44, Width::B4, 0x0000_0001);
-        df0.write(0x50, Width::B4, primary_fabric_id << 8);
-        match (soc, sockets) {
-            (AmdSoc::Phoenix, _) => {
-                df0.write(0xc80, Width::B4, 0x0000_0003);
-                df0.write(0xc84, Width::B4, 0x00ff_0013);
-            }
-            (AmdSoc::Siena | AmdSoc::Genoa, SocketCount::One) => {
-                let routes: [(u64, u64, u64); 4] = [
-                    (0x00, 0x3f, 0x22),
-                    (0x40, 0x7f, 0x20),
-                    (0x80, 0xbf, 0x21),
-                    (0xc0, 0xff, 0x23),
-                ];
-                for (i, (base, limit, fid)) in routes.into_iter().enumerate() {
-                    let off = 0xc80 + (i as u64) * 8;
-                    df0.write(off, Width::B4, (base << 16) | 0x3);
-                    df0.write(off + 4, Width::B4, (limit << 16) | fid);
-                }
-            }
-            (AmdSoc::Siena | AmdSoc::Genoa, SocketCount::Two) => {
-                let order: [u64; 4] = [0x22, 0x20, 0x21, 0x23];
-                let mut pair = 0u64;
-                for s in 0..2u64 {
-                    for &ios in &order {
-                        let base = pair * 0x20;
-                        let limit = base + 0x1f;
-                        let fid = (s << 8) | ios;
-                        let off = 0xc80 + pair * 8;
-                        df0.write(off, Width::B4, (base << 16) | 0x3);
-                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
-                        pair += 1;
-                    }
-                }
-            }
-            (AmdSoc::Turin, _) => {
-                let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
-                let mut pair = 0u64;
-                let single_seg_2p = single_segment && sockets == SocketCount::Two;
-                for s in 0..u64::from(sockets.get()) {
-                    for (i, &ios) in fids.iter().enumerate() {
-                        let (seg, base, limit) = if single_seg_2p {
-                            let base = (s * 8 + i as u64) * 0x10;
-                            (0, base, base + 0x0f)
-                        } else {
-                            let base = (i as u64) * 0x20;
-                            (s, base, base + 0x1f)
-                        };
-                        let fid = (s << 8) | ios;
-                        let off = 0xc80 + pair * 8;
-                        df0.write(off, Width::B4, (base << 16) | (seg << 8) | 0x3);
-                        df0.write(off + 4, Width::B4, (limit << 16) | fid);
-                        pair += 1;
-                    }
-                }
-            }
-        }
-        match soc {
-            AmdSoc::Siena | AmdSoc::Genoa => {
-                let io_rules: [(u64, u64, u64); 4] = [
-                    (0x0, 0x7, 0x22),
-                    (0x8, 0x9, 0x20),
-                    (0xa, 0xb, 0x21),
-                    (0xc, 0xf, 0x23),
-                ];
-                for (i, (base_4k, limit_4k, fid)) in io_rules.into_iter().enumerate() {
-                    let off = 0xd00 + (i as u64) * 8;
-                    let flags = if i == 0 { 0x23 } else { 0x03 };
-                    df0.write(off, Width::B4, (base_4k << 16) | flags);
-                    df0.write(off + 4, Width::B4, (limit_4k << 16) | fid);
-                }
-                // The primary root bridge has half of the MMIO, the others a sixth.
-                let sixth = (mmio / 6) & !0xf;
-                let others = mmio_end - 3 * sixth;
-                let mmio_rules = [
-                    (mmio_base, others - 1, 0x22),
-                    (others, others + sixth - 1, 0x20),
-                    (others + sixth, others + 2 * sixth - 1, 0x21),
-                    (others + 2 * sixth, mmio_end - 1, 0x23),
-                ];
-                for (i, (base, limit, fid)) in mmio_rules.into_iter().enumerate() {
-                    let off = 0xd80 + (i as u64) * 0x10;
-                    df0.write(off, Width::B4, base);
-                    df0.write(off + 4, Width::B4, limit);
-                    df0.write(off + 8, Width::B4, (fid << 16) | 0x3);
-                }
-            }
-            AmdSoc::Turin => {
-                let fids: [u64; 8] = [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
-                for (i, fid) in fids.into_iter().enumerate() {
-                    let io_off = 0xd00 + (i as u64) * 8;
-                    let base_4k = (i as u64) * 2;
-                    let limit_4k = base_4k + 1;
-                    let flags = if i == 0 { 0x23 } else { 0x03 };
-                    df0.write(io_off, Width::B4, (base_4k << 16) | flags);
-                    df0.write(io_off + 4, Width::B4, (limit_4k << 16) | fid);
-
-                    let mmio_off = 0xd80 + (i as u64) * 0x10;
-                    let share = (mmio / 8) & !0xf;
-                    let m_base = mmio_base + (i as u64) * share;
-                    let m_limit = m_base + share - 1;
-                    df0.write(mmio_off, Width::B4, m_base);
-                    df0.write(mmio_off + 4, Width::B4, m_limit);
-                    df0.write(mmio_off + 8, Width::B4, (fid << 16) | 0x3);
-                }
-            }
-            AmdSoc::Phoenix => {
-                df0.write(0xd00, Width::B4, 0x0000_0023);
-                df0.write(0xd04, Width::B4, 0x000f_0000 | primary_fabric_id);
-                df0.write(0xd80, Width::B4, dram.df_mmio_base().into());
-                df0.write(0xd84, Width::B4, 0x0000_dfff);
-                df0.write(0xd88, Width::B4, (primary_fabric_id << 16) | 0x3);
-            }
-        }
-        let core_mask = 1u64.wrapping_shl(cores.min(32) as u32).wrapping_sub(1) as u32;
-        df_ref[1].write(0x104, Width::B4, 0x0000_0001);
-        df_ref[1].write(0x140, Width::B4, u64::from(core_mask));
-        df_ref[7].write(0x104, Width::B4, dram.df_hole().into());
-        df_ref[7].write(0xe00, Width::B4, 0x0000_0000);
-        df_ref[7].write(0xe04, Width::B4, dram.df_limit().into());
-        df_ref[7].write(0xe08, Width::B4, 0x0000_0003);
-        let ioms_count: u64 = match soc {
-            AmdSoc::Phoenix => 1,
-            AmdSoc::Siena | AmdSoc::Genoa => 4,
-            AmdSoc::Turin => 8,
-        };
-        let other_socket = u64::from(sockets.get() - 1) << 8;
-        df_ref[4].write(0x180, Width::B4, other_socket);
-        df_ref[4].write(
-            0x184,
-            Width::B4,
-            (ioms_count << 8) | u64::from(sockets.get()),
+/// Turin's DRAM rules of single instances. 22h has those of the system, CS 0 of
+/// each socket where its own part leads.
+fn map_local_dram(df: &mut DataFabric, socket: u8, sockets: SocketCount, dram: Dram) {
+    let to = |FabricId(id): FabricId| {
+        v4::DramControl::VALID::SET
+            + v4::DramControl::HOLE.val(dram.tom2().is_some().into())
+            + v4::DramControl::DESTINATION.val(id.into())
+    };
+    let first_cs = |socket: u8| FabricId(u16::from(socket) << 8);
+    let last = dram.df_limit();
+    let split = last.div_ceil(2);
+    let parts: &[(u32, u32)] = match sockets {
+        SocketCount::One => &[(0, last)],
+        SocketCount::Two => &[(0, split - 1), (split, last)],
+    };
+    for (slot, &(first, last)) in parts.iter().enumerate() {
+        df.set_instance(0x22, v4::LOCAL_DRAM_BASE.of(slot, 16), word(first));
+        df.set_instance(0x22, v4::LOCAL_DRAM_LIMIT.of(slot, 16), word(last));
+        df.set_instance(
+            0x22,
+            v4::LOCAL_DRAM_CONTROL.of(slot, 16),
+            to(first_cs(slot as u8)),
         );
-        df_ref[4].write(0x1a8, Width::B4, u64::from(sockets.get() - 1) << 30);
     }
-}
-
-register_bitfields![u32,
-    Ficaa [
-        INST_EN OFFSET(0) NUMBITS(1) [],
-        REG OFFSET(1) NUMBITS(10) [],
-        FUNC OFFSET(11) NUMBITS(3) [],
-        INST_ID OFFSET(16) NUMBITS(8) [],
-    ],
-];
-
-struct DecodedFicaa {
-    inst_en: bool,
-    inst_id: u8,
-    func: usize,
-    dword_reg: u64,
-    lane: u64,
-}
-
-fn decode_ficaa(raw: u32, data_offset: u64) -> DecodedFicaa {
-    let ficaa = Reg::<u32, Ficaa::Register>::new(raw);
-    DecodedFicaa {
-        inst_en: ficaa.is_set(Ficaa::INST_EN),
-        inst_id: ficaa.read(Ficaa::INST_ID) as u8,
-        func: ficaa.read(Ficaa::FUNC) as usize,
-        dword_reg: u64::from(ficaa.read(Ficaa::REG) << 2),
-        lane: data_offset & 3,
-    }
-}
-
-impl DfNode for Df4Node {
-    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        let mut funcs = self.funcs.borrow_mut();
-        if func == 4 && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0 {
-            let pair = (offset - 0xa0) / 8;
-            let raw = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
-            let d = decode_ficaa(raw, offset);
-            let reg = d.dword_reg + d.lane;
-            let own = (d.inst_id, d.func, d.dword_reg);
-            if d.inst_en
-                && let Some(&word) = self.own_regs.borrow().get(&own)
-            {
-                return (u64::from(word) >> (d.lane * 8)) & width.mask();
-            }
-            if d.func == 0 && d.inst_en && (reg == 0x44 || reg == 0x50) {
-                match self.soc {
-                    AmdSoc::Turin if (0x28u8..=0x2f).contains(&d.inst_id) => {
-                        if reg == 0x44 {
-                            return 1;
-                        }
-                        let fid =
-                            (u64::from(self.socket) << 8) | u64::from(0x20 + (d.inst_id - 0x28));
-                        return (fid << 8) | u64::from(d.inst_id);
-                    }
-                    AmdSoc::Siena | AmdSoc::Genoa if (0x24u8..=0x27).contains(&d.inst_id) => {
-                        if reg == 0x44 {
-                            return 1;
-                        }
-                        let fid =
-                            (u64::from(self.socket) << 8) | u64::from(0x20 + (d.inst_id - 0x24));
-                        return (fid << 8) | u64::from(d.inst_id);
-                    }
-                    _ => {}
-                }
-            }
-            return funcs[d.func].read(reg, width);
-        }
-        funcs[usize::from(func)].read(offset, width)
-    }
-
-    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        let mut funcs = self.funcs.borrow_mut();
-        if func == 4 && (0xa0..0xc0).contains(&offset) && ((offset - 0xa0) & 4) == 0 {
-            let pair = (offset - 0xa0) / 8;
-            let raw = funcs[4].read(0x80 + pair * 4, Width::B4) as u32;
-            let d = decode_ficaa(raw, offset);
-            let reg = d.dword_reg + d.lane;
-            if d.inst_en {
-                let common = funcs[d.func].read(d.dword_reg, Width::B4) as u32;
-                let mut own = self.own_regs.borrow_mut();
-                let word = own
-                    .entry((d.inst_id, d.func, d.dword_reg))
-                    .or_insert(common);
-                let (shift, mask) = (d.lane * 8, width.mask());
-                *word = (u64::from(*word) & !(mask << shift) | (value & mask) << shift) as u32;
-                return;
-            }
-            funcs[d.func].write(reg, width, value);
-            return;
-        }
-        funcs[usize::from(func)].write(offset, width, value);
-    }
-
-    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
-        self.funcs.borrow()[usize::from(func)].name(offset)
-    }
-
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
-        let mut funcs = self.funcs.borrow_mut();
-        let pairs: u64 = if self.soc == AmdSoc::Turin { 16 } else { 8 };
-        for i in 0..pairs {
-            let base_reg = funcs[0].read(0xc80 + i * 8, Width::B4) as u32;
-            if (base_reg & 3) != 3 {
-                continue;
-            }
-            let r_seg = ((base_reg >> 8) & 0x7f) as u16;
-            let r_base = ((base_reg >> 16) & 0xff) as u8;
-            let limit_reg = funcs[0].read(0xc84 + i * 8, Width::B4) as u32;
-            let r_limit = ((limit_reg >> 16) & 0xff) as u8;
-            if r_seg == seg && bus >= r_base && bus <= r_limit {
-                let dst = (limit_reg & 0xfff) as u16;
-                return DfRoute::Target((dst, r_base));
-            }
-        }
-        DfRoute::MasterAbort
-    }
-
-    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
-        let mut funcs = self.funcs.borrow_mut();
-        let pairs: u64 = if self.soc == AmdSoc::Turin { 32 } else { 16 };
-        for i in 0..pairs {
-            let ctrl = funcs[0].read(0xd88 + i * 16, Width::B4) as u32;
-            if (ctrl & 3) == 0 {
-                continue;
-            }
-            let ext = funcs[0].read(0xd8c + i * 16, Width::B4) as u32;
-            let base =
-                (funcs[0].read(0xd80 + i * 16, Width::B4) << 16) | (u64::from(ext & 0xff) << 48);
-            let limit = (funcs[0].read(0xd84 + i * 16, Width::B4) << 16)
-                | 0xffff
-                | (u64::from((ext >> 16) & 0xff) << 48);
-            if addr >= base && addr <= limit {
-                let dst = ((ctrl >> 16) & 0xfff) as u16;
-                return DfRoute::Target(dst);
-            }
-        }
-        DfRoute::MasterAbort
-    }
-}
-
-fn default_df_functions() -> DfFunctions {
-    let funcs = std::array::from_fn(|f| {
-        let mut func = PcieFunction::new(Identity::amd(
-            0x14f0 + f as u16,
-            0x00,
-            0x06_00_00,
-            if f == 0 { 0x80 } else { 0x00 },
-        ));
-        for i in 0..6 {
-            func.header.set_unused_bar(i);
-        }
-        func
-    });
-    Rc::new(RefCell::new(funcs))
+    df.set_instance(0, v4::LOCAL_DRAM_CONTROL, to(first_cs(socket)));
 }
 
 /// Read-only MMIO view of the shared mutable SPI flash (for ROM2 `0xff00_0000..`).
@@ -1165,8 +880,7 @@ impl RootBridgeLayout {
             AmdSoc::Phoenix => 0,
             AmdSoc::Turin if single_seg_2p => 16,
             AmdSoc::Turin => 32,
-            AmdSoc::Genoa if sockets == SocketCount::Two => 32,
-            AmdSoc::Genoa | AmdSoc::Siena => 64,
+            AmdSoc::Genoa | AmdSoc::Siena => 64 / sockets.get(),
         };
         Self {
             soc,
@@ -1190,14 +904,33 @@ impl RootBridgeLayout {
         rb.checked_mul(self.bus_step)
     }
 
-    fn iommu_buses(self) -> &'static [u8] {
-        match (self.soc, self.bus_step) {
-            (AmdSoc::Phoenix, _) => &[0x00],
-            (AmdSoc::Turin, 16) => &[0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70],
-            (AmdSoc::Turin, _) => &[0x00, 0x20, 0x40, 0x60, 0x80, 0xa0, 0xc0, 0xe0],
-            (AmdSoc::Genoa, 32) => &[0x00, 0x20, 0x40, 0x60],
-            (AmdSoc::Genoa | AmdSoc::Siena, _) => &[0x00, 0x40, 0x80, 0xc0],
+    /// The root bridges of all sockets, the primary one first.
+    fn root_bridges(self, sockets: SocketCount) -> Vec<RootBridge> {
+        let ids: &[u16] = match self.soc {
+            AmdSoc::Phoenix => &[0x13],
+            AmdSoc::Siena | AmdSoc::Genoa => &[0x22, 0x20, 0x21, 0x23],
+            AmdSoc::Turin => &[0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27],
+        };
+        // Each socket of a Turin has a segment, if there is room for two.
+        let segments = self.soc == AmdSoc::Turin && !self.single_seg_2p;
+        let mut bridges = Vec::new();
+        for socket in 0..sockets.get() {
+            for (i, id) in (0..).zip(ids) {
+                let rb = if segments {
+                    i
+                } else {
+                    socket * ids.len() as u8 + i
+                };
+                let first = rb * self.bus_step;
+                bridges.push(RootBridge {
+                    segment: if segments { socket.into() } else { 0 },
+                    // Phoenix has a single one with all buses.
+                    buses: first..=first + self.bus_step.wrapping_sub(1),
+                    id: FabricId(u16::from(socket) << 8 | id),
+                });
+            }
         }
+        bridges
     }
 
     /// Additional Kunlun NBIF xHCI root-bridge base buses on segment 0.
@@ -1284,10 +1017,10 @@ pub struct Phoenix {
     flash: SharedFlash,
     pub boot: PspBootImage,
     pub host_bridge: HostBridge<Smn>,
-    df_funcs: [DfFunc<Df4Node>; 8],
+    df_funcs: [DfFunc<DataFabric>; 8],
     rb_layout: RootBridgeLayout,
     /// Secondary socket fabric (Socket 1 DF4 node `00:19.x`, SMN, RBs, IOMMUs, NBIO IOAPICs, PSP BAR).
-    pub peer_fabric: ServerFabric<Smn, Df4Node>,
+    pub peer_fabric: ServerFabric<Smn, DataFabric>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     /// Dynamic ECAM (MMCONF) base and size (from `MSR_MMIO_CONF_BASE`).
@@ -1724,27 +1457,29 @@ impl Phoenix {
             )
         };
         let rb_layout = RootBridgeLayout::new(config.soc, config.sockets, mmconf_bus_bits);
-        // Data Fabric (00:18.0..7), shared with HostBridge SMN 0x4900_0000..0x4900_7fff.
-        let df = default_df_functions();
         for f in 0..8u8 {
             pci_functions.remove(&Bdf::new(0, 0x18, f));
         }
-        {
-            let mut df_ref = df.borrow_mut();
-            Df4Node::populate_with_mmconf(
-                &mut df_ref,
+        let bridges = rb_layout.root_bridges(config.sockets);
+        let (local, peer) = bridges.split_at(bridges.len() / usize::from(config.sockets.get()));
+        let rb_buses: Vec<u8> = local.iter().map(|bridge| *bridge.buses.start()).collect();
+        let data_fabric = |socket| {
+            let df = data_fabric(
                 config.soc,
-                0,
+                socket,
                 config.sockets,
+                &bridges,
                 cores,
-                rb_layout.single_seg_2p,
                 boot.dram,
             );
-        }
+            Rc::new(RefCell::new(df))
+        };
+        // Also reached in SMN, at 0x4900_0000.
+        let df = data_fabric(0);
         // IOMMU (00:00.2 via `iommu0_pci`, and <rb_bus>:00.2 on SP5/SP6): expose the IOMMU
         // (secure device) capability at 0x40 that firmware walks to for the IOMMU BAR (+0x04/+0x08).
         let mut iommus = BTreeMap::new();
-        for (idx, &bus) in rb_layout.iommu_buses().iter().enumerate() {
+        for (idx, &bus) in rb_buses.iter().enumerate() {
             let iommu = if config.soc == AmdSoc::Turin {
                 AmdIommu::with_efr(crate::iommu::EFR_X2APIC)
             } else {
@@ -1933,113 +1668,50 @@ impl Phoenix {
         let spi = AmdSpi100Controller::new(spi_cfg, nor_flash.clone(), clock.clone());
         let shared_flash = nor_flash;
 
-        let df_own_regs = Rc::new(RefCell::new(BTreeMap::new()));
-        if config.soc == AmdSoc::Turin {
-            Df4Node::seed_own_regs(
-                &mut df_own_regs.borrow_mut(),
-                0,
-                config.sockets == SocketCount::One,
-                boot.dram,
-            );
-        }
         let mut peer_fabric = ServerFabric::new();
-        let df_node = Rc::new(RefCell::new(Df4Node::from_shared(
-            config.soc,
-            0,
-            Rc::clone(&df),
-            Rc::clone(&df_own_regs),
-        )));
-        peer_fabric.set_routing_df(Rc::clone(&df_node));
+        peer_fabric.set_routing_df(Rc::clone(&df));
         if config.sockets == SocketCount::Two && matches!(config.soc, AmdSoc::Genoa | AmdSoc::Turin)
         {
             let mut s1_smn_inner = Smn::with_soc(shared_flash.clone(), cores, config.soc);
             s1_smn_inner.set_peer_socket();
             let s1_smn = Rc::new(RefCell::new(s1_smn_inner));
-            let s1_df = Df4Node::new_with_mmconf(
-                config.soc,
-                1,
-                config.sockets,
-                cores,
-                rb_layout.single_seg_2p,
-                boot.dram,
-            );
-            s1_smn.borrow_mut().df = Some(Rc::clone(&s1_df.funcs));
-            let node_idx = peer_fabric.add_node(
-                1,
-                0,
-                cores,
-                Rc::clone(&s1_smn),
-                Rc::new(RefCell::new(s1_df)),
-            );
-            match config.soc {
-                AmdSoc::Genoa => {
-                    const GENOA_IOS_ORDER: [u8; 4] = [0x22, 0x20, 0x21, 0x23];
-                    for (rb_idx, &ios) in GENOA_IOS_ORDER.iter().enumerate() {
-                        let rb = rb_idx as u8;
-                        let bus = 0x80 + rb * 0x20;
-                        let smn_base = IOMMU_CAP_SMN_BASE + u32::from(rb) * 0x10_0000;
-                        let fabric_id = (1u16 << 8) | u16::from(ios);
-                        peer_fabric.add_root_bridge_routed(
-                            PciSegBus::new(0, bus),
-                            fabric_id,
-                            RootBridgeSlot {
-                                node: node_idx,
-                                rb_on_node: rb,
-                                host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
-                                iommu: Some(IommuSlot {
-                                    pci: FabricIommuPci::new(
-                                        0x14e9,
-                                        Rc::clone(&s1_smn),
-                                        smn_base,
-                                        IOMMU_MMIO_LEN,
-                                    ),
-                                    iommu: AmdIommu::default(),
-                                }),
-                                ioapic: IoApic::with_8bit_id(),
-                                ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
-                            },
-                        );
-                    }
-                }
-                AmdSoc::Turin => {
-                    const TURIN_IOS_ORDER: [u8; 8] =
-                        [0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27];
-                    for (rb_idx, &ios) in TURIN_IOS_ORDER.iter().enumerate() {
-                        let rb = rb_idx as u8;
-                        let (seg, bus) = if rb_layout.single_seg_2p {
-                            (0u16, 0x80 + rb * 0x10)
-                        } else {
-                            (1u16, rb * 0x20)
-                        };
-                        let smn_base = (if rb < 4 {
-                            IOMMU_CAP_SMN_BASE
-                        } else {
-                            0x1d30_0000
-                        }) + u32::from(rb & 3) * 0x10_0000;
-                        let fabric_id = (1u16 << 8) | u16::from(ios);
-                        peer_fabric.add_root_bridge_routed(
-                            PciSegBus::new(seg, bus),
-                            fabric_id,
-                            RootBridgeSlot {
-                                node: node_idx,
-                                rb_on_node: rb,
-                                host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
-                                iommu: Some(IommuSlot {
-                                    pci: FabricIommuPci::new(
-                                        0x14e9,
-                                        Rc::clone(&s1_smn),
-                                        smn_base,
-                                        IOMMU_MMIO_LEN,
-                                    ),
-                                    iommu: AmdIommu::with_efr(crate::iommu::EFR_X2APIC),
-                                }),
-                                ioapic: IoApic::with_8bit_id_and_pins(32),
-                                ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
-                            },
-                        );
-                    }
-                }
-                _ => {}
+            let s1_df = data_fabric(1);
+            s1_smn.borrow_mut().df = Some(Rc::clone(&s1_df));
+            let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
+            for (rb, bridge) in (0u8..).zip(peer) {
+                let bus = *bridge.buses.start();
+                let smn_base = (if rb < 4 {
+                    IOMMU_CAP_SMN_BASE
+                } else {
+                    0x1d30_0000
+                }) + u32::from(rb & 3) * 0x10_0000;
+                let (iommu, ioapic) = match config.soc {
+                    AmdSoc::Turin => (
+                        AmdIommu::with_efr(crate::iommu::EFR_X2APIC),
+                        IoApic::with_8bit_id_and_pins(32),
+                    ),
+                    _ => (AmdIommu::default(), IoApic::with_8bit_id()),
+                };
+                peer_fabric.add_root_bridge_routed(
+                    PciSegBus::new(bridge.segment, bus),
+                    bridge.id.0,
+                    RootBridgeSlot {
+                        node: node_idx,
+                        rb_on_node: rb,
+                        host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                        iommu: Some(IommuSlot {
+                            pci: FabricIommuPci::new(
+                                0x14e9,
+                                Rc::clone(&s1_smn),
+                                smn_base,
+                                IOMMU_MMIO_LEN,
+                            ),
+                            iommu,
+                        }),
+                        ioapic,
+                        ioapic_dev_id: (u16::from(bus) << 8) | 0x0001,
+                    },
+                );
             }
         }
 
@@ -2059,7 +1731,7 @@ impl Phoenix {
             flash: SharedFlash(shared_flash),
             boot,
             host_bridge: HostBridge::new(0x14e8, Rc::clone(&smn), 0),
-            df_funcs: DfFunc::all(&df_node),
+            df_funcs: DfFunc::all(&df),
             rb_layout,
             peer_fabric,
             pci_functions,
@@ -2078,10 +1750,8 @@ impl Phoenix {
             } else {
                 IoApic::with_8bit_id()
             },
-            nbio_ioapics_extra: rb_layout
-                .iommu_buses()
-                .iter()
-                .copied()
+            nbio_ioapics_extra: rb_buses
+                .into_iter()
                 .filter(|&bus| bus != 0)
                 .map(|bus| {
                     let apic = if config.soc == AmdSoc::Turin {

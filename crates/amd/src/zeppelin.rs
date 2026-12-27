@@ -899,6 +899,7 @@ fn root_bridges(sockets: SocketCount, dies_per_socket: u8) -> Vec<RootBridge> {
         .map(|node| {
             let (socket, die) = (node / dies_per_socket, node % dies_per_socket);
             RootBridge {
+                segment: 0,
                 buses: node * step..=node * step + (step - 1),
                 id: FabricId(u16::from(socket) << 7 | u16::from(die) << 5 | 4),
             }

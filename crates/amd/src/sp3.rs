@@ -723,6 +723,7 @@ fn root_bridges(sockets: SocketCount) -> Vec<RootBridge> {
         .flat_map(|socket| [0x1b, 0x18, 0x19, 0x1a].map(|ioms| FabricId(socket << 5 | ioms)));
     ids.zip(0..)
         .map(|(id, i)| RootBridge {
+            segment: 0,
             buses: i * step..=i * step + (step - 1),
             id,
         })

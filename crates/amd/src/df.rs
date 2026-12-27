@@ -23,6 +23,10 @@ pub enum DfGen {
     Df2,
     /// The I/O dies of Zen 2 and Zen 3, and Renoir.
     Df3,
+    /// Phoenix, Genoa and Siena.
+    Df4,
+    /// DF4.5, of Turin and Venice: DF4 with twice the maps.
+    Df45,
 }
 
 /// A component of the fabric, which a map leads to.
@@ -32,6 +36,8 @@ pub struct FabricId(pub u16);
 /// A root bridge and the buses behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RootBridge {
+    /// The PCI segment. 0 before DF4.
+    pub segment: u16,
     pub buses: RangeInclusive<u8>,
     pub id: FabricId,
 }
@@ -54,7 +60,7 @@ impl<R: RegisterLongName> DfReg<R> {
     }
 
     /// The same register of map `slot`, if they are `stride` bytes apart.
-    const fn of(self, slot: usize, stride: u16) -> Self {
+    pub const fn of(self, slot: usize, stride: u16) -> Self {
         Self::new(self.func, self.offset + slot as u16 * stride)
     }
 }
@@ -65,9 +71,11 @@ pub(crate) fn word(value: u32) -> FieldValue<u32, ()> {
 }
 
 tock_registers::register_bitfields![u32,
+    /// Only the place of the register differs between generations.
     Ficaa [
         ONE_INSTANCE OFFSET(0) NUMBITS(1) [],
         REGISTER_DF2 OFFSET(2) NUMBITS(9) [],
+        REGISTER_DF4 OFFSET(1) NUMBITS(10) [],
         FUNCTION OFFSET(11) NUMBITS(3) [],
         INSTANCE OFFSET(16) NUMBITS(8) []
     ]
@@ -161,7 +169,99 @@ pub(crate) mod v2 {
     pub const CCD_ENABLE: DfReg<CcdEnable::Register> = DfReg::new(1, 0x330);
 }
 
-/// What an access through FICAD is for.
+/// The registers of DF4.
+pub(crate) mod v4 {
+    use super::DfReg;
+
+    tock_registers::register_bitfields![u32,
+        pub BusBase [
+            ENABLE OFFSET(0) NUMBITS(2) [ReadWrite = 3],
+            /// The vendor firmware of Turin sets bit 15, which is not of it.
+            SEGMENT OFFSET(8) NUMBITS(7) [],
+            FIRST OFFSET(16) NUMBITS(8) []
+        ],
+        pub BusLimit [
+            DESTINATION OFFSET(0) NUMBITS(12) [],
+            LAST OFFSET(16) NUMBITS(8) []
+        ],
+        /// In units of 4 KiB, as the limit.
+        pub PortBase [
+            ENABLE OFFSET(0) NUMBITS(2) [ReadWrite = 3],
+            /// Set where the legacy ports are.
+            ISA OFFSET(5) NUMBITS(1) [],
+            FIRST OFFSET(16) NUMBITS(13) []
+        ],
+        pub PortLimit [
+            DESTINATION OFFSET(0) NUMBITS(12) [],
+            LAST OFFSET(16) NUMBITS(13) []
+        ],
+        pub MmioControl [
+            ENABLE OFFSET(0) NUMBITS(2) [ReadWrite = 3],
+            DESTINATION OFFSET(16) NUMBITS(12) []
+        ],
+        pub DramControl [
+            VALID OFFSET(0) NUMBITS(1) [],
+            /// The DRAM goes on behind the hole.
+            HOLE OFFSET(1) NUMBITS(1) [],
+            DESTINATION OFFSET(16) NUMBITS(12) []
+        ],
+        pub InstanceId [
+            INSTANCE OFFSET(0) NUMBITS(8) [],
+            FABRIC_ID OFFSET(8) NUMBITS(12) []
+        ],
+        pub SystemCfg [
+            OTHER_SOCKET OFFSET(8) NUMBITS(1) []
+        ],
+        pub Components [
+            SOCKETS OFFSET(0) NUMBITS(8) [],
+            ROOT_BRIDGES OFFSET(8) NUMBITS(8) []
+        ]
+    ];
+
+    /// Four pairs, of which firmware uses any.
+    pub(super) const FICAA: u64 = 0x80;
+    pub(super) const FICAD: u64 = 0xa0;
+
+    /// How many instances a node has.
+    pub const INSTANCES: DfReg = DfReg::new(0, 0x40);
+    /// Whether an instance is there, among others.
+    pub const INSTANCE_INFO: DfReg = DfReg::new(0, 0x44);
+    pub const INSTANCE_ID: DfReg<InstanceId::Register> = DfReg::new(0, 0x50);
+    pub(super) const BUS_BASE: DfReg<BusBase::Register> = DfReg::new(0, 0xc80);
+    pub(super) const BUS_LIMIT: DfReg<BusLimit::Register> = DfReg::new(0, 0xc84);
+    pub(super) const PORT_BASE: DfReg<PortBase::Register> = DfReg::new(0, 0xd00);
+    pub(super) const PORT_LIMIT: DfReg<PortLimit::Register> = DfReg::new(0, 0xd04);
+    /// Address bits 47:16, as of the limit.
+    pub(super) const MMIO_BASE: DfReg = DfReg::new(0, 0xd80);
+    pub(super) const MMIO_LIMIT: DfReg = DfReg::new(0, 0xd84);
+    pub(super) const MMIO_CONTROL: DfReg<MmioControl::Register> = DfReg::new(0, 0xd88);
+    pub(super) const MMIO_EXTENSION: DfReg<super::v2::MmioExtension::Register> =
+        DfReg::new(0, 0xd8c);
+    pub const CCD_ENABLE: DfReg = DfReg::new(1, 0x104);
+    pub const CORE_ENABLE: DfReg = DfReg::new(1, 0x140);
+    pub const SYSTEM_CFG: DfReg<SystemCfg::Register> = DfReg::new(4, 0x180);
+    pub const COMPONENTS: DfReg<Components::Register> = DfReg::new(4, 0x184);
+    pub const SOCKET_ID: DfReg = DfReg::new(4, 0x1a8);
+    pub(super) const DRAM_HOLE: DfReg<super::v2::DramHole::Register> = DfReg::new(7, 0x104);
+    /// DRAM rules of single instances on Turin, 16 bytes apart. The base and
+    /// the limit count in 256 MiB.
+    pub const LOCAL_DRAM_BASE: DfReg = DfReg::new(7, 0x200);
+    pub const LOCAL_DRAM_LIMIT: DfReg = DfReg::new(7, 0x204);
+    pub const LOCAL_DRAM_CONTROL: DfReg<DramControl::Register> = DfReg::new(7, 0x208);
+    pub(super) const DRAM_BASE: DfReg = DfReg::new(7, 0xe00);
+    pub(super) const DRAM_LIMIT: DfReg = DfReg::new(7, 0xe04);
+    pub(super) const DRAM_CONTROL: DfReg<DramControl::Register> = DfReg::new(7, 0xe08);
+}
+
+/// A way to the registers of single instances.
+enum Window {
+    /// The FICAA of a pair.
+    Address(usize),
+    /// Its FICAD.
+    Data(Target),
+}
+
+/// What FICAA names.
 #[derive(Clone, Copy)]
 struct Target {
     /// All of them without one.
@@ -177,14 +277,11 @@ pub struct DataFabric {
     funcs: [PcieFunction; 8],
     /// `(instance, function, register)` with a value of their own.
     own: BTreeMap<(u8, u8, u16), u32>,
-    ficaa: u32,
+    /// One on DF2 and DF3.
+    ficaa: [u32; 4],
 }
 
 impl DataFabric {
-    const BUS_MAPS: usize = 8;
-    const PORT_MAPS: usize = 8;
-    const MMIO_MAPS: usize = 16;
-
     /// A node that maps nothing. Its function 0 has the PCI device ID `device`.
     pub(crate) fn new(generation: DfGen, device: u16) -> Self {
         let funcs = std::array::from_fn(|f| {
@@ -196,7 +293,7 @@ impl DataFabric {
             generation,
             funcs,
             own: BTreeMap::new(),
-            ficaa: 0,
+            ficaa: [0; 4],
         }
     }
 
@@ -222,11 +319,26 @@ impl DataFabric {
         LocalRegisterCopy::new(func.read(reg.offset.into(), Width::B4) as u32)
     }
 
+    fn bus_maps(&self) -> usize {
+        match self.generation {
+            DfGen::Df2 | DfGen::Df3 | DfGen::Df4 => 8,
+            DfGen::Df45 => 16,
+        }
+    }
+
+    fn mmio_maps(&self) -> usize {
+        match self.generation {
+            DfGen::Df2 | DfGen::Df3 | DfGen::Df4 => 16,
+            DfGen::Df45 => 32,
+        }
+    }
+
     /// The destination in the field of a map.
     fn destination(&self, field: u32) -> FabricId {
         let bits = match self.generation {
             DfGen::Df2 => 8,
             DfGen::Df3 => 10,
+            DfGen::Df4 | DfGen::Df45 => 12,
         };
         FabricId((field & ((1 << bits) - 1)) as u16)
     }
@@ -240,106 +352,227 @@ impl DataFabric {
 
     /// Maps the buses of all root bridges.
     pub(crate) fn map_buses(&mut self, bridges: &[RootBridge]) {
-        assert!(bridges.len() <= Self::BUS_MAPS);
-        for (slot, RootBridge { buses, id }) in bridges.iter().enumerate() {
-            let to = self.destination_field(*id);
-            self.set(
-                v2::BUS_MAP.of(slot, 4),
-                v2::BusMap::ENABLE::ReadWrite
-                    + v2::BusMap::DESTINATION.val(to)
-                    + v2::BusMap::FIRST.val((*buses.start()).into())
-                    + v2::BusMap::LAST.val((*buses.end()).into()),
-            );
+        assert!(bridges.len() <= self.bus_maps());
+        for (slot, bridge) in bridges.iter().enumerate() {
+            let (first, last) = (*bridge.buses.start(), *bridge.buses.end());
+            let to = self.destination_field(bridge.id);
+            // Seven bits on DF4, and none before.
+            let segments = match self.generation {
+                DfGen::Df2 | DfGen::Df3 => 1,
+                _ => 128,
+            };
+            assert!(bridge.segment < segments);
+            match self.generation {
+                DfGen::Df2 | DfGen::Df3 => self.set(
+                    v2::BUS_MAP.of(slot, 4),
+                    v2::BusMap::ENABLE::ReadWrite
+                        + v2::BusMap::DESTINATION.val(to)
+                        + v2::BusMap::FIRST.val(first.into())
+                        + v2::BusMap::LAST.val(last.into()),
+                ),
+                DfGen::Df4 | DfGen::Df45 => {
+                    self.set(
+                        v4::BUS_BASE.of(slot, 8),
+                        v4::BusBase::ENABLE::ReadWrite
+                            + v4::BusBase::SEGMENT.val(bridge.segment.into())
+                            + v4::BusBase::FIRST.val(first.into()),
+                    );
+                    self.set(
+                        v4::BUS_LIMIT.of(slot, 8),
+                        v4::BusLimit::DESTINATION.val(to) + v4::BusLimit::LAST.val(last.into()),
+                    );
+                }
+            }
         }
     }
 
     /// Maps I/O ports, in units of 4 KiB.
     pub(crate) fn map_ports(&mut self, maps: &[(RangeInclusive<u16>, FabricId)]) {
-        assert!(maps.len() <= Self::PORT_MAPS);
+        assert!(maps.len() <= 8);
         for (slot, (ports, to)) in maps.iter().enumerate() {
             let (first, last) = (ports.start() >> 12, ports.end() >> 12);
-            let to = self.destination_field(*to);
-            self.set(
-                v2::PORT_BASE.of(slot, 8),
-                v2::PortBase::ENABLE::ReadWrite + v2::PortBase::FIRST.val(first.into()),
-            );
-            self.set(
-                v2::PORT_LIMIT.of(slot, 8),
-                v2::PortLimit::DESTINATION.val(to) + v2::PortLimit::LAST.val(last.into()),
-            );
+            let (first, last, to) = (first.into(), last.into(), self.destination_field(*to));
+            match self.generation {
+                DfGen::Df2 | DfGen::Df3 => {
+                    self.set(
+                        v2::PORT_BASE.of(slot, 8),
+                        v2::PortBase::ENABLE::ReadWrite + v2::PortBase::FIRST.val(first),
+                    );
+                    self.set(
+                        v2::PORT_LIMIT.of(slot, 8),
+                        v2::PortLimit::DESTINATION.val(to) + v2::PortLimit::LAST.val(last),
+                    );
+                }
+                DfGen::Df4 | DfGen::Df45 => {
+                    self.set(
+                        v4::PORT_BASE.of(slot, 8),
+                        v4::PortBase::ENABLE::ReadWrite
+                            + v4::PortBase::ISA.val((first == 0).into())
+                            + v4::PortBase::FIRST.val(first),
+                    );
+                    self.set(
+                        v4::PORT_LIMIT.of(slot, 8),
+                        v4::PortLimit::DESTINATION.val(to) + v4::PortLimit::LAST.val(last),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The base and the limit of MMIO map `slot`.
+    fn mmio_range(&self, slot: usize) -> (DfReg, DfReg) {
+        match self.generation {
+            DfGen::Df2 | DfGen::Df3 => (v2::MMIO_BASE.of(slot, 16), v2::MMIO_LIMIT.of(slot, 16)),
+            DfGen::Df4 | DfGen::Df45 => (v4::MMIO_BASE.of(slot, 16), v4::MMIO_LIMIT.of(slot, 16)),
         }
     }
 
     /// Maps MMIO below 4 GiB, in units of 64 KiB.
     pub(crate) fn map_mmio(&mut self, maps: &[(RangeInclusive<u32>, FabricId)]) {
-        assert!(maps.len() <= Self::MMIO_MAPS);
+        assert!(maps.len() <= self.mmio_maps());
         for (slot, (addresses, to)) in maps.iter().enumerate() {
+            let (base, limit) = self.mmio_range(slot);
+            self.set(base, word(addresses.start() >> 16));
+            self.set(limit, word(addresses.end() >> 16));
             let to = self.destination_field(*to);
-            self.set(v2::MMIO_BASE.of(slot, 16), word(addresses.start() >> 16));
-            self.set(v2::MMIO_LIMIT.of(slot, 16), word(addresses.end() >> 16));
-            self.set(
-                v2::MMIO_CONTROL.of(slot, 16),
-                v2::MmioControl::ENABLE::ReadWrite + v2::MmioControl::DESTINATION.val(to),
-            );
+            match self.generation {
+                DfGen::Df2 | DfGen::Df3 => self.set(
+                    v2::MMIO_CONTROL.of(slot, 16),
+                    v2::MmioControl::ENABLE::ReadWrite + v2::MmioControl::DESTINATION.val(to),
+                ),
+                DfGen::Df4 | DfGen::Df45 => self.set(
+                    v4::MMIO_CONTROL.of(slot, 16),
+                    v4::MmioControl::ENABLE::ReadWrite + v4::MmioControl::DESTINATION.val(to),
+                ),
+            }
         }
     }
 
     /// Maps all of `dram`.
     pub(crate) fn map_dram(&mut self, dram: Dram) {
-        self.set(
-            v2::DRAM_HOLE,
-            v2::DramHole::VALID::SET + v2::DramHole::BASE.val((dram.tom() >> 24) as u32),
-        );
-        self.set(
-            v2::DRAM_BASE,
-            v2::DramBase::VALID::SET + v2::DramBase::HOLE::SET,
-        );
-        let last = (dram.top() - 1) >> 28;
-        self.set(v2::DRAM_LIMIT, v2::DramLimit::LAST.val(last as u32));
+        let hole = v2::DramHole::VALID::SET + v2::DramHole::BASE.val((dram.tom() >> 24) as u32);
+        match self.generation {
+            DfGen::Df2 | DfGen::Df3 => {
+                self.set(v2::DRAM_HOLE, hole);
+                self.set(
+                    v2::DRAM_BASE,
+                    v2::DramBase::VALID::SET + v2::DramBase::HOLE::SET,
+                );
+                self.set(v2::DRAM_LIMIT, v2::DramLimit::LAST.val(dram.df_limit()));
+            }
+            DfGen::Df4 | DfGen::Df45 => {
+                self.set(v4::DRAM_HOLE, hole);
+                self.set(v4::DRAM_BASE, word(0));
+                self.set(v4::DRAM_LIMIT, word(dram.df_limit()));
+                self.set(
+                    v4::DRAM_CONTROL,
+                    v4::DramControl::VALID::SET + v4::DramControl::HOLE::SET,
+                );
+            }
+        }
     }
 
-    /// The root bridge with `bus`: the first map that has it.
-    fn root_bridge(&mut self, bus: u8) -> Option<RootBridge> {
-        (0..Self::BUS_MAPS).find_map(|slot| {
-            let map = self.get(v2::BUS_MAP.of(slot, 4));
-            let first = map.read(v2::BusMap::FIRST) as u8;
-            let buses = first..=map.read(v2::BusMap::LAST) as u8;
-            let id = self.destination(map.read(v2::BusMap::DESTINATION));
-            // Reads and writes have to be enabled, where MMIO needs only one.
-            (map.matches_all(v2::BusMap::ENABLE::ReadWrite) && buses.contains(&bus))
-                .then_some(RootBridge { buses, id })
+    /// The root bridge of bus map `slot`. Reads and writes have to be enabled,
+    /// where MMIO needs only one.
+    fn bus_map(&mut self, slot: usize) -> Option<RootBridge> {
+        let (enabled, segment, first, last, to) = match self.generation {
+            DfGen::Df2 | DfGen::Df3 => {
+                let map = self.get(v2::BUS_MAP.of(slot, 4));
+                (
+                    map.matches_all(v2::BusMap::ENABLE::ReadWrite),
+                    0,
+                    map.read(v2::BusMap::FIRST),
+                    map.read(v2::BusMap::LAST),
+                    map.read(v2::BusMap::DESTINATION),
+                )
+            }
+            DfGen::Df4 | DfGen::Df45 => {
+                let base = self.get(v4::BUS_BASE.of(slot, 8));
+                let limit = self.get(v4::BUS_LIMIT.of(slot, 8));
+                (
+                    base.matches_all(v4::BusBase::ENABLE::ReadWrite),
+                    base.read(v4::BusBase::SEGMENT),
+                    base.read(v4::BusBase::FIRST),
+                    limit.read(v4::BusLimit::LAST),
+                    limit.read(v4::BusLimit::DESTINATION),
+                )
+            }
+        };
+        enabled.then(|| RootBridge {
+            segment: segment as u16,
+            buses: first as u8..=last as u8,
+            id: self.destination(to),
         })
     }
 
-    /// Where the first MMIO map with `addr` leads.
-    fn mmio(&mut self, addr: u64) -> Option<FabricId> {
-        (0..Self::MMIO_MAPS).find_map(|slot| {
-            let control = self.get(v2::MMIO_CONTROL.of(slot, 16));
-            if control.read(v2::MmioControl::ENABLE) == 0 {
-                return None;
+    /// The addresses of MMIO map `slot`, and where it leads.
+    fn mmio_map(&mut self, slot: usize) -> Option<(RangeInclusive<u64>, FabricId)> {
+        let (enable, to) = match self.generation {
+            DfGen::Df2 | DfGen::Df3 => {
+                let control = self.get(v2::MMIO_CONTROL.of(slot, 16));
+                (
+                    control.read(v2::MmioControl::ENABLE),
+                    control.read(v2::MmioControl::DESTINATION),
+                )
             }
-            let mut first = u64::from(self.get(v2::MMIO_BASE.of(slot, 16)).get()) << 16;
-            let mut last = u64::from(self.get(v2::MMIO_LIMIT.of(slot, 16)).get()) << 16 | 0xffff;
-            if self.generation == DfGen::Df3 {
-                let high = self.get(v2::MMIO_EXTENSION.of(slot, 16));
-                first |= u64::from(high.read(v2::MmioExtension::FIRST)) << 48;
-                last |= u64::from(high.read(v2::MmioExtension::LAST)) << 48;
+            DfGen::Df4 | DfGen::Df45 => {
+                let control = self.get(v4::MMIO_CONTROL.of(slot, 16));
+                (
+                    control.read(v4::MmioControl::ENABLE),
+                    control.read(v4::MmioControl::DESTINATION),
+                )
             }
-            let to = self.destination(control.read(v2::MmioControl::DESTINATION));
-            (first..=last).contains(&addr).then_some(to)
+        };
+        if enable == 0 {
+            return None;
+        }
+        // Address bits 55:48.
+        let extension = match self.generation {
+            DfGen::Df2 => LocalRegisterCopy::new(0),
+            DfGen::Df3 => self.get(v2::MMIO_EXTENSION.of(slot, 16)),
+            DfGen::Df4 | DfGen::Df45 => self.get(v4::MMIO_EXTENSION.of(slot, 16)),
+        };
+        let (base, limit) = self.mmio_range(slot);
+        let first = u64::from(self.get(base).get()) << 16
+            | u64::from(extension.read(v2::MmioExtension::FIRST)) << 48;
+        let last = u64::from(self.get(limit).get()) << 16
+            | 0xffff
+            | u64::from(extension.read(v2::MmioExtension::LAST)) << 48;
+        Some((first..=last, self.destination(to)))
+    }
+
+    /// The register at `offset` of `func`, if it is not a plain one.
+    fn window(&self, func: u8, offset: u64) -> Option<Window> {
+        let (address, data, pairs) = match self.generation {
+            DfGen::Df2 | DfGen::Df3 => (v2::FICAA, v2::FICAD, 1),
+            DfGen::Df4 | DfGen::Df45 => (v4::FICAA, v4::FICAD, 4),
+        };
+        let offset = offset & !3;
+        (0..pairs).filter(|_| func == 4).find_map(|pair| {
+            if offset == address + pair as u64 * 4 {
+                Some(Window::Address(pair))
+            } else if offset == data + pair as u64 * 8 {
+                Some(Window::Data(self.target(self.ficaa[pair])))
+            } else {
+                None
+            }
         })
     }
 
-    /// What the FICAD at `offset` of function 4 accesses, if it is one.
-    fn target(&self, func: u8, offset: u64) -> Option<Target> {
-        let ficaa = LocalRegisterCopy::<u32, Ficaa::Register>::new(self.ficaa);
-        (func == 4 && offset & !3 == v2::FICAD).then(|| Target {
+    /// What `ficaa` names.
+    fn target(&self, ficaa: u32) -> Target {
+        let ficaa = LocalRegisterCopy::<u32, Ficaa::Register>::new(ficaa);
+        let register = ficaa.read(match self.generation {
+            DfGen::Df2 | DfGen::Df3 => Ficaa::REGISTER_DF2,
+            DfGen::Df4 | DfGen::Df45 => Ficaa::REGISTER_DF4,
+        });
+        Target {
             instance: ficaa
                 .is_set(Ficaa::ONE_INSTANCE)
                 .then_some(ficaa.read(Ficaa::INSTANCE) as u8),
             func: ficaa.read(Ficaa::FUNCTION) as u8,
-            register: (ficaa.read(Ficaa::REGISTER_DF2) << 2) as u16,
-        })
+            register: (register << 2) as u16,
+        }
     }
 
     /// The register as `target` has it.
@@ -353,12 +586,10 @@ impl DataFabric {
 
     /// Reads a register as the processors do.
     pub(crate) fn read(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        let word = if let Some(target) = self.target(func, offset) {
-            self.target_word(target)
-        } else if func == 4 && offset & !3 == v2::FICAA {
-            self.ficaa
-        } else {
-            return self.funcs[usize::from(func)].read(offset, width);
+        let word = match self.window(func, offset) {
+            Some(Window::Address(pair)) => self.ficaa[pair],
+            Some(Window::Data(target)) => self.target_word(target),
+            None => return self.funcs[usize::from(func)].read(offset, width),
         };
         (u64::from(word) >> ((offset & 3) * 8)) & width.mask()
     }
@@ -370,34 +601,28 @@ impl DataFabric {
             let mask = width.mask() << shift;
             (u64::from(old) & !mask | (value << shift) & mask) as u32
         };
-        if let Some(target) = self.target(func, offset) {
-            let new = merge(self.target_word(target));
-            let Target { func, register, .. } = target;
-            match target.instance {
-                Some(instance) => {
-                    self.own.insert((instance, func, register), new);
+        match self.window(func, offset) {
+            Some(Window::Address(pair)) => self.ficaa[pair] = merge(self.ficaa[pair]),
+            Some(Window::Data(target)) => {
+                let new = merge(self.target_word(target));
+                let reg = DfReg::<()>::new(target.func, target.register);
+                match target.instance {
+                    Some(instance) => self.set_instance(instance, reg, word(new)),
+                    None => self.set(reg, word(new)),
                 }
-                None => self.set(DfReg::new(func, register), word(new)),
             }
-        } else if func == 4 && offset & !3 == v2::FICAA {
-            self.ficaa = merge(self.ficaa);
-        } else {
-            self.funcs[usize::from(func)].write(offset, width, value);
+            None => self.funcs[usize::from(func)].write(offset, width, value),
         }
     }
 
     fn name(&self, func: u8, offset: u64) -> String {
-        match self.target(func, offset) {
-            Some(Target {
-                instance,
-                func,
-                register,
-            }) => match instance {
-                Some(instance) => format!("df_f{func}[{register:#x}] of {instance:#x}"),
-                None => format!("df_f{func}[{register:#x}] of all"),
-            },
-            None => format!("df_f{func}[{offset:#x}]"),
-        }
+        let Some(Window::Data(target)) = self.window(func, offset) else {
+            return format!("df_f{func}[{offset:#x}]");
+        };
+        let of = target
+            .instance
+            .map_or("all".into(), |instance| format!("{instance:#x}"));
+        format!("df_f{}[{:#x}] of {of}", target.func, target.register)
     }
 }
 
@@ -415,14 +640,18 @@ impl DfNode for DataFabric {
     }
 
     fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
-        match self.root_bridge(bus).filter(|_| seg == 0) {
-            Some(bridge) => DfRoute::Target((bridge.id.0, *bridge.buses.start())),
-            None => DfRoute::MasterAbort,
-        }
+        (0..self.bus_maps())
+            .filter_map(|slot| self.bus_map(slot))
+            .find(|bridge| bridge.segment == seg && bridge.buses.contains(&bus))
+            .map_or(DfRoute::MasterAbort, |bridge| {
+                DfRoute::Target((bridge.id.0, *bridge.buses.start()))
+            })
     }
 
     fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
-        self.mmio(addr)
-            .map_or(DfRoute::MasterAbort, |to| DfRoute::Target(to.0))
+        (0..self.mmio_maps())
+            .filter_map(|slot| self.mmio_map(slot))
+            .find(|(addresses, _)| addresses.contains(&addr))
+            .map_or(DfRoute::MasterAbort, |(_, to)| DfRoute::Target(to.0))
     }
 }

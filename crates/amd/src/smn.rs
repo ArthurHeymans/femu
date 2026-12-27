@@ -9,8 +9,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::df::DataFabric;
 use femu_bus::{Device, Latch, Width};
-use femu_pci::PcieFunction;
 use femu_spi::NorFlash;
 
 /// AMD Zen SoC generation, selecting SMU/PSP/MPIO mailbox SMN addresses,
@@ -415,8 +415,6 @@ pub(crate) enum Retrain {
     Os,
 }
 
-/// The data fabric's functions 0..=7 (`00:18`), shared by all ways to them.
-pub(crate) type DfFunctions = Rc<RefCell<[PcieFunction; 8]>>;
 /// DF4's configuration space in SMN, 4 KiB per function.
 const DF_CONFIG: u32 = 0x4900_0000;
 
@@ -430,7 +428,7 @@ pub struct Smn {
     /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
     flash: NorFlash,
     /// The data fabric's configuration space, which DF4 also has in SMN.
-    pub(crate) df: Option<DfFunctions>,
+    pub(crate) df: Option<Rc<RefCell<DataFabric>>>,
     /// PSP C2P mailbox command/status register.
     pub psp_cmd: u32,
     pub psp_buf_lo: u32,
@@ -794,15 +792,15 @@ impl Default for Smn {
 
 impl Smn {
     /// The data fabric's register at `addr` and the function it is of.
-    fn df_register(&self, addr: u32) -> Option<(&DfFunctions, usize, u64)> {
+    fn df_register(&self, addr: u32) -> Option<(&RefCell<DataFabric>, u8, u64)> {
         let df = self.df.as_ref()?;
         let offset = addr.checked_sub(DF_CONFIG).filter(|&at| at < 0x8000)?;
-        Some((df, (offset >> 12) as usize, u64::from(offset & 0xffc)))
+        Some((df, (offset >> 12) as u8, u64::from(offset & 0xffc)))
     }
 
     pub fn read(&mut self, addr: u32) -> u32 {
         if let Some((df, function, reg)) = self.df_register(addr) {
-            return df.borrow_mut()[function].read(reg, Width::B4) as u32;
+            return df.borrow_mut().read(function, reg, Width::B4) as u32;
         }
         let aligned = addr & !3;
         // 64 MiB SMN SPI ROM window (0x4400_0000..0x4800_0000), wrapping at flash size.
@@ -839,7 +837,8 @@ impl Smn {
 
     pub fn write(&mut self, addr: u32, value: u32) {
         if let Some((df, function, reg)) = self.df_register(addr) {
-            df.borrow_mut()[function].write(reg, Width::B4, value.into());
+            df.borrow_mut()
+                .write(function, reg, Width::B4, value.into());
             return;
         }
         let aligned = addr & !3;

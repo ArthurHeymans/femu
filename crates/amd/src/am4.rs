@@ -1046,6 +1046,7 @@ fn data_fabric(topology: Am4Topology, dram: Dram) -> DataFabric {
     let root = cpu.root_bridge();
     let mut df = DataFabric::new(generation, device);
     df.map_buses(&[RootBridge {
+        segment: 0,
         buses: 0..=0x7f,
         id: root,
     }]);
