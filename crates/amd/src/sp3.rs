@@ -779,8 +779,17 @@ impl Df3Node {
 
         Self {
             funcs,
-            indirect: Df3Indirect::new(socket, sockets, dram),
+            indirect: Df3Indirect::new(socket, sockets),
         }
+    }
+}
+
+impl Df3Node {
+    /// The register FICAA names, of its instance or as all instances have it.
+    fn instance_word(&mut self) -> u32 {
+        let (inst, func, reg) = self.indirect.target();
+        let own = inst.and_then(|inst| self.indirect.regs.get(&(inst, func, reg)).copied());
+        own.unwrap_or_else(|| self.funcs[usize::from(func)].read(reg.into(), Width::B4) as u32)
     }
 }
 
@@ -789,7 +798,10 @@ impl DfNode for Df3Node {
         if func == 4 && ((0x5c..0x60).contains(&offset) || (0x98..0x9c).contains(&offset)) {
             return match offset & !3 {
                 0x5c => (u64::from(self.indirect.ficaa) >> ((offset & 3) * 8)) & width.mask(),
-                0x98 => self.indirect.read_ficad(offset, width),
+                0x98 => {
+                    let word = self.instance_word();
+                    (u64::from(word) >> ((offset & 3) * 8)) & width.mask()
+                }
                 _ => 0,
             };
         }
@@ -805,7 +817,20 @@ impl DfNode for Df3Node {
                     self.indirect.ficaa =
                         (self.indirect.ficaa & !mask) | (((value as u32) << shift) & mask);
                 }
-                0x98 => self.indirect.write_ficad(offset, width, value),
+                0x98 => {
+                    let shift = (offset & 3) * 8;
+                    let mask = (width.mask() as u32) << shift;
+                    let word = self.instance_word() & !mask | ((value as u32) << shift) & mask;
+                    let (inst, func, reg) = self.indirect.target();
+                    match inst {
+                        Some(inst) => {
+                            self.indirect.regs.insert((inst, func, reg), word);
+                        }
+                        None => {
+                            self.funcs[usize::from(func)].write(reg.into(), Width::B4, word.into());
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -819,7 +844,7 @@ impl DfNode for Df3Node {
                 0x5c => return Some("df3_ficaa".into()),
                 0x98 => {
                     let (inst, f, reg) = self.indirect.target();
-                    return Some(format!("df3_ficad[inst={inst:#x},f{f},r={reg:#x}]"));
+                    return Some(format!("df3_ficad[inst={inst:x?},f{f},r={reg:#x}]"));
                 }
                 _ => {}
             }
@@ -876,7 +901,7 @@ struct Df3Indirect {
 }
 
 impl Df3Indirect {
-    fn new(socket: u8, sockets: SocketCount, dram: Dram) -> Self {
+    fn new(socket: u8, sockets: SocketCount) -> Self {
         let mut regs = BTreeMap::new();
         let total_sockets = sockets.get();
         let total_rbs = 4 * total_sockets;
@@ -888,53 +913,16 @@ impl Df3Indirect {
             let global_rb = u32::from(socket) * 4 + rb_idx as u32;
             regs.insert((inst, 0, 0x084), global_rb * per_rb);
         }
-        // CCM0 (inst 0x10) F0xA0..BC CfgAddressMap[0..total_rbs]:
-        let cfg_map = |dst: u32, base: u32, limit: u32| {
-            3 | ((dst & 0x3ff) << 4) | ((base & 0xff) << 16) | ((limit & 0xff) << 24)
-        };
-        let mut k = 0u32;
-        for s in 0..total_sockets {
-            for &inst in &ioms_order {
-                let base = k * per_rb;
-                let limit = base + per_rb - 1;
-                let fid = (u32::from(s) << 5) | u32::from(inst);
-                regs.insert((0x10, 0, 0x0a0 + (k as u16) * 4), cfg_map(fid, base, limit));
-                k += 1;
-            }
-        }
-        // DRAM hole control (inst 0x1e, F0x104)
-        regs.insert((0x1e, 0, 0x104), dram.df_hole());
-        // DRAM base/limit 0 (inst 0x1e, F0x110/0x114)
-        regs.insert((0x1e, 0, 0x110), 0x0000_0003);
-        regs.insert((0x1e, 0, 0x114), dram.df_limit() << 12);
         Self { regs, ficaa: 0 }
     }
 
-    fn target(&self) -> (u8, u8, u16) {
-        let inst = ((self.ficaa >> 16) & 0xff) as u8;
+    /// What FICAA names: the instance, unless it is all of them, the function
+    /// and the register.
+    fn target(&self) -> (Option<u8>, u8, u16) {
+        let inst = (self.ficaa & 1 != 0).then_some((self.ficaa >> 16) as u8);
         let func = ((self.ficaa >> 11) & 0x7) as u8;
         let reg = (self.ficaa & 0x7fc) as u16;
         (inst, func, reg)
-    }
-
-    fn read_ficad(&self, offset: u64, width: Width) -> u64 {
-        let key = self.target();
-        let val = self.regs.get(&key).copied().unwrap_or(0);
-        let shift = (offset & 3) * 8;
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write_ficad(&mut self, offset: u64, width: Width, value: u64) {
-        let key = self.target();
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        let cur = if width == Width::B4 {
-            0
-        } else {
-            self.regs.get(&key).copied().unwrap_or(0)
-        };
-        self.regs.insert(key, (cur & !mask) | shifted);
     }
 }
 
