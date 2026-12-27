@@ -41,10 +41,6 @@ const MAX_PORTS: usize = 32;
 const INTEL_MAP_OFFSET: u64 = 0x90;
 const INTEL_PCS_OFFSET: u64 = 0x92;
 const INTEL_PCS_WINDOW_END: u64 = 0x94;
-/// Intel `SIRI` (SATA Initialization Register Index, `0xa0`): dword index in bits 7:2.
-const INTEL_SIRI_OFFSET: u64 = 0xa0;
-/// Intel `STRD` (SATA Indexed Register Data, `0xa4`): the register `SIRI` selects.
-const INTEL_STRD_OFFSET: u64 = 0xa4;
 
 // HBA register offsets
 const HBA_CAP: u64 = 0x00;
@@ -270,6 +266,55 @@ struct PcsState {
     oob_retry: bool,
 }
 
+/// The Intel SATA initialization registers: 64 dwords behind an index and a
+/// data register. Ones firmware never wrote read 0, as their reset values are
+/// not documented.
+#[derive(Device)]
+#[device(reset = Self::forget)]
+struct SataInit {
+    #[reg(0x0, mask = 0xfc, write = Self::index_written)]
+    siri: Reg<u32>,
+    /// Holds a copy of the selected register.
+    #[reg(0x4, write = Self::data_written, name = Self::data_name)]
+    strd: Reg<u32>,
+
+    registers: [u32; 64],
+}
+
+impl SataInit {
+    const CONFIG_OFFSET: u64 = 0xa0;
+    const LEN: u64 = 8;
+
+    fn new() -> Self {
+        Self {
+            siri: Reg::default(),
+            strd: Reg::default(),
+            registers: [0; 64],
+        }
+    }
+
+    fn selected(&mut self) -> &mut u32 {
+        &mut self.registers[self.siri.get() as usize / 4]
+    }
+
+    fn index_written(&mut self, _old: u32) {
+        let value = *self.selected();
+        self.strd.set(value);
+    }
+
+    fn data_written(&mut self, _old: u32) {
+        *self.selected() = self.strd.get();
+    }
+
+    fn data_name(&self) -> String {
+        format!("strd[{:02x}]", self.siri.get())
+    }
+
+    fn forget(&mut self) {
+        self.registers.fill(0);
+    }
+}
+
 /// PCI configuration space wrapper that intercepts Intel PCS (`0x92`).
 pub struct AhciPci {
     pub func: PcieFunction,
@@ -277,9 +322,7 @@ pub struct AhciPci {
     ich7_map: Option<u8>,
     abar_len: u64,
     pcs: Rc<RefCell<PcsState>>,
-    /// `SIRI` and the dwords behind `STRD`, if the controller has them. Values
-    /// firmware never wrote read 0: the reset values are not documented.
-    sir: Option<(u8, Box<[u32; 64]>)>,
+    sata_init: Option<SataInit>,
 }
 
 impl AhciPci {
@@ -298,15 +341,14 @@ impl AhciPci {
             pcs,
             ich7_map: None,
             abar_len: cfg.abar_len,
-            sir: cfg.intel_sir.then(|| (0, Box::new([0; 64]))),
+            sata_init: cfg.intel_sir.then(SataInit::new),
         }
     }
 
-    /// The dword `SIRI` index `index` holds.
-    pub fn sir(&self, index: u8) -> Option<u32> {
-        self.sir
-            .as_ref()
-            .map(|(_, regs)| regs[usize::from(index >> 2)])
+    fn sata_init_offset(offset: u64) -> Option<u64> {
+        offset
+            .checked_sub(SataInit::CONFIG_OFFSET)
+            .filter(|at| *at < SataInit::LEN)
     }
 
     fn abar_len(&self) -> u64 {
@@ -349,16 +391,8 @@ impl AhciPci {
 
 impl Device for AhciPci {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if let Some((index, regs)) = &self.sir {
-            let shift = (offset & 3) * 8;
-            match offset & !3 {
-                INTEL_SIRI_OFFSET => return (u64::from(*index) >> shift) & width.mask(),
-                INTEL_STRD_OFFSET => {
-                    let value = regs[usize::from(*index >> 2)];
-                    return (u64::from(value) >> shift) & width.mask();
-                }
-                _ => {}
-            }
+        if let (Some(init), Some(at)) = (&mut self.sata_init, Self::sata_init_offset(offset)) {
+            return init.read(at, width);
         }
         let pcs_enabled = self.pcs.borrow().enabled;
         let end = offset.saturating_add(width.bytes());
@@ -391,25 +425,8 @@ impl Device for AhciPci {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if let Some((index, regs)) = &mut self.sir {
-            let shift = (offset & 3) * 8;
-            let lanes = (width.mask() << shift) as u32;
-            let written = ((value << shift) as u32) & lanes;
-            match offset & !3 {
-                INTEL_SIRI_OFFSET => {
-                    // Only the low byte holds the index; bits 1:0 are reserved.
-                    if lanes & 0xff != 0 {
-                        *index = (written & 0xfc) as u8;
-                    }
-                    return;
-                }
-                INTEL_STRD_OFFSET => {
-                    let reg = &mut regs[usize::from(*index >> 2)];
-                    *reg = *reg & !lanes | written;
-                    return;
-                }
-                _ => {}
-            }
+        if let (Some(init), Some(at)) = (&mut self.sata_init, Self::sata_init_offset(offset)) {
+            return init.write(at, width, value);
         }
         let pcs_enabled = self.pcs.borrow().enabled;
         if pcs_enabled && (0x90..0x94).contains(&offset) {
@@ -446,16 +463,14 @@ impl Device for AhciPci {
             self.select_map(0);
         }
         self.pcs.borrow_mut().enable_mask = 0;
-        if let Some((index, regs)) = &mut self.sir {
-            *index = 0;
-            regs.fill(0);
+        if let Some(init) = &mut self.sata_init {
+            init.reset();
         }
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        match (&self.sir, offset & !3) {
-            (Some(_), INTEL_SIRI_OFFSET) => Some("siri".into()),
-            (Some((index, _)), INTEL_STRD_OFFSET) => Some(format!("strd[{index:02x}]")),
+        match (&self.sata_init, Self::sata_init_offset(offset)) {
+            (Some(init), Some(at)) => init.name(at),
             _ => self.func.name(offset),
         }
     }
