@@ -31,9 +31,9 @@ use pcie::{LinkFault, M2Slot, Port};
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
-    IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount,
-    SocketTopology, acknowledge_fch_or_nbio, decode_ecam, resolve_iommu_vector_for,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot,
+    PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
+    decode_ecam, resolve_iommu_vector_for,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -43,8 +43,8 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
-    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
-    PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
+    AmdSoc, DfFunctions, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE,
+    PMC_BASE, PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -557,7 +557,7 @@ pub fn cpu_model_for_sockets(
 pub struct Df4Node {
     socket: u8,
     soc: AmdSoc,
-    funcs: SharedDf,
+    funcs: DfFunctions,
     dram_rules: SharedDramRules,
 }
 
@@ -607,7 +607,7 @@ impl Df4Node {
     pub fn from_shared(
         soc: AmdSoc,
         socket: u8,
-        funcs: SharedDf,
+        funcs: DfFunctions,
         dram_rules: SharedDramRules,
     ) -> Self {
         Self {
@@ -990,10 +990,8 @@ impl DfNode for Df4Node {
     }
 }
 
-/// Shared DF4 (`00:18.0..7`) PCI config space, aliased into SMN at `0x4900_0000..0x4900_7fff`.
-type SharedDf = Rc<RefCell<[PcieFunction; 8]>>;
-
-struct DfView(SharedDf, usize);
+/// One function of the DF4 configuration space (`00:18.0..7`).
+struct DfView(DfFunctions, usize);
 
 impl Device for DfView {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
@@ -1009,7 +1007,7 @@ impl Device for DfView {
     }
 }
 
-fn default_df_functions() -> SharedDf {
+fn default_df_functions() -> DfFunctions {
     let funcs = std::array::from_fn(|f| {
         let mut func = PcieFunction::new(Identity::amd(
             0x14f0 + f as u16,
@@ -1023,142 +1021,6 @@ fn default_df_functions() -> SharedDf {
         func
     });
     Rc::new(RefCell::new(funcs))
-}
-
-/// AMD Phoenix Host Bridge (`00:00.0`, `1022:14e8`) with SMN index/data pairs
-/// and DF4 SMN alias (`0x4900_0000..0x4900_7fff` -> `00:18.0..7`).
-pub struct HostBridge {
-    header: Header,
-    extra: Latch<0xc0>,
-    smn_idx_60: u32,
-    smn_idx_b8: u32,
-    smn_idx_c4: u32,
-    rb_index: u8,
-    pub smn: Rc<RefCell<Smn>>,
-    df: SharedDf,
-}
-
-impl HostBridge {
-    pub fn new(smn: Rc<RefCell<Smn>>) -> Self {
-        Self::with_df(smn, default_df_functions())
-    }
-
-    fn with_df(smn: Rc<RefCell<Smn>>, df: SharedDf) -> Self {
-        Self {
-            header: Header::new(Identity {
-                vendor: AMD_VENDOR,
-                device: 0x14e8,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: 0x80,
-            }),
-            extra: Latch::default(),
-            smn_idx_60: 0,
-            smn_idx_b8: 0,
-            smn_idx_c4: 0,
-            rb_index: 0,
-            smn,
-            df,
-        }
-    }
-
-    pub fn set_rb_index(&mut self, rb: u8) {
-        self.rb_index = rb;
-    }
-
-    fn smn_read(&self, addr: u32) -> u32 {
-        if (0x4900_0000..0x4900_8000).contains(&addr) {
-            let func = ((addr >> 12) & 7) as usize;
-            let reg = u64::from(addr & 0xffc);
-            return self.df.borrow_mut()[func].read(reg, Width::B4) as u32;
-        }
-        self.smn.borrow_mut().read(addr)
-    }
-
-    fn smn_write(&self, addr: u32, val: u32) {
-        if (0x4900_0000..0x4900_8000).contains(&addr) {
-            let func = ((addr >> 12) & 7) as usize;
-            let reg = u64::from(addr & 0xffc);
-            self.df.borrow_mut()[func].write(reg, Width::B4, u64::from(val));
-            return;
-        }
-        self.smn.borrow_mut().write(addr, val);
-    }
-}
-
-impl Device for HostBridge {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if offset < 0x40 {
-            return self.header.read(offset, width);
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x60 => self.smn_idx_60,
-            0x64 => self.smn_read(self.smn_idx_60),
-            0x70 => u32::from(self.rb_index),
-            0xb8 => self.smn_idx_b8,
-            0xbc => self.smn_read(self.smn_idx_b8),
-            0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn_read(self.smn_idx_c4),
-            _ => return self.extra.read(offset - 0x40, width),
-        };
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset < 0x40 {
-            self.header.write(offset, width, value);
-            return;
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        match aligned {
-            0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    self.smn_read(self.smn_idx_60)
-                };
-                self.smn_write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
-            0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    self.smn_read(self.smn_idx_b8)
-                };
-                self.smn_write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
-            0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    self.smn_read(self.smn_idx_c4)
-                };
-                self.smn_write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
-            _ => self.extra.write(offset - 0x40, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x60 => Some("smn_index_60".into()),
-            0x64 => Some(format!("smn[{:#010x}]", self.smn_idx_60)),
-            0xb8 => Some("smn_index".into()),
-            0xbc => Some(format!("smn[{:#010x}]", self.smn_idx_b8)),
-            0xc4 => Some("smn_index_c4".into()),
-            0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
-            _ if offset < 0x40 => self.header.name(offset),
-            _ => None,
-        }
-    }
 }
 
 /// Read-only MMIO view of the shared mutable SPI flash (for ROM2 `0xff00_0000..`).
@@ -1468,7 +1330,7 @@ pub struct Phoenix {
     pub ram: Ram,
     flash: SharedFlash,
     pub boot: PspBootImage,
-    pub host_bridge: HostBridge,
+    pub host_bridge: HostBridge<Smn>,
     df_views: [DfView; 8],
     df4_dram_slot: DfDramRuleSlot,
     rb_layout: RootBridgeLayout,
@@ -2115,6 +1977,7 @@ impl Phoenix {
             cores,
             config.soc,
         )));
+        smn.borrow_mut().df = Some(Rc::clone(&df));
         fch_mmio.iomux = smn.borrow().iomux.clone();
         let mut protected = config.spi_protected_ranges;
         if config.spi_lock
@@ -2159,6 +2022,7 @@ impl Phoenix {
                 cores,
                 rb_layout.single_seg_2p,
             );
+            s1_smn.borrow_mut().df = Some(Rc::clone(&s1_df.funcs));
             let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
             match config.soc {
                 AmdSoc::Genoa => {
@@ -2174,7 +2038,7 @@ impl Phoenix {
                             RootBridgeSlot {
                                 node: node_idx,
                                 rb_on_node: rb,
-                                host_bridge: FabricHostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                                host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
                                 iommu: Some(IommuSlot {
                                     pci: FabricIommuPci::new(
                                         0x14e9,
@@ -2212,7 +2076,7 @@ impl Phoenix {
                             RootBridgeSlot {
                                 node: node_idx,
                                 rb_on_node: rb,
-                                host_bridge: FabricHostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
+                                host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
                                 iommu: Some(IommuSlot {
                                     pci: FabricIommuPci::new(
                                         0x14e9,
@@ -2248,7 +2112,7 @@ impl Phoenix {
             ram,
             flash: SharedFlash(shared_flash),
             boot,
-            host_bridge: HostBridge::with_df(Rc::clone(&smn), Rc::clone(&df)),
+            host_bridge: HostBridge::new(0x14e8, Rc::clone(&smn), 0),
             df_views,
             df4_dram_slot: DfDramRuleSlot {
                 funcs: df,
@@ -2763,8 +2627,8 @@ impl Phoenix {
         // 49005300, through the DF alias, not the SMN scratch registers.
         let df = &table[0xdc..=0xe2];
         match df {
-            [1, 1, 0, 0, 1, 1, 1] => self.host_bridge.smn_write(0x4900_5300, 0x3500),
-            [0, 0, 0, 0, 0, 0, 0] => self.host_bridge.smn_write(0x4900_5300, 0x3d00),
+            [1, 1, 0, 0, 1, 1, 1] => smn.write(0x4900_5300, 0x3500),
+            [0, 0, 0, 0, 0, 0, 0] => smn.write(0x4900_5300, 0x3d00),
             _ => smn.unmodelled_table("SMU.PPTable.DF_CSTATE"),
         }
         smn.push_trace(format!(
@@ -3080,7 +2944,7 @@ impl Phoenix {
                 && !is_extra_xhci_bus);
         if is_root_host_bridge {
             let rb = rb_layout.rb_of_bus(bdf.bus);
-            self.host_bridge.set_rb_index(rb);
+            self.host_bridge.set_rb(rb);
             self.host_bridge
                 .smn
                 .borrow_mut()
@@ -3292,7 +3156,7 @@ impl Chipset for Phoenix {
                 // 1P Turin Segment 1 (RBs 4..7): expose root host bridges at <rb_bus>:00.0
                 // and their IOMMUs at <rb_bus>:00.2 (backed by the 0x20/0x60/0xa0/0xe0 slots).
                 if ecam.dev == 0 && ecam.func == 0 && (ecam.bus & 0x3f) == 0 {
-                    self.host_bridge.set_rb_index(4 + (ecam.bus >> 6));
+                    self.host_bridge.set_rb(4 + (ecam.bus >> 6));
                     return Some(Hit::new(
                         &mut self.host_bridge,
                         u64::from(ecam.reg),

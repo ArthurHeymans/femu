@@ -20,9 +20,7 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::uart::Uart;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
-use femu_pci::{
-    Bdf, CMD_BUS_MASTER, ConfigAddress, Header, Identity, PciDma, PciEndpoint, PcieFunction,
-};
+use femu_pci::{Bdf, CMD_BUS_MASTER, ConfigAddress, Identity, PciDma, PciEndpoint, PcieFunction};
 use femu_spi::amd::{AmdSpi100Config, AmdSpi100Controller};
 use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XhciConfig, XhciController};
@@ -30,9 +28,9 @@ use femu_usb::{XhciConfig, XhciController};
 use crate::apob::{self, HoleType, MemoryHole};
 use crate::brand::BrandString;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge as FabricHostBridge,
-    IommuPci as FabricIommuPci, IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode,
-    SocketCount, SocketTopology, acknowledge_fch_or_nbio,
+    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot,
+    PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
+    acknowledge_fch_or_nbio,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -861,112 +859,6 @@ impl SmnNode for ZpSmn {
     }
 }
 
-/// Zeppelin Host Bridge (`00:00.0`, `1022:1450`) with SMN index/data pairs.
-pub struct ZpHostBridge {
-    header: Header,
-    extra: Latch<0xc0>,
-    smn_idx_60: u32,
-    smn_idx_b8: u32,
-    smn_idx_c4: u32,
-    pub smn: Rc<RefCell<ZpSmn>>,
-}
-
-impl ZpHostBridge {
-    pub fn new(smn: Rc<RefCell<ZpSmn>>) -> Self {
-        Self {
-            header: Header::new(Identity {
-                vendor: AMD_VENDOR,
-                device: 0x1450,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: 0x80,
-            }),
-            extra: Latch::default(),
-            smn_idx_60: 0,
-            smn_idx_b8: 0,
-            smn_idx_c4: 0,
-            smn,
-        }
-    }
-}
-
-impl Device for ZpHostBridge {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        if offset < 0x40 {
-            return self.header.read(offset, width);
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let val = match aligned {
-            0x60 => self.smn_idx_60,
-            0x64 => self.smn.borrow_mut().read(self.smn_idx_60),
-            0xb8 => self.smn_idx_b8,
-            0xbc => self.smn.borrow_mut().read(self.smn_idx_b8),
-            0xc4 => self.smn_idx_c4,
-            0xc8 => self.smn.borrow_mut().read(self.smn_idx_c4),
-            _ => return self.extra.read(offset - 0x40, width),
-        };
-        (u64::from(val) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if offset < 0x40 {
-            self.header.write(offset, width, value);
-            return;
-        }
-        let aligned = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() as u32) << shift;
-        let shifted = ((value as u32) << shift) & mask;
-        match aligned {
-            0x60 => self.smn_idx_60 = (self.smn_idx_60 & !mask) | shifted,
-            0x64 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_60)
-                };
-                smn.write(self.smn_idx_60, (cur & !mask) | shifted);
-            }
-            0xb8 => self.smn_idx_b8 = (self.smn_idx_b8 & !mask) | shifted,
-            0xbc => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_b8)
-                };
-                smn.write(self.smn_idx_b8, (cur & !mask) | shifted);
-            }
-            0xc4 => self.smn_idx_c4 = (self.smn_idx_c4 & !mask) | shifted,
-            0xc8 => {
-                let mut smn = self.smn.borrow_mut();
-                let cur = if width == Width::B4 {
-                    0
-                } else {
-                    smn.read(self.smn_idx_c4)
-                };
-                smn.write(self.smn_idx_c4, (cur & !mask) | shifted);
-            }
-            _ => self.extra.write(offset - 0x40, width, value),
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset & !3 {
-            0x60 => Some("smn_index_60".into()),
-            0x64 => Some(format!("smn[{:#010x}]", self.smn_idx_60)),
-            0xb8 => Some("smn_index".into()),
-            0xbc => Some(format!("smn[{:#010x}]", self.smn_idx_b8)),
-            0xc4 => Some("smn_index_c4".into()),
-            0xc8 => Some(format!("smn[{:#010x}]", self.smn_idx_c4)),
-            _ if offset < 0x40 => self.header.name(offset),
-            _ => None,
-        }
-    }
-}
-
 /// Thin wrapper forwarding PSP BAR MMIO (`+0..+0x10_0000`) to `ZpSmn` (`0x0380_0000 + off`).
 struct ZpPspBarProxy {
     smn: Rc<RefCell<ZpSmn>>,
@@ -1382,7 +1274,7 @@ pub struct Zeppelin {
     flash_mmap: FlashMmapView,
     pub spi: AmdSpi100Controller,
     pub boot: PspBootImage,
-    pub host_bridge: ZpHostBridge,
+    pub host_bridge: HostBridge<ZpSmn>,
     iommu_pci: ZpIommuPci,
     df_views: [DataFabricView; 8],
     /// Secondary dies (`1..total_dies`) for multi-die / 2P Naples (DF `00:19..1F.x`, SMN, RBs, IOMMUs, IOAPICs).
@@ -1501,7 +1393,7 @@ impl Zeppelin {
             clock.clone(),
             cores,
         )));
-        let host_bridge = ZpHostBridge::new(Rc::clone(&smn));
+        let host_bridge = HostBridge::new(0x1450, Rc::clone(&smn), 0);
         let iommu_pci = ZpIommuPci::new(Rc::clone(&smn));
         let psp_mmio_proxy = ZpPspBarProxy { smn };
 
@@ -1598,7 +1490,7 @@ impl Zeppelin {
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: 0,
-                        host_bridge: FabricHostBridge::new(0x1450, Rc::clone(&peer_smn), 0),
+                        host_bridge: HostBridge::new(0x1450, Rc::clone(&peer_smn), 0),
                         iommu: Some(IommuSlot {
                             pci: FabricIommuPci::new(
                                 0x1451,
