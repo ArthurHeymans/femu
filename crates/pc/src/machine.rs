@@ -23,6 +23,8 @@ pub(crate) const QUANTUM: u64 = 64;
 /// same value, so a wake it misses must not last.
 const MWAIT_LIMIT_NS: u64 = 1_000_000;
 const IA32_APIC_BASE: u32 = 0x1b;
+/// Arms the local APIC timer in TSC-deadline mode.
+const IA32_TSC_DEADLINE: u32 = 0x6e0;
 const IA32_BIOS_UPDT_TRIG: u32 = 0x79;
 const IA32_BIOS_SIGN_ID: u32 = 0x8b;
 /// AMD's microcode patch loader (MSR C001_0020).
@@ -588,6 +590,17 @@ impl<C: Chipset> System<C> {
             .wrapping_add(self.cores[self.current].tsc_offset)
     }
 
+    /// The clock time in nanoseconds at which this core's TSC reaches
+    /// `value`, rounded up; a value already passed gives the present.
+    fn tsc_time_ns(&self, value: u64) -> u64 {
+        let ticks = value.wrapping_sub(self.cores[self.current].tsc_offset);
+        if (ticks as i64) < 0 {
+            return self.clock.now();
+        }
+        let ns = (u128::from(ticks) * 1000).div_ceil(u128::from(self.tsc_mhz));
+        u64::try_from(ns).unwrap_or(u64::MAX).max(self.clock.now())
+    }
+
     fn next_event_ns(&self) -> Option<u64> {
         let timers = self
             .cores
@@ -1032,7 +1045,10 @@ impl<C: Chipset> Env for System<C> {
         // A register the model does not know reads as zero and is flagged,
         // rather than faulting: firmware written for this processor only
         // touches registers that exist, so the gap is ours.
-        let (value, note) = if let Some(value) = self.chipset.msr_read(index) {
+        let lapic = &self.cores[self.current].lapic;
+        let (value, note) = if index == IA32_TSC_DEADLINE && lapic.has_tsc_deadline() {
+            (lapic.tsc_deadline(), "")
+        } else if let Some(value) = self.chipset.msr_read(index) {
             (value, "")
         } else {
             match self.msrs.read(self.current, index) {
@@ -1083,6 +1099,12 @@ impl<C: Chipset> Env for System<C> {
         let result = if index == 0x10 {
             // IA32_TIME_STAMP_COUNTER changes this core's epoch, not device time.
             self.cores[self.current].tsc_offset = value.wrapping_sub(self.clock_ticks());
+            MsrWrite::Written
+        } else if index == IA32_TSC_DEADLINE && self.cores[self.current].lapic.has_tsc_deadline() {
+            let at_ns = self.tsc_time_ns(value);
+            self.cores[self.current]
+                .lapic
+                .write_tsc_deadline(value, at_ns);
             MsrWrite::Written
         } else {
             self.smbase_written |= index == AMD_SMM_BASE;
