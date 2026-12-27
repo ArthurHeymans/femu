@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io::Write;
 use std::path::Path;
 
+use femu_amd::dram::Dram;
 use femu_amd::fabric::SocketCount;
 use femu_amd::psp_boot::{
     IshFormat, PspBootOptions, PspBootSlot, load_psp_boot_image_with_options,
@@ -20,6 +21,7 @@ use crate::summary::{print_cxl, print_nvme, print_violations};
 
 /// Board-level options for GIGABYTE MD25-CG0.
 pub struct Md25Cg0Options {
+    pub dram: Dram,
     pub sockets: SocketCount,
     pub cores: usize,
     pub slot: Option<PspBootSlot>,
@@ -45,6 +47,7 @@ pub fn chipset(
             efs_gen_word: None,
         },
     )
+    .and_then(|boot| boot.with_dram(opts.dram))
     .map_err(|e| format!("md25-cg0 PSP boot parse failed: {e}"))?;
 
     eprintln!(
@@ -101,6 +104,7 @@ pub fn run(
                 clock.clone(),
                 options.console.writer(),
                 &Md25Cg0Options {
+                    dram: options.dram,
                     sockets: options.sockets,
                     cores: options.cores,
                     slot: options.boot_slot,

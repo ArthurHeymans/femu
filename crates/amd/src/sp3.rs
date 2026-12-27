@@ -22,8 +22,9 @@ use femu_pci::fabric::bridge_forwards_mmio;
 use femu_pci::{Bdf, ConfigAddress, Identity, PciEndpoint, PcieFunction};
 use femu_spi::{AmdSpi100Config, AmdSpi100Controller, NorFlash, NorFlashConfig};
 
-use crate::apob::{self, HoleType, MemoryHole};
+use crate::apob;
 use crate::brand::BrandString;
+use crate::dram::Dram;
 use crate::dxio::Dxio;
 use crate::fabric::{
     CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci, IommuSlot, PciSegBus,
@@ -34,7 +35,7 @@ use crate::fch::{
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::AmdIommu;
-use crate::phoenix::{DEFAULT_MMCONF_BASE, DEFAULT_TOM};
+use crate::phoenix::DEFAULT_MMCONF_BASE;
 use crate::psp_boot::{PspBootImage, Sp3Gen};
 
 /// EPYC 7502P (Rome / SSP, Family 17h Model 31h Stepping 0).
@@ -279,35 +280,32 @@ fn sp3_msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO (1.0)
         // AMD Family 17h/19h MSRs (PSP/ABL leaves DRAM + MTRRs + MMCONF initialized)
-        MsrSpec::rw(0xc001_0010, 0x001c_0000), // SYS_CFG
         MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM), // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),           // TOP_MEM2
-        MsrSpec::rw(0xc001_0020, 0),           // PATCH_LOADER
+        MsrSpec::rw(0xc001_0020, 0),                     // PATCH_LOADER
         MsrSpec::rw(MSR_MMIO_CONF_BASE, MMCONF_MSR_RESET), // MMIO_CONF_BASE
         MsrSpec::rw(0xc001_0061, 0x0000_0000_0000_0070), // PSTATE_CUR_LIM
-        MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
-        MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
+        MsrSpec::rw(0xc001_0062, 0),                     // PSTATE_CTL
+        MsrSpec::ro(0xc001_0063, 0),                     // PSTATE_STAT
         MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_087d), // PSTATE_0 (2500 MHz)
-        MsrSpec::rw(0xc001_0073, 0),           // CSTATE_BASE_ADDR
+        MsrSpec::rw(0xc001_0073, 0),                     // CSTATE_BASE_ADDR
         MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000), // SMM_BASE
-        MsrSpec::rw(0xc001_0112, 0),           // SMM_TSEG_BASE
-        MsrSpec::rw(0xc001_0113, 0),           // SMM_TSEG_MASK
-        MsrSpec::rw(0xc001_0114, 0),           // VM_CR
-        MsrSpec::rw(0xc001_0115, 0),           // IGNNE
-        MsrSpec::rw(0xc001_0116, 0),           // SMM_CTL
-        MsrSpec::rw(0xc001_0117, 0),           // VM_HSAVE_PA
-        MsrSpec::rw(0xc001_0140, 0),           // OS_VW_ID_LENGTH
-        MsrSpec::rw(0xc001_1020, 0),           // LS_CFG
-        MsrSpec::rw(0xc001_1021, 0),           // IC_CFG
-        MsrSpec::rw(0xc001_1022, 0),           // DC_CFG
-        MsrSpec::rw(0xc001_1023, 0),           // TW_CFG
-        MsrSpec::rw(0xc001_1029, 0),           // DE_CFG
-        MsrSpec::rw(0xc001_102a, 0),           // BU_CFG2
-        MsrSpec::rw(0xc001_102b, 0),           // L2_CFG
-        MsrSpec::rw(0xc001_102c, 0),           // EX_CFG
-        MsrSpec::rw(0xc001_102d, 0),           // LS_CFG2
-        MsrSpec::rw(0xc001_10a2, 0),           // PSP_ADDR
+        MsrSpec::rw(0xc001_0112, 0),                     // SMM_TSEG_BASE
+        MsrSpec::rw(0xc001_0113, 0),                     // SMM_TSEG_MASK
+        MsrSpec::rw(0xc001_0114, 0),                     // VM_CR
+        MsrSpec::rw(0xc001_0115, 0),                     // IGNNE
+        MsrSpec::rw(0xc001_0116, 0),                     // SMM_CTL
+        MsrSpec::rw(0xc001_0117, 0),                     // VM_HSAVE_PA
+        MsrSpec::rw(0xc001_0140, 0),                     // OS_VW_ID_LENGTH
+        MsrSpec::rw(0xc001_1020, 0),                     // LS_CFG
+        MsrSpec::rw(0xc001_1021, 0),                     // IC_CFG
+        MsrSpec::rw(0xc001_1022, 0),                     // DC_CFG
+        MsrSpec::rw(0xc001_1023, 0),                     // TW_CFG
+        MsrSpec::rw(0xc001_1029, 0),                     // DE_CFG
+        MsrSpec::rw(0xc001_102a, 0),                     // BU_CFG2
+        MsrSpec::rw(0xc001_102b, 0),                     // L2_CFG
+        MsrSpec::rw(0xc001_102c, 0),                     // EX_CFG
+        MsrSpec::rw(0xc001_102d, 0),                     // LS_CFG2
+        MsrSpec::rw(0xc001_10a2, 0),                     // PSP_ADDR
         // IBS
         MsrSpec::rw(0xc001_1030, 0),
         MsrSpec::rw(0xc001_1031, 0),
@@ -325,6 +323,7 @@ fn sp3_msrs() -> Vec<MsrSpec> {
         // Microcode patch level
         MsrSpec::ro(0x8b, 0x0830_107d),
     ];
+    msrs.extend(Dram::default().msrs());
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
     msrs.push(MsrSpec::rw(0x258, 0x1e1e_1e1e_1e1e_1e1e));
@@ -723,7 +722,7 @@ pub struct Df3Node {
 }
 
 impl Df3Node {
-    pub fn new(generation: Sp3Gen, socket: u8, sockets: SocketCount) -> Self {
+    pub fn new(generation: Sp3Gen, socket: u8, sockets: SocketCount, dram: Dram) -> Self {
         let df_base_id: u16 = match generation {
             Sp3Gen::Rome => 0x1490,
             Sp3Gen::Milan => 0x1650,
@@ -762,10 +761,10 @@ impl Df3Node {
                 k += 1;
             }
         }
-        funcs[0].write(0x104, Width::B4, 0x8000_0001); // DRAM hole at 2 GiB
+        funcs[0].write(0x104, Width::B4, dram.df_hole().into());
         funcs[0].write(0x110, Width::B4, 0x0000_0003); // DRAM base 0
-        funcs[0].write(0x114, Width::B4, 0x0007_f000); // DRAM limit 2 GiB
-        funcs[0].write(0x200, Width::B4, 0x0000_8000); // MMIO base 0x8000_0000
+        funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
+        funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
         funcs[0].write(0x204, Width::B4, 0x0000_dfff); // MMIO limit 0xdfff_ffff
         funcs[0].write(0x208, Width::B4, (0x1b << 4) | 0x3); // -> IOMS 0x1b
 
@@ -780,7 +779,7 @@ impl Df3Node {
 
         Self {
             funcs,
-            indirect: Df3Indirect::new(socket, sockets),
+            indirect: Df3Indirect::new(socket, sockets, dram),
         }
     }
 }
@@ -877,7 +876,7 @@ struct Df3Indirect {
 }
 
 impl Df3Indirect {
-    fn new(socket: u8, sockets: SocketCount) -> Self {
+    fn new(socket: u8, sockets: SocketCount, dram: Dram) -> Self {
         let mut regs = BTreeMap::new();
         let total_sockets = sockets.get();
         let total_rbs = 4 * total_sockets;
@@ -903,11 +902,11 @@ impl Df3Indirect {
                 k += 1;
             }
         }
-        // DRAM hole control (inst 0x1e, F0x104): DramHoleValid=1, DramHoleBase=0x80 (2 GiB)
-        regs.insert((0x1e, 0, 0x104), 0x8000_0001);
-        // DRAM base/limit 0 (inst 0x1e, F0x110/0x114): 0..2 GiB
+        // DRAM hole control (inst 0x1e, F0x104)
+        regs.insert((0x1e, 0, 0x104), dram.df_hole());
+        // DRAM base/limit 0 (inst 0x1e, F0x110/0x114)
         regs.insert((0x1e, 0, 0x110), 0x0000_0003);
-        regs.insert((0x1e, 0, 0x114), 0x0007_f000);
+        regs.insert((0x1e, 0, 0x114), dram.df_limit() << 12);
         Self { regs, ficaa: 0 }
     }
 
@@ -1168,34 +1167,15 @@ impl Sp3 {
         config: Sp3Config,
     ) -> Self {
         let cores = config.cores.get();
-        let mut ram = match recycled {
-            Some(mut ram) if ram.len() == DEFAULT_TOM as usize => {
-                ram.clear();
-                ram
-            }
-            _ => Ram::new(DEFAULT_TOM as usize),
-        };
-
-        // 1. Copy reset image (0x62) into DRAM at reset_dst.
-        write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
-        // 2. Copy $BL2 directory table immediately after the reset image.
-        write_ram(&mut ram, boot.bl2_ram_addr, &boot.bl2_bytes);
-        // 3. Populate synthetic APOB at entry 0x61 destination.
-        if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
-            let apob_bytes = apob::build_sp3_apob_with_sockets(
+        let ram = boot.load_dram(recycled, |dram| {
+            apob::build_sp3_apob_with_sockets(
                 config.generation,
-                DEFAULT_TOM,
-                &holes,
+                dram.top(),
+                &dram.holes(0),
                 cores,
                 config.sockets.get(),
-            );
-            write_ram(&mut ram, apob_dst, &apob_bytes);
-        }
+            )
+        });
 
         if flash.len() > 16 * 1024 * 1024 {
             // On SP3 with 32 MiB flash, PSP enables 4-byte addressing before x86 reset.
@@ -1221,7 +1201,7 @@ impl Sp3 {
                 smn_inner.set_peer_socket();
             }
             let smn = Rc::new(RefCell::new(smn_inner));
-            let df = Df3Node::new(config.generation, s, sockets);
+            let df = Df3Node::new(config.generation, s, sockets, boot.dram);
             let node_idx = fabric.add_node(s, 0, usize::from(s) * cores, Rc::clone(&smn), df);
             const IOMS_ORDER: [u16; 4] = [0x1b, 0x18, 0x19, 0x1a];
             for rb in 0..4u8 {
@@ -1618,8 +1598,7 @@ impl Chipset for Sp3 {
     }
 
     fn memory(&mut self, address: u64, _access: Access) -> Option<Hit<'_>> {
-        // Low DRAM (0..DEFAULT_TOM)
-        if address < DEFAULT_TOM {
+        if self.boot.dram.decodes(address) {
             return Some(Hit::new(&mut self.ram, address, "ram").ram());
         }
         // ECAM / MMCONF (segment-aware)
@@ -1772,7 +1751,7 @@ impl Chipset for Sp3 {
     }
 
     fn peek(&mut self, address: u64, access: Access, out: &mut [u8]) -> usize {
-        if address < DEFAULT_TOM {
+        if self.boot.dram.decodes(address) {
             let start = address as usize;
             let avail = self.ram.len().saturating_sub(start);
             let n = out.len().min(avail);
@@ -1913,8 +1892,6 @@ impl Chipset for Sp3 {
     }
 }
 
-use crate::write_ram;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1923,6 +1900,7 @@ mod tests {
 
     fn dummy_boot(rom_page: u8) -> PspBootImage {
         PspBootImage {
+            dram: Dram::default(),
             reset_image: vec![0x90; 0x1_0000],
             reset_dst: 0x75ff_0000,
             reset_cs_base: 0x75ff_0000,

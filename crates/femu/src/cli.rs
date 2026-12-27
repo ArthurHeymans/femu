@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use femu_amd::am4_topology::Am4Topology;
+use femu_amd::dram::Dram;
 use femu_amd::psp_boot::{Am4Cpu, PspBootSlot};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -118,6 +119,10 @@ options:
                            nothing (default)
   --bmc-flash-cut <n>[:<percent>]  cut the AST2500 BMC's power during its <n>th flash program or
                            erase, <percent> (default 50) of which is done, and stop there
+  --dram <GiB>[:<MiB>]     memory size on AMD boards, and how much of it is below 4 GiB
+                           (default 2:2048). The host reserves up to 4 GiB more, but
+                           only uses what is touched
+  --dram-noise <seed>      fill the memory below 4 GiB with noise at power-on (AMD boards)
   --fast-forward           skip the time firmware only waits (AMD boards). Linux hangs
                            in its timer check with it
   --jitter <seed>          stall single processors at random, always the same way for
@@ -200,8 +205,8 @@ pub struct BoardCaps {
     pub sd_slot: bool,
     /// `--serial-send` types on its console.
     pub serial_input: bool,
-    /// An AMD board, whose PSP starts it: `--fast-forward`, `--jitter` and
-    /// `--fault`.
+    /// An AMD board, whose PSP starts it: `--dram`, `--fast-forward`,
+    /// `--jitter` and `--fault`.
     pub amd: bool,
 }
 
@@ -582,6 +587,7 @@ pub struct Options {
     pub board: Board,
     pub cores: usize,
     pub smt: bool,
+    pub dram: Dram,
     pub fast_forward: bool,
     pub jitter: Option<u64>,
     pub faults: femu_bus::Faults,
@@ -644,6 +650,22 @@ pub struct Options {
     pub bmc: BmcOptions,
     pub ec_button_ms: Option<u32>,
     pub ec_flash: Option<PathBuf>,
+}
+
+/// Parse `<GiB>[:<MiB>]` of `--dram`: all of it, and the most below 4 GiB.
+fn parse_dram(raw: &str) -> Result<Dram, String> {
+    let (size, below) = raw.split_once(':').unwrap_or((raw, "2048"));
+    let number = |text: &str| text.parse::<u32>().ok().map(u64::from);
+    number(size)
+        .zip(number(below))
+        .and_then(|(gib, mib)| Dram::new(gib << 30, mib << 20))
+        .ok_or_else(|| {
+            format!(
+                "--dram takes <GiB>[:<MiB>], at most {} MiB below 4 GiB by the {}, not {raw}",
+                Dram::MAX_BELOW_4G >> 20,
+                Dram::UNIT >> 20,
+            )
+        })
 }
 
 /// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
@@ -812,6 +834,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut board = Board::X60;
     let mut cores: usize = 1;
     let mut smt = false;
+    let mut dram = None;
+    let mut dram_noise = None;
     let mut fast_forward = false;
     let mut jitter = None;
     let mut faults: Vec<femu_bus::Fault> = Vec::new();
@@ -892,6 +916,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
             "--event-log" => event_log = Some(PathBuf::from(value()?)),
             "--smt" => smt = true,
+            "--dram" => dram = Some(parse_dram(&value()?)?),
+            "--dram-noise" => {
+                dram_noise = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?);
+            }
             "--fast-forward" => fast_forward = true,
             "--jitter" => jitter = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?),
             "--fault" => faults.push(value()?.parse()?),
@@ -1119,6 +1147,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         board,
         cores,
         smt,
+        dram: dram.unwrap_or_default().with_noise(dram_noise),
         fast_forward,
         jitter,
         faults: femu_bus::Faults::new(faults),
@@ -1164,15 +1193,22 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         ec_button_ms,
         ec_flash,
     };
-    if fast_forward || jitter.is_some() || broken {
-        let name = options.board.caps().name;
-        if !options.board.caps().amd {
-            return Err(format!(
-                "--fast-forward, --jitter and --fault: not on {name}"
-            ));
+    let own_options = [
+        (
+            "--dram and --dram-noise",
+            dram.is_some() || dram_noise.is_some(),
+        ),
+        ("--fast-forward", fast_forward),
+        ("--jitter", jitter.is_some()),
+        ("--fault", broken),
+    ];
+    if let Some((option, _)) = own_options.iter().find(|(_, given)| *given) {
+        let caps = options.board.caps();
+        if !caps.amd {
+            return Err(format!("{option}: not on {}", caps.name));
         }
         if options.bmc.flash.is_some() {
-            return Err("--fast-forward, --jitter and --fault: not with --bmc-flash".into());
+            return Err(format!("{option}: not with --bmc-flash"));
         }
     }
     validate(&options, nic_link.is_some())?;

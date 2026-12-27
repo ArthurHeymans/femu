@@ -7,6 +7,7 @@ use std::error::Error;
 use std::io::Write;
 use std::rc::Rc;
 
+use femu_amd::dram::Dram;
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::fch::SerialIrq;
 use femu_amd::phoenix::{Phoenix, PhoenixConfig, pcie::M2Slot};
@@ -37,6 +38,7 @@ const TURIN2D24TM3_HIGH_ECAM: &[M2Slot] = &[M2Slot::new("m2-1", Bdf::new(0x20, 3
 /// Options for building an SP5/SP6 server board.
 #[derive(Debug, Clone)]
 pub struct Sp5BoardOptions {
+    pub dram: Dram,
     pub soc: AmdSoc,
     pub sockets: SocketCount,
     pub cores: CoreCount,
@@ -71,7 +73,8 @@ fn build_sp5_chipset(
             efs_gen_word: opts.soc.efs_gen_word(),
             ..PspBootOptions::default()
         },
-    )?;
+    )?
+    .with_dram(opts.dram)?;
     let boot_summary = format!(
         "BOOT board={board_name} soc={} efs={:#x}(gen={:#010x}) window={:#x} slot={:?} bios_dir={:#x} reset_dst={:#010x}({:#x}B) cs_base={:#010x} apob={:?} cores={} spi_lock={}",
         opts.soc.name(),

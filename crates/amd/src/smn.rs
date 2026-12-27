@@ -459,6 +459,8 @@ pub struct Smn {
     cores: usize,
     /// True when this SMN belongs to a peer socket (no BSP, no primary EINJ/SPI).
     is_peer: bool,
+    /// Where the PSP takes errors to inject from, on Turin.
+    pub(crate) einj_buffer: u64,
     /// Bitmask of enabled threads in `SMU::THREAD_ENABLE` (`0x0005_a818`), bit 0 = BSP.
     thread_enable: u32,
     /// Newly enabled AP thread bits waiting to be released by `Machine`.
@@ -555,6 +557,7 @@ impl Smn {
             pending_nbio_ioapic_id: None,
             cores,
             is_peer: false,
+            einj_buffer: 0,
             thread_enable: 1,
             pending_released_cores: 0,
             trace_events: Vec::new(),
@@ -874,12 +877,11 @@ impl Smn {
             MP0_C2P_BUF_LO | MP0_C2P_BUF_LO_BRH => self.psp_buf_lo = value,
             MP0_C2P_BUF_HI | MP0_C2P_BUF_HI_BRH => self.psp_buf_hi = value,
             MP0_C2P_RAS | MP0_C2P_RAS_BRH => {
-                const EINJ_BUF_BASE: u64 = 0x76ff_0000;
                 const MBOX_STATUS_UNSUPPORTED: u32 = 0x11 << 24;
                 let cmd = (value >> 16) & 0xf;
                 let reply = if !self.is_peer && self.soc == AmdSoc::Turin {
                     let reply_data = if cmd < 4 {
-                        ((EINJ_BUF_BASE >> (cmd * 16)) & 0xffff) as u32
+                        ((self.einj_buffer >> (cmd * 16)) & 0xffff) as u32
                     } else {
                         0
                     };

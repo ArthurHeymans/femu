@@ -318,6 +318,8 @@ pub(super) trait Reboot: Chipset + Storage {
     fn cmos_image(&mut self) -> [u8; 256];
     fn flash_image(&self) -> Vec<u8>;
     fn inject_usb_key(&mut self, _usage: u8) {}
+    /// The memory its APOB and fabric describe.
+    fn dram(&self) -> femu_amd::dram::Dram;
     /// Break SMN registers for the guest.
     fn set_smn_faults(&mut self, faults: &femu_bus::Faults);
     /// The console, if `--serial-send` can type on it.
@@ -342,6 +344,9 @@ macro_rules! reboot {
             }
             fn flash_image(&self) -> Vec<u8> {
                 self.flash_bytes()
+            }
+            fn dram(&self) -> femu_amd::dram::Dram {
+                self.boot.dram
             }
             fn set_smn_faults(&mut self, faults: &femu_bus::Faults) {
                 $(self.$bridge.faults = faults.clone();)?
@@ -388,7 +393,8 @@ pub(super) fn rebooting<C: Reboot>(
     let mut remaining = options.max_instructions;
     for boot in 0..=MAX_RESETS {
         let clock = Clock::new();
-        let (mut chipset, cpu) = create(flash, clock.clone())?;
+        let (mut chipset, mut cpu) = create(flash, clock.clone())?;
+        chipset.dram().set_msrs(&mut cpu);
         if let Some(cmos) = &current_cmos {
             chipset.restore_cmos(cmos);
         }

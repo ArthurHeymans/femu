@@ -33,8 +33,9 @@ use femu_spi::flash::{NorFlash, NorFlashConfig};
 use femu_usb::{XHCI_MMIO_LEN, XhciConfig, XhciController};
 
 use crate::am4_topology::Am4Topology;
-use crate::apob::{self, HoleType, MemoryHole};
+use crate::apob;
 use crate::brand::BrandString;
+use crate::dram::Dram;
 use crate::dxio::{self, Dxio};
 use crate::fabric::{HostBridge, IommuPci, PspBarMmio, SmnNode, acknowledge_fch_or_nbio};
 use crate::fch::{
@@ -51,8 +52,8 @@ use crate::smn::{INITPKG7, InitPkg7};
 
 const AMD_VENDOR: u16 = 0x1022;
 
-/// Default low RAM size (2 GiB).
-pub const DEFAULT_TOM: u64 = 0x8000_0000;
+/// DRAM at the end of the memory above 4 GiB that the PSP keeps. Assumed.
+const PSP_KEEPS: u64 = 0xcc_0000;
 
 /// Default ECAM (MMCONF) base on ASRock B450 Pro4 (128 buses at `0xf000_0000`).
 pub const DEFAULT_MMCONF_BASE: u64 = 0xf000_0000;
@@ -417,10 +418,7 @@ fn am4_msrs(cpu: Am4Cpu) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc000_0102, 0),              // KERNEL_GS_BASE
         MsrSpec::rw(0xc000_0103, 0),              // TSC_AUX
         MsrSpec::rw(0xc000_0104, 0x0000_0001_0000_0000), // TSC_RATIO
-        MsrSpec::rw(0xc001_0010, 0x001c_0000),    // SYS_CFG
         MsrSpec::rw(0xc001_0015, 0x0000_0000_0100_0000), // HWCR (TscFreqSel)
-        MsrSpec::rw(0xc001_001a, DEFAULT_TOM),    // TOP_MEM
-        MsrSpec::rw(0xc001_001d, 0),              // TOP_MEM2
         MsrSpec::rw(0xc001_0020, 0),              // PATCH_LOADER
         MsrSpec::rw(0xc001_0030, 0),              // CPU_NAME_STRING0..5
         MsrSpec::rw(0xc001_0031, 0),
@@ -504,6 +502,7 @@ fn am4_msrs(cpu: Am4Cpu) -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_103c, 0),
         MsrSpec::ro(0x8b, cpu.microcode_patch()),
     ];
+    msrs.extend(Dram::default().msrs());
     // Fixed-range MTRRs + 8 variable MTRR pairs.
     msrs.push(MsrSpec::rw(0x250, 0x1e1e_1e1e_1e1e_1e1e));
     msrs.push(MsrSpec::rw(0x258, 0x1e1e_1e1e_1e1e_1e1e));
@@ -1043,7 +1042,7 @@ struct Am4Df {
 }
 
 impl Am4Df {
-    fn new(topology: Am4Topology) -> Self {
+    fn new(topology: Am4Topology, dram: Dram) -> Self {
         let cpu = topology.cpu();
         let (_, _, _, _, _, df_f0) = cpu.pci_ids();
         let mut funcs = std::array::from_fn(|f| {
@@ -1071,16 +1070,16 @@ impl Am4Df {
                 funcs[1].write(0x204, Width::B4, 0x0001_0001);
                 // DF2: SystemFabricIdMask at F1x208
                 funcs[1].write(0x208, Width::B4, 0x0000_0000);
-                // DF2: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
-                funcs[0].write(0x104, Width::B4, 0x8000_0001);
-                // DF2: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7 -> 0x7fff_ffff)
+                // DF2: DramHoleControl
+                funcs[0].write(0x104, Width::B4, dram.df_hole().into());
+                // DF2: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, 0x0000_7000);
+                funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
                 // DF2: IO space base/limit (0..0xffff -> IOMS 4)
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
                 funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF2: MMIO base/limit (0x8000_0000..0xffff_ffff: addr >> 16)
-                funcs[0].write(0x200, Width::B4, 0x0000_8000);
+                // DF2: MMIO base/limit (addr >> 16)
+                funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
                 funcs[0].write(0x204, Width::B4, 0x0000_ffff);
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
@@ -1103,16 +1102,16 @@ impl Am4Df {
                 // DF3: F1x330 bits 15:8 are the CCDs `SmuV11` walks to down-core or
                 // disable SMT.
                 funcs[1].write(0x330, Width::B4, ((1 << topology.ccds()) - 1) << 8);
-                // DF3: DramHoleControl (DramHoleBase=0x8000_0000, DramHoleValid=1)
-                funcs[0].write(0x104, Width::B4, 0x8000_0001);
-                // DF3: DramBase0/Limit0 (0..2 GiB: DramLimitAddr[31:12] = addr[47:28] = 7)
+                // DF3: DramHoleControl
+                funcs[0].write(0x104, Width::B4, dram.df_hole().into());
+                // DF3: DramBase0/Limit0 (DramLimitAddr[31:12] = addr[47:28])
                 funcs[0].write(0x110, Width::B4, 0x0000_0003);
-                funcs[0].write(0x114, Width::B4, 0x0000_7000);
+                funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
                 // DF3: IO space base/limit
                 funcs[0].write(0x0c0, Width::B4, 0x0000_0003);
                 funcs[0].write(0x0c4, Width::B4, 0x0000_f004);
-                // DF3: MMIO base/limit (0x8000_0000..0xffff_ffff: addr >> 16)
-                funcs[0].write(0x200, Width::B4, 0x0000_8000);
+                // DF3: MMIO base/limit (addr >> 16)
+                funcs[0].write(0x200, Width::B4, dram.df_mmio_base().into());
                 funcs[0].write(0x204, Width::B4, 0x0000_ffff);
                 funcs[0].write(0x208, Width::B4, 0x0000_0043);
             }
@@ -1337,22 +1336,9 @@ impl Am4 {
     ) -> Self {
         let topology = config.topology;
         let cpu = topology.cpu();
-        let mut ram = Ram::new(DEFAULT_TOM as usize);
-
-        // 1. Copy BIOS reset image (entry 0x62) into DRAM at reset_dst.
-        write_ram(&mut ram, boot.reset_dst, &boot.reset_image);
-        // 2. Copy $BL2/$BHD directory table right after reset image.
-        write_ram(&mut ram, boot.bl2_ram_addr, &boot.bl2_bytes);
-        // 3. Populate family-specific synthetic APOB at entry 0x61 destination.
-        if let Some(apob_dst) = boot.apob_dst {
-            let holes = [MemoryHole {
-                base: DEFAULT_TOM,
-                size: 0x1_0000_0000 - DEFAULT_TOM,
-                kind: HoleType::Mmio,
-            }];
-            let apob_bytes = apob::build_am4_apob(topology, DEFAULT_TOM, &holes);
-            write_ram(&mut ram, apob_dst, &apob_bytes);
-        }
+        let ram = boot.load_dram(None, |dram| {
+            apob::build_am4_apob(topology, dram.top(), &dram.holes(PSP_KEEPS))
+        });
 
         let flash_cfg = if flash_bytes.len() > 16 * 1024 * 1024 {
             NorFlashConfig::w25q256jv()
@@ -1369,7 +1355,7 @@ impl Am4 {
         let iommu_pci =
             IommuPci::new(iommu_did, smn.clone(), cpu.iommu_smn_base(), IOMMU_MMIO_LEN).with_msi();
 
-        let df = Rc::new(RefCell::new(Am4Df::new(topology)));
+        let df = Rc::new(RefCell::new(Am4Df::new(topology, boot.dram)));
         let df_views = std::array::from_fn(|f| Am4DfView {
             df: df.clone(),
             func: f as u8,
@@ -1897,8 +1883,8 @@ impl Chipset for Am4 {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        // 1. Low RAM (below DEFAULT_TOM = 2 GiB)
-        if addr < self.ram.len() as u64 {
+        // 1. RAM
+        if self.boot.dram.decodes(addr) {
             return Some(Hit::new(&mut self.ram, addr, "ram").ram());
         }
 
@@ -2179,7 +2165,7 @@ impl Chipset for Am4 {
     }
 
     fn peek(&mut self, addr: u64, _access: Access, buf: &mut [u8]) -> usize {
-        if addr < self.ram.len() as u64 {
+        if self.boot.dram.decodes(addr) {
             return self.ram.load(addr as usize, buf);
         }
         if let Some(off) = self.flash_offset(addr) {
@@ -2443,7 +2429,7 @@ mod tests {
                 let Some(topology) = Am4Topology::new(cpu, cores, smt) else {
                     continue;
                 };
-                let apob = apob::build_am4_apob(topology, DEFAULT_TOM, &[]);
+                let apob = apob::build_am4_apob(topology, Dram::default().top(), &[]);
                 let mut off = 0x10;
                 let map = loop {
                     let field = |at: usize| {

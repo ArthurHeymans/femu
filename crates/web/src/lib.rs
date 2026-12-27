@@ -195,6 +195,7 @@ impl Mj11Parts {
         kcs: Option<KcsHostSide>,
     ) -> Result<Machine<Zeppelin>, String> {
         let options = Mj11Options {
+            dram: Default::default(),
             cores: CoreCount::ONE,
             sockets: SocketCount::One,
             slot: None,
@@ -258,6 +259,7 @@ impl S8030Parts {
         live_kcs: Option<S8030LiveKcs>,
     ) -> Result<Machine<Sp3>, String> {
         let options = S8030Options {
+            dram: Default::default(),
             generation: self.generation,
             sockets: SocketCount::One,
             cores: CoreCount::ONE,
@@ -325,6 +327,7 @@ impl Sp5Parts {
         };
         let cpu: CpuModel = phoenix::cpu_model_for(soc, CoreCount::ONE);
         let opts = Sp5BoardOptions {
+            dram: Default::default(),
             soc,
             sockets,
             cores: CoreCount::ONE,

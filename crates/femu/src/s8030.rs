@@ -22,6 +22,7 @@ pub fn run(
     let cores = CoreCount::new(options.cores).expect("validated by cli");
     let pxe_payload = setup::read_pxe(options, "bootx64.efi")?;
     let opts = S8030Options {
+        dram: options.dram,
         generation,
         sockets: options.sockets,
         cores,
