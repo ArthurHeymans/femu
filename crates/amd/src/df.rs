@@ -139,6 +139,8 @@ pub(crate) mod v2 {
 
     /// How many instances a node has.
     pub const INSTANCES: DfReg = DfReg::new(0, 0x40);
+    /// The first bus of a node, or of the root bridge that is asked.
+    pub const FIRST_BUS: DfReg = DfReg::new(0, 0x84);
     pub(super) const BUS_MAP: DfReg<BusMap::Register> = DfReg::new(0, 0xa0);
     pub(super) const PORT_BASE: DfReg<PortBase::Register> = DfReg::new(0, 0xc0);
     pub(super) const PORT_LIMIT: DfReg<PortLimit::Register> = DfReg::new(0, 0xc4);

@@ -27,11 +27,11 @@ use femu_usb::{XhciConfig, XhciController};
 
 use crate::apob;
 use crate::brand::BrandString;
+use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v2, word};
 use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfNode, DfRoute, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot,
-    PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
-    acknowledge_fch_or_nbio,
+    CoreCount, DfFunc, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot, PciSegBus,
+    RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -45,8 +45,6 @@ use crate::psp_boot::PspBootImage;
 pub const SIGNATURE: u32 = 0x0080_0f12;
 
 const BRAND: BrandString = BrandString::new(b"AMD EPYC 3151 4-Core Processor                  ");
-
-const AMD_VENDOR: u16 = 0x1022;
 
 /// Default ECAM (MMCONF) base on Zeppelin (128 buses at `0xf000_0000`).
 pub const DEFAULT_MMCONF_BASE: u64 = 0xf000_0000;
@@ -888,186 +886,47 @@ impl Device for ZpPspBarProxy {
     }
 }
 
-/// Zeppelin / Naples Data Fabric (`00:18..1F.0..7`) with FICAA (`F4x5C`) / FICAD (`F4x98`).
-pub struct DataFabric {
-    funcs: [PcieFunction; 8],
-    /// Indirect instance register storage keyed by `(inst, fn, reg)`.
-    indirect: BTreeMap<(u8, u8, u16), u32>,
-    ficaa: u32,
+/// The root bridges of all dies, one each. A die's place here is the number of
+/// its node.
+fn root_bridges(sockets: SocketCount, dies_per_socket: u8) -> Vec<RootBridge> {
+    let dies = sockets.get() * dies_per_socket;
+    let step = if dies == 1 {
+        0x80
+    } else {
+        (256 / u16::from(dies)) as u8
+    };
+    (0..dies)
+        .map(|node| {
+            let (socket, die) = (node / dies_per_socket, node % dies_per_socket);
+            RootBridge {
+                buses: node * step..=node * step + (step - 1),
+                id: FabricId(u16::from(socket) << 7 | u16::from(die) << 5 | 4),
+            }
+        })
+        .collect()
 }
 
-impl DataFabric {
-    fn new_for(socket: u8, die: u8, sockets: SocketCount, dies_per_socket: u8, dram: Dram) -> Self {
-        let mut funcs = std::array::from_fn(|f| {
-            PcieFunction::new(Identity {
-                vendor: AMD_VENDOR,
-                device: 0x1460 + f as u16,
-                revision: 0x00,
-                class: 0x06_00_00,
-                header_type: if f == 0 { 0x80 } else { 0x00 },
-            })
-        });
-        let total_sockets = sockets.get();
-        let dps = dies_per_socket.max(1);
-        let total_dies = total_sockets * dps;
-        let node = socket * dps + die;
-        let per_die: u32 = if total_dies == 1 {
-            0x80
-        } else {
-            256 / u32::from(total_dies)
-        };
-        // The DRAM's hole, base and limit (DramLimitAddr[31:12] = addr[47:28])
-        funcs[0].write(0x104, Width::B4, dram.df_hole().into());
-        funcs[0].write(0x110, Width::B4, 0x0000_0003);
-        funcs[0].write(0x114, Width::B4, u64::from(dram.df_limit()) << 12);
-        // F0x40 = 19 instances per die
-        funcs[0].write(0x40, Width::B4, 19);
-        // F0x84 = this die's bus base
-        funcs[0].write(0x84, Width::B4, u64::from(u32::from(node) * per_die));
-        // F0xA0..BC = bus maps for all dies: RE=1, WE=1, DstFabricID=(s<<7)|(d<<5)|4
-        for s in 0..total_sockets {
-            for d in 0..dps {
-                let k = u32::from(s * dps + d);
-                let base = k * per_die;
-                let limit = base + per_die - 1;
-                let fid = (u32::from(s) << 7) | (u32::from(d) << 5) | 4;
-                let val = (limit << 24) | (base << 16) | (fid << 4) | 3;
-                funcs[0].write(0xa0 + u64::from(k) * 4, Width::B4, u64::from(val));
-            }
-        }
-        // F1x200: bits [3:0] = die present mask per socket, bit 5 = OtherSocketPresent
-        let die_mask = (1u32 << dps) - 1;
-        let other = u32::from(total_sockets > 1) << 5;
-        funcs[1].write(0x200, Width::B4, u64::from(die_mask | other));
-        // F1x204 = total dies in system
-        funcs[1].write(0x204, Width::B4, u64::from(total_dies));
-        Self {
-            funcs,
-            indirect: BTreeMap::new(),
-            ficaa: 0,
-        }
-    }
-
-    /// What FICAA names: the instance, unless it is all of them, the function
-    /// and the register.
-    fn target(&self) -> (Option<u8>, u8, u16) {
-        let inst = (self.ficaa & 1 != 0).then_some((self.ficaa >> 16) as u8);
-        let func = ((self.ficaa >> 11) & 0x7) as u8;
-        (inst, func, (self.ficaa & 0x7fc) as u16)
-    }
-
-    fn indirect_word(&mut self) -> u32 {
-        let (inst, func, reg) = self.target();
-        let own = inst.and_then(|inst| self.indirect.get(&(inst, func, reg)).copied());
-        own.unwrap_or_else(|| self.funcs[usize::from(func)].read(reg.into(), Width::B4) as u32)
-    }
-
-    fn read_fn(&mut self, func: usize, offset: u64, width: Width) -> u64 {
-        if func == 4 && (offset & !3) == 0x5c {
-            let shift = (offset & 3) * 8;
-            return (u64::from(self.ficaa) >> shift) & width.mask();
-        }
-        if func == 4 && (offset & !3) == 0x98 {
-            let val = self.indirect_word();
-            let shift = (offset & 3) * 8;
-            return (u64::from(val) >> shift) & width.mask();
-        }
-        self.funcs[func].read(offset, width)
-    }
-
-    fn write_fn(&mut self, func: usize, offset: u64, width: Width, value: u64) {
-        if func == 4 && (offset & !3) == 0x5c {
-            let shift = (offset & 3) * 8;
-            let mask = (width.mask() as u32) << shift;
-            self.ficaa = (self.ficaa & !mask) | (((value as u32) << shift) & mask);
-            return;
-        }
-        if func == 4 && (offset & !3) == 0x98 {
-            let (inst, target_fn, target_reg) = self.target();
-            let shift = (offset & 3) * 8;
-            let mask = (width.mask() as u32) << shift;
-            let next = self.indirect_word() & !mask | ((value as u32) << shift) & mask;
-            match inst {
-                Some(inst) => {
-                    self.indirect.insert((inst, target_fn, target_reg), next);
-                }
-                None => {
-                    self.funcs[usize::from(target_fn)].write(
-                        target_reg.into(),
-                        Width::B4,
-                        next.into(),
-                    );
-                }
-            }
-            return;
-        }
-        self.funcs[func].write(offset, width, value);
-    }
-}
-
-impl DfNode for DataFabric {
-    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        self.read_fn(usize::from(func), offset, width)
-    }
-
-    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        self.write_fn(usize::from(func), offset, width, value);
-    }
-
-    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
-        Some(format!("df_f{func}[{offset:#x}]"))
-    }
-
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
-        if seg != 0 {
-            return DfRoute::MasterAbort;
-        }
-        for i in 0..8u64 {
-            let val = self.read_fn(0, 0x0a0 + i * 4, Width::B4) as u32;
-            if (val & 3) != 3 {
-                continue;
-            }
-            let base = ((val >> 16) & 0xff) as u8;
-            let limit = ((val >> 24) & 0xff) as u8;
-            if bus >= base && bus <= limit {
-                let dst = ((val >> 4) & 0xff) as u16;
-                return DfRoute::Target((dst, base));
-            }
-        }
-        DfRoute::MasterAbort
-    }
-
-    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
-        for i in 0..16u64 {
-            let ctrl = self.read_fn(0, 0x208 + i * 16, Width::B4) as u32;
-            if (ctrl & 3) == 0 {
-                continue;
-            }
-            let base = self.read_fn(0, 0x200 + i * 16, Width::B4) << 16;
-            let limit = (self.read_fn(0, 0x204 + i * 16, Width::B4) << 16) | 0xffff;
-            if addr >= base && addr <= limit {
-                let dst = ((ctrl >> 4) & 0xff) as u16;
-                return DfRoute::Target(dst);
-            }
-        }
-        DfRoute::MasterAbort
-    }
-}
-
-struct DataFabricView(Rc<RefCell<DataFabric>>, usize);
-
-impl Device for DataFabricView {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.0.borrow_mut().read_fn(self.1, offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.0.borrow_mut().write_fn(self.1, offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("df_f{}[{offset:#x}]", self.1))
-    }
+/// The data fabric of die `node` as the PSP leaves it.
+fn data_fabric(
+    node: usize,
+    sockets: SocketCount,
+    bridges: &[RootBridge],
+    dram: Dram,
+) -> DataFabric {
+    let mut df = DataFabric::new(DfGen::Df2, 0x1460);
+    df.map_dram(dram);
+    df.map_buses(bridges);
+    df.set(v2::INSTANCES, word(19));
+    df.set(v2::FIRST_BUS, word((*bridges[node].buses.start()).into()));
+    let dies = bridges.len() as u32;
+    let present = (1 << (dies / u32::from(sockets.get()))) - 1;
+    df.set(
+        v2::SYSTEM_CFG_DF2,
+        v2::SystemCfg2::DIES_PRESENT.val(present)
+            + v2::SystemCfg2::OTHER_SOCKET.val((sockets == SocketCount::Two).into()),
+    );
+    df.set(v2::COMPONENTS, v2::Components::DIES.val(dies));
+    df
 }
 
 /// Board-level configuration for [`Zeppelin`].
@@ -1285,7 +1144,7 @@ pub struct Zeppelin {
     pub boot: PspBootImage,
     pub host_bridge: HostBridge<ZpSmn>,
     iommu_pci: ZpIommuPci,
-    df_views: [DataFabricView; 8],
+    df_funcs: [DfFunc<DataFabric>; 8],
     /// Secondary dies (`1..total_dies`) for multi-die / 2P Naples (DF `00:19..1F.x`, SMN, RBs, IOMMUs, IOAPICs).
     pub peer_fabric: ServerFabric<ZpSmn, DataFabric>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
@@ -1439,20 +1298,8 @@ impl Zeppelin {
 
         let sockets = config.sockets;
         let dies_per_socket = config.dies_per_socket.max(1);
-        let total_dies = sockets.get() * dies_per_socket;
-        let per_die_bus: u8 = if total_dies == 1 {
-            0x80
-        } else {
-            (256u16 / u16::from(total_dies)) as u8
-        };
-        let df = Rc::new(RefCell::new(DataFabric::new_for(
-            0,
-            0,
-            sockets,
-            dies_per_socket,
-            boot.dram,
-        )));
-        let df_views = std::array::from_fn(|f| DataFabricView(Rc::clone(&df), f));
+        let bridges = root_bridges(sockets, dies_per_socket);
+        let df = Rc::new(RefCell::new(data_fabric(0, sockets, &bridges, boot.dram)));
 
         let mut peer_fabric = ServerFabric::new();
         peer_fabric.set_routing_df(Rc::clone(&df));
@@ -1462,11 +1309,12 @@ impl Zeppelin {
                     continue;
                 }
                 let die_global = s * dies_per_socket + d;
-                let bus = die_global.wrapping_mul(per_die_bus);
+                let bridge = &bridges[usize::from(die_global)];
+                let bus = *bridge.buses.start();
                 let mut peer_smn_inner = ZpSmn::new(flash.clone(), clock.clone(), cores);
                 peer_smn_inner.set_peer_die();
                 let peer_smn = Rc::new(RefCell::new(peer_smn_inner));
-                let peer_df = DataFabric::new_for(s, d, sockets, dies_per_socket, boot.dram);
+                let peer_df = data_fabric(die_global.into(), sockets, &bridges, boot.dram);
                 let node_idx = peer_fabric.add_node(
                     s,
                     d,
@@ -1474,10 +1322,9 @@ impl Zeppelin {
                     Rc::clone(&peer_smn),
                     peer_df,
                 );
-                let fabric_id = (u16::from(s) << 7) | (u16::from(d) << 5) | 0x04;
                 peer_fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
-                    fabric_id,
+                    bridge.id.0,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: 0,
@@ -1511,7 +1358,7 @@ impl Zeppelin {
             boot,
             host_bridge,
             iommu_pci,
-            df_views,
+            df_funcs: DfFunc::all(&df),
             peer_fabric,
             pci_functions,
             pci_address: ConfigAddress::default(),
@@ -1656,7 +1503,7 @@ impl Zeppelin {
         }
         if bdf.bus == 0 && bdf.device == 0x18 && bdf.function < 8 {
             return Some(Hit::new(
-                &mut self.df_views[bdf.function as usize],
+                &mut self.df_funcs[bdf.function as usize],
                 reg,
                 "df",
             ));
