@@ -298,6 +298,8 @@ impl DataFabric {
 
     /// Writes `value` to a register of all instances, and 0 to its other fields.
     pub(crate) fn set<R: RegisterLongName>(&mut self, reg: DfReg<R>, value: FieldValue<u32, R>) {
+        self.own
+            .retain(|&(_, func, offset), _| (func, offset) != (reg.func, reg.offset));
         let func = &mut self.funcs[usize::from(reg.func)];
         func.write(reg.offset.into(), Width::B4, value.value.into());
     }
@@ -598,34 +600,50 @@ impl DataFabric {
         own.unwrap_or_else(|| self.get(DfReg::<()>::new(func, register)).get())
     }
 
-    /// Reads a register as the processors do.
+    /// Reads registers as the processors do.
     pub(crate) fn read(&mut self, func: u8, offset: u64, width: Width) -> u64 {
+        let lane = offset & 3;
         let word = match self.window(func, offset) {
             Some(Window::Address(pair)) => self.ficaa[pair],
             Some(Window::Data(target)) => self.target_word(target),
             None => return self.funcs[usize::from(func)].read(offset, width),
         };
-        (u64::from(word) >> ((offset & 3) * 8)) & width.mask()
+        (u64::from(word) >> (lane * 8)) & width.mask()
     }
 
-    /// Writes a register as the processors do.
+    /// Writes registers as the processors do.
     pub(crate) fn write(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        let shift = (offset & 3) * 8;
-        let merge = |old: u32| {
-            let mask = width.mask() << shift;
-            (u64::from(old) & !mask | (value << shift) & mask) as u32
-        };
-        match self.window(func, offset) {
-            Some(Window::Address(pair)) => self.ficaa[pair] = merge(self.ficaa[pair]),
-            Some(Window::Data(target)) => {
-                let new = merge(self.target_word(target));
-                let reg = DfReg::<()>::new(target.func, target.register);
-                match target.instance {
-                    Some(instance) => self.set_instance(instance, reg, word(new)),
-                    None => self.set(reg, word(new)),
-                }
+        let lane = offset & 3;
+        let mask = (width.mask() << (lane * 8)) as u32;
+        let merge = |old: u32, new: u32| old & !mask | new & mask;
+        let new = (value << (lane * 8)) as u32;
+        let (func, register) = match self.window(func, offset) {
+            Some(Window::Address(pair)) => {
+                self.ficaa[pair] = merge(self.ficaa[pair], new);
+                return;
             }
-            None => self.funcs[usize::from(func)].write(offset, width, value),
+            Some(Window::Data(target)) => {
+                if let Some(instance) = target.instance {
+                    let word = merge(self.target_word(target), new);
+                    self.own
+                        .insert((instance, target.func, target.register), word);
+                    return;
+                }
+                (target.func, target.register)
+            }
+            None => (func, (offset - lane) as u16),
+        };
+        self.funcs[usize::from(func)].write(
+            u64::from(register) + lane,
+            width,
+            value & width.mask(),
+        );
+        // What the register made of it, as it need not take all bits.
+        let new = self.get(DfReg::<()>::new(func, register)).get();
+        for (&(_, own_func, own_register), own) in &mut self.own {
+            if (own_func, own_register) == (func, register) {
+                *own = merge(*own, new);
+            }
         }
     }
 
@@ -638,5 +656,54 @@ impl DataFabric {
             .instance
             .map_or("all".into(), |instance| format!("{instance:#x}"));
         format!("df_f{}[{:#x}] of {of}", target.func, target.register)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: u64 = 1;
+
+    /// Has the DF2 or DF3 `df` read F0x84 of instance 1Bh, or of all.
+    fn first_bus(df: &mut DataFabric, one: u64) -> u64 {
+        df.write(4, 0x5c, Width::B4, 0x1b << 16 | 0x84 | one);
+        df.read(4, 0x98, Width::B4)
+    }
+
+    #[test]
+    fn an_instance_has_its_own_value_until_all_are_written() {
+        let mut df = DataFabric::new(DfGen::Df3, 0x1490);
+        df.set(v2::FIRST_BUS, word(0x11));
+        assert_eq!(first_bus(&mut df, ONE), 0x11);
+        df.write(4, 0x98, Width::B1, 0x40);
+        assert_eq!(
+            (first_bus(&mut df, ONE), first_bus(&mut df, 0)),
+            (0x40, 0x11)
+        );
+        df.write(0, 0x84, Width::B1, 0x20);
+        assert_eq!(
+            (first_bus(&mut df, ONE), first_bus(&mut df, 0)),
+            (0x20, 0x20)
+        );
+    }
+
+    /// Bit 12 is of the destination on DF3 only, and it takes both enables to
+    /// map buses, but one for MMIO.
+    #[test]
+    fn maps_lead_where_their_registers_say() {
+        for (generation, to) in [(DfGen::Df2, 0x04), (DfGen::Df3, 0x104)] {
+            let mut df = DataFabric::new(generation, 0x1460);
+            df.write(0, 0xa0, Width::B4, 0x3f20_1041);
+            assert_eq!(df.root_bridge(0, 0x20), None);
+            df.write(0, 0xa0, Width::B4, 0x3f20_1043);
+            assert_eq!(df.root_bridge(0, 0x3f).map(|b| b.id), Some(FabricId(to)));
+            assert_eq!(df.root_bridge(1, 0x3f), None);
+            df.write(0, 0x200, Width::B4, 0xc000);
+            df.write(0, 0x204, Width::B4, 0xc00f);
+            df.write(0, 0x208, Width::B4, 0x1041);
+            assert_eq!(df.mmio(0xc00f_ffff), Some(FabricId(to)));
+            assert_eq!(df.mmio(0xc010_0000), None);
+        }
     }
 }
