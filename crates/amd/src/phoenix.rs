@@ -1017,10 +1017,10 @@ pub struct Phoenix {
     flash: SharedFlash,
     pub boot: PspBootImage,
     pub host_bridge: HostBridge<Smn>,
-    df_funcs: [DfFunc<DataFabric>; 8],
+    df_funcs: [DfFunc; 8],
     rb_layout: RootBridgeLayout,
     /// Secondary socket fabric (Socket 1 DF4 node `00:19.x`, SMN, RBs, IOMMUs, NBIO IOAPICs, PSP BAR).
-    pub peer_fabric: ServerFabric<Smn, DataFabric>,
+    pub peer_fabric: ServerFabric<Smn>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     /// Dynamic ECAM (MMCONF) base and size (from `MSR_MMIO_CONF_BASE`).
@@ -1694,7 +1694,7 @@ impl Phoenix {
                 };
                 peer_fabric.add_root_bridge_routed(
                     PciSegBus::new(bridge.segment, bus),
-                    bridge.id.0,
+                    bridge.id,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: rb,

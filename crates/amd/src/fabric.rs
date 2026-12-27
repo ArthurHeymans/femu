@@ -1,4 +1,4 @@
-//! Composable multi-socket AMD server fabric primitives (`ServerFabric<S, D>`).
+//! Composable multi-socket AMD server fabric primitives (`ServerFabric<S>`).
 //!
 //! Every AMD server generation (Naples, Rome, Milan, Genoa, Turin, Venice)
 //! shares the same outer fabric structure:
@@ -19,6 +19,7 @@ use femu_pc::CpuTopology;
 use femu_pc::ioapic::IoApic;
 use femu_pci::{Header, Identity, PcieFunction};
 
+use crate::df::{DataFabric, FabricId};
 use crate::iommu::AmdIommu;
 
 /// AMD PCI vendor ID.
@@ -235,37 +236,6 @@ pub trait SmnNode {
 
     /// Appends logical CPU indices released by this node's SMU/CCX since the last call.
     fn drain_released_cores(&mut self, _base_cpu: usize, _out: &mut Vec<usize>) {}
-}
-
-/// Outcome of live Data Fabric address/config routing lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DfRoute<T> {
-    /// Live routing is inactive; use the static map.
-    Static,
-    /// Live routing is active and no enabled rule matched (master-abort).
-    MasterAbort,
-    /// Matched an enabled rule targeting `T`.
-    Target(T),
-}
-
-/// Generation-specific Data Fabric PCI node (`00:(0x18 + node).0..7`).
-pub trait DfNode {
-    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64;
-    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64);
-    fn func_name(&self, _func: u8, _offset: u64) -> Option<String> {
-        None
-    }
-
-    /// Resolves `(segment, bus)` through live `CfgAddressMap` registers to
-    /// `(fabric_id, base_bus)`.
-    fn route_cfg(&mut self, _seg: u16, _bus: u8) -> DfRoute<(u16, u8)> {
-        DfRoute::Static
-    }
-
-    /// Resolves `addr` through live DF MMIO rules to a destination fabric ID.
-    fn route_mmio(&mut self, _addr: u64) -> DfRoute<u16> {
-        DfRoute::Static
-    }
 }
 
 /// Generic AMD Host Bridge (`<rb_bus>:00.0`) forwarding SMN index/data pairs
@@ -545,26 +515,26 @@ pub struct IommuSlot<S: SmnNode> {
 }
 
 /// One `(socket, die)` node in [`ServerFabric`].
-pub struct FabricNode<S: SmnNode, D: DfNode> {
+pub struct FabricNode<S: SmnNode> {
     pub socket: u8,
     pub die: u8,
     pub base_cpu: usize,
     pub smn: Rc<RefCell<S>>,
-    pub df: Rc<RefCell<D>>,
-    df_funcs: [DfFunc<D>; 8],
+    pub df: Rc<RefCell<DataFabric>>,
+    df_funcs: [DfFunc; 8],
     pub psp_mmio: PspBarMmio<S>,
     pub secondary_fch: Latch<0x2000>,
 }
 
-/// Owned PCI function adapter (`0..8`) for a shared [`DfNode`].
-pub(crate) struct DfFunc<D: DfNode> {
-    df: Rc<RefCell<D>>,
+/// Owned PCI function adapter (`0..8`) for a shared [`DataFabric`].
+pub(crate) struct DfFunc {
+    df: Rc<RefCell<DataFabric>>,
     func: u8,
 }
 
-impl<D: DfNode> DfFunc<D> {
+impl DfFunc {
     /// The eight functions of `df`.
-    pub(crate) fn all(df: &Rc<RefCell<D>>) -> [Self; 8] {
+    pub(crate) fn all(df: &Rc<RefCell<DataFabric>>) -> [Self; 8] {
         std::array::from_fn(|f| Self {
             df: Rc::clone(df),
             func: f as u8,
@@ -572,19 +542,17 @@ impl<D: DfNode> DfFunc<D> {
     }
 }
 
-impl<D: DfNode> Device for DfFunc<D> {
+impl Device for DfFunc {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.df.borrow_mut().read_func(self.func, offset, width)
+        self.df.borrow_mut().read(self.func, offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.df
-            .borrow_mut()
-            .write_func(self.func, offset, width, value);
+        self.df.borrow_mut().write(self.func, offset, width, value);
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        self.df.borrow().func_name(self.func, offset)
+        Some(self.df.borrow().name(self.func, offset))
     }
 }
 
@@ -670,16 +638,16 @@ enum MmioHit {
 
 /// Reusable multi-socket AMD server fabric routing DF nodes, per-RB host
 /// bridges, IOMMUs, NBIO IOAPICs, per-node PSP BARs, and secondary FCH MMIOs.
-pub struct ServerFabric<S: SmnNode, D: DfNode> {
-    pub nodes: Vec<FabricNode<S, D>>,
+pub struct ServerFabric<S: SmnNode> {
+    pub nodes: Vec<FabricNode<S>>,
     pub rbs: BTreeMap<PciSegBus, RootBridgeSlot<S>>,
-    fabric_ids: BTreeMap<u16, PciSegBus>,
-    /// Optional external primary DF node used for live `route_cfg`/`route_mmio`
+    fabric_ids: BTreeMap<FabricId, PciSegBus>,
+    /// The primary node, whose maps say where an access goes,
     /// when this fabric only owns peer sockets/dies (e.g. Phoenix / Zeppelin).
-    routing_df: Option<Rc<RefCell<D>>>,
+    routing_df: Option<Rc<RefCell<DataFabric>>>,
 }
 
-impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
+impl<S: SmnNode> Default for ServerFabric<S> {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
@@ -690,7 +658,7 @@ impl<S: SmnNode, D: DfNode> Default for ServerFabric<S, D> {
     }
 }
 
-impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
+impl<S: SmnNode> ServerFabric<S> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -703,11 +671,11 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     }
 
     /// Sets the primary DF node queried for live `CfgAddressMap` and MMIO rules.
-    pub fn set_routing_df(&mut self, df: Rc<RefCell<D>>) {
+    pub fn set_routing_df(&mut self, df: Rc<RefCell<DataFabric>>) {
         self.routing_df = Some(df);
     }
 
-    fn routing_df(&self) -> Option<&Rc<RefCell<D>>> {
+    fn routing_df(&self) -> Option<&Rc<RefCell<DataFabric>>> {
         self.routing_df
             .as_ref()
             .or_else(|| self.nodes.first().map(|n| &n.df))
@@ -719,7 +687,7 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         die: u8,
         base_cpu: usize,
         smn: Rc<RefCell<S>>,
-        df: Rc<RefCell<D>>,
+        df: Rc<RefCell<DataFabric>>,
     ) -> usize {
         let index = self.nodes.len();
         let psp_mmio = PspBarMmio::new(Rc::clone(&smn));
@@ -742,7 +710,7 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
     pub fn add_root_bridge_routed(
         &mut self,
         seg_bus: PciSegBus,
-        fabric_id: u16,
+        fabric_id: FabricId,
         slot: RootBridgeSlot<S>,
     ) {
         self.fabric_ids.insert(fabric_id, seg_bus);
@@ -753,16 +721,10 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         if !self.fabric_ids.is_empty()
             && let Some(df) = self.routing_df()
         {
-            match df.borrow_mut().route_cfg(seg, bus) {
-                DfRoute::Static => {}
-                DfRoute::MasterAbort => return None,
-                DfRoute::Target((fid, base_bus)) => {
-                    if bus != base_bus {
-                        return None;
-                    }
-                    return self.fabric_ids.get(&fid).copied();
-                }
-            }
+            let bridge = df.borrow_mut().root_bridge(seg, bus)?;
+            return (bus == *bridge.buses.start())
+                .then(|| self.fabric_ids.get(&bridge.id).copied())
+                .flatten();
         }
         let key = PciSegBus::new(seg, bus);
         self.rbs.contains_key(&key).then_some(key)
@@ -834,11 +796,8 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         let routed_key = if !self.fabric_ids.is_empty()
             && let Some(df) = self.routing_df()
         {
-            match df.borrow_mut().route_mmio(addr) {
-                DfRoute::Static => None,
-                DfRoute::MasterAbort => return None,
-                DfRoute::Target(fid) => Some(*self.fabric_ids.get(&fid)?),
-            }
+            let to = df.borrow_mut().mmio(addr)?;
+            Some(*self.fabric_ids.get(&to)?)
         } else {
             None
         };

@@ -580,7 +580,7 @@ pub struct Venice {
     pub flash: NorFlash,
     pub boot: PspBootImage,
     /// Multi-socket/multi-IOD Venice fabric (DF nodes, SMNs, Host Bridges, IOMMUs, NBIO IOAPICs, PSP BARs, secondary FCHs).
-    pub fabric: ServerFabric<VeniceSmn, DataFabric>,
+    pub fabric: ServerFabric<VeniceSmn>,
     /// Qilian FCH PCI config functions (`00:14.0` SMBus, `00:14.3` LPC/eSPI).
     fch_smbus: FchPciFunc,
     fch_lpc: FchPciFunc,
@@ -731,7 +731,7 @@ impl Venice {
                     let smn_base = VENICE_IOMMU_SMN_BASE + u32::from(rb) * 0x10_0000;
                     fabric.add_root_bridge_routed(
                         seg_bus,
-                        bridge.id.0,
+                        bridge.id,
                         RootBridgeSlot {
                             node: node_idx,
                             rb_on_node: rb,

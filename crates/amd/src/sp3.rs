@@ -920,7 +920,7 @@ pub struct Sp3 {
     pub spi: AmdSpi100Controller,
     flash_win: FlashWindow,
     pub boot: PspBootImage,
-    pub fabric: ServerFabric<Sp3Smn, DataFabric>,
+    pub fabric: ServerFabric<Sp3Smn>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     mmconf_base: u64,
@@ -1051,7 +1051,7 @@ impl Sp3 {
                 let smn_base = 0x13f0_0000 + u32::from(bank) * 0x10_0000;
                 fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
-                    bridge.id.0,
+                    bridge.id,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: bank,

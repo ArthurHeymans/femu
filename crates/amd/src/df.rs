@@ -14,7 +14,6 @@ use tock_registers::fields::FieldValue;
 use tock_registers::{LocalRegisterCopy, RegisterLongName};
 
 use crate::dram::Dram;
-use crate::fabric::{DfNode, DfRoute};
 
 /// How a fabric lays out its registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,6 +540,21 @@ impl DataFabric {
         Some((first..=last, self.destination(to)))
     }
 
+    /// The root bridge with `bus`, by the first map that has it.
+    pub(crate) fn root_bridge(&mut self, segment: u16, bus: u8) -> Option<RootBridge> {
+        (0..self.bus_maps())
+            .filter_map(|slot| self.bus_map(slot))
+            .find(|bridge| bridge.segment == segment && bridge.buses.contains(&bus))
+    }
+
+    /// Where the first MMIO map with `addr` leads.
+    pub(crate) fn mmio(&mut self, addr: u64) -> Option<FabricId> {
+        (0..self.mmio_maps())
+            .filter_map(|slot| self.mmio_map(slot))
+            .find(|(addresses, _)| addresses.contains(&addr))
+            .map(|(_, to)| to)
+    }
+
     /// The register at `offset` of `func`, if it is not a plain one.
     fn window(&self, func: u8, offset: u64) -> Option<Window> {
         let (address, data, pairs) = match self.generation {
@@ -615,7 +629,8 @@ impl DataFabric {
         }
     }
 
-    fn name(&self, func: u8, offset: u64) -> String {
+    /// Name of a register for the trace.
+    pub(crate) fn name(&self, func: u8, offset: u64) -> String {
         let Some(Window::Data(target)) = self.window(func, offset) else {
             return format!("df_f{func}[{offset:#x}]");
         };
@@ -623,35 +638,5 @@ impl DataFabric {
             .instance
             .map_or("all".into(), |instance| format!("{instance:#x}"));
         format!("df_f{}[{:#x}] of {of}", target.func, target.register)
-    }
-}
-
-impl DfNode for DataFabric {
-    fn read_func(&mut self, func: u8, offset: u64, width: Width) -> u64 {
-        self.read(func, offset, width)
-    }
-
-    fn write_func(&mut self, func: u8, offset: u64, width: Width, value: u64) {
-        self.write(func, offset, width, value);
-    }
-
-    fn func_name(&self, func: u8, offset: u64) -> Option<String> {
-        Some(self.name(func, offset))
-    }
-
-    fn route_cfg(&mut self, seg: u16, bus: u8) -> DfRoute<(u16, u8)> {
-        (0..self.bus_maps())
-            .filter_map(|slot| self.bus_map(slot))
-            .find(|bridge| bridge.segment == seg && bridge.buses.contains(&bus))
-            .map_or(DfRoute::MasterAbort, |bridge| {
-                DfRoute::Target((bridge.id.0, *bridge.buses.start()))
-            })
-    }
-
-    fn route_mmio(&mut self, addr: u64) -> DfRoute<u16> {
-        (0..self.mmio_maps())
-            .filter_map(|slot| self.mmio_map(slot))
-            .find(|(addresses, _)| addresses.contains(&addr))
-            .map_or(DfRoute::MasterAbort, |(_, to)| DfRoute::Target(to.0))
     }
 }

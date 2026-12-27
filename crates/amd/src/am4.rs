@@ -1133,7 +1133,7 @@ pub struct Am4 {
     smn: SmnCell,
     pub host_bridge: HostBridge<Am4Smn>,
     pub iommu_pci: IommuPci<Am4Smn>,
-    df_funcs: [DfFunc<DataFabric>; 8],
+    df_funcs: [DfFunc; 8],
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     bus_a_fn0: PcieFunction,
     pub xhci: XhciController,

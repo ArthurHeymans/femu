@@ -1145,9 +1145,9 @@ pub struct Zeppelin {
     pub boot: PspBootImage,
     pub host_bridge: HostBridge<ZpSmn>,
     iommu_pci: ZpIommuPci,
-    df_funcs: [DfFunc<DataFabric>; 8],
+    df_funcs: [DfFunc; 8],
     /// Secondary dies (`1..total_dies`) for multi-die / 2P Naples (DF `00:19..1F.x`, SMN, RBs, IOMMUs, IOAPICs).
-    pub peer_fabric: ServerFabric<ZpSmn, DataFabric>,
+    pub peer_fabric: ServerFabric<ZpSmn>,
     pub pci_functions: BTreeMap<Bdf, PcieFunction>,
     pci_address: ConfigAddress,
     mmconf_base: u64,
@@ -1325,7 +1325,7 @@ impl Zeppelin {
                 );
                 peer_fabric.add_root_bridge_routed(
                     PciSegBus::new(0, bus),
-                    bridge.id.0,
+                    bridge.id,
                     RootBridgeSlot {
                         node: node_idx,
                         rb_on_node: 0,
