@@ -7,7 +7,7 @@ use std::io::Write;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
+use femu_bus::{AddressMap, Clock, Device, DmaViolation, Hit, Latch, Line, Ram, Reg, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_nvme::Nvme;
 pub mod pcie;
@@ -2198,6 +2198,13 @@ impl Phoenix {
             }
         }
         None
+    }
+
+    pub fn take_iommu_violations(&mut self) -> Vec<DmaViolation> {
+        let own = self.iommus.values_mut();
+        own.flat_map(AmdIommu::take_violations)
+            .chain(self.peer_fabric.take_iommu_violations())
+            .collect()
     }
 
     /// Drains violations from every attached xHCI controller tagged with its BDF.
