@@ -147,6 +147,9 @@ pub struct MacSpec {
     pub uses_lan_init_done: bool,
     /// ICH/PCH/SPT uses EXTCNF_CTRL.SWFLAG for PHY/MAC reset synchronization.
     pub has_swflag: bool,
+    /// Bit 31 of ICR says that it interrupts, and a read then clears it. The
+    /// 82540 has no such bit, and any read clears its causes.
+    pub icr_int_asserted: bool,
 }
 
 impl MacFamily {
@@ -155,6 +158,7 @@ impl MacFamily {
             Self::Discrete82540Em => MacSpec {
                 device_id: 0x100e,
                 revision: 2,
+                icr_int_asserted: false,
                 ..Self::Discrete82573L.spec()
             },
             Self::Discrete82573L => MacSpec {
@@ -166,6 +170,7 @@ impl MacFamily {
                 has_fextnvm: false,
                 uses_lan_init_done: false,
                 has_swflag: false,
+                icr_int_asserted: true,
             },
             Self::Discrete82574L => MacSpec {
                 device_id: 0x10D3,
@@ -176,6 +181,7 @@ impl MacFamily {
                 has_fextnvm: false,
                 uses_lan_init_done: false,
                 has_swflag: false,
+                icr_int_asserted: true,
             },
             Self::Discrete82576 => MacSpec {
                 device_id: 0x10c9,
@@ -204,6 +210,7 @@ impl MacFamily {
                 has_fextnvm: false,
                 uses_lan_init_done: false,
                 has_swflag: false,
+                icr_int_asserted: true,
             },
             Self::Ich8 => MacSpec {
                 device_id: 0x1049,
@@ -214,6 +221,7 @@ impl MacFamily {
                 has_fextnvm: true,
                 uses_lan_init_done: false,
                 has_swflag: true,
+                icr_int_asserted: true,
             },
             Self::Ich9 => MacSpec {
                 device_id: 0x10F5,
@@ -224,6 +232,7 @@ impl MacFamily {
                 has_fextnvm: true,
                 uses_lan_init_done: false,
                 has_swflag: true,
+                icr_int_asserted: true,
             },
             Self::Pch => MacSpec {
                 device_id: 0x10EA,
@@ -234,6 +243,7 @@ impl MacFamily {
                 has_fextnvm: true,
                 uses_lan_init_done: true,
                 has_swflag: true,
+                icr_int_asserted: true,
             },
             Self::Pch2 => MacSpec {
                 device_id: 0x1502,
@@ -244,6 +254,7 @@ impl MacFamily {
                 has_fextnvm: true,
                 uses_lan_init_done: true,
                 has_swflag: true,
+                icr_int_asserted: true,
             },
             Self::Lpt => MacSpec {
                 device_id: 0x153A,
@@ -254,6 +265,7 @@ impl MacFamily {
                 has_fextnvm: true,
                 uses_lan_init_done: true,
                 has_swflag: true,
+                icr_int_asserted: true,
             },
             Self::Spt { .. } => MacSpec {
                 device_id: 0x156F,
@@ -264,6 +276,7 @@ impl MacFamily {
                 has_fextnvm: true,
                 uses_lan_init_done: true,
                 has_swflag: true,
+                icr_int_asserted: true,
             },
         }
     }

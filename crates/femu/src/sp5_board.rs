@@ -195,13 +195,14 @@ pub fn tyan_s8040(
     );
     let i210 = |mac| {
         let cfg = IntelGbEConfig::new(MacFamily::DiscreteI210).with_mac(mac);
-        Box::new(IntelGbE::new(cfg, Box::new(LoopbackWire::new())))
+        IntelGbE::new(cfg, Box::new(LoopbackWire::new()))
     };
-    soc.attach_nic(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]));
+    let first = i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]);
+    soc.attach_nic(Box::new(first.with_irq_line(soc.nic_irq_line())));
     soc.attach_pcie_endpoint(
         Bdf::new(0x40, 0x05, 2),
         None,
-        i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02]),
+        Box::new(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02])),
     );
     soc.wire_mpio_x1(132, soc.nic_bridge());
     soc.wire_mpio_x1(133, Bdf::new(0x40, 5, 2));
