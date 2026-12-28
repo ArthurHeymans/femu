@@ -91,7 +91,10 @@ register_bitfields![u32,
         FRE OFFSET(4) NUMBITS(1) [],
         FR OFFSET(14) NUMBITS(1) [],
         CR OFFSET(15) NUMBITS(1) [],
+        /// What firmware says about the port, once.
         HPCP OFFSET(18) NUMBITS(1) [],
+        MPSP OFFSET(19) NUMBITS(1) [],
+        CPD OFFSET(20) NUMBITS(1) [],
         ESP OFFSET(21) NUMBITS(1) [],
         ATAPI OFFSET(24) NUMBITS(1) [],
     ],
@@ -147,8 +150,10 @@ pub struct AhciConfig {
     pub intel_pcs_quirk: bool,
     /// `BAR5` (ABAR) MMIO aperture size in bytes (power of two; default [`AHCI_MMIO_LEN`]).
     pub abar_len: u64,
-    /// Whether `HBA_PI` is writable (e.g. write-once on Sunrise Point-LP) and masked to `num_ports`.
-    pub pi_writable: bool,
+    /// The capabilities in `PxCMD` that firmware sets up. As on Intel PCHs,
+    /// the first write after `PLTRST#` decides them, and `PI`. With `None`
+    /// they are fixed.
+    pub firmware_setup: Option<u32>,
     /// Bitmask of writable port-enable bits in Intel PCS (`0x92`): 6 for CPT, 4 for ICH7, 3 for SPT-LP.
     pub pcs_enable_mask: u16,
     /// Preserve bit 15 (`PCS.OOB_RETRY`) on Sunrise Point-LP.
@@ -184,10 +189,15 @@ impl AhciConfig {
         let mut cfg = Self::intel_cougar_point(3);
         cfg.pci_identity = Identity::intel(0x9d03, 0x21, 0x01_06_01, 0x00);
         cfg.abar_len = SPT_ABAR_LEN;
-        cfg.pi_writable = true;
         cfg.pcs_enable_mask = 0x07;
         cfg.pcs_oob_retry = true;
         cfg
+    }
+
+    /// As a PCH leaves reset, for a machine that runs its firmware.
+    pub fn set_up_by_firmware(mut self) -> Self {
+        self.firmware_setup = Some(PCH_PX_CMD_SETUP);
+        self
     }
 
     pub fn intel_cougar_point(num_ports: u8) -> Self {
@@ -215,7 +225,7 @@ impl AhciConfig {
             decoy_bars: true,
             intel_pcs_quirk: true,
             abar_len: AHCI_MMIO_LEN,
-            pi_writable: false,
+            firmware_setup: None,
             pcs_enable_mask: 0x3f,
             pcs_oob_retry: false,
             intel_sir: true,
@@ -569,7 +579,13 @@ struct PortState {
     /// Pending command latency `(slot, ready_at_ns)`.
     pending_cmd: Option<(u8, u64)>,
     soft_reset: SoftReset,
+    /// The capabilities in `PxCMD` as firmware wrote them.
+    setup: Option<u32>,
 }
+
+/// Capabilities of a port in `PxCMD` that are R/WO on a PCH. CPD is reserved.
+const PCH_PX_CMD_SETUP: u32 =
+    PxCmd::HPCP::SET.value | PxCmd::MPSP::SET.value | PxCmd::ESP::SET.value;
 
 impl PortState {
     fn new(supports_sss: bool) -> Self {
@@ -598,7 +614,14 @@ impl PortState {
             clo_done_at_ns: None,
             pending_cmd: None,
             soft_reset: SoftReset::Idle,
+            setup: None,
         }
+    }
+
+    fn set_up(&mut self, value: u32, capabilities: u32) {
+        let setup = *self.setup.get_or_insert(value & capabilities);
+        let others = self.cmd.get() & !capabilities;
+        self.cmd.set(others | setup);
     }
 
     /// Attaches a device, which sets the port capabilities that depend on it.
@@ -609,12 +632,21 @@ impl PortState {
         self.device = Some(device);
     }
 
-    /// Resets everything but the attached device.
+    /// Resets everything but the attached device, as `PLTRST#` does.
     fn reset_hw(&mut self, supports_sss: bool) {
         let device = self.device.take();
         *self = Self::new(supports_sss);
         if let Some(device) = device {
             self.attach(device);
+        }
+    }
+
+    /// `GHC.HR` also leaves what firmware set up.
+    fn reset_hba(&mut self, supports_sss: bool, capabilities: Option<u32>) {
+        let setup = self.setup;
+        self.reset_hw(supports_sss);
+        if let (Some(setup), Some(capabilities)) = (setup, capabilities) {
+            self.set_up(setup, capabilities);
         }
     }
 
@@ -881,7 +913,7 @@ impl AhciController {
             self.hba_is = 0;
             // AHCI §10.4.3: GHC.HR must not reset PCI configuration space (including Intel PCS 0x92).
             for p in &mut self.ports {
-                p.reset_hw(self.config.supports_sss);
+                p.reset_hba(self.config.supports_sss, self.config.firmware_setup);
             }
         }
 
@@ -1432,13 +1464,12 @@ impl AhciController {
                 // Firmware can expose a subset of the chipset's SATA ports.
                 self.config.ports_implemented = value & ICH7_MOBILE_PORTS;
             }
-            HBA_PI if self.config.pi_writable && !self.pi_locked => {
+            HBA_PI if self.config.firmware_setup.is_some() && !self.pi_locked => {
                 let mask = 1u32
                     .checked_shl(u32::from(self.config.num_ports))
                     .map_or(u32::MAX, |v| v - 1);
                 self.config.ports_implemented = value & mask;
-                // guess: SPT-LP HBA_PI is modeled as write-once after reset;
-                // no public SPT datasheet citation in tree.
+                // 6-series datasheet (324645) 14.4.1.4: R/WO, reset by PLTRST#.
                 self.pi_locked = true;
             }
             HBA_IS => {
@@ -1468,8 +1499,31 @@ impl AhciController {
         }
     }
 
-    fn read_port_reg(&mut self, port_idx: usize, reg: u64) -> u32 {
-        if !self.config.supports_ahci_only && !self.ghc.is_set(Ghc::AE) {
+    /// Software may not access the registers of a port that is not in `PI`.
+    fn port_exists(&self, port_idx: usize, offset: u64, write: bool) -> bool {
+        let exists =
+            port_idx < self.ports.len() && self.config.ports_implemented & (1 << port_idx) != 0;
+        if !exists {
+            self.violations
+                .borrow_mut()
+                .push(AhciViolation::UnimplementedPortAccess {
+                    port: port_idx as u8,
+                    offset,
+                    write,
+                });
+        }
+        exists
+    }
+
+    /// A read by software, which has rules.
+    fn read_port(&mut self, port_idx: usize, reg: u64) -> u32 {
+        if !self.port_exists(port_idx, reg, false) {
+            return 0;
+        }
+        // AHCI 1.3.1 10.1.1: firmware sets up the capabilities in PxCMD
+        // first, and only then sets GHC.AE.
+        let sets_up = reg == PX_CMD && self.config.firmware_setup.is_some();
+        if !self.config.supports_ahci_only && !self.ghc.is_set(Ghc::AE) && !sets_up {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::PortAccessWithoutAhciEnable {
@@ -1478,6 +1532,10 @@ impl AhciController {
                     write: false,
                 });
         }
+        self.port_reg(port_idx, reg)
+    }
+
+    fn port_reg(&self, port_idx: usize, reg: u64) -> u32 {
         let now = self.clock.now();
         let pcs_ok = self.pcs_port_enabled(port_idx);
         let Some(p) = self.ports.get(port_idx) else {
@@ -1523,8 +1581,16 @@ impl AhciController {
     }
 
     fn write_port_reg(&mut self, port_idx: usize, reg: u64, value: u32) {
+        if !self.port_exists(port_idx, reg, true) {
+            return;
+        }
         let port_u8 = port_idx as u8;
-        if !self.config.supports_ahci_only && !self.ghc.is_set(Ghc::AE) {
+        let sets_up = reg == PX_CMD
+            && self.config.firmware_setup.is_some_and(|capabilities| {
+                let port = &self.ports[port_idx];
+                port.setup.is_none() && (port.cmd.get() ^ value) & !capabilities == 0
+            });
+        if !self.config.supports_ahci_only && !self.ghc.is_set(Ghc::AE) && !sets_up {
             self.violations
                 .borrow_mut()
                 .push(AhciViolation::PortAccessWithoutAhciEnable {
@@ -1533,16 +1599,6 @@ impl AhciController {
                     write: true,
                 });
         }
-        if port_idx >= self.ports.len() || self.config.ports_implemented & (1 << port_idx) == 0 {
-            self.violations
-                .borrow_mut()
-                .push(AhciViolation::UnimplementedPortAccess {
-                    port: port_u8,
-                    offset: reg,
-                    write: true,
-                });
-            return;
-        }
         let now = self.clock.now();
         let stop_delay = self.config.stop_delay_ns;
         let clo_delay = self.config.clo_delay_ns;
@@ -1550,6 +1606,7 @@ impl AhciController {
         let supports_clo = self.config.supports_clo;
         let s64a = self.config.s64a;
         let bios_owned = self.bohc.is_set(Bohc::BOS);
+        let firmware_setup = self.config.firmware_setup;
         let p = &mut self.ports[port_idx];
 
         match reg {
@@ -1600,6 +1657,9 @@ impl AhciController {
                 }
             }
             PX_CMD => {
+                if let Some(capabilities) = firmware_setup {
+                    p.set_up(value, capabilities);
+                }
                 let old = p.cmd;
                 let new = Reg::<u32, PxCmd::Register>::new(value);
                 let (old_st, new_st) = (old.is_set(PxCmd::ST), new.is_set(PxCmd::ST));
@@ -1754,7 +1814,7 @@ impl Device for AhciController {
             let rel = aligned - PORT_BASE;
             let port_idx = (rel / PORT_SIZE) as usize;
             let reg = rel % PORT_SIZE;
-            self.read_port_reg(port_idx, reg)
+            self.read_port(port_idx, reg)
         };
         (u64::from(word) >> shift) & width.mask()
     }
@@ -1782,7 +1842,7 @@ impl Device for AhciController {
                 self.read_hba_reg(aligned)
             } else {
                 let rel = aligned - PORT_BASE;
-                self.read_port_reg((rel / PORT_SIZE) as usize, rel % PORT_SIZE)
+                self.port_reg((rel / PORT_SIZE) as usize, rel % PORT_SIZE)
             };
             // BOHC.OOC is W1C; mask it out of `old` so `write_hba_reg` clears it
             // only when the access explicitly writes a 1 to bit 3.

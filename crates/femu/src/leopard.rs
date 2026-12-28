@@ -79,7 +79,7 @@ pub fn chipset(
     let ahci = |ports, pci_identity| AhciConfig {
         pci_identity,
         abar_len: 0x800,
-        ..AhciConfig::intel_cougar_point(ports)
+        ..AhciConfig::intel_cougar_point(ports).set_up_by_firmware()
     };
     let ssata = ahci(4, wellsburg::SSATA_ID);
     pch::attach_ahci(&mut chipset, SSATA, ssata, Some(1), None, clock.clone());

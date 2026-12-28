@@ -519,7 +519,7 @@ pub fn chipset(
 
     // Sunrise Point-LP SATA AHCI controller at 00:17.0 (zero virtual delays for fast POST).
     let sata_irq = chipset.pch.endpoint_irq_line(SATA);
-    let mut ahci_cfg = AhciConfig::sunrise_point_lp();
+    let mut ahci_cfg = AhciConfig::sunrise_point_lp().set_up_by_firmware();
     ahci_cfg.hba_reset_delay_ns = 0;
     ahci_cfg.stop_delay_ns = 0;
     ahci_cfg.clo_delay_ns = 0;
