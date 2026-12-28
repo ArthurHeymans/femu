@@ -29,8 +29,8 @@ moment (`crates/intel/src/i945.rs`). Nothing is remapped when firmware moves
 a window. RAM is decoded the same way: it exists only up to what the memory
 controller's rank boundaries and top-of-memory register say. The machine
 remembers which pages are RAM or ROM until a write to a device. A chipset that
-can compare what it decodes from says whether that write moved anything, and
-sends DMA through the same decode (`crates/intel/src/sandybridge.rs`).
+can compare what it decodes from says whether that write moved anything
+(`crates/intel/src/sandybridge.rs`).
 
 Devices are connected by `Line`s (an interrupt request, with its edges) and
 share one `Clock`, which advances a fixed amount per instruction so a run is

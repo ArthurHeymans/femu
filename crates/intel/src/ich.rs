@@ -900,7 +900,9 @@ impl IchSouthbridge {
         }
     }
 
-    /// The offset in the flash BIOS region that `addr` decodes to.
+    /// The offset in the flash BIOS region that `addr` decodes to. No register
+    /// moves it. One that does has to be in what a chipset answers
+    /// [`moved`](femu_pc::Chipset::moved) from.
     pub fn flash_offset(&self, addr: u64) -> Option<u64> {
         let len = self.flash.bios_len() as u64;
         let legacy = len.min(LEGACY_FLASH);
