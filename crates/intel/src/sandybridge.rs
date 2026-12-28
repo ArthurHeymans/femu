@@ -8,15 +8,17 @@
 
 use std::ops::{Deref, DerefMut};
 
-use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
+use femu_bus::{
+    Clock, Device, DmaTranslator, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width,
+};
 use femu_pc::hpet::Hpet;
-use femu_pc::{Access, Chipset, ResetKind};
+use femu_pc::{Access, Chipset, Moved, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
 use crate::bd82x6x::{Heci, MEI, MeFirmware};
 use crate::ich::{
-    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, MIB, PEG, SMRAMC, decode_pciexbar,
-    within,
+    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, LowDram, MIB, PEG, SMRAMC,
+    decode_pciexbar, within,
 };
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
@@ -207,6 +209,18 @@ impl HostBridge {
         self.touud.get() & Self::MIB_MASK
     }
 
+    /// Where the memory below 4 GiB ends for DMA: at TSEG, or before it by the
+    /// size in DPR[11:4], in MiB, if DPR[2] enables that.
+    fn dma_end(&self) -> u64 {
+        let dpr = u64::from(self.dpr.get());
+        let protected = if dpr & 1 << 2 != 0 {
+            (dpr >> 4 & 0xff) << 20
+        } else {
+            0
+        };
+        (u64::from(self.tsegmb.get()) & Self::MIB_MASK).saturating_sub(protected)
+    }
+
     /// TSEG, from TSEGMB up to the GTT stolen memory.
     fn tseg_range(&self) -> Option<(u64, u64)> {
         let base = u64::from(self.tsegmb.get()) & Self::MIB_MASK;
@@ -329,6 +343,12 @@ pub struct SandyBridge {
     pub igd_mmio: SnbIgd,
     pub reset_control: ResetControl,
     pub ich: IchSouthbridge,
+    /// By which the last access was decoded.
+    map: MemoryMap,
+    /// Whether that differs from what the machine may remember pages by.
+    memory_moved: bool,
+    /// Whether a write reached the PCH, which has the other devices.
+    pch_written: bool,
 }
 
 impl Deref for SandyBridge {
@@ -341,6 +361,77 @@ impl Deref for SandyBridge {
 impl DerefMut for SandyBridge {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.ich
+    }
+}
+
+/// What decides whether a memory address reaches registers of the processor,
+/// DRAM, or the PCH. As long as it is the same, so are the answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MemoryMap {
+    mchbar: Option<u64>,
+    dmibar: Option<u64>,
+    epbar: Option<u64>,
+    pciexbar: u64,
+    gttmmadr: Option<u64>,
+    hpet: Option<u64>,
+    dram: LowDram,
+    /// The end of the DRAM above 4 GiB.
+    high_dram: u64,
+}
+
+/// What is at an address, and where in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reached {
+    Mchbar(u64),
+    Dmibar(u64),
+    Epbar(u64),
+    Config(Bdf, u64),
+    Graphics(u64),
+    Hpet(u64),
+    Dram,
+    Pch,
+}
+
+impl MemoryMap {
+    fn find(&self, addr: u64, access: Access) -> Reached {
+        let window = |base: Option<u64>, len| within(addr, base?, len);
+        if let Some(offset) = window(self.mchbar, Mchbar::LEN) {
+            Reached::Mchbar(offset)
+        } else if let Some(offset) = window(self.dmibar, 0x1000) {
+            Reached::Dmibar(offset)
+        } else if let Some(offset) = window(self.epbar, 0x1000) {
+            Reached::Epbar(offset)
+        } else if let Some((bdf, register)) = decode_pciexbar(addr, self.pciexbar, 0x7f_ffff_ffff) {
+            Reached::Config(bdf, register)
+        } else if let Some(offset) = window(self.gttmmadr, IGD_MMIO_LEN) {
+            Reached::Graphics(offset)
+        } else if let Some(offset) = window(self.hpet, Hpet::LEN) {
+            Reached::Hpet(offset)
+        } else if (GIB4..self.high_dram).contains(&addr) || self.dram.reaches(addr, access) {
+            Reached::Dram
+        } else {
+            Reached::Pch
+        }
+    }
+}
+
+/// Where DMA reaches DRAM, by datasheet 324803 (2.3.2.4 and 2.3.4): up to TSEG
+/// or the protected range before it, but not in the legacy video memory, and
+/// above 4 GiB. SMRAMC and the PAM registers are for processors only.
+#[derive(Clone, Copy)]
+struct Dma {
+    low_end: u64,
+    high_end: u64,
+}
+
+impl DmaTranslator for Dma {
+    fn translate(&self, _memory: &dyn Memory, addr: u64, _write: bool) -> Option<u64> {
+        let low = addr < self.low_end && !(0xa_0000..0xc_0000).contains(&addr);
+        (low || (GIB4..self.high_end).contains(&addr)).then_some(addr)
+    }
+
+    fn refused(&self, addr: u64, len: usize) -> Refused {
+        Refused::NotMemory { addr, len }
     }
 }
 
@@ -366,6 +457,9 @@ impl SandyBridge {
             igd_mmio: SnbIgd::new(panel_edid),
             reset_control: ResetControl::default(),
             ich: IchSouthbridge::new(flash, ids.lpc, functions, IchGeneration::Pch6, clock),
+            map: MemoryMap::default(),
+            memory_moved: true,
+            pch_written: true,
         };
         let mei = Heci::new("mei mmio", ids.mei, MeFirmware::Me7);
         chipset.ich.attach_pci_endpoint(MEI, Box::new(mei));
@@ -432,36 +526,59 @@ impl SandyBridge {
         }
     }
 
-    fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
-        let dram = self.mchbar.dram_bytes();
-        let touud = self.host.touud_bytes().min(GIB4.saturating_add(dram));
-        let tolud = self.host.tolud_bytes();
-        // Size the backing store once for the whole map, so it is not
-        // copied as the map grows.
-        let span = if touud > GIB4 && dram > 0 {
-            touud
-        } else {
-            tolud.min(dram)
-        };
-        if dram > 0 {
-            self.ich.ram.grow(span as usize);
-        }
-        if addr >= GIB4 {
-            // Above 4 GiB up to TOUUD: plain DRAM (the remap window included).
-            return (dram > 0 && addr < touud).then_some(addr);
-        }
-        let top = tolud.min(dram);
-        let tseg = self.host.tseg_range();
-        self.ich
-            .resolve_ram_offset(addr, access, top, tseg, &self.host.smramc, &self.host.pam)
+    /// The map now. Every decode comes through here, so that none can use
+    /// another map than the one that [`moved`](Chipset::moved) knows of.
+    fn current_map(&mut self) -> MemoryMap {
+        let map = self.memory_map();
+        self.memory_moved |= map != self.map;
+        self.map = map;
+        map
     }
 
-    fn igd_mmio_base(&self) -> Option<u64> {
-        if !self.host.igd_enabled() {
-            return None;
+    fn memory_map(&mut self) -> MemoryMap {
+        let window =
+            |base: u64, len: u64| (base & 1 != 0).then_some(base & 0x7f_ffff_ffff & !(len - 1));
+        let installed = self.mchbar.dram_bytes();
+        let host = &self.host;
+        let touud = host.touud_bytes().min(GIB4 + installed);
+        let high_dram = if installed > 0 && touud > GIB4 {
+            touud
+        } else {
+            0
+        };
+        MemoryMap {
+            mchbar: window(host.mchbar.get(), Mchbar::LEN),
+            dmibar: window(host.dmibar.get(), 0x1000),
+            epbar: window(host.epbar.get(), 0x1000),
+            pciexbar: host.pciexbar.get(),
+            gttmmadr: self
+                .ich
+                .functions
+                .get(&IGD)
+                .filter(|_| host.igd_enabled())
+                .and_then(|igd| igd.header.mmio64_base(0)),
+            hpet: self.ich.hpet_base(),
+            dram: LowDram {
+                top: host.tolud_bytes().min(installed),
+                tseg: host.tseg_range(),
+                smramc: host.smramc.get(),
+                pam: host.pam.each_ref().map(|pam| pam.get()),
+            },
+            high_dram,
         }
-        let igd = self.ich.functions.get(&IGD)?;
-        igd.header.mmio64_base(0)
+    }
+
+    fn dma(&self, map: &MemoryMap) -> Dma {
+        Dma {
+            low_end: self.host.dma_end().min(map.dram.top),
+            high_end: map.high_dram,
+        }
+    }
+
+    /// Backs all DRAM of the map at once, so that it is not copied as the map
+    /// grows.
+    fn back_dram(&mut self, map: &MemoryMap) {
+        self.ich.ram.grow(map.high_dram.max(map.dram.top) as usize);
     }
 }
 
@@ -475,18 +592,39 @@ impl Chipset for SandyBridge {
     fn rom_revision(&self) -> u64 {
         self.ich.flash.revision()
     }
+
+    fn moved(&mut self) -> Moved {
+        self.current_map();
+        let pch_written = std::mem::take(&mut self.pch_written);
+        if std::mem::take(&mut self.memory_moved) {
+            Moved::Memory
+        } else if pch_written {
+            Moved::Devices
+        } else {
+            Moved::Nothing
+        }
+    }
+
     fn peek(&mut self, addr: u64, access: Access, buf: &mut [u8]) -> usize {
-        if let Some(offset) = self.ram_offset(addr, access) {
-            return self.ich.ram.load(offset as usize, buf);
+        let map = self.current_map();
+        match map.find(addr, access) {
+            Reached::Dram => {
+                self.back_dram(&map);
+                self.ich.ram.load(addr as usize, buf)
+            }
+            Reached::Pch => match self.ich.flash_offset(addr) {
+                Some(offset) => self.ich.flash.peek_bios(offset, buf),
+                None => 0,
+            },
+            _ => 0,
         }
-        if let Some(offset) = self.ich.flash_offset(addr) {
-            return self.ich.flash.peek_bios(offset, buf);
-        }
-        0
     }
 
     fn tick(&mut self) {
-        self.ich.tick_with_hpet(self.hpet.legacy_irq0());
+        let map = self.memory_map();
+        self.back_dram(&map);
+        let dma = self.dma(&map);
+        self.ich.tick_with_hpet(self.hpet.legacy_irq0(), Some(&dma));
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -526,50 +664,39 @@ impl Chipset for SandyBridge {
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
-        let enabled = |base: u64| base & 1 != 0;
-        let window = |base: u64, len: u64| {
-            enabled(base).then(|| within(addr, base & 0x7f_ffff_ffff & !(len - 1), len))?
-        };
-        if let Some(offset) = window(self.host.mchbar.get(), Mchbar::LEN) {
-            return Some(Hit::new(&mut self.mchbar, offset, "mchbar"));
-        }
-        if let Some(offset) = window(self.host.dmibar.get(), 0x1000) {
-            return Some(Hit::new(&mut self.dmibar, offset, "dmibar"));
-        }
-        if let Some(offset) = window(self.host.epbar.get(), 0x1000) {
-            return Some(Hit::new(&mut self.epbar, offset, "epbar"));
-        }
-
-        if let Some((bdf, register)) =
-            decode_pciexbar(addr, self.host.pciexbar.get(), 0x7f_ffff_ffff)
-        {
-            return Some(self.config(bdf, register));
-        }
-
-        if let Some(base) = self.igd_mmio_base()
-            && let Some(offset) = within(addr, base, IGD_MMIO_LEN)
-        {
-            return Some(Hit::new(&mut self.igd_mmio, offset, "igd"));
-        }
-        if let Some(offset) = self.ich.hpet_offset(addr) {
-            return Some(Hit::new(&mut self.hpet, offset, "hpet"));
-        }
-
         // SPI checks SMM_BWP when starting a cycle. The previous access
         // may have come from another processor or before an SMI or RSM.
         if let crate::ich::IchSpi::Pch(spi) = &self.ich.spi {
             spi.set_in_smm(access.smm);
         }
-        if let Some(offset) = self.ram_offset(addr, access) {
-            let windows = [self.ich.hpet_base()];
-            return Some(self.ich.ram_hit(addr, offset, windows));
-        }
-        // Sandy Bridge owns IGD (00:02.0) directly; never fall through to
-        // IchSouthbridge's legacy GMA950 decoder when DEVEN.D2EN is clear.
-        self.ich.decode_mmio_without_igd(addr)
+        let map = self.current_map();
+        let reached = map.find(addr, access);
+        Some(match reached {
+            Reached::Mchbar(offset) => Hit::new(&mut self.mchbar, offset, "mchbar"),
+            Reached::Dmibar(offset) => Hit::new(&mut self.dmibar, offset, "dmibar"),
+            Reached::Epbar(offset) => Hit::new(&mut self.epbar, offset, "epbar"),
+            Reached::Config(bdf, register) => {
+                self.pch_written |= access.write;
+                self.config(bdf, register)
+            }
+            Reached::Graphics(offset) => Hit::new(&mut self.igd_mmio, offset, "igd"),
+            Reached::Hpet(offset) => Hit::new(&mut self.hpet, offset, "hpet"),
+            Reached::Dram => {
+                self.back_dram(&map);
+                self.ich.ram_hit(addr, addr, [map.hpet])
+            }
+            // Never the GMA950 that the ICH also decodes: the IGD is above.
+            Reached::Pch => {
+                let hit = self.ich.decode_mmio_without_igd(addr)?;
+                self.pch_written |= access.write && hit.kind != HitKind::Rom;
+                hit
+            }
+        })
     }
 
     fn port(&mut self, port: u16, width: Width) -> Option<Hit<'_>> {
+        // This can be a read too. Few of those come between two writes.
+        self.pch_written = true;
         if port == ConfigAddress::PORT && width == Width::B4 {
             return Some(Hit::new(&mut self.ich.config_address, 0, "pci address").quiet());
         }
@@ -605,6 +732,7 @@ impl Chipset for SandyBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use femu_bus::Translated;
 
     fn id(device: u16, class: u32) -> Identity {
         Identity {
@@ -736,5 +864,69 @@ mod tests {
         sb.host.deven.set(deven & !(1 << 4));
         let hit = sb.config(IGD, 0);
         assert_eq!(hit.device.read(hit.offset, Width::B2), 0xffff);
+    }
+
+    /// 256 MiB, with 8 MiB of TSEG before 8 MiB of stolen memory.
+    fn with_tseg() -> SandyBridge {
+        let mut sb = chipset();
+        sb.enable_direct_ram(256);
+        sb.host.tsegmb.set(240 << 20);
+        sb.host.bgsm.set(248 << 20);
+        sb
+    }
+
+    #[test]
+    fn dma_ends_before_tseg_and_what_protects_it() {
+        let mut sb = with_tseg();
+        // For processors, SMRAM is open and the PAM area is not DRAM.
+        sb.host
+            .smramc
+            .modify(SMRAMC::G_SMRAME::SET + SMRAMC::D_OPEN::SET);
+        sb.host.pam = Default::default();
+        sb.host.touud.set(GIB4 + (1 << 20));
+        let map = sb.memory_map();
+        sb.back_dram(&map);
+        let store = |sb: &mut SandyBridge, addr| {
+            let translator = sb.dma(&map);
+            let memory = &mut sb.ich.ram;
+            Translated { memory, translator }.store_at(addr, &[1; 8])
+        };
+        for addr in [0xf_0000, (240 << 20) - 8, GIB4] {
+            assert_eq!(store(&mut sb, addr), Ok(()), "{addr:#x}");
+        }
+        let refused = |addr, len| Err(Refused::NotMemory { addr, len });
+        assert_eq!(store(&mut sb, 0xb_fff8), refused(0xb_fff8, 8));
+        assert_eq!(store(&mut sb, (240 << 20) - 4), refused(240 << 20, 4));
+        assert_eq!(store(&mut sb, 250 << 20), refused(250 << 20, 8));
+        // DPR: 4 MiB, enabled.
+        sb.host.dpr.set(4 << 4 | 1 << 2);
+        assert_eq!(store(&mut sb, 236 << 20), refused(236 << 20, 8));
+    }
+
+    #[test]
+    fn only_registers_that_decode_addresses_move_anything() {
+        let mut sb = with_tseg();
+        sb.host.mchbar.set(0xfed1_0001);
+        sb.moved();
+        let write = |sb: &mut SandyBridge, addr, value| {
+            let access = Access {
+                write: true,
+                ..Access::default()
+            };
+            let hit = sb.memory(addr, access).unwrap();
+            hit.device.write(hit.offset, Width::B4, value);
+            sb.moved()
+        };
+        assert_eq!(write(&mut sb, 0xfed1_4800, 1), Moved::Nothing);
+        // MAD_DIMM_CH0: no DRAM.
+        assert_eq!(write(&mut sb, 0xfed1_5004, 0), Moved::Memory);
+
+        // Something was remembered under another map, and the next write
+        // brings the old one back.
+        let before = sb.host.pam;
+        sb.host.pam = Default::default();
+        sb.peek(0xf_0000, Access::default(), &mut [0; 4]);
+        sb.host.pam = before;
+        assert_eq!(sb.moved(), Moved::Memory);
     }
 }

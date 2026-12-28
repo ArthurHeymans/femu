@@ -238,7 +238,7 @@ impl Chipset for Grantley {
     }
 
     fn tick(&mut self) {
-        self.ich.tick_with_hpet(self.hpet.legacy_irq0());
+        self.ich.tick_with_hpet(self.hpet.legacy_irq0(), None);
     }
 
     fn interrupt_pending(&mut self) -> bool {

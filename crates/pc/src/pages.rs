@@ -4,7 +4,8 @@
 //! Only a write that reaches a device, or a change of SMM or of a
 //! model-specific register, can change what the chipset decodes as memory.
 //! Each of those forgets every page, and the next access to a page decodes it
-//! again. The contents of ROM can also change by themselves, when a program or
+//! again. After a write, [`Chipset::moved`](crate::Chipset::moved) can say that
+//! it did not. The contents of ROM can also change by themselves, when a program or
 //! erase finishes, which shows in the revision of the ROM.
 
 use crate::Access;

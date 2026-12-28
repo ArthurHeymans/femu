@@ -10,7 +10,7 @@ use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 use tock_registers::register_bitfields;
 
 pub use crate::ich::{ESMRAMC, HOST_BRIDGE, IGD, LPC, PEG, SATA, SMBUS, SMRAMC};
-use crate::ich::{IchGeneration, IchSouthbridge, MIB, MIB_U64, decode_pciexbar, within};
+use crate::ich::{IchGeneration, IchSouthbridge, LowDram, MIB, MIB_U64, decode_pciexbar, within};
 
 register_bitfields![u8,
     /// 945GM TOLUD (0x9c): top of low usable DRAM in 128 MiB units (bits 7:3).
@@ -300,8 +300,13 @@ impl I945Ich7 {
     fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
         let top = self.ram_top();
         let tseg = self.tseg_range();
-        self.ich
-            .resolve_ram_offset(addr, access, top, tseg, &self.host.smramc, &self.host.pam)
+        let dram = LowDram {
+            top,
+            tseg,
+            smramc: self.host.smramc.get(),
+            pam: self.host.pam.each_ref().map(|pam| pam.get()),
+        };
+        self.ich.low_dram(addr, access, &dram)
     }
 }
 
@@ -326,7 +331,7 @@ impl Chipset for I945Ich7 {
     }
 
     fn tick(&mut self) {
-        self.ich.tick_with_hpet(self.hpet.legacy_irq0());
+        self.ich.tick_with_hpet(self.hpet.legacy_irq0(), None);
     }
 
     fn interrupt_pending(&mut self) -> bool {

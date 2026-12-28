@@ -9,7 +9,7 @@ use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 use tock_registers::register_bitfields;
 
 use crate::ich::{
-    ESMRAMC, HOST_BRIDGE, IchGeneration, IchSouthbridge, MIB, MIB_U64, PEG, SMRAMC,
+    ESMRAMC, HOST_BRIDGE, IchGeneration, IchSouthbridge, LowDram, MIB, MIB_U64, PEG, SMRAMC,
     decode_pciexbar, within,
 };
 
@@ -384,8 +384,13 @@ impl Gm965Ich8 {
     fn ram_offset(&mut self, addr: u64, access: Access) -> Option<u64> {
         let top = self.ram_top();
         let tseg = self.tseg_range();
-        self.ich
-            .resolve_ram_offset(addr, access, top, tseg, &self.host.smramc, &self.host.pam)
+        let dram = LowDram {
+            top,
+            tseg,
+            smramc: self.host.smramc.get(),
+            pam: self.host.pam.each_ref().map(|pam| pam.get()),
+        };
+        self.ich.low_dram(addr, access, &dram)
     }
 }
 
