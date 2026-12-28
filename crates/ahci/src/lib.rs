@@ -14,7 +14,7 @@ pub use violation::AhciViolation;
 
 #[cfg(test)]
 mod tests {
-    use femu_bus::{Clock, Device, DmaViolation, Ram, Width};
+    use femu_bus::{Clock, Device, DmaPort, DmaViolation, Ram, Width};
     use femu_pci::{Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, EndpointViolation, PciFabric};
 
     use super::*;
@@ -310,13 +310,13 @@ mod tests {
         ram.write(0x3000, Width::B4, 0x0000_0027);
         ram.write(0x300c, Width::B4, 0x0400_0000); // Control.SRST = 1
         ctrl.write(0x138, Width::B4, 1);
-        ctrl.process(&mut ram);
+        ctrl.process(&mut DmaPort::new(&mut ram, true));
         assert_eq!(ctrl.read(0x138, Width::B4), 0);
         assert_ne!(ctrl.read(0x120, Width::B4) & 0x80, 0); // BSY while SRST asserted
 
         ram.write(0x300c, Width::B4, 0x0000_0000); // Control.SRST = 0
         ctrl.write(0x138, Width::B4, 1);
-        ctrl.process(&mut ram);
+        ctrl.process(&mut DmaPort::new(&mut ram, true));
         assert_eq!(ctrl.read(0x138, Width::B4), 0);
         assert_eq!(ctrl.read(0x124, Width::B4), 0x0000_0101); // SATA_SIG_ATA
         assert_eq!(ram.read(0x2040, Width::B4), 0x0140_4034); // D2H FIS, I=1, DRDY, diag=1
@@ -338,7 +338,7 @@ mod tests {
         );
         write_prdt(&mut ram, 0x3000, 0, 0x4000, 512);
         ctrl.write(0x138, Width::B4, 1);
-        ctrl.process(&mut ram);
+        ctrl.process(&mut DmaPort::new(&mut ram, true));
         assert_eq!(ctrl.read(0x138, Width::B4), 0);
         assert_eq!(ram.read(0x2020, Width::B1), 0x5f);
         assert_eq!(ram.read(0x2030, Width::B2), 512); // PIO transfer count

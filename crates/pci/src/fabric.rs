@@ -9,7 +9,7 @@ use std::fmt;
 use std::ops::Range;
 
 use femu_bus::block::overlap;
-use femu_bus::{Clock, Device, DmaBus, DmaViolation, Hit, Ram, Width};
+use femu_bus::{Clock, Device, DmaViolation, Hit, Ram, Width};
 
 use crate::{BAR_BYTES, BAR_COUNT, Bdf, ConfigAddress, Header, Identity, PcieFunction};
 
@@ -276,9 +276,9 @@ impl fmt::Display for QuiesceIssue {
     }
 }
 
-/// DMA context passed to [`PciEndpoint::tick`], enforcing both endpoint and
-/// ancestor-bridge Bus Master Enable permission at the [`DmaBus`] boundary.
-pub type PciDma<'a> = femu_bus::DmaContext<'a>;
+/// What an endpoint is lent for its DMA. It is closed unless the endpoint and
+/// all bridges above it are bus masters.
+pub type PciDma<'a> = femu_bus::DmaPort<'a>;
 
 /// Unified interface implemented by every PCI / PCIe function in [`PciFabric`]:
 /// host bridge, Type-1 PCIe bridges, strict quirk functions, and live controllers.
@@ -882,7 +882,6 @@ pub struct PciFabric {
     ecam: Vec<EcamWindow>,
     endpoints: BTreeMap<Bdf, Box<dyn PciEndpoint>>,
     absent: AbsentConfig,
-    dma: DmaBus,
     violations: Vec<EndpointViolation>,
     handoff_armed: bool,
     root_complex_crs_sv: bool,
@@ -919,7 +918,6 @@ impl PciFabric {
             ecam: Vec::new(),
             endpoints: BTreeMap::new(),
             absent: AbsentConfig,
-            dma: DmaBus::default(),
             violations: Vec::new(),
             handoff_armed: false,
             root_complex_crs_sv: true,
@@ -1068,7 +1066,6 @@ impl PciFabric {
     pub fn reset_endpoints(&mut self) {
         self.violations.clear();
         self.handoff_armed = false;
-        self.dma.set_quiesced(false);
         for ep in self.endpoints.values_mut() {
             ep.reset_endpoint();
         }
@@ -1315,14 +1312,9 @@ impl PciFabric {
             .collect();
 
         for (bdf, bme_allowed) in bdfs {
-            self.dma.set_quiesced(self.handoff_armed);
             if let Some(ep) = self.endpoints.get_mut(&bdf) {
-                let mut dma = PciDma::new(ram, &mut self.dma, bme_allowed);
+                let mut dma = PciDma::new(ram, bme_allowed);
                 ep.tick(&mut dma);
-            }
-            for violation in self.dma.take_violations() {
-                self.violations
-                    .push(EndpointViolation::Dma { bdf, violation });
             }
         }
     }
@@ -1338,7 +1330,6 @@ impl PciFabric {
     /// Arms post-`ExitBootServices` handoff traps on the fabric and every endpoint.
     pub fn arm_handoff(&mut self) {
         self.handoff_armed = true;
-        self.dma.set_quiesced(true);
         for ep in self.endpoints.values_mut() {
             ep.arm_handoff();
         }
@@ -1415,8 +1406,10 @@ fn bridge_forwards_io(hdr: &Header, port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use femu_bus::DmaBus;
 
     struct DmaProbeEndpoint {
+        dma: DmaBus,
         pci: PcieFunction,
         ticks: u64,
         dma_writes_succeeded: u64,
@@ -1432,6 +1425,7 @@ mod tests {
             });
             pci.header.command.set(CMD_MEM_ENABLE | CMD_BUS_MASTER);
             Self {
+                dma: DmaBus::default(),
                 pci,
                 ticks: 0,
                 dma_writes_succeeded: 0,
@@ -1451,7 +1445,7 @@ mod tests {
         }
         fn tick(&mut self, dma: &mut PciDma<'_>) {
             self.ticks += 1;
-            if dma.write_u32("probe", 0x100, 4, 0xcafe_babe) {
+            if self.dma.write_u32(dma, "probe", 0x100, 4, 0xcafe_babe) {
                 self.dma_writes_succeeded += 1;
             }
         }

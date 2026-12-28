@@ -4,7 +4,7 @@
 mod admin;
 mod queue;
 use admin::Admin;
-use femu_bus::{Device, DeviceViolation, DmaBus, Ram, Width};
+use femu_bus::{Device, DeviceViolation, DmaBus, DmaPort, Width};
 use femu_net::WireBackend;
 use femu_pci::{Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue};
 use queue::{Hmc, Queue};
@@ -128,11 +128,11 @@ impl I40e {
             && self.pf.irq & 1 == 0
             && self.pf.causes == 0
     }
-    fn process(&mut self, ram: &mut Ram) {
+    fn process(&mut self, port: &mut DmaPort<'_>) {
         if self.halted || self.pf.resetting {
             return;
         }
-        if let Err(msg) = self.admin_tick(ram).and_then(|_| self.queue_tick(ram)) {
+        if let Err(msg) = self.admin_tick(port).and_then(|_| self.queue_tick(port)) {
             self.halted = true;
             self.issues.push(Violation(msg));
         }
@@ -253,8 +253,7 @@ impl PciEndpoint for I40e {
         Some(self)
     }
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.dma.set_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
     }
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
         self.issues
@@ -297,6 +296,7 @@ impl PciEndpoint for I40e {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use femu_bus::Ram;
     use femu_net::LoopbackWire;
 
     fn endpoint() -> I40e {
@@ -310,24 +310,23 @@ mod tests {
         nic.write(0x80000, Width::B4, 4096);
         nic.write(0x80200, Width::B4, 0x80000008);
         nic.write(0x80400, Width::B4, 8);
-        nic.process(&mut ram);
+        nic.process(&mut DmaPort::new(&mut ram, true));
         assert_eq!(nic.issues[0].0, "ATQ index outside configured ring");
         assert!(nic.dma.violations().is_empty());
         nic.write(0x92400, Width::B4, 1);
         assert!(nic.quiesced());
-        nic.process(&mut ram);
+        nic.process(&mut DmaPort::new(&mut ram, true));
         assert_eq!(nic.stats().commands, 0);
     }
 
     #[test]
     fn dma_after_handoff_does_not_complete_admin_commands() {
         let mut nic = endpoint();
-        nic.dma.set_bme_enabled(true);
         nic.arm_handoff();
         nic.write(0x80000, Width::B4, 128);
         nic.write(0x80200, Width::B4, 0x80000008);
         nic.write(0x80400, Width::B4, 1);
-        nic.process(&mut Ram::new(4096));
+        nic.process(&mut DmaPort::new(&mut Ram::new(4096), true));
         assert!(matches!(
             nic.dma.violations(),
             [femu_bus::DmaViolation::AccessAfterHandoff { .. }]

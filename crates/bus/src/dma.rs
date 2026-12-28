@@ -1,15 +1,34 @@
-//! Checked DMA access over guest [`Ram`].
+//! Checked DMA access to guest [`Memory`].
 //!
-//! Host controllers (USB, NVMe) use [`DmaBus`] instead of poking [`Ram`]
+//! Host controllers (USB, NVMe) use [`DmaBus`] instead of poking the memory
 //! directly so tests can enforce alignment, 32-bit vs 64-bit addressing
-//! limits, IOMMU page translation, and post-handoff quiesce invariants in one
-//! place.
+//! limits, and post-handoff quiesce invariants in one place.
 
 use std::fmt;
 
-use crate::Ram;
+use crate::{Memory, Refused};
 
-const PAGE_SIZE: u64 = 0x1000;
+/// What a device is lent for its DMA while it runs: memory as it reaches it,
+/// and whether it may be a bus master now. Only a [`DmaBus`] gets through.
+pub struct DmaPort<'a> {
+    memory: &'a mut dyn Memory,
+    master: bool,
+}
+
+impl<'a> DmaPort<'a> {
+    /// `master` is whether the device and all bridges above it have Bus
+    /// Master Enable set. Without it, reads return all ones and writes go
+    /// nowhere, and that is no violation.
+    pub fn new(memory: &'a mut dyn Memory, master: bool) -> Self {
+        Self { memory, master }
+    }
+
+    /// Whether the device may start DMA now. A controller that takes work off
+    /// a queue asks first, or the work is lost.
+    pub fn is_master(&self) -> bool {
+        self.master
+    }
+}
 
 /// Policy for a controller's DMA window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,25 +49,6 @@ impl DmaConfig {
 impl Default for DmaConfig {
     fn default() -> Self {
         Self::BIT64
-    }
-}
-
-/// Translates a device IOVA to a physical [`Ram`] address, or returns `None`
-/// on an IOMMU translation or permission fault.
-///
-/// [`DmaBus`] translates once per 4 KiB IOVA page and assumes the remainder of
-/// that page maps contiguously in physical RAM.
-pub trait DmaTranslator {
-    fn translate(&self, ram: &mut Ram, iova: u64, write: bool) -> Option<u64>;
-}
-
-/// Identity pass-through translator for devices without an active IOMMU.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct IdentityDma;
-
-impl DmaTranslator for IdentityDma {
-    fn translate(&self, _ram: &mut Ram, iova: u64, _write: bool) -> Option<u64> {
-        Some(iova)
     }
 }
 
@@ -76,7 +76,6 @@ pub enum DmaViolation {
         label: &'static str,
         addr: u64,
         len: usize,
-        ram_len: usize,
     },
     TranslationFault {
         label: &'static str,
@@ -116,14 +115,9 @@ impl fmt::Display for DmaViolation {
                 "DMA above address limit ({label}): {addr:#x}..{:#x} exceeds {max_addr:#x}",
                 addr.saturating_add(len as u64)
             ),
-            Self::OutOfBounds {
-                label,
-                addr,
-                len,
-                ram_len,
-            } => write!(
+            Self::OutOfBounds { label, addr, len } => write!(
                 f,
-                "DMA out of RAM bounds ({label}): {addr:#x}..{:#x} (RAM {ram_len:#x})",
+                "DMA outside of memory ({label}): {addr:#x}..{:#x}",
                 addr.saturating_add(len as u64)
             ),
             Self::TranslationFault {
@@ -141,11 +135,10 @@ impl fmt::Display for DmaViolation {
     }
 }
 
-/// Records DMA contract violations while reading and writing guest [`Ram`].
+/// Records DMA contract violations while reading and writing guest [`Memory`].
 #[derive(Debug)]
 pub struct DmaBus {
     config: DmaConfig,
-    bme_enabled: bool,
     quiesced: bool,
     violations: Vec<DmaViolation>,
 }
@@ -156,15 +149,14 @@ impl Default for DmaBus {
     }
 }
 
-/// Borrowed DMA accessor binding a [`DmaBus`], guest [`Ram`], and a
-/// [`DmaTranslator`] for the duration of a controller tick.
-pub struct DmaView<'a, T: DmaTranslator> {
+/// A [`DmaBus`] and a [`DmaPort`] together, for the duration of a controller
+/// tick.
+pub struct DmaView<'a> {
     bus: &'a mut DmaBus,
-    ram: &'a mut Ram,
-    xlat: &'a T,
+    port: DmaPort<'a>,
 }
 
-impl<T: DmaTranslator> DmaView<'_, T> {
+impl DmaView<'_> {
     pub fn read_bytes(
         &mut self,
         label: &'static str,
@@ -172,13 +164,12 @@ impl<T: DmaTranslator> DmaView<'_, T> {
         align: u64,
         out: &mut [u8],
     ) -> bool {
-        self.bus
-            .read_bytes_translated(self.ram, self.xlat, label, addr, align, out)
+        self.bus.read_bytes(&mut self.port, label, addr, align, out)
     }
 
     pub fn write_bytes(&mut self, label: &'static str, addr: u64, align: u64, data: &[u8]) -> bool {
         self.bus
-            .write_bytes_translated(self.ram, self.xlat, label, addr, align, data)
+            .write_bytes(&mut self.port, label, addr, align, data)
     }
 
     pub fn read_u32(&mut self, label: &'static str, addr: u64, align: u64) -> Option<u32> {
@@ -206,7 +197,6 @@ impl DmaBus {
     pub fn new(config: DmaConfig) -> Self {
         Self {
             config,
-            bme_enabled: true,
             quiesced: false,
             violations: Vec::new(),
         }
@@ -218,17 +208,6 @@ impl DmaBus {
 
     pub fn set_config(&mut self, config: DmaConfig) {
         self.config = config;
-    }
-
-    /// Gates whether upstream DMA transactions are permitted by PCI Bus Master
-    /// Enable (endpoint + ancestor bridges). When `false`, DMA reads return
-    /// `None` / all-ones and writes are dropped without touching [`Ram`].
-    pub fn set_bme_enabled(&mut self, enabled: bool) {
-        self.bme_enabled = enabled;
-    }
-
-    pub fn is_bme_enabled(&self) -> bool {
-        self.bme_enabled
     }
 
     /// Marks the platform as handed off to the OS; any subsequent DMA access
@@ -249,17 +228,13 @@ impl DmaBus {
         std::mem::take(&mut self.violations)
     }
 
-    /// Creates a [`DmaView`] bound to `ram` and `xlat`.
-    pub fn view<'a, T: DmaTranslator>(
-        &'a mut self,
-        ram: &'a mut Ram,
-        xlat: &'a T,
-    ) -> DmaView<'a, T> {
-        DmaView {
-            bus: self,
-            ram,
-            xlat,
-        }
+    /// Creates a [`DmaView`] bound to `port`.
+    pub fn view<'a>(&'a mut self, port: &'a mut DmaPort<'_>) -> DmaView<'a> {
+        let port = DmaPort {
+            memory: &mut *port.memory,
+            master: port.master,
+        };
+        DmaView { bus: self, port }
     }
 
     fn check_iova(
@@ -270,9 +245,6 @@ impl DmaBus {
         align: u64,
         write: bool,
     ) -> bool {
-        if !self.bme_enabled {
-            return false;
-        }
         if self.quiesced {
             self.violations.push(DmaViolation::AccessAfterHandoff {
                 label,
@@ -312,230 +284,135 @@ impl DmaBus {
         true
     }
 
-    fn check_phys(&mut self, ram: &Ram, label: &'static str, paddr: u64, len: usize) -> bool {
-        let ram_len = ram.len();
-        let end = len
-            .checked_sub(1)
-            .and_then(|last| paddr.checked_add(last as u64));
-        if len > 0
-            && end.is_none_or(|last| usize::try_from(last).map_or(true, |last| last >= ram_len))
-        {
-            self.violations.push(DmaViolation::OutOfBounds {
+    fn refused(&mut self, label: &'static str, write: bool, why: Refused) {
+        self.violations.push(match why {
+            Refused::Untranslated { addr, len } => DmaViolation::TranslationFault {
                 label,
-                addr: paddr,
+                addr,
                 len,
-                ram_len,
-            });
-            return false;
-        }
-        true
-    }
-
-    fn page_chunks(addr: u64, total: usize) -> impl Iterator<Item = (u64, usize, usize)> {
-        let mut cur_iova = addr;
-        let mut offset = 0usize;
-        std::iter::from_fn(move || {
-            if offset >= total {
-                return None;
-            }
-            let page_rem = (PAGE_SIZE - (cur_iova & (PAGE_SIZE - 1))) as usize;
-            let chunk = page_rem.min(total - offset);
-            let item = (cur_iova, offset, chunk);
-            cur_iova = cur_iova.wrapping_add(u64::try_from(chunk).unwrap_or(0));
-            offset += chunk;
-            Some(item)
-        })
-    }
-
-    pub fn read_bytes_translated(
-        &mut self,
-        ram: &mut Ram,
-        xlat: &impl DmaTranslator,
-        label: &'static str,
-        addr: u64,
-        align: u64,
-        out: &mut [u8],
-    ) -> bool {
-        if !self.check_iova(label, addr, out.len(), align, false) {
-            out.fill(0xff);
-            return false;
-        }
-        if out.is_empty() {
-            return true;
-        }
-        for (cur_iova, offset, chunk) in Self::page_chunks(addr, out.len()) {
-            let Some(pa) = xlat.translate(ram, cur_iova, false) else {
-                self.violations.push(DmaViolation::TranslationFault {
-                    label,
-                    addr: cur_iova,
-                    len: chunk,
-                    write: false,
-                });
-                out.fill(0xff);
-                return false;
-            };
-            if !self.check_phys(ram, label, pa, chunk) {
-                out.fill(0xff);
-                return false;
-            }
-            let start = pa as usize;
-            ram.load(start, &mut out[offset..offset + chunk]);
-        }
-        true
-    }
-
-    pub fn write_bytes_translated(
-        &mut self,
-        ram: &mut Ram,
-        xlat: &impl DmaTranslator,
-        label: &'static str,
-        addr: u64,
-        align: u64,
-        data: &[u8],
-    ) -> bool {
-        if !self.check_iova(label, addr, data.len(), align, true) {
-            return false;
-        }
-        if data.is_empty() {
-            return true;
-        }
-        let first_rem = (PAGE_SIZE - (addr & (PAGE_SIZE - 1))) as usize;
-        // Fast path: single-page DMA translates once with no heap allocation.
-        if data.len() <= first_rem {
-            let Some(pa) = xlat.translate(ram, addr, true) else {
-                self.violations.push(DmaViolation::TranslationFault {
-                    label,
-                    addr,
-                    len: data.len(),
-                    write: true,
-                });
-                return false;
-            };
-            if !self.check_phys(ram, label, pa, data.len()) {
-                return false;
-            }
-            let start = pa as usize;
-            ram.store(start, data);
-            return true;
-        }
-        // Multi-page write: translate and validate every page once before copying
-        // so a later-page fault never leaves partial writes behind.
-        let mut segments = Vec::new();
-        for (cur_iova, offset, chunk) in Self::page_chunks(addr, data.len()) {
-            let Some(pa) = xlat.translate(ram, cur_iova, true) else {
-                self.violations.push(DmaViolation::TranslationFault {
-                    label,
-                    addr: cur_iova,
-                    len: chunk,
-                    write: true,
-                });
-                return false;
-            };
-            if !self.check_phys(ram, label, pa, chunk) {
-                return false;
-            }
-            segments.push((pa as usize, offset, chunk));
-        }
-        for (start, offset, chunk) in segments {
-            ram.store(start, &data[offset..offset + chunk]);
-        }
-        true
+                write,
+            },
+            Refused::NotMemory { addr, len } => DmaViolation::OutOfBounds { label, addr, len },
+        });
     }
 
     pub fn read_bytes(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         label: &'static str,
         addr: u64,
         align: u64,
         out: &mut [u8],
     ) -> bool {
-        self.read_bytes_translated(ram, &IdentityDma, label, addr, align, out)
+        let allowed = port.master && self.check_iova(label, addr, out.len(), align, false);
+        if allowed && out.is_empty() {
+            return true;
+        }
+        let read = allowed
+            && port
+                .memory
+                .load_at(addr, out)
+                .map_err(|why| self.refused(label, false, why))
+                .is_ok();
+        if !read {
+            out.fill(0xff);
+        }
+        read
     }
 
     pub fn write_bytes(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         label: &'static str,
         addr: u64,
         align: u64,
         data: &[u8],
     ) -> bool {
-        self.write_bytes_translated(ram, &IdentityDma, label, addr, align, data)
+        if !port.master || !self.check_iova(label, addr, data.len(), align, true) {
+            return false;
+        }
+        data.is_empty()
+            || port
+                .memory
+                .store_at(addr, data)
+                .map_err(|why| self.refused(label, true, why))
+                .is_ok()
     }
 
     pub fn read_u32(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         label: &'static str,
         addr: u64,
         align: u64,
     ) -> Option<u32> {
         let mut buf = [0u8; 4];
-        self.read_bytes(ram, label, addr, align, &mut buf)
+        self.read_bytes(port, label, addr, align, &mut buf)
             .then(|| u32::from_le_bytes(buf))
     }
 
     pub fn write_u32(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         label: &'static str,
         addr: u64,
         align: u64,
         value: u32,
     ) -> bool {
-        self.write_bytes(ram, label, addr, align, &value.to_le_bytes())
+        self.write_bytes(port, label, addr, align, &value.to_le_bytes())
     }
 
     pub fn read_u64(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         label: &'static str,
         addr: u64,
         align: u64,
     ) -> Option<u64> {
         let mut buf = [0u8; 8];
-        self.read_bytes(ram, label, addr, align, &mut buf)
+        self.read_bytes(port, label, addr, align, &mut buf)
             .then(|| u64::from_le_bytes(buf))
     }
 
     pub fn write_u64(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         label: &'static str,
         addr: u64,
         align: u64,
         value: u64,
     ) -> bool {
-        self.write_bytes(ram, label, addr, align, &value.to_le_bytes())
+        self.write_bytes(port, label, addr, align, &value.to_le_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ram;
 
     #[test]
     fn enforces_alignment_bounds_address_limit_and_quiesce() {
         let mut ram = Ram::new(4096);
+        let mut port = DmaPort::new(&mut ram, true);
         let mut dma = DmaBus::new(DmaConfig::BIT32);
 
-        assert!(dma.write_u32(&mut ram, "qh", 0x40, 32, 0xdead_beef));
-        assert_eq!(dma.read_u32(&mut ram, "qh", 0x40, 32), Some(0xdead_beef));
+        assert!(dma.write_u32(&mut port, "qh", 0x40, 32, 0xdead_beef));
+        assert_eq!(dma.read_u32(&mut port, "qh", 0x40, 32), Some(0xdead_beef));
         // Zero-length DMA with unused pointer outside RAM must not panic.
-        assert!(dma.read_bytes(&mut ram, "zlen", 0xffff_0000, 1, &mut []));
+        assert!(dma.read_bytes(&mut port, "zlen", 0xffff_0000, 1, &mut []));
         assert!(dma.violations().is_empty());
 
         // Misaligned 32-byte structure.
-        assert_eq!(dma.read_u32(&mut ram, "qtd", 0x50, 32), None);
+        assert_eq!(dma.read_u32(&mut port, "qtd", 0x50, 32), None);
         // Above 32-bit address limit.
-        assert_eq!(dma.read_u32(&mut ram, "buf", 0x1_0000_0000, 4), None);
+        assert_eq!(dma.read_u32(&mut port, "buf", 0x1_0000_0000, 4), None);
         // Out of RAM bounds (second 2-byte page chunk crosses 4096).
-        assert_eq!(dma.read_u32(&mut ram, "oob", 4094, 1), None);
+        assert_eq!(dma.read_u32(&mut port, "oob", 4094, 1), None);
 
         // Post-handoff trap.
         dma.set_quiesced(true);
-        assert!(!dma.write_u32(&mut ram, "late", 0x40, 4, 0));
+        assert!(!dma.write_u32(&mut port, "late", 0x40, 4, 0));
 
         let violations = dma.take_violations();
         assert_eq!(
@@ -556,7 +433,6 @@ mod tests {
                     label: "oob",
                     addr: 4096,
                     len: 2,
-                    ram_len: 4096,
                 },
                 DmaViolation::AccessAfterHandoff {
                     label: "late",

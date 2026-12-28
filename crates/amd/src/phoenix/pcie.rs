@@ -6,7 +6,8 @@ use femu_nvme::{BAR0_SIZE, Nvme};
 use femu_pci::{Bdf, CMD_BUS_MASTER, Identity, PcieFunction, fabric::bridge_forwards_mmio};
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 
-use super::{AmdGpio, AmdSoc, FchAcpiMmio, IommuTranslator, Retrain, Smn};
+use super::{AmdGpio, AmdSoc, FchAcpiMmio, Retrain, Smn};
+use crate::iommu::{Route, forwarding_bus};
 use crate::smn::{MpioTransferAsk, MpioWork};
 
 register_bitfields![u32,
@@ -334,23 +335,17 @@ impl Port {
         ram: &mut Ram,
         iommus: &std::collections::BTreeMap<u8, crate::iommu::AmdIommu>,
     ) {
-        if self
-            .drive
-            .as_ref()
-            .is_some_and(|drive| drive.has_pending() && drive.pci.in_d0())
+        let bus = self.bus().and(forwarding_bus(&self.root.header));
+        if let Some(drive) = &mut self.drive
+            && drive.pci.in_d0()
             && self.root.in_d0()
-            && self.root.header.command.get() & CMD_BUS_MASTER != 0
-            && let Some(bus) = self.bus()
-            && let Some(iommu) = iommus.get(&self.slot.root.bus)
-            && let Some(drive) = self.drive.as_mut()
         {
-            drive.process_dma(
-                ram,
-                &IommuTranslator {
-                    iommu,
-                    dev_id: u16::from(bus) << 8,
-                },
-            );
+            let route = Route {
+                iommu: iommus.get(&self.slot.root.bus),
+                bus,
+                function: 0,
+            };
+            route.tick(drive, ram);
         }
     }
 }

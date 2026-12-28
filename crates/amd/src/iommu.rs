@@ -5,8 +5,12 @@
 //! Remapping Table Entry (IRTE) lookup for both 32-bit legacy and 128-bit
 //! Guest Virtual APIC (GA) formats.
 
-use femu_bus::{Device, DmaTranslator, Ram, Reg, Width};
+use femu_bus::{
+    Device, DmaBus, DmaPort, DmaTranslator, DmaViolation, Fixed, Memory, Ram, Reg, Translated,
+    Width,
+};
 use femu_pc::lapic::Destination;
+use femu_pci::{CMD_BUS_MASTER, Header, PciDma, PciEndpoint};
 use tock_registers::register_bitfields;
 
 register_bitfields![u64,
@@ -32,6 +36,8 @@ register_bitfields![u64,
         TV OFFSET(1) NUMBITS(1) [],
         MODE OFFSET(9) NUMBITS(3) [],
         ROOT OFFSET(12) NUMBITS(40) [],
+        IR OFFSET(61) NUMBITS(1) [],
+        IW OFFSET(62) NUMBITS(1) [],
     ],
     Dte2 [
         IV OFFSET(0) NUMBITS(1) [],
@@ -174,6 +180,10 @@ pub struct AmdIommu {
     evt_head: u64,
     evt_tail: u64,
     status: u64,
+    /// It stopped at a command it could not read. CmdBufEn starts it again.
+    halted: bool,
+    /// For its own accesses: commands and their completions.
+    dma: DmaBus,
 }
 
 impl Default for AmdIommu {
@@ -196,6 +206,8 @@ impl AmdIommu {
             evt_head: 0,
             evt_tail: 0,
             status: 0,
+            halted: false,
+            dma: DmaBus::default(),
         }
     }
 
@@ -301,12 +313,13 @@ impl AmdIommu {
         }
     }
 
-    pub fn process_commands(&mut self, ram: &mut Ram) {
-        if !self.iommu_enabled() || !self.control().is_set(Control::CMD_BUF_EN) {
+    pub fn process_commands(&mut self, memory: &mut dyn Memory) {
+        if !self.command_buffer_runs() {
             return;
         }
         let len_exp = ((self.cmd_buf_base >> 56) & 0xf).clamp(8, 15);
-        let buf_mask = ((1u64 << len_exp) * 16) - 1;
+        // The pointers count commands of 16 bytes.
+        let buf_mask = ((1u64 << len_exp) * 16) - 16;
         if (self.cmd_head & buf_mask) == (self.cmd_tail & buf_mask) {
             return;
         }
@@ -322,11 +335,20 @@ impl AmdIommu {
                 break;
             }
             let addr = base + head;
-            let command = Reg::<u64, Command::Register>::new(ram.read(addr, Width::B8));
+            let mut port = DmaPort::new(memory, true);
+            let mut dma = self.dma.view(&mut port);
+            let mut raw = [0; 16];
+            if !dma.read_bytes("iommu command", addr, 16, &mut raw) {
+                // 48882 2.5.7: it stops, and the head stays where it is.
+                self.halted = true;
+                break;
+            }
+            let raw = u128::from_le_bytes(raw);
+            let command = Reg::<u64, Command::Register>::new(raw as u64);
             if command.matches_all(Command::OPCODE::CompletionWait) {
                 if command.is_set(Command::COMPLETION_STORE) {
-                    let data = ram.read(addr + 8, Width::B8);
-                    ram.write(command.get() & COMPLETION_ADDRESS, Width::B8, data);
+                    let store = command.get() & COMPLETION_ADDRESS;
+                    dma.write_u64("iommu completion", store, 8, (raw >> 64) as u64);
                 }
                 if command.is_set(Command::COMPLETION_INT) {
                     self.status |= Status::COM_WAIT_INT::SET.value;
@@ -334,6 +356,15 @@ impl AmdIommu {
             }
             self.cmd_head = (head + 16) & buf_mask;
         }
+    }
+
+    fn command_buffer_runs(&self) -> bool {
+        self.iommu_enabled() && self.control().is_set(Control::CMD_BUF_EN) && !self.halted
+    }
+
+    /// Commands and completions that were not in memory.
+    pub fn take_violations(&mut self) -> Vec<DmaViolation> {
+        self.dma.take_violations()
     }
 
     /// Resolve an IOAPIC redirection-table entry through the AMD IOMMU
@@ -374,7 +405,7 @@ impl AmdIommu {
         }
     }
 
-    pub fn translate(&self, ram: &mut Ram, dev_id: u16, iova: u64) -> Option<u64> {
+    fn translate(&self, memory: &dyn Memory, dev_id: u16, iova: u64, write: bool) -> Option<u64> {
         if !self.iommu_enabled() {
             return Some(iova);
         }
@@ -382,13 +413,23 @@ impl AmdIommu {
         if dte_base == 0 {
             return Some(iova);
         }
-        let dw0_raw = ram.read(dte_base + u64::from(dev_id) * 32, Width::B8);
+        let dw0_raw = memory.get(dte_base + u64::from(dev_id) * 32, Width::B8)?;
         let dw0 = Reg::<u64, Dte0::Register>::new(dw0_raw);
         let mode = dw0.read(Dte0::MODE) as u32;
-        // AMD IOMMU spec (Pub #48882) §2.2.2.1: when V=0, bits [127:1] are invalid
-        // and non-interrupt memory transactions pass through untranslated; TV=0 or
-        // Mode=0 on a valid DTE likewise bypasses address translation.
-        if !dw0.is_set(Dte0::VALID) || !dw0.is_set(Dte0::TV) || mode == 0 {
+        // 48882 Table 8: without V everything passes, without TV nothing that
+        // needs a translation does.
+        if !dw0.is_set(Dte0::VALID) {
+            return Some(iova);
+        }
+        if !dw0.is_set(Dte0::TV) {
+            return None;
+        }
+        // The entries on the way all have to permit it.
+        let permission = if write { Dte0::IW::SET } else { Dte0::IR::SET }.value;
+        if dw0_raw & permission == 0 {
+            return None;
+        }
+        if mode == 0 {
             return Some(iova);
         }
         if mode > 6 {
@@ -399,8 +440,8 @@ impl AmdIommu {
         for _ in 0..6 {
             let shift = 12 + (level - 1) * 9;
             let idx = (iova >> shift) & 0x1ff;
-            let pte = Reg::<u64, Pte::Register>::new(ram.read(table + idx * 8, Width::B8));
-            if !pte.is_set(Pte::PRESENT) {
+            let pte = Reg::<u64, Pte::Register>::new(memory.get(table + idx * 8, Width::B8)?);
+            if !pte.is_set(Pte::PRESENT) || pte.get() & permission == 0 {
                 return None;
             }
             let address = pte.get() & ADDRESS;
@@ -428,15 +469,48 @@ impl AmdIommu {
     }
 }
 
-/// Adapts [`AmdIommu`] for a single PCIe requester ID to [`DmaTranslator`].
-pub struct IommuTranslator<'a> {
-    pub iommu: &'a AmdIommu,
-    pub dev_id: u16,
+/// The way from a PCI function up to memory, as it is now.
+pub(crate) struct Route<'a> {
+    /// Of the root bridge above it. Each has one, so without it nothing the
+    /// function asks for is mapped.
+    pub iommu: Option<&'a AmdIommu>,
+    /// The bus it is on, from [`forwarding_bus`].
+    pub bus: Option<u8>,
+    pub function: u8,
 }
 
-impl DmaTranslator for IommuTranslator<'_> {
-    fn translate(&self, ram: &mut Ram, iova: u64, _write: bool) -> Option<u64> {
-        self.iommu.translate(ram, self.dev_id, iova)
+/// The bus below a bridge that forwards DMA from it.
+pub(crate) fn forwarding_bus(bridge: &Header) -> Option<u8> {
+    let [_, secondary, ..] = bridge.bar[2].get().to_le_bytes();
+    let forwards = bridge.command.get() & CMD_BUS_MASTER != 0;
+    (forwards && secondary != 0).then_some(secondary)
+}
+
+impl Route<'_> {
+    /// Runs device 0 function `function` of the bus, with its DMA behind the
+    /// IOMMU and only if it and the bridge are bus masters.
+    pub fn tick(self, endpoint: &mut (impl PciEndpoint + ?Sized), memory: &mut dyn Fixed) {
+        let dev_id = self
+            .bus
+            .map(|bus| u16::from(bus) << 8 | u16::from(self.function));
+        let master = dev_id.is_some() && endpoint.config().command.get() & CMD_BUS_MASTER != 0;
+        let translator = Requester {
+            iommu: self.iommu,
+            dev_id,
+        };
+        let mut memory = Translated { memory, translator };
+        endpoint.tick(&mut PciDma::new(&mut memory, master));
+    }
+}
+
+struct Requester<'a> {
+    iommu: Option<&'a AmdIommu>,
+    dev_id: Option<u16>,
+}
+
+impl DmaTranslator for Requester<'_> {
+    fn translate(&self, memory: &dyn Memory, iova: u64, write: bool) -> Option<u64> {
+        self.iommu?.translate(memory, self.dev_id?, iova, write)
     }
 }
 
@@ -453,9 +527,9 @@ impl Device for AmdIommu {
                     if ctrl.is_set(Control::EVT_LOG_EN) {
                         st.modify(Status::EVT_LOG_RUN::SET);
                     }
-                    if ctrl.is_set(Control::CMD_BUF_EN) {
-                        st.modify(Status::CMD_BUF_RUN::SET);
-                    }
+                }
+                if self.command_buffer_runs() {
+                    st.modify(Status::CMD_BUF_RUN::SET);
                 }
                 st.get()
             }
@@ -476,10 +550,22 @@ impl Device for AmdIommu {
         if let Some(reg) = self.reg_mut(aligned) {
             *reg = (*reg & !mask) | shifted;
         }
+        match aligned {
+            // 48882 2.4 and 2.5: a new base empties the buffer.
+            0x0008 => (self.cmd_head, self.cmd_tail) = (0, 0),
+            0x0010 => (self.evt_head, self.evt_tail) = (0, 0),
+            // MMIO 2020h: a write of 1 starts it again, whatever it was.
+            0x0018 if shifted & Control::CMD_BUF_EN::SET.value != 0 => self.halted = false,
+            _ => {}
+        }
     }
 
     fn reset(&mut self) {
-        *self = Self::with_efr(self.efr);
+        let dma = std::mem::take(&mut self.dma);
+        *self = Self {
+            dma,
+            ..Self::with_efr(self.efr)
+        };
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -493,6 +579,7 @@ mod tests {
 
     #[test]
     fn iommu_translates_page_tables_commands_and_irte_formats() {
+        const READ_WRITE: u64 = Dte0::IR::SET.value | Dte0::IW::SET.value;
         let mut ram = Ram::new(2 * 1024 * 1024);
         let mut iommu = AmdIommu::default();
 
@@ -502,15 +589,21 @@ mod tests {
         ram.write(
             0x1000 + u64::from(dev_id) * 32,
             Width::B8,
-            0x2000 | (2 << 9) | 3,
+            READ_WRITE | 0x2000 | (2 << 9) | 3,
         );
         // Level-2 PDE[0] -> Level-1 PT at 0x3000 (NextLevel=1, P=1).
-        ram.write(0x2000, Width::B8, 0x3000 | (1 << 9) | 1);
+        ram.write(0x2000, Width::B8, READ_WRITE | 0x3000 | (1 << 9) | 1);
         // Level-1 PTE[5] -> GPA 0x1_2000 (NextLevel=0, P=1), mapping IOVA 0x5000..0x5fff.
-        ram.write(0x3000 + 5 * 8, Width::B8, 0x1_2000 | 1);
+        ram.write(0x3000 + 5 * 8, Width::B8, READ_WRITE | 0x1_2000 | 1);
+        // The next page can only be read.
+        ram.write(
+            0x3000 + 6 * 8,
+            Width::B8,
+            Dte0::IR::SET.value | 0x1_3000 | 1,
+        );
 
         // Disabled IOMMU passes IOVA through and does not report CmdBufRun or run commands.
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x5123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x5123, false), Some(0x5123));
         iommu.write(0x0000, Width::B8, 0x1000);
         iommu.write(0x0008, Width::B8, 0x4000 | (8u64 << 56));
         iommu.write(0x0018, Width::B8, Control::CMD_BUF_EN::SET.value); // IommuEn=0
@@ -534,15 +627,20 @@ mod tests {
             Width::B8,
             (Control::IOMMU_EN::SET + Control::CMD_BUF_EN::SET).value,
         );
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x5123), Some(0x1_2123));
-        assert_eq!(iommu.translate(&mut ram, dev_id, 0x6000), None);
+        assert_eq!(iommu.translate(&ram, dev_id, 0x5123, false), Some(0x1_2123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x5123, true), Some(0x1_2123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x6123, false), Some(0x1_3123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x6123, true), None);
+        assert_eq!(iommu.translate(&ram, dev_id, 0x7000, false), None);
         // AMD-Vi spec §2.2.2.1: an invalid DTE (V=0) passes DMA through untranslated.
-        assert_eq!(iommu.translate(&mut ram, 0x0200, 0x5123), Some(0x5123));
+        assert_eq!(iommu.translate(&ram, 0x0200, 0x5123, false), Some(0x5123));
 
         iommu.process_commands(&mut ram);
         assert_eq!(iommu.read(0x2000, Width::B8), 16);
         assert_eq!(ram.read(0x6000, Width::B4), 0xdead_beef);
         assert_eq!(ram.read(0x6004, Width::B4), 0x1234_5678);
+        assert!(iommu.take_violations().is_empty());
+
         assert_ne!(
             iommu.read(0x2020, Width::B4) & Status::CMD_BUF_RUN::SET.value,
             0
@@ -660,5 +758,33 @@ mod tests {
         // reset() preserves the SoC's configured EFR features.
         xt_iommu.reset();
         assert_eq!(xt_iommu.read(0x0030, Width::B8), EFR_X2APIC);
+    }
+
+    #[test]
+    fn a_command_buffer_that_is_not_in_memory_stops_it_until_it_is_enabled_again() {
+        let mut ram = Ram::new(0x2000);
+        let mut iommu = AmdIommu::default();
+        let running = |iommu: &mut AmdIommu| {
+            iommu.read(0x2020, Width::B8) & Status::CMD_BUF_RUN::SET.value != 0
+        };
+        let enabled = (Control::IOMMU_EN::SET + Control::CMD_BUF_EN::SET).value;
+        iommu.write(0x0008, Width::B8, 0x8000_0000 | 8 << 56);
+        iommu.write(0x0018, Width::B8, enabled);
+        iommu.write(0x2008, Width::B8, 32);
+        assert!(running(&mut iommu));
+        iommu.process_commands(&mut ram);
+        iommu.process_commands(&mut ram);
+        assert!(!running(&mut iommu));
+        assert_eq!(iommu.read(0x2000, Width::B8), 0);
+        assert_eq!(iommu.take_violations().len(), 1);
+
+        iommu.write(0x0018, Width::B8, enabled);
+        assert!(running(&mut iommu));
+        iommu.write(0x0008, Width::B8, 0x1000 | 8 << 56);
+        assert_eq!(iommu.read(0x2008, Width::B8), 0);
+        iommu.write(0x2008, Width::B8, 16);
+        iommu.process_commands(&mut ram);
+        assert!(running(&mut iommu));
+        assert_eq!(iommu.read(0x2000, Width::B8), 16);
     }
 }

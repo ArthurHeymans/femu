@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use femu_bus::{
-    Clock, Device, DeviceViolation, DmaBus, DmaConfig, DmaContext, MmioPeripheral, Ram, Reg, Width,
+    Clock, Device, DeviceViolation, DmaBus, DmaConfig, DmaPort, MmioPeripheral, Reg, Width,
 };
 use femu_pci::{
     Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, PcieFunction, QuiesceIssue,
@@ -523,7 +523,7 @@ impl SdhciController {
     }
 
     /// Advance virtual-time state machines and execute scheduled DMA transfers.
-    pub fn process(&mut self, ram: &mut Ram) {
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         let now = self.clock.now();
 
         if let Some(t) = self.reset_clear_at_ns
@@ -554,7 +554,7 @@ impl SdhciController {
 
         if matches!(&self.data_state, DataLineState::DmaScheduled { ready_at_ns, .. } if now >= *ready_at_ns)
         {
-            self.step_dma(ram);
+            self.step_dma(port);
         }
     }
 
@@ -965,7 +965,7 @@ impl SdhciController {
         }
     }
 
-    fn step_dma(&mut self, ram: &mut Ram) {
+    fn step_dma(&mut self, port: &mut DmaPort<'_>) {
         let prev = std::mem::replace(&mut self.data_state, DataLineState::Idle);
         let DataLineState::DmaScheduled {
             checked_mode,
@@ -985,7 +985,7 @@ impl SdhciController {
         }
         if let Some(mode @ (DmaMode::Adma2 | DmaMode::Adma2Bits64)) = mode {
             let is_64bit = matches!(mode, DmaMode::Adma2Bits64);
-            self.execute_adma2(ram, &mut dir, is_64bit, auto_cmd12);
+            self.execute_adma2(port, &mut dir, is_64bit, auto_cmd12);
             return;
         }
 
@@ -1001,7 +1001,7 @@ impl SdhciController {
                 let hit_boundary = chunk > 0 && chunk == to_boundary;
                 if chunk > 0 {
                     let ok = self.dma.write_bytes(
-                        ram,
+                        port,
                         "sdhci_sdma_read",
                         addr,
                         4,
@@ -1044,7 +1044,7 @@ impl SdhciController {
                     let mut tmp = vec![0u8; chunk];
                     let ok = self
                         .dma
-                        .read_bytes(ram, "sdhci_sdma_write", addr, 4, &mut tmp);
+                        .read_bytes(port, "sdhci_sdma_write", addr, 4, &mut tmp);
                     if !ok {
                         if let Some(card) = &mut self.card {
                             card.abort_transfer();
@@ -1076,7 +1076,7 @@ impl SdhciController {
 
     fn execute_adma2(
         &mut self,
-        ram: &mut Ram,
+        port: &mut DmaPort<'_>,
         dir: &mut TransferDir,
         is_64bit: bool,
         auto_cmd12: bool,
@@ -1099,7 +1099,7 @@ impl SdhciController {
             }
             steps += 1;
 
-            let Some(word0) = self.dma.read_u32(ram, "sdhci_adma2_desc", desc_addr, 4) else {
+            let Some(word0) = self.dma.read_u32(port, "sdhci_adma2_desc", desc_addr, 4) else {
                 self.fail_adma(ADMA_ERR_ST_STOP);
                 return;
             };
@@ -1111,7 +1111,7 @@ impl SdhciController {
             let target_addr = if is_64bit {
                 let Some(a) = self
                     .dma
-                    .read_u64(ram, "sdhci_adma2_addr64", desc_addr + 4, 4)
+                    .read_u64(port, "sdhci_adma2_addr64", desc_addr + 4, 4)
                 else {
                     self.fail_adma(ADMA_ERR_ST_STOP);
                     return;
@@ -1120,7 +1120,7 @@ impl SdhciController {
             } else {
                 let Some(a) = self
                     .dma
-                    .read_u32(ram, "sdhci_adma2_addr32", desc_addr + 4, 4)
+                    .read_u32(port, "sdhci_adma2_addr32", desc_addr + 4, 4)
                 else {
                     self.fail_adma(ADMA_ERR_ST_STOP);
                     return;
@@ -1151,7 +1151,7 @@ impl SdhciController {
                     match dir {
                         TransferDir::Read { data, pos } => {
                             if !self.dma.write_bytes(
-                                ram,
+                                port,
                                 "sdhci_adma2_read",
                                 target_addr,
                                 4,
@@ -1165,7 +1165,7 @@ impl SdhciController {
                         TransferDir::Write { buf, .. } => {
                             let mut tmp = vec![0u8; len];
                             if !self.dma.read_bytes(
-                                ram,
+                                port,
                                 "sdhci_adma2_write",
                                 target_addr,
                                 4,
@@ -1552,8 +1552,7 @@ impl PciEndpoint for SdhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.dma.set_bme_enabled(dma.bme_allowed());
-        self.process(dma.ram_mut());
+        self.process(dma);
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -1586,9 +1585,8 @@ impl MmioPeripheral for SdhciController {
         "sdhci_mmio"
     }
 
-    fn tick(&mut self, dma: &mut DmaContext<'_>) {
-        self.dma.set_bme_enabled(true);
-        self.process(dma.ram_mut());
+    fn tick(&mut self, dma: &mut DmaPort<'_>) {
+        self.process(dma);
     }
 
     fn next_event_ns(&self) -> Option<u64> {

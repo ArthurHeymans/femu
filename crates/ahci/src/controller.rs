@@ -5,7 +5,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, Reg, Width};
 use femu_pci::{
     Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
@@ -1041,9 +1041,9 @@ impl AhciController {
     }
 
     /// Processes active port command lists via [`DmaBus`].
-    pub fn process(&mut self, ram: &mut Ram) {
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         self.update_timers();
-        if self.hba_reset_done_ns.is_some() {
+        if self.hba_reset_done_ns.is_some() || !port.is_master() {
             return;
         }
         let now = self.clock.now();
@@ -1085,11 +1085,11 @@ impl AhciController {
                 }
             }
 
-            self.execute_slot(ram, port_idx, slot);
+            self.execute_slot(port, port_idx, slot);
         }
     }
 
-    fn execute_slot(&mut self, ram: &mut Ram, port_idx: usize, slot: u8) {
+    fn execute_slot(&mut self, port: &mut DmaPort<'_>, port_idx: usize, slot: u8) {
         let port_u8 = port_idx as u8;
         let s64a = self.config.s64a;
         let (clb, fb, fre) = {
@@ -1101,11 +1101,11 @@ impl AhciController {
             )
         };
 
-        if !self.dma.read_bytes(ram, "ahci.clb", clb, 1024, &mut []) {
+        if !self.dma.read_bytes(port, "ahci.clb", clb, 1024, &mut []) {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
         }
-        if fre && !self.dma.read_bytes(ram, "ahci.fb", fb, 256, &mut []) {
+        if fre && !self.dma.read_bytes(port, "ahci.fb", fb, 256, &mut []) {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
         }
@@ -1114,7 +1114,7 @@ impl AhciController {
         let mut hdr = CommandHeader::new_zeroed();
         if !self
             .dma
-            .read_bytes(ram, "ahci.cmd_hdr", hdr_addr, 32, hdr.as_mut_bytes())
+            .read_bytes(port, "ahci.cmd_hdr", hdr_addr, 32, hdr.as_mut_bytes())
         {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
@@ -1135,14 +1135,14 @@ impl AhciController {
                     slot,
                     reason: "CFL must be between 5 and 16 DWORDs",
                 });
-            self.fail_port_tfe(ram, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
+            self.fail_port_tfe(port, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
             return;
         }
 
         let mut cfis = RegisterH2d::new_zeroed();
         if !self
             .dma
-            .read_bytes(ram, "ahci.cfis", ctba, 128, cfis.as_mut_bytes())
+            .read_bytes(port, "ahci.cfis", ctba, 128, cfis.as_mut_bytes())
         {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
@@ -1150,7 +1150,7 @@ impl AhciController {
         let mut acmd = [0u8; 16];
         if !self
             .dma
-            .read_bytes(ram, "ahci.acmd", ctba + 0x40, 16, &mut acmd)
+            .read_bytes(port, "ahci.acmd", ctba + 0x40, 16, &mut acmd)
         {
             self.ports[port_idx].activity = PortActivity::ErrorHalted;
             return;
@@ -1164,7 +1164,7 @@ impl AhciController {
                     slot,
                     reason: "CFIS must be H2D Register FIS (0x27)",
                 });
-            self.fail_port_tfe(ram, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
+            self.fail_port_tfe(port, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
             return;
         }
 
@@ -1191,7 +1191,7 @@ impl AhciController {
                         if fre {
                             let d2h = RegisterD2h::reset(sig);
                             let _ = self.dma.write_bytes(
-                                ram,
+                                port,
                                 "ahci.rfis",
                                 fb + 0x40,
                                 4,
@@ -1215,7 +1215,7 @@ impl AhciController {
             let mut region = PhysicalRegion::new_zeroed();
             if !self
                 .dma
-                .read_bytes(ram, "ahci.prdt", entry_addr, 16, region.as_mut_bytes())
+                .read_bytes(port, "ahci.prdt", entry_addr, 16, region.as_mut_bytes())
             {
                 self.ports[port_idx].activity = PortActivity::ErrorHalted;
                 return;
@@ -1243,7 +1243,7 @@ impl AhciController {
             for &(dba, len) in &prdt_entries {
                 if !self
                     .dma
-                    .read_bytes(ram, "ahci.data_out", dba, 2, &mut buf[off..off + len])
+                    .read_bytes(port, "ahci.data_out", dba, 2, &mut buf[off..off + len])
                 {
                     self.ports[port_idx].activity = PortActivity::ErrorHalted;
                     return;
@@ -1321,7 +1321,7 @@ impl AhciController {
                         }
                         let chunk = len.min(read_data.len() - src_off);
                         if !self.dma.write_bytes(
-                            ram,
+                            port,
                             "ahci.data_in",
                             dba,
                             2,
@@ -1344,7 +1344,7 @@ impl AhciController {
                 let prdbc =
                     hdr_addr + std::mem::offset_of!(CommandHeader, bytes_transferred) as u64;
                 let _ = self.dma.write_u32(
-                    ram,
+                    port,
                     "ahci.prdbc",
                     prdbc,
                     4,
@@ -1357,14 +1357,14 @@ impl AhciController {
                             PioSetup::new(status, transferred, transfer == TransferKind::PioIn);
                         let _ =
                             self.dma
-                                .write_bytes(ram, "ahci.psfis", fb + 0x20, 4, pio.as_bytes());
+                                .write_bytes(port, "ahci.psfis", fb + 0x20, 4, pio.as_bytes());
                     }
                     // PIO reads finish with E_Status in the setup FIS itself.
                     if transfer != TransferKind::PioIn {
                         let d2h = RegisterD2h::new(status, 0, sector_count);
                         let _ =
                             self.dma
-                                .write_bytes(ram, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
+                                .write_bytes(port, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
                     }
                 }
 
@@ -1386,7 +1386,7 @@ impl AhciController {
                 }
             }
             CommandOutcome::TaskFileError { status, error } => {
-                self.fail_port_tfe(ram, port_idx, status, error);
+                self.fail_port_tfe(port, port_idx, status, error);
             }
             CommandOutcome::HangBusy => {
                 let p = &mut self.ports[port_idx];
@@ -1396,7 +1396,7 @@ impl AhciController {
         }
     }
 
-    fn fail_port_tfe(&mut self, ram: &mut Ram, port_idx: usize, status: u8, error: u8) {
+    fn fail_port_tfe(&mut self, port: &mut DmaPort<'_>, port_idx: usize, status: u8, error: u8) {
         let s64a = self.config.s64a;
         let (fb, fre) = {
             let p = &self.ports[port_idx];
@@ -1409,7 +1409,7 @@ impl AhciController {
             let d2h = RegisterD2h::new(status, error, 0);
             let _ = self
                 .dma
-                .write_bytes(ram, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
+                .write_bytes(port, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
         }
         let p = &mut self.ports[port_idx];
         p.tfd = u32::from(status) | (u32::from(error) << 8);
@@ -1974,9 +1974,8 @@ impl PciEndpoint for AhciController {
     }
 
     fn tick(&mut self, dma: &mut PciDma<'_>) {
-        self.dma.set_bme_enabled(dma.bme_allowed());
         if self.pci.ahci_selected() {
-            self.process(dma.ram_mut());
+            self.process(dma);
         }
         self.update_irq();
     }

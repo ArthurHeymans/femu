@@ -1,6 +1,6 @@
 //! Strict EHCI (USB 2.0) host controller model with shared topology, DMA, and spec checks.
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
@@ -393,10 +393,6 @@ impl EhciController {
         out
     }
 
-    pub fn set_dma_bme_enabled(&mut self, enabled: bool) {
-        self.dma.set_bme_enabled(enabled);
-    }
-
     pub fn set_handoff_quiesced(&mut self, quiesced: bool) {
         self.dma.set_quiesced(quiesced);
     }
@@ -583,7 +579,7 @@ impl EhciController {
         }
     }
 
-    pub fn process(&mut self, ram: &mut Ram) {
+    pub fn process(&mut self, port: &mut DmaPort<'_>) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
 
@@ -598,7 +594,7 @@ impl EhciController {
         }
 
         if self.usbcmd.is_set(UsbCmd::ASYNC_EN) && self.asynclistaddr != 0 {
-            self.process_async_schedule(ram);
+            self.process_async_schedule(port);
         }
 
         if self.usbcmd.is_set(UsbCmd::ASYNC_ADVANCE_DOORBELL) {
@@ -607,7 +603,7 @@ impl EhciController {
         }
 
         if self.usbcmd.is_set(UsbCmd::PERIODIC_EN) && self.periodiclistbase != 0 {
-            self.process_periodic_schedule(ram);
+            self.process_periodic_schedule(port);
         }
     }
 
@@ -619,14 +615,14 @@ impl EhciController {
         }
     }
 
-    fn process_async_schedule(&mut self, ram: &mut Ram) {
+    fn process_async_schedule(&mut self, port: &mut DmaPort<'_>) {
         let start = self.seg_addr(self.asynclistaddr);
         let mut qh_addr = start;
         for _ in 0..64 {
-            let Some(next_link) = self.dma.read_u32(ram, "ehci_qh_link", qh_addr, 32) else {
+            let Some(next_link) = self.dma.read_u32(port, "ehci_qh_link", qh_addr, 32) else {
                 break;
             };
-            self.execute_qh(ram, qh_addr, false);
+            self.execute_qh(port, qh_addr, false);
             if terminates(next_link) {
                 self.violations
                     .push(Violation::EhciAsyncNotCircular { qh_addr });
@@ -640,7 +636,7 @@ impl EhciController {
         }
     }
 
-    fn process_periodic_schedule(&mut self, ram: &mut Ram) {
+    fn process_periodic_schedule(&mut self, port: &mut DmaPort<'_>) {
         use UsbCmd::FRAME_LIST_SIZE::Value::{Entries256, Entries512, Entries1024};
         let list_len = match self.usbcmd.read_as_enum(UsbCmd::FRAME_LIST_SIZE) {
             Some(Entries512) => 512,
@@ -649,7 +645,7 @@ impl EhciController {
         };
         let frame = (self.frindex >> 3) % list_len;
         let entry_addr = self.seg_addr(self.periodiclistbase) + u64::from(frame) * 4;
-        let Some(mut link) = self.dma.read_u32(ram, "ehci_frame_list", entry_addr, 4) else {
+        let Some(mut link) = self.dma.read_u32(port, "ehci_frame_list", entry_addr, 4) else {
             return;
         };
         for _ in 0..32 {
@@ -661,25 +657,25 @@ impl EhciController {
             if !is_qh || qh_addr == 0 {
                 break;
             }
-            let Some(next_link) = self.dma.read_u32(ram, "ehci_pqh_link", qh_addr, 32) else {
+            let Some(next_link) = self.dma.read_u32(port, "ehci_pqh_link", qh_addr, 32) else {
                 break;
             };
-            self.execute_qh(ram, qh_addr, true);
+            self.execute_qh(port, qh_addr, true);
             link = next_link;
         }
     }
 
-    fn execute_qh(&mut self, ram: &mut Ram, qh_addr: u64, periodic: bool) {
-        let Some(ep_chars) = self.dma.read_u32(ram, "ehci_qh_chars", qh_addr + 4, 4) else {
+    fn execute_qh(&mut self, port: &mut DmaPort<'_>, qh_addr: u64, periodic: bool) {
+        let Some(ep_chars) = self.dma.read_u32(port, "ehci_qh_chars", qh_addr + 4, 4) else {
             return;
         };
-        let Some(ep_caps) = self.dma.read_u32(ram, "ehci_qh_caps", qh_addr + 8, 4) else {
+        let Some(ep_caps) = self.dma.read_u32(port, "ehci_qh_caps", qh_addr + 8, 4) else {
             return;
         };
-        let Some(overlay_next) = self.dma.read_u32(ram, "ehci_qh_next", qh_addr + 16, 4) else {
+        let Some(overlay_next) = self.dma.read_u32(port, "ehci_qh_next", qh_addr + 16, 4) else {
             return;
         };
-        let Some(overlay_token) = self.dma.read_u32(ram, "ehci_qh_token", qh_addr + 24, 4) else {
+        let Some(overlay_token) = self.dma.read_u32(port, "ehci_qh_token", qh_addr + 24, 4) else {
             return;
         };
 
@@ -691,7 +687,7 @@ impl EhciController {
 
         let current = if overlay.is_set(QtdToken::ACTIVE) {
             self.dma
-                .read_u32(ram, "ehci_qh_cur", qh_addr + 12, 4)
+                .read_u32(port, "ehci_qh_cur", qh_addr + 12, 4)
                 .map_or(0, |current| current & LINK_ADDRESS)
         } else {
             0
@@ -704,7 +700,7 @@ impl EhciController {
             return;
         };
 
-        let Some(first_token) = self.dma.read_u32(ram, "ehci_qtd_token", qtd_addr + 8, 4) else {
+        let Some(first_token) = self.dma.read_u32(port, "ehci_qtd_token", qtd_addr + 8, 4) else {
             return;
         };
         if !Reg::<u32, QtdToken::Register>::new(first_token).is_set(QtdToken::ACTIVE) {
@@ -775,13 +771,14 @@ impl EhciController {
 
         let mut toggle = overlay.is_set(QtdToken::TOGGLE);
         for _ in 0..32 {
-            let Some(next_qtd) = self.dma.read_u32(ram, "ehci_qtd", qtd_addr, 32) else {
+            let Some(next_qtd) = self.dma.read_u32(port, "ehci_qtd", qtd_addr, 32) else {
                 break;
             };
-            let Some(alt_next_qtd) = self.dma.read_u32(ram, "ehci_qtd_alt", qtd_addr + 4, 4) else {
+            let Some(alt_next_qtd) = self.dma.read_u32(port, "ehci_qtd_alt", qtd_addr + 4, 4)
+            else {
                 break;
             };
-            let Some(token) = self.dma.read_u32(ram, "ehci_qtd_tok", qtd_addr + 8, 4) else {
+            let Some(token) = self.dma.read_u32(port, "ehci_qtd_tok", qtd_addr + 8, 4) else {
                 break;
             };
             let mut token = Reg::<u32, QtdToken::Register>::new(token);
@@ -806,13 +803,13 @@ impl EhciController {
             for (i, slot) in bufs.iter_mut().enumerate() {
                 let Some(lo) =
                     self.dma
-                        .read_u32(ram, "ehci_qtd_buf", qtd_addr + 12 + (i as u64) * 4, 4)
+                        .read_u32(port, "ehci_qtd_buf", qtd_addr + 12 + (i as u64) * 4, 4)
                 else {
                     return;
                 };
                 let hi = if self.config.ac64 {
                     match self.dma.read_u32(
-                        ram,
+                        port,
                         "ehci_qtd_buf_hi",
                         qtd_addr + 32 + (i as u64) * 4,
                         4,
@@ -839,7 +836,7 @@ impl EhciController {
                 },
                 pid,
                 total_bytes,
-                |out| Self::read_qtd_buffer(&mut self.dma, ram, &bufs, out),
+                |out| Self::read_qtd_buffer(&mut self.dma, port, &bufs, out),
             );
             toggle = next_toggle;
             token.modify(QtdToken::TOGGLE.val(toggle.into()));
@@ -849,14 +846,15 @@ impl EhciController {
                 TransferResult::Done(data) => {
                     let (copied, short) = if pid == Some(Pid::In) {
                         let c = data.len().min(total_bytes);
-                        if c > 0 && !Self::write_qtd_buffer(&mut self.dma, ram, &bufs, &data[..c]) {
+                        if c > 0 && !Self::write_qtd_buffer(&mut self.dma, port, &bufs, &data[..c])
+                        {
                             token.modify(
                                 QtdToken::STATUS.val(0)
                                     + QtdToken::HALTED::SET
                                     + QtdToken::TRANSACTION_ERROR::SET,
                             );
                             self.dma
-                                .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, token.get());
+                                .write_u32(port, "ehci_qtd_err", qtd_addr + 8, 4, token.get());
                             self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                             break;
                         }
@@ -867,18 +865,18 @@ impl EhciController {
                     let remaining = (total_bytes - copied) as u32;
                     token.modify(QtdToken::STATUS.val(0) + QtdToken::LENGTH.val(remaining));
                     self.dma
-                        .write_u32(ram, "ehci_qtd_wb", qtd_addr + 8, 4, token.get());
+                        .write_u32(port, "ehci_qtd_wb", qtd_addr + 8, 4, token.get());
                     let next = if short && !terminates(alt_next_qtd) {
                         alt_next_qtd
                     } else {
                         next_qtd
                     };
                     self.dma
-                        .write_u32(ram, "ehci_qh_cur_wb", qh_addr + 12, 4, qtd_addr as u32);
+                        .write_u32(port, "ehci_qh_cur_wb", qh_addr + 12, 4, qtd_addr as u32);
                     self.dma
-                        .write_u32(ram, "ehci_qh_next_wb", qh_addr + 16, 4, next);
+                        .write_u32(port, "ehci_qh_next_wb", qh_addr + 16, 4, next);
                     self.dma
-                        .write_u32(ram, "ehci_qh_tok_wb", qh_addr + 24, 4, token.get());
+                        .write_u32(port, "ehci_qh_tok_wb", qh_addr + 24, 4, token.get());
                     if token.is_set(QtdToken::INTERRUPT) {
                         self.usbsts_w1c.modify(UsbSts::INTERRUPT::SET);
                     }
@@ -897,11 +895,11 @@ impl EhciController {
                     };
                     token.modify(QtdToken::STATUS.val(0) + QtdToken::HALTED::SET + cause);
                     self.dma
-                        .write_u32(ram, "ehci_qtd_err", qtd_addr + 8, 4, token.get());
+                        .write_u32(port, "ehci_qtd_err", qtd_addr + 8, 4, token.get());
                     self.dma
-                        .write_u32(ram, "ehci_qh_cur_wb", qh_addr + 12, 4, qtd_addr as u32);
+                        .write_u32(port, "ehci_qh_cur_wb", qh_addr + 12, 4, qtd_addr as u32);
                     self.dma
-                        .write_u32(ram, "ehci_qh_tok_wb", qh_addr + 24, 4, token.get());
+                        .write_u32(port, "ehci_qh_tok_wb", qh_addr + 24, 4, token.get());
                     self.usbsts_w1c.modify(UsbSts::ERROR::SET);
                     break;
                 }
@@ -909,10 +907,15 @@ impl EhciController {
         }
     }
 
-    fn read_qtd_buffer(dma: &mut DmaBus, ram: &mut Ram, bufs: &[u64; 5], out: &mut [u8]) -> bool {
+    fn read_qtd_buffer(
+        dma: &mut DmaBus,
+        port: &mut DmaPort<'_>,
+        bufs: &[u64; 5],
+        out: &mut [u8],
+    ) -> bool {
         let mut done = 0;
         for (addr, len) in qtd_chunks(bufs, out.len()) {
-            if !dma.read_bytes(ram, "ehci_data_out", addr, 1, &mut out[done..done + len]) {
+            if !dma.read_bytes(port, "ehci_data_out", addr, 1, &mut out[done..done + len]) {
                 return false;
             }
             done += len;
@@ -920,10 +923,15 @@ impl EhciController {
         done == out.len()
     }
 
-    fn write_qtd_buffer(dma: &mut DmaBus, ram: &mut Ram, bufs: &[u64; 5], data: &[u8]) -> bool {
+    fn write_qtd_buffer(
+        dma: &mut DmaBus,
+        port: &mut DmaPort<'_>,
+        bufs: &[u64; 5],
+        data: &[u8],
+    ) -> bool {
         let mut done = 0;
         for (addr, len) in qtd_chunks(bufs, data.len()) {
-            if !dma.write_bytes(ram, "ehci_data_in", addr, 1, &data[done..done + len]) {
+            if !dma.write_bytes(port, "ehci_data_in", addr, 1, &data[done..done + len]) {
                 return false;
             }
             done += len;
@@ -1036,6 +1044,7 @@ impl Device for EhciController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use femu_bus::Ram;
 
     #[test]
     fn intx_line_tracks_usbsts_usbintr_cmd_disable_and_reset() {
@@ -1102,7 +1111,6 @@ mod tests {
             ..EhciConfig::intel_pch(1)
         };
         let mut ehci = EhciController::with_shared_bus(config, Clock::new(), bus);
-        ehci.set_dma_bme_enabled(true);
         // The pages below the segment are never touched, so they cost nothing.
         let mut ram = Ram::new(SEGMENT as usize + 0x4000);
         let mut put = |addr: u64, value: u32| ram.write(SEGMENT + addr, Width::B4, value.into());
@@ -1116,7 +1124,7 @@ mod tests {
         ehci.write(0x30, Width::B4, 1);
         ehci.write(0x38, Width::B4, 0x1000);
         ehci.write(0x20, Width::B4, 0x21);
-        ehci.process(&mut ram);
+        ehci.process(&mut DmaPort::new(&mut ram, true));
 
         let token =
             Reg::<u32, QtdToken::Register>::new(ram.read(SEGMENT + 0x2008, Width::B4) as u32);

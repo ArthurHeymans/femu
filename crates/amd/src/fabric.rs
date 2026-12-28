@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use femu_bus::{Device, FaultSpace, Faults, Hit, Latch, Ram, Width};
+use femu_bus::{Device, DmaViolation, FaultSpace, Faults, Hit, Latch, Ram, Width};
 use femu_pc::CpuTopology;
 use femu_pc::ioapic::IoApic;
 use femu_pci::{Header, Identity, PcieFunction};
@@ -872,6 +872,14 @@ impl<S: SmnNode> ServerFabric<S> {
                 iommu.iommu.process_commands(ram);
             }
         }
+    }
+
+    /// What the IOMMUs of this fabric tried to reach in vain.
+    pub fn take_iommu_violations(&mut self) -> Vec<DmaViolation> {
+        let slots = self.rbs.values_mut().filter_map(|rb| rb.iommu.as_mut());
+        slots
+            .flat_map(|slot| slot.iommu.take_violations())
+            .collect()
     }
 
     /// Resolves a redirection entry of the FCH IOAPIC through the IOMMU of

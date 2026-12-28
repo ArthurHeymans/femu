@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, Latch, Line, Ram, Width};
+use femu_bus::{Clock, Device, DmaPort, Latch, Line, Ram, Width};
 use femu_pc::ioapic::IoApic;
 use femu_pc::tpm::{
     Tpm2Config, Tpm2Crb, Tpm2CrbConfig, Tpm2Engine, Tpm2Tis, Tpm2TisConfig, TpmViolation,
@@ -967,7 +967,7 @@ impl AmdTpm {
 
     pub fn tick(&mut self, ram: &mut Ram) {
         match self {
-            Self::Crb(crb) => crb.tick(ram),
+            Self::Crb(crb) => crb.tick(&mut DmaPort::new(ram, true)),
             Self::Tis(tis) => tis.tick(),
         }
     }
