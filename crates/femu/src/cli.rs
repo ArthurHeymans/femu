@@ -1,5 +1,6 @@
 //! Command-line parsing and board-capability validation.
 
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -139,6 +140,8 @@ options:
                            ^ and the hex bits that read inverted, stuck, or lost for
                            writes. It begins after <healthy> accesses and ends after
                            <broken> more
+  --check-dma <ns>         make a command to --disk take <ns> and report what the processor
+                           does to its memory meanwhile (x60 with --x60-ahci, x220, t430, leopard)
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -610,6 +613,8 @@ pub struct Options {
     pub fast_forward: bool,
     pub jitter: Option<u64>,
     pub faults: femu_bus::Faults,
+    /// How long a SATA command takes when its memory is watched.
+    pub check_dma: Option<u64>,
     pub vga: bool,
     pub sockets: femu_amd::fabric::SocketCount,
     pub mmconf_base: Option<u64>,
@@ -878,6 +883,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut fast_forward = false;
     let mut jitter = None;
     let mut faults: Vec<femu_bus::Fault> = Vec::new();
+    let mut check_dma = None;
     let mut vga = false;
     let mut sockets = None;
     let mut mmconf_base = None;
@@ -963,6 +969,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--fast-forward" => fast_forward = true,
             "--jitter" => jitter = Some(value()?.parse().map_err(|e| format!("{arg}: {e}"))?),
             "--fault" => faults.push(value()?.parse()?),
+            "--check-dma" => {
+                let latency: NonZeroU64 = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+                check_dma = Some(latency.get());
+            }
             "--vga" => vga = true,
             "--cores" => {
                 let n: usize = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -1193,6 +1203,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         fast_forward,
         jitter,
         faults: femu_bus::Faults::new(faults),
+        check_dma,
         vga,
         sockets: sockets.unwrap_or(match board {
             Board::Turin2d24tm3 => femu_amd::fabric::SocketCount::Two,
@@ -1267,6 +1278,14 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     let name = caps.name;
 
+    let ahci = matches!(options.board, Board::X220 | Board::T430 | Board::Leopard)
+        || options.board == Board::X60 && options.x60_ahci;
+    if options.check_dma.is_some() && !ahci {
+        return Err(format!("--check-dma: no AHCI controller on {name}"));
+    }
+    if options.check_dma.is_some() && options.disk.is_none() {
+        return Err("--check-dma needs --disk".into());
+    }
     if options.smt && !caps.smt {
         return Err(format!("--smt: {} models one thread per core", caps.name));
     }

@@ -15,7 +15,9 @@ pub use violation::AhciViolation;
 #[cfg(test)]
 mod tests {
     use femu_bus::{Clock, Device, DmaPort, DmaViolation, Ram, Width};
-    use femu_pci::{Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, EndpointViolation, PciFabric};
+    use femu_pci::{
+        Bdf, CMD_BUS_MASTER, CMD_MEM_ENABLE, EndpointViolation, PciEndpoint, PciFabric,
+    };
 
     use super::*;
     use crate::device::{ATA_CMD_READ_DMA_EXT, ATA_CMD_WRITE_DMA_EXT};
@@ -103,6 +105,84 @@ mod tests {
         regs.write(0x110, Width::B4, 1);
         regs.write(8, Width::B4, 1);
         assert!(!irq.level());
+    }
+
+    /// Two commands, and a processor that touches their memory too early.
+    #[test]
+    fn check_dma_reports_accesses_to_the_memory_of_running_commands() {
+        const LATENCY: u64 = 50_000;
+        const HEADERS: u64 = 0x1000;
+        const TABLES: [u64; 2] = [0x3000, 0x3200];
+        const BUFFERS: [u64; 2] = [0x4000, 0x5000];
+        let clock = Clock::new();
+        let mut cfg = AhciConfig::intel_ich9(1);
+        cfg.intel_pcs_quirk = false;
+        cfg.stop_delay_ns = 1_000;
+        let mut hba = AhciController::new(cfg, clock.clone());
+        hba.attach(0, AhciDevice::Sata(SataDisk::new("DISK", vec![7; 4096])));
+        let loans = hba.check_dma(LATENCY);
+        let mut ram = Ram::new(65536);
+        hba.write(4, Width::B4, 1 << 31);
+        hba.process(&mut DmaPort::new(&mut ram, true));
+        setup_port(&mut hba, 0, HEADERS, 0x2000);
+        for slot in 0..2 {
+            let (table, buffer) = (TABLES[slot], BUFFERS[slot]);
+            write_cmd_header(&mut ram, HEADERS, slot as u8, false, 1, table);
+            let fis = 0x008027 | (u64::from(ATA_CMD_READ_DMA_EXT) << 16);
+            ram.write(table, Width::B4, fis);
+            ram.write(table + 0xc, Width::B4, 1);
+            write_prdt(&mut ram, table, 0, buffer, 512);
+        }
+        let access = |addr: u64, write| loans.check(addr..addr + 4, write, || "CPU 0".into());
+        let found = |hba: &mut AhciController| -> Vec<String> {
+            let found = hba.take_violations();
+            found.iter().map(ToString::to_string).collect()
+        };
+
+        // Slot 1 starts first and is not put off by slot 0.
+        hba.write(0x138, Width::B4, 1 << 1);
+        hba.process(&mut DmaPort::new(&mut ram, true));
+        clock.advance(LATENCY / 2);
+        hba.write(0x138, Width::B4, 1 << 0);
+        access(HEADERS + 2 * 32, true); // the header of a free slot
+        access(TABLES[1], false);
+        assert_eq!(found(&mut hba), [""; 0]);
+        // A command that waits for its turn may not change either.
+        hba.process(&mut DmaPort::new(&mut ram, true));
+        access(TABLES[0] + 0x80, true);
+        assert_eq!(found(&mut hba).len(), 1);
+        access(HEADERS + 8, true);
+        access(BUFFERS[1] + 508, false);
+        access(BUFFERS[1] + 508, false);
+        access(TABLES[1] + 0x80, true);
+        assert_eq!(
+            found(&mut hba),
+            [
+                "AHCI port 0 slot 0: CPU 0 wrote 0x1008 in the command header 0x1000..0x1020 before it was done",
+                "AHCI port 0 slot 1: CPU 0 read 0x51fc in the data buffer 0x5000..0x5200 before it was done",
+                "AHCI port 0 slot 1: CPU 0 wrote 0x3280 in the command table 0x3200..0x3290 before it was done",
+            ]
+        );
+        clock.advance(LATENCY / 2);
+        hba.tick(&mut femu_pci::PciDma::new(&mut ram, true));
+        assert_eq!(hba.read(0x138, Width::B4), 1);
+        assert_eq!(ram.read(BUFFERS[1], Width::B1), 7);
+        access(BUFFERS[1], false);
+        access(HEADERS + 32, true);
+        assert_eq!(found(&mut hba), [""; 0]);
+
+        // Aborting slot 0 clears PxCI at once, but the list stops later.
+        hba.tick(&mut femu_pci::PciDma::new(&mut ram, true));
+        let cmd = hba.read(0x118, Width::B4);
+        hba.write(0x118, Width::B4, cmd & !1);
+        assert_eq!(hba.read(0x138, Width::B4), 0);
+        access(BUFFERS[0], true);
+        assert_eq!(found(&mut hba).len(), 1);
+        // The driver sees the list stop and goes on at once.
+        clock.advance(1_000);
+        assert_eq!(hba.read(0x118, Width::B4) & 1 << 15, 0);
+        access(BUFFERS[0], false);
+        assert_eq!(found(&mut hba), [""; 0]);
     }
 
     #[test]

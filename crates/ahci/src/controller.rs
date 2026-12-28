@@ -5,12 +5,13 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, Reg, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, LoanUse, Loans, Reg, Width};
 use femu_pci::{
     Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
 };
 
+use tock_registers::fields::Field;
 use tock_registers::register_bitfields;
 use zerocopy::{FromZeros, IntoBytes};
 
@@ -529,6 +530,100 @@ enum LinkStage {
     Offline,
 }
 
+/// The number of a command in [`Loans`].
+fn task(port_idx: usize, slot: u8) -> u32 {
+    port_idx as u32 * 32 + u32::from(slot)
+}
+
+fn port_and_slot(task: u32) -> (u8, u8) {
+    ((task / 32) as u8, (task % 32) as u8)
+}
+
+/// A command as software left it in memory.
+struct Command {
+    header: CommandHeader,
+    table: u64,
+    fis: RegisterH2d,
+    packet: [u8; 16],
+    /// Address and length of each buffer, after [`read_regions`](Self::read_regions).
+    regions: Vec<(u64, usize)>,
+    interrupt: bool,
+}
+
+enum BadCommand {
+    /// The controller could not read it. [`DmaBus`] knows why.
+    Unreadable,
+    Malformed(&'static str),
+}
+
+impl Command {
+    const REGIONS: u64 = 0x80;
+
+    fn read(dma: &mut DmaBus, port: &mut DmaPort<'_>, header_at: u64) -> Result<Self, BadCommand> {
+        // Without 64-bit addressing the upper halves are reserved.
+        let mask = dma.config().max_addr;
+        let mut read = |label, at, align, out: &mut [u8]| {
+            dma.read_bytes(port, label, at, align, out)
+                .then_some(())
+                .ok_or(BadCommand::Unreadable)
+        };
+        let mut header = CommandHeader::new_zeroed();
+        read("ahci.cmd_hdr", header_at, 32, header.as_mut_bytes())?;
+        if !(5..=16).contains(&HeaderFlags::CFL.read(header.flags.get())) {
+            return Err(BadCommand::Malformed("CFL must be between 5 and 16 DWORDs"));
+        }
+        let table = header.table_address.get() & mask;
+        let mut command = Self {
+            header,
+            table,
+            fis: RegisterH2d::new_zeroed(),
+            packet: [0; 16],
+            regions: Vec::new(),
+            interrupt: false,
+        };
+        read("ahci.cfis", table, 128, command.fis.as_mut_bytes())?;
+        // The table is in memory, so these sums do not overflow.
+        read("ahci.acmd", table + 0x40, 16, &mut command.packet)?;
+        if command.fis.kind != 0x27 {
+            let reason = "CFIS must be H2D Register FIS (0x27)";
+            return Err(BadCommand::Malformed(reason));
+        }
+        Ok(command)
+    }
+
+    /// Reads the buffers, up to one that the controller cannot read.
+    fn read_regions(&mut self, dma: &mut DmaBus, port: &mut DmaPort<'_>) -> Result<(), BadCommand> {
+        let mask = dma.config().max_addr;
+        for index in 0..u64::from(self.header.prdt_length.get()) {
+            let mut region = PhysicalRegion::new_zeroed();
+            let at = self.table + Self::REGIONS + index * size_of::<PhysicalRegion>() as u64;
+            if !dma.read_bytes(port, "ahci.prdt", at, 16, region.as_mut_bytes()) {
+                return Err(BadCommand::Unreadable);
+            }
+            let flags = region.flags.get();
+            let len = RegionFlags::BYTE_COUNT.read(flags) as usize + 1;
+            let start = region.data_address.get() & mask;
+            self.regions.push((start, len));
+            self.interrupt |= RegionFlags::INTERRUPT.is_set(flags);
+        }
+        Ok(())
+    }
+
+    fn has(&self, flag: Field<u16, HeaderFlags::Register>) -> bool {
+        flag.is_set(self.header.flags.get())
+    }
+
+    /// AHCI 1.3.1 §10.4.1 Software Reset: H2D Register FIS with C=0.
+    fn is_reset(&self) -> bool {
+        self.fis.flags & 0x80 == 0
+    }
+
+    fn table(&self) -> std::ops::Range<u64> {
+        let regions = self.regions.len() * size_of::<PhysicalRegion>();
+        self.table..self.table + Self::REGIONS + regions as u64
+    }
+}
+
 /// Lifecycle state of an AHCI port's link/signature/command engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortActivity {
@@ -578,6 +673,8 @@ struct PortState {
     clo_done_at_ns: Option<u64>,
     /// Pending command latency `(slot, ready_at_ns)`.
     pending_cmd: Option<(u8, u64)>,
+    /// The commands in `ci` whose table and buffers are in [`Loans`].
+    lent: u32,
     soft_reset: SoftReset,
     /// The capabilities in `PxCMD` as firmware wrote them.
     setup: Option<u32>,
@@ -613,6 +710,7 @@ impl PortState {
             fr_clear_at_ns: None,
             clo_done_at_ns: None,
             pending_cmd: None,
+            lent: 0,
             soft_reset: SoftReset::Idle,
             setup: None,
         }
@@ -711,6 +809,8 @@ pub struct AhciController {
     pub pci: AhciPci,
     clock: Clock,
     dma: DmaBus,
+    /// With [`check_dma`](Self::check_dma), the memory that commands use.
+    loans: Option<Loans>,
     irq_line: Option<Line>,
     pcs: Rc<RefCell<PcsState>>,
     violations: Rc<RefCell<Vec<AhciViolation>>>,
@@ -776,6 +876,7 @@ impl AhciController {
             pci,
             clock,
             dma: DmaBus::new(dma_cfg),
+            loans: None,
             irq_line: None,
             pcs,
             violations,
@@ -796,6 +897,74 @@ impl AhciController {
     pub fn with_irq_line(mut self, line: Line) -> Self {
         self.irq_line = Some(line);
         self
+    }
+
+    /// Makes commands of the attached drives take `latency_ns` and keeps
+    /// account of the memory they use meanwhile. Without a latency a command
+    /// is done before the processor can get anything wrong.
+    pub fn check_dma(&mut self, latency_ns: u64) -> Loans {
+        for device in self.ports.iter_mut().filter_map(|p| p.device.as_mut()) {
+            device.faults_mut().command_latency_ns = latency_ns;
+        }
+        self.loans.get_or_insert_default().clone()
+    }
+
+    /// Lends the table of a command, and as much of the buffers as it
+    /// transfers. SeaBIOS leaves an entry of 4 MiB at address 0 in commands
+    /// without data. The model does not know how much a packet transfers.
+    fn lend_command(&self, loans: &Loans, port: &mut DmaPort<'_>, port_idx: usize, slot: u8) {
+        // What is wrong with the command is reported when it executes.
+        let mut dma = DmaBus::new(self.dma.config());
+        let header_at = self.command_header(port_idx, slot);
+        let Ok(mut command) = Command::read(&mut dma, port, header_at) else {
+            return;
+        };
+        if !command.is_reset() && command.read_regions(&mut dma, port).is_err() {
+            return;
+        }
+        let task = task(port_idx, slot);
+        loans.lend(task, "command table", command.table(), LoanUse::Reads);
+        let mut left = match &self.ports[port_idx].device {
+            Some(AhciDevice::Sata(disk)) if !command.is_reset() => disk.transfer_len(&command.fis),
+            _ => 0,
+        };
+        let usage = if command.has(HeaderFlags::WRITE) {
+            LoanUse::Reads
+        } else {
+            LoanUse::Writes
+        };
+        for &(start, len) in &command.regions {
+            let len = len.min(left);
+            left -= len;
+            if len > 0 {
+                let range = start..start.saturating_add(len as u64);
+                loans.lend(task, "data buffer", range, usage);
+            }
+        }
+    }
+
+    /// Takes back the memory of commands that ended. One that software aborts
+    /// uses its memory until the command list stops (PxCMD.CR). So does one
+    /// that failed, because its bit in PxCI stays set until then.
+    fn return_memory(&mut self) {
+        let Some(loans) = &self.loans else {
+            return;
+        };
+        for port in &mut self.ports {
+            port.lent &= port.ci;
+        }
+        loans.keep(|task| {
+            let (port_idx, slot) = port_and_slot(task);
+            let port = &self.ports[usize::from(port_idx)];
+            port.ci & 1 << slot != 0 || port.cr_clear_at_ns.is_some()
+        });
+    }
+
+    fn command_header(&self, port_idx: usize, slot: u8) -> u64 {
+        let port = &self.ports[port_idx];
+        // PxCLBU is read-only 0 without 64-bit addressing.
+        let list = u64::from(port.clbu) << 32 | u64::from(port.clb);
+        list.saturating_add(u64::from(slot) * size_of::<CommandHeader>() as u64)
     }
 
     fn update_irq(&mut self) {
@@ -835,6 +1004,12 @@ impl AhciController {
         let mut out = std::mem::take(&mut *self.violations.borrow_mut());
         for v in self.dma.take_violations() {
             out.push(AhciViolation::Dma(v));
+        }
+        if let Some(loans) = &self.loans {
+            out.extend(loans.take_violations().into_iter().map(|access| {
+                let (port, slot) = port_and_slot(access.task);
+                AhciViolation::CommandMemoryInUse { port, slot, access }
+            }));
         }
         out
     }
@@ -997,6 +1172,7 @@ impl AhciController {
                 p.activity = PortActivity::Ready;
             }
         }
+        self.return_memory();
     }
 
     pub fn next_event_ns(&self) -> Option<u64> {
@@ -1064,7 +1240,19 @@ impl AhciController {
                 continue;
             }
 
-            let slot = ci.trailing_zeros() as u8;
+            if let Some(loans) = &self.loans {
+                let new = ci & !self.ports[port_idx].lent;
+                for slot in (0..32).filter(|slot| new & 1 << slot != 0) {
+                    self.lend_command(loans, port, port_idx, slot);
+                }
+                self.ports[port_idx].lent = ci;
+            }
+
+            // A command that started ends before the next one starts.
+            let started = self.ports[port_idx].pending_cmd.map(|(slot, _)| slot);
+            let slot = started
+                .filter(|slot| ci & 1 << slot != 0)
+                .unwrap_or(ci.trailing_zeros() as u8);
             let latency = self.ports[port_idx]
                 .device
                 .as_ref()
@@ -1110,68 +1298,30 @@ impl AhciController {
             return;
         }
 
-        let hdr_addr = clb + u64::from(slot) * size_of::<CommandHeader>() as u64;
-        let mut hdr = CommandHeader::new_zeroed();
-        if !self
-            .dma
-            .read_bytes(port, "ahci.cmd_hdr", hdr_addr, 32, hdr.as_mut_bytes())
-        {
-            self.ports[port_idx].activity = PortActivity::ErrorHalted;
-            return;
-        }
-        let address_mask = if s64a { u64::MAX } else { u64::from(u32::MAX) };
-        let ctba = hdr.table_address.get() & address_mask;
-        let flags = hdr.flags.get();
-        let cfl = HeaderFlags::CFL.read(flags);
-        let atapi_flag = HeaderFlags::ATAPI.is_set(flags);
-        let is_write = HeaderFlags::WRITE.is_set(flags);
-        let prdtl = hdr.prdt_length.get();
-
-        if !(5..=16).contains(&cfl) {
-            self.violations
-                .borrow_mut()
-                .push(AhciViolation::InvalidCommand {
+        let hdr_addr = self.command_header(port_idx, slot);
+        let mut command = match Command::read(&mut self.dma, port, hdr_addr) {
+            Ok(command) => command,
+            Err(BadCommand::Unreadable) => {
+                self.ports[port_idx].activity = PortActivity::ErrorHalted;
+                return;
+            }
+            Err(BadCommand::Malformed(reason)) => {
+                let violation = AhciViolation::InvalidCommand {
                     port: port_u8,
                     slot,
-                    reason: "CFL must be between 5 and 16 DWORDs",
-                });
-            self.fail_port_tfe(port, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
-            return;
-        }
+                    reason,
+                };
+                self.violations.borrow_mut().push(violation);
+                self.fail_port_tfe(port, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
+                return;
+            }
+        };
+        let atapi_flag = command.has(HeaderFlags::ATAPI);
+        let is_write = command.has(HeaderFlags::WRITE);
 
-        let mut cfis = RegisterH2d::new_zeroed();
-        if !self
-            .dma
-            .read_bytes(port, "ahci.cfis", ctba, 128, cfis.as_mut_bytes())
-        {
-            self.ports[port_idx].activity = PortActivity::ErrorHalted;
-            return;
-        }
-        let mut acmd = [0u8; 16];
-        if !self
-            .dma
-            .read_bytes(port, "ahci.acmd", ctba + 0x40, 16, &mut acmd)
-        {
-            self.ports[port_idx].activity = PortActivity::ErrorHalted;
-            return;
-        }
-
-        if cfis.kind != 0x27 {
-            self.violations
-                .borrow_mut()
-                .push(AhciViolation::InvalidCommand {
-                    port: port_u8,
-                    slot,
-                    reason: "CFIS must be H2D Register FIS (0x27)",
-                });
-            self.fail_port_tfe(port, port_idx, ATA_STS_DRDY | ATA_STS_ERR, 0x04);
-            return;
-        }
-
-        // AHCI 1.3.1 §10.4.1 Software Reset: H2D Register FIS with C=0.
-        if (cfis.flags & 0x80) == 0 {
-            let srst = (cfis.control & 0x04) != 0;
-            let clear_bsy = HeaderFlags::CLEAR_BUSY.is_set(flags);
+        if command.is_reset() {
+            let srst = (command.fis.control & 0x04) != 0;
+            let clear_bsy = command.has(HeaderFlags::CLEAR_BUSY);
             let p = &mut self.ports[port_idx];
             if srst {
                 p.soft_reset = SoftReset::Asserted;
@@ -1208,39 +1358,28 @@ impl AhciController {
             return;
         }
 
-        let mut prdt_entries = Vec::with_capacity(usize::from(prdtl));
-        let mut any_ioc = false;
-        for idx in 0..usize::from(prdtl) {
-            let entry_addr = ctba + 0x80 + (idx as u64) * size_of::<PhysicalRegion>() as u64;
-            let mut region = PhysicalRegion::new_zeroed();
-            if !self
-                .dma
-                .read_bytes(port, "ahci.prdt", entry_addr, 16, region.as_mut_bytes())
-            {
-                self.ports[port_idx].activity = PortActivity::ErrorHalted;
-                return;
-            }
-            let dba = region.data_address.get() & address_mask;
-            let dbc_raw = RegionFlags::BYTE_COUNT.read(region.flags.get());
-            if dbc_raw & 1 == 0 {
-                self.violations
-                    .borrow_mut()
-                    .push(AhciViolation::InvalidCommand {
-                        port: port_u8,
-                        slot,
-                        reason: "PRDT DBC byte count must be even (bit 0 == 1)",
-                    });
-            }
-            let byte_count = (dbc_raw + 1) as usize;
-            any_ioc |= RegionFlags::INTERRUPT.is_set(region.flags.get());
-            prdt_entries.push((dba, byte_count));
+        let readable = command.read_regions(&mut self.dma, port).is_ok();
+        let cfis = &command.fis;
+        let prdt_entries = &command.regions;
+        for _ in prdt_entries.iter().filter(|(_, len)| len % 2 != 0) {
+            self.violations
+                .borrow_mut()
+                .push(AhciViolation::InvalidCommand {
+                    port: port_u8,
+                    slot,
+                    reason: "PRDT DBC byte count must be even (bit 0 == 1)",
+                });
+        }
+        if !readable {
+            self.ports[port_idx].activity = PortActivity::ErrorHalted;
+            return;
         }
 
         let write_data = if is_write {
             let total: usize = prdt_entries.iter().map(|(_, len)| *len).sum();
             let mut buf = vec![0u8; total];
             let mut off = 0;
-            for &(dba, len) in &prdt_entries {
+            for &(dba, len) in prdt_entries {
                 if !self
                     .dma
                     .read_bytes(port, "ahci.data_out", dba, 2, &mut buf[off..off + len])
@@ -1266,7 +1405,7 @@ impl AhciController {
                             reason: "ATAPI bit set in CommandHeader for SATA disk",
                         });
                 }
-                disk.execute_fis(&cfis, write_data.as_deref())
+                disk.execute_fis(cfis, write_data.as_deref())
             }
             Some(AhciDevice::Atapi(drive)) => match cfis.command {
                 ATA_CMD_IDENTIFY_PACKET => {
@@ -1292,7 +1431,7 @@ impl AhciController {
                             });
                     }
                     // Both DMA (feature_l & 1 == 1) and PIO (feature_l & 1 == 0) PACKET commands are valid.
-                    drive.execute_packet(&acmd)
+                    drive.execute_packet(&command.packet)
                 }
                 _ => CommandOutcome::TaskFileError {
                     status: ATA_STS_DRDY | ATA_STS_ERR,
@@ -1315,7 +1454,7 @@ impl AhciController {
                 let mut transferred: usize = 0;
                 if !is_write && !read_data.is_empty() {
                     let mut src_off = 0;
-                    for &(dba, len) in &prdt_entries {
+                    for &(dba, len) in prdt_entries {
                         if src_off >= read_data.len() {
                             break;
                         }
@@ -1335,7 +1474,7 @@ impl AhciController {
                     }
                 } else if is_write {
                     let expected = match self.ports[port_idx].device.as_ref() {
-                        Some(AhciDevice::Sata(disk)) => disk.write_byte_len(&cfis),
+                        Some(AhciDevice::Sata(disk)) => disk.write_byte_len(cfis),
                         _ => 0,
                     };
                     transferred = write_data.as_ref().map_or(0, |buf| expected.min(buf.len()));
@@ -1377,7 +1516,7 @@ impl AhciController {
                         p.is.modify(PxIs::DHRS::SET);
                     }
                 }
-                if any_ioc {
+                if command.interrupt {
                     p.is.modify(PxIs::DPS::SET);
                 }
                 if p.is.get() & p.ie != 0 {
@@ -1793,7 +1932,16 @@ impl AhciController {
                         });
                     return;
                 }
+                let issued = value & !p.ci;
                 p.ci |= value;
+                if let Some(loans) = &self.loans {
+                    for slot in (0..32).filter(|slot| issued & 1 << slot != 0) {
+                        let at = self.command_header(port_idx, slot);
+                        let end = at.saturating_add(size_of::<CommandHeader>() as u64);
+                        let task = task(port_idx, slot);
+                        loans.lend(task, "command header", at..end, LoanUse::Reads);
+                    }
+                }
             }
             PX_SNTF => {
                 p.sntf &= !value;
@@ -1862,6 +2010,7 @@ impl Device for AhciController {
             let reg = rel % PORT_SIZE;
             self.write_port_reg(port_idx, reg, write_val);
         }
+        self.return_memory();
         self.update_irq();
     }
 
@@ -1878,6 +2027,7 @@ impl Device for AhciController {
         for port in &mut self.ports {
             port.reset_hw(supports_sss);
         }
+        self.return_memory();
         self.update_irq();
     }
 }
@@ -1977,6 +2127,7 @@ impl PciEndpoint for AhciController {
         if self.pci.ahci_selected() {
             self.process(dma);
         }
+        self.return_memory();
         self.update_irq();
     }
 

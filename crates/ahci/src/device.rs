@@ -362,6 +362,22 @@ impl SataDisk {
         }
     }
 
+    /// How many bytes a command moves in either direction.
+    pub(crate) fn transfer_len(&self, fis: &RegisterH2d) -> usize {
+        match fis.command {
+            ATA_CMD_IDENTIFY => 512,
+            ATA_CMD_READ_DMA_EXT
+            | ATA_CMD_READ_DMA
+            | ATA_CMD_READ_SECTORS_EXT
+            | ATA_CMD_READ_SECTORS => {
+                let (lba, count) = decode_ata_lba_count(fis);
+                self.byte_range(lba, count).map_or(0, |(_, len)| len)
+            }
+            ATA_CMD_TRUSTED_RECEIVE | ATA_CMD_TRUSTED_RECEIVE_DMA => decode_trusted(fis).1,
+            _ => self.write_byte_len(fis),
+        }
+    }
+
     fn byte_range(&self, lba: u64, count: u32) -> Option<(usize, usize)> {
         let end_lba = lba.checked_add(u64::from(count))?;
         if end_lba > self.sector_count() {

@@ -154,6 +154,25 @@ check with it.
 `--max-instructions` with `--save-flash` cuts the power at any point; boot the
 saved image to see what firmware makes of a half-written flash.
 
+## Checking who owns DMA memory
+
+A SATA command normally ends before firmware can do anything wrong. With
+`--check-dma <ns>` it takes that long, and femu reports when the processor
+writes to the command's header, table or buffers meanwhile, or reads a buffer
+that the disk still has to fill:
+
+```sh
+femu x60.rom --machine x60 --spd 50=ddr2.spd --x60-ahci --disk disk.img \
+    --no-trace --max-instructions 4000000000 --check-dma 20000
+```
+
+The reports are with the violations of the PCI endpoint at the end of the run.
+Each gives the address of the instruction. Only loads and stores count, not
+running code from a buffer that is still being filled. femu looks at the table
+and buffers of a new command up to 64 instructions after it is issued. This
+does not show missing memory barriers or cache flushes, because femu has no
+caches that DMA bypasses. The run takes about twice as long.
+
 ## Testing Intel flash writes
 
 A BIOS-only build padded with `ff` has no Intel Flash Descriptor. On an X61

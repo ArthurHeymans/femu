@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::fmt;
 
-use femu_bus::DmaViolation;
+use femu_bus::{DmaViolation, LoanViolation};
 use femu_pci::DeviceViolation;
 
 /// Any AHCI hardware, PCI, or protocol contract violation caught during emulation.
@@ -65,6 +65,12 @@ pub enum AhciViolation {
         port: u8,
         slot: u8,
         reason: &'static str,
+    },
+    /// Software touched memory of a command that was still running.
+    CommandMemoryInUse {
+        port: u8,
+        slot: u8,
+        access: LoanViolation,
     },
 }
 
@@ -130,6 +136,11 @@ impl fmt::Display for AhciViolation {
             Self::InvalidCommand { port, slot, reason } => {
                 write!(f, "AHCI port {port} slot {slot}: invalid command: {reason}")
             }
+            Self::CommandMemoryInUse {
+                port,
+                slot,
+                ref access,
+            } => write!(f, "AHCI port {port} slot {slot}: {access}"),
         }
     }
 }
