@@ -1,19 +1,7 @@
-pci endpoint 00:1f.2 violations (18):
-  00:1f.2 (ahci): AHCI port 0 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 0 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 0 write at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 1 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 1 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 1 write at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 2 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 2 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 2 write at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 3 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 3 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 3 write at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 4 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 4 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 4 write at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 5 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 5 read at 0x18 while GHC.AE == 0
-  00:1f.2 (ahci): AHCI port 5 write at 0x18 while GHC.AE == 0
+pci endpoint 00:1f.2 violations (6):
+  00:1f.2 (ahci): AHCI unimplemented port 3 read at 0x18
+  00:1f.2 (ahci): AHCI unimplemented port 3 write at 0x18
+  00:1f.2 (ahci): AHCI unimplemented port 4 read at 0x18
+  00:1f.2 (ahci): AHCI unimplemented port 4 write at 0x18
+  00:1f.2 (ahci): AHCI unimplemented port 5 read at 0x18
+  00:1f.2 (ahci): AHCI unimplemented port 5 write at 0x18

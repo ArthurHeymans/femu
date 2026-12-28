@@ -271,6 +271,8 @@ pub struct SnbThinkPadOptions {
     pub disk: Option<Vec<u8>>,
     pub pxe: Option<(String, Vec<u8>)>,
     pub nic_link: LinkMode,
+    /// No firmware runs to set up the chipset.
+    pub direct_kernel: bool,
 }
 
 /// Static hardware description of a Sandy Bridge / Ivy Bridge ThinkPad.
@@ -353,7 +355,12 @@ pub fn build_snb_thinkpad(
     let mut ahci = AhciConfig::intel_cougar_point(6);
     ahci.pci_identity.device = spec.sata_device;
     ahci.pci_identity.revision = spec.pch_revision;
-    ahci.ports_implemented = spec.sata_ports_implemented;
+    if opts.direct_kernel {
+        ahci.ports_implemented = spec.sata_ports_implemented;
+    } else {
+        ahci.ports_implemented = 0;
+        ahci = ahci.set_up_by_firmware();
+    }
     pch::attach_ahci(&mut chipset, SATA, ahci, Some(2), opts.disk, clock.clone());
 
     if let Some(pci_identity) = spec.xhci {

@@ -123,6 +123,43 @@ mod tests {
         assert_eq!(pci.read(0xa4, Width::B4), 0x0055_55aa);
     }
 
+    /// As Libreboot and the vendor BIOS of the X220 do it, and Linux after.
+    #[test]
+    fn firmware_sets_up_the_ports_once_before_it_enables_ahci() {
+        const HOT_PLUG: u64 = 1 << 18;
+        const RESERVED: u64 = 1 << 20;
+        let clock = Clock::new();
+        let config = AhciConfig::intel_cougar_point(6).set_up_by_firmware();
+        let mut ctrl = AhciController::new(config, clock.clone());
+        ctrl.write(0x0c, Width::B4, 0x07);
+        for port in 0..2 {
+            let cmd = ctrl.read(0x118 + 0x80 * port, Width::B4);
+            let hot_plug = if port == 1 { HOT_PLUG } else { 0 };
+            ctrl.write(0x118 + 0x80 * port, Width::B4, cmd | hot_plug);
+        }
+        assert!(ctrl.take_violations().is_empty());
+        assert_eq!(ctrl.read(0x298, Width::B4), 0);
+        assert_eq!(ctrl.take_violations().len(), 1, "port 3 is not in PI");
+
+        ctrl.write(0x04, Width::B4, 1 << 31);
+        ctrl.write(0x04, Width::B4, 1 << 31 | 1);
+        clock.advance(ctrl.next_event_ns().unwrap());
+        ctrl.write(0x04, Width::B4, 1 << 31);
+        ctrl.write(0x0c, Width::B4, 0x3f);
+        ctrl.write(0x118, Width::B4, HOT_PLUG);
+        assert_eq!(ctrl.read(0x0c, Width::B4), 0x07);
+        assert_eq!(ctrl.read(0x118, Width::B4) & HOT_PLUG, 0);
+        assert_eq!(ctrl.read(0x198, Width::B4) & HOT_PLUG, HOT_PLUG);
+        ctrl.write(0x218, Width::B4, HOT_PLUG | RESERVED);
+        let set_up = ctrl.read(0x218, Width::B4) & (HOT_PLUG | RESERVED);
+        assert_eq!(set_up, HOT_PLUG);
+
+        // Any other use of a port still needs GHC.AE.
+        ctrl.write(0x04, Width::B4, 0);
+        ctrl.write(0x118, Width::B4, 1 << 1);
+        assert_eq!(ctrl.take_violations().len(), 1);
+    }
+
     #[test]
     fn intel_pcs_quirk_and_sss_gate_link_until_enabled() {
         let clock = Clock::new();

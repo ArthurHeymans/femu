@@ -394,6 +394,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     disk,
                     pxe: setup::read_pxe(options, "boot.efi")?,
                     nic_link: options.nic_link,
+                    direct_kernel: options.kernel.is_some(),
                 },
             );
             if options.kernel.is_some() {

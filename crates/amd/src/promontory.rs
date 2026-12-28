@@ -84,7 +84,7 @@ pub fn promontory_sata_config() -> AhciConfig {
         decoy_bars: false,
         intel_pcs_quirk: false,
         abar_len: femu_ahci::AHCI_MMIO_LEN,
-        pi_writable: false,
+        firmware_setup: None,
         pcs_enable_mask: 0,
         pcs_oob_retry: false,
         intel_sir: false,
