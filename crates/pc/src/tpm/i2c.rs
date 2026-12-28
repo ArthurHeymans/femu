@@ -39,6 +39,16 @@ const GSC_STS_EXPECT: u8 = 1 << 3;
 
 const GSC_MAX_BURST: usize = 63;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Locality {
+    Inactive,
+    /// Not granted for this many more reads of `ACCESS`.
+    Requested {
+        reads: u32,
+    },
+    Active,
+}
+
 /// Configuration for [`GscI2cTpm`].
 #[derive(Debug, Clone)]
 pub struct GscI2cConfig {
@@ -48,6 +58,8 @@ pub struct GscI2cConfig {
     pub irq_pin: Option<u16>,
     /// Cr50 (`0x0028_1ae0`), Ti50 DT (`0x504a_6666`), or Ti50 OT (`0x5066_6666`).
     pub did_vid: u32,
+    /// How many reads of `ACCESS` after a request still show no active locality.
+    pub locality_grant_reads: u32,
     /// Number of initial I2C writes that return `I2cAbort::AddressNack` (wake-from-sleep quirk).
     pub wake_nack_count: u32,
     /// Minimum guard time in nanoseconds between consecutive I2C transfers when
@@ -67,6 +79,7 @@ impl Default for GscI2cConfig {
             address: GscI2cTpm::DEFAULT_ADDR,
             irq_pin: None,
             did_vid: 0x0028_1ae0, // Cr50
+            locality_grant_reads: 0,
             wake_nack_count: 2,
             guard_time_ns: 2_500_000, // 2.5 ms
             burst_size: 32,
@@ -97,7 +110,7 @@ pub struct GscI2cTpm {
     write_buf: Vec<u8>,
     selected_reg: u8,
     read_buf: VecDeque<u8>,
-    locality_active: bool,
+    locality: Locality,
     state: GscState,
     tx: Vec<u8>,
     rx: VecDeque<u8>,
@@ -121,7 +134,7 @@ impl GscI2cTpm {
             write_buf: Vec::new(),
             selected_reg: 0,
             read_buf: VecDeque::new(),
-            locality_active: false,
+            locality: Locality::Inactive,
             state: GscState::Idle,
             tx: Vec::new(),
             rx: VecDeque::new(),
@@ -172,8 +185,13 @@ impl GscI2cTpm {
         self.read_buf.clear();
         match reg {
             GSC_REG_ACCESS => {
+                self.locality = match self.locality {
+                    Locality::Requested { reads: 0 } => Locality::Active,
+                    Locality::Requested { reads } => Locality::Requested { reads: reads - 1 },
+                    state => state,
+                };
                 let mut v = GSC_ACCESS_VALID;
-                if self.locality_active {
+                if self.locality == Locality::Active {
                     v |= GSC_ACCESS_ACTIVE_LOCALITY;
                 }
                 self.read_buf.push_back(v);
@@ -245,11 +263,13 @@ impl GscI2cTpm {
         match reg {
             GSC_REG_ACCESS => {
                 let b = payload[0];
-                if b & GSC_ACCESS_REQUEST_USE != 0 {
-                    self.locality_active = true;
+                if b & GSC_ACCESS_REQUEST_USE != 0 && self.locality == Locality::Inactive {
+                    self.locality = Locality::Requested {
+                        reads: self.config.locality_grant_reads,
+                    };
                 }
                 if b & GSC_ACCESS_ACTIVE_LOCALITY != 0 {
-                    self.locality_active = false;
+                    self.locality = Locality::Inactive;
                     self.state = GscState::Idle;
                     self.tx.clear();
                     self.rx.clear();
