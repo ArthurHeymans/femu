@@ -1,14 +1,12 @@
 //! Strict OHCI (USB 1.1) host controller model with shared topology, Done Queue,
 //! two-page CBP/BE DMA, and 1 ms frame timing.
 
-use std::collections::BTreeMap;
-
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Ram, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
-use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
-use crate::transaction::{self, Pid, Target};
+use crate::bus::{PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::transaction::{self, Endpoints, Pid, Target};
 use crate::violation::Violation;
 
 /// OHCI MMIO BAR0 window size (4 KiB).
@@ -70,6 +68,7 @@ register_bitfields![u32,
             In = 2,
         ],
         SKIP OFFSET(14) NUMBITS(1) [],
+        MAX_PACKET OFFSET(16) NUMBITS(11) [],
     ],
     EdHead [
         HALTED OFFSET(0) NUMBITS(1) [],
@@ -81,6 +80,9 @@ register_bitfields![u32,
             Out = 1,
             In = 2,
         ],
+        TOGGLE OFFSET(24) NUMBITS(1) [],
+        /// `TOGGLE` counts, not the carry of the ED.
+        TOGGLE_FROM_TD OFFSET(25) NUMBITS(1) [],
         CONDITION OFFSET(28) NUMBITS(4) [
             NoError = 0,
             Stall = 4,
@@ -112,7 +114,7 @@ pub struct OhciController {
     fm_interval: u32,
     fm_number: u32,
     last_frame_ns: u64,
-    pipes: BTreeMap<u8, ControlPipe>,
+    endpoints: Endpoints,
 }
 
 impl OhciController {
@@ -152,7 +154,7 @@ impl OhciController {
             fm_interval: 0x0000_2edf,
             fm_number: 0,
             last_frame_ns: 0,
-            pipes: BTreeMap::new(),
+            endpoints: Endpoints::default(),
         }
     }
 
@@ -303,7 +305,7 @@ impl OhciController {
         self.bulk_head_ed = 0;
         self.done_head = 0;
         self.fm_number = 0;
-        self.pipes.clear();
+        self.endpoints.clear();
         let mut bus = self.bus.borrow_mut();
         for i in 0..usize::from(self.num_ports) {
             if let Some(port) = bus.ports.get_mut(self.port_offset + i)
@@ -405,7 +407,10 @@ impl OhciController {
                         break;
                     }
                     let td_addr = u64::from(head);
-                    let Some((next_td, halt)) = self.execute_td(ram, td_addr, ed) else {
+                    let carry =
+                        Reg::<u32, EdHead::Register>::new(head_p).is_set(EdHead::TOGGLE_CARRY);
+                    let Some((next_td, halt, carry)) = self.execute_td(ram, td_addr, ed, carry)
+                    else {
                         break;
                     };
                     // Link retired TD onto Done Queue.
@@ -413,9 +418,8 @@ impl OhciController {
                         .write_u32(ram, "ohci_td_done_link", td_addr + 8, 4, self.done_head);
                     self.done_head = td_addr as u32;
 
-                    let toggle =
-                        Reg::<u32, EdHead::Register>::new(head_p).read(EdHead::TOGGLE_CARRY);
-                    let flags = EdHead::HALTED.val(halt.into()) + EdHead::TOGGLE_CARRY.val(toggle);
+                    let flags =
+                        EdHead::HALTED.val(halt.into()) + EdHead::TOGGLE_CARRY.val(carry.into());
                     head_p = (next_td & LINK_ADDRESS) | flags.value;
                     self.dma
                         .write_u32(ram, "ohci_ed_head_wb", ed_addr + 8, 4, head_p);
@@ -454,7 +458,8 @@ impl OhciController {
         ram: &mut Ram,
         td_addr: u64,
         ed: Reg<u32, EdControl::Register>,
-    ) -> Option<(u32, bool)> {
+        carry: bool,
+    ) -> Option<(u32, bool, bool)> {
         let ctrl = self.dma.read_u32(ram, "ohci_td_ctrl", td_addr, 16)?;
         let mut ctrl = Reg::<u32, TdControl::Register>::new(ctrl);
         let cbp = self.dma.read_u32(ram, "ohci_td_cbp", td_addr + 4, 4)?;
@@ -475,22 +480,29 @@ impl OhciController {
         let Some(segs) = Self::td_segments(cbp, be) else {
             self.violations
                 .push(Violation::OhciMalformedTd { td_addr, cbp, be });
-            return Some((next_td, true));
+            return Some((next_td, true, carry));
         };
         let total_len = segs[0].1 + segs[1].1;
 
         let endpoint = ed.read(EdControl::ENDPOINT) as u8;
-        let result = if endpoint == 0 && pid == Some(Pid::Setup) && total_len != 8 {
-            TransferResult::TransactionError
+        let toggle = if ctrl.is_set(TdControl::TOGGLE_FROM_TD) {
+            ctrl.is_set(TdControl::TOGGLE)
+        } else {
+            carry
+        };
+        let (result, carry) = if endpoint == 0 && pid == Some(Pid::Setup) && total_len != 8 {
+            (TransferResult::TransactionError, carry)
         } else {
             transaction::run(
                 &self.bus,
-                &mut self.pipes,
+                &mut self.endpoints,
                 &mut self.violations,
                 Target {
                     owner: self.owner,
                     address: ed.read(EdControl::DEVICE) as u8,
                     endpoint,
+                    max_packet: ed.read(EdControl::MAX_PACKET) as usize,
+                    toggle,
                 },
                 pid,
                 total_len,
@@ -518,7 +530,7 @@ impl OhciController {
                             ctrl.modify(TdControl::CONDITION::DeviceNotResponding);
                             self.dma
                                 .write_u32(ram, "ohci_td_err", td_addr, 4, ctrl.get());
-                            return Some((next_td, true));
+                            return Some((next_td, true, carry));
                         }
                         done += take;
                     }
@@ -532,12 +544,16 @@ impl OhciController {
                 } else {
                     0
                 };
-                ctrl.modify(TdControl::CONDITION::NoError);
+                ctrl.modify(
+                    TdControl::CONDITION::NoError
+                        + TdControl::TOGGLE_FROM_TD::SET
+                        + TdControl::TOGGLE.val(carry.into()),
+                );
                 self.dma
                     .write_u32(ram, "ohci_td_wb", td_addr, 4, ctrl.get());
                 self.dma
                     .write_u32(ram, "ohci_td_cbp_wb", td_addr + 4, 4, new_cbp);
-                Some((next_td, false))
+                Some((next_td, false, carry))
             }
             TransferResult::Stall | TransferResult::Babble | TransferResult::TransactionError => {
                 ctrl.modify(match result {
@@ -547,7 +563,7 @@ impl OhciController {
                 });
                 self.dma
                     .write_u32(ram, "ohci_td_err", td_addr, 4, ctrl.get());
-                Some((next_td, true))
+                Some((next_td, true, carry))
             }
         }
     }

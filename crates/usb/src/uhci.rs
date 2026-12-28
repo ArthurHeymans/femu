@@ -1,13 +1,11 @@
 //! Strict UHCI (USB 1.1) host controller model with shared topology and 1 ms frame timing.
 
-use std::collections::BTreeMap;
-
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
-use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
-use crate::transaction::{self, Pid, Target};
+use crate::bus::{PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::transaction::{self, Endpoints, Pid, Target};
 use crate::violation::Violation;
 
 /// UHCI I/O BAR4 window size (32 bytes).
@@ -72,6 +70,7 @@ register_bitfields![u32,
         ],
         DEVICE OFFSET(8) NUMBITS(7) [],
         ENDPOINT OFFSET(15) NUMBITS(4) [],
+        TOGGLE OFFSET(19) NUMBITS(1) [],
         /// Encoded like `ACTUAL_LENGTH`.
         MAX_LENGTH OFFSET(21) NUMBITS(11) [],
     ],
@@ -95,7 +94,7 @@ pub struct UhciController {
     frbaseadd: u32,
     sofmod: u8,
     last_frame_ns: u64,
-    pipes: BTreeMap<u8, ControlPipe>,
+    endpoints: Endpoints,
 }
 
 impl UhciController {
@@ -130,7 +129,7 @@ impl UhciController {
             frbaseadd: 0,
             sofmod: SOFMOD_RESET,
             last_frame_ns: 0,
-            pipes: BTreeMap::new(),
+            endpoints: Endpoints::default(),
         }
     }
 
@@ -295,7 +294,7 @@ impl UhciController {
         self.frnum = 0;
         self.frbaseadd = 0;
         self.sofmod = SOFMOD_RESET;
-        self.pipes.clear();
+        self.endpoints.clear();
         self.update_irq();
         let mut bus = self.bus.borrow_mut();
         for i in 0..2 {
@@ -394,14 +393,17 @@ impl UhciController {
             len => len as usize + 1,
         };
 
-        let result = transaction::run(
+        // A TD is one packet, and software sets the toggle of each.
+        let (result, _) = transaction::run(
             &self.bus,
-            &mut self.pipes,
+            &mut self.endpoints,
             &mut self.violations,
             Target {
                 owner: self.owner,
                 address: token.read(TdToken::DEVICE) as u8,
                 endpoint: token.read(TdToken::ENDPOINT) as u8,
+                max_packet: max_len,
+                toggle: token.is_set(TdToken::TOGGLE),
             },
             pid,
             max_len,

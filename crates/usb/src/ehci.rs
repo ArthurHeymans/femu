@@ -1,13 +1,11 @@
 //! Strict EHCI (USB 2.0) host controller model with shared topology, DMA, and spec checks.
 
-use std::collections::BTreeMap;
-
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, Line, Ram, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
-use crate::bus::{ControlPipe, PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
-use crate::transaction::{self, Pid, Target};
+use crate::bus::{PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::transaction::{self, Endpoints, Pid, Target};
 use crate::violation::Violation;
 
 /// EHCI MMIO register window size (1 KiB BAR 0).
@@ -92,6 +90,9 @@ register_bitfields![u32,
             Low = 1,
             High = 2,
         ],
+        /// The toggle comes from the qTD, not from the overlay.
+        TOGGLE_CONTROL OFFSET(14) NUMBITS(1) [],
+        MAX_PACKET OFFSET(16) NUMBITS(11) [],
         NAK_RELOAD OFFSET(28) NUMBITS(4) [],
     ],
     EndpointCapabilities [
@@ -113,6 +114,7 @@ register_bitfields![u32,
         ],
         INTERRUPT OFFSET(15) NUMBITS(1) [],
         LENGTH OFFSET(16) NUMBITS(15) [],
+        TOGGLE OFFSET(31) NUMBITS(1) [],
     ],
 ];
 
@@ -300,7 +302,7 @@ pub struct EhciController {
     asynclistaddr: u32,
     configflag: u32,
 
-    pipes: BTreeMap<u8, ControlPipe>,
+    endpoints: Endpoints,
     last_frame_ns: u64,
 }
 
@@ -345,7 +347,7 @@ impl EhciController {
             periodiclistbase: 0,
             asynclistaddr: 0,
             configflag: 0,
-            pipes: BTreeMap::new(),
+            endpoints: Endpoints::default(),
             last_frame_ns: 0,
         }
     }
@@ -556,7 +558,7 @@ impl EhciController {
         self.periodiclistbase = 0;
         self.asynclistaddr = 0;
         self.configflag = 0;
-        self.pipes.clear();
+        self.endpoints.clear();
         self.update_irq();
         let num = usize::from(self.config.num_ports);
         let has_companions = self.config.companions > 0;
@@ -771,6 +773,7 @@ impl EhciController {
             }
         }
 
+        let mut toggle = overlay.is_set(QtdToken::TOGGLE);
         for _ in 0..32 {
             let Some(next_qtd) = self.dma.read_u32(ram, "ehci_qtd", qtd_addr, 32) else {
                 break;
@@ -795,6 +798,9 @@ impl EhciController {
                         QtdToken::PID::Value::Setup => Pid::Setup,
                     });
             let total_bytes = token.read(QtdToken::LENGTH) as usize;
+            if chars.is_set(EndpointCharacteristics::TOGGLE_CONTROL) {
+                toggle = token.is_set(QtdToken::TOGGLE);
+            }
 
             let mut bufs = [0u64; 5];
             for (i, slot) in bufs.iter_mut().enumerate() {
@@ -820,19 +826,23 @@ impl EhciController {
                 *slot = (u64::from(hi) << 32) | u64::from(lo);
             }
 
-            let result = transaction::run(
+            let (result, next_toggle) = transaction::run(
                 &self.bus,
-                &mut self.pipes,
+                &mut self.endpoints,
                 &mut self.violations,
                 Target {
                     owner: PortOwner::Ehci,
                     address: dev_addr,
                     endpoint,
+                    max_packet: chars.read(EndpointCharacteristics::MAX_PACKET) as usize,
+                    toggle,
                 },
                 pid,
                 total_bytes,
                 |out| Self::read_qtd_buffer(&mut self.dma, ram, &bufs, out),
             );
+            toggle = next_toggle;
+            token.modify(QtdToken::TOGGLE.val(toggle.into()));
 
             match result {
                 TransferResult::Nak => break,

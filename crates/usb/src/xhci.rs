@@ -1,7 +1,9 @@
 //! Strict xHCI (USB 3.x) host controller model with shared topology, Intel PCH
 //! routing, AMD FCH 64-byte contexts, and external PCIe personalities.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use femu_bus::{
     Clock, Device, DmaBus, DmaConfig, DmaTranslator, DmaView, IdentityDma, Line, Ram, Reg,
@@ -328,6 +330,7 @@ pub struct XhciController {
     config: XhciConfig,
     clock: Clock,
     dma: DmaBus,
+    late_completion: Rc<Cell<bool>>,
     irq_line: Option<Line>,
     violations: Vec<Violation>,
 
@@ -417,6 +420,7 @@ impl XhciController {
             config,
             clock,
             dma,
+            late_completion: Rc::default(),
             irq_line: None,
             violations: Vec::new(),
             usbcmd: Reg::new(0),
@@ -565,6 +569,12 @@ impl XhciController {
 
     pub fn next_event_ns(&self) -> Option<u64> {
         self.bus.borrow().next_event_ns()
+    }
+
+    /// Set it to complete a command nobody waits for any more, as a controller
+    /// does after its driver timed out and went on.
+    pub fn late_completion(&self) -> Rc<Cell<bool>> {
+        Rc::clone(&self.late_completion)
     }
 
     fn context_stride(&self) -> u64 {
@@ -763,6 +773,15 @@ impl XhciController {
 
         if !self.usbcmd.is_set(UsbCmd::RS) {
             return;
+        }
+
+        if self.event_ring_base != 0 && self.event_ring_size != 0 && self.late_completion.take() {
+            let event = EventTrb::CommandCompletion {
+                trb_addr: 0,
+                cc: CompletionCode::Success,
+                slot_id: 0,
+            };
+            self.post_event(ram, xlat, event);
         }
 
         // Emit Port Status Change events (TRB type 34) once per 0->1 change-bit transition.
