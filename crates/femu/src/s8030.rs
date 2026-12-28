@@ -77,6 +77,7 @@ pub fn run(
                     None,
                 );
             }
+            print_violations("iommu violation", cs.fabric.take_iommu_violations());
             print_violations("gpio violation", cs.gpio.take_violations());
         },
     )

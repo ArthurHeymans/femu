@@ -181,6 +181,7 @@ pub fn run(
             {
                 eprintln!("venice mailbox log error: {e}");
             }
+            print_violations("venice iommu violation", cs.fabric.take_iommu_violations());
             print_violations("venice gpio violation", cs.fch_gpio.take_violations());
             print_violations("venice xhci violation", cs.xhci.take_violations());
         },

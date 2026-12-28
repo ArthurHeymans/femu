@@ -1158,7 +1158,7 @@ pub struct Am4 {
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
-    iommu: AmdIommu,
+    pub iommu: AmdIommu,
     pub tpm: AmdTpm,
     sw_smi: Rc<RefCell<SwSmiState>>,
     apm_port: ApmPort,

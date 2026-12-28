@@ -96,6 +96,7 @@ pub fn run(
                     Some(slot),
                 );
             }
+            print_violations("iommu violation", cs.take_iommu_violations());
             print_violations("gpio violation", cs.gpio.take_violations());
             for (bdf, violation) in cs.take_xhci_violations() {
                 eprintln!(

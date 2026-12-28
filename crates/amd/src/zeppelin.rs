@@ -1165,7 +1165,7 @@ pub struct Zeppelin {
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
-    iommu: AmdIommu,
+    pub iommu: AmdIommu,
     sw_smi: Rc<RefCell<SwSmiState>>,
     apm_port: ApmPort,
     fch_smi_sts: FchSmiStatusMmio,

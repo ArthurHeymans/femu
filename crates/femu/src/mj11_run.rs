@@ -88,6 +88,8 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
                     None,
                 );
             }
+            print_violations("iommu violation", cs.iommu.take_violations());
+            print_violations("iommu violation", cs.peer_fabric.take_iommu_violations());
             print_violations("gpio violation", cs.gpio.take_violations());
         },
     )
