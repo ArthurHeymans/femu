@@ -334,6 +334,10 @@ impl Chipset for I945Ich7 {
         self.ich.tick_with_hpet(self.hpet.legacy_irq0(), None);
     }
 
+    fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
+        self.ich.take_msi(apic_id)
+    }
+
     fn interrupt_pending(&mut self) -> bool {
         self.ich.interrupt_pending()
     }
