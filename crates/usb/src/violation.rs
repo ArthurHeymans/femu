@@ -117,6 +117,13 @@ pub enum Violation {
     },
     /// xHCI started (USBCMD.RS=1) while USBLEGSUP BIOS_OWNED semaphore was still set.
     XhciBiosOwnedActive,
+    /// The host sent or asked for a packet with the wrong DATA0/DATA1. One side
+    /// then takes it for a retry and drops it.
+    DataToggleMismatch {
+        address: u8,
+        endpoint: u8,
+        expected: bool,
+    },
     /// OHCI TD has Buffer End < Current Buffer Pointer on the same 4 KiB page.
     OhciMalformedTd {
         td_addr: u64,
@@ -258,6 +265,16 @@ impl fmt::Display for Violation {
             Self::XhciBiosOwnedActive => write!(
                 f,
                 "xHCI started (USBCMD.RS=1) while USBLEGSUP BIOS_OWNED semaphore was still set"
+            ),
+            Self::DataToggleMismatch {
+                address,
+                endpoint,
+                expected,
+            } => write!(
+                f,
+                "USB device {address} endpoint {endpoint:#04x}: host is at DATA{}, device at DATA{}",
+                u8::from(!expected),
+                u8::from(*expected)
             ),
             Self::OhciMalformedTd { td_addr, cbp, be } => write!(
                 f,

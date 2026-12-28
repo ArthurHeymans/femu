@@ -33,12 +33,18 @@ pub struct StorageFaults {
     pub babble_bulk_in_count: u32,
     /// Next N `READ(10)` commands return CSW PHASE_ERROR (status=2).
     pub phase_error_on_read_count: u32,
+    /// Next N `READ(10)` commands send an empty packet and report success with
+    /// no residue, as a bridge with Linux `US_FL_IGNORE_RESIDUE` may.
+    pub empty_read_count: u32,
     /// Linux `US_FL_NO_WP_DETECT`: fail MODE SENSE(6) and MODE SENSE(10) with CHECK CONDITION.
     pub fail_mode_sense: bool,
     /// Report WP in MODE SENSE and reject WRITE(10) with DATA PROTECT.
     pub write_protected: bool,
     /// Linux `US_FL_MAX_SECTORS_64`: cap `READ(10)` data phase to N sectors with accurate residue.
     pub max_read_sectors: Option<u16>,
+    /// BOT §6.7.2 case 5: end data that is shorter than the host asked for with
+    /// an empty packet, not with a STALL.
+    pub short_read_ends_with_zlp: bool,
     /// BOT §3.2: STALL `GET_MAX_LUN` on single-LUN devices.
     pub stall_get_max_lun: bool,
     /// Override `bMaxPacketSize0` (e.g. `Some(8)` on Full-Speed, Linux `hub_port_init`).
@@ -186,6 +192,11 @@ enum BotPhase {
     },
     /// BOT §6.7.2: STALL bulk-in on data-in error before returning CSW.
     StallThenStatus {
+        csw: CommandStatusWrapper,
+    },
+    /// The empty packet after short data that filled the last request, or
+    /// instead of any data.
+    EmptyPacketThenStatus {
         csw: CommandStatusWrapper,
     },
     Status {
@@ -443,6 +454,11 @@ impl MassStorage {
                 } else if len == 0 {
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, transfer_len as u32, 0),
+                    };
+                } else if self.faults.empty_read_count > 0 {
+                    self.faults.empty_read_count -= 1;
+                    self.phase = BotPhase::EmptyPacketThenStatus {
+                        csw: Self::make_csw(tag, 0, 0),
                     };
                 } else if (flags & 0x80) == 0 || transfer_len < len {
                     // BOT §6.7.2 Case 7 / direction mismatch -> Phase Error.
@@ -753,7 +769,15 @@ impl UsbDevice for MassStorage {
                     // a max-packet boundary, stall Bulk-IN before returning CSW.
                     let needs_stall =
                         residue > 0 && !buf.is_empty() && buf.len().is_multiple_of(bulk_mps);
-                    self.phase = if needs_stall {
+                    self.phase = if needs_stall && self.faults.short_read_ends_with_zlp {
+                        // A request that got less than it asked for has already
+                        // seen the empty packet.
+                        if take < max_len {
+                            BotPhase::Status { csw }
+                        } else {
+                            BotPhase::EmptyPacketThenStatus { csw }
+                        }
+                    } else if needs_stall {
                         BotPhase::StallThenStatus { csw }
                     } else {
                         BotPhase::Status { csw }
@@ -764,6 +788,10 @@ impl UsbDevice for MassStorage {
             BotPhase::StallThenStatus { .. } => {
                 self.bulk_in_halted = true;
                 TransferResult::Stall
+            }
+            BotPhase::EmptyPacketThenStatus { csw } => {
+                self.phase = BotPhase::Status { csw: *csw };
+                TransferResult::ack()
             }
             BotPhase::Status { csw } => {
                 let csw = csw.as_bytes();
