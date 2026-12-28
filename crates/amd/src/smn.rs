@@ -143,12 +143,23 @@ tock_registers::register_bitfields![u32,
     ]
 ];
 
-/// NBIO IOAPIC ID register (`IOHUB0NBIO0::IOAPIC_ID_REGISTER`).
-const NBIO_IOAPIC_ID_REG: u32 = 0x0280_1000;
 /// IOHC programmable bridge device remap table (`0x13b1_00b8 + 4 * bridge`, 20 entries).
 const IOHC_DEV_REMAP_BASE: u32 = 0x13b1_00b8;
 /// NBIO IOAPIC bridge interrupt routing table (`0x1430_0040 + 4 * bridge`, 20 entries).
 const NBIO_BR_INT_ROUTING_BASE: u32 = 0x1430_0040;
+
+/// The address of a register in NBIO `bank`. The first four are where `large`
+/// is, the small ones of Turin elsewhere.
+pub(crate) fn nbio_bank(bank: u8, large: u32, small: u32) -> Option<u32> {
+    let base = if bank < 4 { large } else { small };
+    (bank < 8).then(|| base + u32::from(bank & 3) * 0x10_0000)
+}
+
+/// `IOAPIC_ID_REGISTER` of the IOAPIC in `bank`.
+fn nbio_ioapic_id(bank: u8) -> Option<u32> {
+    nbio_bank(bank, 0x0280_1000, 0x1d00_1000)
+}
+
 const NBIO_MAX_BRIDGES: u32 = 20;
 /// NBIO PSP BAR low/high SMN addresses (`NBIFMM::PSP_BASE_ADDR_LO/HI`).
 pub const NBIO_PSP_BAR_LO: u32 = 0x13b1_02e0;
@@ -157,11 +168,6 @@ const NBIO_IOAPIC_BAR_LO: u32 = 0x13b1_02f0;
 
 /// Primary IOMMU (`00:00.2`) PCI capability registers aliased in SMN (`IOMMU::L2`, PPR 55570).
 pub const IOMMU_CAP_SMN_BASE: u32 = 0x13f0_0000;
-const IOMMU_CAP_HEADER: u32 = IOMMU_CAP_SMN_BASE + 0x40;
-const IOMMU_CAP_BAR_LO: u32 = IOMMU_CAP_SMN_BASE + 0x44;
-const IOMMU_CAP_BAR_HI: u32 = IOMMU_CAP_SMN_BASE + 0x48;
-const IOMMU_CAP_RANGE: u32 = IOMMU_CAP_SMN_BASE + 0x4c;
-const IOMMU_CAP_MISC: u32 = IOMMU_CAP_SMN_BASE + 0x50;
 /// Default `IOMMU_CAP_MISC` (`D00F2x050`, PPR 55570): GVA_SIZE=0x2 (48-bit),
 /// PA_SIZE=0x30 (48-bit), VA_SIZE=0x40 (64-bit).
 pub const IOMMU_CAP_MISC_DEFAULT: u32 = 0x0020_3040;
@@ -450,8 +456,8 @@ pub struct Smn {
     /// Firmware-programmed strap values by (core instance, strap index).
     /// PCI capability exposure is not yet derived from these values.
     mpio_straps: BTreeMap<(u16, u16), u32>,
-    /// Pending write to `IOAPIC_ID_REGISTER` (`0x0280_1000`) to sync into `nbio_ioapic`.
-    pending_nbio_ioapic_id: Option<u32>,
+    /// Writes to `IOAPIC_ID_REGISTER`, by bank, that its IOAPIC does not have yet.
+    pending_nbio_ioapic_ids: BTreeMap<u8, u32>,
     /// Number of logical cores present on this socket (for clamping `THREAD_ENABLE`).
     cores: usize,
     /// True when this SMN belongs to a peer socket (no BSP, no primary EINJ/SPI).
@@ -515,19 +521,22 @@ impl Smn {
             // Default NBIO bridge interrupt routing for Internal Bus A (`00:08.1`, devfn 0x41,
             // bridge index 16): group 3, swizzle 2 (`0x0000_0023`), matching K11 hardware
             // (INTD# -> NBIO pin 13, INTA# -> NBIO pin 14).
-            regs.insert(IOHC_DEV_REMAP_BASE + 16 * 4, (8 << 3) | 1);
+            let bank = if soc == AmdSoc::Phoenix { 0 } else { 0x20_0000 };
+            regs.insert(IOHC_DEV_REMAP_BASE + bank + 16 * 4, (8 << 3) | 1);
             let route = if soc == AmdSoc::Phoenix { 17 } else { 16 };
-            regs.insert(NBIO_BR_INT_ROUTING_BASE + route * 4, 0x0000_0023);
+            regs.insert(NBIO_BR_INT_ROUTING_BASE + bank + route * 4, 0x0000_0023);
         }
         if soc == AmdSoc::Phoenix {
             // Internal Bus C (`00:08.3`, devfn 0x43, USB4): bridge index 18, route 19 (group 7).
             regs.insert(IOHC_DEV_REMAP_BASE + 18 * 4, (8 << 3) | 3);
             regs.insert(NBIO_BR_INT_ROUTING_BASE + 19 * 4, 0x0000_0007);
         }
-        // Primary IOMMU capability block (D00F2x040..050 aliased at SMN 0x13f0_0040..050).
-        regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT);
-        regs.insert(IOMMU_CAP_RANGE, 0);
-        regs.insert(IOMMU_CAP_MISC, IOMMU_CAP_MISC_DEFAULT);
+        // The capability of the IOMMU (D00F2x040..050) in each bank.
+        let banks = if soc == AmdSoc::Phoenix { 1 } else { 8 };
+        for cap in (0..banks).filter_map(|bank| nbio_bank(bank, IOMMU_CAP_SMN_BASE, 0x1d30_0000)) {
+            regs.insert(cap + 0x40, IOMMU_CAP_HEADER_DEFAULT);
+            regs.insert(cap + 0x50, IOMMU_CAP_MISC_DEFAULT);
+        }
         Self {
             df: None,
             soc,
@@ -550,7 +559,7 @@ impl Smn {
             mpio_work: None,
             mpio_links: BTreeMap::new(),
             mpio_straps: BTreeMap::new(),
-            pending_nbio_ioapic_id: None,
+            pending_nbio_ioapic_ids: BTreeMap::new(),
             cores,
             is_peer: false,
             einj_buffer: 0,
@@ -1048,11 +1057,11 @@ impl Smn {
                     ));
                 }
             }
-            NBIO_IOAPIC_ID_REG => {
-                self.pending_nbio_ioapic_id = Some(value);
-                self.regs.insert(aligned, value);
-            }
             _ => {
+                let bank = (0..8).find(|&bank| nbio_ioapic_id(bank) == Some(aligned));
+                if let Some(bank) = bank {
+                    self.pending_nbio_ioapic_ids.insert(bank, value);
+                }
                 self.regs.insert(aligned, value);
             }
         }
@@ -1074,16 +1083,18 @@ impl Smn {
         self.psp_cmd = C2P_READY | u32::from(status);
     }
 
-    /// Consumes a pending SMN write to `IOAPIC_ID_REGISTER` (`0x0280_1000`).
-    pub fn take_nbio_ioapic_id(&mut self) -> Option<u32> {
-        self.pending_nbio_ioapic_id.take()
+    /// The ID that was written to SMN for the IOAPIC in `bank` since the last
+    /// time.
+    pub fn take_nbio_ioapic_id(&mut self, bank: u8) -> Option<u32> {
+        self.pending_nbio_ioapic_ids.remove(&bank)
     }
 
-    /// Mirrors an MMIO-written NBIO IOAPIC ID back into SMN `0x0280_1000`
-    /// unless a newer SMN write is waiting to be applied.
-    pub fn sync_nbio_ioapic_id(&mut self, id: u32) {
-        if self.pending_nbio_ioapic_id.is_none() {
-            self.regs.insert(NBIO_IOAPIC_ID_REG, id);
+    /// Shows the ID of the IOAPIC in `bank`, unless a newer one waits for it.
+    pub fn sync_nbio_ioapic_id(&mut self, bank: u8, id: u32) {
+        if !self.pending_nbio_ioapic_ids.contains_key(&bank)
+            && let Some(reg) = nbio_ioapic_id(bank)
+        {
+            self.regs.insert(reg, id);
         }
     }
 
@@ -1092,57 +1103,26 @@ impl Smn {
         u64::from(std::mem::take(&mut self.pending_released_cores))
     }
 
-    /// The NBIO IOAPIC's base from `IOAPIC_BASE_ADDR_LO`/`HI` (IOHC 2F0h),
-    /// if enabled.
-    pub fn ioapic_bar_base(&self) -> Option<u64> {
-        let lo = self.regs.get(&NBIO_IOAPIC_BAR_LO).copied().unwrap_or(0);
-        let hi = self
-            .regs
-            .get(&(NBIO_IOAPIC_BAR_LO + 4))
-            .copied()
-            .unwrap_or(0);
-        (lo & 1 != 0).then(|| u64::from(hi) << 32 | u64::from(lo & 0xffff_ff00))
-    }
-
-    /// Returns `(bar_base, id_reg_val)` for NBIO root bridge `rb` (`0..8`) on multi-RB SoCs.
-    pub fn nbio_ioapic_for_rb(&self, rb: u8) -> Option<(u64, u32)> {
-        if rb >= 8 {
-            return None;
-        }
-        let bar_lo_addr =
-            (if rb < 4 { 0x13b1_02f0 } else { 0x1d41_02f0 }) + u32::from(rb & 3) * 0x10_0000;
-        let id_addr =
-            (if rb < 4 { 0x0280_1000 } else { 0x1d00_1000 }) + u32::from(rb & 3) * 0x10_0000;
-        let lo = self.regs.get(&bar_lo_addr).copied().unwrap_or(0);
-        if lo & 1 == 0 {
-            return None;
-        }
-        let hi = self.regs.get(&(bar_lo_addr + 4)).copied().unwrap_or(0);
-        let base = u64::from(hi) << 32 | u64::from(lo & 0xffff_ff00);
-        let id = self.regs.get(&id_addr).copied().unwrap_or(0);
-        Some((base, id))
+    /// The base from `IOAPIC_BASE_ADDR_LO`/`HI` (IOHC 2F0h) and the ID of the
+    /// IOAPIC in NBIO `bank`, if it is enabled.
+    pub fn nbio_ioapic_for_rb(&self, bank: u8) -> Option<(u64, u32)> {
+        let reg = |addr| self.regs.get(&addr).copied().unwrap_or(0);
+        let bar = nbio_bank(bank, NBIO_IOAPIC_BAR_LO, 0x1d41_02f0)?;
+        let lo = reg(bar);
+        let base = u64::from(reg(bar + 4)) << 32 | u64::from(lo & 0xffff_ff00);
+        let id = reg(nbio_ioapic_id(bank)?);
+        (lo & 1 != 0).then_some((base, id))
     }
 
     /// Resolves the NBIO IOAPIC input pin (`0..24`) for a PCI INTx pin (`0=INTA..3=INTD`)
     /// behind the bridge matching `devfn` (`device << 3 | function`), using the live
-    /// IOHC remap (`0x13b1_00b8`) and IOAPIC routing (`0x1430_0040`) SMN tables.
-    pub fn nbio_bridge_irq_pin(&self, devfn: u8, intx_pin: u8) -> Option<u8> {
-        self.nbio_bridge_irq_pin_for_rb(0, devfn, intx_pin)
-    }
-
-    /// Same as [`Self::nbio_bridge_irq_pin`], offset by `rb_offset` (e.g. `0x30_0000` for RB3).
-    pub fn nbio_bridge_irq_pin_for_rb(
-        &self,
-        rb_offset: u32,
-        devfn: u8,
-        intx_pin: u8,
-    ) -> Option<u8> {
+    /// IOHC remap (`0x13b1_00b8`) and IOAPIC routing (`0x1430_0040`) SMN tables of
+    /// NBIO `bank`.
+    pub fn nbio_bridge_irq_pin(&self, bank: u8, devfn: u8, intx_pin: u8) -> Option<u8> {
+        let remap_base = nbio_bank(bank, IOHC_DEV_REMAP_BASE, 0x1d41_00b8)?;
+        let routing_base = nbio_bank(bank, NBIO_BR_INT_ROUTING_BASE, 0x1d80_0040)?;
         for idx in 0..NBIO_MAX_BRIDGES {
-            let remap = self
-                .regs
-                .get(&(IOHC_DEV_REMAP_BASE + rb_offset + idx * 4))
-                .copied()
-                .unwrap_or(0);
+            let remap = self.regs.get(&(remap_base + idx * 4)).copied().unwrap_or(0);
             if (remap & 0xff) as u8 == devfn {
                 // Phoenix's IOHC remap slots are physical, but its IOAPIC
                 // routing registers are indexed by logical bridge devfn.
@@ -1162,7 +1142,7 @@ impl Smn {
                 };
                 let routing = self
                     .regs
-                    .get(&(NBIO_BR_INT_ROUTING_BASE + rb_offset + route * 4))
+                    .get(&(routing_base + route * 4))
                     .copied()
                     .unwrap_or(0);
                 let group = (routing & 0x7) as u8;
@@ -1192,12 +1172,13 @@ impl Smn {
 
     /// Returns the 512 KiB-aligned primary IOMMU MMIO base from
     /// `SMN 0x13f0_0044`/`0x13f0_0048` (aliased with `00:00.2 0x44`/`0x48`), if enabled.
-    pub fn iommu_bar_base(&self) -> Option<u64> {
-        let lo = self.regs.get(&IOMMU_CAP_BAR_LO).copied().unwrap_or(0);
+    pub fn iommu_bar_base(&self, bank: u8) -> Option<u64> {
+        let cap = nbio_bank(bank, IOMMU_CAP_SMN_BASE, 0x1d30_0000)?;
+        let lo = self.regs.get(&(cap + 0x44)).copied().unwrap_or(0);
         if lo & 1 == 0 {
             return None;
         }
-        let hi = self.regs.get(&IOMMU_CAP_BAR_HI).copied().unwrap_or(0);
+        let hi = self.regs.get(&(cap + 0x48)).copied().unwrap_or(0);
         let base = (u64::from(hi) << 32) | u64::from(lo & !0x7_ffff);
         (base != 0).then_some(base)
     }
@@ -1386,14 +1367,11 @@ mod tests {
         let smn = Smn::with_soc(empty, 4, AmdSoc::Turin);
         // N17 (0x1430_0084) = group 3, swizzle 1, map 1 -> pin 12 + (x + 4 - 1) % 4.
         let devfn = (7 << 3) | 1;
-        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 0), Some(15)); // INTA#
-        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 1), Some(12)); // INTB#
-        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 2), Some(13)); // INTC#
-        assert_eq!(smn.nbio_bridge_irq_pin(devfn, 3), Some(14)); // INTD#
-        assert_eq!(
-            smn.nbio_bridge_irq_pin_for_rb(0x30_0000, devfn, 3),
-            Some(14)
-        );
-        assert_eq!(smn.nbio_bridge_irq_pin((8 << 3) | 1, 0), None);
+        assert_eq!(smn.nbio_bridge_irq_pin(0, devfn, 0), Some(15)); // INTA#
+        assert_eq!(smn.nbio_bridge_irq_pin(0, devfn, 1), Some(12)); // INTB#
+        assert_eq!(smn.nbio_bridge_irq_pin(0, devfn, 2), Some(13)); // INTC#
+        assert_eq!(smn.nbio_bridge_irq_pin(0, devfn, 3), Some(14)); // INTD#
+        assert_eq!(smn.nbio_bridge_irq_pin(3, devfn, 3), Some(14));
+        assert_eq!(smn.nbio_bridge_irq_pin(0, (8 << 3) | 1, 0), None);
     }
 }
