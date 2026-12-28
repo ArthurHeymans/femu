@@ -67,7 +67,7 @@ pub enum ResetKind {
 }
 
 /// What may be somewhere else than before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Moved {
     Nothing,
     /// Registers, but no RAM or ROM.
