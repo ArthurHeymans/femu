@@ -46,7 +46,9 @@ options:
   --no-trace               discard the access log
   --coverage               count observable gaps even without tracing
   --strict                 fail on unaccepted gaps
-  --allow-gaps <file>      exact gap keys, one per line (implies --strict)
+  --allow-gaps <file>      the gaps to expect, one per line; fail on any other and on
+                           those that do not occur (implies --strict)
+  --save-gaps <file>       save the gaps for --allow-gaps if the run passes
   --snapshot <file>        save last attempted writes by device, offset and width
   --compare <file>         show differences against an earlier snapshot
   --expect-write <key=hex> stop at the first matching snapshot write
@@ -1002,6 +1004,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                 report.allow = Some(value()?.into());
                 report.strict = true;
             }
+            "--save-gaps" => report.save_gaps = Some(value()?.into()),
             "--snapshot" => report.snapshot = Some(value()?.into()),
             "--compare" => report.compare = Some(value()?.into()),
             "--expect-write" => {

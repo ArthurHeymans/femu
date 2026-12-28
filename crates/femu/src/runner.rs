@@ -178,8 +178,7 @@ pub(super) enum Outcome {
 }
 impl Outcome {
     pub fn check(self, options: &Options, trace: &Trace) -> Result<(), Box<dyn Error>> {
-        options.report.finish(trace)?;
-        match self {
+        let passed = match self {
             Self::Serial | Self::Write => Ok(()),
             _ if options.report.checkpoint.is_some() => Err("missing write milestone".into()),
             Self::Reset => Err("platform reset limit reached".into()),
@@ -190,7 +189,9 @@ impl Outcome {
             .into()),
             Self::Stopped(StopReason::Halted) | Self::Limit => Ok(()),
             Self::Stopped(_) => Err("emulation stopped abnormally".into()),
-        }
+        };
+        let report = options.report.finish(trace, passed.is_ok());
+        passed.and(report)
     }
 }
 

@@ -22,6 +22,16 @@ jobs:
       - run: cargo build -p femu-web --target wasm32-unknown-unknown
       - run: cargo build -p femu && bash tests/boot.sh target/debug/femu
 
+  firmware:
+    name: Firmware boots
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p femu
+      - run: bash tests/firmware.sh
+
   verus:
     name: Verus proofs
     runs-on: ubuntu-24.04
