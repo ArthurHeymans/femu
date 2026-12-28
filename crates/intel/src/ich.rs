@@ -168,6 +168,9 @@ impl IchGeneration {
     }
 }
 
+/// Backed Up Control (RCBA + 0x3414).
+const BUC: u64 = 0x3414;
+
 /// Which ICH SPI register layout is wired into RCBA.
 pub enum IchSpi {
     Ich7(Box<Ich7Spi>),
@@ -1393,7 +1396,10 @@ impl IchSouthbridge {
         self.gma.reset();
         self.vga_io.reset();
         self.cmos.reset();
+        // BUC (top swap, LAN disable) is in the RTC well: a reset keeps it.
+        let buc = self.rcba.read(BUC, Width::B1);
         self.rcba.reset();
+        self.rcba.write(BUC, Width::B1, buc);
         self.iobp.reset();
         self.spi.reset_registers();
         self.init_rcba_straps();
