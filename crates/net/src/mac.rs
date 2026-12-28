@@ -29,6 +29,7 @@ const CSR_ICR: u64 = 0x00C0;
 const CSR_ICS: u64 = 0x00C8;
 const CSR_IMS: u64 = 0x00D0;
 const CSR_IMC: u64 = 0x00D8;
+const CSR_IAM: u64 = 0x00E0;
 const CSR_EXTCNF_CTRL: u64 = 0x0F00;
 
 /// Returns `true` for write-only/W1C/W1S CSRs and CSRs whose read has side effects
@@ -97,6 +98,8 @@ impl NicConfig {
     }
 }
 
+/// PCI STATUS: an INTx interrupt is pending.
+const PCI_STATUS_INTERRUPT: u16 = 1 << 3;
 const DISABLE_MULR_FIX: u32 = 1 << 13;
 const IOSFPC_TX_FIX: u32 = 1 << 16;
 const TARC_REQUESTS: u32 = 3 << 28;
@@ -143,6 +146,7 @@ pub struct IntelGbE {
     h2me: Reg<u32, H2ME::Register>,
     icr: Reg<u32, ICR::Register>,
     ims: u32,
+    iam: u32,
     itr: u32,
     rctl: Reg<u32, RCTL::Register>,
     tctl: Reg<u32, TCTL::Register>,
@@ -251,6 +255,7 @@ impl IntelGbE {
             h2me: Reg::new(0),
             icr: Reg::new(0),
             ims: 0,
+            iam: 0,
             itr: 0,
             rctl: Reg::new(0),
             tctl: Reg::new(0),
@@ -482,6 +487,7 @@ impl IntelGbE {
         self.tctl.set(0);
         self.icr.set(0);
         self.ims = 0;
+        self.iam = 0;
         self.rx_ring.reset();
         self.tx_ring.reset();
         self.tx_asm.clear();
@@ -525,6 +531,7 @@ impl IntelGbE {
         self.tctl.set(0);
         self.icr.set(0);
         self.ims = 0;
+        self.iam = 0;
         self.rx_ring.reset();
         self.tx_ring.reset();
         self.tx_asm.clear();
@@ -701,9 +708,45 @@ impl IntelGbE {
         self.update_irq();
     }
 
-    fn update_irq(&self) {
-        if let Some(line) = &self.irq_line {
-            line.set((self.icr.get() & self.ims) != 0);
+    fn interrupt_asserted(&self) -> bool {
+        self.icr.get() & self.ims != 0
+    }
+
+    /// Also run every tick, so a change of `COMMAND.INTX_DISABLE` takes effect.
+    fn update_irq(&mut self) {
+        let pending = self.interrupt_asserted();
+        let header = &mut self.pci.header;
+        let status = header.status.get() & !PCI_STATUS_INTERRUPT;
+        let pending_bit = if pending { PCI_STATUS_INTERRUPT } else { 0 };
+        header.status.set(status | pending_bit);
+        femu_pci::update_intx_line(self.irq_line.as_ref(), pending, header.command.get());
+    }
+
+    /// 82574 datasheet 10.2.4.1: a read clears the causes if they did
+    /// interrupt or all are masked.
+    fn read_icr(&mut self) -> u32 {
+        let causes = self.icr.get();
+        let asserted = self.interrupt_asserted();
+        let has_flag = self.spec.icr_int_asserted;
+        self.auto_mask(asserted);
+        if asserted || self.ims == 0 || !has_flag {
+            self.icr.set(0);
+        }
+        self.update_irq();
+        causes | ICR::INT_ASSERTED.val((asserted && has_flag).into()).value
+    }
+
+    fn write_icr(&mut self, clear: u32) {
+        self.auto_mask(self.interrupt_asserted());
+        let causes = self.icr.get() & !clear;
+        self.icr.set(causes);
+        self.update_irq();
+    }
+
+    /// 10.2.4.8: an access to ICR while it interrupts can mask causes.
+    fn auto_mask(&mut self, asserted: bool) {
+        if asserted && self.spec.icr_int_asserted && self.ctrl_ext.is_set(CTRL_EXT::IAME) {
+            self.ims &= !self.iam;
         }
     }
 
@@ -839,14 +882,10 @@ impl IntelGbE {
             0x002C => self.fcah,
             0x0030 => self.fct,
             0x0034 => self.kumeran_ctrl,
-            CSR_ICR => {
-                let v = self.icr.get();
-                self.icr.set(0);
-                self.update_irq();
-                v
-            }
+            CSR_ICR => self.read_icr(),
             0x00C4 => self.itr,
             CSR_IMS => self.ims,
+            CSR_IAM => self.iam,
             0x0100 => self.rctl.get(),
             0x0170 => self.fcttv,
             0x0400 => self.tctl.get(),
@@ -981,17 +1020,14 @@ impl IntelGbE {
             0x003C => self.fextnvm3 = val,
             0x0024 => self.fextnvm4 = val,
             0x00E4 => self.fextnvm7 = val,
-            CSR_ICR => {
-                let next = self.icr.get() & !val;
-                self.icr.set(next);
-                self.update_irq();
-            }
+            CSR_ICR => self.write_icr(val),
             0x00C4 => self.itr = val,
-            CSR_ICS => self.raise_icr(val),
+            CSR_ICS => self.raise_icr(val & !ICR::INT_ASSERTED::SET.value),
             CSR_IMS => {
                 self.ims |= val;
                 self.update_irq();
             }
+            CSR_IAM => self.iam = val,
             CSR_IMC => {
                 self.ims &= !val;
                 self.update_irq();
@@ -1235,6 +1271,7 @@ impl PciEndpoint for IntelGbE {
     fn tick(&mut self, dma: &mut PciDma<'_>) {
         self.dma.set_bme_enabled(dma.bme_allowed());
         self.process(dma.ram_mut());
+        self.update_irq();
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
@@ -1274,6 +1311,46 @@ mod tests {
         nic.write(0x3808, Width::B4, 128);
         nic.write(0xf00, Width::B4, 1 << 5);
         nic
+    }
+
+    fn nic(family: MacFamily) -> IntelGbE {
+        IntelGbE::new(IntelGbEConfig::new(family), Box::new(LoopbackWire::new()))
+    }
+
+    #[test]
+    fn a_read_of_icr_clears_masked_causes_on_the_82540_only() {
+        for (family, second) in [
+            (MacFamily::Discrete82540Em, 0),
+            (MacFamily::Discrete82574L, 4),
+        ] {
+            let mut nic = nic(family);
+            nic.write(CSR_IMS, Width::B4, 1);
+            nic.write(CSR_ICS, Width::B4, 4);
+            assert_eq!(nic.read(CSR_ICR, Width::B4), 4);
+            assert_eq!(nic.read(CSR_ICR, Width::B4), second);
+        }
+    }
+
+    #[test]
+    fn an_access_to_icr_that_interrupts_masks_the_causes_in_iam() {
+        let iame = CTRL_EXT::IAME::SET.value;
+        let access: [fn(&mut IntelGbE); 2] = [
+            |nic| nic.write(CSR_ICR, Width::B4, 4),
+            |nic| {
+                nic.read(CSR_ICR, Width::B4);
+            },
+        ];
+        for access in access {
+            let mut nic = nic(MacFamily::Discrete82574L);
+            nic.write(0x0018, Width::B4, iame.into());
+            nic.write(CSR_IAM, Width::B4, 1);
+            nic.write(CSR_IMS, Width::B4, 5);
+            access(&mut nic);
+            assert_eq!(nic.ims, 5);
+            nic.write(CSR_ICS, Width::B4, 4);
+            access(&mut nic);
+            assert_eq!(nic.ims, 4);
+        }
     }
 
     #[test]

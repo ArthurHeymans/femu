@@ -57,6 +57,8 @@ register_bitfields![u32,
 
     pub CTRL_EXT [
         FORCE_SMBUS OFFSET(11) NUMBITS(1) [],
+        /// Interrupt acknowledge auto-mask enable.
+        IAME OFFSET(27) NUMBITS(1) [],
         EE_RST OFFSET(13) NUMBITS(1) [],
         DRV_LOAD OFFSET(28) NUMBITS(1) []
     ],
@@ -98,7 +100,8 @@ register_bitfields![u32,
         RXDMT0 OFFSET(4) NUMBITS(1) [],
         RXO OFFSET(6) NUMBITS(1) [],
         RXT0 OFFSET(7) NUMBITS(1) [],
-        MDAC OFFSET(9) NUMBITS(1) []
+        MDAC OFFSET(9) NUMBITS(1) [],
+        INT_ASSERTED OFFSET(31) NUMBITS(1) []
     ],
 
     pub RCTL [

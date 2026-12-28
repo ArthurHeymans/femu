@@ -49,7 +49,7 @@ pub fn run(
                         if let Some(id) = device_id {
                             cfg = cfg.with_device_id(id);
                         }
-                        Box::new(IntelGbE::new(cfg, wire))
+                        Box::new(IntelGbE::new(cfg, wire).with_irq_line(chipset.nic_irq_line()))
                     }
                     NicSpec::I40e => Box::new(femu_i40e::I40e::new(0x1572, mac, wire)),
                 };
