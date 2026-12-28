@@ -29,8 +29,8 @@ pub const TURIN: &[M2Slot] = &[
     M2Slot::new("m2-2", Bdf::new(0x20, 3, 2), 130, 131),
 ];
 pub const SIENA: &[M2Slot] = &[
-    M2Slot::new("m2-1", Bdf::new(0xc0, 3, 3), 88, 89),
-    M2Slot::new("m2-2", Bdf::new(0xc0, 3, 4), 90, 91),
+    M2Slot::new("m2-1", Bdf::new(0x40, 3, 3), 88, 89),
+    M2Slot::new("m2-2", Bdf::new(0x40, 3, 4), 90, 91),
 ];
 pub const TURIN2D24TM3: &[M2Slot] = &[M2Slot::new("m2-1", Bdf::new(0x10, 3, 1), 128, 131)];
 const TURIN2D24TM3_HIGH_ECAM: &[M2Slot] = &[M2Slot::new("m2-1", Bdf::new(0x20, 3, 1), 128, 131)];
@@ -189,23 +189,24 @@ pub fn tyan_s8040(
         live_kcs,
     )?;
     soc.attach_pcie_endpoint(
-        Bdf::new(0x40, 0x05, 3),
+        Bdf::new(0xc0, 0x05, 3),
         Some(AstVga::ast1150_bridge()),
         Box::new(AstVga::ast2600()),
     );
     let i210 = |mac| {
         let cfg = IntelGbEConfig::new(MacFamily::DiscreteI210).with_mac(mac);
-        Box::new(IntelGbE::new(cfg, Box::new(LoopbackWire::new())))
+        IntelGbE::new(cfg, Box::new(LoopbackWire::new()))
     };
-    soc.attach_nic(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]));
+    let first = i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]);
+    soc.attach_nic(Box::new(first.with_irq_line(soc.nic_irq_line())));
     soc.attach_pcie_endpoint(
-        Bdf::new(0x40, 0x05, 2),
+        Bdf::new(0xc0, 0x05, 2),
         None,
-        i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02]),
+        Box::new(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02])),
     );
     soc.wire_mpio_x1(132, soc.nic_bridge());
-    soc.wire_mpio_x1(133, Bdf::new(0x40, 5, 2));
-    soc.wire_mpio_x1(134, Bdf::new(0x40, 5, 3));
+    soc.wire_mpio_x1(133, Bdf::new(0xc0, 5, 2));
+    soc.wire_mpio_x1(134, Bdf::new(0xc0, 5, 3));
     Ok(soc)
 }
 

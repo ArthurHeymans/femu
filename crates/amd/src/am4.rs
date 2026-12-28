@@ -656,8 +656,6 @@ impl Am4Smn {
                 regs.insert(SMU_THREAD_CONFIG_SSP + block, thread_cfg(ccd));
             }
         }
-        // NBIO IOMMU capability header (D0F2x40 SMN alias)
-        regs.insert(topology.cpu().iommu_smn_base() + 0x40, 0x080b_000f);
         regs.insert(NBIO_IOAPIC_ID_REG, 24);
         // Hardware reset defaults for IOHC_DEV_REMAP (0x13b1_00b8 + idx*4) and
         // NBIO_BR_INT_ROUTING (0x1430_0040 + idx*4) matching AMD NBIO PPR bridge indices
@@ -1231,8 +1229,7 @@ impl Am4 {
         let smn = Rc::new(RefCell::new(Am4Smn::new(topology)));
         let (rc_did, iommu_did, dummy_did, gpp_did, int_did, _) = cpu.pci_ids();
         let host_bridge = HostBridge::new(rc_did, smn.clone(), 0);
-        let iommu_pci =
-            IommuPci::new(iommu_did, smn.clone(), cpu.iommu_smn_base(), IOMMU_MMIO_LEN).with_msi();
+        let iommu_pci = IommuPci::new(iommu_did, smn.clone(), cpu.iommu_smn_base(), IOMMU_MMIO_LEN);
 
         let df = Rc::new(RefCell::new(data_fabric(topology, boot.dram)));
 
@@ -2356,7 +2353,7 @@ mod tests {
         let smn = Rc::new(RefCell::new(Am4Smn::new(
             Am4Topology::new(Am4Cpu::Vermeer, 4, false).unwrap(),
         )));
-        let mut iommu = IommuPci::new(0x1481, smn.clone(), base, IOMMU_MMIO_LEN).with_msi();
+        let mut iommu = IommuPci::new(0x1481, smn.clone(), base, IOMMU_MMIO_LEN);
         assert_eq!(iommu.read(0x06, Width::B2) & 0x10, 0x10);
         assert_eq!(iommu.read(0x34, Width::B1), 0x40);
         assert_eq!(iommu.read(0x41, Width::B1), 0x64);

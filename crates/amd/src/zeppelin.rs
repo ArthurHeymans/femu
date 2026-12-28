@@ -30,8 +30,9 @@ use crate::brand::BrandString;
 use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v2, word};
 use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfFunc, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot, PciSegBus,
-    RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
+    CoreCount, DfFunc, EcamAddr, HostBridge, IOMMU_CAP_HEADER_DEFAULT, IommuPci as FabricIommuPci,
+    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SmnNode, SocketCount, SocketTopology,
+    acknowledge_fch_or_nbio, iommu_function,
 };
 use crate::fch::{
     AcpiPmTimer, ApmPort, Cf9Reset, FchSmiStatusMmio, FlashMmapView, PciIntr, PostPort, SerialIrq,
@@ -494,7 +495,7 @@ impl ZpSmn {
         // SMU::FUSED_CPUID (0x0005_a86c): ZP-B2 fused CPUID signature.
         regs.insert(0x0005_a86c, SIGNATURE);
         // NBIO IOMMU capability header (D0F2x40 SMN alias): ID=0x0f, CapType=3, CapRev=1, EFRSup.
-        regs.insert(0x13f0_0040, 0x080b_000f);
+        regs.insert(0x13f0_0040, IOMMU_CAP_HEADER_DEFAULT);
         // SMU::THREAD_CONFIG (0x0005_a81c): cores - 1, NOT_SMT = 1.
         let core_count = (cores.clamp(1, 8) - 1) as u32;
         regs.insert(SMU_THREAD_CONFIG, core_count | (1 << 8));
@@ -975,14 +976,8 @@ impl ZpIommuPci {
     const SMN_IOMMU_BASE: u32 = 0x13f0_0000;
 
     fn new(smn: Rc<RefCell<ZpSmn>>) -> Self {
-        let mut func = PcieFunction::new(Identity::amd(0x1451, 0x00, 0x08_06_00, 0x00));
-        for i in 0..6 {
-            func.header.set_unused_bar(i);
-        }
-        // AMD IOMMU PCI Capability (ID=0x0f, CapType=3, CapRev=1, EFRSup at offset 0x40).
-        func.header.status.set(1 << 4); // CAP_LIST
-        func.header.capabilities_ptr.set(0x40);
-        func.write(0x40, Width::B4, 0x080b_000f);
+        let mut func = iommu_function(0x1451);
+        func.write(0x40, Width::B4, IOMMU_CAP_HEADER_DEFAULT.into());
         Self { func, smn }
     }
 }
@@ -1277,7 +1272,7 @@ impl Zeppelin {
         let mut xhci = XhciController::new(usb, clock.clone());
         // As lspci shows them on an MJ11.
         xhci.pci.header.interrupt_pin.set(4); // INTD#
-        xhci.pci.configure_msi(0xa0);
+        xhci.pci.configure_msi(0xa0, 0);
 
         let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit = Pit::new(clock.clone(), isa_irqs[0].clone());

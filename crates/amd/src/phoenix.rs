@@ -2,7 +2,7 @@
 //! SoC chipset model.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
@@ -32,9 +32,9 @@ use crate::brand::BrandString;
 use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v4, word};
 use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfFunc, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot, PciSegBus,
-    RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
-    decode_ecam, resolve_iommu_vector_for,
+    CoreCount, DfFunc, EcamAddr, HostBridge, IOMMU_CAP_HEADER_DEFAULT, IommuPci as FabricIommuPci,
+    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology,
+    acknowledge_fch_or_nbio, decode_ecam, iommu_function, resolve_iommu_vector_for,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -44,8 +44,8 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
-    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
-    PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
+    AmdSoc, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE, PowerTable, Retrain, Sleep, Smn,
+    Transfer, nbio_bank, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -907,13 +907,30 @@ impl RootBridgeLayout {
         rb.checked_mul(self.bus_step)
     }
 
+    /// The fabric IDs of a socket's root bridges, by bus. An S8040 has 22h on
+    /// bus 0, 23h on 40h and 20h on c0h in its `CfgAddressMap`. The PCIe lanes
+    /// of AMD's Onyx board give the same order for a Genoa.
+    fn fabric_ids(self) -> &'static [u16] {
+        match self.soc {
+            AmdSoc::Phoenix => &[0x13],
+            AmdSoc::Siena | AmdSoc::Genoa => &[0x22, 0x23, 0x21, 0x20],
+            AmdSoc::Turin => &[0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27],
+        }
+    }
+
+    /// The bank of NBIO registers in SMN that belongs to the `rb`th root bridge
+    /// of a socket. On Siena and Genoa it is the number of the IOS, which
+    /// `NB_BUS_NUM_CNTL` of an S8040 confirms. Turin has it in D00F0x70.
+    fn bank(self, rb: u8) -> u8 {
+        match self.soc {
+            AmdSoc::Siena | AmdSoc::Genoa => self.fabric_ids()[usize::from(rb & 3)] as u8 & 3,
+            AmdSoc::Phoenix | AmdSoc::Turin => rb,
+        }
+    }
+
     /// The root bridges of all sockets, the primary one first.
     fn root_bridges(self, sockets: SocketCount) -> Vec<RootBridge> {
-        let ids: &[u16] = match self.soc {
-            AmdSoc::Phoenix => &[0x13],
-            AmdSoc::Siena | AmdSoc::Genoa => &[0x22, 0x20, 0x21, 0x23],
-            AmdSoc::Turin => &[0x24, 0x20, 0x21, 0x22, 0x23, 0x25, 0x26, 0x27],
-        };
+        let ids = self.fabric_ids();
         // Each socket of a Turin has a segment, if there is room for two.
         let segments = self.soc == AmdSoc::Turin && !self.single_seg_2p;
         let mut bridges = Vec::new();
@@ -1038,7 +1055,8 @@ pub struct Phoenix {
     /// The NBIO IOAPIC, where IOHC's IOAPIC BAR puts it. Nothing interrupts
     /// through it yet (it serves PCIe INTx).
     pub nbio_ioapic: IoApic,
-    nbio_intx: u32,
+    /// NBIO IOAPIC inputs that INTx pins assert, by root bridge bus.
+    nbio_intx: BTreeMap<u8, u32>,
     nbio_ioapics_extra: BTreeMap<u8, IoApic>,
     /// The PIC's inputs, for FCH interrupts routed to it.
     isa_irqs: [Line; 16],
@@ -1086,6 +1104,7 @@ pub struct Phoenix {
     nic_bridge: Bdf,
     /// Optional PCIe NIC endpoint behind `nic_bridge` (e.g. Intel I210 / 82574L).
     pub nic: Option<Box<dyn femu_pci::PciEndpoint>>,
+    nic_irq: Line,
     /// PCIe GPP Root Port BDF that hosts an optional CXL Type-3 expander (`00:02.2`).
     cxl_bridge: Bdf,
     /// Optional paired CXL Host Bridge (CHBCR) and Type-3 Memory Expander behind `cxl_bridge`.
@@ -1102,8 +1121,6 @@ pub struct Phoenix {
     bus_c: Option<InternalBusC>,
     /// Additional Turin Kunlun xHCI controllers (RB3 on S0, RB0/RB3 on S1 in single-seg 2P).
     extra_xhci: Vec<InternalXhci>,
-    /// Asserted NBIO IOAPIC INTx pin masks for extra root bridges (keyed by RB base bus).
-    extra_nbio_intx: BTreeMap<u8, u32>,
     /// Per-root-bridge AMD IOMMU MMIO controllers (keyed by RB bus, e.g. `00:00.2`, `20:00.2`).
     iommus: BTreeMap<u8, AmdIommu>,
     /// Primary IOMMU PCI function (`00:00.2`) aliasing capability offsets `0x40..0x54` to SMN.
@@ -1112,7 +1129,7 @@ pub struct Phoenix {
     pmc: SmnWindow,
     hfp_spi: SmnWindow,
     /// Firmware defects seen at handoff, before the OS can change the registers.
-    handoff_gaps: std::collections::BTreeSet<String>,
+    handoff_gaps: BTreeSet<String>,
     /// Shared event queue for board-attached devices (BMC KCS, PXE wire, etc.).
     pub extra_events: Rc<RefCell<Vec<String>>>,
 }
@@ -1128,21 +1145,19 @@ struct PcieSlot {
 /// block (`0x40..0x54`) directly to SMN (`0x13f0_0040..0x13f0_0054`).
 struct IommuPci {
     func: PcieFunction,
-    msi: Option<femu_pci::Msi64>,
+    /// Where its capability is in SMN.
+    smn_base: u32,
     smn: Rc<RefCell<Smn>>,
 }
 
 impl IommuPci {
-    fn new(smn: Rc<RefCell<Smn>>) -> Self {
-        let mut func = PcieFunction::new(Identity::amd(0x14e9, 0x00, 0x08_06_00, 0x00));
-        for i in 0..6 {
-            func.header.set_unused_bar(i);
+    fn new(smn: Rc<RefCell<Smn>>, smn_base: u32) -> Self {
+        let func = iommu_function(0x14e9);
+        Self {
+            func,
+            smn_base,
+            smn,
         }
-        func.header.status.set(0x0010); // Capabilities List
-        func.header.capabilities_ptr.set(0x40);
-        // Both Lotus captures have MSI control 0x0085 after Linux enables it.
-        let msi = (smn.borrow().soc() == AmdSoc::Phoenix).then(|| femu_pci::Msi64::new(0, 2));
-        Self { func, smn, msi }
     }
 }
 
@@ -1151,24 +1166,13 @@ impl Device for IommuPci {
         if (0x40..0x54).contains(&offset) {
             let aligned = (offset as u32) & !3;
             let shift = (offset & 3) * 8;
-            let val = self.smn.borrow_mut().read(IOMMU_CAP_SMN_BASE + aligned);
+            let val = self.smn.borrow_mut().read(self.smn_base + aligned);
             return (u64::from(val) >> shift) & width.mask();
-        }
-        if (0x64..0x74).contains(&offset)
-            && let Some(msi) = &mut self.msi
-        {
-            return msi.read(offset - 0x64, width);
         }
         self.func.read(offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if (0x64..0x74).contains(&offset)
-            && let Some(msi) = &mut self.msi
-        {
-            msi.write(offset - 0x64, width, value);
-            return;
-        }
         if (0x40..0x54).contains(&offset) {
             let aligned = (offset as u32) & !3;
             let shift = (offset & 3) * 8;
@@ -1178,9 +1182,9 @@ impl Device for IommuPci {
             let cur = if width == Width::B4 {
                 0
             } else {
-                smn.read(IOMMU_CAP_SMN_BASE + aligned)
+                smn.read(self.smn_base + aligned)
             };
-            smn.write(IOMMU_CAP_SMN_BASE + aligned, (cur & !mask) | shifted);
+            smn.write(self.smn_base + aligned, (cur & !mask) | shifted);
             return;
         }
         self.func.write(offset, width, value);
@@ -1494,15 +1498,7 @@ impl Phoenix {
             }
             let iommu = pci_functions
                 .entry(Bdf::new(bus, 0x00, 2))
-                .or_insert_with(|| {
-                    let mut func = PcieFunction::new(Identity::amd(0x14e9, 0x00, 0x08_06_00, 0x00));
-                    for i in 0..6 {
-                        func.header.set_unused_bar(i);
-                    }
-                    func
-                });
-            iommu.header.status.set(0x0010); // Capabilities List
-            iommu.header.capabilities_ptr.set(0x40);
+                .or_insert_with(|| iommu_function(0x14e9));
             iommu.write(0x40, Width::B4, u64::from(IOMMU_CAP_HEADER_DEFAULT));
             iommu.write(0x50, Width::B4, u64::from(IOMMU_CAP_MISC_DEFAULT));
             // Default non-overlapping 512 KiB IOMMU MMIO base (overwritten by firmware that
@@ -1580,7 +1576,7 @@ impl Phoenix {
         let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
         xhci.pci.header.interrupt_pin.set(4); // INTD#
         if config.soc != AmdSoc::Phoenix {
-            xhci.pci.configure_msi(0x50);
+            xhci.pci.configure_msi(0x50, 0);
         }
         // Additional Turin Kunlun xHCI controllers (coreboot turin_poc: RB0 = xhci_1, RB3 = xhci_0;
         // single-seg 2P mirrors both onto Socket 1 at 0x80 and 0xb0).
@@ -1604,7 +1600,7 @@ impl Phoenix {
             });
             let mut ctrl = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
             ctrl.pci.header.interrupt_pin.set(4); // INTD#
-            ctrl.pci.configure_msi(0x50);
+            ctrl.pci.configure_msi(0x50, 0);
             extra_xhci.push(InternalXhci {
                 rb_bus,
                 dummy,
@@ -1683,11 +1679,8 @@ impl Phoenix {
             let node_idx = peer_fabric.add_node(1, 0, cores, Rc::clone(&s1_smn), s1_df);
             for (rb, bridge) in (0u8..).zip(peer) {
                 let bus = *bridge.buses.start();
-                let smn_base = (if rb < 4 {
-                    IOMMU_CAP_SMN_BASE
-                } else {
-                    0x1d30_0000
-                }) + u32::from(rb & 3) * 0x10_0000;
+                let bank = rb_layout.bank(rb);
+                let smn_base = nbio_bank(bank, IOMMU_CAP_SMN_BASE, 0x1d30_0000).unwrap();
                 let (iommu, ioapic) = match config.soc {
                     AmdSoc::Turin => (
                         AmdIommu::with_efr(crate::iommu::EFR_X2APIC),
@@ -1700,7 +1693,7 @@ impl Phoenix {
                     bridge.id,
                     RootBridgeSlot {
                         node: node_idx,
-                        rb_on_node: rb,
+                        rb_on_node: bank,
                         host_bridge: HostBridge::new(0x14e8, Rc::clone(&s1_smn), rb),
                         iommu: Some(IommuSlot {
                             pci: FabricIommuPci::new(
@@ -1719,12 +1712,13 @@ impl Phoenix {
         }
 
         let nic_bridge = if config.soc == AmdSoc::Siena {
-            Bdf::new(0x40, 0x05, 1)
+            Bdf::new(0xc0, 0x05, 1)
         } else {
             Bdf::new(0, 0x02, 1)
         };
 
-        let mut iommu0_pci = IommuPci::new(Rc::clone(&smn));
+        let iommu0_base = nbio_bank(rb_layout.bank(0), IOMMU_CAP_SMN_BASE, 0x1d30_0000);
+        let mut iommu0_pci = IommuPci::new(Rc::clone(&smn), iommu0_base.unwrap());
         if config.soc == AmdSoc::Turin {
             iommu0_pci.write(0x44, Width::B4, 0xfe80_0001);
         }
@@ -1747,7 +1741,7 @@ impl Phoenix {
             pit,
             cmos,
             ioapic,
-            nbio_intx: 0,
+            nbio_intx: BTreeMap::new(),
             nbio_ioapic: if config.soc == AmdSoc::Turin {
                 IoApic::with_8bit_id_and_pins(32)
             } else {
@@ -1807,6 +1801,7 @@ impl Phoenix {
             m2: config.m2.iter().copied().map(Port::new).collect(),
             nic_bridge,
             nic: None,
+            nic_irq: Line::new(),
             cxl_bridge: Bdf::new(0, 0x02, 2),
             cxl: None,
             dma_bus: femu_bus::DmaBus::default(),
@@ -1815,7 +1810,6 @@ impl Phoenix {
             xhci,
             bus_c,
             extra_xhci,
-            extra_nbio_intx: BTreeMap::new(),
             iommus,
             iommu0_pci,
             pmc: SmnWindow {
@@ -1954,6 +1948,54 @@ impl Phoenix {
         let line = Line::new();
         self.serial_irqs.push((irq, line.clone()));
         line
+    }
+
+    /// The input of the NBIO IOAPIC that an INTx pin below `port` drives.
+    fn nbio_pin(&self, port: Bdf, input: u8) -> Option<u8> {
+        let devfn = port.device << 3 | port.function;
+        if self.iommus.contains_key(&port.bus) {
+            let bank = self.rb_layout.bank(self.rb_layout.rb_of_bus(port.bus));
+            let smn = self.host_bridge.smn.borrow();
+            return smn.nbio_bridge_irq_pin(bank, devfn, input);
+        }
+        let slot = self.peer_fabric.rbs.get(&PciSegBus::new(0, port.bus))?;
+        let smn = &self.peer_fabric.nodes[slot.node].smn;
+        smn.borrow()
+            .nbio_bridge_irq_pin(slot.rb_on_node, devfn, input)
+    }
+
+    /// Drives the NBIO IOAPIC of each root bridge. The lines are shared, so a
+    /// pin stays up until no function asserts it.
+    fn route_intx(&mut self, asserted: &[(Bdf, u8)]) {
+        let mut active: BTreeMap<u8, u32> = BTreeMap::new();
+        for &(port, input) in asserted {
+            if let Some(pin) = self.nbio_pin(port, input) {
+                *active.entry(port.bus).or_default() |= 1 << pin;
+            }
+        }
+        let before = std::mem::replace(&mut self.nbio_intx, active.clone());
+        let pins = |of: &BTreeMap<u8, u32>, bus| of.get(&bus).copied().unwrap_or(0);
+        let buses: BTreeSet<u8> = before.keys().chain(active.keys()).copied().collect();
+        for bus in buses {
+            let now = pins(&active, bus);
+            let changed = now ^ pins(&before, bus);
+            for pin in (0..32).filter(|pin| changed & 1 << pin != 0) {
+                let level = now & 1 << pin != 0;
+                if bus == 0 {
+                    self.nbio_ioapic.set_level(pin, level);
+                } else if let Some(apic) = self.nbio_ioapics_extra.get_mut(&bus) {
+                    apic.set_level(pin, level);
+                } else {
+                    let bus = PciSegBus::new(0, bus);
+                    self.peer_fabric.set_rb_ioapic_level(bus, pin, level);
+                }
+            }
+        }
+    }
+
+    /// The INTx line of the NIC, for [`Self::attach_nic`].
+    pub fn nic_irq_line(&self) -> Line {
+        self.nic_irq.clone()
     }
 
     /// Attaches a PCIe NIC endpoint behind `nic_bridge` (`00:02.1`), ensuring the
@@ -2145,7 +2187,11 @@ impl Phoenix {
     }
 
     fn iommu_mmio_base_for(&mut self, addr: u64) -> Option<(u8, u64)> {
-        if let Some(base) = self.host_bridge.smn.borrow().iommu_bar_base()
+        if let Some(base) = self
+            .host_bridge
+            .smn
+            .borrow()
+            .iommu_bar_base(self.rb_layout.bank(0))
             && (base..base + IOMMU_MMIO_LEN).contains(&addr)
         {
             return Some((0, base));
@@ -2560,10 +2606,13 @@ impl Phoenix {
         if is_root_host_bridge {
             let rb = rb_layout.rb_of_bus(bdf.bus);
             self.host_bridge.set_rb(rb);
-            self.host_bridge
-                .smn
-                .borrow_mut()
-                .sync_nbio_ioapic_id(self.nbio_ioapic.id());
+            // SMN shows the IDs of the IOAPICs.
+            let mut smn = self.host_bridge.smn.borrow_mut();
+            smn.sync_nbio_ioapic_id(rb_layout.bank(0), self.nbio_ioapic.id());
+            for (&bus, apic) in &self.nbio_ioapics_extra {
+                smn.sync_nbio_ioapic_id(rb_layout.bank(rb_layout.rb_of_bus(bus)), apic.id());
+            }
+            drop(smn);
             return Some(Hit::new(&mut self.host_bridge, offset, "pci 00:00.0"));
         }
         if bdf == Bdf::new(0, 0, 2) {
@@ -2753,35 +2802,28 @@ impl Chipset for Phoenix {
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
         }
-        // NBIO IOAPIC (RB 0 + extra RBs 1..7 on SP5/SP6)
-        let nbio_base = self.host_bridge.smn.borrow().ioapic_bar_base();
-        if let Some(base) = nbio_base
-            && (base..base + 0x100).contains(&addr)
-        {
-            if let Some(id) = self.host_bridge.smn.borrow_mut().take_nbio_ioapic_id() {
-                self.nbio_ioapic.set_id(id);
+        // The NBIO IOAPIC of each root bridge
+        let layout = self.rb_layout;
+        let nbio_hit = (0..8u8).find_map(|rb| {
+            let bus = layout.bus_of_rb(rb)?;
+            if bus != 0 && !self.nbio_ioapics_extra.contains_key(&bus) {
+                return None;
             }
-            return Some(Hit::new(&mut self.nbio_ioapic, addr - base, "nbio_ioapic"));
-        }
-        if self.rb_layout.soc != AmdSoc::Phoenix {
-            let rb_layout = self.rb_layout;
-            let extra_hit = (1..8u8).find_map(|rb| {
-                let bus = rb_layout.bus_of_rb(rb)?;
-                if !self.nbio_ioapics_extra.contains_key(&bus) {
-                    return None;
-                }
-                let (base, id) = self.host_bridge.smn.borrow().nbio_ioapic_for_rb(rb)?;
-                (base..base + 0x100)
-                    .contains(&addr)
-                    .then_some((bus, base, id))
-            });
-            if let Some((bus, base, id)) = extra_hit {
-                let apic = self.nbio_ioapics_extra.get_mut(&bus)?;
-                if id != 0 {
-                    apic.set_id(id);
-                }
-                return Some(Hit::new(apic, addr - base, "nbio_ioapic"));
+            let bank = layout.bank(rb);
+            let (base, _) = self.host_bridge.smn.borrow().nbio_ioapic_for_rb(bank)?;
+            let hit = (base..base + 0x100).contains(&addr);
+            hit.then_some((bus, bank, base))
+        });
+        if let Some((bus, bank, base)) = nbio_hit {
+            let id = self.host_bridge.smn.borrow_mut().take_nbio_ioapic_id(bank);
+            let apic = match bus {
+                0 => &mut self.nbio_ioapic,
+                _ => self.nbio_ioapics_extra.get_mut(&bus)?,
+            };
+            if let Some(id) = id {
+                apic.set_id(id);
             }
+            return Some(Hit::new(apic, addr - base, "nbio_ioapic"));
         }
         // FCH SPI MMIO
         if (0xfec1_0000..0xfec1_1000).contains(&addr) {
@@ -3362,11 +3404,9 @@ impl Chipset for Phoenix {
                 ex.process_dma(&mut self.ram, bus, iommu);
             }
         }
-        // INTx lines are shared. One idle function must not deassert a pin
-        // that another function still drives through its root port.
-        let mut active = 0u32;
-        let smn = self.host_bridge.smn.borrow();
-        let mut intx = |root: Bdf, header: &mut Header, pending: bool| {
+        // The INTx pins that functions drive now, by the port above them.
+        let mut asserted: Vec<(Bdf, u8)> = Vec::new();
+        let mut intx = |port: Bdf, header: &mut Header, pending: bool| {
             let status = header.status.get();
             header
                 .status
@@ -3374,12 +3414,11 @@ impl Chipset for Phoenix {
             if pending
                 && header.command.get() & CMD_INTX_DISABLE == 0
                 && let Some(input) = header.interrupt_pin.get().checked_sub(1)
-                && let Some(pin) = smn.nbio_bridge_irq_pin(root.device << 3 | root.function, input)
             {
-                active |= 1 << pin;
+                asserted.push((port, input));
             }
         };
-        let bus_a_br = Self::internal_bus_a_bridge(smn.soc());
+        let bus_a_br = Self::internal_bus_a_bridge(self.host_bridge.smn.borrow().soc());
         let pending = self.xhci.pci.msi_message().is_none() && self.xhci.interrupt_pending();
         intx(bus_a_br, &mut self.xhci.pci.header, pending);
         if let Some(bus_c) = &mut self.bus_c {
@@ -3396,68 +3435,17 @@ impl Chipset for Phoenix {
                 intx(port.slot.root, &mut drive.pci.header, pending);
             }
         }
-        let mut changed = self.nbio_intx ^ active;
-        while changed != 0 {
-            let pin = changed.trailing_zeros() as u8;
-            self.nbio_ioapic.set_level(pin, active & (1 << pin) != 0);
-            changed &= changed - 1;
-        }
-        self.nbio_intx = active;
-        drop(smn);
-        // Route extra Turin Kunlun xHCI INTx lines via per-RB asserted-pin masks.
-        let rb_layout = self.rb_layout;
-        let mut extra_active: BTreeMap<u8, u32> = BTreeMap::new();
         for ex in &mut self.extra_xhci {
             let pending = ex.xhci.pci.msi_message().is_none() && ex.xhci.interrupt_pending();
-            let status = ex.xhci.pci.header.status.get();
-            ex.xhci
-                .pci
-                .header
-                .status
-                .set(if pending { status | 8 } else { status & !8 });
-            let active = extra_active.entry(ex.rb_bus).or_insert(0);
-            if pending
-                && ex.xhci.pci.header.command.get() & CMD_INTX_DISABLE == 0
-                && let Some(input) = ex.xhci.pci.header.interrupt_pin.get().checked_sub(1)
-            {
-                let devfn = (7u8 << 3) | 1;
-                let pin = if self.iommus.contains_key(&ex.rb_bus) {
-                    let rb_idx = rb_layout.rb_of_bus(ex.rb_bus);
-                    self.host_bridge.smn.borrow().nbio_bridge_irq_pin_for_rb(
-                        u32::from(rb_idx) * 0x10_0000,
-                        devfn,
-                        input,
-                    )
-                } else {
-                    let key = PciSegBus::new(0, ex.rb_bus);
-                    self.peer_fabric.rbs.get(&key).and_then(|slot| {
-                        let node = &self.peer_fabric.nodes[slot.node];
-                        let rb_offset = u32::from(slot.rb_on_node) * 0x10_0000;
-                        node.smn
-                            .borrow()
-                            .nbio_bridge_irq_pin_for_rb(rb_offset, devfn, input)
-                    })
-                };
-                if let Some(pin) = pin {
-                    *active |= 1 << pin;
-                }
-            }
+            intx(Bdf::new(ex.rb_bus, 7, 1), &mut ex.xhci.pci.header, pending);
         }
-        for (rb_bus, active) in extra_active {
-            let prev = self.extra_nbio_intx.insert(rb_bus, active).unwrap_or(0);
-            let mut changed = prev ^ active;
-            while changed != 0 {
-                let pin = changed.trailing_zeros() as u8;
-                let level = active & (1 << pin) != 0;
-                if let Some(apic) = self.nbio_ioapics_extra.get_mut(&rb_bus) {
-                    apic.set_level(pin, level);
-                } else {
-                    self.peer_fabric
-                        .set_rb_ioapic_level(PciSegBus::new(0, rb_bus), pin, level);
-                }
-                changed &= changed - 1;
-            }
+        if let Some(nic) = &self.nic
+            && self.nic_irq.level()
+            && let Some(input) = nic.config().interrupt_pin.get().checked_sub(1)
+        {
+            asserted.push((self.nic_bridge, input));
         }
+        self.route_intx(&asserted);
         if let Some(tpm) = &mut self.tpm {
             tpm.tick(&mut self.ram);
         }
@@ -4265,7 +4253,7 @@ mod tests {
     }
 
     #[test]
-    fn psp_rejects_bad_buffer_and_nbio_ioapic_id_syncs_both_ways() {
+    fn psp_rejects_bad_buffer() {
         let mut phx = test_phoenix();
 
         // PSP ARMOR_SPI_TRANSACTION (0x51) with buf=0 must return status=1 (invalid parameter).
@@ -4280,40 +4268,37 @@ mod tests {
             phx.host_bridge.smn.borrow_mut().read(0x0381_0570) & 0xffff,
             1
         );
+    }
 
-        // Enable NBIO IOAPIC BAR at 0xfec0_1000 and verify SMN <-> MMIO ID sync.
-        phx.host_bridge
-            .smn
-            .borrow_mut()
-            .write(0x13b1_02f0, 0xfec0_1001);
-        phx.host_bridge
-            .smn
-            .borrow_mut()
-            .write(0x0280_1000, 0x2200_0000);
-        {
-            let hit = phx.memory(0xfec0_1000, Access::default()).unwrap();
-            hit.device.write(hit.offset, Width::B4, 0); // index 0 = IOAPIC_ID
+    #[test]
+    fn the_ioapic_of_bus_0_has_one_id_in_smn_and_mmio() {
+        for (soc, bar, id) in [
+            (AmdSoc::Phoenix, 0x13b1_02f0, 0x0280_1000),
+            (AmdSoc::Genoa, 0x13d1_02f0, 0x02a0_1000),
+        ] {
+            let config = PhoenixConfig {
+                soc,
+                ..PhoenixConfig::default()
+            };
+            let mut phx = test_chipset(config, Clock::new());
+            let smn = Rc::clone(&phx.host_bridge.smn);
+            smn.borrow_mut().write(bar, 0xfec0_1001);
+            smn.borrow_mut().write(id, 0x2200_0000);
+            let mmio = |phx: &mut Phoenix, write: Option<u64>| {
+                let hit = phx.memory(0xfec0_1000, Access::default()).unwrap();
+                hit.device.write(hit.offset, Width::B4, 0);
+                let hit = phx.memory(0xfec0_1010, Access::default()).unwrap();
+                if let Some(id) = write {
+                    hit.device.write(hit.offset, Width::B4, id);
+                }
+                hit.device.read(hit.offset, Width::B4)
+            };
+            assert_eq!(mmio(&mut phx, None), 0x2200_0000);
+            assert_eq!(mmio(&mut phx, Some(0x2300_0000)), 0x2300_0000);
+            assert_eq!(mmio(&mut phx, None), 0x2300_0000);
+            phx.pci_device(Bdf::new(0, 0, 0), 0xb8).unwrap();
+            assert_eq!(smn.borrow_mut().read(id), 0x2300_0000);
         }
-        let mmio_id = {
-            let hit = phx.memory(0xfec0_1010, Access::default()).unwrap();
-            hit.device.read(hit.offset, Width::B4)
-        };
-        assert_eq!(mmio_id, 0x2200_0000);
-
-        // Writing a new ID via MMIO is reflected when read back through SMN 0x0280_1000.
-        {
-            let hit = phx.memory(0xfec0_1010, Access::default()).unwrap();
-            hit.device.write(hit.offset, Width::B4, 0x2300_0000);
-        }
-        {
-            let hit = phx.pci_device(Bdf::new(0, 0, 0), 0xb8).unwrap();
-            hit.device.write(hit.offset, Width::B4, 0x0280_1000);
-        }
-        let smn_id = {
-            let hit = phx.pci_device(Bdf::new(0, 0, 0), 0xbc).unwrap();
-            hit.device.read(hit.offset, Width::B4)
-        };
-        assert_eq!(smn_id, 0x2300_0000);
     }
 
     #[test]
@@ -4498,7 +4483,7 @@ mod tests {
             let hit = phx.pci_device(d0f2, off).unwrap();
             hit.device.read(hit.offset, Width::B4) as u32
         };
-        let header = IOMMU_CAP_HEADER_DEFAULT | 0x6400;
+        let header = IOMMU_CAP_HEADER_DEFAULT;
         assert_eq!(read_pci(&mut phx, 0x40), header);
         assert_eq!(read_pci(&mut phx, 0x64), 0x0084_0005);
         assert_eq!(read_pci(&mut phx, 0x4c), 0);
@@ -4866,7 +4851,7 @@ mod tests {
         smn.write(0x13e1_00b8, 0x00); // RB3 slot 0 -> unused
         smn.write(0x13e1_00bc, 0x39); // RB3 slot 1 -> devfn 0x39
         smn.write(0x1460_0044, 0x0012); // RB3 slot 1: group 2, swizzle 1
-        assert_eq!(smn.nbio_bridge_irq_pin_for_rb(0x30_0000, 0x39, 3), Some(10));
+        assert_eq!(smn.nbio_bridge_irq_pin(3, 0x39, 3), Some(10));
     }
 
     #[test]
