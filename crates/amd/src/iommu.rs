@@ -36,6 +36,8 @@ register_bitfields![u64,
         TV OFFSET(1) NUMBITS(1) [],
         MODE OFFSET(9) NUMBITS(3) [],
         ROOT OFFSET(12) NUMBITS(40) [],
+        IR OFFSET(61) NUMBITS(1) [],
+        IW OFFSET(62) NUMBITS(1) [],
     ],
     Dte2 [
         IV OFFSET(0) NUMBITS(1) [],
@@ -403,7 +405,7 @@ impl AmdIommu {
         }
     }
 
-    fn translate(&self, memory: &dyn Memory, dev_id: u16, iova: u64) -> Option<u64> {
+    fn translate(&self, memory: &dyn Memory, dev_id: u16, iova: u64, write: bool) -> Option<u64> {
         if !self.iommu_enabled() {
             return Some(iova);
         }
@@ -414,10 +416,20 @@ impl AmdIommu {
         let dw0_raw = memory.get(dte_base + u64::from(dev_id) * 32, Width::B8)?;
         let dw0 = Reg::<u64, Dte0::Register>::new(dw0_raw);
         let mode = dw0.read(Dte0::MODE) as u32;
-        // AMD IOMMU spec (Pub #48882) §2.2.2.1: when V=0, bits [127:1] are invalid
-        // and non-interrupt memory transactions pass through untranslated; TV=0 or
-        // Mode=0 on a valid DTE likewise bypasses address translation.
-        if !dw0.is_set(Dte0::VALID) || !dw0.is_set(Dte0::TV) || mode == 0 {
+        // 48882 Table 8: without V everything passes, without TV nothing that
+        // needs a translation does.
+        if !dw0.is_set(Dte0::VALID) {
+            return Some(iova);
+        }
+        if !dw0.is_set(Dte0::TV) {
+            return None;
+        }
+        // The entries on the way all have to permit it.
+        let permission = if write { Dte0::IW::SET } else { Dte0::IR::SET }.value;
+        if dw0_raw & permission == 0 {
+            return None;
+        }
+        if mode == 0 {
             return Some(iova);
         }
         if mode > 6 {
@@ -429,7 +441,7 @@ impl AmdIommu {
             let shift = 12 + (level - 1) * 9;
             let idx = (iova >> shift) & 0x1ff;
             let pte = Reg::<u64, Pte::Register>::new(memory.get(table + idx * 8, Width::B8)?);
-            if !pte.is_set(Pte::PRESENT) {
+            if !pte.is_set(Pte::PRESENT) || pte.get() & permission == 0 {
                 return None;
             }
             let address = pte.get() & ADDRESS;
@@ -497,8 +509,8 @@ struct Requester<'a> {
 }
 
 impl DmaTranslator for Requester<'_> {
-    fn translate(&self, memory: &dyn Memory, iova: u64, _write: bool) -> Option<u64> {
-        self.iommu?.translate(memory, self.dev_id?, iova)
+    fn translate(&self, memory: &dyn Memory, iova: u64, write: bool) -> Option<u64> {
+        self.iommu?.translate(memory, self.dev_id?, iova, write)
     }
 }
 
@@ -567,6 +579,7 @@ mod tests {
 
     #[test]
     fn iommu_translates_page_tables_commands_and_irte_formats() {
+        const READ_WRITE: u64 = Dte0::IR::SET.value | Dte0::IW::SET.value;
         let mut ram = Ram::new(2 * 1024 * 1024);
         let mut iommu = AmdIommu::default();
 
@@ -576,15 +589,21 @@ mod tests {
         ram.write(
             0x1000 + u64::from(dev_id) * 32,
             Width::B8,
-            0x2000 | (2 << 9) | 3,
+            READ_WRITE | 0x2000 | (2 << 9) | 3,
         );
         // Level-2 PDE[0] -> Level-1 PT at 0x3000 (NextLevel=1, P=1).
-        ram.write(0x2000, Width::B8, 0x3000 | (1 << 9) | 1);
+        ram.write(0x2000, Width::B8, READ_WRITE | 0x3000 | (1 << 9) | 1);
         // Level-1 PTE[5] -> GPA 0x1_2000 (NextLevel=0, P=1), mapping IOVA 0x5000..0x5fff.
-        ram.write(0x3000 + 5 * 8, Width::B8, 0x1_2000 | 1);
+        ram.write(0x3000 + 5 * 8, Width::B8, READ_WRITE | 0x1_2000 | 1);
+        // The next page can only be read.
+        ram.write(
+            0x3000 + 6 * 8,
+            Width::B8,
+            Dte0::IR::SET.value | 0x1_3000 | 1,
+        );
 
         // Disabled IOMMU passes IOVA through and does not report CmdBufRun or run commands.
-        assert_eq!(iommu.translate(&ram, dev_id, 0x5123), Some(0x5123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x5123, false), Some(0x5123));
         iommu.write(0x0000, Width::B8, 0x1000);
         iommu.write(0x0008, Width::B8, 0x4000 | (8u64 << 56));
         iommu.write(0x0018, Width::B8, Control::CMD_BUF_EN::SET.value); // IommuEn=0
@@ -608,10 +627,13 @@ mod tests {
             Width::B8,
             (Control::IOMMU_EN::SET + Control::CMD_BUF_EN::SET).value,
         );
-        assert_eq!(iommu.translate(&ram, dev_id, 0x5123), Some(0x1_2123));
-        assert_eq!(iommu.translate(&ram, dev_id, 0x6000), None);
+        assert_eq!(iommu.translate(&ram, dev_id, 0x5123, false), Some(0x1_2123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x5123, true), Some(0x1_2123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x6123, false), Some(0x1_3123));
+        assert_eq!(iommu.translate(&ram, dev_id, 0x6123, true), None);
+        assert_eq!(iommu.translate(&ram, dev_id, 0x7000, false), None);
         // AMD-Vi spec §2.2.2.1: an invalid DTE (V=0) passes DMA through untranslated.
-        assert_eq!(iommu.translate(&ram, 0x0200, 0x5123), Some(0x5123));
+        assert_eq!(iommu.translate(&ram, 0x0200, 0x5123, false), Some(0x5123));
 
         iommu.process_commands(&mut ram);
         assert_eq!(iommu.read(0x2000, Width::B8), 16);
