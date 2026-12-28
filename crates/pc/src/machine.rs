@@ -1335,6 +1335,15 @@ impl<C: Chipset> Runnable for Machine<C> {
     }
 
     fn peek_memory(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+        if self.system.cores[0].cache.peek(addr).is_some() {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = self.system.cores[0]
+                    .cache
+                    .peek(addr + i as u64)
+                    .unwrap_or(0xff);
+            }
+            return buf.len();
+        }
         self.system.chipset.peek(
             addr,
             Access {
