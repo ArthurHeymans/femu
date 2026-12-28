@@ -10,7 +10,7 @@ use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
 use femu_pc::{Access, Chipset, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 
-use crate::ich::{GIB4, HOST_BRIDGE, IGD, SMRAMC, decode_pciexbar, resolve_ram_offset, within};
+use crate::ich::{GIB4, HOST_BRIDGE, IGD, LowDram, SMRAMC, decode_pciexbar, within};
 use crate::sandybridge::ResetControl;
 use crate::skl_dram::Mchbar;
 use crate::sunrise_point::SunrisePoint;
@@ -273,15 +273,13 @@ impl Skylake {
             let tseg = u64::from(self.host.tsegmb.get() & 0xfff0_0000);
             let bgsm = u64::from(self.host.bgsm.get() & 0xfff0_0000);
             let tseg_range = (tseg < bgsm).then_some((tseg, bgsm));
-            return resolve_ram_offset(
-                &mut self.pch.ram,
-                addr,
-                access,
+            let dram = LowDram {
                 top,
-                tseg_range,
-                &self.host.smramc,
-                &self.host.pam,
-            );
+                tseg: tseg_range,
+                smramc: self.host.smramc.get(),
+                pam: self.host.pam.each_ref().map(|pam| pam.get()),
+            };
+            return dram.reaches(addr, access).then_some(addr);
         }
         None
     }

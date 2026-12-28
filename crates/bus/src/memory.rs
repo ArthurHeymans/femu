@@ -95,9 +95,24 @@ pub trait DmaTranslator {
     /// Where `iova` is. This holds for the rest of its 4 KiB page. `memory`
     /// is where the tables are.
     fn translate(&self, memory: &dyn Memory, iova: u64, write: bool) -> Option<u64>;
+
+    /// What went wrong if it is nowhere.
+    fn refused(&self, addr: u64, len: usize) -> Refused {
+        Refused::Untranslated { addr, len }
+    }
 }
 
-/// Memory behind an IOMMU.
+impl DmaTranslator for &dyn DmaTranslator {
+    fn translate(&self, memory: &dyn Memory, iova: u64, write: bool) -> Option<u64> {
+        (**self).translate(memory, iova, write)
+    }
+
+    fn refused(&self, addr: u64, len: usize) -> Refused {
+        (**self).refused(addr, len)
+    }
+}
+
+/// Memory behind an IOMMU, or a host bridge that keeps DMA out of some of it.
 pub struct Translated<'a, T> {
     pub memory: &'a mut dyn Fixed,
     pub translator: T,
@@ -119,13 +134,13 @@ impl<T: DmaTranslator> Translated<'_, T> {
             let start = done;
             done = len;
             (left > 0).then(|| {
-                let refused = |addr, len| Refused::Untranslated { addr, len };
+                let refused = |addr, len| self.translator.refused(addr, len);
                 let iova = addr.checked_add(start as u64);
-                let iova = iova.ok_or(refused(u64::MAX, left))?;
+                let iova = iova.ok_or_else(|| refused(u64::MAX, left))?;
                 let part = left.min((PAGE - iova % PAGE) as usize);
                 done = start + part;
                 let at = self.translator.translate(self.memory, iova, write);
-                Ok((at.ok_or(refused(iova, part))?, start..done))
+                Ok((at.ok_or_else(|| refused(iova, part))?, start..done))
             })
         })
     }

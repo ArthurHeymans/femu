@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
+use femu_bus::{
+    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Ram, Reg, Translated, Width,
+};
 use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
 use femu_pc::cmos::Cmos;
@@ -1106,63 +1108,52 @@ impl IchSouthbridge {
     }
 }
 
-/// Common RAM/SMRAM/PAM offset resolution given `top`, `tseg_range`, `smramc`, and `pam`.
-pub(crate) fn resolve_ram_offset(
-    ram: &mut Ram,
-    addr: u64,
-    access: Access,
-    top: u64,
-    tseg_range: Option<(u64, u64)>,
-    smramc: &Reg<u8, SMRAMC::Register>,
-    pam: &[Reg<u8>; 7],
-) -> Option<u64> {
-    if addr >= top {
-        return None;
-    }
-    ram.grow(top as usize);
+/// Where the DRAM below 4 GiB is, by the registers of the host bridge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LowDram {
+    /// Its end, no further than what is installed.
+    pub top: u64,
+    pub tseg: Option<(u64, u64)>,
+    pub smramc: u8,
+    pub pam: [u8; 7],
+}
 
-    let smram_enabled = smramc.is_set(SMRAMC::G_SMRAME);
-    let smram_open = smramc.is_set(SMRAMC::D_OPEN);
-    let smram_closed = smramc.is_set(SMRAMC::D_CLS);
-
-    if (0xa_0000..0xc_0000).contains(&addr) {
-        if !smram_enabled {
-            return None;
+impl LowDram {
+    pub fn reaches(&self, addr: u64, access: Access) -> bool {
+        if addr >= self.top {
+            return false;
         }
-        let allowed = if access.smm {
-            !(smram_closed && !access.fetch)
-        } else {
-            smram_open && !smram_closed
-        };
-        return allowed.then_some(addr);
+        let smramc = Reg::<u8, SMRAMC::Register>::new(self.smramc);
+        let enabled = smramc.is_set(SMRAMC::G_SMRAME);
+        let closed = smramc.is_set(SMRAMC::D_CLS);
+        let open = smramc.is_set(SMRAMC::D_OPEN) && !closed;
+        if (0xa_0000..0xc_0000).contains(&addr) {
+            return enabled
+                && if access.smm {
+                    !closed || access.fetch
+                } else {
+                    open
+                };
+        }
+        let in_tseg = self
+            .tseg
+            .is_some_and(|(base, end)| (base..end).contains(&addr));
+        if enabled && in_tseg {
+            // D_CLS closes compatible SMRAM (0xa0000..0xc0000), not TSEG
+            // (fstart skylake/sa_registers.rs:21-22).
+            return access.smm || open;
+        }
+        pam_allows(addr, access.write, &self.pam)
     }
-
-    if smram_enabled
-        && let Some((base, limit)) = tseg_range
-        && (base..limit).contains(&addr)
-    {
-        // D_CLS closes compatible SMRAM (0xa0000..0xc0000), not TSEG
-        // (fstart skylake/sa_registers.rs:21-22).
-        let allowed = access.smm || (smram_open && !smram_closed);
-        return allowed.then_some(addr);
-    }
-
-    let pam_bytes = pam.each_ref().map(|r| r.get());
-    pam_allows(addr, access.write, &pam_bytes).then_some(addr)
 }
 
 impl IchSouthbridge {
-    /// Common RAM/SMRAM/PAM offset resolution given `top`, `tseg_range`, `smramc`, and `pam`.
-    pub fn resolve_ram_offset(
-        &mut self,
-        addr: u64,
-        access: Access,
-        top: u64,
-        tseg_range: Option<(u64, u64)>,
-        smramc: &Reg<u8, SMRAMC::Register>,
-        pam: &[Reg<u8>; 7],
-    ) -> Option<u64> {
-        resolve_ram_offset(&mut self.ram, addr, access, top, tseg_range, smramc, pam)
+    /// The RAM at `addr`. What backs it grows to all of `dram`.
+    pub(crate) fn low_dram(&mut self, addr: u64, access: Access, dram: &LowDram) -> Option<u64> {
+        dram.reaches(addr, access).then(|| {
+            self.ram.grow(dram.top as usize);
+            addr
+        })
     }
 
     /// Returns a handle to ISA PIC IRQ line `irq` (`0..16`).
@@ -1187,10 +1178,15 @@ impl IchSouthbridge {
     }
 
     pub fn tick(&mut self) {
-        self.tick_with_hpet(None);
+        self.tick_with_hpet(None, None);
     }
 
-    pub(crate) fn tick_with_hpet(&mut self, legacy_irq0: Option<bool>) {
+    /// `dma` is where DMA reaches main memory, for a host bridge that has a say.
+    pub(crate) fn tick_with_hpet(
+        &mut self,
+        legacy_irq0: Option<bool>,
+        dma: Option<&dyn DmaTranslator>,
+    ) {
         match legacy_irq0 {
             None => self.pit.tick(),
             Some(true) => self.irqs[0].pulse(),
@@ -1203,8 +1199,16 @@ impl IchSouthbridge {
             .chain(self.pci_bridge_endpoints.values_mut())
         {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
-            let mut dma = PciDma::new(&mut self.ram, bme);
-            ep.tick(&mut dma);
+            match dma {
+                Some(translator) => {
+                    let mut memory = Translated {
+                        memory: &mut self.ram,
+                        translator,
+                    };
+                    ep.tick(&mut PciDma::new(&mut memory, bme));
+                }
+                None => ep.tick(&mut PciDma::new(&mut self.ram, bme)),
+            }
         }
         self.poll_endpoint_irqs();
     }

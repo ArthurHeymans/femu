@@ -7,6 +7,7 @@ use femu_bus::{Clock, Device, FaultSpace, Faults, Hit, HitKind, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
+use crate::Moved;
 use crate::car::{self, CacheAsRam};
 use crate::lapic::{ApicMode, Destination, ICR, LocalApic};
 use crate::msr::{MsrBank, MsrWrite};
@@ -846,9 +847,28 @@ impl<C: Chipset> System<C> {
         value & width.mask()
     }
 
-    /// One read (`write` is `None`) or write. An access nothing decodes
-    /// reads all ones, as an undriven bus does.
+    /// One read (`write` is `None`) or write.
     fn access(&mut self, space: Space, addr: u64, width: Width, write: Option<u64>) -> u64 {
+        let (value, wrote_device) = self.carry_out(space, addr, width, write);
+        if wrote_device {
+            match self.chipset.moved() {
+                Moved::Nothing => {}
+                Moved::Devices => self.pages.devices_changed(),
+                Moved::Memory => self.pages.forget(),
+            }
+        }
+        value
+    }
+
+    /// The value, and whether this wrote to a device. An access nothing decodes
+    /// reads all ones, as an undriven bus does.
+    fn carry_out(
+        &mut self,
+        space: Space,
+        addr: u64,
+        width: Width,
+        write: Option<u64>,
+    ) -> (u64, bool) {
         // The local APIC is part of the processor: IA32_APIC_BASE places and
         // enables its page, ahead of anything the chipset decodes.
         let apic_offset = apic_page(&self.msrs, self.current)
@@ -875,13 +895,14 @@ impl<C: Chipset> System<C> {
             let value = self.cached(addr, width, write);
             let cache = &mut self.cores[self.current].cache;
             cache.set_unbacked(addr, access, self.pages.decode());
-            return value;
+            return (value, false);
         }
         let (name, digits) = match space {
             Space::Memory => ("MEM", 8),
             Space::Io => ("IO ", 4),
         };
         let mut lost = false;
+        let mut wrote_device = false;
         let (value, target) = match hit {
             Some(hit) => {
                 match (hit.kind, write) {
@@ -895,7 +916,7 @@ impl<C: Chipset> System<C> {
                     }
                     (HitKind::Register | HitKind::Quiet | HitKind::Rom, None) => {}
                     (HitKind::Register | HitKind::Quiet | HitKind::Rom, Some(_)) => {
-                        self.pages.forget();
+                        wrote_device = true;
                     }
                 }
                 let value = match write {
@@ -913,7 +934,7 @@ impl<C: Chipset> System<C> {
                     }
                 };
                 if hit.kind != HitKind::Register {
-                    return value & width.mask();
+                    return (value & width.mask(), wrote_device);
                 }
                 if write.is_some() {
                     self.idle_time_reads = 0;
@@ -964,7 +985,7 @@ impl<C: Chipset> System<C> {
         }
         if !self.trace.text_enabled() {
             self.trace.events += 1;
-            return value;
+            return (value, wrote_device);
         }
         let target = match target {
             Target::Device(hit) => match hit.device.name(hit.offset) {
@@ -985,7 +1006,7 @@ impl<C: Chipset> System<C> {
         self.log(format_args!(
             "{name} {op:6} {addr:0digits$x} {arrow} {value:0value_digits$x}  {target}{note}"
         ));
-        value
+        (value, wrote_device)
     }
 }
 

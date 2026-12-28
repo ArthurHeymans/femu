@@ -66,6 +66,15 @@ pub enum ResetKind {
     Platform,
 }
 
+/// What may be somewhere else than before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    Nothing,
+    /// Registers, but no RAM or ROM.
+    Devices,
+    Memory,
+}
+
 /// What is outside the processor: the address decoder and the devices
 /// behind it.
 pub trait Chipset {
@@ -84,6 +93,13 @@ pub trait Chipset {
     /// The device a memory access reaches. `access` carries direction and
     /// processor mode, which matter for shadowed ROM and SMRAM windows.
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>>;
+
+    /// What a write to a device since the last call may have moved. Anything
+    /// less than [`Moved::Memory`] saves the machine from asking again where
+    /// everything is. Debug builds catch a wrong answer when it matters.
+    fn moved(&mut self) -> Moved {
+        Moved::Memory
+    }
 
     /// Is this address the vendor ID register in an enabled PCIe configuration
     /// window? Only consulted for unanswered word and dword memory reads.
