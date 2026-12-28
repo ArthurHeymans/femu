@@ -128,6 +128,13 @@ impl CacheAsRam {
             .flatten()
     }
 
+    /// The byte at `addr` if a line holding it was filled (debug peek).
+    pub fn peek(&self, addr: u64) -> Option<u8> {
+        self.pages
+            .get(&(addr & !(PAGE - 1)))
+            .map(|p| p.bytes[(addr % PAGE) as usize])
+    }
+
     /// The first and last address of each range, below 4 GiB.
     pub fn spans(&self) -> impl Iterator<Item = (u64, u64)> {
         let low = |value: u64| value & 0xffff_ffff;

@@ -855,9 +855,9 @@ impl IntelSpiState {
             }
             0xc4..=0xc7 => (self.lvscc >> ((offset - 0xc4) * 8)) as u8,
             0xc8..=0xcb => (self.uvscc >> ((offset - 0xc8) * 8)) as u8,
-            0xf0 if pch100 => self.strap_lock,
-            0xf4..=0xf7 if pch100 => (self.reset_ctrl >> ((offset - 0xf4) * 8)) as u8,
-            0xf8..=0xfb if pch100 => (self.reset_data >> ((offset - 0xf8) * 8)) as u8,
+            0xf0 => self.strap_lock,
+            0xf4..=0xf7 => (self.reset_ctrl >> ((offset - 0xf4) * 8)) as u8,
+            0xf8..=0xfb => (self.reset_data >> ((offset - 0xf8) * 8)) as u8,
             _ => 0,
         }
     }
@@ -967,17 +967,17 @@ impl IntelSpiState {
                         }
                     }
                 }
-                0xf0 if pch100 => {
+                0xf0 => {
                     // SPIBAR_RESET_LOCK (write-once bit 0).
                     self.strap_lock |= b & 1;
                 }
-                0xf4..=0xf7 if pch100 && self.strap_lock & 1 == 0 => {
+                0xf4..=0xf7 if self.strap_lock & 1 == 0 => {
                     // SPIBAR_RESET_CTRL (bit 0 = SSMS, survives platform reset).
                     let shift = (off - 0xf4) * 8;
                     self.reset_ctrl =
                         (self.reset_ctrl & !(0xff << shift)) | (u32::from(b) << shift);
                 }
-                0xf8..=0xfb if pch100 && self.strap_lock & 1 == 0 => {
+                0xf8..=0xfb if self.strap_lock & 1 == 0 => {
                     // SPIBAR_RESET_DATA (soft-strap override data, survives platform reset).
                     let shift = (off - 0xf8) * 8;
                     self.reset_data =

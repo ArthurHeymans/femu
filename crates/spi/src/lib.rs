@@ -19,7 +19,7 @@ pub use intel::{
 };
 pub use layout::{
     AmdPspAbLayout, DescriptorMap, FmapAreaSpec, IFD_SIGNATURE, ImageSlotHeader, fletcher32,
-    write_amd_psp_ab, write_fmap, write_intel_ifd,
+    wrap_bios_region, write_amd_psp_ab, write_fmap, write_intel_ifd,
 };
 pub use violation::SpiViolation;
 

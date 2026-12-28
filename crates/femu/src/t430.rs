@@ -10,7 +10,7 @@
 use femu_intel::sandybridge::{Capabilities, PlatformIds};
 use femu_pci::{Bdf, Identity};
 
-use crate::thinkpad::SnbThinkPadSpec;
+use crate::thinkpad::{BiosRegionFlash, SnbThinkPadSpec};
 
 /// PCH stepping C1 reports revision 04h; its PCIe root ports C4h.
 const PCH_REVISION: u8 = 0x04;
@@ -86,6 +86,15 @@ pub const SPEC: SnbThinkPadSpec = SnbThinkPadSpec {
     // coreboot `variants/t430/overridetree.cb`: sata_port_map = 0x17.
     sata_ports_implemented: 0x17,
     xhci: Some(Identity::intel(0x1e31, PCH_REVISION, 0x0c_03_30, 0x00)),
+    // An Eon EN25QH128 (16 MiB), one of the parts the vendor firmware has a
+    // driver for. It looks the part up in the descriptor's VSCC table and
+    // stops in DXE if it finds no driver for it. 4 KiB erase with opcode
+    // 0x20, 64-byte write granularity.
+    bios_region_flash: Some(BiosRegionFlash {
+        jedec_id: [0x1c, 0x70, 0x18],
+        size: 16 << 20,
+        vscc: 0x2005_2005,
+    }),
     ehci_devices: [0x1e26, 0x1e2d],
     mac: [0x00, 0x16, 0x3E, 0x52, 0x54, 0x30],
     ec_build_id: b"G1HT35WW",
