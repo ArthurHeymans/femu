@@ -120,6 +120,54 @@ pub fn write_intel_ifd(flash: &NorFlash, bios_base: u32, bios_limit: u32) {
     flash.load_slice(0, &block);
 }
 
+/// Places a BIOS region image at the top of an erased `flash_size` part
+/// behind a Cougar Point / Panther Point style flash descriptor.
+///
+/// The descriptor has one component, the BIOS region at the top and the
+/// other regions unused, full host access, and a VSCC table entry for the
+/// part `jedec_id` with erase settings `vscc`, as on boards whose firmware
+/// looks the part up there.
+pub fn wrap_bios_region(bios: &[u8], flash_size: usize, jedec_id: [u8; 3], vscc: u32) -> Vec<u8> {
+    assert!(bios.len() <= flash_size - 0x1000 && bios.len() % 0x1000 == 0);
+    assert!(flash_size.is_power_of_two() && (0x8_0000..=0x100_0000).contains(&flash_size));
+    let mut image = vec![0xff; flash_size];
+    let bios_base = flash_size - bios.len();
+    image[bios_base..].copy_from_slice(bios);
+
+    let mut put = |offset: usize, value: u32| {
+        image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0x10, IFD_SIGNATURE);
+    // FCBA=0x30, one component, FRBA=0x40, NR=4.
+    put(0x14, 0x0404_0003);
+    // FMBA=0x80, NM=2, FISBA=0x100, ISL=18 straps.
+    put(0x18, 0x1210_0208);
+    // Component 1 density: 0=512K ... 5=16M.
+    put(0x30, flash_size.trailing_zeros() - 19);
+    let regions = [
+        0x0000_0000,
+        (bios_base >> 12) as u32 | (((flash_size - 1) >> 12) as u32) << 16,
+        0x0000_7fff,
+        0x0000_7fff,
+        0x0000_7fff,
+    ];
+    for (i, region) in regions.into_iter().enumerate() {
+        put(0x40 + i * 4, region);
+    }
+    for master in 0..3 {
+        put(0x80 + master * 4, 0xffff_0000);
+    }
+    for strap in 0..18 {
+        put(0x100 + strap * 4, 0);
+    }
+    // FLUMAP1: VSCC table at 0xdf0, two dwords long.
+    put(0xefc, 0x0000_02df);
+    let [vendor, kind, capacity] = jedec_id;
+    put(0xdf0, u32::from_le_bytes([vendor, kind, capacity, 0]));
+    put(0xdf4, vscc);
+    image
+}
+
 /// One FMAP area descriptor.
 #[derive(Debug, Clone)]
 pub struct FmapAreaSpec<'a> {
@@ -363,5 +411,29 @@ pub fn write_amd_psp_ab(flash: &NorFlash, layout: AmdPspAbLayout) {
         if pl2_offset as usize + pl2.as_bytes().len() <= flash.len() {
             flash.load_slice(pl2_offset as usize, pl2.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    use crate::flash::{NorFlash, NorFlashConfig};
+
+    #[test]
+    fn wrapped_bios_region_is_described() {
+        let bios = vec![0x5a; 0x40_0000];
+        let image = wrap_bios_region(&bios, 0x100_0000, [0x1c, 0x70, 0x18], 0x2005_2005);
+        assert_eq!(image.len(), 0x100_0000);
+        assert!(image[0xc0_0000..].iter().all(|&b| b == 0x5a));
+        let flash = NorFlash::from_bytes(image, NorFlashConfig::w25q128jv());
+        let map = DescriptorMap::read(&flash, 0x10).expect("descriptor");
+        // BIOS region: 0xc00000..=0xffffff.
+        assert_eq!(map.region(&flash, 1), Some(0x0fff_0c00));
+        // FLCOMP: one 16 MiB component (FDOC section 1, dword 0).
+        assert_eq!(map.observed(&flash, 0x1000), Some(5));
+        // FLUMAP1 and the VSCC entry it points to.
+        assert_eq!(flash.read_u32(0xefc), Some(0x0000_02df));
+        assert_eq!(flash.read_u32(0xdf0), Some(0x0018_701c));
+        assert_eq!(flash.read_u32(0xdf4), Some(0x2005_2005));
     }
 }

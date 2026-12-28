@@ -121,6 +121,11 @@ impl NorFlash {
         self.inner.borrow().config.jedec_id
     }
 
+    /// Changes the part the chip identifies as (`RDID`).
+    pub fn set_jedec_id(&self, id: [u8; 3]) {
+        self.inner.borrow_mut().config.jedec_id = id;
+    }
+
     pub fn four_byte_mode(&self) -> bool {
         self.inner.borrow().four_byte_mode
     }
