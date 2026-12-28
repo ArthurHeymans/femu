@@ -238,3 +238,22 @@ connector 2, completes one suspend-to-idle and lid-wake cycle (verifying
 `ucsi_resume_work` re-enables notifications without error), unplugs
 connector 1 (requiring AC offline), and plugs a 15 V / 3 A charger into
 connector 4, requiring an EC GPE 0x0b interrupt for each change.
+
+## A NIC behind the AMD IOMMU
+
+Use an fstart image with a UEFI payload for the MSI S4056 or the Tyan S8040.
+The kernel does not need a root filesystem. It asks for a DHCP lease with the
+82574L driver before it looks for one. The host needs `sfdisk` and mtools.
+
+```sh
+build=$(mktemp -d)
+make -C "$linux" ARCH=x86_64 O="$build" \
+  KCONFIG_ALLCONFIG="$PWD/tests/linux/nic.config" tinyconfig
+make -C "$linux" ARCH=x86_64 O="$build" -j8 bzImage
+bash tests/linux/nic.sh msi-s4056-uefi.rom "$build/arch/x86/boot/bzImage"
+```
+
+The lease needs interrupts through the NBIO IOAPIC and DMA through page tables
+in strict mode. The test fails if Linux turned the IOMMU off, or if the NIC or
+the IOMMU reached for something that is not memory. The I210 model does not
+have the descriptors that Linux uses.
