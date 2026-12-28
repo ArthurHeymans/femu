@@ -88,6 +88,7 @@
 // Lets the derive macro name this crate from inside it.
 extern crate self as femu_bus;
 
+mod access;
 pub mod block;
 mod dma;
 mod fault;
@@ -97,7 +98,9 @@ mod memory;
 mod peripheral;
 mod reg;
 mod signal;
+pub mod windows;
 
+pub use access::{Op, Platform, Response, Target, drive};
 pub use block::{Latch, SparseRegs};
 pub use dma::{DmaBus, DmaConfig, DmaPort, DmaView, DmaViolation};
 pub use fault::{Fault, FaultSpace, Faults};
