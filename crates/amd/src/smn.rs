@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::df::DataFabric;
+use crate::fabric::IOMMU_CAP_HEADER_DEFAULT;
 use femu_bus::{Device, Latch, Width};
 use femu_spi::NorFlash;
 
@@ -161,8 +162,6 @@ const IOMMU_CAP_BAR_LO: u32 = IOMMU_CAP_SMN_BASE + 0x44;
 const IOMMU_CAP_BAR_HI: u32 = IOMMU_CAP_SMN_BASE + 0x48;
 const IOMMU_CAP_RANGE: u32 = IOMMU_CAP_SMN_BASE + 0x4c;
 const IOMMU_CAP_MISC: u32 = IOMMU_CAP_SMN_BASE + 0x50;
-/// Default `IOMMU_CAP_HEADER` (`D00F2x040`): CapID=0x0f, CapType=3, CapRev=1, EFRSup=1.
-pub const IOMMU_CAP_HEADER_DEFAULT: u32 = 0x080b_000f;
 /// Default `IOMMU_CAP_MISC` (`D00F2x050`, PPR 55570): GVA_SIZE=0x2 (48-bit),
 /// PA_SIZE=0x30 (48-bit), VA_SIZE=0x40 (64-bit).
 pub const IOMMU_CAP_MISC_DEFAULT: u32 = 0x0020_3040;
@@ -526,8 +525,7 @@ impl Smn {
             regs.insert(NBIO_BR_INT_ROUTING_BASE + 19 * 4, 0x0000_0007);
         }
         // Primary IOMMU capability block (D00F2x040..050 aliased at SMN 0x13f0_0040..050).
-        let next = if soc == AmdSoc::Phoenix { 0x64 } else { 0 };
-        regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT | next << 8);
+        regs.insert(IOMMU_CAP_HEADER, IOMMU_CAP_HEADER_DEFAULT);
         regs.insert(IOMMU_CAP_RANGE, 0);
         regs.insert(IOMMU_CAP_MISC, IOMMU_CAP_MISC_DEFAULT);
         Self {

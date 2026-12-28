@@ -25,8 +25,9 @@ use crate::iommu::AmdIommu;
 /// AMD PCI vendor ID.
 pub const AMD_VENDOR: u16 = 0x1022;
 
-/// Default AMD IOMMU capability header (type 0x0F, 64-bit, EFRSup).
-pub const IOMMU_CAP_HEADER_DEFAULT: u32 = 0x0800_000f;
+/// Capability header of an AMD IOMMU: type 3, revision 1, EFRSup, and MSI next.
+pub const IOMMU_CAP_HEADER_DEFAULT: u32 = 0x080b_000f | (IOMMU_MSI_CAP as u32) << 8;
+const IOMMU_MSI_CAP: u8 = 0x64;
 /// Default AMD IOMMU capability misc info (MSI num = 0).
 pub const IOMMU_CAP_MISC_DEFAULT: u32 = 0x0000_0000;
 
@@ -402,6 +403,20 @@ impl<S: SmnNode> Device for PspBarMmio<S> {
     }
 }
 
+/// The PCI function of an AMD IOMMU. Its own capability is at 40h, with
+/// [`IOMMU_CAP_HEADER_DEFAULT`] for the chipset to fill in. MSI with four
+/// vectors is at 64h, as `lspci` shows it on the MJ11 and the S8040. Linux
+/// gives the IOMMU up without it unless it runs in x2APIC mode.
+pub(crate) fn iommu_function(device_id: u16) -> PcieFunction {
+    let mut func = PcieFunction::new(Identity::amd(device_id, 0x00, 0x08_06_00, 0x00));
+    for bar in 0..6 {
+        func.header.set_unused_bar(bar);
+    }
+    func.configure_msi(IOMMU_MSI_CAP, 2);
+    func.header.capabilities_ptr.set(0x40);
+    func
+}
+
 /// Generic AMD IOMMU PCI function (`<rb_bus>:00.2`) aliasing its capability block
 /// (`0x40..0x54`) to its node's SMN.
 pub struct IommuPci<S: SmnNode> {
@@ -420,41 +435,13 @@ impl<S: SmnNode> IommuPci<S> {
             s.write(smn_base + 0x48, 0);
             s.write(smn_base + 0x50, IOMMU_CAP_MISC_DEFAULT);
         }
-        let mut func = PcieFunction::new(Identity {
-            vendor: AMD_VENDOR,
-            device: device_id,
-            revision: 0x00,
-            class: 0x08_06_00,
-            header_type: 0x00,
-        });
-        for bar in 0..6 {
-            func.header.set_unused_bar(bar);
-        }
-        func.header.status.set(0x0010); // Capabilities List
-        func.header.capabilities_ptr.set(0x40);
+        let func = iommu_function(device_id);
         Self {
             func,
             smn,
             smn_base,
             mmio_size,
         }
-    }
-
-    /// Links an MSI capability at `0x64` behind the IOMMU capability at `0x40`,
-    /// as `lspci` shows it on Starship/Matisse (`1022:1481`). Linux gives the
-    /// IOMMU up without it unless it runs in x2APIC mode.
-    pub fn with_msi(mut self) -> Self {
-        const MSI: u8 = 0x64;
-        let iommu_cap = self.func.header.capabilities_ptr.get();
-        self.func.header.capabilities_ptr.set(0);
-        self.func.configure_msi(MSI);
-        self.func.header.capabilities_ptr.set(iommu_cap);
-        let header = self.smn_base + 0x40;
-        let mut smn = self.smn.borrow_mut();
-        let value = smn.read(header);
-        smn.write(header, (value & !0xff00) | (u32::from(MSI) << 8));
-        drop(smn);
-        self
     }
 
     pub fn mmio_base(&self) -> Option<u64> {

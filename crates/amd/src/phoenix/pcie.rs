@@ -133,7 +133,7 @@ impl Port {
     pub fn populate(&mut self, disk: Vec<u8>, fault: LinkFault, index: usize) {
         let mut drive =
             Nvme::new_with_intx(disk).with_serial(format!("FEMU-NVME-{:04}", index + 1));
-        drive.pci.configure_msi(0x50);
+        drive.pci.configure_msi(0x50, 0);
         drive.pci.configure_pm(0x40, 0xc803);
         self.drive = Some(drive);
         self.fault = fault;
@@ -233,7 +233,7 @@ impl Port {
             self.root.set_link_status(0, 0x40);
             let drive = self.drive.as_mut().expect("only a populated socket trains");
             drive.reset();
-            drive.pci.configure_msi(0x50);
+            drive.pci.configure_msi(0x50, 0);
             drive.pci.configure_pm(0x40, 0xc803);
             smn.push_trace(format!(
                 "NVMe {} PERST# asserted, link down",

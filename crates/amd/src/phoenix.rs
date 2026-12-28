@@ -32,9 +32,9 @@ use crate::brand::BrandString;
 use crate::df::{DataFabric, DfGen, FabricId, RootBridge, v4, word};
 use crate::dram::Dram;
 use crate::fabric::{
-    CoreCount, DfFunc, EcamAddr, HostBridge, IommuPci as FabricIommuPci, IommuSlot, PciSegBus,
-    RootBridgeSlot, ServerFabric, SocketCount, SocketTopology, acknowledge_fch_or_nbio,
-    decode_ecam, resolve_iommu_vector_for,
+    CoreCount, DfFunc, EcamAddr, HostBridge, IOMMU_CAP_HEADER_DEFAULT, IommuPci as FabricIommuPci,
+    IommuSlot, PciSegBus, RootBridgeSlot, ServerFabric, SocketCount, SocketTopology,
+    acknowledge_fch_or_nbio, decode_ecam, iommu_function, resolve_iommu_vector_for,
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
@@ -44,8 +44,8 @@ use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
-    AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE,
-    PowerTable, Retrain, Sleep, Smn, Transfer, psp_cmd_name,
+    AmdSoc, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, PMC_BASE, PowerTable, Retrain, Sleep, Smn,
+    Transfer, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -1128,21 +1128,13 @@ struct PcieSlot {
 /// block (`0x40..0x54`) directly to SMN (`0x13f0_0040..0x13f0_0054`).
 struct IommuPci {
     func: PcieFunction,
-    msi: Option<femu_pci::Msi64>,
     smn: Rc<RefCell<Smn>>,
 }
 
 impl IommuPci {
     fn new(smn: Rc<RefCell<Smn>>) -> Self {
-        let mut func = PcieFunction::new(Identity::amd(0x14e9, 0x00, 0x08_06_00, 0x00));
-        for i in 0..6 {
-            func.header.set_unused_bar(i);
-        }
-        func.header.status.set(0x0010); // Capabilities List
-        func.header.capabilities_ptr.set(0x40);
-        // Both Lotus captures have MSI control 0x0085 after Linux enables it.
-        let msi = (smn.borrow().soc() == AmdSoc::Phoenix).then(|| femu_pci::Msi64::new(0, 2));
-        Self { func, smn, msi }
+        let func = iommu_function(0x14e9);
+        Self { func, smn }
     }
 }
 
@@ -1154,21 +1146,10 @@ impl Device for IommuPci {
             let val = self.smn.borrow_mut().read(IOMMU_CAP_SMN_BASE + aligned);
             return (u64::from(val) >> shift) & width.mask();
         }
-        if (0x64..0x74).contains(&offset)
-            && let Some(msi) = &mut self.msi
-        {
-            return msi.read(offset - 0x64, width);
-        }
         self.func.read(offset, width)
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if (0x64..0x74).contains(&offset)
-            && let Some(msi) = &mut self.msi
-        {
-            msi.write(offset - 0x64, width, value);
-            return;
-        }
         if (0x40..0x54).contains(&offset) {
             let aligned = (offset as u32) & !3;
             let shift = (offset & 3) * 8;
@@ -1494,15 +1475,7 @@ impl Phoenix {
             }
             let iommu = pci_functions
                 .entry(Bdf::new(bus, 0x00, 2))
-                .or_insert_with(|| {
-                    let mut func = PcieFunction::new(Identity::amd(0x14e9, 0x00, 0x08_06_00, 0x00));
-                    for i in 0..6 {
-                        func.header.set_unused_bar(i);
-                    }
-                    func
-                });
-            iommu.header.status.set(0x0010); // Capabilities List
-            iommu.header.capabilities_ptr.set(0x40);
+                .or_insert_with(|| iommu_function(0x14e9));
             iommu.write(0x40, Width::B4, u64::from(IOMMU_CAP_HEADER_DEFAULT));
             iommu.write(0x50, Width::B4, u64::from(IOMMU_CAP_MISC_DEFAULT));
             // Default non-overlapping 512 KiB IOMMU MMIO base (overwritten by firmware that
@@ -1580,7 +1553,7 @@ impl Phoenix {
         let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
         xhci.pci.header.interrupt_pin.set(4); // INTD#
         if config.soc != AmdSoc::Phoenix {
-            xhci.pci.configure_msi(0x50);
+            xhci.pci.configure_msi(0x50, 0);
         }
         // Additional Turin Kunlun xHCI controllers (coreboot turin_poc: RB0 = xhci_1, RB3 = xhci_0;
         // single-seg 2P mirrors both onto Socket 1 at 0x80 and 0xb0).
@@ -1604,7 +1577,7 @@ impl Phoenix {
             });
             let mut ctrl = XhciController::new(XhciConfig::amd_fch(4, 2), clock.clone());
             ctrl.pci.header.interrupt_pin.set(4); // INTD#
-            ctrl.pci.configure_msi(0x50);
+            ctrl.pci.configure_msi(0x50, 0);
             extra_xhci.push(InternalXhci {
                 rb_bus,
                 dummy,
@@ -4498,7 +4471,7 @@ mod tests {
             let hit = phx.pci_device(d0f2, off).unwrap();
             hit.device.read(hit.offset, Width::B4) as u32
         };
-        let header = IOMMU_CAP_HEADER_DEFAULT | 0x6400;
+        let header = IOMMU_CAP_HEADER_DEFAULT;
         assert_eq!(read_pci(&mut phx, 0x40), header);
         assert_eq!(read_pci(&mut phx, 0x64), 0x0084_0005);
         assert_eq!(read_pci(&mut phx, 0x4c), 0);
