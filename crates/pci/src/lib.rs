@@ -457,9 +457,10 @@ impl PcieFunction {
         }
     }
 
-    /// Prepend a single-vector MSI capability to the existing list.
-    pub fn configure_msi(&mut self, offset: u8) {
-        let msi = Msi64::new(self.header.capabilities_ptr.get(), 0);
+    /// Prepend an MSI capability for `1 << log2_messages` vectors to the
+    /// existing list.
+    pub fn configure_msi(&mut self, offset: u8, log2_messages: u8) {
+        let msi = Msi64::new(self.header.capabilities_ptr.get(), log2_messages);
         self.header.capabilities_ptr.set(offset);
         let status = self.header.status.get() | 0x10;
         self.header.status.set(status);

@@ -2124,7 +2124,7 @@ mod tests {
     fn emits_port_status_change_on_connect_and_reset_and_arms_msi() {
         let clock = Clock::new();
         let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock);
-        xhci.pci.configure_msi(0x50);
+        xhci.pci.configure_msi(0x50, 0);
         xhci.pci.write(0x52, Width::B2, 0x0081); // 64-bit MSI enable
         xhci.pci.write(0x54, Width::B4, 0xfee0_0000);
         xhci.pci.write(0x5c, Width::B2, 0x0041);
@@ -2178,7 +2178,7 @@ mod tests {
     fn enabling_msi_after_event_reports_pending_and_stop_set_deq_sync_out_ctx() {
         let clock = Clock::new();
         let mut xhci = XhciController::new(XhciConfig::amd_fch(4, 2), clock);
-        xhci.pci.configure_msi(0x50);
+        xhci.pci.configure_msi(0x50, 0);
         xhci.bus
             .borrow_mut()
             .attach(
