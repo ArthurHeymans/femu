@@ -105,10 +105,10 @@ pub struct HostBridge {
     pub remapbase: Reg<u64>,
     #[reg(0x98)]
     pub remaplimit: Reg<u64>,
-    /// Top of Memory (bits 34:20).
-    #[reg(0xa0, reset = 0x0000_0007_fff0_0000)]
+    /// Top of Memory (bits 38:20).
+    #[reg(0xa0, reset = 0x0000_007f_fff0_0000)]
     pub tom: Reg<u64>,
-    /// Top of Upper Usable DRAM (bits 34:20).
+    /// Top of Upper Usable DRAM (bits 38:20).
     #[reg(0xa8)]
     pub touud: Reg<u64>,
     /// Base of Data Stolen Memory (graphics), bits 31:20.
@@ -199,7 +199,8 @@ impl HostBridge {
         }
     }
 
-    const MIB_MASK: u64 = 0x7_fff0_0000;
+    /// Bits 38:20 of an address.
+    const MIB_MASK: u64 = 0x7f_fff0_0000;
 
     fn tolud_bytes(&self) -> u64 {
         u64::from(self.tolud.get()) & Self::MIB_MASK
@@ -808,6 +809,17 @@ mod tests {
         assert!(sb.memory(0x1000, read).is_some());
         assert!(sb.memory(GIB4, read).is_none());
         assert_eq!(sb.ich.ram.len(), 256 << 20);
+    }
+
+    #[test]
+    fn touud_can_be_past_32_gib() {
+        let mut sb = chipset();
+        // 32 GiB, of which 1 GiB is remapped to the end.
+        sb.mchbar
+            .dram
+            .store(Mchbar::MAD_DIMM_CH0, Width::B4, 32 * 4);
+        sb.host.touud.set(33 << 30);
+        assert_eq!(sb.memory_map().high_dram, 33 << 30);
     }
 
     #[test]
