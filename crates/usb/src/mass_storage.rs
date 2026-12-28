@@ -36,6 +36,9 @@ pub struct StorageFaults {
     /// Next N `READ(10)` commands send an empty packet and report success with
     /// no residue, as a bridge with Linux `US_FL_IGNORE_RESIDUE` may.
     pub empty_read_count: u32,
+    /// Next N `READ(10)` commands never send data: bulk IN is NAKed until a
+    /// Bulk-Only Mass Storage Reset.
+    pub hung_read_count: u32,
     /// Linux `US_FL_NO_WP_DETECT`: fail MODE SENSE(6) and MODE SENSE(10) with CHECK CONDITION.
     pub fail_mode_sense: bool,
     /// Report WP in MODE SENSE and reject WRITE(10) with DATA PROTECT.
@@ -168,6 +171,8 @@ struct ModeHeader10 {
 
 enum BotPhase {
     Command,
+    /// The command hangs until a reset.
+    Hung,
     DataIn {
         tag: u32,
         buf: Vec<u8>,
@@ -455,6 +460,9 @@ impl MassStorage {
                     self.phase = BotPhase::Status {
                         csw: Self::make_csw(tag, transfer_len as u32, 0),
                     };
+                } else if self.faults.hung_read_count > 0 {
+                    self.faults.hung_read_count -= 1;
+                    self.phase = BotPhase::Hung;
                 } else if self.faults.empty_read_count > 0 {
                     self.faults.empty_read_count -= 1;
                     self.phase = BotPhase::EmptyPacketThenStatus {
@@ -789,6 +797,7 @@ impl UsbDevice for MassStorage {
                 self.bulk_in_halted = true;
                 TransferResult::Stall
             }
+            BotPhase::Hung => TransferResult::Nak,
             BotPhase::EmptyPacketThenStatus { csw } => {
                 self.phase = BotPhase::Status { csw: *csw };
                 TransferResult::ack()

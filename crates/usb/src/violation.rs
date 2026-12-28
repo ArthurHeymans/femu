@@ -124,6 +124,13 @@ pub enum Violation {
         endpoint: u8,
         expected: bool,
     },
+    /// An OHCI ED became another endpoint in the frame that it was used in. The
+    /// controller may hold it until the next frame (OHCI 1.0a, 5.2.7.1.2).
+    OhciLiveEdReused {
+        ed_addr: u32,
+        old: u32,
+        new: u32,
+    },
     /// OHCI TD has Buffer End < Current Buffer Pointer on the same 4 KiB page.
     OhciMalformedTd {
         td_addr: u64,
@@ -275,6 +282,10 @@ impl fmt::Display for Violation {
                 "USB device {address} endpoint {endpoint:#04x}: host is at DATA{}, device at DATA{}",
                 u8::from(!expected),
                 u8::from(*expected)
+            ),
+            Self::OhciLiveEdReused { ed_addr, old, new } => write!(
+                f,
+                "OHCI ED {ed_addr:#x} reused ({old:#010x} -> {new:#010x}) in the same frame"
             ),
             Self::OhciMalformedTd { td_addr, cbp, be } => write!(
                 f,

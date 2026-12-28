@@ -1,6 +1,8 @@
 //! Strict OHCI (USB 1.1) host controller model with shared topology, Done Queue,
 //! two-page CBP/BE DMA, and 1 ms frame timing.
 
+use std::collections::BTreeMap;
+
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
@@ -67,7 +69,9 @@ register_bitfields![u32,
             Out = 1,
             In = 2,
         ],
+        LOW_SPEED OFFSET(13) NUMBITS(1) [],
         SKIP OFFSET(14) NUMBITS(1) [],
+        ISOCHRONOUS OFFSET(15) NUMBITS(1) [],
         MAX_PACKET OFFSET(16) NUMBITS(11) [],
     ],
     EdHead [
@@ -92,6 +96,26 @@ register_bitfields![u32,
     ],
 ];
 
+/// The parts of an ED that say which endpoint it is.
+fn ed_identity(ed: Reg<u32, EdControl::Register>) -> u32 {
+    let mask = EdControl::DEVICE.val(u32::MAX)
+        + EdControl::ENDPOINT.val(u32::MAX)
+        + EdControl::DIRECTION.val(u32::MAX)
+        + EdControl::LOW_SPEED::SET
+        + EdControl::ISOCHRONOUS::SET
+        + EdControl::MAX_PACKET.val(u32::MAX);
+    ed.get() & mask.mask()
+}
+
+/// The control or the bulk list.
+#[derive(Clone, Copy, Default)]
+struct EdList {
+    head: u32,
+    /// Where the controller goes on, 0 for the head. It stays at an ED with work
+    /// left, also when the list is disabled.
+    current: u32,
+}
+
 /// Strict OHCI host controller attached to a [`SharedBus`].
 pub struct OhciController {
     pub pci: Function,
@@ -108,8 +132,11 @@ pub struct OhciController {
     int_status: Reg<u32, Interrupt::Register>,
     int_enable: Reg<u32, Interrupt::Register>,
     hcca: u32,
-    ctrl_head_ed: u32,
-    bulk_head_ed: u32,
+    control_list: EdList,
+    bulk_list: EdList,
+    /// The EDs of all lists that were active in this frame, with their identity.
+    /// The controller may hold them until the next one starts.
+    active_eds: BTreeMap<u32, u32>,
     done_head: u32,
     fm_interval: u32,
     fm_number: u32,
@@ -148,8 +175,9 @@ impl OhciController {
             int_status: Reg::default(),
             int_enable: Reg::default(),
             hcca: 0,
-            ctrl_head_ed: 0,
-            bulk_head_ed: 0,
+            control_list: EdList::default(),
+            bulk_list: EdList::default(),
+            active_eds: BTreeMap::new(),
             done_head: 0,
             fm_interval: 0x0000_2edf,
             fm_number: 0,
@@ -297,8 +325,9 @@ impl OhciController {
         self.int_status.set(0);
         self.int_enable.set(0);
         self.hcca = 0;
-        self.ctrl_head_ed = 0;
-        self.bulk_head_ed = 0;
+        self.control_list = EdList::default();
+        self.bulk_list = EdList::default();
+        self.active_eds.clear();
         self.done_head = 0;
         self.fm_number = 0;
         self.endpoints.clear();
@@ -339,11 +368,14 @@ impl OhciController {
             }
         }
 
-        if self.control.is_set(Control::CONTROL_LIST_EN) && self.ctrl_head_ed != 0 {
-            self.process_ed_list(port, u64::from(self.ctrl_head_ed));
+        if new_frame {
+            self.active_eds.clear();
         }
-        if self.control.is_set(Control::BULK_LIST_EN) && self.bulk_head_ed != 0 {
-            self.process_ed_list(port, u64::from(self.bulk_head_ed));
+        if self.control.is_set(Control::CONTROL_LIST_EN) {
+            self.control_list.current = self.process_async_list(port, self.control_list);
+        }
+        if self.control.is_set(Control::BULK_LIST_EN) {
+            self.bulk_list.current = self.process_async_list(port, self.bulk_list);
         }
         if new_frame && self.control.is_set(Control::PERIODIC_LIST_EN) && self.hcca != 0 {
             let slot = u64::from(self.fm_number & 31);
@@ -352,7 +384,7 @@ impl OhciController {
                     .read_u32(port, "ohci_hcca_int", u64::from(self.hcca) + slot * 4, 4)
                 && head != 0
             {
-                self.process_ed_list(port, u64::from(head));
+                self.process_ed_list(port, head, 0);
             }
         }
 
@@ -374,9 +406,21 @@ impl OhciController {
         }
     }
 
-    fn process_ed_list(&mut self, port: &mut DmaPort<'_>, mut ed_addr: u64) {
+    /// Run a list from its current ED to the end, and then from the head up to
+    /// it. Returns the new current ED.
+    fn process_async_list(&mut self, port: &mut DmaPort<'_>, list: EdList) -> u32 {
+        let after = self.process_ed_list(port, list.current, 0);
+        let before = self.process_ed_list(port, list.head, list.current);
+        after.or(before).unwrap_or(0)
+    }
+
+    /// Run the EDs from `ed_addr` up to `end`, or to the end of the list.
+    /// Returns the first one with work left.
+    fn process_ed_list(&mut self, port: &mut DmaPort<'_>, ed_addr: u32, end: u32) -> Option<u32> {
+        let mut pending = None;
+        let mut ed_addr = u64::from(ed_addr);
         for _ in 0..32 {
-            if ed_addr == 0 {
+            if ed_addr == 0 || ed_addr == u64::from(end) {
                 break;
             }
             let Some(flags) = self.dma.read_u32(port, "ohci_ed_flags", ed_addr, 16) else {
@@ -394,6 +438,18 @@ impl OhciController {
 
             let ed = Reg::<u32, EdControl::Register>::new(flags);
             let halted = Reg::<u32, EdHead::Register>::new(head_p).is_set(EdHead::HALTED);
+            if !ed.is_set(EdControl::SKIP) {
+                let new = ed_identity(ed);
+                if let Some(old) = self.active_eds.insert(ed_addr as u32, new)
+                    && old != new
+                {
+                    self.violations.push(Violation::OhciLiveEdReused {
+                        ed_addr: ed_addr as u32,
+                        old,
+                        new,
+                    });
+                }
+            }
             if !ed.is_set(EdControl::SKIP) && !halted {
                 let tail = tail_p & LINK_ADDRESS;
 
@@ -407,6 +463,7 @@ impl OhciController {
                         Reg::<u32, EdHead::Register>::new(head_p).is_set(EdHead::TOGGLE_CARRY);
                     let Some((next_td, halt, carry)) = self.execute_td(port, td_addr, ed, carry)
                     else {
+                        pending = pending.or(Some(ed_addr as u32));
                         break;
                     };
                     // Link retired TD onto Done Queue.
@@ -426,6 +483,7 @@ impl OhciController {
             }
             ed_addr = u64::from(next_ed & LINK_ADDRESS);
         }
+        pending
     }
 
     /// Computes OHCI 1.0a §4.3.1.3.1 two-page buffer segments for `(cbp, be)`.
@@ -591,8 +649,10 @@ impl Device for OhciController {
             0x0c => self.int_status.get(),
             0x10 | 0x14 => self.int_enable.get(),
             0x18 => self.hcca,
-            0x20 => self.ctrl_head_ed,
-            0x28 => self.bulk_head_ed,
+            0x20 => self.control_list.head,
+            0x24 => self.control_list.current,
+            0x28 => self.bulk_list.head,
+            0x2c => self.bulk_list.current,
             0x30 => self.done_head,
             0x34 => self.fm_interval,
             0x3c => self.fm_number,
@@ -623,8 +683,10 @@ impl Device for OhciController {
             0x10 => self.int_enable = Reg::new(self.int_enable.get() | val),
             0x14 => self.int_enable = Reg::new(self.int_enable.get() & !val),
             0x18 => self.hcca = val & !0xff,
-            0x20 => self.ctrl_head_ed = val & LINK_ADDRESS,
-            0x28 => self.bulk_head_ed = val & LINK_ADDRESS,
+            0x20 => self.control_list.head = val & LINK_ADDRESS,
+            0x24 => self.control_list.current = val & LINK_ADDRESS,
+            0x28 => self.bulk_list.head = val & LINK_ADDRESS,
+            0x2c => self.bulk_list.current = val & LINK_ADDRESS,
             0x34 => self.fm_interval = val,
             0x50 => {
                 if Reg::<u32, RhStatus::Register>::new(val).is_set(RhStatus::SET_GLOBAL_POWER) {
