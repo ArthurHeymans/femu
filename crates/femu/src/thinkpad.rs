@@ -18,6 +18,7 @@ use femu_pc::tpm::TpmTis;
 use femu_pc::uart::Uart;
 use femu_pci::{Bdf, Identity};
 use femu_smbus::Eeprom;
+use femu_spi::{IFD_SIGNATURE, wrap_bios_region};
 use femu_usb::{XhciConfig, XhciController};
 
 use crate::pch;
@@ -273,6 +274,33 @@ pub struct SnbThinkPadOptions {
     pub nic_link: LinkMode,
 }
 
+/// The flash part a BIOS region image on its own is put into.
+pub struct BiosRegionFlash {
+    pub jedec_id: [u8; 3],
+    pub size: usize,
+    pub vscc: u32,
+}
+
+impl BiosRegionFlash {
+    /// The flash as the machine has it, and whether it is this part. A BIOS
+    /// region image on its own is put behind a flash descriptor: the Ivy
+    /// Bridge vendor firmware runs in descriptor mode only (it checks
+    /// HSFS.FDV before it lets memory initialisation run). A whole flash
+    /// image is taken as it is.
+    fn flash_image(&self, image: Vec<u8>) -> (Vec<u8>, bool) {
+        let signature = image
+            .get(0x10..0x14)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        if signature == Some(IFD_SIGNATURE) || image.len() > self.size - 0x1000 {
+            return (image, false);
+        }
+        (
+            wrap_bios_region(&image, self.size, self.jedec_id, self.vscc),
+            true,
+        )
+    }
+}
+
 /// Static hardware description of a Sandy Bridge / Ivy Bridge ThinkPad.
 pub struct SnbThinkPadSpec {
     pub ids: PlatformIds,
@@ -282,6 +310,9 @@ pub struct SnbThinkPadSpec {
     pub sata_device: u16,
     pub sata_ports_implemented: u32,
     pub xhci: Option<Identity>,
+    /// The flash part to put a BIOS region image behind a descriptor in,
+    /// if the vendor firmware needs descriptor mode.
+    pub bios_region_flash: Option<BiosRegionFlash>,
     pub ehci_devices: [u16; 2],
     pub mac: [u8; 6],
     pub ec_build_id: &'static [u8; 8],
@@ -299,6 +330,10 @@ pub fn build_snb_thinkpad(
     console: Box<dyn std::io::Write>,
     opts: SnbThinkPadOptions,
 ) -> SandyBridge {
+    let (flash, wrapped) = match &spec.bios_region_flash {
+        Some(part) => part.flash_image(flash),
+        None => (flash, false),
+    };
     let mut chipset = SandyBridge::new(
         flash,
         spec.ids,
@@ -306,6 +341,9 @@ pub fn build_snb_thinkpad(
         spec.functions.iter().copied(),
         clock.clone(),
     );
+    if wrapped && let Some(part) = &spec.bios_region_flash {
+        chipset.ich.flash.nor().set_jedec_id(part.jedec_id);
+    }
     chipset.mchbar.dram.calibration = x220_dram_calibration();
     chipset.set_gpio_lvl_strap(spec.gpio_lvl_strap);
 

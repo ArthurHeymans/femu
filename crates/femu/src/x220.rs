@@ -78,6 +78,7 @@ pub const SPEC: SnbThinkPadSpec = SnbThinkPadSpec {
     sata_device: 0x1c03,
     sata_ports_implemented: 0x3f,
     xhci: None,
+    bios_region_flash: None,
     ehci_devices: [0x1c26, 0x1c2d],
     mac: [0x00, 0x16, 0x3E, 0x52, 0x54, 0x20],
     ec_build_id: b"8DHT34WW",
