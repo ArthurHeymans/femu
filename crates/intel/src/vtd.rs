@@ -11,17 +11,21 @@
 //! - primary fault recording (FSTS, FRCD, FECTL.IP) without the fault event
 //!   interrupt;
 //! - register-based context-cache and IOTLB invalidation, which complete at
-//!   once, and the queued invalidation interface with wait descriptors.
+//!   once, and the queued invalidation interface with wait descriptors;
+//! - interrupt remapping of I/O APIC interrupts: remappable entries go
+//!   through the interrupt remapping table with source-id checks, and
+//!   compatibility format entries pass only while CFI is set.
 //!
-//! Not modelled: interrupt remapping (IRE only sets IRES), caching (so a
-//! missing invalidation goes unnoticed), the advanced fault log and device
-//! TLBs.
+//! Not modelled: fault records for blocked interrupts (the last one shows
+//! in the summary), interrupt remapping of MSIs (nothing on Sandy Bridge
+//! sends them yet), caching (so a missing invalidation goes unnoticed), the
+//! advanced fault log and device TLBs.
 //!
 //! The PMR checks apply to the final address, also with translation enabled.
 //! The specification leaves room here; firmware (edk2's IntelVTdDxe) and
 //! Linux turn the PMRs off right after enabling translation, as if they did.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use femu_bus::{Device, Memory, Ram, Width};
@@ -85,6 +89,13 @@ pub mod reason {
     pub const ROOT_RESERVED: u8 = 0xa;
     pub const CONTEXT_RESERVED: u8 = 0xb;
     pub const PAGE_RESERVED: u8 = 0xc;
+    pub const INTERRUPT_RESERVED: u8 = 0x20;
+    pub const INTERRUPT_INDEX: u8 = 0x21;
+    pub const IRTE_NOT_PRESENT: u8 = 0x22;
+    pub const IRTE_ACCESS: u8 = 0x23;
+    pub const IRTE_RESERVED: u8 = 0x24;
+    pub const COMPATIBILITY_BLOCKED: u8 = 0x25;
+    pub const SOURCE_ID: u8 = 0x26;
 }
 
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -183,6 +194,10 @@ pub struct VtdEngine {
     regs: Box<[u8; LEN as usize]>,
     /// The root table address latched by SRTP.
     root_table: u64,
+    /// IRTA as latched by SIRTP.
+    interrupt_table: u64,
+    /// The last interrupt the remapping unit blocked: index and reason.
+    interrupt_blocked: Rc<Cell<Option<(u16, u8)>>>,
     refusals: Rc<RefCell<Vec<Refusal>>>,
     /// IQT moved: the queue runs at the next [`Self::service`].
     queue_pending: bool,
@@ -201,6 +216,8 @@ impl VtdEngine {
             caps,
             regs: Box::new([0; LEN as usize]),
             root_table: 0,
+            interrupt_table: 0,
+            interrupt_blocked: Rc::default(),
             refusals: Rc::default(),
             queue_pending: false,
             refused: Vec::new(),
@@ -213,6 +230,8 @@ impl VtdEngine {
     fn power_on(&mut self) {
         self.regs.fill(0);
         self.root_table = 0;
+        self.interrupt_table = 0;
+        self.interrupt_blocked.set(None);
         self.queue_pending = false;
         self.store(VER, Width::B4, u64::from(self.caps.ver));
         self.store(CAP, Width::B8, self.caps.cap);
@@ -295,6 +314,17 @@ impl VtdEngine {
         })
     }
 
+    /// The interrupt remapping unit, while software has it enabled.
+    pub fn interrupt_remapper(&self) -> Option<InterruptRemapper> {
+        let gsts = self.load32(GSTS);
+        (gsts & IRE != 0).then(|| InterruptRemapper {
+            table: self.interrupt_table & ADDRESS_MASK,
+            entries: 2 << (self.interrupt_table & 0xf),
+            compatibility: gsts & CFI != 0,
+            blocked: self.interrupt_blocked.clone(),
+        })
+    }
+
     /// Records the faults of the last tick in the fault registers.
     pub fn collect(&mut self) {
         let refusals = std::mem::take(&mut *self.refusals.borrow_mut());
@@ -362,6 +392,7 @@ impl VtdEngine {
             status |= SRTP;
         }
         if command & SIRTP != 0 {
+            self.interrupt_table = self.load64(IRTA);
             status |= SIRTP;
         }
         if command & SFL != 0 {
@@ -602,6 +633,24 @@ impl VtdEngine {
             self.load64(PHMLIMIT),
             self.refusals_total,
         )];
+        if let Some(remapper) = self.interrupt_remapper() {
+            lines.push(format!(
+                "vt-d {label}: interrupt remapping on, table {:#x}, {} entries, \
+                 compatibility format {}",
+                remapper.table,
+                remapper.entries,
+                if remapper.compatibility {
+                    "allowed"
+                } else {
+                    "blocked"
+                },
+            ));
+        }
+        if let Some((index, reason)) = self.interrupt_blocked.get() {
+            lines.push(format!(
+                "  last blocked interrupt: index {index}, fault reason {reason:#x}"
+            ));
+        }
         for refusal in &self.refused {
             let bdf = |source: u16| {
                 format!(
@@ -637,6 +686,74 @@ impl VtdEngine {
             });
         }
         lines
+    }
+}
+
+/// Resolves interrupt requests through the interrupt remapping table.
+pub struct InterruptRemapper {
+    table: u64,
+    entries: u64,
+    /// CFIS: compatibility format interrupts pass unremapped.
+    compatibility: bool,
+    blocked: Rc<Cell<Option<(u16, u8)>>>,
+}
+
+impl InterruptRemapper {
+    /// The vector an I/O APIC redirection entry `rte` delivers, sent by the
+    /// I/O APIC with requester ID `source`; `None` if the request is blocked.
+    pub fn ioapic_vector(&self, ram: &Ram, source: u16, rte: u64) -> Option<u8> {
+        self.ioapic_entry(ram, source, rte)
+            .inspect_err(|&(index, reason)| self.blocked.set(Some((index, reason))))
+            .ok()
+    }
+
+    fn ioapic_entry(&self, ram: &Ram, source: u16, rte: u64) -> Result<u8, (u16, u8)> {
+        // Remappable format: bit 48 set, interrupt index 14:0 in bits 63:49
+        // and index 15 in bit 11.
+        if rte & 1 << 48 == 0 {
+            return if self.compatibility {
+                Ok(rte as u8)
+            } else {
+                Err((0, reason::COMPATIBILITY_BLOCKED))
+            };
+        }
+        let index = (rte >> 49 & 0x7fff | (rte >> 11 & 1) << 15) as u16;
+        let fault = |reason| (index, reason);
+        if u64::from(index) >= self.entries {
+            return Err(fault(reason::INTERRUPT_INDEX));
+        }
+        let mut entry = [0u8; 16];
+        if ram.load((self.table + u64::from(index) * 16) as usize, &mut entry) != 16 {
+            return Err(fault(reason::IRTE_ACCESS));
+        }
+        let low = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        let high = u64::from_le_bytes(entry[8..].try_into().unwrap());
+        if low & 1 == 0 {
+            return Err(fault(reason::IRTE_NOT_PRESENT));
+        }
+        // Reserved: 14:12, IM (15, posted interrupts are not supported),
+        // 31:24, 127:84, and delivery modes 3 and 6.
+        let mode = low >> 5 & 7;
+        if low & 0xff00_f000 != 0 || high >> 20 != 0 || mode == 3 || mode == 6 {
+            return Err(fault(reason::IRTE_RESERVED));
+        }
+        let sid = high as u16;
+        let sq = high >> 16 & 3;
+        let valid = match high >> 18 & 3 {
+            0 => true,
+            // Compare the requester ID, ignoring function bits per SQ.
+            1 => {
+                let ignore = [0, 0b100, 0b110, 0b111][sq as usize];
+                (source ^ sid) & !ignore == 0
+            }
+            // The requester's bus is within SID[15:8]..=SID[7:0].
+            2 => ((sid >> 8)..=(sid & 0xff)).contains(&(source >> 8)),
+            _ => return Err(fault(reason::IRTE_RESERVED)),
+        };
+        if !valid {
+            return Err(fault(reason::SOURCE_ID));
+        }
+        Ok((low >> 16) as u8)
     }
 }
 
@@ -790,6 +907,87 @@ mod tests {
     fn translate(engine: &VtdEngine, ram: &mut Ram, iova: u64, write: bool) -> Option<u64> {
         let source = engine.source()?;
         source.translate(AHCI, &*ram, iova, write)
+    }
+
+    #[test]
+    fn interrupt_remapping_resolves_ioapic_entries() {
+        const IOAPIC: u16 = 0xf0f8;
+        let mut e = engine();
+        let mut ram = Ram::new(0x20000);
+        assert!(e.interrupt_remapper().is_none());
+
+        // A 4-entry table (S = 1) at 0x10000; x2APIC format.
+        e.write(IRTA, Width::B8, 0x10000 | 1 << 11 | 1);
+        e.write(GCMD, Width::B4, u64::from(SIRTP));
+        assert_eq!(e.read(GSTS, Width::B4) as u32 & SIRTP, SIRTP);
+        e.write(GCMD, Width::B4, u64::from(IRE));
+        assert_eq!(e.read(GSTS, Width::B4) as u32 & IRE, IRE);
+
+        // IRTE 0: vector 0x31, verify the full requester ID.
+        put(&mut ram, 0x10000, 0x31 << 16 | 1);
+        put(&mut ram, 0x10008, 1 << 18 | u64::from(IOAPIC));
+        // IRTE 2: vector 0x42, any requester on bus 0xf0..=0xf1.
+        put(&mut ram, 0x10020, 0x42 << 16 | 1 << 4 | 1);
+        put(&mut ram, 0x10028, 2 << 18 | 0xf0f1);
+        // IRTE 3: not present.
+        put(&mut ram, 0x10030, 0x53 << 16);
+        let remappable = |index: u64| 1 << 48 | (index & 0x7fff) << 49 | (index >> 15) << 11;
+
+        let r = e.interrupt_remapper().unwrap();
+        // The vector field of the entry is the pin, as Linux programs it.
+        assert_eq!(r.ioapic_vector(&ram, IOAPIC, remappable(0) | 2), Some(0x31));
+        assert_eq!(r.ioapic_vector(&ram, IOAPIC, remappable(2) | 9), Some(0x42));
+        assert_eq!(r.ioapic_vector(&ram, 0xf100, remappable(2)), Some(0x42));
+        assert_eq!(e.interrupt_blocked.get(), None);
+
+        let blocked = |ram: &Ram, rte: u64, source: u16| {
+            assert_eq!(r.ioapic_vector(ram, source, rte), None);
+            e.interrupt_blocked.get().unwrap()
+        };
+        assert_eq!(
+            blocked(&ram, remappable(0), 0xfaf8),
+            (0, reason::SOURCE_ID),
+            "another requester ID"
+        );
+        assert_eq!(blocked(&ram, remappable(2), 0xf200), (2, reason::SOURCE_ID));
+        assert_eq!(
+            blocked(&ram, remappable(3), IOAPIC),
+            (3, reason::IRTE_NOT_PRESENT)
+        );
+        assert_eq!(
+            blocked(&ram, remappable(4), IOAPIC),
+            (4, reason::INTERRUPT_INDEX)
+        );
+        assert_eq!(
+            blocked(&ram, remappable(0x8000), IOAPIC),
+            (0x8000, reason::INTERRUPT_INDEX),
+            "index bit 15 comes from bit 11"
+        );
+        assert_eq!(
+            blocked(&ram, 0x30, IOAPIC),
+            (0, reason::COMPATIBILITY_BLOCKED)
+        );
+
+        // Posted interrupts are reserved on Sandy Bridge.
+        put(&mut ram, 0x10000, 1 << 15 | 0x31 << 16 | 1);
+        assert_eq!(
+            blocked(&ram, remappable(0), IOAPIC),
+            (0, reason::IRTE_RESERVED)
+        );
+
+        // CFI lets compatibility format entries through unremapped.
+        e.write(GCMD, Width::B4, u64::from(IRE | CFI));
+        let r = e.interrupt_remapper().unwrap();
+        assert_eq!(r.ioapic_vector(&ram, IOAPIC, 0x30), Some(0x30));
+        assert!(
+            e.summary("vtvc0")
+                .iter()
+                .any(|l| l.contains("interrupt remapping on"))
+        );
+
+        e.reset();
+        assert!(e.interrupt_remapper().is_none());
+        assert_eq!(e.interrupt_blocked.get(), None);
     }
 
     #[test]

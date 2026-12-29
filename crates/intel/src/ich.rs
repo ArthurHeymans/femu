@@ -201,6 +201,11 @@ impl DmaTranslator for ForRequester<'_> {
     }
 }
 
+/// The vector of an I/O APIC redirection entry that nothing remaps.
+fn raw_vector(_: &Ram, rte: u64) -> Option<u8> {
+    Some(rte as u8)
+}
+
 /// The southbridge generation: decides register layouts that moved between
 /// otherwise compatible parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,8 +331,12 @@ pub struct Lpc {
     /// PIRQE..PIRQH routing control (bit 7 = disabled, bits 3:0 = 8259 IRQ).
     #[reg(0x68, mask = 0x8f, reset = 0x80)]
     pub pirq_efgh: [Reg<u8>; 4],
-    #[block(0x6c, len = 0x70)]
-    pub specific_6c: Latch<0x70>,
+    /// IBDF: the requester ID the I/O APIC sends its interrupts with,
+    /// F0:1F.0 after reset.
+    #[reg(0x6c, reset = 0xf0f8)]
+    pub ibdf: Reg<u16>,
+    #[block(0x6e, len = 0x6e)]
+    pub specific_6e: Latch<0x6e>,
     #[reg(0xdc, read = Self::read_bios_control, write = Self::bios_control_written)]
     bios_control: Reg<u8>,
     #[block(0xdd, len = 0x13)]
@@ -768,7 +777,8 @@ impl IchSouthbridge {
                 pirq_abcd: Default::default(),
                 specific_64: Latch::default(),
                 pirq_efgh: Default::default(),
-                specific_6c: Latch::default(),
+                ibdf: Reg::default(),
+                specific_6e: Latch::default(),
                 bios_control: Reg::default(),
                 specific_dd: Latch::default(),
                 pch_spi: match &spi {
@@ -801,7 +811,10 @@ impl IchSouthbridge {
             irqs,
             cmos: Cmos::new(clock.clone()),
             ec: AcpiEc::default(),
-            ioapic: IoApic::default(),
+            ioapic: match generation {
+                IchGeneration::Pch6 => IoApic::default().with_extended_destination(),
+                IchGeneration::Ich7 | IchGeneration::Ich8 => IoApic::default(),
+            },
             rcba: Latch::default(),
             iobp: CptIobp::default(),
             power_management: PowerManagement::new(clock),
@@ -1416,6 +1429,13 @@ impl IchSouthbridge {
     }
 
     pub fn interrupt_pending(&mut self) -> bool {
+        self.interrupt_pending_with(raw_vector)
+    }
+
+    /// Like [`Self::interrupt_pending`], with the I/O APIC redirection
+    /// entries resolved to vectors by `resolve`, as an interrupt remapping
+    /// unit does.
+    pub fn interrupt_pending_with(&mut self, resolve: impl Fn(&Ram, u64) -> Option<u8>) -> bool {
         self.poll_ata_irqs();
         let (pic, mut edges) = self.pic.pending_with_edges();
         while edges != 0 {
@@ -1426,7 +1446,11 @@ impl IchSouthbridge {
                 self.ioapic.raise(if irq == 0 { 2 } else { irq });
             }
         }
-        pic || self.ioapic.pending()
+        let ram = &self.ram;
+        pic || self
+            .ioapic
+            .highest_pending_vector_with(|rte| resolve(ram, rte))
+            .is_some()
     }
 
     pub fn take_smi(&mut self) -> bool {
@@ -1512,9 +1536,23 @@ impl IchSouthbridge {
     }
 
     pub fn acknowledge_interrupt(&mut self) -> u8 {
+        self.acknowledge_interrupt_with(raw_vector)
+    }
+
+    /// Like [`Self::acknowledge_interrupt`], with the I/O APIC redirection
+    /// entries resolved to vectors by `resolve`.
+    pub fn acknowledge_interrupt_with(&mut self, resolve: impl Fn(&Ram, u64) -> Option<u8>) -> u8 {
+        let ram = &self.ram;
         self.ioapic
-            .acknowledge()
+            .acknowledge_with(|rte| resolve(ram, rte))
             .unwrap_or_else(|| self.pic.acknowledge())
+    }
+
+    /// Broadcasts a local APIC EOI for `vector`, with the I/O APIC
+    /// redirection entries resolved to vectors by `resolve`.
+    pub fn eoi_with(&mut self, vector: u8, resolve: impl Fn(&Ram, u64) -> Option<u8>) {
+        let ram = &self.ram;
+        self.ioapic.eoi_with(vector, |rte| resolve(ram, rte));
     }
 
     /// The RAM behind the GM965 graphics aperture (GMADR, BAR2) at `addr`.

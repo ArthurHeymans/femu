@@ -705,7 +705,17 @@ impl Chipset for SandyBridge {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.ich.interrupt_pending()
+        // The I/O APIC is in the scope of the PCH engine.
+        let Some(remapper) = self.vtvc0.interrupt_remapper() else {
+            return self.ich.interrupt_pending();
+        };
+        let source = self.ich.lpc.ibdf.get();
+        self.ich
+            .interrupt_pending_with(|ram, rte| remapper.ioapic_vector(ram, source, rte))
+    }
+
+    fn interrupt_held_back(&self) -> bool {
+        self.vtvc0.interrupt_remapper().is_some() && self.ich.ioapic.requesting()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -735,7 +745,12 @@ impl Chipset for SandyBridge {
     }
 
     fn eoi(&mut self, vector: u8) {
-        self.ich.ioapic.eoi(vector);
+        let Some(remapper) = self.vtvc0.interrupt_remapper() else {
+            return self.ich.ioapic.eoi(vector);
+        };
+        let source = self.ich.lpc.ibdf.get();
+        self.ich
+            .eoi_with(vector, |ram, rte| remapper.ioapic_vector(ram, source, rte));
     }
 
     fn summary(&self) -> Vec<String> {
@@ -745,7 +760,12 @@ impl Chipset for SandyBridge {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        self.ich.acknowledge_interrupt()
+        let Some(remapper) = self.vtvc0.interrupt_remapper() else {
+            return self.ich.acknowledge_interrupt();
+        };
+        let source = self.ich.lpc.ibdf.get();
+        self.ich
+            .acknowledge_interrupt_with(|ram, rte| remapper.ioapic_vector(ram, source, rte))
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
@@ -942,6 +962,57 @@ mod tests {
 
         sb.warm_reset();
         assert!(!sb.vtvc0.protecting());
+    }
+
+    #[test]
+    fn remapped_ioapic_interrupts_follow_the_remapping_table() {
+        let access = Access {
+            write: true,
+            fetch: false,
+            smm: false,
+        };
+        let mut sb = chipset();
+        sb.enable_direct_ram(256);
+        sb.host.mchbar.set(0xfed1_0001);
+        sb.mchbar.write(Mchbar::VTVC0BAR, Width::B8, 0xfed9_1001);
+        assert_eq!(sb.ich.lpc.ibdf.get(), 0xf0f8, "IBDF after reset");
+        // As coreboot programs it, and the IRTE checks it.
+        sb.ich.lpc.ibdf.set(0xfaf8);
+        let put = |sb: &mut SandyBridge, address: usize, value: u64| {
+            sb.ich.ram.store(address, &value.to_le_bytes());
+        };
+        // IRTE 5: vector 0x41, level, from IOAPIC FA:1F.0 only.
+        put(&mut sb, 0x10050, 0x41 << 16 | 1 << 4 | 1);
+        put(&mut sb, 0x10058, 1 << 18 | 0xfaf8);
+        let vtd = |sb: &mut SandyBridge, offset: u64, width: Width, value: u64| {
+            let hit = sb.memory(0xfed9_1000 + offset, access).unwrap();
+            hit.device.write(hit.offset, width, value);
+        };
+        vtd(&mut sb, 0xb8, Width::B8, 0x10000 | 3);
+        vtd(&mut sb, 0x18, Width::B4, 1 << 24);
+        vtd(&mut sb, 0x18, Width::B4, 1 << 25);
+
+        // Pin 9: remappable, index 5, level, vector field = pin.
+        let rte: u64 = 1 << 48 | 5 << 49 | 1 << 15 | 9;
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 9 * 2);
+        sb.ich.ioapic.write(0x10, Width::B4, rte & 0xffff_ffff);
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 9 * 2 + 1);
+        sb.ich.ioapic.write(0x10, Width::B4, rte >> 32);
+        assert_eq!(sb.ich.ioapic.redirection[9], rte, "bits 55:48 are writable");
+
+        sb.ich.ioapic.set_level(9, true);
+        assert!(sb.interrupt_pending());
+        assert!(sb.interrupt_held_back());
+        assert_eq!(sb.acknowledge_interrupt(), 0x41);
+        assert!(!sb.interrupt_pending(), "in service");
+        sb.eoi(0x41);
+        assert!(sb.interrupt_pending(), "the level is still high");
+
+        // An IRTE for another requester blocks the interrupt.
+        put(&mut sb, 0x10058, 1 << 18 | 0xf0f8);
+        assert!(!sb.interrupt_pending());
+        assert!(sb.interrupt_held_back(), "a RAM write could let it through");
+        assert!(sb.summary().iter().any(|l| l.contains("fault reason 0x26")));
     }
 
     #[test]
