@@ -91,8 +91,12 @@ the disk. The test checks the kernel driver, partition and mount messages too.
 
 SeaBIOS can report an AHCI sequencing violation in FEMU: it clears FRE and
 ST together while stopping the command engine. The emulator records this
-rather than suppressing it. This test does not cover MSI, NCQ or writes to
-the root filesystem.
+rather than suppressing it. This test does not cover NCQ or writes to the
+root filesystem.
+
+With `-e PCI_MSI` instead of `-d PCI_MSI` in the configuration, Linux takes
+messages from the controller, as it does on a real X60. The `ata1` line in the
+log then names an IRQ above 23.
 
 ## Framework 16 lid
 
