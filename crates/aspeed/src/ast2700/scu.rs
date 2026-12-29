@@ -300,6 +300,7 @@ pub struct Scu1 {
 }
 
 impl Scu1 {
+    const RNG_CTRL: u64 = 0x0f0;
     const MCU_REMAP: u64 = 0x110;
     const CALIPTRA: u64 = 0x130;
     const CALIPTRA_READY: u32 = 1 << 18;
@@ -357,9 +358,10 @@ fn scu1_action(offset: u64) -> Option<Action> {
 impl Device for Scu1 {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let word = match offset & !3 {
+            0x0f4 if self.regs.get(0x0f0) & 1 != 0 => 0,
             0x0f4 => self.noise.next(),
-            // Random numbers are always ready.
-            0x0f0 => self.regs.get(0x0f0) | 1 << 31,
+            // Random numbers are always ready, unless the generator is off.
+            0x0f0 if self.regs.get(0x0f0) & 1 == 0 => self.regs.get(0x0f0) | 1 << 31,
             status @ (0x304 | 0x314 | 0x324) => self.regs.get(status) | PLL_LOCKED,
             offset => self.regs.get(offset),
         };
@@ -371,8 +373,11 @@ impl Device for Scu1 {
             return self.regs.act_on_part(action, offset, width, value);
         }
         let word = self.regs.merge(offset, width, value);
-        if offset & !3 != 0 {
-            self.regs.set(offset, word);
+        match offset & !3 {
+            0 => {}
+            // Bit 31 is the valid flag, and bits 30:6 and 4 are reserved.
+            Self::RNG_CTRL => self.regs.set(offset, word & 0x2f),
+            _ => self.regs.set(offset, word),
         }
     }
 
@@ -412,5 +417,31 @@ impl Device for Scu1 {
         ] {
             self.regs.set(offset, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_the_random_numbers_keeps_the_valid_flag_read_only() {
+        let mut scu = Scu1::new(
+            Revision::A2,
+            Straps {
+                strap1: 0,
+                strap2: 0,
+            },
+        );
+        assert_eq!(scu.read(0x0f0, Width::B4), 0x8000_0000);
+        assert_ne!(scu.read(0x0f4, Width::B4), 0);
+
+        let ctrl = scu.read(0x0f0, Width::B4);
+        scu.write(0x0f0, Width::B4, ctrl | 1);
+        assert_eq!(scu.read(0x0f0, Width::B4), 1);
+        assert_eq!(scu.read(0x0f4, Width::B4), 0);
+
+        scu.write(0x0f0, Width::B4, 0xffff_ffff);
+        assert_eq!(scu.read(0x0f0, Width::B4), 0x2f);
     }
 }
