@@ -612,6 +612,30 @@ impl EhciController {
         self.usbcmd.is_set(UsbCmd::ASYNC_EN) && self.asynclistaddr != 0
     }
 
+    /// When the controller next has something to do without software
+    /// touching a register: the start of the next microframe while a
+    /// schedule runs, or whatever the bus waits for.
+    pub fn next_tick_ns(&self) -> Option<u64> {
+        let mut next = self.bus.borrow().next_event_ns();
+        if self.usbcmd.is_set(UsbCmd::ASYNC_ADVANCE_DOORBELL) {
+            return Some(0);
+        }
+        if self.usbcmd.is_set(UsbCmd::RUN) {
+            let periodic = self.periodic_enabled();
+            let asynchronous = self.async_enabled();
+            if (periodic && self.periodic_walked != Some(self.microframe))
+                || (asynchronous && self.async_walked != Some(self.microframe))
+            {
+                return Some(0);
+            }
+            if periodic || asynchronous {
+                let frame = self.last_frame_ns + MICROFRAME_NS;
+                next = Some(next.map_or(frame, |t| t.min(frame)));
+            }
+        }
+        next
+    }
+
     pub fn process(&mut self, port: &mut DmaPort<'_>) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
@@ -1233,6 +1257,9 @@ mod tests {
         ehci.write(0x20, Width::B4, 0x11); // RUN, periodic schedule
         ehci.process(&mut DmaPort::new(&mut ram, true));
         assert!(!qtd_done(&mut ram), "microframe 0 is not in the S-mask");
+
+        // The controller looks again only in the next microframe.
+        assert_eq!(ehci.next_tick_ns(), Some(MICROFRAME_NS));
 
         // Ticks that come late still run every microframe in between.
         clock.advance(2 * MICROFRAME_NS);

@@ -2274,6 +2274,16 @@ impl PciEndpoint for AhciController {
         AhciController::next_event_ns(self)
     }
 
+    /// The controller fetches commands only after software issues them in
+    /// `PxCI`; until they are done it looks on every tick. Otherwise only
+    /// its timers give it work.
+    fn next_tick_ns(&self) -> Option<u64> {
+        if self.ports.iter().any(|p| p.ci != 0) {
+            return Some(0);
+        }
+        AhciController::next_event_ns(self)
+    }
+
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
         EndpointViolation::from_device(bdf, "ahci", AhciController::take_violations(self))
     }

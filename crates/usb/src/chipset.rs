@@ -121,6 +121,10 @@ impl PciEndpoint for EhciController {
         EhciController::next_event_ns(self)
     }
 
+    fn next_tick_ns(&self) -> Option<u64> {
+        EhciController::next_tick_ns(self)
+    }
+
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
         EndpointViolation::from_device(bdf, "ehci", EhciController::take_violations(self))
     }
