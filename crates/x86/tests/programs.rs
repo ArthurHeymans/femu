@@ -812,6 +812,80 @@ fn tlb_survives_live_pde_split_until_cr3_reload() {
     assert_eq!(pde & !0x60, 0x6003);
 }
 
+/// A processor may keep a translation it walked for an instruction that
+/// faulted later: putting the instruction back leaves the TLB alone, until
+/// software reloads CR3.
+#[test]
+fn a_faulting_instruction_keeps_what_it_walked() {
+    let mut env = Flat {
+        ram: vec![0; 0x20_000],
+        port_writes: Vec::new(),
+    };
+    let put_u64 = |ram: &mut [u8], addr: usize, val: u64| {
+        ram[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    // PML4@0x1000 -> PDPT@0x2000 -> PD@0x3000 -> PT@0x6000, 4 KiB pages:
+    // code at 0x4000 and data at 0x8000, both identity mapped; 0x9000 is
+    // not present.
+    put_u64(&mut env.ram, 0x1000, 0x2000 | 0x3);
+    put_u64(&mut env.ram, 0x2000, 0x3000 | 0x3);
+    put_u64(&mut env.ram, 0x3000, 0x6000 | 0x3);
+    put_u64(&mut env.ram, 0x6000 + 4 * 8, 0x4000 | 0x3);
+    put_u64(&mut env.ram, 0x6000 + 8 * 8, 0x8000 | 0x3);
+    env.ram[0x8000..0x8004].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+    env.ram[0xa000..0xa004].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.movsd().unwrap();
+    a.mov(eax, dword_ptr(0x8000)).unwrap();
+    a.mov(rcx, cr3).unwrap();
+    a.mov(cr3, rcx).unwrap();
+    a.mov(ebx, dword_ptr(0x8000)).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(0x4000).unwrap();
+    env.ram[0x4000..0x4000 + code.len()].copy_from_slice(&code);
+
+    let mut cpu = Cpu::reset(0);
+    cpu.cr0 = 0x8005_0033;
+    cpu.cr3 = 0x1000;
+    cpu.cr4 = 0x20;
+    cpu.efer = (1 << 8) | (1 << 10);
+    cpu.seg[seg::CS] = femu_x86::Segment {
+        selector: 0x08,
+        base: 0,
+        limit: 0xffff_ffff,
+        big: false,
+        long: true,
+    };
+    cpu.gpr[gpr::SI] = 0x8000;
+    cpu.gpr[gpr::DI] = 0x9000;
+    cpu.ip = 0x4000;
+
+    // MOVSD reads 0x8000 and faults writing 0x9000, and goes back.
+    let fault = step(&mut cpu, &mut env).unwrap_err();
+    assert!(
+        matches!(fault, Trap::Fault(Fault::PageFault { addr: 0x9000, .. })),
+        "{fault:?}"
+    );
+    assert_eq!((cpu.ip, cpu.gpr[gpr::SI]), (0x4000, 0x8000));
+
+    // Software moves the data page without INVLPG.
+    put_u64(&mut env.ram, 0x6000 + 8 * 8, 0xa000 | 0x3);
+    cpu.ip = 0x4001;
+    for _ in 0..8 {
+        if matches!(step(&mut cpu, &mut env).unwrap(), Outcome::Halted) {
+            break;
+        }
+    }
+    assert!(cpu.halted);
+    assert_eq!(
+        cpu.gpr[gpr::AX] as u32,
+        0x1111_1111,
+        "the cached translation"
+    );
+    assert_eq!(cpu.gpr[gpr::BX] as u32, 0x2222_2222, "after the CR3 reload");
+}
+
 /// The idle loop of an application processor: interrupts off, asleep until
 /// another processor stores to the monitored line.
 #[test]
