@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use femu_bus::{
     AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Memory, Ram, Refused, Reg,
@@ -667,6 +668,10 @@ pub struct IchSouthbridge {
     pub pci_endpoints: BTreeMap<Bdf, Box<dyn PciEndpoint>>,
     /// Per-endpoint interrupt lines routed dynamically through RCBA `DxxIP`/`DxxIR`.
     endpoint_irqs: BTreeMap<Bdf, (Line, Option<usize>)>,
+    /// Set when any of `endpoint_irqs` changes level.
+    endpoint_irq_changed: Rc<Cell<bool>>,
+    /// Whether one of `endpoint_irqs` was high or rose at the last look.
+    endpoint_irqs_active: bool,
     /// Devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`), keyed by `(dev, func)`.
     pci_bridge_children: BTreeMap<(u8, u8), Function>,
     /// Rich [`PciEndpoint`] devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`).
@@ -781,6 +786,8 @@ impl IchSouthbridge {
                 .collect(),
             pci_endpoints: BTreeMap::new(),
             endpoint_irqs: BTreeMap::new(),
+            endpoint_irq_changed: Rc::default(),
+            endpoint_irqs_active: false,
             pci_bridge_children: BTreeMap::new(),
             pci_bridge_endpoints: BTreeMap::new(),
             absent: Absent,
@@ -1244,7 +1251,7 @@ impl IchSouthbridge {
     pub fn endpoint_irq_line(&mut self, bdf: Bdf) -> Line {
         self.endpoint_irqs
             .entry(bdf)
-            .or_insert_with(|| (Line::new(), None))
+            .or_insert_with(|| (Line::with_flag(self.endpoint_irq_changed.clone()), None))
             .0
             .clone()
     }
@@ -1325,6 +1332,10 @@ impl IchSouthbridge {
     }
 
     fn poll_endpoint_irqs(&mut self) {
+        // With every line low and none changed, the last look stands.
+        if !self.endpoint_irq_changed.replace(false) && !self.endpoint_irqs_active {
+            return;
+        }
         let mut asserted_gsis = 0u32;
         let mut asserted_pic_irqs = [false; 16];
         let mut touched_pic_irqs = [false; 16];
@@ -1340,6 +1351,7 @@ impl IchSouthbridge {
                 touched_pic_irqs[old] = true;
             }
         }
+        self.endpoint_irqs_active = !active.is_empty();
         let mut updates = Vec::with_capacity(active.len());
         for (bdf, level, rising, old_pic) in active {
             let route = self.route_pci_function(bdf);
