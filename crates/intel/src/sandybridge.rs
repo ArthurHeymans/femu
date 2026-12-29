@@ -12,6 +12,7 @@ use femu_bus::{
     Clock, Device, DmaTranslator, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width,
 };
 use femu_pc::hpet::Hpet;
+use femu_pc::ioapic::IoApic;
 use femu_pc::{Access, Chipset, Moved, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 use tock_registers::register_bitfields;
@@ -705,13 +706,20 @@ impl Chipset for SandyBridge {
     }
 
     fn interrupt_pending(&mut self) -> bool {
+        self.interrupt_pending_for(0)
+    }
+
+    fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
         // The I/O APIC is in the scope of the PCH engine.
         let Some(remapper) = self.vtvc0.interrupt_remapper() else {
-            return self.ich.interrupt_pending();
+            return self.ich.interrupt_pending_with(apic_id, |_, rte| {
+                IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8)
+            });
         };
         let source = self.ich.lpc.ibdf.get();
-        self.ich
-            .interrupt_pending_with(|ram, rte| remapper.ioapic_vector(ram, source, rte))
+        self.ich.interrupt_pending_with(apic_id, |ram, rte| {
+            remapper.ioapic_vector_for(ram, source, rte, apic_id)
+        })
     }
 
     fn interrupt_held_back(&self) -> bool {
@@ -760,12 +768,19 @@ impl Chipset for SandyBridge {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
+        self.acknowledge_interrupt_for(0)
+    }
+
+    fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
         let Some(remapper) = self.vtvc0.interrupt_remapper() else {
-            return self.ich.acknowledge_interrupt();
+            return self.ich.acknowledge_interrupt_with(|_, rte| {
+                IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8)
+            });
         };
         let source = self.ich.lpc.ibdf.get();
-        self.ich
-            .acknowledge_interrupt_with(|ram, rte| remapper.ioapic_vector(ram, source, rte))
+        self.ich.acknowledge_interrupt_with(|ram, rte| {
+            remapper.ioapic_vector_for(ram, source, rte, apic_id)
+        })
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
@@ -965,6 +980,22 @@ mod tests {
     }
 
     #[test]
+    fn ioapic_interrupts_go_to_their_destination() {
+        let mut sb = chipset();
+        // Pin 10: edge, vector 0x51, physical destination APIC 3.
+        let rte: u64 = 3 << 56 | 0x51;
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 10 * 2);
+        sb.ich.ioapic.write(0x10, Width::B4, rte & 0xffff_ffff);
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 10 * 2 + 1);
+        sb.ich.ioapic.write(0x10, Width::B4, rte >> 32);
+        sb.ich.ioapic.raise(10);
+        assert!(!sb.interrupt_pending(), "not for the BSP");
+        assert!(sb.interrupt_pending_for(3));
+        assert_eq!(sb.acknowledge_interrupt_for(3), 0x51);
+        assert!(!sb.interrupt_pending_for(3));
+    }
+
+    #[test]
     fn remapped_ioapic_interrupts_follow_the_remapping_table() {
         let access = Access {
             write: true,
@@ -1001,12 +1032,20 @@ mod tests {
         assert_eq!(sb.ich.ioapic.redirection[9], rte, "bits 55:48 are writable");
 
         sb.ich.ioapic.set_level(9, true);
+        assert!(!sb.interrupt_pending_for(1), "for APIC 0 only");
         assert!(sb.interrupt_pending());
         assert!(sb.interrupt_held_back());
         assert_eq!(sb.acknowledge_interrupt(), 0x41);
         assert!(!sb.interrupt_pending(), "in service");
         sb.eoi(0x41);
         assert!(sb.interrupt_pending(), "the level is still high");
+
+        // Linux spreads its interrupts: the vector is the one of APIC 2.
+        put(&mut sb, 0x10050, 2 << 40 | 0x41 << 16 | 1 << 4 | 1);
+        assert!(!sb.interrupt_pending());
+        assert!(sb.interrupt_pending_for(2));
+        assert_eq!(sb.acknowledge_interrupt_for(2), 0x41);
+        sb.eoi(0x41);
 
         // An IRTE for another requester blocks the interrupt.
         put(&mut sb, 0x10058, 1 << 18 | 0xf0f8);

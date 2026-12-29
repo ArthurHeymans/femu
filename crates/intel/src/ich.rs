@@ -1429,13 +1429,18 @@ impl IchSouthbridge {
     }
 
     pub fn interrupt_pending(&mut self) -> bool {
-        self.interrupt_pending_with(raw_vector)
+        self.interrupt_pending_with(0, raw_vector)
     }
 
-    /// Like [`Self::interrupt_pending`], with the I/O APIC redirection
-    /// entries resolved to vectors by `resolve`, as an interrupt remapping
-    /// unit does.
-    pub fn interrupt_pending_with(&mut self, resolve: impl Fn(&Ram, u64) -> Option<u8>) -> bool {
+    /// Whether an interrupt waits for the local APIC `apic_id`: the 8259
+    /// only interrupts the bootstrap processor, and `resolve` gives the
+    /// vector an I/O APIC redirection entry delivers there, if any, as the
+    /// destination or an interrupt remapping unit decides.
+    pub fn interrupt_pending_with(
+        &mut self,
+        apic_id: u32,
+        resolve: impl Fn(&Ram, u64) -> Option<u8>,
+    ) -> bool {
         self.poll_ata_irqs();
         let (pic, mut edges) = self.pic.pending_with_edges();
         while edges != 0 {
@@ -1447,10 +1452,11 @@ impl IchSouthbridge {
             }
         }
         let ram = &self.ram;
-        pic || self
-            .ioapic
-            .highest_pending_vector_with(|rte| resolve(ram, rte))
-            .is_some()
+        apic_id == 0 && pic
+            || self
+                .ioapic
+                .highest_pending_vector_with(|rte| resolve(ram, rte))
+                .is_some()
     }
 
     pub fn take_smi(&mut self) -> bool {

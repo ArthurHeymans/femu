@@ -29,6 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use femu_bus::{Device, Memory, Ram, Width};
+use femu_pc::lapic::Destination;
 use femu_pci::Bdf;
 
 /// Size of the register window an engine BAR maps.
@@ -320,6 +321,7 @@ impl VtdEngine {
         (gsts & IRE != 0).then(|| InterruptRemapper {
             table: self.interrupt_table & ADDRESS_MASK,
             entries: 2 << (self.interrupt_table & 0xf),
+            x2apic: self.interrupt_table & 1 << 11 != 0 && self.caps.ecap & 1 << 4 != 0,
             compatibility: gsts & CFI != 0,
             blocked: self.interrupt_blocked.clone(),
         })
@@ -693,26 +695,61 @@ impl VtdEngine {
 pub struct InterruptRemapper {
     table: u64,
     entries: u64,
+    /// EIME: destinations are 32-bit x2APIC IDs.
+    x2apic: bool,
     /// CFIS: compatibility format interrupts pass unremapped.
     compatibility: bool,
     blocked: Rc<Cell<Option<(u16, u8)>>>,
+}
+
+/// Where a remapped interrupt goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InterruptTarget {
+    pub vector: u8,
+    pub destination: Destination,
+    /// Whether `destination` is an x2APIC one.
+    pub x2apic: bool,
+}
+
+impl InterruptTarget {
+    /// Whether the local APIC `apic_id` takes the interrupt.
+    pub fn reaches(&self, apic_id: u32) -> bool {
+        self.destination.matches_apic(apic_id, self.x2apic)
+    }
 }
 
 impl InterruptRemapper {
     /// The vector an I/O APIC redirection entry `rte` delivers, sent by the
     /// I/O APIC with requester ID `source`; `None` if the request is blocked.
     pub fn ioapic_vector(&self, ram: &Ram, source: u16, rte: u64) -> Option<u8> {
+        self.ioapic_target(ram, source, rte)
+            .map(|target| target.vector)
+    }
+
+    /// The vector `rte` delivers to the local APIC `apic_id`; `None` if the
+    /// request is blocked or goes to other processors.
+    pub fn ioapic_vector_for(&self, ram: &Ram, source: u16, rte: u64, apic_id: u32) -> Option<u8> {
+        let target = self.ioapic_target(ram, source, rte)?;
+        target.reaches(apic_id).then_some(target.vector)
+    }
+
+    /// Where `rte` goes; `None` if the request is blocked.
+    pub fn ioapic_target(&self, ram: &Ram, source: u16, rte: u64) -> Option<InterruptTarget> {
         self.ioapic_entry(ram, source, rte)
             .inspect_err(|&(index, reason)| self.blocked.set(Some((index, reason))))
             .ok()
     }
 
-    fn ioapic_entry(&self, ram: &Ram, source: u16, rte: u64) -> Result<u8, (u16, u8)> {
+    fn ioapic_entry(&self, ram: &Ram, source: u16, rte: u64) -> Result<InterruptTarget, (u16, u8)> {
         // Remappable format: bit 48 set, interrupt index 14:0 in bits 63:49
         // and index 15 in bit 11.
         if rte & 1 << 48 == 0 {
             return if self.compatibility {
-                Ok(rte as u8)
+                Ok(InterruptTarget {
+                    vector: rte as u8,
+                    destination: Destination::from_mode((rte >> 56) as u32, rte & 1 << 11 != 0),
+                    x2apic: false,
+                })
             } else {
                 Err((0, reason::COMPATIBILITY_BLOCKED))
             };
@@ -753,7 +790,17 @@ impl InterruptRemapper {
         if !valid {
             return Err(fault(reason::SOURCE_ID));
         }
-        Ok((low >> 16) as u8)
+        // xAPIC: the destination is in bits 47:40; x2APIC: 63:32.
+        let destination = if self.x2apic {
+            (low >> 32) as u32
+        } else {
+            u32::from((low >> 40) as u8)
+        };
+        Ok(InterruptTarget {
+            vector: (low >> 16) as u8,
+            destination: Destination::from_mode(destination, low & 1 << 2 != 0),
+            x2apic: self.x2apic,
+        })
     }
 }
 
@@ -974,6 +1021,23 @@ mod tests {
             blocked(&ram, remappable(0), IOAPIC),
             (0, reason::IRTE_RESERVED)
         );
+
+        // x2APIC format (EIME): a 32-bit destination; logical (DM) clusters.
+        put(
+            &mut ram,
+            0x10000,
+            0x0001_0004 << 32 | 1 << 2 | 0x31 << 16 | 1,
+        );
+        let target = r.ioapic_target(&ram, IOAPIC, remappable(0)).unwrap();
+        assert_eq!(target.vector, 0x31);
+        assert!(target.x2apic);
+        assert!(target.reaches(0x12), "cluster 1, bit 2");
+        assert!(!target.reaches(0x02));
+        assert_eq!(
+            r.ioapic_vector_for(&ram, IOAPIC, remappable(0), 0x12),
+            Some(0x31)
+        );
+        assert_eq!(r.ioapic_vector_for(&ram, IOAPIC, remappable(0), 0), None);
 
         // CFI lets compatibility format entries through unremapped.
         e.write(GCMD, Width::B4, u64::from(IRE | CFI));
