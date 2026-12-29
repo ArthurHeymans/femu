@@ -1328,15 +1328,20 @@ impl IchSouthbridge {
         let mut asserted_gsis = 0u32;
         let mut asserted_pic_irqs = [false; 16];
         let mut touched_pic_irqs = [false; 16];
-        let bdfs: Vec<Bdf> = self.endpoint_irqs.keys().copied().collect();
-        let mut updates = Vec::with_capacity(bdfs.len());
-        for bdf in bdfs {
-            let (level, rising, old_pic) = {
-                let Some((line, asserted)) = self.endpoint_irqs.get(&bdf) else {
-                    continue;
-                };
-                (line.level(), line.take_edge(), *asserted)
-            };
+        // This runs every tick, and nearly all lines are low and still. Such
+        // a line drives nothing, so it needs no route: only the others are
+        // looked up below, in the same order.
+        let mut active = Vec::new();
+        for (&bdf, (line, asserted)) in &mut self.endpoint_irqs {
+            let (level, rising) = (line.level(), line.take_edge());
+            if level || rising {
+                active.push((bdf, level, rising, *asserted));
+            } else if let Some(old) = asserted.take() {
+                touched_pic_irqs[old] = true;
+            }
+        }
+        let mut updates = Vec::with_capacity(active.len());
+        for (bdf, level, rising, old_pic) in active {
             let route = self.route_pci_function(bdf);
             let target_pic = if level { self.pci_pic_irq(bdf) } else { None };
             if let Some(irq) = target_pic {
