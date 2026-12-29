@@ -134,6 +134,33 @@ mod tests {
         assert_eq!(flash.snapshot(0, 1), [0xff]);
     }
 
+    /// The PSP writes any length at once, which is a program for each page.
+    #[test]
+    fn a_planned_cut_counts_the_pages_of_a_long_write() {
+        let flash = NorFlash::new_erased(0x2000, NorFlashConfig::w25q128jv());
+        flash.erase_raw(0, 0x1000);
+        flash.plan_power_cut(3, 0.5);
+        flash.program_raw(0x1f0, &[0; 0x300]);
+        assert!(flash.cut_happened());
+        assert_eq!(flash.snapshot(0x1f0, 0x190), [0; 0x190]);
+        assert_eq!(flash.snapshot(0x380, 0x170), [0xff; 0x170]);
+        flash.erase_raw(0, 0x1000);
+        assert_eq!(flash.snapshot(0x1f0, 1), [0], "no power");
+
+        // It does not end a command that was running.
+        let clock = Clock::new();
+        let flash = NorFlash::new_erased(0x2000, NorFlashConfig::w25q128jv());
+        flash.set_clock(clock.clone());
+        flash.set_wel(true);
+        flash.start_program(0x1000, &[0; 4]);
+        clock.advance(PAGE_PROGRAM_NS / 2);
+        flash.program_raw(0, &[0]);
+        assert!(flash.busy());
+        flash.power_off();
+        assert_eq!(flash.snapshot(0x1000, 4), [0, 0, 0xff, 0xff]);
+        assert_eq!(flash.snapshot(0, 1), [0]);
+    }
+
     #[test]
     fn thirty_two_mib_flash_aliases_16_mib_mmap_window() {
         let flash = NorFlash::new_erased(32 * 1024 * 1024, NorFlashConfig::w25q256jv());

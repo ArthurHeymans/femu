@@ -151,8 +151,15 @@ always win or lose a race the same way. `--fast-forward` never skips time while
 more than one processor runs. It is for firmware only: Linux hangs in its timer
 check with it.
 
-`--max-instructions` with `--save-flash` cuts the power at any point; boot the
-saved image to see what firmware makes of a half-written flash.
+`--flash-cut <n>` cuts the power halfway through the nth program or erase of
+the flash and stops there. `--save-flash` keeps what is left of it. Boot that
+image to see what firmware makes of a half-written flash. A run that ends before
+the nth write fails, so count up from 1 until it does to try them all:
+
+```sh
+femu board.rom --machine s8030-rome --no-trace --flash-cut 7:25 --save-flash torn.rom
+femu torn.rom --machine s8030-rome --no-trace --expect-serial 'starting the payload'
+```
 
 ## Checking who owns DMA memory
 

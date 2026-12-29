@@ -606,6 +606,10 @@ pub fn run(
     }
     let mut machine = Machine::new(chipset, model_806ea::i5_8250u(), clock, trace);
     crate::load_optional_kernel(&mut machine, options, (T480_DIRECT_RAM_MIB as u64) << 20)?;
+    let nor = machine.system.chipset.pch.spi_flash.nor().clone();
+    if let Some((n, fraction)) = options.flash_cut {
+        nor.plan_power_cut(n, fraction);
+    }
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
@@ -627,9 +631,9 @@ pub fn run(
         }
         if let Some(err) = m.system.chipset.pch.take_ec_error() {
             fatal_ec_error = Some(err);
-            return true;
+            return Some(runner::Outcome::Reset);
         }
-        false
+        runner::ends(false, &nor)
     })?;
     if let Some(err) = fatal_ec_error.or_else(|| {
         live_ec
@@ -638,6 +642,7 @@ pub fn run(
     }) {
         return Err(format!("live MEC1653 EC stopped: {err}").into());
     }
+    nor.power_off();
     let flash_snap = if options.save_flash.is_some() {
         machine.system.chipset.pch.spi_flash.snapshot()
     } else {
@@ -671,5 +676,6 @@ pub fn run(
             femu_bus::Device::bytes(&machine.system.chipset.pch.ram),
         );
     }
-    outcome.check(options, femu_core::Runnable::trace(&machine))
+    outcome.check(options, femu_core::Runnable::trace(&machine))?;
+    Ok(runner::check_cut(&nor)?)
 }

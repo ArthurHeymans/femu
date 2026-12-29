@@ -15,7 +15,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
             ec.power().wake(0, 2);
             button = None;
         }
-        false
+        None
     })?;
     outcome.check(options, femu_core::Runnable::trace(&ec))
 }

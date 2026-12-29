@@ -35,8 +35,10 @@ options:
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
-  --save-flash <file>      save the (possibly modified) SPI flash image after the run
-                           (also --machine ast2400, ast2500: a program or erase still running is cut short)
+  --save-flash <file>      save the (possibly modified) SPI flash image after the run.
+                           A program or erase still running is cut short
+  --flash-cut <n>[:<percent>]  cut the power during the <n>th flash program or erase of the
+                           host, <percent> (default 50) of which is done, and stop there
   --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
@@ -638,6 +640,8 @@ pub struct Options {
     pub mmconf_base: Option<u64>,
     pub spi_lock: bool,
     pub save_flash: Option<PathBuf>,
+    /// Power cut during the nth flash program or erase, and how much of it is done.
+    pub flash_cut: Option<(u32, f64)>,
     pub event_log: Option<PathBuf>,
     pub image: Option<PathBuf>,
     pub kernel: Option<PathBuf>,
@@ -729,9 +733,9 @@ fn parse_dram(raw: &str) -> Result<Dram, String> {
         })
 }
 
-/// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
-fn parse_flash_cut(raw: &str) -> Result<(u32, f64), String> {
-    let usage = || format!("--bmc-flash-cut takes <n>[:<percent>], not {raw}");
+/// Parse `<n>[:<percent>]` of `--flash-cut` and `--bmc-flash-cut`.
+fn parse_flash_cut(option: &str, raw: &str) -> Result<(u32, f64), String> {
+    let usage = || format!("{option} takes <n>[:<percent>], not {raw}");
     let (n, percent) = raw.split_once(':').unwrap_or((raw, "50"));
     let n: u32 = n.parse().map_err(|_| usage())?;
     let percent: f64 = percent.parse().map_err(|_| usage())?;
@@ -907,6 +911,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut mmconf_base = None;
     let mut spi_lock = false;
     let mut save_flash = None;
+    let mut flash_cut = None;
     let mut event_log = None;
     let mut image = None;
     let mut kernel = None;
@@ -977,6 +982,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             }
             "--spi-lock" => spi_lock = true,
             "--save-flash" => save_flash = Some(PathBuf::from(value()?)),
+            "--flash-cut" => flash_cut = Some(parse_flash_cut(&arg, &value()?)?),
             "--event-log" => event_log = Some(PathBuf::from(value()?)),
             "--smt" => smt = true,
             "--core-map" => core_map = Some(parse_core_map(&value()?)?),
@@ -1135,7 +1141,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     }
                 });
             }
-            "--bmc-flash-cut" => bmc.flash_cut = Some(parse_flash_cut(&value()?)?),
+            "--bmc-flash-cut" => bmc.flash_cut = Some(parse_flash_cut(&arg, &value()?)?),
             "--bmc-hostfwd" => hostfwd.push(parse_hostfwd(&value()?)?),
             "--bmc-ncsi" => {
                 bmc.ncsi = match value()?.as_str() {
@@ -1230,6 +1236,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
         mmconf_base,
         spi_lock,
         save_flash,
+        flash_cut,
         event_log,
         image,
         kernel,
@@ -1440,6 +1447,9 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
         options.board,
         Board::Ast2400 | Board::Ast2500 | Board::Ast2600 | Board::Kommando | Board::Ast2700
     ) || options.bmc.flash.is_some();
+    if options.flash_cut.is_some() && (has_bmc || options.board == Board::T480Ec) {
+        return Err("option --flash-cut is for host boards without a BMC image".into());
+    }
     if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2400 | Board::Ast2500)
     {
         return Err(
@@ -1653,6 +1663,11 @@ mod tests {
         let cut = |arg: &str| parse_ok(&["--machine", "ast2500", "--bmc-flash-cut", arg, "b.bin"]);
         assert_eq!(cut("3").bmc.flash_cut, Some((3, 0.5)));
         assert_eq!(cut("7:25").bmc.flash_cut, Some((7, 0.25)));
+        assert_eq!(
+            parse_ok(&["--flash-cut", "2", "a.bin"]).flash_cut,
+            Some((2, 0.5))
+        );
+        parse_err(&["--machine", "ast2500", "--flash-cut", "2", "b.bin"]);
         for bad in ["0", "x", "3:101", "3:x", ""] {
             let err = parse_err(&["--machine", "ast2500", "--bmc-flash-cut", bad, "b.bin"]);
             assert!(err.contains("--bmc-flash-cut"), "{bad}: {err}");
