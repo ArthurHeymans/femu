@@ -205,6 +205,51 @@ fn mmx_registers_hold_values() {
     assert_eq!(cpu.mm[7], 0x1122_3344_5566_7788);
 }
 
+/// The x87 compares from before the P6 report through the status word, which
+/// code moves to the flags with FNSTSW AX and SAHF.
+#[test]
+fn x87_compares_set_the_status_word_and_pop() {
+    const LESS: u16 = 0x0100;
+    const EQUAL: u16 = 0x4000;
+    const UNORDERED: u16 = 0x4500;
+    const CONDITION: u16 = 0x4700;
+    const INVALID: u16 = 1;
+
+    let (mut cpu, mut env) = machine(|a| {
+        a.fld(qword_ptr(0x1000))?; // 1.0
+        a.fcom(dword_ptr(0x1010))?; // with 2.0
+        a.fnstsw(word_ptr(0x2000))?;
+        a.fld(qword_ptr(0x1000))?;
+        a.fucompp()?; // 1.0 with 1.0
+        a.fnstsw(word_ptr(0x2002))?;
+        a.fld(qword_ptr(0x1000))?;
+        a.ftst()?;
+        a.fnstsw(word_ptr(0x2004))?;
+        a.fld(qword_ptr(0x1008))?; // NaN
+        a.fucomp(st0, st1)?;
+        a.fnstsw(word_ptr(0x2006))?;
+        a.fcomp(qword_ptr(0x1008))?;
+        a.fnstsw(word_ptr(0x2008))?;
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[0x1000..0x1008].copy_from_slice(&1f64.to_le_bytes());
+    env.ram[0x1008..0x1010].copy_from_slice(&f64::NAN.to_le_bytes());
+    env.ram[0x1010..0x1014].copy_from_slice(&2f32.to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+
+    let status: [u16; 5] = std::array::from_fn(|i| {
+        u16::from_le_bytes(env.ram[0x2000 + 2 * i..][..2].try_into().unwrap())
+    });
+    assert_eq!(
+        status.map(|sw| sw & CONDITION),
+        [LESS, EQUAL, 0, UNORDERED, UNORDERED]
+    );
+    // Only the ordered compare objects to a quiet NaN.
+    assert_eq!(status.map(|sw| sw & INVALID), [0, 0, 0, 0, INVALID]);
+    assert_eq!(cpu.fpu_sw >> 11 & 7, 0, "every operand was popped");
+}
+
 /// CMPXCHG8B, which 32-bit code uses for 64-bit atomics.
 #[test]
 fn compare_and_exchange_eight_bytes() {
