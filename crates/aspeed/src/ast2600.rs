@@ -27,7 +27,7 @@ use crate::gpio::Gpio;
 use crate::i2c::AspeedI2c;
 use crate::lpc::Lpc;
 use crate::rtl8211e::Rtl8211e;
-use crate::timer::Timers;
+use crate::timer::{PCLK_HZ, Timers};
 use crate::{ScratchBlock, SdhciStub};
 
 /// AST2600 GIC-400 base address (reported via Cortex-A7 `CBAR`).
@@ -1043,6 +1043,7 @@ impl Ast2600 {
 
         let timers = Timers::new(
             clock.clone(),
+            PCLK_HZ,
             gic.line(IRQ_TIMER1),
             gic.line(IRQ_TIMER2),
             gic.line(IRQ_TIMER3),

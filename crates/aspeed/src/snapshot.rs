@@ -6,8 +6,8 @@ use std::path::Path;
 use femu_arm::Machine;
 use femu_bus::Device;
 
-use crate::Ast2500;
 use crate::ast2600::Ast2600;
+use crate::{Ast2500, Chip};
 
 const MAGIC_AST2600_V1: &[u8; 8] = b"FEMU2601";
 
@@ -19,6 +19,7 @@ const MAGIC_V5: &[u8; 8] = b"FEMUBMC5";
 const MAGIC_V6: &[u8; 8] = b"FEMUBMC6";
 const MAGIC_V7: &[u8; 8] = b"FEMUBMC7";
 const MAGIC_V8: &[u8; 8] = b"FEMUBMC8";
+const MAGIC_V9: &[u8; 8] = b"FEMUBMC9";
 const PAGE: usize = 4096;
 
 pub(crate) fn w32(out: &mut Vec<u8>, v: u32) {
@@ -56,9 +57,12 @@ fn rbool(d: &mut &[u8]) -> Result<bool, String> {
     Ok(v)
 }
 
-/// Saves a full ARM1176 + AST2500 BMC machine state to `path`.
+/// Saves a full AST2500 or AST2400 BMC machine state to `path`.
 pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let mut raw = Vec::with_capacity(64 * 1024);
+    // V9: the chip and the size of its SDRAM, which a machine has to match.
+    w32(&mut raw, machine.soc.chip() as u32);
+    w64(&mut raw, machine.soc.sdram.len() as u64);
     w64(&mut raw, machine.clock.now());
     w64(&mut raw, machine.instructions);
     machine.cpu.save_state(&mut raw);
@@ -172,13 +176,13 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     soc.i2c.save_parts(&mut raw);
 
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-    let mut file_bytes = Vec::with_capacity(MAGIC_V8.len() + compressed.len());
-    file_bytes.extend_from_slice(MAGIC_V8);
+    let mut file_bytes = Vec::with_capacity(MAGIC_V9.len() + compressed.len());
+    file_bytes.extend_from_slice(MAGIC_V9);
     file_bytes.extend_from_slice(&compressed);
     fs::write(path, file_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Restores a previously saved ARM1176 + AST2500 BMC machine state from `path`.
+/// Restores a previously saved AST2500 or AST2400 BMC machine state from `path`.
 pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     restore(machine, &bytes).map_err(|e| format!("{}: {e}", path.display()))
@@ -190,6 +194,7 @@ pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), Strin
         return Err("invalid BMC snapshot magic".into());
     }
     let version: u8 = match &bytes[..8] {
+        m if m == MAGIC_V9 => 9,
         m if m == MAGIC_V8 => 8,
         m if m == MAGIC_V7 => 7,
         m if m == MAGIC_V6 => 6,
@@ -203,6 +208,21 @@ pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), Strin
     let raw = miniz_oxide::inflate::decompress_to_vec(&bytes[8..])
         .map_err(|e| format!("inflate failed: {e:?}"))?;
     let mut d = raw.as_slice();
+
+    // Before V9 there was only the AST2500, with 512 MiB.
+    let (chip, sdram_len) = if version >= 9 {
+        (r32(&mut d)?, r64(&mut d)?)
+    } else {
+        (Chip::Ast2500 as u32, crate::SDRAM_SIZE as u64)
+    };
+    let soc = &machine.soc;
+    if (chip, sdram_len) != (soc.chip() as u32, soc.sdram.len() as u64) {
+        return Err(format!(
+            "snapshot is of another machine than the {:?} with {} MiB of SDRAM",
+            soc.chip(),
+            soc.sdram.len() >> 20
+        ));
+    }
 
     let clock_ns = r64(&mut d)?;
     let now = machine.clock.now();
@@ -712,6 +732,43 @@ mod tests {
         bus.write_byte(0x4c, 1, 0).unwrap();
         assert_eq!(bus.start(0x4c, true, 0), Ok(0));
         assert_eq!(bus.read_byte(0x4c, 0), Ok((0x60, 0)));
+    }
+
+    #[test]
+    fn a_snapshot_loads_only_into_the_chip_it_came_from() {
+        use crate::Ast2500Config;
+
+        let machine = |config: Ast2500Config| {
+            let clock = Clock::new();
+            let chip = config.chip;
+            let soc = Ast2500::new(
+                config,
+                vec![0xff; 8192],
+                None,
+                clock.clone(),
+                Box::new(std::io::sink()),
+                None,
+                None,
+            );
+            match chip {
+                Chip::Ast2400 => Machine::new_arm926(soc, clock, Trace::discard()),
+                Chip::Ast2500 => Machine::new(soc, clock, Trace::discard()),
+            }
+        };
+        let path = std::env::temp_dir().join(format!("femu-chip-test-{}.snap", std::process::id()));
+        for (from, to) in [
+            (Ast2500Config::leopard(), Ast2500Config::mj11()),
+            (Ast2500Config::mj11(), Ast2500Config::leopard()),
+        ] {
+            save(&machine(from), &path).expect("save");
+            assert!(
+                load(&mut machine(to), &path)
+                    .unwrap_err()
+                    .contains("another machine")
+            );
+            load(&mut machine(from), &path).expect("load");
+        }
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

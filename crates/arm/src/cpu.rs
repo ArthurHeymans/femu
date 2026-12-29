@@ -1,10 +1,10 @@
-//! ARM1176JZF-S (ARMv6) CPU state, banked registers, exceptions, and stepping.
+//! ARM926EJ-S (ARMv5TE), ARM1176JZF-S (ARMv6) and Cortex-A7 (ARMv7-A) CPU state, banked registers, exceptions, and stepping.
 
 use std::fmt;
 
 use femu_bus::Width;
 
-use crate::cp15::{Cp15, SCTLR_U};
+use crate::cp15::{Cp15, SCTLR_A, SCTLR_U};
 use crate::decode::{DecodeCache, conditions};
 use crate::mmu::{AccessKind, MmuFault, Tlb};
 use crate::vfp::Vfp;
@@ -22,6 +22,16 @@ pub const CPSR_I: u32 = 1 << 7;
 pub const CPSR_F: u32 = 1 << 6;
 pub const CPSR_T: u32 = 1 << 5;
 pub const CPSR_MODE_MASK: u32 = 0x1f;
+
+/// Fault status of an alignment fault.
+const FAULT_ALIGNMENT: u32 = 0x1;
+
+fn alignment_fault(va: u32) -> MmuFault {
+    MmuFault {
+        fsr: FAULT_ALIGNMENT,
+        far: va,
+    }
+}
 
 /// ARM processor modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +166,11 @@ impl Cpu {
     /// ARM1176JZF-S reset state: Supervisor mode, IRQ/FIQ masked, ARM state, PC = 0.
     pub fn reset() -> Self {
         Self::with_cp15(Cp15::armv6())
+    }
+
+    /// ARM926EJ-S (ARMv5TE) reset state.
+    pub fn reset_arm926() -> Self {
+        Self::with_cp15(Cp15::arm926())
     }
 
     /// ARM Cortex-A7 (ARMv7-A) reset state with `cbar` GIC peripheral base.
@@ -491,7 +506,8 @@ impl Cpu {
         if matches!(
             exc,
             Exception::DataAbort | Exception::PrefetchAbort | Exception::Irq | Exception::Fiq
-        ) {
+        ) && !self.cp15.is_v5()
+        {
             new_cpsr |= CPSR_A;
         }
         self.write_cpsr(new_cpsr);
@@ -510,16 +526,36 @@ impl Cpu {
     }
 
     pub fn data_abort(&mut self, fault: MmuFault) {
-        self.cp15.dfsr = fault.fsr;
+        // ARMv5 does not say whether it was a write.
+        let known = if self.cp15.is_v5() { 0xff } else { u32::MAX };
+        self.cp15.dfsr = fault.fsr & known;
         self.cp15.dfar = fault.far;
         self.take_exception(Exception::DataAbort);
     }
 
     pub fn prefetch_abort(&mut self, fault: MmuFault) {
         // Domain field [7:4] is SBZ/UNK on ARMv6 IFSR.
-        self.cp15.ifsr = fault.fsr & !0xf0;
+        let known = if self.cp15.is_v5() { 0xff } else { !0xf0 };
+        self.cp15.ifsr = fault.fsr & known;
         self.cp15.ifar = fault.far;
         self.take_exception(Exception::PrefetchAbort);
+    }
+
+    /// Whether an unaligned access faults: on ARMv5 when `SCTLR` A is set.
+    fn alignment_checked(&self) -> bool {
+        self.cp15.is_v5() && self.cp15.sctlr & SCTLR_A != 0
+    }
+
+    /// Where a load or store of multiple registers starts. ARMv5 ignores the
+    /// low bits of the address, or faults if `SCTLR` A is set.
+    pub(crate) fn multiple_address(&self, addr: u32) -> Result<u32, MmuFault> {
+        if !self.cp15.is_v5() || addr & 3 == 0 {
+            Ok(addr)
+        } else if self.alignment_checked() {
+            Err(alignment_fault(addr))
+        } else {
+            Ok(addr & !3)
+        }
     }
 
     pub fn read_mem(
@@ -538,6 +574,9 @@ impl Cpu {
             return Ok(env.read_phys(pa, width));
         }
         // Unaligned access
+        if self.alignment_checked() {
+            return Err(alignment_fault(va));
+        }
         if self.cp15.sctlr & SCTLR_U != 0 {
             // ARMv6 unaligned model: read individual bytes (handles page boundary crossings).
             let mut val = 0u32;
@@ -583,6 +622,9 @@ impl Cpu {
                 .translate(&self.cp15, env, va, AccessKind::Write, priv_mode)?;
             env.write_phys(pa, width, val);
             return Ok(());
+        }
+        if self.alignment_checked() {
+            return Err(alignment_fault(va));
         }
         if self.cp15.sctlr & SCTLR_U != 0 {
             for i in 0..align {
@@ -789,7 +831,7 @@ impl Cpu {
                     return Err(Trap::FetchedUnmapped(pa));
                 };
                 self.pc_written = false;
-                let ended = arm::run(self, env, instr, decoded.get(pc, instr));
+                let ended = arm::run(self, env, instr, decoded.get(pc, instr, self.cp15.arch));
                 self.previous = instr;
                 env.retired();
                 if ended.is_err() {
