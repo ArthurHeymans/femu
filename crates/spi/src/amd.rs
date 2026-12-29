@@ -8,6 +8,7 @@ use std::rc::Rc;
 use femu_bus::{Clock, Device, DeviceViolation, DmaPort, MmioPeripheral, Width};
 use femu_pci::Bdf;
 
+use crate::chip::Erase;
 use crate::flash::NorFlash;
 use crate::violation::SpiViolation;
 
@@ -325,6 +326,7 @@ impl AmdSpi100State {
 
         let mut rx_data = vec![0xffu8; rx];
         match cmd {
+            _ if self.flash.ignores(cmd) => {}
             // RDID
             0x9f => {
                 let id = self.flash.jedec_id();
@@ -352,14 +354,13 @@ impl AmdSpi100State {
             0xc5 if tx >= 1 => self.flash.set_ext_addr(self.regs[0x80]),
             0xc8 if rx >= 1 => rx_data[0] = self.flash.ext_addr(),
             // RDSR
-            0x05 => rx_data.fill(self.flash.status()),
+            0x05 => rx_data.fill(self.flash.status_now()),
             // RDSR2 / RDSR3
             0x35 => rx_data.fill(0),
             0x15 => rx_data.fill(u8::from(self.flash.four_byte_mode())),
             // WRSR
             0x01 if tx >= 1 => {
-                self.flash.write_status(self.regs[0x80]);
-                self.flash.set_wel(false);
+                self.flash.start_write_status(self.regs[0x80]);
             }
             // SFDP (0x5a: 3-byte address + 1 dummy byte)
             0x5a if tx >= 4 => {
@@ -390,7 +391,7 @@ impl AmdSpi100State {
                     } else if self.check_write_bounds(addr, payload_len as u32) {
                         self.stats.programs += 1;
                         let data = self.regs[0x80 + hdr..0x80 + hdr + payload_len].to_vec();
-                        self.flash.program_page(addr, &data);
+                        self.flash.start_program(addr, &data);
                         self.trace_events.push(format!(
                             "SPI100 PP(0x{cmd:02x}) addr={addr:#x} len={payload_len}"
                         ));
@@ -417,7 +418,7 @@ impl AmdSpi100State {
                         }
                         if self.check_write_bounds(addr & !0xfff, 4096) {
                             self.stats.erases_4k += 1;
-                            self.flash.erase_raw(addr, 4096);
+                            self.flash.start_erase(addr, Erase::Sector4K);
                             self.trace_events
                                 .push(format!("SPI100 SE4K(0x{cmd:02x}) addr={addr:#x}"));
                         }
@@ -444,7 +445,7 @@ impl AmdSpi100State {
                         }
                         if self.check_write_bounds(addr & !0xffff, 65536) {
                             self.stats.erases_64k += 1;
-                            self.flash.erase_raw(addr, 65536);
+                            self.flash.start_erase(addr, Erase::Block64K);
                             self.trace_events
                                 .push(format!("SPI100 BE64K(0x{cmd:02x}) addr={addr:#x}"));
                         }
@@ -484,6 +485,7 @@ pub struct AmdSpi100Controller {
 
 impl AmdSpi100Controller {
     pub fn new(config: AmdSpi100Config, flash: NorFlash, clock: Clock) -> Self {
+        flash.set_clock(clock.clone());
         Self {
             state: Rc::new(RefCell::new(AmdSpi100State::new(config, flash, clock))),
         }

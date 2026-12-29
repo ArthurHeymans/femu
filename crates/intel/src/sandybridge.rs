@@ -753,6 +753,10 @@ mod tests {
     }
 
     fn chipset() -> SandyBridge {
+        chipset_at(Clock::new())
+    }
+
+    fn chipset_at(clock: Clock) -> SandyBridge {
         SandyBridge::new(
             vec![0; 0x1000],
             PlatformIds {
@@ -763,16 +767,17 @@ mod tests {
             },
             [0; 128],
             [(IGD, id(0x0126, 0x03_00_00))],
-            Clock::new(),
+            clock,
         )
     }
 
     #[test]
     fn lpc_bios_control_gates_pch_flash_cycles() {
         use crate::ich::LPC;
-        use femu_spi::{BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP};
+        use femu_spi::{BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP, Erase};
 
-        let mut sb = chipset();
+        let clock = Clock::new();
+        let mut sb = chipset_at(clock.clone());
         sb.ich.lpc.rcba.set(0xfed1_c001);
         // HSFC: one-byte program or sector erase with FGO set.
         const PROGRAM: u64 = 5;
@@ -801,6 +806,7 @@ mod tests {
                 hit.device.write(hit.offset, width, value);
             }
             assert_eq!(sb.ich.flash.read(0, Width::B1), expected);
+            clock.advance(Erase::Sector4K.duration_ns());
         }
     }
 

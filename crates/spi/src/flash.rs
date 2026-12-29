@@ -158,7 +158,7 @@ impl NorFlash {
         self.inner.borrow().status
     }
 
-    pub fn write_status(&self, value: u8) {
+    pub(crate) fn write_status(&self, value: u8) {
         self.inner.borrow_mut().status = value & !0x03;
     }
 
