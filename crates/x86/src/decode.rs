@@ -96,6 +96,16 @@ impl Effect {
                     | M::Cld
                     | M::Std
                     | M::Nop
+                    // Hints and fences. One instruction at a time and no
+                    // store buffer: there is nothing for them to do.
+                    | M::Pause
+                    | M::Lfence
+                    | M::Mfence
+                    | M::Sfence
+                    | M::Prefetcht0
+                    | M::Prefetcht1
+                    | M::Prefetcht2
+                    | M::Prefetchnta
             );
         if integer
             && near
