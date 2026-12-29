@@ -906,16 +906,16 @@ impl Ast2500SuperIo {
         self.regs.get(&(0x0d, index)).copied().unwrap_or(0)
     }
 
-    /// The bytes of an access, from the length in `0xf8` (3 is reserved), or
+    /// The width of an access, from the length in `0xf8` (3 is reserved), or
     /// none while the host has the bridge disabled.
-    fn ilpc2ahb_bytes(&self) -> Option<u32> {
+    fn ilpc2ahb_width(&self) -> Option<Width> {
         if self.ilpc2ahb_reg(0x30) & 1 == 0 {
             return None;
         }
         match self.ilpc2ahb_reg(0xf8) & 3 {
-            0 => Some(1),
-            1 => Some(2),
-            2 => Some(4),
+            0 => Some(Width::B1),
+            1 => Some(Width::B2),
+            2 => Some(Width::B4),
             _ => None,
         }
     }
@@ -927,13 +927,19 @@ impl Ast2500SuperIo {
         }
     }
 
-    /// Reads `bytes` at `addr`, into the low bytes of the result.
-    fn ahb_read(&self, addr: u32, bytes: u32) -> u32 {
+    /// Reads `width` bytes at naturally aligned `addr`, into the low bytes of the result.
+    fn ahb_read(&self, addr: u32, width: Width) -> u32 {
+        let bytes = width.bytes() as u32;
         self.ahb_word(addr) >> (8 * (addr & 3)) & u32::MAX >> (32 - 8 * bytes)
     }
 
-    /// Writes the low `bytes` of `val` to `addr`.
-    fn ahb_write(&mut self, addr: u32, bytes: u32, val: u32) {
+    /// Writes the low `width` bytes of `val` to naturally aligned `addr`.
+    fn ahb_write(&mut self, addr: u32, width: Width, val: u32) {
+        if let (Some(bmc), Some(offset)) = (&self.bmc, scu_offset(addr)) {
+            bmc.scu.borrow_mut().write(offset, width, u64::from(val));
+            return;
+        }
+        let bytes = width.bytes() as u32;
         let shift = 8 * (addr & 3);
         let lanes = u32::MAX >> (32 - 8 * bytes) << shift;
         let word = if lanes == u32::MAX {
@@ -941,16 +947,7 @@ impl Ast2500SuperIo {
         } else {
             self.ahb_word(addr) & !lanes | val << shift & lanes
         };
-        match (&self.bmc, scu_offset(addr)) {
-            (Some(bmc), Some(offset)) => {
-                bmc.scu
-                    .borrow_mut()
-                    .write(offset, Width::B4, u64::from(word));
-            }
-            _ => {
-                self.ahb.insert(addr & !3, word);
-            }
-        }
+        self.ahb.insert(addr & !3, word);
     }
 
     fn ilpc2ahb_addr(&self) -> u32 {
@@ -990,8 +987,11 @@ impl Device for Ast2500SuperIo {
                 ldn: 0x0d,
                 index: 0xfe,
             }) => {
-                if let Some(bytes) = self.ilpc2ahb_bytes() {
-                    self.set_ilpc2ahb_data(self.ahb_read(self.ilpc2ahb_addr(), bytes));
+                if let Some(width) = self.ilpc2ahb_width() {
+                    let addr = self.ilpc2ahb_addr();
+                    if addr.is_multiple_of(width.bytes() as u32) {
+                        self.set_ilpc2ahb_data(self.ahb_read(addr, width));
+                    }
                 }
                 return 0;
             }
@@ -1002,8 +1002,8 @@ impl Device for Ast2500SuperIo {
                 index: 0xf8,
             }) => {
                 let aligned = self
-                    .ilpc2ahb_bytes()
-                    .is_some_and(|bytes| self.ilpc2ahb_addr().is_multiple_of(bytes));
+                    .ilpc2ahb_width()
+                    .is_some_and(|width| self.ilpc2ahb_addr().is_multiple_of(width.bytes() as u32));
                 return u64::from(
                     self.ilpc2ahb_reg(0xf8) & 0x3f
                         | u8::from(self.ilpc2ahb_disabled()) << 6
@@ -1035,9 +1035,12 @@ impl Device for Ast2500SuperIo {
         if key == (0x0d, 0xfe)
             && b == 0xcf
             && !self.ilpc2ahb_disabled()
-            && let Some(bytes) = self.ilpc2ahb_bytes()
+            && let Some(width) = self.ilpc2ahb_width()
         {
-            self.ahb_write(self.ilpc2ahb_addr(), bytes, self.ilpc2ahb_data());
+            let addr = self.ilpc2ahb_addr();
+            if addr.is_multiple_of(width.bytes() as u32) {
+                self.ahb_write(addr, width, self.ilpc2ahb_data());
+            }
         }
     }
 

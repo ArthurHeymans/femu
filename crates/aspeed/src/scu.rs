@@ -84,30 +84,38 @@ impl Device for Scu {
         }
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
         let off = (offset & !3) as usize;
-        let v = value as u32;
+        let shift = 8 * (offset as u32 & 3);
+        let lanes = match width {
+            Width::B1 => 0xffu32 << shift,
+            Width::B2 => 0xffffu32 << shift,
+            _ => u32::MAX,
+        };
+        let shifted = (value as u32).wrapping_shl(shift) & lanes;
         if off == 0x00 {
-            self.unlocked = v == SCU_KEY;
+            self.unlocked = lanes == u32::MAX && shifted == SCU_KEY;
             return;
         }
         if !self.unlocked {
             return;
         }
+        let merge = |old: u32| old & !lanes | shifted;
         match off {
             // SCU70 (HWSTRAP): writing 1 sets strap bits. On the AST2400 it is a plain register
             // and SCU7C is read-only.
-            0x70 if self.chip == Chip::Ast2400 => self.regs[0x70 / 4] = v,
+            0x70 if self.chip == Chip::Ast2400 => self.regs[0x70 / 4] = merge(self.regs[0x70 / 4]),
             0x7c if self.chip == Chip::Ast2400 => {}
-            0x70 => self.regs[0x70 / 4] |= v,
+            0x70 => self.regs[0x70 / 4] |= shifted,
             // SCU7C: reads return silicon revision, writes clear SCU70 strap bits.
-            0x7c => self.regs[0x70 / 4] &= !v,
+            0x7c => self.regs[0x70 / 4] &= !shifted,
             0x04 => {
+                let v = merge(self.regs[1]);
                 let rose = v & !self.regs[1];
                 self.mac_reset_edges |= ((rose >> 11) & 3) as u8;
                 self.regs[1] = v;
             }
-            _ if off / 4 < self.regs.len() => self.regs[off / 4] = v,
+            _ if off / 4 < self.regs.len() => self.regs[off / 4] = merge(self.regs[off / 4]),
             _ => {}
         }
     }
