@@ -1218,6 +1218,19 @@ impl IchSouthbridge {
         self.poll_endpoint_irqs();
     }
 
+    /// Sends one waiting interrupt message, if it is for this processor.
+    pub fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
+        self.pci_endpoints.values_mut().find_map(|endpoint| {
+            let (address, data) = endpoint.pending_msi()?;
+            if endpoint.config().command.get() & CMD_BUS_MASTER == 0 {
+                return None;
+            }
+            let vector = femu_pc::lapic::msi_vector(address, data, apic_id)?;
+            endpoint.msi_sent();
+            Some(vector)
+        })
+    }
+
     fn pci_pic_irq(&mut self, bdf: Bdf) -> Option<usize> {
         if let Some(route) = self.route_pci_function(bdf)
             && let Some(irq) = route.pic_irq

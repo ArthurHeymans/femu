@@ -6,7 +6,7 @@ use femu_bus::block::{Read, Write};
 use femu_bus::{Clock, Device, Line, Width};
 
 /// AST2500 APB PCLK = 24 MHz (or 1 MHz when external 1 MHz clock selected).
-const PCLK_HZ: u64 = 24_000_000;
+pub(crate) const PCLK_HZ: u64 = 24_000_000;
 const EXTCLK_HZ: u64 = 1_000_000;
 
 pub(crate) struct Channel {
@@ -19,10 +19,11 @@ pub(crate) struct Channel {
     pub(crate) overflow_irq_en: bool,
     pub(crate) last_tick_ns: u64,
     pub(crate) irq: Line,
+    pclk_hz: u64,
 }
 
 impl Channel {
-    fn new(irq: Line) -> Self {
+    fn new(irq: Line, pclk_hz: u64) -> Self {
         Self {
             status: 0,
             reload: 0,
@@ -33,11 +34,16 @@ impl Channel {
             overflow_irq_en: false,
             last_tick_ns: 0,
             irq,
+            pclk_hz,
         }
     }
 
     fn freq_hz(&self) -> u64 {
-        if self.ext_clk { EXTCLK_HZ } else { PCLK_HZ }
+        if self.ext_clk {
+            EXTCLK_HZ
+        } else {
+            self.pclk_hz
+        }
     }
 
     fn advance(&mut self, now_ns: u64) {
@@ -87,10 +93,14 @@ pub struct Timers {
 }
 
 impl Timers {
-    pub fn new(clock: Clock, irq1: Line, irq2: Line, irq3: Line) -> Self {
+    pub fn new(clock: Clock, pclk_hz: u64, irq1: Line, irq2: Line, irq3: Line) -> Self {
         Self {
             clock,
-            ch: [Channel::new(irq1), Channel::new(irq2), Channel::new(irq3)],
+            ch: [
+                Channel::new(irq1, pclk_hz),
+                Channel::new(irq2, pclk_hz),
+                Channel::new(irq3, pclk_hz),
+            ],
             ctrl1: 0,
             ctrl2: 0,
         }

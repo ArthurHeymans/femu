@@ -55,11 +55,12 @@ use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 use setup::SpdEntry;
 
-/// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
+/// The cable on the BMC's management port for `--bmc-net`, an in-process DHCP server by default.
 ///
 /// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
-fn bmc_wire(net: &cli::BmcNet, clock: Clock) -> Result<Box<dyn WireBackend>, String> {
-    Ok(match net {
+fn bmc_wire(options: &Options, clock: Clock) -> Result<Box<dyn WireBackend>, String> {
+    let default = cli::BmcNet::default();
+    Ok(match options.bmc.net.as_ref().unwrap_or(&default) {
         cli::BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
         cli::BmcNet::User(forwards) => {
             let cfg = PxeConfig::new("", Vec::new());
@@ -96,15 +97,20 @@ fn bmc_ncsi_nic() -> NcsiNic {
 }
 
 /// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default) and its
-/// MAC1 as `--bmc-ncsi` asks (nothing by default).
+/// MAC1 as `--bmc-ncsi` asks (nothing by default). The AST2400 board only has MAC1, so there
+/// `--bmc-net` is the network behind the host NIC.
 fn attach_bmc_net(
     soc: &mut femu_aspeed::Ast2500,
     options: &Options,
     clock: Clock,
 ) -> Result<(), Box<dyn Error>> {
-    let default = cli::BmcNet::default();
-    let net = options.bmc.net.as_ref().unwrap_or(&default);
-    soc.mac2.attach_wire(bmc_wire(net, clock)?);
+    let wire = bmc_wire(options, clock)?;
+    if options.board == cli::Board::Ast2400 {
+        let nic = NcsiNic::new(NcsiConfig::default(), vec![wire]);
+        soc.mac1.attach_wire(Box::new(nic));
+        return Ok(());
+    }
+    soc.mac2.attach_wire(wire);
     if options.bmc.ncsi == cli::BmcNcsi::Dhcp {
         soc.mac1.attach_wire(Box::new(bmc_ncsi_nic()));
     }
@@ -423,7 +429,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         ),
         Board::T480 => t480::run(options, flash, trace, &spds),
         Board::T480Ec => t480_ec::run(options, flash, trace),
-        Board::Ast2500 => ast2500::run(options, flash, trace),
+        Board::Ast2400 | Board::Ast2500 => ast2500::run(options, flash, trace),
         Board::Ast2600 => ast2500::run_ast2600(options, flash, trace),
         Board::Ast2700 => ast2700::run(options, flash, trace),
         Board::Mj11 => mj11_run::run(options, flash, trace),

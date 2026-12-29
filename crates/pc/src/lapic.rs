@@ -79,6 +79,18 @@ impl Destination {
     }
 }
 
+/// The vector that a PCI interrupt message raises on the processor with
+/// `apic_id`, without an IOMMU on the way.
+pub fn msi_vector(address: u64, data: u16, apic_id: u32) -> Option<u8> {
+    let [vector, mode] = data.to_le_bytes();
+    let destination = (address >> 12 & 0xff) as u32;
+    // Fixed or lowest priority, and no exception vector.
+    let interrupt = address >> 20 == 0xfee && mode & 7 <= 1 && vector >= 16;
+    (interrupt
+        && Destination::from_mode(destination, address & 4 != 0).matches_apic(apic_id, false))
+    .then_some(vector)
+}
+
 register_bitfields![u32,
     pub ICR [
         VECTOR OFFSET(0) NUMBITS(8) [],

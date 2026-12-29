@@ -29,7 +29,7 @@ pub fn update_intx_line(line: Option<&Line>, pending: bool, command: u16) {
 const HEADER_LEN: u64 = 0x40;
 pub(crate) const BAR_COUNT: usize = 6;
 pub(crate) const BAR_BYTES: u64 = 4;
-const PCI_STATUS_CAP_LIST: u16 = 0x0010;
+pub const PCI_STATUS_CAP_LIST: u16 = 0x0010;
 const PCIE_CAP_ID: u8 = 0x10;
 const PCIE_CAP_FLAGS_ROOT_PORT: [u8; 2] = [0x42, 0x00];
 const PCIE_CAP_LINK_CAP_OFF: u64 = 0x0c;

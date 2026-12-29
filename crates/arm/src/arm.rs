@@ -1,4 +1,4 @@
-//! ARMv6 32-bit instruction decoder and executor.
+//! Executor of 32-bit ARM instructions.
 
 use femu_bus::Width;
 
@@ -93,6 +93,7 @@ pub(crate) fn run(cpu: &mut Cpu, env: &mut impl Env, instr: u32, d: &Decoded) ->
         Op::LdmStm => exec_ldm_stm(cpu, env, instr)?,
         Op::CoprocOrSvc => exec_coproc_or_svc(cpu, env, instr)?,
         Op::Unconditional => exec_unconditional(cpu, env, instr)?,
+        Op::Undefined => return Err(Stop::Undefined),
     }
     Ok(())
 }
@@ -324,8 +325,8 @@ fn exec_misc_imm(cpu: &mut Cpu, instr: u32) {
     let mask = (instr >> 16) & 0xf;
     let r = (instr >> 22) & 1;
     if r == 0 && mask == 0 {
-        // WFI
-        if instr & 0xff == 3 {
+        // WFI, which ARMv5 only has in CP15
+        if instr & 0xff == 3 && !cpu.cp15.is_v5() {
             cpu.halted = true;
             cpu.context_changed = true;
         }
@@ -349,6 +350,10 @@ fn write_psr(cpu: &mut Cpu, to_spsr: bool, field_mask: u32, val: u32) {
     }
     if field_mask & 8 != 0 {
         mask |= 0xff00_0000;
+    }
+    if cpu.cp15.is_v5() {
+        // No GE, E and A, and J stays clear: Jazelle is not modelled.
+        mask &= 0xf800_00ff;
     }
     if to_spsr {
         let old = cpu.spsr();
@@ -383,14 +388,14 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             }
             Ok(())
         }
-        1 => {
+        1 | 2 => {
             if op1 == 1 {
-                // BX Rm
+                // BX Rm, and BXJ Rm, which is a BX while Jazelle is off
                 let rm = (instr & 0xf) as usize;
                 let target = cpu.reg(rm);
                 cpu.branch_exchange(target);
                 Ok(())
-            } else if op1 == 3 {
+            } else if op1 == 3 && op2 == 1 {
                 // CLZ Rd, Rm
                 let rd = ((instr >> 12) & 0xf) as usize;
                 let rm = (instr & 0xf) as usize;
@@ -852,6 +857,7 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(), Sto
     } else {
         base.wrapping_sub(count * 4)
     };
+    addr = cpu.multiple_address(addr)?;
 
     if l {
         let mut loaded = [0u32; 16];
@@ -1339,11 +1345,15 @@ pub(crate) fn exec_coproc_or_svc(
         let crm = (instr & 0xf) as u8;
 
         // ARMv6K allows EL0/User access to TPIDRURW (c13,0,c0,2), TPIDRURO read (c13,0,c0,3),
-        // and barrier ops DSB/DMB/ISB (c7,0,c10,4/5 and c7,0,c5,4).
-        let user_allowed = matches!(
-            (is_read, crn, opc1, crm, opc2),
-            (_, 13, 0, 0, 2) | (true, 13, 0, 0, 3) | (false, 7, 0, 10, 4 | 5) | (false, 7, 0, 5, 4)
-        );
+        // and barrier ops DSB/DMB/ISB (c7,0,c10,4/5 and c7,0,c5,4). ARMv5 allows none.
+        let user_allowed = !cpu.cp15.is_v5()
+            && matches!(
+                (is_read, crn, opc1, crm, opc2),
+                (_, 13, 0, 0, 2)
+                    | (true, 13, 0, 0, 3)
+                    | (false, 7, 0, 10, 4 | 5)
+                    | (false, 7, 0, 5, 4)
+            );
         if !cpu.privileged() && !user_allowed {
             return Err(Stop::Undefined);
         }

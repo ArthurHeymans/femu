@@ -185,6 +185,100 @@ mod tests {
         assert_eq!(found(&mut hba), [""; 0]);
     }
 
+    /// The capabilities as Linux on an X60 finds them.
+    #[test]
+    fn ich7m_lists_capabilities_by_mode() {
+        let mut hba = AhciController::ich7m(Clock::new(), femu_bus::Line::new());
+        assert_eq!(hba.pci.read(0x34, Width::B1), 0x70, "no MSI in IDE mode");
+        assert_eq!(hba.pci.read(0x70, Width::B2), 0x0001);
+        hba.pci.write(0x90, Width::B1, 0x40);
+        assert_ne!(hba.pci.read(6, Width::B2) & 0x10, 0);
+        assert_eq!(hba.pci.read(0x34, Width::B1), 0x80);
+        assert_eq!(hba.pci.read(0x80, Width::B4), 0x7005);
+        assert_eq!(hba.pci.read(0x70, Width::B4), 0x4002_a801);
+        assert_eq!(hba.pci.read(0xa8, Width::B4), 0x0010_0012);
+        // coreboot hides the SATA capability with SCRD.
+        hba.pci.write(0x94, Width::B4, 1 << 30);
+        assert_eq!(hba.pci.read(0x70, Width::B4), 0x4002_0001);
+        assert_eq!(hba.pci.read(0xa8, Width::B8), 0);
+    }
+
+    /// AHCI 1.3.1 figure 22, with two ports that interrupt for a D2H FIS.
+    #[test]
+    fn ich7m_sends_the_messages_that_a_driver_waits_for() {
+        use femu_pci::PciEndpoint;
+        const MESSAGE: (u64, u16) = (0xfee0_1000, 0x4021);
+        const IS: u64 = 8;
+        let irq = femu_bus::Line::new();
+        let mut hba = AhciController::ich7m(Clock::new(), irq.clone());
+        hba.pci.write(0x90, Width::B1, 0x40);
+        hba.pci.write(0x84, Width::B4, MESSAGE.0);
+        hba.pci.write(0x88, Width::B2, MESSAGE.1.into());
+        hba.pci.write(0x82, Width::B2, 1);
+        hba.pci.write(0x92, Width::B1, 5);
+        hba.write(4, Width::B4, 1 << 31 | 2);
+        let mut ram = Ram::new(65536);
+        for port in [0, 2] {
+            let (list, table) = (0x1000 + port * 0x1000, 0x8000 + port * 0x100);
+            let disk = SataDisk::new("DISK", vec![0; 4096]);
+            hba.attach(port as usize, AhciDevice::Sata(disk));
+            setup_port(&mut hba, port, list, list + 0x400);
+            hba.write(0x114 + port * 0x80, Width::B4, 1);
+            write_cmd_header(&mut ram, list, 0, false, 1, table);
+            let fis = 0x008027 | (u64::from(ATA_CMD_READ_DMA_EXT) << 16);
+            ram.write(table, Width::B4, fis);
+            ram.write(table + 0xc, Width::B4, 1);
+            write_prdt(&mut ram, table, 0, 0xa000, 512);
+        }
+        let mut read = |hba: &mut AhciController, port: u64| {
+            hba.write(0x138 + port * 0x80, Width::B4, 1);
+            hba.process(&mut DmaPort::new(&mut ram, true));
+        };
+        let handle_port = |hba: &mut AhciController, port: u64| {
+            hba.write(0x110 + port * 0x80, Width::B4, 1);
+        };
+        let sent = |hba: &mut AhciController| {
+            let message = hba.pending_msi();
+            hba.msi_sent();
+            message
+        };
+
+        read(&mut hba, 0);
+        assert!(!irq.level(), "MSI replaces INTx");
+        assert_eq!(sent(&mut hba), Some(MESSAGE));
+        read(&mut hba, 2);
+        assert_eq!(sent(&mut hba), Some(MESSAGE), "a second port");
+        handle_port(&mut hba, 0);
+        assert_eq!(sent(&mut hba), None);
+        hba.write(IS, Width::B4, 1);
+        assert_eq!(hba.read(IS, Width::B4), 4);
+        assert_eq!(sent(&mut hba), Some(MESSAGE), "a port is left");
+        // Another command ends before the driver clears IS.
+        handle_port(&mut hba, 2);
+        read(&mut hba, 2);
+        assert_eq!(sent(&mut hba), None, "its bit was still set");
+        hba.write(IS, Width::B4, 4);
+        assert_eq!(hba.read(IS, Width::B4), 4);
+        assert_eq!(sent(&mut hba), Some(MESSAGE), "it is set again");
+        handle_port(&mut hba, 2);
+        hba.write(IS, Width::B4, 4);
+        assert_eq!((hba.read(IS, Width::B4), sent(&mut hba)), (0, None));
+
+        // Nothing is sent in D3hot. The interrupt is still there in D0.
+        read(&mut hba, 0);
+        hba.pci.write(0x74, Width::B2, 3);
+        hba.tick(&mut femu_pci::PciDma::new(&mut Ram::new(0), true));
+        assert_eq!(hba.pending_msi(), None);
+        hba.pci.write(0x74, Width::B2, 0);
+        hba.tick(&mut femu_pci::PciDma::new(&mut Ram::new(0), true));
+        assert_eq!(hba.pending_msi(), Some(MESSAGE));
+        hba.write(4, Width::B4, 1 << 31);
+        assert_eq!(hba.pending_msi(), None, "GHC.IE is clear");
+        hba.write(4, Width::B4, 1 << 31 | 2);
+        assert_eq!(hba.pending_msi(), Some(MESSAGE));
+        hba.write(4, Width::B4, 1 << 31 | 3);
+        assert_eq!(hba.pending_msi(), None, "the HBA resets");
+    }
     #[test]
     fn intel_sir_index_selects_the_strd_dword() {
         let mut ctrl = AhciController::new(AhciConfig::intel_cougar_point(6), Clock::new());
