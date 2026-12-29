@@ -537,7 +537,7 @@ impl IntelSpiState {
                     fcerr = e;
                     ael = a;
                 } else {
-                    self.flash.program_raw(addr, &self.fdata[..count]);
+                    self.flash.program_page(addr, &self.fdata[..count]);
                 }
             }
             // Erase (ICH9: BERASE; PCH100+: 4 KiB)
@@ -667,7 +667,8 @@ impl IntelSpiState {
             } else {
                 self.preop as u8
             };
-            if matches!(prefix, 0x06 | 0x50) {
+            // EWSR (50h) only allows a write of the status register.
+            if prefix == 0x06 {
                 self.flash.set_wel(true);
             }
         }
@@ -690,7 +691,8 @@ impl IntelSpiState {
             0x05 => {
                 read_data = Some(vec![self.flash.status(); count]);
             }
-            0x06 | 0x50 => self.flash.set_wel(true),
+            0x06 => self.flash.set_wel(true),
+            0x50 => {}
             0x04 => self.flash.set_wel(false),
             0x01 => {
                 if count > 0 {
@@ -721,7 +723,7 @@ impl IntelSpiState {
                     fcerr = e;
                     ael = a;
                 } else {
-                    self.flash.program_raw(addr, &self.fdata[..count]);
+                    self.flash.program_page(addr, &self.fdata[..count]);
                 }
                 self.flash.set_wel(false);
             }
@@ -1062,8 +1064,12 @@ impl IntelSpiController {
             .map(|p| p.complete_at_ns)
     }
 
+    /// What the controller and the flash behind it object to.
     pub fn take_violations(&self) -> Vec<SpiViolation> {
-        std::mem::take(&mut self.state.borrow_mut().violations)
+        let mut state = self.state.borrow_mut();
+        let mut violations = std::mem::take(&mut state.violations);
+        violations.extend(state.flash.take_violations());
+        violations
     }
 
     /// Handles a PCI config read at `(bdf, reg)` if it belongs to this Intel chipset's LPC or SPI function.

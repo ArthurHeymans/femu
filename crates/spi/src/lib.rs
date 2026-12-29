@@ -109,6 +109,21 @@ mod tests {
     }
 
     #[test]
+    fn a_page_program_wraps_inside_its_page_and_is_reported() {
+        let flash = NorFlash::new_erased(0x1000, NorFlashConfig::w25q128jv());
+        flash.program_page(0x3f0, &[0x11; 16]);
+        assert_eq!(flash.take_violations(), [], "up to the end of the page");
+        flash.program_page(0x1fe, &[1, 2, 3, 4]);
+        assert_eq!(flash.snapshot(0x1fe, 4), [1, 2, 0xff, 0xff]);
+        assert_eq!(flash.snapshot(0x100, 3), [3, 4, 0xff]);
+        let crossed = SpiViolation::ProgramCrossesPage {
+            addr: 0x1fe,
+            len: 4,
+        };
+        assert_eq!(flash.take_violations(), [crossed]);
+    }
+
+    #[test]
     fn thirty_two_mib_flash_aliases_16_mib_mmap_window() {
         let flash = NorFlash::new_erased(32 * 1024 * 1024, NorFlashConfig::w25q256jv());
         flash.load_slice(0x0000_1000, b"LOW16MB!");

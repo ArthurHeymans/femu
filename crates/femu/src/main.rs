@@ -296,6 +296,8 @@ where
             }
         }
     }
+    let spi = machine.system.chipset.take_spi_violations();
+    summary::print_violations("spi violation", spi);
     if options.routes {
         let routes = machine.system.chipset.interrupt_routes();
         print_and_verify_routes(&routes, Some(machine.system.chipset.ram_bytes()));

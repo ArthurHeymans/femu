@@ -662,6 +662,8 @@ pub fn run(
     for v in machine.system.chipset.pch.take_endpoint_violations() {
         eprintln!("endpoint violation: {v}");
     }
+    let spi = machine.system.chipset.pch.spi.take_violations();
+    crate::summary::print_violations("spi violation", spi);
     if options.routes {
         let routes = machine.system.chipset.pch.interrupt_routes();
         crate::print_and_verify_routes(

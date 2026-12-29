@@ -28,8 +28,11 @@ pub enum SpiViolation {
     SoftwareSeqWhileLocked { opcode: u8 },
     /// AMD SPI100 FIFO transfer exceeded the 71-byte hardware FIFO capacity (`tx + rx > 71`).
     AmdFifoOverflow { tx: usize, rx: usize, limit: usize },
-    /// AMD SPI100 program or erase issued without setting `WREN` (0x06) first.
-    AmdWriteWithoutWren { opcode: u8, addr: u32 },
+    /// Program or erase issued without setting `WREN` (0x06) first.
+    WriteWithoutWren { opcode: u8, addr: u32 },
+    /// A page program went on past the end of its 256-byte page. The rest of
+    /// the data lands at the start of the page.
+    ProgramCrossesPage { addr: u32, len: usize },
     /// CPU attempted a direct MMIO write to the read-only SPI flash memory-mapped window.
     AliasedMmapWrite { addr: u64 },
     /// Firmware write/erase violated a protected flash range.
@@ -78,9 +81,12 @@ impl fmt::Display for SpiViolation {
             Self::AmdFifoOverflow { tx, rx, limit } => {
                 write!(f, "AMD SPI100 FIFO overflow: tx={tx} rx={rx} limit={limit}")
             }
-            Self::AmdWriteWithoutWren { opcode, addr } => write!(
+            Self::WriteWithoutWren { opcode, addr } => {
+                write!(f, "SPI opcode {opcode:#04x} at {addr:#x} without WREN")
+            }
+            Self::ProgramCrossesPage { addr, len } => write!(
                 f,
-                "AMD SPI100 opcode {opcode:#04x} at {addr:#x} without WREN"
+                "SPI program of {len} bytes at {addr:#x} wraps inside its 256-byte page"
             ),
             Self::AliasedMmapWrite { addr } => {
                 write!(f, "write to read-only SPI mmap window at {addr:#x}")
