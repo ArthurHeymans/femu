@@ -137,6 +137,16 @@ pub trait Chipset {
         None
     }
 
+    /// The clock time up to which, while no processor reaches a device,
+    /// [`tick`](Self::tick) and [`package_idle`](Self::package_idle) change
+    /// nothing and the interrupt, SMI and reset queries keep their answers.
+    /// Unlike [`next_event_ns`](Self::next_event_ns) it is a promise: the
+    /// machine skips the ticks before it while every processor sleeps.
+    /// `None` if the chipset cannot tell, and every tick is run.
+    fn quiet_until(&self) -> Option<u64> {
+        None
+    }
+
     /// Consume a message-signalled interrupt targeting this local APIC.
     fn take_msi(&mut self, _apic_id: u32) -> Option<u8> {
         None

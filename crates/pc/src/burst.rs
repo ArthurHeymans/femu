@@ -97,6 +97,7 @@ impl<C: Chipset> Machine<C> {
     /// do. The exception is an interrupt held back by a table in RAM, which
     /// any store could release: there is no burst while one waits.
     pub(crate) fn run_burst(&mut self, limit: u64, recent: &mut Recent) {
+        self.idle_limit = limit;
         let now = self.system.instructions;
         let to_tick = QUANTUM - now % QUANTUM;
         // A multiple of the quantum is where `step` ticks.

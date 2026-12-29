@@ -80,6 +80,9 @@ pub struct Machine<C: Chipset> {
     pub(crate) waiting: Vec<bool>,
     /// When every processor still in MWAIT is woken.
     mwait_deadline: u64,
+    /// The instruction count the caller stops at, as the last burst was
+    /// told. Sleep is skipped only up to it, and not at all without bursts.
+    pub(crate) idle_limit: u64,
     /// Processors with a system management interrupt to take.
     pub(crate) smi: Vec<bool>,
     /// CPU that originated the pending chipset SMI (so only it reports a
@@ -265,6 +268,7 @@ impl<C: Chipset> Machine<C> {
             decode_cache,
             jitter: None,
             mwait_deadline: 0,
+            idle_limit: 0,
             system: System {
                 chipset,
                 cores: topologies
@@ -417,7 +421,39 @@ impl<C: Chipset> Machine<C> {
         self.system
             .clock
             .advance(elapsed * NANOSECONDS_PER_INSTRUCTION);
+        if !any_retired {
+            self.skip_sleep();
+        }
         Ok(())
+    }
+
+    /// Skips the steps that would follow one in which every processor slept
+    /// and nothing woke it, for as long as they would all be the same.
+    ///
+    /// Such a step ticks the chipset, ticks the local APIC timers, may end
+    /// MWAIT, and asks for interrupts and SMIs, all with nothing to show.
+    /// Steps after it change nothing until a timer fires, the chipset has
+    /// work again or MWAIT ends; the clock and the instruction count move
+    /// on as if they had run. Two steps before that are run, so that
+    /// rounding in the deadlines cannot make one late.
+    fn skip_sleep(&mut self) {
+        let asleep = (self.cpus.iter().zip(&self.waiting))
+            .zip(&self.system.cores)
+            .all(|((cpu, &waiting), core)| waiting || cpu.halted && !core.cc6);
+        if !asleep || self.smi.contains(&true) {
+            return;
+        }
+        let Some(quiet) = self.system.quiet_until() else {
+            return;
+        };
+        let until = quiet.min(self.mwait_deadline);
+        let step_ns = QUANTUM * NANOSECONDS_PER_INSTRUCTION;
+        let now = self.system.clock.now();
+        let by_time = until.saturating_sub(now).saturating_sub(2 * step_ns) / step_ns;
+        let by_count = self.idle_limit.saturating_sub(self.system.instructions) / QUANTUM;
+        let steps = by_time.min(by_count);
+        self.system.instructions += steps * QUANTUM;
+        self.system.clock.advance(steps * step_ns);
     }
 
     /// Sets the reset vector `CS.base` used for the BSP and any AP released
@@ -696,6 +732,17 @@ impl<C: Chipset> System<C> {
         self.clock
             .now()
             .saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
+    }
+
+    /// Up to when nothing but a processor can change anything: see
+    /// [`Chipset::quiet_until`]. The local APIC timers count as well.
+    fn quiet_until(&self) -> Option<u64> {
+        let chipset = self.chipset.quiet_until()?;
+        let timers = self.cores.iter().enumerate().filter_map(|(i, core)| {
+            core.lapic
+                .next_event_ns(|deadline| self.tsc_deadline_ns(i, deadline))
+        });
+        Some(timers.fold(chipset, u64::min))
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -1495,6 +1542,9 @@ mod tests {
         pic: Pic,
         pit: Pit,
         half_modelled: HalfModelled,
+        /// Whether it tells when its timer fires next, so that sleep can be
+        /// skipped up to then.
+        quiet: bool,
     }
 
     impl Minimal {
@@ -1550,6 +1600,11 @@ mod tests {
             self.pit.tick();
         }
 
+        fn quiet_until(&self) -> Option<u64> {
+            self.quiet
+                .then(|| self.pit.next_event_ns().unwrap_or(u64::MAX))
+        }
+
         fn interrupt_pending(&mut self) -> bool {
             self.pic.pending()
         }
@@ -1580,6 +1635,7 @@ mod tests {
             pic: Pic::new(lines),
             pit: Pit::new(clock.clone(), irq0),
             half_modelled: HalfModelled::default(),
+            quiet: false,
         };
         let mut msrs: Vec<_> = (0x200..0x210)
             .chain([0x2ff])
@@ -1601,6 +1657,78 @@ mod tests {
 
     fn machine(code: &[(u16, &[u8])]) -> Machine<Minimal> {
         machine_with_cores(code, 1)
+    }
+
+    /// Sleep between timer interrupts is skipped, and it ends as stepping
+    /// through it would: at the same time, with the same interrupts taken.
+    #[test]
+    fn skipped_sleep_ends_where_stepping_would() {
+        // Vector 8 counts at 0:500 what IRQ0 brings, and adds up at 0:502
+        // the count of the PIT it finds, which tells when it came. The PIT
+        // interrupts every millisecond, and in between the processor halts.
+        const CODE: &[u8] = &[
+            0xfa, // cli
+            0x31, 0xc0, // xor ax, ax
+            0x8e, 0xd8, // mov ds, ax
+            0x8e, 0xd0, // mov ss, ax
+            0xbc, 0x00, 0x70, // mov sp, 0x7000
+            0xc7, 0x06, 0x20, 0x00, 0x3a, 0x01, // mov word [0x20], handler
+            0xc7, 0x06, 0x22, 0x00, 0x00, 0xf0, // mov word [0x22], 0xf000
+            0xb0, 0x11, 0xe6, 0x20, // ICW1
+            0xb0, 0x08, 0xe6, 0x21, // ICW2: vectors from 8
+            0xb0, 0x04, 0xe6, 0x21, // ICW3
+            0xb0, 0x01, 0xe6, 0x21, // ICW4
+            0xb0, 0xfe, 0xe6, 0x21, // only IRQ0 unmasked
+            0xb0, 0x34, 0xe6, 0x43, // counter 0, mode 2
+            0xb0, 0xa9, 0xe6, 0x40, 0xb0, 0x04, 0xe6, 0x40, // 1193 clocks
+            0xfb, // idle: sti
+            0xf4, // hlt
+            0xeb, 0xfc, // jmp idle
+            0xff, 0x06, 0x00, 0x05, // handler: inc word [0x500]
+            0xb0, 0x00, 0xe6, 0x43, // latch counter 0
+            0xe4, 0x40, 0x88, 0xc4, 0xe4, 0x40, 0x86, 0xc4, // ax = its count
+            0x01, 0x06, 0x02, 0x05, // add [0x502], ax
+            0xb0, 0x20, 0xe6, 0x20, // EOI
+            0xcf, // iret
+        ];
+        // A tenth of a second.
+        const LIMIT: u64 = 10_000_000;
+        let run = |skip: bool| {
+            let mut machine = machine(&[(0x100, CODE)]);
+            machine.system.chipset.quiet = skip;
+            let mut recent = Recent::default();
+            let mut steps = 0;
+            while machine.system.instructions < LIMIT {
+                let before = machine.system.instructions;
+                machine.run_burst(LIMIT, &mut recent);
+                if machine.system.instructions == before {
+                    machine.step().unwrap();
+                    steps += 1;
+                }
+            }
+            let cpu = &machine.cpus[0];
+            let ram = &mut machine.system.chipset.ram;
+            let ticks = ram.read(0x500, Width::B2);
+            let counts = ram.read(0x502, Width::B2);
+            let end = (
+                machine.system.instructions,
+                machine.system.clock.now(),
+                cpu.ip,
+                cpu.halted,
+                cpu.gpr,
+                ticks,
+                counts,
+            );
+            (end, steps)
+        };
+        let (stepped, all_steps) = run(false);
+        let (skipped, fewer_steps) = run(true);
+        assert_eq!(skipped, stepped);
+        assert!((99..=101).contains(&stepped.5), "{} ticks", stepped.5);
+        assert!(
+            fewer_steps * 20 < all_steps,
+            "{fewer_steps} of {all_steps} steps"
+        );
     }
 
     #[test]

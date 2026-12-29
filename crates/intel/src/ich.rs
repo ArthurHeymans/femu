@@ -1390,6 +1390,18 @@ impl IchSouthbridge {
         self.poll_endpoint_irqs();
     }
 
+    /// Up to when [`tick_with_hpet`](Self::tick_with_hpet) changes nothing,
+    /// with the HPET's [`legacy_irq0_due`](Hpet::legacy_irq0_due)
+    /// for `legacy_irq0_due`. An endpoint line that is asserted, or changed
+    /// since the last look, is looked at again on every tick.
+    pub(crate) fn quiet_until(&self, legacy_irq0_due: Option<u64>) -> Option<u64> {
+        if self.endpoint_irqs_active || self.endpoint_irq_changed.get() {
+            return None;
+        }
+        let timer = legacy_irq0_due.unwrap_or_else(|| self.pit.next_event_ns().unwrap_or(u64::MAX));
+        Some(timer.min(self.endpoint_ticks.earliest))
+    }
+
     /// Sends one waiting interrupt message, if it is for this processor.
     pub fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
         self.pci_endpoints.values_mut().find_map(|endpoint| {
