@@ -67,6 +67,8 @@ const POWER_PINS: PowerPins = PowerPins {
 };
 /// Low while the processor throttles, which the model never does.
 const PROCHOT: usize = 34; // E2
+/// The buttons of the front panel, low while pressed: power, reset, NMI.
+const PANEL_BUTTONS: [usize; 3] = [24, 26, 28]; // D0, D2, D4
 
 pub struct Sensors {
     pub power: HostPower,
@@ -157,7 +159,9 @@ impl Sensors {
         channels.push(dimms);
         soc.i2c.bus(bus(5)).attach_switch(0x71, channels);
 
-        soc.gpio.set_input(PROCHOT, true);
+        for pin in PANEL_BUTTONS.into_iter().chain([PROCHOT]) {
+            soc.gpio.set_input(pin, true);
+        }
         soc.fans.attach(CPU_FAN, Fan::new(9_000));
         for output in SYSTEM_FANS {
             soc.fans.attach(output, Fan::new(7_000));
