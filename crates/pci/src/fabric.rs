@@ -352,6 +352,14 @@ pub trait PciEndpoint: Any {
     /// an ancestor bridge; DMA permission is enforced at the [`PciDma`] boundary.
     fn tick(&mut self, _dma: &mut PciDma<'_>) {}
 
+    /// Address and data of an interrupt message that waits to be sent.
+    fn pending_msi(&self) -> Option<(u64, u16)> {
+        None
+    }
+
+    /// The message from [`pending_msi`](Self::pending_msi) reached a processor.
+    fn msi_sent(&mut self) {}
+
     /// Earliest machine timestamp in nanoseconds at which this endpoint has a
     /// scheduled event.
     fn next_event_ns(&self) -> Option<u64> {

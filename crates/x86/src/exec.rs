@@ -3,6 +3,8 @@
 mod avx;
 mod vector;
 
+use std::cmp::Ordering;
+
 use femu_bus::Width;
 use iced_x86::{Code, ConditionCode, CpuidFeature, EncodingKind, Mnemonic, OpKind, Register};
 
@@ -1481,6 +1483,35 @@ impl Cpu {
                     instr.mnemonic(),
                     M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
                 ) {
+                    self.fpu_pop();
+                }
+            }
+            M::Fcom | M::Fcomp | M::Fcompp | M::Fucom | M::Fucomp | M::Fucompp | M::Ftst => {
+                let a = self.fpu_get(0);
+                let b = match (instr.mnemonic(), instr.op_count()) {
+                    (M::Ftst, _) => 0.0,
+                    (_, 0) => self.fpu_get(1),
+                    // A register form also names ST(0), first.
+                    (_, n) => self.read_fpu_operand(env, instr, n - 1)?,
+                };
+                // C3, C2 and C0 of the status word. C1 is cleared.
+                let condition = match a.partial_cmp(&b) {
+                    Some(Ordering::Greater) => 0,
+                    Some(Ordering::Less) => 0x0100,
+                    Some(Ordering::Equal) => 0x4000,
+                    None => 0x4500,
+                };
+                self.fpu_sw = self.fpu_sw & !0x4700 | condition;
+                let ordered = !matches!(instr.mnemonic(), M::Fucom | M::Fucomp | M::Fucompp);
+                if ordered && condition == 0x4500 {
+                    self.fpu_sw |= 1; // FSW.IE
+                }
+                let pops = match instr.mnemonic() {
+                    M::Fcomp | M::Fucomp => 1,
+                    M::Fcompp | M::Fucompp => 2,
+                    _ => 0,
+                };
+                for _ in 0..pops {
                     self.fpu_pop();
                 }
             }

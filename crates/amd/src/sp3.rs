@@ -1738,8 +1738,9 @@ impl Chipset for Sp3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use femu_net::{IntelGbEConfig, LinkMode, MacFamily, PxeConfig, PxeWire};
-    use femu_pci::CMD_MEM_ENABLE;
+    use femu_net::regs::{TXD_CMD_EOP, TXD_CMD_IFCS};
+    use femu_net::{IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire};
+    use femu_pci::{CMD_BUS_MASTER, CMD_MEM_ENABLE};
 
     fn dummy_boot(rom_page: u8) -> PspBootImage {
         PspBootImage {
@@ -1970,6 +1971,49 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("dxio=0x09(GET_SM_STATE) state=0x0f"))
         );
+    }
+
+    /// Firmware that forgets Bus Master Enable must not get a working NIC.
+    #[test]
+    fn nic_dma_needs_bus_master_enable() {
+        const NIC_COMMAND: u64 = DEFAULT_MMCONF_BASE + (1 << 20) + 0x04;
+        const BAR0: u64 = 0xc000_0000;
+        const RING: u64 = 0x1_0000;
+        const FRAME: u64 = 0x2_0000;
+
+        let mut sp3 = Sp3::new(
+            vec![0xffu8; 16 * 1024 * 1024],
+            dummy_boot(0),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            Sp3Config::s8030(Sp3Gen::Rome, CoreCount::ONE),
+        );
+        let config = IntelGbEConfig::new(MacFamily::Discrete82574L)
+            .with_link(LinkMode::Speed1000Full)
+            .with_bar0_base(BAR0);
+        sp3.attach_nic(IntelGbE::new(config, Box::new(LoopbackWire::new())));
+        let nic_bridge = sp3.nic_bridge;
+        let bridge = sp3.pci_functions.get_mut(&nic_bridge).unwrap();
+        bridge.write(0x19, Width::B1, 1);
+        bridge.write(0x04, Width::B2, CMD_BUS_MASTER.into());
+        mem_write(&mut sp3, NIC_COMMAND, Width::B2, CMD_MEM_ENABLE.into());
+
+        // One legacy descriptor: a 60-byte frame, EOP | IFCS.
+        sp3.ram.write(RING, Width::B8, FRAME);
+        let command = u64::from(TXD_CMD_EOP | TXD_CMD_IFCS);
+        sp3.ram.write(RING + 8, Width::B8, command << 24 | 60);
+        mem_write(&mut sp3, BAR0 + 0x3800, Width::B4, RING); // TDBAL
+        mem_write(&mut sp3, BAR0 + 0x3808, Width::B4, 128); // TDLEN
+        mem_write(&mut sp3, BAR0 + 0x0400, Width::B4, 1 << 1); // TCTL.EN
+        mem_write(&mut sp3, BAR0 + 0x3818, Width::B4, 1); // TDT
+
+        sp3.tick();
+        assert_eq!(sp3.nic.as_ref().unwrap().tx_frames(), 0);
+
+        let command = u64::from(CMD_MEM_ENABLE | CMD_BUS_MASTER);
+        mem_write(&mut sp3, NIC_COMMAND, Width::B2, command);
+        sp3.tick();
+        assert_eq!(sp3.nic.as_ref().unwrap().tx_frames(), 1);
     }
 
     #[test]

@@ -411,6 +411,11 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Stop> 
         cpu.set_reg(13, new_sp);
         return Ok(());
     }
+    // What ARMv6 added
+    let extend_or_reverse = matches!(instr & 0xff00, 0xb200 | 0xba00);
+    if cpu.cp15.is_v5() && (extend_or_reverse || (instr & 0xffc0) == 0xb640) {
+        return Err(Stop::Undefined);
+    }
     // SXTH / SXTB / UXTH / UXTB
     if (instr & 0xff00) == 0xb200 {
         let op = (instr >> 6) & 3;
@@ -542,6 +547,10 @@ fn exec_misc(cpu: &mut Cpu, env: &mut impl Env, instr: u16) -> Result<(), Stop> 
     if (instr & 0xff00) == 0xbe00 {
         cpu.take_exception(Exception::PrefetchAbort);
         return Ok(());
+    }
+    // ARMv5 has nothing else, not the CBZ, IT and hints of Thumb-2
+    if cpu.cp15.is_v5() {
+        return Err(Stop::Undefined);
     }
     Err(crate::unimplemented_trap!("Thumb misc {instr:#06x}").into())
 }
