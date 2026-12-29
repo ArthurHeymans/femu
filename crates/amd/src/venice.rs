@@ -1686,9 +1686,6 @@ impl Chipset for Venice {
         let mut out = std::mem::take(&mut self.trace_events);
         out.extend(self.fch_espi0.take_trace_events());
         out.extend(self.ipmi_kcs.take_trace_events());
-        for v in self.spi.take_violations() {
-            out.push(format!("SPI VIOLATION: {v}"));
-        }
         out
     }
 }

@@ -20,6 +20,7 @@ use femu_pc::pit::Pit;
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, ConfigAddress, Function, Header, Identity, PciDma, PciEndpoint, Route,
 };
+use femu_spi::SpiViolation;
 use femu_spi::intel::{IntelSpiConfig, IntelSpiController};
 use tock_registers::register_bitfields;
 
@@ -199,6 +200,16 @@ impl IchSpi {
             Self::Ich7(spi) => spi.reset_registers(),
             Self::Ich8(spi) => spi.reset_registers(),
             Self::Pch(spi) => spi.reset_registers(),
+        }
+    }
+}
+
+impl IchSouthbridge {
+    /// What firmware did wrong with the SPI controller or its flash.
+    pub fn take_spi_violations(&self) -> Vec<SpiViolation> {
+        match &self.spi {
+            IchSpi::Ich7(_) | IchSpi::Ich8(_) => self.flash.nor().take_violations(),
+            IchSpi::Pch(spi) => spi.take_violations(),
         }
     }
 }

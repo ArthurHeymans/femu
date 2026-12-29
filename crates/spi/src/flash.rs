@@ -12,6 +12,9 @@ use crate::violation::SpiViolation;
 /// Maximum x86 legacy top-of-4GiB memory-mapped SPI window size (16 MiB).
 pub const MAX_SPI_MMAP_WINDOW: usize = 16 * 1024 * 1024;
 
+/// What one page program command can reach.
+const PAGE: usize = 256;
+
 /// Configuration for the backing SPI NOR flash chip.
 #[derive(Debug, Clone)]
 pub struct NorFlashConfig {
@@ -244,8 +247,27 @@ impl NorFlash {
         }
     }
 
-    /// Programs `bytes` at `addr` using NOR flash 1->0 bit clearing semantics.
+    /// Programs `bytes` at `addr`, with as many commands as that takes.
     pub fn program_raw(&self, addr: u32, bytes: &[u8]) {
+        self.program_at(bytes, |i| addr as usize + i);
+    }
+
+    /// One page program command. The chip goes on at the start of the page
+    /// when it reaches the end.
+    pub fn program_page(&self, addr: u32, bytes: &[u8]) {
+        let first = addr as usize % PAGE;
+        if first + bytes.len() > PAGE {
+            self.record_violation(SpiViolation::ProgramCrossesPage {
+                addr,
+                len: bytes.len(),
+            });
+        }
+        let page = addr as usize - first;
+        self.program_at(bytes, |i| page + (first + i) % PAGE);
+    }
+
+    /// Programs byte `i` of `bytes` at `place(i)`. That can only clear bits.
+    fn program_at(&self, bytes: &[u8], place: impl Fn(usize) -> usize) {
         let mut inner = self.inner.borrow_mut();
         inner.programs += 1;
         let len = inner.data.len();
@@ -256,7 +278,7 @@ impl NorFlash {
         let strict = inner.config.strict_program_without_erase;
         let mut new_violations = Vec::new();
         for (i, &b) in bytes.iter().enumerate() {
-            let idx = (addr as usize + i) % len;
+            let idx = place(i) % len;
             let old = inner.data[idx];
             if strict && (b & !old) != 0 {
                 new_violations.push(SpiViolation::ProgramWithoutErase {

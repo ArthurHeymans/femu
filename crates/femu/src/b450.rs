@@ -250,6 +250,7 @@ pub fn run(
                     None,
                 );
             }
+            print_violations("b450 spi100 violation", cs.spi.take_violations());
             print_violations("b450 iommu violation", cs.iommu.take_violations());
             print_violations("b450 gpio violation", cs.gpio.take_violations());
         },

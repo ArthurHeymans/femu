@@ -386,11 +386,11 @@ impl AmdSpi100State {
                         self.regs[0x02] |= 1 << 5;
                         self.stats.illegal_accesses += 1;
                         self.violations
-                            .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                            .push(SpiViolation::WriteWithoutWren { opcode: cmd, addr });
                     } else if self.check_write_bounds(addr, payload_len as u32) {
                         self.stats.programs += 1;
                         let data = self.regs[0x80 + hdr..0x80 + hdr + payload_len].to_vec();
-                        self.flash.program_raw(addr, &data);
+                        self.flash.program_page(addr, &data);
                         self.trace_events.push(format!(
                             "SPI100 PP(0x{cmd:02x}) addr={addr:#x} len={payload_len}"
                         ));
@@ -406,7 +406,7 @@ impl AmdSpi100State {
                         self.regs[0x02] |= 1 << 5;
                         self.stats.illegal_accesses += 1;
                         self.violations
-                            .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                            .push(SpiViolation::WriteWithoutWren { opcode: cmd, addr });
                     } else {
                         if !addr.is_multiple_of(4096) {
                             self.violations.push(SpiViolation::UnalignedErase {
@@ -433,7 +433,7 @@ impl AmdSpi100State {
                         self.regs[0x02] |= 1 << 5;
                         self.stats.illegal_accesses += 1;
                         self.violations
-                            .push(SpiViolation::AmdWriteWithoutWren { opcode: cmd, addr });
+                            .push(SpiViolation::WriteWithoutWren { opcode: cmd, addr });
                     } else {
                         if !addr.is_multiple_of(65536) {
                             self.violations.push(SpiViolation::UnalignedErase {
@@ -523,8 +523,12 @@ impl AmdSpi100Controller {
             .map(|p| p.complete_at_ns)
     }
 
+    /// What the controller and the flash behind it object to.
     pub fn take_violations(&self) -> Vec<SpiViolation> {
-        std::mem::take(&mut self.state.borrow_mut().violations)
+        let mut state = self.state.borrow_mut();
+        let mut violations = std::mem::take(&mut state.violations);
+        violations.extend(state.flash.take_violations());
+        violations
     }
 
     pub fn take_trace_events(&self) -> Vec<String> {

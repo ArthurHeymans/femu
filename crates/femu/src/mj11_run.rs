@@ -189,5 +189,8 @@ fn run_with_bmc(
         femu_aspeed::snapshot::save(&dual.bmc, path)?;
         eprintln!("[dual] saved BMC snapshot to {}", path.display());
     }
+    let host = &dual.host.system.chipset;
+    print_violations("spi100 violation", host.spi.take_violations());
+    print_violations("[bmc] spi violation", dual.bmc.soc.fmc.take_violations());
     outcome.check(options, &dual.host.system.trace)
 }

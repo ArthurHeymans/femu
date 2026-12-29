@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use femu_bus::{Device, Latch, Reg, Width};
-use femu_spi::{DescriptorMap, NorFlash, NorFlashConfig};
+use femu_spi::{DescriptorMap, NorFlash, NorFlashConfig, SpiViolation};
 use tock_registers::register_bitfields;
 
 /// Parsed Intel Flash Descriptor header (present on ICH8 and newer).
@@ -114,8 +114,8 @@ impl SpiFlash {
         self.nor.read_raw(addr, out);
     }
 
-    pub fn program_raw(&self, addr: u32, bytes: &[u8]) {
-        self.nor.program_raw(addr, bytes);
+    pub fn program_page(&self, addr: u32, bytes: &[u8]) {
+        self.nor.program_page(addr, bytes);
     }
 
     pub fn erase_raw(&self, addr: u32, block_size: usize) {
@@ -126,6 +126,12 @@ impl SpiFlash {
     pub fn execute(&self, opcode: u8, addr: u32, write_data: &[u8], read_buf: &mut [u8]) -> bool {
         let jedec_id = self.nor.jedec_id();
         match opcode {
+            // The chip ignores these. The controller does not know.
+            0x02 | 0x20 | 0x52 | 0xd8 | 0xc7 | 0x60 if !self.nor.wel() => {
+                self.nor
+                    .record_violation(SpiViolation::WriteWithoutWren { opcode, addr });
+                true
+            }
             0x9f => {
                 // RDID (JEDEC ID)
                 for (i, slot) in read_buf.iter_mut().enumerate() {
@@ -158,11 +164,13 @@ impl SpiFlash {
                 }
                 true
             }
-            0x06 | 0x50 => {
-                // WREN / EWSR
+            0x06 => {
+                // WREN
                 self.nor.set_wel(true);
                 true
             }
+            // EWSR only allows a write of the status register.
+            0x50 => true,
             0x04 => {
                 // WRDI
                 self.nor.set_wel(false);
@@ -175,7 +183,7 @@ impl SpiFlash {
             }
             0x02 => {
                 // Page / Byte Program
-                self.nor.program_raw(addr, write_data);
+                self.nor.program_page(addr, write_data);
                 self.nor.set_wel(false);
                 true
             }
@@ -539,7 +547,7 @@ impl Ich8Spi {
                 for (i, slot) in buf[..count].iter_mut().enumerate() {
                     *slot = self.fdata.read(i as u64, Width::B1) as u8;
                 }
-                self.flash.program_raw(addr, &buf[..count]);
+                self.flash.program_page(addr, &buf[..count]);
             }
             Some(ICH8_HSFC::FCYCLE::Value::Erase) => {
                 let block = match self.hsfs.read(ICH8_HSFS::BERASE) {
@@ -618,6 +626,9 @@ mod tests {
             u64::from(u32::from_le_bytes([0x9f, 0x03, 0x02, 0x20])),
         );
         spi.write(0x56, Width::B2, 0b11_11_10_00); // 0=R, 1=R+A, 2=W+A, 3=W+A
+        spi.write(0x54, Width::B2, 0x5006); // prefix 0=WREN, 1=EWSR
+        const ATOMIC: u64 = 1 << 2;
+        const SECOND_PREFIX: u64 = 1 << 3;
 
         // RDID (3 bytes, cop=0, ds=1, dbc=2, scgo=1)
         spi.write(0x02, Width::B2, (1 << 14) | (2 << 8) | (1 << 1));
@@ -628,16 +639,25 @@ mod tests {
         spi.write(0x00, Width::B2, 0x04); // W1C CDS
         spi.write(0x04, Width::B4, 0x100);
         spi.write(0x08, Width::B4, 0xdead_beef);
-        spi.write(0x02, Width::B2, (1 << 14) | (3 << 8) | (2 << 4) | (1 << 1));
+        let program = (1 << 14) | (3 << 8) | (2 << 4) | (1 << 1);
+        let mut mmio = flash.clone();
+        for without_wren in [program, program | ATOMIC | SECOND_PREFIX] {
+            spi.write(0x02, Width::B2, without_wren);
+            assert_eq!(mmio.read(0x100, Width::B4), 0xffff_ffff);
+            let addr = 0x100;
+            let ignored = SpiViolation::WriteWithoutWren { opcode: 2, addr };
+            assert_eq!(flash.nor().take_violations(), [ignored]);
+        }
+        spi.write(0x02, Width::B2, program | ATOMIC);
 
         // Verify coherent with memory-mapped BIOS read
-        let mut mmio = flash.clone();
         assert_eq!(mmio.read(0x100, Width::B4), 0xdead_beef);
 
         // Erase 4K sector at 0x0 and verify it returns to 0xffff_ffff
         spi.write(0x04, Width::B4, 0x100);
-        spi.write(0x02, Width::B2, (3 << 4) | (1 << 1));
+        spi.write(0x02, Width::B2, (3 << 4) | ATOMIC | (1 << 1));
         assert_eq!(mmio.read(0x100, Width::B4), 0xffff_ffff);
+        assert_eq!(flash.nor().take_violations(), []);
 
         // Lock freezes OPMENU
         spi.write(0x00, Width::B2, 0x8000);
