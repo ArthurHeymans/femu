@@ -115,12 +115,15 @@ impl<C: Chipset> Machine<C> {
             refused: false,
         };
         let budget = to_tick.min(limit.saturating_sub(now));
-        let mut last = Pc::default();
+        // Kept as two plain scalars: building a `Pc` in memory here and
+        // reading it back whole stalls store forwarding on every instruction.
+        let (mut last_cs, mut last_ip) = (0, 0);
         let ran = self.cpus[0].burst(&mut memory, &self.decode_cache, budget, |cs, ip| {
-            last = Pc::Segmented(cs, ip);
-            recent.push(last);
+            (last_cs, last_ip) = (cs, ip);
+            recent.push(Pc::Segmented(cs, ip));
         });
         if ran > 0 {
+            let last = Pc::Segmented(last_cs, last_ip);
             // `step` ends with the last processor that was started, halted
             // or not, and the next tick logs what it does under its name.
             let started = self.waiting.iter().rposition(|waiting| !waiting);
