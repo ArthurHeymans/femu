@@ -219,7 +219,9 @@ where
         Some(ahci.check_dma(latency))
     });
     let mut machine = Machine::new(chipset, cpu, clock, trace);
-    machine.system.loans = loans;
+    if let Some(loans) = loans {
+        machine.system.set_loans(loans);
+    }
     load_optional_kernel(&mut machine, options, 256 << 20)?;
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);

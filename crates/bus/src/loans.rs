@@ -70,6 +70,9 @@ pub struct Loans(Rc<RefCell<State>>);
 impl Loans {
     /// Lends `range` of physical memory to the device for `task`.
     pub fn lend(&self, task: u32, label: &'static str, range: Range<u64>, usage: LoanUse) {
+        if range.is_empty() {
+            return;
+        }
         self.0.borrow_mut().loans.push(Loan {
             task,
             label,
@@ -87,6 +90,9 @@ impl Loans {
 
     /// Checks an access by a processor. `by` says which and where.
     pub fn check(&self, range: Range<u64>, write: bool, by: impl Fn() -> String) {
+        if range.is_empty() {
+            return;
+        }
         let State { loans, violations } = &mut *self.0.borrow_mut();
         for loan in loans {
             let overlaps = loan.range.start < range.end && range.start < loan.range.end;

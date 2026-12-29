@@ -1395,6 +1395,7 @@ impl AhciController {
 
             self.execute_slot(port, port_idx, slot);
         }
+        self.return_memory();
     }
 
     fn execute_slot(&mut self, port: &mut DmaPort<'_>, port_idx: usize, slot: u8) {
@@ -2258,7 +2259,6 @@ impl PciEndpoint for AhciController {
         if self.pci.ahci_runs() {
             self.process(dma);
         }
-        self.return_memory();
         self.update_irq();
     }
 

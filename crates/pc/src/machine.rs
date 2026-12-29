@@ -161,10 +161,19 @@ pub struct System<C: Chipset> {
     trace_error: Option<io::Error>,
     /// Registers that are broken.
     pub faults: Faults,
-    /// Memory that belongs to a device for now. Set it before the machine
-    /// runs. Loads and stores to RAM then take the slow way. Code fetches are
-    /// not checked, because the processor reads past the code it executes.
-    pub loans: Option<Loans>,
+    /// Memory that belongs to a device for now. Loads and stores to RAM then
+    /// take the slow way. Code fetches are not checked, because the processor
+    /// reads past the code it executes.
+    loans: Option<Loans>,
+}
+
+impl<C: Chipset> System<C> {
+    /// Watches RAM loads and stores against `loans`, dropping cached fast-path
+    /// page entries so existing mappings cannot bypass the check.
+    pub fn set_loans(&mut self, loans: Loans) {
+        self.loans = Some(loans);
+        self.pages.forget();
+    }
 }
 
 /// Stalls of single processors at random, as cache misses, SMIs and different
@@ -1598,7 +1607,7 @@ mod tests {
     fn lent_memory_is_watched_on_every_access() {
         let mut system = machine(&[]).system;
         let loans = Loans::default();
-        system.loans = Some(loans.clone());
+        system.set_loans(loans.clone());
         // The first access to a page would let later ones skip the chipset.
         system.mem_write(0x1000, Width::B4, 0);
         loans.lend(0, "buffer", 0x1100..0x1200, femu_bus::LoanUse::Writes);
