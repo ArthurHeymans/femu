@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod amd;
+mod chip;
 pub mod flash;
 pub mod intel;
 pub mod layout;
@@ -12,6 +13,7 @@ pub mod violation;
 pub use amd::{
     AMD_SPI100_FIFO_SIZE, AMD_SPI100_MMIO_LEN, AmdSpi100Config, AmdSpi100Controller, AmdSpi100Stats,
 };
+pub use chip::{Erase, PAGE_PROGRAM_NS, TEAR_ERASE_MASK};
 pub use flash::{MAX_SPI_MMAP_WINDOW, NorFlash, NorFlashConfig, SpiMmapWindow};
 pub use intel::{
     BIOS_CNTL_BLE, BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP, INTEL_SPI_MMIO_LEN, IntelSpiConfig,
@@ -121,6 +123,15 @@ mod tests {
             len: 4,
         };
         assert_eq!(flash.take_violations(), [crossed]);
+
+        // The last page of an image of an odd size ends with it.
+        let flash = NorFlash::new_erased(0x1064, NorFlashConfig::w25q128jv());
+        flash.set_wel(true);
+        let page = flash.start_program(0x1062, &[1, 2, 3]);
+        assert_eq!(page, Some(0x1000..0x1064));
+        assert_eq!(flash.snapshot(0x1062, 2), [1, 2]);
+        assert_eq!(flash.snapshot(0x1000, 1), [3]);
+        assert_eq!(flash.snapshot(0, 1), [0xff]);
     }
 
     #[test]

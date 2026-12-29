@@ -1,19 +1,21 @@
 //! Strict SPI NOR flash chip model with 1->0 programming, 4BA/SFDP, and 16 MiB mmap aliasing.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use femu_bus::{Device, Width};
 use zerocopy::IntoBytes;
 use zerocopy::little_endian::U32;
 
+use crate::chip::Progress;
 use crate::violation::SpiViolation;
 
 /// Maximum x86 legacy top-of-4GiB memory-mapped SPI window size (16 MiB).
 pub const MAX_SPI_MMAP_WINDOW: usize = 16 * 1024 * 1024;
 
 /// What one page program command can reach.
-const PAGE: usize = 256;
+pub(crate) const PAGE: usize = 256;
 
 /// Configuration for the backing SPI NOR flash chip.
 #[derive(Debug, Clone)]
@@ -65,10 +67,10 @@ impl NorFlashConfig {
 }
 
 /// Internal mutable state of a shared SPI NOR flash chip.
-struct NorFlashInner {
-    data: Vec<u8>,
+pub(crate) struct NorFlashInner {
+    pub(crate) data: Vec<u8>,
     /// Counts the times `data` changed.
-    revision: u64,
+    pub(crate) revision: u64,
     config: NorFlashConfig,
     status: u8,
     four_byte_mode: bool,
@@ -76,14 +78,15 @@ struct NorFlashInner {
     sfdp: [u8; 96],
     reads: u64,
     programs: u64,
-    erases: u64,
+    pub(crate) erases: u64,
     violations: Vec<SpiViolation>,
+    pub(crate) progress: Progress,
 }
 
 /// Shared SPI NOR flash chip backing both controller transactions and the CPU MMIO window.
 #[derive(Clone)]
 pub struct NorFlash {
-    inner: Rc<RefCell<NorFlashInner>>,
+    pub(crate) inner: Rc<RefCell<NorFlashInner>>,
 }
 
 impl NorFlash {
@@ -108,6 +111,7 @@ impl NorFlash {
                 programs: 0,
                 erases: 0,
                 violations: Vec::new(),
+                progress: Progress::default(),
             })),
         }
     }
@@ -252,18 +256,28 @@ impl NorFlash {
         self.program_at(bytes, |i| addr as usize + i);
     }
 
+    /// The page around `addr`, and where in it `addr` is. The last page of an
+    /// odd size is shorter.
+    pub(crate) fn page(&self, addr: u32) -> Option<(Range<usize>, usize)> {
+        let len = self.len();
+        let first = (addr as usize).checked_rem(len)?;
+        let start = first - first % PAGE;
+        Some((start..(start + PAGE).min(len), first - start))
+    }
+
     /// One page program command. The chip goes on at the start of the page
     /// when it reaches the end.
     pub fn program_page(&self, addr: u32, bytes: &[u8]) {
-        let first = addr as usize % PAGE;
-        if first + bytes.len() > PAGE {
+        let Some((page, first)) = self.page(addr) else {
+            return;
+        };
+        if first + bytes.len() > page.len() {
             self.record_violation(SpiViolation::ProgramCrossesPage {
                 addr,
                 len: bytes.len(),
             });
         }
-        let page = addr as usize - first;
-        self.program_at(bytes, |i| page + (first + i) % PAGE);
+        self.program_at(bytes, |i| page.start + (first + i) % page.len());
     }
 
     /// Programs byte `i` of `bytes` at `place(i)`. That can only clear bits.
