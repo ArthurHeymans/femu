@@ -687,6 +687,11 @@ impl Chipset for SandyBridge {
     fn tick(&mut self) {
         self.back_dram();
         let legacy_irq0 = self.hpet.legacy_irq0();
+        if legacy_irq0.is_none() {
+            // Not in legacy replacement mode: the timers interrupt through
+            // the IOAPIC pins they are routed to.
+            self.hpet.tick(&mut self.ich.ioapic);
+        }
         self.gfxvt.service(&mut self.ich.ram);
         self.vtvc0.service(&mut self.ich.ram);
         let dma = Remapped {
