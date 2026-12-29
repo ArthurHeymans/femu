@@ -18,11 +18,12 @@ use tock_registers::register_bitfields;
 
 use crate::bd82x6x::{Heci, MEI, MeFirmware};
 use crate::ich::{
-    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, LowDram, MIB, PEG, SMRAMC,
+    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, LowDram, MIB, PEG, RequesterDma, SMRAMC,
     decode_pciexbar, within,
 };
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
+use crate::vtd::{self, EngineCaps, VtdEngine, VtdSource};
 
 register_bitfields![u32,
     /// DMA protected range: memory right before TSEG that DMA does not reach.
@@ -261,6 +262,9 @@ impl Mchbar {
     const MC_BIOS_REQ: u64 = 0x5e00;
     const MC_BIOS_DATA: u64 = 0x5e04;
     const MAD_DIMM_CH0: u64 = 0x5004;
+    /// VT-d engine BARs: graphics, and everything else.
+    pub const GFXVTBAR: u64 = 0x5400;
+    pub const VTVC0BAR: u64 = 0x5410;
     /// The 64-bit scratchpad, kept across warm resets.
     const SSKPD: u64 = 0x5d10;
 
@@ -351,6 +355,10 @@ pub struct SandyBridge {
     pub hpet: Hpet,
     /// Graphics MMIO and GTT (GTTMMADR, 4 MiB).
     pub igd_mmio: SnbIgd,
+    /// VT-d engine for the IGD (GFXVTBAR).
+    pub gfxvt: VtdEngine,
+    /// VT-d engine for all other devices (VTVC0BAR).
+    pub vtvc0: VtdEngine,
     pub reset_control: ResetControl,
     pub ich: IchSouthbridge,
     /// By which the last access was decoded.
@@ -382,6 +390,8 @@ struct MemoryMap {
     pciexbar: u64,
     gttmmadr: Option<u64>,
     hpet: Option<u64>,
+    gfxvtbar: Option<u64>,
+    vtvc0bar: Option<u64>,
     dram: LowDram,
     /// The end of the DRAM above 4 GiB.
     high_dram: u64,
@@ -396,6 +406,8 @@ enum Reached {
     Config(Bdf, u64),
     Graphics(u64),
     Hpet(u64),
+    Gfxvt(u64),
+    Vtvc0(u64),
     Dram,
     Pch,
 }
@@ -415,6 +427,10 @@ impl MemoryMap {
             Reached::Graphics(offset)
         } else if let Some(offset) = window(self.hpet, Hpet::LEN) {
             Reached::Hpet(offset)
+        } else if let Some(offset) = window(self.gfxvtbar, vtd::LEN) {
+            Reached::Gfxvt(offset)
+        } else if let Some(offset) = window(self.vtvc0bar, vtd::LEN) {
+            Reached::Vtvc0(offset)
         } else if (GIB4..self.high_dram).contains(&addr) || self.dram.reaches(addr, access) {
             Reached::Dram
         } else {
@@ -443,6 +459,37 @@ impl DmaTranslator for Dma {
     }
 }
 
+/// DMA through the VT-d engine in front of the requester, if it does
+/// anything, and then the host bridge.
+struct Remapped {
+    host: Dma,
+    gfx: Option<VtdSource>,
+    pch: Option<VtdSource>,
+}
+
+impl RequesterDma for Remapped {
+    fn translate(
+        &self,
+        requester: Bdf,
+        memory: &dyn Memory,
+        iova: u64,
+        write: bool,
+    ) -> Result<u64, Refused> {
+        let engine = if requester == IGD {
+            &self.gfx
+        } else {
+            &self.pch
+        };
+        let addr = match engine {
+            Some(engine) => engine
+                .translate(requester, memory, iova, write)
+                .ok_or(Refused::Untranslated { addr: iova, len: 1 })?,
+            None => iova,
+        };
+        RequesterDma::translate(&self.host, requester, memory, addr, write)
+    }
+}
+
 const IGD_MMIO_LEN: u64 = snb_igd::MMIO_LEN;
 const RESET_CONTROL: u16 = 0xcf9;
 /// DMI Link Status (DMIBAR): negotiated width (bits 9:4) and speed (3:0).
@@ -463,6 +510,8 @@ impl SandyBridge {
             epbar: Latch::default(),
             hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
+            gfxvt: VtdEngine::new(EngineCaps::SANDY_BRIDGE_GFX),
+            vtvc0: VtdEngine::new(EngineCaps::SANDY_BRIDGE_PCH),
             reset_control: ResetControl::default(),
             ich: IchSouthbridge::new(flash, ids.lpc, functions, IchGeneration::Pch6, clock),
             map: MemoryMap::default(),
@@ -533,6 +582,12 @@ impl SandyBridge {
         }
     }
 
+    /// A VT-d engine BAR, while MCHBAR is decoded and the BAR is enabled.
+    fn vtd_bar(&self, register: u64) -> Option<u64> {
+        let bar = self.mchbar.dram.load(register, Width::B8);
+        (self.host.mchbar.get() & 1 != 0 && bar & 1 != 0).then_some(bar & 0x7f_ffff_f000)
+    }
+
     /// Where the DRAM below 4 GiB ends.
     fn low_dram_end(&self) -> u64 {
         self.host.tolud_bytes().min(self.mchbar.dram_bytes())
@@ -586,6 +641,8 @@ impl SandyBridge {
                 .filter(|_| host.igd_enabled())
                 .and_then(|igd| igd.header.mmio64_base(0)),
             hpet: self.ich.hpet_base(),
+            gfxvtbar: self.vtd_bar(Mchbar::GFXVTBAR),
+            vtvc0bar: self.vtd_bar(Mchbar::VTVC0BAR),
             dram: LowDram {
                 top: self.low_dram_end(),
                 tseg: self.host.tseg_range(),
@@ -629,8 +686,17 @@ impl Chipset for SandyBridge {
 
     fn tick(&mut self) {
         self.back_dram();
-        let dma = self.dma();
-        self.ich.tick_with_hpet(self.hpet.legacy_irq0(), Some(&dma));
+        let legacy_irq0 = self.hpet.legacy_irq0();
+        self.gfxvt.service(&mut self.ich.ram);
+        self.vtvc0.service(&mut self.ich.ram);
+        let dma = Remapped {
+            host: self.dma(),
+            gfx: self.gfxvt.source(),
+            pch: self.vtvc0.source(),
+        };
+        self.ich.tick_with_hpet(legacy_irq0, Some(&dma));
+        self.gfxvt.collect();
+        self.vtvc0.collect();
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -656,6 +722,8 @@ impl Chipset for SandyBridge {
         self.epbar.reset();
         self.hpet.reset();
         self.igd_mmio.reset();
+        self.gfxvt.reset();
+        self.vtvc0.reset();
         self.reset_control.reset();
         self.ich.warm_reset();
         self.configure();
@@ -688,6 +756,8 @@ impl Chipset for SandyBridge {
             }
             Reached::Graphics(offset) => Hit::new(&mut self.igd_mmio, offset, "igd"),
             Reached::Hpet(offset) => Hit::new(&mut self.hpet, offset, "hpet"),
+            Reached::Gfxvt(offset) => Hit::new(&mut self.gfxvt, offset, "gfxvt"),
+            Reached::Vtvc0(offset) => Hit::new(&mut self.vtvc0, offset, "vtvc0"),
             Reached::Dram => {
                 self.back_dram();
                 self.ich.ram_hit(addr, addr, [map.hpet])
@@ -767,6 +837,102 @@ mod tests {
         )
     }
 
+    /// Writes a counter to 0x200 on every tick its DMA gets through.
+    struct DmaEndpoint {
+        pci: femu_pci::PcieFunction,
+        bus: femu_bus::DmaBus,
+        written: u32,
+    }
+
+    impl femu_pci::PciEndpoint for DmaEndpoint {
+        fn label(&self) -> &'static str {
+            "dma"
+        }
+        fn config(&self) -> &Header {
+            &self.pci.header
+        }
+        fn config_mut(&mut self) -> &mut dyn Device {
+            &mut self.pci
+        }
+        fn tick(&mut self, dma: &mut femu_pci::PciDma<'_>) {
+            if self
+                .bus
+                .view(dma)
+                .write_u32("ring", 0x200, 4, self.written + 1)
+            {
+                self.written += 1;
+            }
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn vtd_bars_decode_and_pmrs_block_pch_dma() {
+        const SATA: Bdf = Bdf::new(0, 0x1f, 2);
+        let access = |write| Access {
+            write,
+            fetch: false,
+            smm: false,
+        };
+        let mut sb = chipset();
+        sb.enable_direct_ram(256);
+        let mut pci = femu_pci::PcieFunction::new(id(0x1c03, 0x01_06_01));
+        pci.header.command.set(femu_pci::CMD_BUS_MASTER);
+        sb.ich.attach_pci_endpoint(
+            SATA,
+            Box::new(DmaEndpoint {
+                pci,
+                bus: femu_bus::DmaBus::default(),
+                written: 0,
+            }),
+        );
+
+        assert!(sb.memory(0xfed9_1000, access(false)).is_none());
+        sb.host.mchbar.set(0xfed1_0001);
+        sb.mchbar.write(Mchbar::GFXVTBAR, Width::B8, 0xfed9_0001);
+        sb.mchbar.write(Mchbar::VTVC0BAR, Width::B8, 0xfed9_1001);
+        for (base, label) in [(0xfed9_0000, "gfxvt"), (0xfed9_1000, "vtvc0")] {
+            let hit = sb.memory(base, access(false)).expect("engine decodes");
+            assert_eq!(hit.label, label);
+            assert_eq!(hit.device.read(hit.offset, Width::B4), 0x10, "VER");
+        }
+
+        let ring = |sb: &SandyBridge| {
+            let mut bytes = [0u8; 4];
+            sb.ich.ram.load(0x200, &mut bytes);
+            u32::from_le_bytes(bytes)
+        };
+        sb.tick();
+        assert_eq!(ring(&sb), 1);
+
+        // Protect 0..2 MiB from the PCH devices.
+        let mut write = |offset: u64, value: u64| {
+            let hit = sb.memory(0xfed9_1000 + offset, access(true)).unwrap();
+            hit.device.write(hit.offset, Width::B4, value);
+        };
+        write(0x68, 0);
+        write(0x6c, 0);
+        write(0x64, 1 << 31);
+        sb.tick();
+        assert_eq!(ring(&sb), 1, "blocked");
+        assert!(matches!(
+            sb.vtvc0.refused[..],
+            [vtd::Refusal::Protected {
+                source: 0xfa,
+                address: 0x200,
+                write: true
+            }]
+        ));
+
+        sb.warm_reset();
+        assert!(!sb.vtvc0.protecting());
+    }
+
     #[test]
     fn lpc_bios_control_gates_pch_flash_cycles() {
         use crate::ich::LPC;
@@ -833,7 +999,7 @@ mod tests {
         sb.host.touud.set(GIB4 + (1 << 20));
         let reaches = |sb: &SandyBridge, addr| {
             let dma = sb.dma();
-            dma.translate(&Ram::new(0), addr, true) == Some(addr)
+            DmaTranslator::translate(&dma, &Ram::new(0), addr, true) == Some(addr)
         };
         for (first, end) in [
             (0, 0xa_0000),

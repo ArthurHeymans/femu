@@ -3,10 +3,12 @@
 //! Northbridge chipsets (`i945`, `gm965`, `sandybridge`) compose
 //! [`IchSouthbridge`] with their own host bridge and MCHBAR decoders.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use femu_bus::{
-    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Ram, Reg, Translated, Width,
+    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Memory, Ram, Refused, Reg,
+    Translated, Width,
 };
 use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
@@ -137,6 +139,66 @@ pub(crate) fn decode_ecam(offset: u64) -> (Bdf, u64) {
 /// The offset of `addr` in a window of `len` bytes at `base`.
 pub fn within(addr: u64, base: u64, len: u64) -> Option<u64> {
     addr.checked_sub(base).filter(|offset| *offset < len)
+}
+
+/// Where the DMA of each requester reaches main memory: an IOMMU in front
+/// of the host bridge. Any [`DmaTranslator`] is one that does not ask who
+/// requests.
+pub(crate) trait RequesterDma {
+    /// Where `iova` is for `requester`, or how it is refused there.
+    fn translate(
+        &self,
+        requester: Bdf,
+        memory: &dyn Memory,
+        iova: u64,
+        write: bool,
+    ) -> Result<u64, Refused>;
+}
+
+impl<T: DmaTranslator> RequesterDma for T {
+    fn translate(
+        &self,
+        _requester: Bdf,
+        memory: &dyn Memory,
+        iova: u64,
+        write: bool,
+    ) -> Result<u64, Refused> {
+        DmaTranslator::translate(self, memory, iova, write).ok_or_else(|| self.refused(iova, 1))
+    }
+}
+
+/// One requester's view of a [`RequesterDma`].
+struct ForRequester<'a> {
+    dma: &'a dyn RequesterDma,
+    requester: Bdf,
+    /// How the last refused page was refused.
+    refused: Cell<Refused>,
+}
+
+impl<'a> ForRequester<'a> {
+    fn new(dma: &'a dyn RequesterDma, requester: Bdf) -> Self {
+        Self {
+            dma,
+            requester,
+            refused: Cell::new(Refused::Untranslated { addr: 0, len: 0 }),
+        }
+    }
+}
+
+impl DmaTranslator for ForRequester<'_> {
+    fn translate(&self, memory: &dyn Memory, iova: u64, write: bool) -> Option<u64> {
+        self.dma
+            .translate(self.requester, memory, iova, write)
+            .inspect_err(|&refused| self.refused.set(refused))
+            .ok()
+    }
+
+    fn refused(&self, addr: u64, len: usize) -> Refused {
+        match self.refused.get() {
+            Refused::Untranslated { .. } => Refused::Untranslated { addr, len },
+            Refused::NotMemory { .. } => Refused::NotMemory { addr, len },
+        }
+    }
 }
 
 /// The southbridge generation: decides register layouts that moved between
@@ -1197,11 +1259,12 @@ impl IchSouthbridge {
         self.tick_with_hpet(None, None);
     }
 
-    /// `dma` is where DMA reaches main memory, for a host bridge that has a say.
+    /// `dma` is where DMA reaches main memory, for a host bridge that has a
+    /// say, by requester.
     pub(crate) fn tick_with_hpet(
         &mut self,
         legacy_irq0: Option<bool>,
-        dma: Option<&dyn DmaTranslator>,
+        dma: Option<&dyn RequesterDma>,
     ) {
         match legacy_irq0 {
             None => self.pit.tick(),
@@ -1209,17 +1272,27 @@ impl IchSouthbridge {
             Some(false) => {}
         }
         self.poll_ata_irqs();
-        for ep in self
+        // Devices behind 00:1e.0 request with the bridge's secondary bus.
+        let secondary_bus = self
+            .functions
+            .get_mut(&PCI_BRIDGE)
+            .map_or(0, |b| b.header.read(0x19, Width::B1) as u8);
+        let bridged = self
+            .pci_bridge_endpoints
+            .iter_mut()
+            .map(|(&(device, function), ep)| (Bdf::new(secondary_bus, device, function), ep));
+        for (bdf, ep) in self
             .pci_endpoints
-            .values_mut()
-            .chain(self.pci_bridge_endpoints.values_mut())
+            .iter_mut()
+            .map(|(&bdf, ep)| (bdf, ep))
+            .chain(bridged)
         {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
             match dma {
-                Some(translator) => {
+                Some(dma) => {
                     let mut memory = Translated {
                         memory: &mut self.ram,
-                        translator,
+                        translator: ForRequester::new(dma, bdf),
                     };
                     ep.tick(&mut PciDma::new(&mut memory, bme));
                 }
