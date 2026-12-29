@@ -35,7 +35,7 @@ pub const GIC_BASE: u32 = 0x4046_0000;
 /// 88 KiB internal SRAM (`0x1000_0000`, used by U-Boot SPL).
 pub const SRAM_BASE: u32 = 0x1000_0000;
 pub const SRAM_SIZE: usize = 88 * 1024;
-/// SDRAM base (`0x8000_0000`); default 512 MiB (fits alongside a 2 GiB host in wasm32).
+/// SDRAM base (`0x8000_0000`); 512 MiB on server boards (fits alongside a 2 GiB host in wasm32).
 pub const SDRAM_BASE: u32 = 0x8000_0000;
 pub const SDRAM_SIZE: usize = 512 * 1024 * 1024;
 /// FMC CE0 flash window (`0x2000_0000`, up to 128 MiB).
@@ -168,17 +168,39 @@ impl Device for Ast2600Scu {
     }
 }
 
+/// Valid AST2600 SDRAM sizes (`MCR04[1:0]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SdramSize {
+    Mib256 = 0,
+    Mib512 = 1,
+    Gib1 = 2,
+    Gib2 = 3,
+}
+
+impl SdramSize {
+    pub const fn bytes(self) -> usize {
+        (256 * 1024 * 1024) << (self as u32)
+    }
+
+    pub const fn mcr04_bits(self) -> u32 {
+        self as u32
+    }
+}
+
 /// AST2600 SDRAM Memory Controller (`0x1e6e_0000`, 4 KiB).
 pub struct Ast2600Sdmc {
     pub(crate) unlocked: bool,
     pub(crate) regs: [u32; 0x200],
+    pub(crate) size: SdramSize,
 }
 
-impl Default for Ast2600Sdmc {
-    fn default() -> Self {
+impl Ast2600Sdmc {
+    pub fn new(size: SdramSize) -> Self {
         let mut s = Self {
             unlocked: false,
             regs: [0; 0x200],
+            size,
         };
         s.reset();
         s
@@ -209,9 +231,9 @@ impl Device for Ast2600Sdmc {
         if off / 4 < self.regs.len() {
             self.regs[off / 4] = v;
         }
-        // MCR04: keep size bits reflecting 512 MiB (bits[1:0] = 0b01) and DDR4 (bit 4)
+        // MCR04: the size bits always show the memory that is there
         if off == 0x04 {
-            self.regs[1] = (v & !0x03) | 0x01;
+            self.regs[1] = (v & !0x03) | self.size.mcr04_bits();
         }
         // MCR60: bit 0 starts DDR4 PHY init and self-clears once complete.
         if off == 0x60 && (v & 1) != 0 {
@@ -226,8 +248,8 @@ impl Device for Ast2600Sdmc {
     fn reset(&mut self) {
         self.unlocked = false;
         self.regs.fill(0);
-        // AST2600 MCR04: DDR4, 512 MiB (bits[1:0] = 0b01 = 512 MiB on AST2600), 16 MiB VGA
-        self.regs[1] = 0x0000_0015;
+        // AST2600 MCR04: DDR4, 16 MiB VGA
+        self.regs[1] = 0x0000_0014 | self.size.mcr04_bits();
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -243,6 +265,7 @@ pub struct Ast2600Config {
     pub fmc_jedec_id: [u8; 3],
     pub spi1_jedec_id: [u8; 3],
     pub phy: PhyWiring,
+    pub sdram_size: SdramSize,
 }
 
 /// Where the RTL8211 of the dedicated management port is.
@@ -269,6 +292,7 @@ impl Ast2600Config {
                 mdio: 0,
                 address: 0,
             },
+            sdram_size: SdramSize::Mib512,
         }
     }
 
@@ -284,6 +308,7 @@ impl Ast2600Config {
                 mdio: 1,
                 address: 0,
             },
+            sdram_size: SdramSize::Mib512,
         }
     }
 
@@ -299,6 +324,24 @@ impl Ast2600Config {
                 mdio: 0,
                 address: 0,
             },
+            sdram_size: SdramSize::Mib512,
+        }
+    }
+
+    /// Asus Kommando, a BMC on a PCIe card: 64 MiB BMC flash, no host flash,
+    /// 1 GiB of DRAM, MAC2 RGMII + MDIO2.
+    pub const fn kommando() -> Self {
+        Self {
+            hwstrap1: 0x0000_00c0,
+            hwstrap2: 0x0000_0001,            // MAC2 RGMII
+            fmc_jedec_id: [0xc2, 0x25, 0x3a], // MX66U51235F (64 MiB)
+            spi1_jedec_id: [0xff, 0xff, 0xff],
+            phy: PhyWiring {
+                mac: 2,
+                mdio: 2,
+                address: 0,
+            },
+            sdram_size: SdramSize::Gib1,
         }
     }
 }
@@ -1099,9 +1142,9 @@ impl Ast2600 {
             spi1_ctrl,
             spi1_win,
             scu: Ast2600Scu::new(config.hwstrap1, config.hwstrap2),
-            sdmc: Ast2600Sdmc::default(),
+            sdmc: Ast2600Sdmc::new(config.sdram_size),
             sram: Ram::new(SRAM_SIZE),
-            sdram: Ram::new(SDRAM_SIZE),
+            sdram: Ram::new(config.sdram_size.bytes()),
             gpio0: Gpio::with_irq(gic.line(IRQ_GPIO0)),
             gpio1: Gpio::with_irq(gic.line(IRQ_GPIO1)),
             timers,
@@ -1179,7 +1222,7 @@ impl Soc for Ast2600 {
 
     fn memory(&mut self, addr: u32, _access: MemAccess) -> Option<Hit<'_>> {
         // SDRAM at 0x8000_0000..
-        if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {
+        if addr >= SDRAM_BASE && ((addr - SDRAM_BASE) as usize) < self.sdram.len() {
             return Some(Hit::new(&mut self.sdram, u64::from(addr - SDRAM_BASE), "sdram").quiet());
         }
         // Boot flash alias at 0x0000_0000..
@@ -1364,7 +1407,7 @@ impl Soc for Ast2600 {
     }
 
     fn peek(&mut self, addr: u32, buf: &mut [u8]) -> usize {
-        if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {
+        if addr >= SDRAM_BASE && ((addr - SDRAM_BASE) as usize) < self.sdram.len() {
             let off = (addr - SDRAM_BASE) as usize;
             let slice = self.sdram.as_mut_slice();
             let n = buf.len().min(slice.len().saturating_sub(off));

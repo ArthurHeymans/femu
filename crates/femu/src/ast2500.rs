@@ -112,11 +112,22 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
     use femu::s4056::S4056Board;
     use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
     let clock = Clock::new();
-    let is_s4056 = flash.len() > 64 * 1024 * 1024;
-    let cfg = if is_s4056 {
-        Ast2600Config::s4056()
+    enum Ast2600Board {
+        Kommando,
+        S4056,
+        S8040,
+    }
+    let board = if options.board == Board::Kommando {
+        Ast2600Board::Kommando
+    } else if flash.len() > 64 * 1024 * 1024 {
+        Ast2600Board::S4056
     } else {
-        Ast2600Config::s8040()
+        Ast2600Board::S8040
+    };
+    let cfg = match board {
+        Ast2600Board::Kommando => Ast2600Config::kommando(),
+        Ast2600Board::S4056 => Ast2600Config::s4056(),
+        Ast2600Board::S8040 => Ast2600Config::s8040(),
     };
     let mut soc = Ast2600::new(
         cfg,
@@ -127,10 +138,13 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         None,
         None,
     );
-    let mut sensors: Box<dyn BoardSurroundings<Ast2600>> = if is_s4056 {
-        Box::new(S4056Board::attach(&mut soc, clock.clone()))
-    } else {
-        Box::new(Ast2600Sensors::attach_s8040(&mut soc, clock.clone()))
+    let mut sensors: Option<Box<dyn BoardSurroundings<Ast2600>>> = match board {
+        Ast2600Board::Kommando => None,
+        Ast2600Board::S4056 => Some(Box::new(S4056Board::attach(&mut soc, clock.clone()))),
+        Ast2600Board::S8040 => Some(Box::new(Ast2600Sensors::attach_s8040(
+            &mut soc,
+            clock.clone(),
+        ))),
     };
     for (bus, addr, path) in &options.bmc.eeproms {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -145,7 +159,9 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         femu_aspeed::snapshot::load_ast2600(&mut machine, path)?;
     }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        sensors.tick(&mut m.soc);
+        if let Some(sensors) = &mut sensors {
+            sensors.tick(&mut m.soc);
+        }
         options.console.type_on(&mut m.soc.uart5);
         false
     })?;

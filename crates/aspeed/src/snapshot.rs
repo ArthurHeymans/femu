@@ -560,6 +560,12 @@ pub fn restore_ast2600(machine: &mut Machine<Ast2600>, bytes: &[u8]) -> Result<(
     for r in &mut soc.sdmc.regs {
         *r = r32(&mut d)?;
     }
+    if (soc.sdmc.regs[1] & 0x3) != soc.sdmc.size.mcr04_bits() {
+        return Err(format!(
+            "AST2600 snapshot SDRAM size does not match target ({} MiB)",
+            soc.sdmc.size.bytes() >> 20
+        ));
+    }
     for ch in &mut soc.wdt.regs {
         for r in ch {
             *r = r32(&mut d)?;
@@ -599,12 +605,11 @@ pub fn restore_ast2600(machine: &mut Machine<Ast2600>, bytes: &[u8]) -> Result<(
         if d.len() < PAGE {
             return Err("truncated sdram page in AST2600 snapshot".into());
         }
-        let off = idx.checked_mul(PAGE);
-        if let Some(off) = off
-            && off.checked_add(PAGE).is_some_and(|end| end <= sdram.len())
-        {
-            sdram[off..off + PAGE].copy_from_slice(&d[..PAGE]);
-        }
+        let off = idx
+            .checked_mul(PAGE)
+            .filter(|&off| off.checked_add(PAGE).is_some_and(|end| end <= sdram.len()))
+            .ok_or_else(|| "AST2600 snapshot SDRAM page exceeds target size".to_string())?;
+        sdram[off..off + PAGE].copy_from_slice(&d[..PAGE]);
         d = &d[PAGE..];
     }
     soc.fmc.load_dirty_flash(&mut d)?;
