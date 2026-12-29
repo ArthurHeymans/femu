@@ -482,6 +482,7 @@ impl Server {
                 }
                 let kcs = KcsChannel::new(soc.lpc_irq_line());
                 soc.lpc.attach_kcs3(kcs.bmc_side());
+                let bridge = soc.ilpc2ahb();
                 let sensors = Mj11Sensors::attach(&mut soc, clock.clone());
 
                 let mut bmc = femu_arm::Machine::new(soc, clock.clone(), Trace::discard());
@@ -490,13 +491,14 @@ impl Server {
                 }
 
                 let host_console = parts.console.clone();
-                let host = parts.power_on(None, Some(kcs.host_side()))?;
+                let host = parts.power_on(None, Some((kcs.host_side(), bridge.clone())))?;
                 let mut machine = DualMachine::new(host, bmc, 0, None);
                 machine.watch_kcs(kcs.clone());
                 machine.fit_board(
                     sensors,
                     Box::new(move |ram| {
-                        let host = parts.power_on(Some(ram), Some(kcs.host_side()));
+                        let host =
+                            parts.power_on(Some(ram), Some((kcs.host_side(), bridge.clone())));
                         host.inspect_err(|error| parts.console.print(&format!("{error}\r\n")))
                             .ok()
                     }),

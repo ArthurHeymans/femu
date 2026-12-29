@@ -94,9 +94,9 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
         w64(&mut raw, c.last_tick_ns);
     }
     // SCU, SDMC, WDT, AHBC
-    raw.push(u8::from(soc.scu.unlocked));
-    w32(&mut raw, soc.scu.rng);
-    for &r in &soc.scu.regs {
+    raw.push(u8::from(soc.scu.borrow().unlocked));
+    w32(&mut raw, soc.scu.borrow().rng);
+    for &r in &soc.scu.borrow().regs {
         w32(&mut raw, r);
     }
     raw.push(u8::from(soc.sdmc.unlocked));
@@ -259,9 +259,9 @@ pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), Strin
         c.last_tick_ns = r64(&mut d)?;
     }
 
-    soc.scu.unlocked = rbool(&mut d)?;
-    soc.scu.rng = r32(&mut d)?;
-    for r in &mut soc.scu.regs {
+    soc.scu.borrow_mut().unlocked = rbool(&mut d)?;
+    soc.scu.borrow_mut().rng = r32(&mut d)?;
+    for r in &mut soc.scu.borrow_mut().regs {
         *r = r32(&mut d)?;
     }
     soc.sdmc.unlocked = rbool(&mut d)?;
@@ -692,6 +692,7 @@ mod tests {
         m1.soc.uart5.write(4, Width::B1, 0x03); // IER
         m1.soc.i2c.write(0x30c, Width::B4, 0x1f); // bus 7 intr_ctrl
         m1.soc.lpc.write(0x08, Width::B4, 0x08); // HICR2 IBFIE3
+        m1.soc.lpc.write(0x100, Width::B4, 1 << 6); // HICRB iLPC2AHB lock
         m1.soc.sdram.as_mut_slice()[0x2000] = 0x5a;
         m1.soc.adc.write(0, Width::B4, 0xffff_000f);
         let bus = m1.soc.i2c.bus(4.try_into().unwrap());
@@ -731,6 +732,7 @@ mod tests {
         assert_eq!(m2.soc.uart5.read(4, Width::B1), 0x03);
         assert_eq!(m2.soc.i2c.read(0x30c, Width::B4), 0x1f);
         assert_eq!(m2.soc.lpc.read(0x08, Width::B4), 0x08);
+        assert!(m2.soc.ilpc2ahb().disabled.get());
         assert_eq!(m2.soc.adc.read(0, Width::B4), 0xffff_010f);
         let bus = m2.soc.i2c.bus(4.try_into().unwrap());
         bus.start(0x4c, false, 0).unwrap();
