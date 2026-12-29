@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use femu_bus::{Device, Latch, Reg, Width};
-use femu_spi::{DescriptorMap, NorFlash, NorFlashConfig, SpiViolation};
+use femu_spi::{DescriptorMap, Erase, NorFlash, NorFlashConfig, SpiViolation};
 use tock_registers::register_bitfields;
 
 /// Parsed Intel Flash Descriptor header (present on ICH8 and newer).
@@ -114,18 +114,14 @@ impl SpiFlash {
         self.nor.read_raw(addr, out);
     }
 
-    pub fn program_page(&self, addr: u32, bytes: &[u8]) {
-        self.nor.program_page(addr, bytes);
-    }
-
-    pub fn erase_raw(&self, addr: u32, block_size: usize) {
-        self.nor.erase_raw(addr, block_size);
-    }
-
     /// Executes one SPI NOR opcode against the flash part.
     pub fn execute(&self, opcode: u8, addr: u32, write_data: &[u8], read_buf: &mut [u8]) -> bool {
         let jedec_id = self.nor.jedec_id();
         match opcode {
+            _ if self.nor.ignores(opcode) => {
+                read_buf.fill(0xff);
+                true
+            }
             // The chip ignores these. The controller does not know.
             0x02 | 0x20 | 0x52 | 0xd8 | 0xc7 | 0x60 if !self.nor.wel() => {
                 self.nor
@@ -154,13 +150,13 @@ impl SpiFlash {
             }
             0x05 => {
                 // RDSR (Read Status Register)
-                read_buf.fill(self.nor.status());
+                read_buf.fill(self.nor.status_now());
                 true
             }
             0x01 => {
                 // WRSR (Write Status Register)
                 if let Some(&v) = write_data.first() {
-                    self.nor.write_status(v);
+                    self.nor.start_write_status(v);
                 }
                 true
             }
@@ -183,32 +179,27 @@ impl SpiFlash {
             }
             0x02 => {
                 // Page / Byte Program
-                self.nor.program_page(addr, write_data);
-                self.nor.set_wel(false);
+                self.nor.start_program(addr, write_data);
                 true
             }
             0x20 => {
                 // 4 KiB Sector Erase
-                self.nor.erase_raw(addr, 4 * 1024);
-                self.nor.set_wel(false);
+                self.nor.start_erase(addr, Erase::Sector4K);
                 true
             }
             0x52 => {
                 // 32 KiB Block Erase
-                self.nor.erase_raw(addr, 32 * 1024);
-                self.nor.set_wel(false);
+                self.nor.start_erase(addr, Erase::Block32K);
                 true
             }
             0xd8 => {
                 // 64 KiB Block Erase
-                self.nor.erase_raw(addr, 64 * 1024);
-                self.nor.set_wel(false);
+                self.nor.start_erase(addr, Erase::Block64K);
                 true
             }
             0xc7 | 0x60 => {
                 // Chip Erase
-                self.nor.erase_chip();
-                self.nor.set_wel(false);
+                self.nor.start_erase(0, Erase::Chip);
                 true
             }
             _ => {
@@ -264,7 +255,7 @@ register_bitfields![u16,
 #[derive(Device)]
 pub struct Ich7Spi {
     /// SPI Status (`0x00`): `CDS`/`FCERR` are W1C, `LOCK` is write-1-to-lock.
-    #[reg(0x00, mask = 0x8000, w1c = 0x000c, write = Self::spis_written)]
+    #[reg(0x00, mask = 0x8000, w1c = 0x000c, read = Self::read_spis, write = Self::spis_written)]
     pub spis: Reg<u16, ICH7_SPIS::Register>,
     /// SPI Control (`0x02`): writing `SCGO=1` executes the opcode in `OPMENU[COP]`.
     #[reg(0x02, write = Self::spic_written)]
@@ -318,9 +309,13 @@ impl Ich7Spi {
     }
 
     /// Resets ICH7 SPI registers (including `LOCK`) while preserving the flash image.
+    /// The controller then waits for the chip, with SCIP set.
     pub fn reset_registers(&mut self) {
         self.locked_flag = false;
         self.reset();
+        if self.flash.nor().busy() {
+            self.spis.modify(ICH7_SPIS::SCIP::SET);
+        }
     }
 
     fn locked(&self) -> bool {
@@ -334,8 +329,27 @@ impl Ich7Spi {
         }
     }
 
+    fn read_spis(&mut self) -> u16 {
+        self.finish_cycle();
+        self.spis.get()
+    }
+
+    /// An atomic cycle goes on until the chip is done.
+    fn finish_cycle(&mut self) {
+        if self.spis.is_set(ICH7_SPIS::SCIP) && !self.flash.nor().busy() {
+            self.spis
+                .modify(ICH7_SPIS::SCIP::CLEAR + ICH7_SPIS::CDS::SET);
+        }
+    }
+
     fn spic_written(&mut self, _old: u16) {
         if !self.spic.is_set(ICH7_SPIC::SCGO) {
+            return;
+        }
+        self.finish_cycle();
+        if self.spis.is_set(ICH7_SPIS::SCIP) {
+            self.spic.modify(ICH7_SPIC::SCGO::CLEAR);
+            self.spis.modify(ICH7_SPIS::FCERR::SET);
             return;
         }
         let cop = self.spic.read(ICH7_SPIC::COP) as usize;
@@ -373,7 +387,11 @@ impl Ich7Spi {
         }
 
         self.spic.modify(ICH7_SPIC::SCGO::CLEAR);
-        self.spis.modify(ICH7_SPIS::CDS::SET);
+        if self.spic.is_set(ICH7_SPIC::ACS) && self.flash.nor().busy() {
+            self.spis.modify(ICH7_SPIS::SCIP::SET);
+        } else {
+            self.spis.modify(ICH7_SPIS::CDS::SET);
+        }
     }
 }
 
@@ -404,6 +422,10 @@ register_bitfields![u16,
     ]
 ];
 
+/// Bits of the ICH8 software sequencing status.
+const SSFS_SCIP: u32 = 1 << 0;
+const SSFS_FDONE: u32 = 1 << 2;
+
 /// Intel ICH8 SPI host controller at `RCBA + 0x3020` (descriptor mode + SW/HW sequencing).
 #[derive(Device)]
 pub struct Ich8Spi {
@@ -411,7 +433,7 @@ pub struct Ich8Spi {
     #[reg(0x00, ro)]
     pub bfpr: Reg<u32>,
     /// Hardware Sequencing Flash Status (`0x04`).
-    #[reg(0x04, mask = 0x8000, w1c = 0x0007, write = Self::hsfs_written)]
+    #[reg(0x04, mask = 0x8000, w1c = 0x0007, read = Self::read_hsfs, write = Self::hsfs_written)]
     pub hsfs: Reg<u16, ICH8_HSFS::Register>,
     /// Hardware Sequencing Flash Control (`0x06`).
     #[reg(0x06, write = Self::hsfc_written)]
@@ -439,7 +461,7 @@ pub struct Ich8Spi {
     pub _res2: Latch<0x08>,
     /// Software Sequencing Flash Status (`0x90`, low byte, W1C bits 4:2) and
     /// Software Sequencing Flash Control (`0x91..0x94`, bits 31:8).
-    #[reg(0x90, mask = 0xffff_ff00, w1c = 0x0000_001c, write = Self::ssfc_written)]
+    #[reg(0x90, mask = 0xffff_ff00, w1c = 0x0000_001c, read = Self::read_ssfs, write = Self::ssfc_written)]
     pub ssfs_ssfc: Reg<u32>,
     /// Prefix Opcode Configuration (`0x94`).
     #[reg(0x94, lock = self.locked())]
@@ -529,16 +551,50 @@ impl Ich8Spi {
         self.flash.read_fdoc(self.fdoc.get())
     }
 
+    fn read_hsfs(&mut self) -> u16 {
+        self.finish_cycle();
+        self.hsfs.get()
+    }
+
+    fn read_ssfs(&mut self) -> u32 {
+        self.finish_cycle();
+        self.ssfs_ssfc.get()
+    }
+
+    /// Hardware sequencing and atomic cycles go on until the chip is done.
+    fn finish_cycle(&mut self) {
+        if self.flash.nor().busy() {
+            return;
+        }
+        if self.hsfs.is_set(ICH8_HSFS::SCIP) {
+            self.hsfs
+                .modify(ICH8_HSFS::SCIP::CLEAR + ICH8_HSFS::FDONE::SET);
+        }
+        let ssfs = self.ssfs_ssfc.get();
+        if ssfs & SSFS_SCIP != 0 {
+            self.ssfs_ssfc.set(ssfs & !SSFS_SCIP | SSFS_FDONE);
+        }
+    }
+
     fn hsfc_written(&mut self, _old: u16) {
         if !self.hsfc.is_set(ICH8_HSFC::FGO) {
             return;
         }
+        self.finish_cycle();
+        if self.hsfs.is_set(ICH8_HSFS::SCIP) {
+            self.hsfc.modify(ICH8_HSFC::FGO::CLEAR);
+            return;
+        }
         let addr = self.faddr.get() & 0x01ff_ffff;
         let count = (self.hsfc.read(ICH8_HSFC::FDBC) as usize) + 1;
-        let mut buf = [0u8; 64];
-        match self.hsfc.read_as_enum(ICH8_HSFC::FCYCLE) {
+        let mut buf = [0xffu8; 64];
+        let nor = self.flash.nor();
+        let cycle = self.hsfc.read_as_enum(ICH8_HSFC::FCYCLE);
+        match cycle {
             Some(ICH8_HSFC::FCYCLE::Value::Read) => {
-                self.flash.read_raw(addr, &mut buf[..count]);
+                if !nor.ignores(0x03) {
+                    nor.read_raw(addr, &mut buf[..count]);
+                }
                 for (i, &b) in buf[..count].iter().enumerate() {
                     self.fdata.write(i as u64, Width::B1, u64::from(b));
                 }
@@ -547,28 +603,41 @@ impl Ich8Spi {
                 for (i, slot) in buf[..count].iter_mut().enumerate() {
                     *slot = self.fdata.read(i as u64, Width::B1) as u8;
                 }
-                self.flash.program_page(addr, &buf[..count]);
+                if self.flash.nor().enable_write(0x02) {
+                    self.flash.nor().start_program(addr, &buf[..count]);
+                }
             }
-            Some(ICH8_HSFC::FCYCLE::Value::Erase) => {
-                let block = match self.hsfs.read(ICH8_HSFS::BERASE) {
-                    0 => 256,
-                    1 => 4 * 1024,
-                    2 => 8 * 1024,
-                    _ => 64 * 1024,
-                };
-                self.flash.erase_raw(addr, block);
+            Some(ICH8_HSFC::FCYCLE::Value::Erase) if nor.enable_write(0x20) => {
+                match self.hsfs.read(ICH8_HSFS::BERASE) {
+                    // No chip in this model has blocks of 256 bytes or 8 KiB.
+                    0 => nor.erase_raw(addr, 256),
+                    2 => nor.erase_raw(addr, 8 * 1024),
+                    1 => _ = nor.start_erase(addr, Erase::Sector4K),
+                    _ => _ = nor.start_erase(addr, Erase::Block64K),
+                }
             }
+            Some(ICH8_HSFC::FCYCLE::Value::Erase) => {}
             None => {}
         }
         self.hsfc.modify(ICH8_HSFC::FGO::CLEAR);
-        self.hsfs.modify(ICH8_HSFS::FDONE::SET);
+        if let Some(ICH8_HSFC::FCYCLE::Value::Write | ICH8_HSFC::FCYCLE::Value::Erase) = cycle {
+            self.hsfs.modify(ICH8_HSFS::SCIP::SET);
+            self.finish_cycle();
+        } else {
+            self.hsfs.modify(ICH8_HSFS::FDONE::SET);
+        }
     }
 
     fn ssfc_written(&mut self, _old: u32) {
+        self.finish_cycle();
         let raw = self.ssfs_ssfc.get();
         let ssfc = raw >> 8;
         // SSFC bit 1 (bit 9 of ssfs_ssfc) is SCGO, matching ICH7 SPIC.
         if ssfc & (1 << 1) == 0 {
+            return;
+        }
+        if raw & SSFS_SCIP != 0 {
+            self.ssfs_ssfc.set(raw & !(1 << 9));
             return;
         }
         let acs = ssfc & (1 << 2) != 0;
@@ -605,8 +674,13 @@ impl Ich8Spi {
             }
         }
 
-        // Clear SCGO (bit 9) and set SSFS.FDONE (bit 2).
-        self.ssfs_ssfc.set((raw & !(1 << 9)) | (1 << 2));
+        // Clear SCGO (bit 9).
+        let state = if acs && self.flash.nor().busy() {
+            SSFS_SCIP
+        } else {
+            SSFS_FDONE
+        };
+        self.ssfs_ssfc.set(raw & !(1 << 9) | state);
     }
 }
 
@@ -659,9 +733,50 @@ mod tests {
         assert_eq!(mmio.read(0x100, Width::B4), 0xffff_ffff);
         assert_eq!(flash.nor().take_violations(), []);
 
+        // An atomic cycle lasts until the chip is done, others do not.
+        let clock = femu_bus::Clock::new();
+        flash.nor().set_clock(clock.clone());
+        spi.write(0x00, Width::B2, 0x04);
+        spi.write(0x02, Width::B2, (3 << 4) | ATOMIC | (1 << 1));
+        assert_eq!(spi.read(0x00, Width::B2) & 0x05, 0x01, "SCIP");
+        clock.advance(Erase::Sector4K.duration_ns());
+        assert_eq!(spi.read(0x00, Width::B2) & 0x05, 0x04, "CDS");
+        spi.write(0x02, Width::B2, (1 << 14) | (2 << 8) | (1 << 1));
+        assert_eq!(spi.read(0x08, Width::B4) & 0xff_ffff, 0x15_20c2);
+        assert_eq!(flash.nor().take_violations(), []);
+
         // Lock freezes OPMENU
         spi.write(0x00, Width::B2, 0x8000);
         spi.write(0x58, Width::B1, 0xaa);
         assert_eq!(spi.read(0x58, Width::B1), 0x9f);
+    }
+
+    #[test]
+    fn ich8_hardware_sequencing_waits_and_does_not_disturb_a_busy_chip() {
+        let clock = femu_bus::Clock::new();
+        let flash = SpiFlash::new(vec![0xff; 0x4000], [0xc2, 0x20, 0x16]);
+        flash.nor().set_clock(clock.clone());
+        let mut spi = Ich8Spi::new(flash.clone());
+        const SCIP: u64 = 1 << 5;
+        const FDONE: u64 = 1;
+        const PROGRAM: u64 = 2 << 1 | 1;
+        spi.write(0x08, Width::B4, 0x1000);
+        spi.write(0x10, Width::B1, 0x5a);
+        spi.write(0x06, Width::B2, PROGRAM);
+        assert_eq!(spi.read(0x04, Width::B2) & (SCIP | FDONE), SCIP);
+        clock.advance(femu_spi::PAGE_PROGRAM_NS);
+        assert_eq!(spi.read(0x04, Width::B2) & (SCIP | FDONE), FDONE);
+        assert_eq!(flash.nor().snapshot(0x1000, 1), [0x5a]);
+        assert_eq!(flash.nor().take_violations(), []);
+
+        // Software sequencing left the chip busy.
+        flash.nor().set_wel(true);
+        flash.nor().start_erase(0x2000, Erase::Sector4K);
+        spi.write(0x08, Width::B4, 0x3000);
+        spi.write(0x06, Width::B2, PROGRAM);
+        assert_eq!(flash.nor().snapshot(0x3000, 1), [0xff]);
+        assert!(!flash.nor().wel());
+        let busy = SpiViolation::CommandWhileBusy { opcode: 2 };
+        assert_eq!(flash.nor().take_violations(), [busy]);
     }
 }

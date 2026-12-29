@@ -30,6 +30,9 @@ pub enum SpiViolation {
     AmdFifoOverflow { tx: usize, rx: usize, limit: usize },
     /// Program or erase issued without setting `WREN` (0x06) first.
     WriteWithoutWren { opcode: u8, addr: u32 },
+    /// Command sent while a program or erase was running. The chip ignores
+    /// all but reads of its status.
+    CommandWhileBusy { opcode: u8 },
     /// A page program went on past the end of its 256-byte page. The rest of
     /// the data lands at the start of the page.
     ProgramCrossesPage { addr: u32, len: usize },
@@ -84,6 +87,10 @@ impl fmt::Display for SpiViolation {
             Self::WriteWithoutWren { opcode, addr } => {
                 write!(f, "SPI opcode {opcode:#04x} at {addr:#x} without WREN")
             }
+            Self::CommandWhileBusy { opcode } => write!(
+                f,
+                "SPI opcode {opcode:#04x} while the flash is busy with a program or erase"
+            ),
             Self::ProgramCrossesPage { addr, len } => write!(
                 f,
                 "SPI program of {len} bytes at {addr:#x} wraps inside its 256-byte page"

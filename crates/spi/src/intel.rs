@@ -16,6 +16,7 @@ use std::rc::Rc;
 use femu_bus::{Clock, Device, DeviceViolation, DmaPort, MmioPeripheral, Width};
 use femu_pci::Bdf;
 
+use crate::chip::Erase;
 use crate::flash::NorFlash;
 use crate::layout::DescriptorMap;
 use crate::violation::SpiViolation;
@@ -198,7 +199,10 @@ pub struct IntelSpiStats {
 
 const HSFS_SCIP: u16 = 0x0020;
 const SSFS_SCIP: u8 = 0x01;
+/// Atomic cycle sequence: prefix, command, and status reads until it is done.
+const SSFC_ACS: u32 = 1 << 2;
 const OP_PAGE_PROGRAM: u8 = 0x02;
+const OP_READ: u8 = 0x03;
 const OP_SECTOR_ERASE_4K: u8 = 0x20;
 const OP_BLOCK_ERASE_64K: u8 = 0xd8;
 const ERASE_4K_BYTES: u32 = 4 * 1024;
@@ -212,7 +216,6 @@ enum CycleKind {
 
 #[derive(Debug, Clone)]
 struct PendingCycle {
-    kind: CycleKind,
     complete_at_ns: u64,
     fcerr: bool,
     ael: bool,
@@ -248,7 +251,9 @@ struct IntelSpiState {
     strap_lock: u8,
     reset_ctrl: u32,
     reset_data: u32,
-    pending: Option<PendingCycle>,
+    /// Hardware and software sequencing each have their own status.
+    pending_hw: Option<PendingCycle>,
+    pending_sw: Option<PendingCycle>,
     stats: IntelSpiStats,
     violations: Vec<SpiViolation>,
 }
@@ -339,7 +344,8 @@ impl IntelSpiState {
             strap_lock: 0,
             reset_ctrl: 0,
             reset_data: 0,
-            pending: None,
+            pending_hw: None,
+            pending_sw: None,
             stats: IntelSpiStats::default(),
             violations: Vec::new(),
         }
@@ -478,17 +484,41 @@ impl IntelSpiState {
         ael: bool,
         read_data: Option<Vec<u8>>,
     ) {
-        let complete_at_ns = self.clock.now().saturating_add(self.config.cycle_delay_ns);
-        self.pending = Some(PendingCycle {
-            kind,
-            complete_at_ns,
+        // Writes in hardware sequencing and atomic cycles go on until the chip
+        // is done. After others, software has to ask it.
+        let waits = match kind {
+            CycleKind::Hw => matches!(self.hw_cycle(), 2 | 3 | 4 | 7),
+            CycleKind::Sw => self.ssfc & SSFC_ACS != 0,
+        };
+        let chip_done = if waits && !fcerr {
+            self.flash.busy_until()
+        } else {
+            0
+        };
+        let cycle_done = self.clock.now().saturating_add(self.config.cycle_delay_ns);
+        let cycle = PendingCycle {
+            complete_at_ns: cycle_done.max(chip_done),
             fcerr,
             ael,
             read_data,
-        });
+        };
+        match kind {
+            CycleKind::Hw => self.pending_hw = Some(cycle),
+            CycleKind::Sw => self.pending_sw = Some(cycle),
+        }
         if self.config.cycle_delay_ns == 0 {
             self.poll_pending();
         }
+    }
+
+    /// `HSFC.FCYCLE`.
+    fn hw_cycle(&self) -> u16 {
+        let mask = if self.config.personality.is_pch100() {
+            0xf
+        } else {
+            0x3
+        };
+        self.hsfc >> 1 & mask
     }
 
     fn start_hw_cycle(&mut self) {
@@ -502,11 +532,7 @@ impl IntelSpiState {
         };
         let addr = self.faddr & addr_mask;
         let count = (((self.hsfc >> 8) & 0x3f) as usize) + 1;
-        let fcycle = if self.config.personality.is_pch100() {
-            (self.hsfc >> 1) & 0xf
-        } else {
-            (self.hsfc >> 1) & 0x3
-        };
+        let fcycle = self.hw_cycle();
 
         // Clear previous status flags and assert SCIP (bit 5).
         self.hsfs &= !0x0007;
@@ -525,8 +551,10 @@ impl IntelSpiState {
                     fcerr = e;
                     ael = a;
                 } else {
-                    let mut buf = vec![0u8; count];
-                    self.flash.read_raw(addr, &mut buf);
+                    let mut buf = vec![0xffu8; count];
+                    if !self.flash.ignores(OP_READ) {
+                        self.flash.read_raw(addr, &mut buf);
+                    }
                     read_data = Some(buf);
                 }
             }
@@ -536,8 +564,8 @@ impl IntelSpiState {
                 if let Err((e, a)) = self.check_write_allowed(addr, count as u32) {
                     fcerr = e;
                     ael = a;
-                } else {
-                    self.flash.program_page(addr, &self.fdata[..count]);
+                } else if self.flash.enable_write(OP_PAGE_PROGRAM) {
+                    self.flash.start_program(addr, &self.fdata[..count]);
                 }
             }
             // Erase (ICH9: BERASE; PCH100+: 4 KiB)
@@ -568,8 +596,16 @@ impl IntelSpiState {
                 {
                     fcerr = e;
                     ael = a;
-                } else {
-                    self.flash.erase_raw(addr, block_size as usize);
+                } else if self.flash.enable_write(OP_SECTOR_ERASE_4K) {
+                    match block_size {
+                        0x1000 => self.flash.start_erase(addr, Erase::Sector4K),
+                        0x1_0000 => self.flash.start_erase(addr, Erase::Block64K),
+                        // No chip in this model has these blocks.
+                        size => {
+                            self.flash.erase_raw(addr, size as usize);
+                            None
+                        }
+                    };
                 }
             }
             // PCH100+ 64 KiB erase
@@ -587,8 +623,8 @@ impl IntelSpiState {
                 {
                     fcerr = e;
                     ael = a;
-                } else {
-                    self.flash.erase_raw(addr, block_size as usize);
+                } else if self.flash.enable_write(OP_BLOCK_ERASE_64K) {
+                    self.flash.start_erase(addr, Erase::Block64K);
                 }
             }
             // PCH100+ Read SFDP
@@ -613,13 +649,13 @@ impl IntelSpiState {
                 if self.hsfs & (1 << 11) != 0 {
                     // WRSDIS
                     fcerr = true;
-                } else {
-                    self.flash.write_status(self.fdata[0]);
+                } else if !self.flash.ignores(0x01) {
+                    self.flash.start_write_status(self.fdata[0]);
                 }
             }
             // PCH100+ Read Status
             8 if self.config.personality.is_pch100() => {
-                read_data = Some(vec![self.flash.status(); count]);
+                read_data = Some(vec![self.flash.status_now(); count]);
             }
             _ => {
                 fcerr = true;
@@ -668,7 +704,7 @@ impl IntelSpiState {
                 self.preop as u8
             };
             // EWSR (50h) only allows a write of the status register.
-            if prefix == 0x06 {
+            if prefix == 0x06 && !self.flash.ignores(prefix) {
                 self.flash.set_wel(true);
             }
         }
@@ -678,6 +714,7 @@ impl IntelSpiState {
         let mut read_data = None;
 
         match opcode {
+            _ if self.flash.ignores(opcode) => read_data = Some(vec![0xff; count]),
             0x9f => {
                 let id = self.flash.jedec_id();
                 let mut buf = vec![0xffu8; count];
@@ -689,14 +726,14 @@ impl IntelSpiState {
                 read_data = Some(buf);
             }
             0x05 => {
-                read_data = Some(vec![self.flash.status(); count]);
+                read_data = Some(vec![self.flash.status_now(); count]);
             }
             0x06 => self.flash.set_wel(true),
             0x50 => {}
             0x04 => self.flash.set_wel(false),
             0x01 => {
                 if count > 0 {
-                    self.flash.write_status(self.fdata[0]);
+                    self.flash.start_write_status(self.fdata[0]);
                 }
             }
             0x03 | 0x0b => {
@@ -723,7 +760,7 @@ impl IntelSpiState {
                     fcerr = e;
                     ael = a;
                 } else {
-                    self.flash.program_page(addr, &self.fdata[..count]);
+                    self.flash.start_program(addr, &self.fdata[..count]);
                 }
                 self.flash.set_wel(false);
             }
@@ -749,8 +786,12 @@ impl IntelSpiState {
                         fcerr = e;
                         ael = a;
                     } else {
-                        self.flash
-                            .erase_raw(addr, usize::try_from(block_size).unwrap_or(0));
+                        let erase = if opcode == OP_SECTOR_ERASE_4K {
+                            Erase::Sector4K
+                        } else {
+                            Erase::Block64K
+                        };
+                        self.flash.start_erase(addr, erase);
                     }
                 }
                 self.flash.set_wel(false);
@@ -767,42 +808,35 @@ impl IntelSpiState {
     }
 
     fn poll_pending(&mut self) {
-        let ready = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| self.clock.now() >= p.complete_at_ns);
-        if !ready {
-            return;
+        let now = self.clock.now();
+        let done = |cycle: &mut PendingCycle| now >= cycle.complete_at_ns;
+        if let Some(cycle) = self.pending_hw.take_if(done) {
+            self.hsfs &= !HSFS_SCIP;
+            self.hsfs |= 1 << 0; // FDONE
+            if cycle.fcerr {
+                self.hsfs |= 1 << 1; // FCERR
+            }
+            if cycle.ael {
+                self.hsfs |= 1 << 2; // AEL
+            }
+            self.receive(cycle.read_data);
         }
-        let Some(p) = self.pending.take() else {
-            return;
-        };
-        if let Some(bytes) = p.read_data {
-            for (i, &b) in bytes.iter().enumerate().take(64) {
-                self.fdata[i] = b;
+        if let Some(cycle) = self.pending_sw.take_if(done) {
+            self.ssfs &= !SSFS_SCIP;
+            self.ssfs |= 1 << 2; // FDONE
+            if cycle.fcerr {
+                self.ssfs |= 1 << 3; // FCERR
             }
+            if cycle.ael {
+                self.ssfs |= 1 << 4; // AEL
+            }
+            self.receive(cycle.read_data);
         }
-        match p.kind {
-            CycleKind::Hw => {
-                self.hsfs &= !(1 << 5); // clear SCIP
-                self.hsfs |= 1 << 0; // FDONE
-                if p.fcerr {
-                    self.hsfs |= 1 << 1; // FCERR
-                }
-                if p.ael {
-                    self.hsfs |= 1 << 2; // AEL
-                }
-            }
-            CycleKind::Sw => {
-                self.ssfs &= !(1 << 0); // clear SCIP
-                self.ssfs |= 1 << 2; // FDONE
-                if p.fcerr {
-                    self.ssfs |= 1 << 3; // FCERR
-                }
-                if p.ael {
-                    self.ssfs |= 1 << 4; // AEL
-                }
-            }
+    }
+
+    fn receive(&mut self, data: Option<Vec<u8>>) {
+        for (slot, byte) in self.fdata.iter_mut().zip(data.unwrap_or_default()) {
+            *slot = byte;
         }
     }
 
@@ -1006,6 +1040,7 @@ pub struct IntelSpiController {
 
 impl IntelSpiController {
     pub fn new(config: IntelSpiConfig, flash: NorFlash, clock: Clock) -> Self {
+        flash.set_clock(clock.clone());
         Self {
             state: Rc::new(RefCell::new(IntelSpiState::new(config, flash, clock))),
         }
@@ -1057,11 +1092,10 @@ impl IntelSpiController {
     }
 
     pub fn next_event_ns(&self) -> Option<u64> {
-        self.state
-            .borrow()
-            .pending
-            .as_ref()
-            .map(|p| p.complete_at_ns)
+        let state = self.state.borrow();
+        let cycles = [&state.pending_hw, &state.pending_sw];
+        let ends = cycles.into_iter().flatten().map(|p| p.complete_at_ns);
+        ends.min()
     }
 
     /// What the controller and the flash behind it object to.

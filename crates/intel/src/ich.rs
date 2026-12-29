@@ -679,6 +679,7 @@ impl IchSouthbridge {
         let ata_secondary_irq = Line::new();
         let jedec_id = SpiFlash::default_jedec_id(flash.len());
         let flash = SpiFlash::new(flash, jedec_id);
+        flash.nor().set_clock(clock.clone());
         let spi = match generation {
             IchGeneration::Ich7 => IchSpi::Ich7(Box::new(Ich7Spi::new(flash.clone()))),
             IchGeneration::Ich8 => IchSpi::Ich8(Box::new(Ich8Spi::new(flash.clone()))),

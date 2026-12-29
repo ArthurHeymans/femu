@@ -7,6 +7,7 @@ use std::ops::Range;
 use femu_bus::Clock;
 
 use crate::flash::{NorFlash, NorFlashInner};
+use crate::violation::SpiViolation;
 
 /// Times from the MT25QL512ABB datasheet (typical values).
 pub const PAGE_PROGRAM_NS: u64 = 120_000;
@@ -186,6 +187,27 @@ impl NorFlash {
         busy
     }
 
+    /// The first status register, with `WIP` while the chip is busy.
+    pub fn status_now(&self) -> u8 {
+        self.status() | u8::from(self.busy())
+    }
+
+    /// Whether the chip ignores `opcode` because it is busy. Records that.
+    pub fn ignores(&self, opcode: u8) -> bool {
+        // Status reads, and suspend, resume and reset, which this model lacks.
+        let accepted = matches!(
+            opcode,
+            0x05 | 0x15 | 0x35 | 0x70 | 0x75 | 0xb0 | 0x7a | 0x30 | 0x66 | 0x99
+        );
+        let ignored = !accepted && self.busy();
+        // A write enable is spent by then, so losing WRDI does no harm.
+        // MegaRAC sends it after every command.
+        if ignored && opcode != 0x04 {
+            self.record_violation(SpiViolation::CommandWhileBusy { opcode });
+        }
+        ignored
+    }
+
     /// When the chip is done with what it does.
     pub fn busy_until(&self) -> u64 {
         self.inner.borrow().progress.busy_until
@@ -236,10 +258,31 @@ impl NorFlash {
         Some(range)
     }
 
-    /// The chip is busy with a write of its status registers.
-    pub fn start_write_status(&self) {
+    /// Sends the write enable for `opcode`, as controllers do that sequence
+    /// commands themselves. Returns whether the chip takes both.
+    pub fn enable_write(&self, opcode: u8) -> bool {
+        let taken = !self.ignores(opcode);
+        if taken {
+            self.set_wel(true);
+        }
+        taken
+    }
+
+    /// A write of the first status register, unless the chip is busy.
+    pub fn start_write_status(&self, value: u8) {
+        if self.inner.borrow().progress.ready() {
+            self.write_status(value);
+            self.start_write_registers();
+        }
+    }
+
+    /// The chip is busy with a write of status registers that the caller keeps.
+    pub fn start_write_registers(&self) {
         self.set_wel(false);
-        self.inner.borrow_mut().progress.begin(WRITE_STATUS_NS);
+        let progress = &mut self.inner.borrow_mut().progress;
+        if progress.ready() {
+            progress.begin(WRITE_STATUS_NS);
+        }
     }
 
     /// Lose power in the `n`th program or erase from now, when `fraction` of

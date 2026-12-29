@@ -183,7 +183,7 @@ impl FmcInner {
             self.start_program(addr, &data);
         }
         if let SpiPhase::WriteStatus { .. } = self.phase {
-            self.flash.start_write_status();
+            self.flash.start_write_registers();
         }
         self.program.clear();
         self.phase = SpiPhase::Idle;
@@ -215,7 +215,7 @@ impl FmcInner {
         match self.phase {
             SpiPhase::Idle => {
                 // A busy chip ignores everything except status / flag status reads.
-                if self.flash.busy() && !matches!(byte, 0x05 | 0x15 | 0x35 | 0x70) {
+                if self.flash.ignores(byte) {
                     self.phase = SpiPhase::Done;
                     return;
                 }

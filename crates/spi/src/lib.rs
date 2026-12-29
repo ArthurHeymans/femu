@@ -217,6 +217,78 @@ mod tests {
         )));
     }
 
+    /// The status register is the only thing that tells AMD firmware when the
+    /// chip is done.
+    #[test]
+    fn amd_firmware_has_to_wait_for_the_chip() {
+        let clock = Clock::new();
+        let flash = NorFlash::new_erased(16 << 20, NorFlashConfig::w25q128jv());
+        let mut spi =
+            AmdSpi100Controller::new(AmdSpi100Config::sp3(0), flash.clone(), clock.clone());
+        let mut run = |opcode: u64, tx: &[u8], rx: u64| {
+            for (at, &byte) in (0x80..).zip(tx) {
+                spi.write(at, Width::B1, byte.into());
+            }
+            spi.write(0x45, Width::B1, opcode);
+            spi.write(0x48, Width::B1, tx.len() as u64);
+            spi.write(0x4b, Width::B1, rx);
+            spi.write(0x47, Width::B1, 0x80);
+            spi.read(0x80 + tx.len() as u64, Width::B1)
+        };
+        run(0x06, &[], 0);
+        run(0xd8, &[0, 0, 0], 0);
+        assert_eq!(run(0x05, &[], 1), 1, "WIP");
+        run(0x06, &[], 0);
+        run(0x02, &[0, 0, 0, 0xaa], 0);
+        assert_eq!(flash.snapshot(0, 1), [0xff], "ignored");
+        assert_eq!(
+            flash.take_violations(),
+            [0x06, 0x02].map(|opcode| SpiViolation::CommandWhileBusy { opcode })
+        );
+        clock.advance(Erase::Block64K.duration_ns());
+        assert_eq!(run(0x05, &[], 1), 0);
+        run(0x06, &[], 0);
+        run(0x02, &[0, 0, 0, 0xaa], 0);
+        assert_eq!(flash.snapshot(0, 1), [0xaa]);
+        assert_eq!(flash.take_violations(), []);
+    }
+
+    #[test]
+    fn intel_hardware_sequencing_waits_for_the_chip() {
+        let clock = Clock::new();
+        let flash = NorFlash::new_erased(16 << 20, NorFlashConfig::w25q128jv());
+        let mut cfg = IntelSpiConfig::pch100_visible();
+        cfg.bios_cntl_init = BIOS_CNTL_BWE;
+        cfg.cycle_delay_ns = 0;
+        (cfg.flockdn, cfg.sseq_lockdn) = (false, false);
+        let mut spi = IntelSpiController::new(cfg, flash.clone(), clock.clone());
+        let (scip, done) = (1 << 5, 1);
+        for (cycle, duration) in [
+            ((3 << 8) | (2 << 1), PAGE_PROGRAM_NS),
+            (3 << 1, Erase::Sector4K.duration_ns()),
+        ] {
+            spi.write(0x04, Width::B2, done);
+            spi.write(0x08, Width::B4, 0x2000);
+            spi.write(0x06, Width::B2, cycle | 1);
+            assert_eq!(spi.read(0x04, Width::B2) & (scip | done), scip);
+            clock.advance(duration);
+            assert_eq!(spi.read(0x04, Width::B2) & (scip | done), done);
+        }
+        assert_eq!((flash.program_count(), flash.erase_count()), (1, 1));
+        assert_eq!(spi.take_violations(), []);
+
+        // A software cycle meanwhile does not end it. RDSR is in the menu.
+        spi.write(0xa8, Width::B1, 0x05);
+        spi.write(0x04, Width::B2, done);
+        spi.write(0x06, Width::B2, (3 << 1) | 1);
+        spi.write(0xa1, Width::B2, 1 << 14 | 1 << 1);
+        assert_eq!(spi.read(0xa0, Width::B1) & 0b101, 0b100, "FDONE");
+        assert_eq!(spi.read(0x10, Width::B1), 1, "WIP");
+        assert_eq!(spi.read(0x04, Width::B2) & (scip | done), scip);
+        clock.advance(Erase::Sector4K.duration_ns());
+        assert_eq!(spi.read(0x04, Width::B2) & (scip | done), done);
+    }
+
     #[test]
     fn amd_spi100_wrapped_bounds_rom_page_and_restricted_lock() {
         let clock = Clock::new();

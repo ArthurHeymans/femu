@@ -3658,12 +3658,13 @@ mod tests {
 
     #[test]
     fn fch_spi_jedec_program_and_erase_share_flash_backing() {
+        let clock = Clock::new();
         let backing = NorFlash::new_erased(32 * 1024 * 1024, NorFlashConfig::w25q256jv());
         backing.set_ext_addr(1);
         backing.set_four_byte_mode(true);
         let mut cfg = AmdSpi100Config::phoenix();
         cfg.cycle_delay_ns = 0;
-        let mut spi = AmdSpi100Controller::new(cfg, backing.clone(), Clock::new());
+        let mut spi = AmdSpi100Controller::new(cfg, backing.clone(), clock.clone());
         let read_byte = |off: u32| {
             let mut b = [0u8; 1];
             backing.read_raw(off, &mut b);
@@ -3718,6 +3719,7 @@ mod tests {
         spi.write(0x47, Width::B1, 1 << 7);
         assert_eq!(read_byte(0x0100_2000), 0x5a);
         assert_eq!(read_byte(0x0100_2001), 0xa5);
+        clock.advance(femu_spi::PAGE_PROGRAM_NS);
 
         // WREN + 4K Sector Erase (0x20) restores 0xff.
         spi.write(0x45, Width::B1, 0x06);
@@ -3731,6 +3733,7 @@ mod tests {
         spi.write(0x48, Width::B1, 3);
         spi.write(0x47, Width::B1, 1 << 7);
         assert_eq!(read_byte(0x0100_2000), 0xff);
+        clock.advance(femu_spi::Erase::Sector4K.duration_ns());
 
         // 32 MiB flash advertises SPI_ROM_ADDR32_CTRL0 (0x50 bit 0).
         assert_eq!(spi.read(0x50, Width::B1) & 1, 1);
@@ -3759,6 +3762,7 @@ mod tests {
             [read_byte(0x0048_5000), read_byte(0x0048_5001)],
             [0x41, 0x50]
         );
+        clock.advance(femu_spi::PAGE_PROGRAM_NS);
 
         spi.write(0x45, Width::B1, 0x03);
         spi.write(0x80, Width::B1, 0x00);
@@ -4348,11 +4352,12 @@ mod tests {
 
     #[test]
     fn fch_spi_enforces_wren_restricted_cmd_rom_armor_and_ab_slot_bounds() {
+        let clock = Clock::new();
         let backing = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
         let mut cfg = AmdSpi100Config::phoenix();
         cfg.cycle_delay_ns = 0;
         cfg.protected_ranges = vec![("active_slot_A".into(), 0x10_0000..0x20_0000)];
-        let mut spi = AmdSpi100Controller::new(cfg, backing.clone(), Clock::new());
+        let mut spi = AmdSpi100Controller::new(cfg, backing.clone(), clock.clone());
         let read_byte = |off: u32| {
             let mut b = [0u8; 1];
             backing.read_raw(off, &mut b);
@@ -4400,6 +4405,7 @@ mod tests {
         spi.write(0x48, Width::B1, 4);
         spi.write(0x47, Width::B1, 0x80);
         assert_eq!(read_byte(0x30_0000), 0x55);
+        clock.advance(femu_spi::PAGE_PROGRAM_NS);
 
         // 4. SPI_RestrictedCmd (0x04) blocks matching opcode (0x20 = 4K erase).
         spi.write(0x04, Width::B1, 0x20);
