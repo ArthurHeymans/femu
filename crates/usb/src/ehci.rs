@@ -303,7 +303,14 @@ pub struct EhciController {
     configflag: u32,
 
     endpoints: Endpoints,
+    /// When the present microframe began.
     last_frame_ns: u64,
+    /// Microframes run since power-on; `FRINDEX` is its low 14 bits once
+    /// software set it.
+    microframe: u64,
+    /// The last microframe in which each schedule ran, while it is enabled.
+    periodic_walked: Option<u64>,
+    async_walked: Option<u64>,
 }
 
 impl EhciController {
@@ -349,6 +356,9 @@ impl EhciController {
             configflag: 0,
             endpoints: Endpoints::default(),
             last_frame_ns: 0,
+            microframe: 0,
+            periodic_walked: None,
+            async_walked: None,
         }
     }
 
@@ -550,6 +560,8 @@ impl EhciController {
         self.usbsts_w1c.set(0);
         self.usbintr = 0;
         self.frindex = 0;
+        self.periodic_walked = None;
+        self.async_walked = None;
         self.ctrldssegment = 0;
         self.periodiclistbase = 0;
         self.asynclistaddr = 0;
@@ -579,6 +591,27 @@ impl EhciController {
         }
     }
 
+    /// Counts the microframes since the last look. `FRINDEX` counts only
+    /// while the controller runs (EHCI 1.0 §2.3.4).
+    fn advance_frames(&mut self) {
+        let now = self.clock.now();
+        if !self.usbcmd.is_set(UsbCmd::RUN) || now < self.last_frame_ns + MICROFRAME_NS {
+            return;
+        }
+        let steps = (now - self.last_frame_ns) / MICROFRAME_NS;
+        self.last_frame_ns += steps * MICROFRAME_NS;
+        self.microframe += steps;
+        self.frindex = self.frindex.wrapping_add(steps as u32) & 0x3fff;
+    }
+
+    fn periodic_enabled(&self) -> bool {
+        self.usbcmd.is_set(UsbCmd::PERIODIC_EN) && self.periodiclistbase != 0
+    }
+
+    fn async_enabled(&self) -> bool {
+        self.usbcmd.is_set(UsbCmd::ASYNC_EN) && self.asynclistaddr != 0
+    }
+
     pub fn process(&mut self, port: &mut DmaPort<'_>) {
         let now = self.clock.now();
         self.bus.borrow_mut().tick(now);
@@ -586,24 +619,45 @@ impl EhciController {
         if !self.usbcmd.is_set(UsbCmd::RUN) {
             return;
         }
+        self.advance_frames();
 
-        if now >= self.last_frame_ns + MICROFRAME_NS {
-            let steps = ((now - self.last_frame_ns) / MICROFRAME_NS) as u32;
-            self.last_frame_ns += u64::from(steps) * MICROFRAME_NS;
-            self.frindex = self.frindex.wrapping_add(steps) & 0x3fff;
+        // The controller runs the periodic schedule at the start of each
+        // microframe and the asynchronous one in the time left (EHCI 1.0
+        // §4.4). Microframes since the last look run one after another; a
+        // schedule that was just enabled starts with the present one.
+        if self.periodic_enabled() {
+            use UsbCmd::FRAME_LIST_SIZE::Value::{Entries256, Entries512, Entries1024};
+            let list_len: u64 = match self.usbcmd.read_as_enum(UsbCmd::FRAME_LIST_SIZE) {
+                Some(Entries512) => 512,
+                Some(Entries256) => 256,
+                Some(Entries1024) | None => 1024,
+            };
+            let first = self
+                .periodic_walked
+                .map_or(self.microframe, |walked| walked + 1)
+                .max(self.microframe.saturating_sub(8 * list_len - 1));
+            for microframe in first..=self.microframe {
+                let behind = (self.microframe - microframe) as u32;
+                let frindex = self.frindex.wrapping_sub(behind) & 0x3fff;
+                self.process_periodic_schedule(port, frindex, list_len as u32);
+            }
+            self.periodic_walked = Some(self.microframe);
+        } else {
+            self.periodic_walked = None;
         }
 
-        if self.usbcmd.is_set(UsbCmd::ASYNC_EN) && self.asynclistaddr != 0 {
-            self.process_async_schedule(port);
+        if self.async_enabled() {
+            if self.async_walked != Some(self.microframe) {
+                self.process_async_schedule(port);
+            }
+            self.async_walked = Some(self.microframe);
+        } else {
+            self.async_walked = None;
         }
 
         if self.usbcmd.is_set(UsbCmd::ASYNC_ADVANCE_DOORBELL) {
             self.usbcmd.modify(UsbCmd::ASYNC_ADVANCE_DOORBELL::CLEAR);
             self.usbsts_w1c.modify(UsbSts::ASYNC_ADVANCE::SET);
-        }
-
-        if self.usbcmd.is_set(UsbCmd::PERIODIC_EN) && self.periodiclistbase != 0 {
-            self.process_periodic_schedule(port);
         }
     }
 
@@ -622,7 +676,7 @@ impl EhciController {
             let Some(next_link) = self.dma.read_u32(port, "ehci_qh_link", qh_addr, 32) else {
                 break;
             };
-            self.execute_qh(port, qh_addr, false);
+            self.execute_qh(port, qh_addr, None);
             if terminates(next_link) {
                 self.violations
                     .push(Violation::EhciAsyncNotCircular { qh_addr });
@@ -636,14 +690,9 @@ impl EhciController {
         }
     }
 
-    fn process_periodic_schedule(&mut self, port: &mut DmaPort<'_>) {
-        use UsbCmd::FRAME_LIST_SIZE::Value::{Entries256, Entries512, Entries1024};
-        let list_len = match self.usbcmd.read_as_enum(UsbCmd::FRAME_LIST_SIZE) {
-            Some(Entries512) => 512,
-            Some(Entries256) => 256,
-            Some(Entries1024) | None => 1024,
-        };
-        let frame = (self.frindex >> 3) % list_len;
+    /// Runs the periodic schedule for the microframe `frindex`.
+    fn process_periodic_schedule(&mut self, port: &mut DmaPort<'_>, frindex: u32, list_len: u32) {
+        let frame = (frindex >> 3) % list_len;
         let entry_addr = self.seg_addr(self.periodiclistbase) + u64::from(frame) * 4;
         let Some(mut link) = self.dma.read_u32(port, "ehci_frame_list", entry_addr, 4) else {
             return;
@@ -660,12 +709,15 @@ impl EhciController {
             let Some(next_link) = self.dma.read_u32(port, "ehci_pqh_link", qh_addr, 32) else {
                 break;
             };
-            self.execute_qh(port, qh_addr, true);
+            self.execute_qh(port, qh_addr, Some((frindex & 7) as u8));
             link = next_link;
         }
     }
 
-    fn execute_qh(&mut self, port: &mut DmaPort<'_>, qh_addr: u64, periodic: bool) {
+    /// Runs the queue head at `qh_addr`: one in the periodic schedule in
+    /// `microframe`, or one in the asynchronous schedule with `None`.
+    fn execute_qh(&mut self, port: &mut DmaPort<'_>, qh_addr: u64, microframe: Option<u8>) {
+        let periodic = microframe.is_some();
         let Some(ep_chars) = self.dma.read_u32(port, "ehci_qh_chars", qh_addr + 4, 4) else {
             return;
         };
@@ -767,6 +819,14 @@ impl EhciController {
                     port_num,
                 });
             }
+        }
+
+        // A periodic queue head starts its transaction only in the
+        // microframes its S-mask selects (EHCI 1.0 §4.10.2, §4.12.2).
+        if let Some(microframe) = microframe
+            && s_mask & 1 << microframe == 0
+        {
+            return;
         }
 
         let mut toggle = overlay.is_set(QtdToken::TOGGLE);
@@ -973,7 +1033,10 @@ impl Device for EhciController {
             0x20 => self.usbcmd.get(),
             0x24 => self.usbsts(),
             0x28 => self.usbintr,
-            0x2c => self.frindex,
+            0x2c => {
+                self.advance_frames();
+                self.frindex
+            }
             0x30 => self.ctrldssegment,
             0x34 => self.periodiclistbase,
             0x38 => self.asynclistaddr,
@@ -997,6 +1060,11 @@ impl Device for EhciController {
                     }
                     self.hcreset();
                 } else {
+                    self.advance_frames();
+                    if command.is_set(UsbCmd::RUN) && !self.usbcmd.is_set(UsbCmd::RUN) {
+                        // The microframe starts when the controller does.
+                        self.last_frame_ns = self.clock.now();
+                    }
                     self.usbcmd = command;
                 }
             }
@@ -1131,5 +1199,66 @@ mod tests {
         // No device answers, so the controller halts the qTD.
         assert!(token.is_set(QtdToken::HALTED) && !token.is_set(QtdToken::ACTIVE));
         assert!(ehci.take_violations().is_empty());
+    }
+
+    /// A frame list whose every entry links one interrupt queue head with
+    /// S-mask `s_mask` and an active IN qTD for a device nobody plugged in.
+    fn periodic_schedule(s_mask: u32) -> Ram {
+        let mut ram = Ram::new(0x5000);
+        for frame in 0..1024 {
+            ram.write(0x1000 + frame * 4, Width::B4, 0x3002);
+        }
+        ram.write(0x3000, Width::B4, 1);
+        ram.write(0x3004, Width::B4, 2 << 12);
+        ram.write(0x3008, Width::B4, s_mask.into());
+        ram.write(0x3010, Width::B4, 0x4000);
+        ram.write(0x4000, Width::B4, 1);
+        ram.write(0x4004, Width::B4, 1);
+        let token = QtdToken::ACTIVE::SET + QtdToken::PID::In;
+        ram.write(0x4008, Width::B4, token.value.into());
+        ram
+    }
+
+    fn qtd_done(ram: &mut Ram) -> bool {
+        let token = Reg::<u32, QtdToken::Register>::new(ram.read(0x4008, Width::B4) as u32);
+        !token.is_set(QtdToken::ACTIVE)
+    }
+
+    #[test]
+    fn a_periodic_queue_head_waits_for_its_microframe() {
+        let clock = Clock::new();
+        let mut ehci = EhciController::new(EhciConfig::intel_pch(1), clock.clone());
+        let mut ram = periodic_schedule(1 << 3);
+        ehci.write(0x34, Width::B4, 0x1000);
+        ehci.write(0x20, Width::B4, 0x11); // RUN, periodic schedule
+        ehci.process(&mut DmaPort::new(&mut ram, true));
+        assert!(!qtd_done(&mut ram), "microframe 0 is not in the S-mask");
+
+        // Ticks that come late still run every microframe in between.
+        clock.advance(2 * MICROFRAME_NS);
+        ehci.process(&mut DmaPort::new(&mut ram, true));
+        assert!(
+            !qtd_done(&mut ram),
+            "microframes 1 and 2 are not in the S-mask"
+        );
+        clock.advance(2 * MICROFRAME_NS);
+        ehci.process(&mut DmaPort::new(&mut ram, true));
+        assert!(qtd_done(&mut ram), "microframe 3 is");
+    }
+
+    #[test]
+    fn frindex_counts_only_while_the_controller_runs() {
+        let clock = Clock::new();
+        let mut ehci = EhciController::new(EhciConfig::intel_pch(1), clock.clone());
+        clock.advance(FRAME_NS);
+        ehci.write(0x20, Width::B4, 0x01);
+        clock.advance(FRAME_NS);
+        assert_eq!(ehci.read(0x2c, Width::B4), 8);
+        ehci.write(0x20, Width::B4, 0x00);
+        clock.advance(FRAME_NS);
+        assert_eq!(ehci.read(0x2c, Width::B4), 8);
+        ehci.write(0x20, Width::B4, 0x01);
+        clock.advance(MICROFRAME_NS);
+        assert_eq!(ehci.read(0x2c, Width::B4), 9);
     }
 }
