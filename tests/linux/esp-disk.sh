@@ -11,6 +11,7 @@ out=${3:?new disk image path}
 [[ ! -e $out ]] || { echo "refusing to overwrite $out" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$build/femu-init"
+build=$(cd "$build" && pwd)
 as --64 -o "$build/femu-init/init.o" "$here/init64.S"
 ld -m elf_x86_64 -z noexecstack -o "$build/femu-init/init" "$build/femu-init/init.o"
 printf 'dir /dev 755 0 0\nnod /dev/console 600 0 0 c 5 1\nfile /init %s 755 0 0\n' \
