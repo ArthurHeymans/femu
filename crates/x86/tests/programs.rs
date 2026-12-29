@@ -250,6 +250,32 @@ fn x87_compares_set_the_status_word_and_pop() {
     assert_eq!(cpu.fpu_sw >> 11 & 7, 0, "every operand was popped");
 }
 
+/// PUNPCKxx and PSHUFB share mnemonics between their MMX and XMM forms. The
+/// MMX form works on 8 bytes and leaves the XMM register of that number alone.
+#[test]
+fn mmx_unpack_and_shuffle_leave_xmm_registers_alone() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.punpcklbw(mm0, mm1)?;
+        a.punpckhwd(mm2, mm1)?;
+        a.pshufb(mm3, mm4)?;
+        a.hlt()?;
+        Ok(())
+    });
+    let xmm = std::array::from_fn(|i| 0xaaaa_0000 + i as u128);
+    cpu.xmm = xmm;
+    cpu.mm[0] = 0x0706_0504_0302_0100;
+    cpu.mm[1] = 0x1716_1514_1312_1110;
+    cpu.mm[2] = 0x0706_0504_0302_0100;
+    cpu.mm[3] = 0x0706_0504_0302_0100;
+    // Reverses the bytes. Bit 3 of an index is ignored; bit 7 stores zero.
+    cpu.mm[4] = 0x8101_0203_0405_060f;
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(cpu.mm[0], 0x1303_1202_1101_1000);
+    assert_eq!(cpu.mm[2], 0x1716_0706_1514_0504);
+    assert_eq!(cpu.mm[3], 0x0001_0203_0405_0607);
+    assert_eq!(cpu.xmm, xmm);
+}
+
 /// CMPXCHG8B, which 32-bit code uses for 64-bit atomics.
 #[test]
 fn compare_and_exchange_eight_bytes() {
@@ -1045,7 +1071,7 @@ fn long_mode_page_fault_swapgs_and_syscall_sysret() {
 }
 
 #[test]
-fn compat_mode_sysret_uses_16byte_idt_gate() {
+fn compat_mode_sysret_and_int_through_16byte_idt_gates() {
     use femu_x86::{Segment, Table};
 
     let mut env = Flat {
@@ -1137,6 +1163,18 @@ fn compat_mode_sysret_uses_16byte_idt_gate() {
     // IRETQ returns cleanly back to compat-mode ring 3.
     step(&mut cpu, &mut env).unwrap();
     assert_eq!((cpu.ip, cpu.cpl()), (0x1_1002, 3));
+
+    // Ring 3 may not call a DPL 0 gate: #GP names the IDT entry, and the
+    // processor stays in ring 3. An external interrupt ignores the gate's DPL.
+    put_u64(&mut env.ram, 0x6000 + 0x80 * 16, gate_lo & !(3 << 45));
+    cpu.ip = 0x1_1000;
+    assert_eq!(
+        cpu.step(&mut env),
+        Err(Trap::Fault(Fault::GeneralProtection(0x80 << 3 | 2)))
+    );
+    assert_eq!((cpu.ip, cpu.cpl()), (0x1_1000, 3));
+    cpu.interrupt(&mut env, 0x80).unwrap();
+    assert_eq!((cpu.ip, cpu.cpl()), (0x1_2000, 0));
 }
 
 #[test]
