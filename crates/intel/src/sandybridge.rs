@@ -733,6 +733,12 @@ impl Chipset for SandyBridge {
         self.ich.ioapic.eoi(vector);
     }
 
+    fn summary(&self) -> Vec<String> {
+        let mut lines = self.gfxvt.summary("gfxvt");
+        lines.extend(self.vtvc0.summary("vtvc0"));
+        lines
+    }
+
     fn acknowledge_interrupt(&mut self) -> u8 {
         self.ich.acknowledge_interrupt()
     }

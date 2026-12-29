@@ -202,6 +202,11 @@ pub trait Chipset {
     /// Add device-specific gaps once at the end of each boot, before reset.
     fn report_gaps(&self, _audit: &mut Audit) {}
 
+    /// Lines about the chipset's state for the end-of-run report.
+    fn summary(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Drains high-level chipset trace events (such as decoded mailbox
     /// doorbells and buffer summaries) to be written to the machine trace log.
     fn take_trace_events(&mut self) -> Vec<String> {
