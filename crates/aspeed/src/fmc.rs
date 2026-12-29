@@ -6,30 +6,16 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use femu_bus::{Clock, Device, Line, Width};
-use femu_spi::{NorFlash, NorFlashConfig, SpiViolation};
+use femu_spi::{Erase, NorFlash, NorFlashConfig, SpiViolation};
 
 /// FMC00 bit 16: writes to CE0 are enabled. The loader clears it, and the
 /// controller only executes user-mode commands (and turns window writes into
 /// programs) while it is set.
 const CE0_WRITE_ENABLE: u32 = 1 << 16;
 
-/// Time the chip is busy, from the MT25QL512ABB datasheet (typical values).
-const PAGE_PROGRAM_NS: u64 = 120_000;
-const ERASE_4K_NS: u64 = 50_000_000;
-const ERASE_32K_NS: u64 = 100_000_000;
-const ERASE_64K_NS: u64 = 150_000_000;
-/// From the W25Q01JV datasheet.
-const WRITE_STATUS_NS: u64 = 10_000_000;
-const CHIP_ERASE_NS: u64 = 153_000_000_000;
 /// Software that found the chip busy this often in a row waits for it. Fewer
 /// may only be a look at what the chip does.
 const BUSY_POLLS: u32 = 8;
-
-/// Program page of the chip: a program wraps inside it.
-const PAGE: usize = 256;
-/// Deterministic OR mask applied to unfinished erase bytes on power loss.
-/// Because it only sets bits, a torn byte can still equal the old byte or `0xff`.
-const TEAR_ERASE_MASK: u8 = 0xa5;
 
 /// Flag status register (opcode 0x70) bits of Micron chips.
 const FLAG_READY: u8 = 1 << 7;
@@ -73,37 +59,6 @@ const DMA_REQUEST_GRANTED: u32 = 1 << 31 | 1 << 30;
 const INTR_DMA_ENABLE: u32 = 1 << 3;
 /// AST2700 `SPI08`: the DMA interrupt itself, cleared by a one.
 const INTR_DMA_IRQ: u32 = 1 << 19;
-
-/// Power cut state for the Nth program or erase, `fraction` of which is done.
-#[derive(Clone, Copy)]
-enum CutState {
-    None,
-    Armed { remaining: u32, fraction: f64 },
-    Fired,
-}
-
-/// A program or erase the chip is busy with. Its effect on the array is
-/// applied at once; the old bytes are kept to undo what a power cut stops.
-enum InFlight {
-    Program {
-        /// Page start offset (aligned to [`PAGE`]).
-        page: usize,
-        /// Start offset within the page.
-        first_off: usize,
-        /// Number of bytes written in this program (capped at [`PAGE`]).
-        len: usize,
-        /// Snapshot of the full page before the program.
-        old: Vec<u8>,
-        start: u64,
-        end: u64,
-    },
-    Erase {
-        addr: usize,
-        old: Vec<u8>,
-        start: u64,
-        end: u64,
-    },
-}
 
 /// SPI NOR User Mode transaction phase (prevents impossible flag combinations).
 enum SpiPhase {
@@ -175,20 +130,14 @@ struct FmcInner {
     pending_dma: Option<FmcDmaOp>,
     /// SPI NOR state machine for User Mode transactions.
     four_byte: bool,
-    wel: bool,
     phase: SpiPhase,
     /// Page program data collected while CS# is low.
     program: Vec<u8>,
-    clock: Option<Clock>,
     /// Controller variant (`Ast2500` enforces `FMC00` bit 16 and `FMCA8` locks).
     kind: FmcKind,
-    busy_until: u64,
     /// Status reads in a row that found the chip busy.
     busy_polls: u32,
-    inflight: Option<InFlight>,
     flag: u8,
-    /// Power cut plan/status; once `Fired`, the chip ignores further programs and erases.
-    cut: CutState,
     /// `0x34`, `0x38`: CE1 and CE2 address decoding ranges.
     seg12: [u32; 2],
     /// What `0x30`, `0x34` and `0x38` hold after a reset, of an AST2500 or AST2400.
@@ -220,15 +169,6 @@ impl FmcInner {
         (self.ce0_ctrl & (1 << 2)) != 0
     }
 
-    fn now(&self) -> u64 {
-        self.clock.as_ref().map_or(0, Clock::now)
-    }
-
-    /// Whether a program or erase is still running.
-    fn busy(&self) -> bool {
-        self.now() < self.busy_until
-    }
-
     /// Whether a user-mode command reaches the chip: the AST2500 FMC only
     /// executes them with the CE write enable set (the loader's flash log
     /// sets it before each command).
@@ -243,178 +183,39 @@ impl FmcInner {
             self.start_program(addr, &data);
         }
         if let SpiPhase::WriteStatus { .. } = self.phase {
-            self.wel = false;
-            if self.clock.is_some() {
-                self.busy_until = self.now() + WRITE_STATUS_NS;
-            }
+            self.flash.start_write_status();
         }
         self.program.clear();
         self.phase = SpiPhase::Idle;
     }
 
-    fn begin_erase(&mut self, addr: usize, len: usize, duration: u64) {
-        let flash_len = self.flash.len();
-        let start = addr % flash_len;
-        let end = (start + len).min(flash_len);
-        // Without a clock the chip is as fast as the bus.
-        let duration = if self.clock.is_some() { duration } else { 0 };
-        let now = self.now();
-        self.inflight = Some(InFlight::Erase {
-            addr: start,
-            old: self.flash.snapshot(start, end - start),
-            start: now,
-            end: now + duration,
-        });
-        self.busy_until = now + duration;
-        self.busy_polls = 0;
-        for page in (start / 4096)..end.div_ceil(4096) {
-            self.dirty_pages.insert(page);
-        }
-    }
-
-    fn begin_program(&mut self, first: usize, len: usize, duration: u64) {
-        let flash_len = self.flash.len();
-        let page = first & !(PAGE - 1);
-        let page_len = PAGE.min(flash_len - page);
-        let duration = if self.clock.is_some() { duration } else { 0 };
-        let now = self.now();
-        self.inflight = Some(InFlight::Program {
-            page,
-            first_off: first - page,
-            len: len.min(page_len),
-            old: self.flash.snapshot(page, page_len),
-            start: now,
-            end: now + duration,
-        });
-        self.busy_until = now + duration;
-        self.busy_polls = 0;
-        self.dirty_pages.insert(page / 4096);
-    }
-
-    /// Cut the power if this was the planned program or erase, after its
-    /// effect on the array is in place.
-    fn maybe_cut(&mut self) {
-        if let CutState::Armed {
-            ref mut remaining,
-            fraction,
-        } = self.cut
-        {
-            *remaining -= 1;
-            if *remaining == 0 {
-                self.cut = CutState::Fired;
-                self.tear(fraction);
-            }
-        }
-    }
-
-    /// Undo what the running command has not done at `fraction` of its time.
-    /// Cells of an erase that did not finish read as neither the old nor
-    /// the new value.
-    fn tear(&mut self, fraction: f64) {
-        let Some(cur) = self.inflight.take() else {
-            return;
-        };
-        let fraction = fraction.clamp(0.0, 1.0);
-        match cur {
-            InFlight::Program {
-                page,
-                first_off,
-                len,
-                old,
-                ..
-            } => {
-                let done = (len as f64 * fraction) as usize;
-                let page_len = old.len();
-                for i in done..len {
-                    let off = (first_off + i) % page_len;
-                    self.flash.load_slice(page + off, &[old[off]]);
-                }
-            }
-            InFlight::Erase { addr, old, .. } => {
-                let done = (old.len() as f64 * fraction) as usize;
-                let rest: Vec<u8> = old[done..].iter().map(|&b| b | TEAR_ERASE_MASK).collect();
-                self.flash.load_slice(addr + done, &rest);
-            }
-        }
-        self.busy_until = 0;
-    }
-
-    /// Power goes away now: whatever the chip is busy with is cut short.
-    fn power_off(&mut self) {
-        let now = self.now();
-        let Some(cur) = &self.inflight else {
-            return;
-        };
-        let (start, end) = match *cur {
-            InFlight::Program { start, end, .. } | InFlight::Erase { start, end, .. } => {
-                (start, end)
-            }
-        };
-        if now >= end {
-            self.inflight = None;
-            return;
-        }
-        let fraction = (now - start) as f64 / (end - start) as f64;
-        self.tear(fraction);
-    }
-
-    fn settle(&mut self) {
-        if self.inflight.is_some() && !self.busy() {
-            self.inflight = None;
-        }
-    }
-
+    /// Starts a page program, unless the chip ignores it.
     fn start_program(&mut self, addr: usize, data: &[u8]) {
-        if data.is_empty()
-            || !self.wel
-            || matches!(self.cut, CutState::Fired)
-            || self.busy()
-            || self.flash.is_empty()
-        {
-            self.wel = false;
-            return;
-        }
-        self.wel = false;
-        let len = self.flash.len();
-        let first = addr % len;
-        let page = first & !(PAGE - 1);
-        let page_len = PAGE.min(len - page);
-        // The address wraps inside the page.
-        self.begin_program(first, data.len(), PAGE_PROGRAM_NS);
-        for (i, &b) in data.iter().enumerate() {
-            let at = page + (first - page + i) % page_len;
-            self.flash.program_raw(at as u32, &[b]);
-        }
-        self.maybe_cut();
+        let changed = self.flash.start_program(addr as u32, data);
+        self.started(changed);
     }
 
-    fn start_erase(&mut self, opcode: u8, addr: usize) {
-        self.settle();
-        if !self.wel || matches!(self.cut, CutState::Fired) || self.busy() || self.flash.is_empty()
-        {
-            return;
+    fn start_erase(&mut self, erase: Erase, addr: usize) {
+        let changed = self.flash.start_erase(addr as u32, erase);
+        self.started(changed);
+    }
+
+    fn started(&mut self, changed: Option<std::ops::Range<usize>>) {
+        if let Some(changed) = changed {
+            self.busy_polls = 0;
+            let pages = changed.start / 4096..changed.end.div_ceil(4096);
+            self.dirty_pages.extend(pages);
         }
-        self.wel = false;
-        let (size, ns) = match opcode {
-            0x20 | 0x21 => (4096, ERASE_4K_NS),
-            0x52 | 0x5c => (32768, ERASE_32K_NS),
-            _ => (65536, ERASE_64K_NS),
-        };
-        let base = (addr & !(size - 1)) % self.flash.len();
-        self.begin_erase(base, size, ns);
-        self.flash.erase_raw(base as u32, size);
-        self.maybe_cut();
     }
 
     fn spi_write_byte(&mut self, byte: u8) {
         if self.cs_inactive() {
             return;
         }
-        self.settle();
         match self.phase {
             SpiPhase::Idle => {
                 // A busy chip ignores everything except status / flag status reads.
-                if self.busy() && !matches!(byte, 0x05 | 0x15 | 0x35 | 0x70) {
+                if self.flash.busy() && !matches!(byte, 0x05 | 0x15 | 0x35 | 0x70) {
                     self.phase = SpiPhase::Done;
                     return;
                 }
@@ -422,11 +223,11 @@ impl FmcInner {
                     |explicit_4b: bool| if self.four_byte || explicit_4b { 4 } else { 3 };
                 self.phase = match byte {
                     0x06 => {
-                        self.wel = true;
+                        self.flash.set_wel(true);
                         SpiPhase::Done
                     }
                     0x04 => {
-                        self.wel = false;
+                        self.flash.set_wel(false);
                         SpiPhase::Done
                     }
                     0xb7 => {
@@ -442,19 +243,11 @@ impl FmcInner {
                         SpiPhase::Done
                     }
                     0x60 | 0xc7 => {
-                        if self.wel
-                            && !matches!(self.cut, CutState::Fired)
-                            && !self.flash.is_empty()
-                        {
-                            self.begin_erase(0, self.flash.len(), CHIP_ERASE_NS);
-                            self.flash.erase_chip();
-                            self.wel = false;
-                            self.maybe_cut();
-                        }
+                        self.start_erase(Erase::Chip, 0);
                         SpiPhase::Done
                     }
                     0x01 | 0x31 | 0x11 if self.is_winbond() => {
-                        if self.wel && !self.busy() {
+                        if self.flash.wel() && !self.flash.busy() {
                             // `0x01` may go on into the second register. The
                             // others write only their own.
                             let (register, last) = match byte {
@@ -514,11 +307,16 @@ impl FmcInner {
                 }
                 self.phase = match opcode {
                     0x20 | 0x21 | 0x52 | 0x5c | 0xd8 | 0xdc => {
-                        self.start_erase(opcode, next_addr);
+                        let erase = match opcode {
+                            0x20 | 0x21 => Erase::Sector4K,
+                            0x52 | 0x5c => Erase::Block32K,
+                            _ => Erase::Block64K,
+                        };
+                        self.start_erase(erase, next_addr);
                         SpiPhase::Done
                     }
                     0x02 | 0x12 => {
-                        if self.wel && !self.busy() {
+                        if self.flash.wel() && !self.flash.busy() {
                             SpiPhase::Program { addr: next_addr }
                         } else {
                             SpiPhase::Done
@@ -562,13 +360,16 @@ impl FmcInner {
 
     /// Notes whether a read of the window asks the chip if it is busy.
     fn count_poll(&mut self) {
-        self.settle();
         let status = matches!(
             self.phase,
             SpiPhase::ReadStatus { opcode: 0x05 } | SpiPhase::ReadFlag
         );
         if status && !self.cs_inactive() {
-            self.busy_polls = if self.busy() { self.busy_polls + 1 } else { 0 };
+            self.busy_polls = if self.flash.busy() {
+                self.busy_polls + 1
+            } else {
+                0
+            };
         }
     }
 
@@ -576,8 +377,7 @@ impl FmcInner {
         if self.cs_inactive() {
             return 0xff;
         }
-        self.settle();
-        let busy = self.busy();
+        let busy = self.flash.busy();
         match self.phase {
             SpiPhase::ReadId { ref mut pos } => {
                 let idx = *pos;
@@ -585,7 +385,7 @@ impl FmcInner {
                 *self.jedec_id.get(idx).unwrap_or(&0x00)
             }
             SpiPhase::ReadStatus { opcode } => match opcode {
-                0x05 => u8::from(busy) | u8::from(self.wel) << 1,
+                0x05 => u8::from(busy) | u8::from(self.flash.wel()) << 1,
                 0x35 => self.status[0],
                 0x15 => self.status[1],
                 _ => 0x00,
@@ -660,16 +460,11 @@ impl Fmc {
                 dma_checksum: 0,
                 pending_dma: None,
                 four_byte: false,
-                wel: false,
                 phase: SpiPhase::Idle,
                 program: Vec::new(),
-                clock: None,
                 kind: FmcKind::Generic,
-                busy_until: 0,
                 busy_polls: 0,
-                inflight: None,
                 flag: 0,
-                cut: CutState::None,
                 seg12: [0; 2],
                 reset_segments: SEGMENTS_AST2500,
                 cmd_filter: 0,
@@ -691,7 +486,7 @@ impl Fmc {
         let fmc = Self::new(flash, jedec_id);
         {
             let mut s = fmc.inner.borrow_mut();
-            s.clock = Some(clock);
+            s.flash.set_clock(clock);
             s.kind = FmcKind::Ast2500;
             s.ce_type = 0x8000_002a;
             s.ce0_seg = SEGMENTS_AST2500[0];
@@ -719,7 +514,7 @@ impl Fmc {
         let fmc = Self::from_nor_flash(flash);
         {
             let mut s = fmc.inner.borrow_mut();
-            s.clock = Some(clock);
+            s.flash.set_clock(clock);
             s.kind = FmcKind::Ast2700;
             s.irq = irq;
         }
@@ -738,14 +533,7 @@ impl Fmc {
     /// which is done; the chip then ignores further programs and erases, and
     /// the caller stops the machine when [`Fmc::cut_happened`] says so.
     pub fn plan_power_cut(&self, n: u32, fraction: f64) {
-        self.inner.borrow_mut().cut = if n > 0 {
-            CutState::Armed {
-                remaining: n,
-                fraction,
-            }
-        } else {
-            CutState::None
-        };
+        self.inner.borrow().flash.plan_power_cut(n, fraction);
     }
 
     /// When the chip will be done, if software does nothing but wait for that.
@@ -753,20 +541,20 @@ impl Fmc {
         let mut s = self.inner.borrow_mut();
         (s.busy_polls >= BUSY_POLLS).then(|| {
             s.busy_polls = 0;
-            s.busy_until
+            s.flash.busy_until()
         })
     }
 
     /// Whether the planned power cut happened.
     pub fn cut_happened(&self) -> bool {
-        matches!(self.inner.borrow().cut, CutState::Fired)
+        self.inner.borrow().flash.cut_happened()
     }
 
     /// Power off: a program or erase in progress stops where it is. Call it
     /// before reading the flash image of a machine that is not running any
     /// more.
     pub fn power_off(&self) {
-        self.inner.borrow_mut().power_off();
+        self.inner.borrow().flash.power_off();
     }
 
     /// What the flash chip recorded as violations of its contract, such as
@@ -1238,6 +1026,8 @@ impl Device for FmcFlashWindow {
 
 #[cfg(test)]
 mod tests {
+    use femu_spi::{PAGE_PROGRAM_NS, TEAR_ERASE_MASK};
+
     use super::*;
 
     /// An AST2500 FMC with an erased 64 MiB chip and a clock to run.
@@ -1351,7 +1141,7 @@ mod tests {
         ctrl.write(0x00, Width::B4, 0x8000_002a | WRITE_ENABLE);
         command(&mut ctrl, &mut win, &[0x06], &mut []);
         command(&mut ctrl, &mut win, &[0xd8, 0, 0, 0], &mut []);
-        let done = clock.now() + ERASE_64K_NS;
+        let done = clock.now() + Erase::Block64K.duration_ns();
         for _ in 1..BUSY_POLLS {
             assert_eq!(status(&mut ctrl, &mut win) & 1, 1);
             assert_eq!(fmc.take_poll(), None);
@@ -1377,7 +1167,7 @@ mod tests {
             0x01,
             "WREN while busy is ignored"
         );
-        clock.advance(ERASE_64K_NS);
+        clock.advance(Erase::Block64K.duration_ns());
         assert_eq!(status(&mut ctrl, &mut win), 0x00);
     }
 
@@ -1396,7 +1186,7 @@ mod tests {
             &[0xdc, 0x03, 0xe0, 0x00, 0x00],
             &mut [],
         );
-        clock.advance(ERASE_64K_NS / 2);
+        clock.advance(Erase::Block64K.duration_ns() / 2);
         fmc.power_off();
         let image = fmc.image();
         assert!(image[0x3e0_0000..0x3e0_8000].iter().all(|&b| b == 0xff));
