@@ -562,3 +562,28 @@ fn endbr_executes_as_nop_without_cet_ibt() {
     cpu64.step(&mut env).unwrap();
     assert_eq!(cpu64.ip, 0x1004);
 }
+
+#[test]
+fn rdssp_executes_as_nop_without_cet_ss() {
+    let base_features = FeatureSet::from_cpuid(|leaf, _sub| match leaf {
+        0 => [1, 0, 0, 0],
+        1 => [0, 0, 0, 1 << 0],
+        _ => [0; 4],
+    });
+    let mut env = Flat::new(0x1_0000);
+    let mut cpu64 = long64_cpu(base_features, &mut env);
+    // glibc setjmp: XOR EAX,EAX; RDSSPQ RAX (F3 48 0F 1E C8). RAX stays 0.
+    env.load(0x1000, &[0x31, 0xc0, 0xf3, 0x48, 0x0f, 0x1e, 0xc8]);
+    cpu64.step(&mut env).unwrap();
+    cpu64.step(&mut env).unwrap();
+    assert_eq!(cpu64.ip, 0x1007);
+    assert_eq!(cpu64.gpr[0], 0);
+
+    // RDSSPD ECX (F3 0F 1E C9) in 32-bit mode leaves ECX alone.
+    env.load(0x1000, &[0xf3, 0x0f, 0x1e, 0xc9]);
+    let mut cpu32 = protected32_cpu(base_features);
+    cpu32.gpr[1] = 0x1234_5678;
+    cpu32.step(&mut env).unwrap();
+    assert_eq!(cpu32.ip, 0x1004);
+    assert_eq!(cpu32.gpr[1], 0x1234_5678);
+}

@@ -487,6 +487,14 @@ impl Cpu {
         if matches!(instr.mnemonic(), Mnemonic::Endbr32 | Mnemonic::Endbr64) {
             return Ok(());
         }
+        // RDSSPD/RDSSPQ (F3 0F 1E /1) are in the same reserved NOP space and
+        // leave the register alone without CET_SS: glibc's setjmp zeroes RAX
+        // and reads the shadow stack pointer to see whether there is one.
+        if matches!(instr.mnemonic(), Mnemonic::Rdsspd | Mnemonic::Rdsspq)
+            && !self.features.has(Extension::CetSs)
+        {
+            return Ok(());
+        }
         // On Intel CPUs without CPUID.80000001H:ECX.PREFETCHW, PREFETCH/PREFETCHW
         // (0F 0D /r) are reserved NOP hints (SDM Vol. 2A/2B), not #UD.
         if self.vendor == CpuVendor::Intel
