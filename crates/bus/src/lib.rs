@@ -91,6 +91,7 @@ extern crate self as femu_bus;
 pub mod block;
 mod dma;
 mod fault;
+mod loans;
 mod map;
 mod mem;
 mod memory;
@@ -104,6 +105,7 @@ pub use fault::{Fault, FaultSpace, Faults};
 /// Implements [`Device`] for a struct from its `#[reg]` and `#[block]`
 /// fields. See the [crate documentation](crate#writing-a-device).
 pub use femu_derive::Device;
+pub use loans::{LoanUse, LoanViolation, Loans};
 pub use map::{AddressMap, Overlap, Unmapped};
 pub use mem::{Ram, Rom};
 pub use memory::{DmaTranslator, Fixed, Memory, Refused, Translated};

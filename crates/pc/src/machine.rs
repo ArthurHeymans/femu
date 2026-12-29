@@ -3,7 +3,7 @@
 
 use std::io;
 
-use femu_bus::{Clock, Device, FaultSpace, Faults, Hit, HitKind, Width};
+use femu_bus::{Clock, Device, FaultSpace, Faults, Hit, HitKind, Loans, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 use femu_x86::{Cpu, DecodeCache, Env, Outcome, Segment, Trap, seg};
 
@@ -161,6 +161,19 @@ pub struct System<C: Chipset> {
     trace_error: Option<io::Error>,
     /// Registers that are broken.
     pub faults: Faults,
+    /// Memory that belongs to a device for now. Loads and stores to RAM then
+    /// take the slow way. Code fetches are not checked, because the processor
+    /// reads past the code it executes.
+    loans: Option<Loans>,
+}
+
+impl<C: Chipset> System<C> {
+    /// Watches RAM loads and stores against `loans`, dropping cached fast-path
+    /// page entries so existing mappings cannot bypass the check.
+    pub fn set_loans(&mut self, loans: Loans) {
+        self.loans = Some(loans);
+        self.pages.forget();
+    }
 }
 
 /// Stalls of single processors at random, as cache misses, SMIs and different
@@ -276,6 +289,7 @@ impl<C: Chipset> Machine<C> {
                 smbase_written: false,
                 trace_error: None,
                 faults: Faults::default(),
+                loans: None,
             },
         }
     }
@@ -908,9 +922,17 @@ impl<C: Chipset> System<C> {
                 match (hit.kind, write) {
                     (HitKind::Ram, _) => {
                         let len = hit.device.bytes().map_or(0, <[u8]>::len);
+                        if let Some(loans) = &self.loans {
+                            let (cpu, at) = (self.current, &self.trace.at);
+                            loans.check(addr..addr + width.bytes(), access.write, || {
+                                format!("CPU {cpu} at {at}")
+                            });
+                        }
                         // Another processor may have its local APIC there.
                         let page = Some(addr & !0xfff);
-                        if (0..cores).all(|core| apic_page(&self.msrs, core) != page) {
+                        if self.loans.is_none()
+                            && (0..cores).all(|core| apic_page(&self.msrs, core) != page)
+                        {
                             self.pages.add_ram(addr, hit.offset, len, access);
                         }
                     }
@@ -1579,6 +1601,22 @@ mod tests {
 
     fn machine(code: &[(u16, &[u8])]) -> Machine<Minimal> {
         machine_with_cores(code, 1)
+    }
+
+    #[test]
+    fn lent_memory_is_watched_on_every_access() {
+        let mut system = machine(&[]).system;
+        let loans = Loans::default();
+        system.set_loans(loans.clone());
+        // The first access to a page would let later ones skip the chipset.
+        system.mem_write(0x1000, Width::B4, 0);
+        loans.lend(0, "buffer", 0x1100..0x1200, femu_bus::LoanUse::Writes);
+        system.mem_write(0x10fe, Width::B4, 0);
+        system.mem_read(0x11ff, Width::B1);
+        system.mem_read(0x1200, Width::B4);
+        let found: Vec<_> = loans.take_violations();
+        let found: Vec<_> = found.iter().map(|v| (v.addr, v.write)).collect();
+        assert_eq!(found, [(0x10fe, true), (0x11ff, false)]);
     }
 
     #[test]

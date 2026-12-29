@@ -212,7 +212,16 @@ where
         let usb_disk = setup::read_usb_disk(options)?;
         setup::attach_usb_devices(bus, usb_disk.as_deref(), !options.keys.is_empty())?;
     }
+    let sata_bdf = Bdf::new(0, 0x1f, 2);
+    let loans = options.check_dma.and_then(|latency| {
+        let sata = chipset.pci_endpoints.get_mut(&sata_bdf)?.as_any_mut();
+        let ahci = sata.downcast_mut::<femu_ahci::AhciController>()?;
+        Some(ahci.check_dma(latency))
+    });
     let mut machine = Machine::new(chipset, cpu, clock, trace);
+    if let Some(loans) = loans {
+        machine.system.set_loans(loans);
+    }
     load_optional_kernel(&mut machine, options, 256 << 20)?;
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
@@ -234,7 +243,6 @@ where
         }
         false
     })?;
-    let sata_bdf = Bdf::new(0, 0x1f, 2);
     let flash_snap = if options.save_flash.is_some() {
         machine.system.chipset.flash.snapshot()
     } else {
