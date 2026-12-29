@@ -8,7 +8,7 @@ use femu_bus::{Device, Width};
 use zerocopy::IntoBytes;
 use zerocopy::little_endian::U32;
 
-use crate::chip::Progress;
+use crate::chip::{Operation, Progress};
 use crate::violation::SpiViolation;
 
 /// Maximum x86 legacy top-of-4GiB memory-mapped SPI window size (16 MiB).
@@ -251,9 +251,19 @@ impl NorFlash {
         }
     }
 
-    /// Programs `bytes` at `addr`, with as many commands as that takes.
+    /// Programs `bytes` at `addr` at once, with as many commands as that takes.
     pub fn program_raw(&self, addr: u32, bytes: &[u8]) {
-        self.program_at(bytes, |i| addr as usize + i);
+        let (mut addr, mut bytes) = (addr as usize, bytes);
+        while let Some((page, first)) = self.page(addr as u32).filter(|_| !bytes.is_empty()) {
+            let (now, later) = bytes.split_at(bytes.len().min(page.len() - first));
+            let len = now.len();
+            let at = page.start + first;
+            self.at_once(Operation::Program { first, len }, page, || {
+                self.program_at(now, |i| at + i);
+            });
+            addr += len;
+            bytes = later;
+        }
     }
 
     /// The page around `addr`, and where in it `addr` is. The last page of an
@@ -306,26 +316,20 @@ impl NorFlash {
         inner.violations.extend(new_violations);
     }
 
-    /// Erases `block_size` bytes aligned down to `block_size` at `addr` to `0xFF`.
+    /// Erases `block_size` bytes aligned down to `block_size` at `addr` to `0xFF`, at once.
     pub fn erase_raw(&self, addr: u32, block_size: usize) {
-        let mut inner = self.inner.borrow_mut();
-        inner.erases += 1;
-        let len = inner.data.len();
+        let len = self.len();
         if len == 0 || block_size == 0 {
             return;
         }
         let base = ((addr as usize) & !(block_size - 1)) % len;
-        let end = (base + block_size).min(len);
-        inner.revision += 1;
-        inner.data[base..end].fill(0xff);
-    }
-
-    /// Erases the entire flash chip to `0xFF`.
-    pub fn erase_chip(&self) {
-        let mut inner = self.inner.borrow_mut();
-        inner.erases += 1;
-        inner.revision += 1;
-        inner.data.fill(0xff);
+        let range = base..(base + block_size).min(len);
+        self.at_once(Operation::Erase, range.clone(), || {
+            let mut inner = self.inner.borrow_mut();
+            inner.erases += 1;
+            inner.revision += 1;
+            inner.data[range].fill(0xff);
+        });
     }
 
     pub fn record_violation(&self, v: SpiViolation) {

@@ -183,7 +183,8 @@ fn run_with_bmc(
     }));
     let outcome = runner::execute(&mut dual, options, options.max_instructions, |d| {
         options.console.type_on(&mut d.host.system.chipset.com1);
-        d.host.system.chipset.reset_pending()
+        let reset = d.host.system.chipset.reset_pending();
+        reset.then_some(runner::Outcome::Reset)
     })?;
     if let Some(path) = &options.bmc.save {
         femu_aspeed::snapshot::save(&dual.bmc, path)?;

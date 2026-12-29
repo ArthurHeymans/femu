@@ -223,6 +223,10 @@ where
         machine.system.set_loans(loans);
     }
     load_optional_kernel(&mut machine, options, 256 << 20)?;
+    let nor = machine.system.chipset.flash.nor().clone();
+    if let Some((n, fraction)) = options.flash_cut {
+        nor.plan_power_cut(n, fraction);
+    }
     let mut keys = options.keys.clone();
     keys.sort_by_key(|&(when, _)| when);
     let mut next_key = 0;
@@ -241,8 +245,9 @@ where
             }
             next_key += 1;
         }
-        false
+        runner::ends(false, &nor)
     })?;
+    nor.power_off();
     let flash_snap = if options.save_flash.is_some() {
         machine.system.chipset.flash.snapshot()
     } else {
@@ -302,7 +307,8 @@ where
         let routes = machine.system.chipset.interrupt_routes();
         print_and_verify_routes(&routes, Some(machine.system.chipset.ram_bytes()));
     }
-    outcome.check(options, &machine.system.trace)
+    outcome.check(options, &machine.system.trace)?;
+    Ok(runner::check_cut(&nor)?)
 }
 
 fn run(options: &Options) -> Result<(), Box<dyn Error>> {

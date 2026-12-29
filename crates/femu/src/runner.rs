@@ -3,6 +3,7 @@ use crate::{cli::Options, drives::Drive};
 use femu_bus::Clock;
 use femu_core::{Audit, Recent, Runnable, StopReason, Trace};
 use femu_pc::{Chipset, CpuModel, Machine, uart::Uart};
+use femu_spi::NorFlash;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -174,12 +175,14 @@ pub(super) enum Outcome {
     Reset,
     Serial,
     Write,
+    /// The one that `--flash-cut` or `--bmc-flash-cut` asked for.
+    PowerCut,
     Stopped(StopReason),
 }
 impl Outcome {
     pub fn check(self, options: &Options, trace: &Trace) -> Result<(), Box<dyn Error>> {
         let passed = match self {
-            Self::Serial | Self::Write => Ok(()),
+            Self::Serial | Self::Write | Self::PowerCut => Ok(()),
             _ if options.report.checkpoint.is_some() => Err("missing write milestone".into()),
             Self::Reset => Err("platform reset limit reached".into()),
             _ if options.console.expected.is_some() => Err(format!(
@@ -195,22 +198,47 @@ impl Outcome {
     }
 }
 
+/// Fails a run that should have ended in a power cut and did not.
+pub(super) fn check_cut(flash: &NorFlash) -> Result<(), String> {
+    match flash.planned_cut() {
+        Some((left, _)) => Err(format!(
+            "--flash-cut: no power cut, {left} more flash programs or erases to go"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// What ends a run between two instructions: a reset or a power cut.
+pub(super) fn ends(reset: bool, flash: &NorFlash) -> Option<Outcome> {
+    if flash.cut_happened() {
+        Some(Outcome::PowerCut)
+    } else {
+        reset.then_some(Outcome::Reset)
+    }
+}
+
+/// Runs the machine until something stops it. `end` is asked before every
+/// burst of instructions.
 pub(super) fn execute<M: Runnable>(
     machine: &mut M,
     options: &Options,
     max_instructions: u64,
-    mut reset: impl FnMut(&mut M) -> bool,
+    mut end: impl FnMut(&mut M) -> Option<Outcome>,
 ) -> Result<Outcome, Box<dyn Error>> {
     let mut recent = Recent::default();
     let stop = loop {
+        let ended = end(machine);
+        if let Some(Outcome::PowerCut) = ended {
+            break Outcome::PowerCut;
+        }
         if machine.trace().audit.as_ref().is_some_and(Audit::reached) {
             break Outcome::Write;
         }
         if options.console.seen.get() {
             break Outcome::Serial;
         }
-        if reset(machine) {
-            break Outcome::Reset;
+        if let Some(outcome) = ended {
+            break outcome;
         }
         if machine.instructions() >= max_instructions {
             break Outcome::Limit;
@@ -253,6 +281,7 @@ pub(super) fn execute<M: Runnable>(
         Outcome::Reset => "platform reset requested".into(),
         Outcome::Write => "write milestone reached".into(),
         Outcome::Serial => "serial milestone reached".into(),
+        Outcome::PowerCut => "power cut during the planned flash write".into(),
         Outcome::Stopped(StopReason::Halted) => "processor halted with interrupts disabled".into(),
         Outcome::Stopped(StopReason::Fault(fault)) => format!("fault {fault}"),
         Outcome::Stopped(StopReason::Unimplemented(what)) => format!("unimplemented: {what}"),
@@ -318,6 +347,7 @@ pub(super) trait Reboot: Chipset + Storage {
     fn restore_cmos(&mut self, cmos: &[u8; 256]);
     fn cmos_image(&mut self) -> [u8; 256];
     fn flash_image(&self) -> Vec<u8>;
+    fn flash(&self) -> NorFlash;
     fn inject_usb_key(&mut self, _usage: u8) {}
     /// The memory its APOB and fabric describe.
     fn dram(&self) -> femu_amd::dram::Dram;
@@ -345,6 +375,9 @@ macro_rules! reboot {
             }
             fn flash_image(&self) -> Vec<u8> {
                 self.flash_bytes()
+            }
+            fn flash(&self) -> NorFlash {
+                self.spi.flash()
             }
             fn dram(&self) -> femu_amd::dram::Dram {
                 self.boot.dram
@@ -392,6 +425,8 @@ pub(super) fn rebooting<C: Reboot>(
         options.cmos.as_deref().map(read_cmos_file).transpose()?;
     const MAX_RESETS: u32 = 4;
     let mut remaining = options.max_instructions;
+    // Every boot has a new chip with the contents of the last one.
+    let mut cut = options.flash_cut;
     for boot in 0..=MAX_RESETS {
         let clock = Clock::new();
         let (mut chipset, mut cpu) = create(flash, clock.clone())?;
@@ -403,6 +438,10 @@ pub(super) fn rebooting<C: Reboot>(
             chipset.attach(drive, data)?;
         }
         chipset.set_smn_faults(&options.faults);
+        let nor = chipset.flash();
+        if let Some((n, fraction)) = cut {
+            nor.plan_power_cut(n, fraction);
+        }
         let base = chipset.reset_base();
         let mut machine = Machine::new(chipset, cpu, clock, trace);
         machine.set_reset_cs_base(base);
@@ -424,8 +463,9 @@ pub(super) fn rebooting<C: Reboot>(
                 }
                 next_key += 1;
             }
-            m.system.chipset.pending()
+            ends(m.system.chipset.pending(), &nor)
         })?;
+        cut = nor.planned_cut();
         report(&mut machine);
         let board = &mut machine.system.chipset;
         remaining = remaining.saturating_sub(machine.system.instructions);
@@ -445,6 +485,7 @@ pub(super) fn rebooting<C: Reboot>(
             continue;
         }
         if let Some(path) = &options.save_flash {
+            nor.power_off();
             std::fs::write(path, board.flash_image())?;
         }
         if let Some(path) = &options.save_cmos {
@@ -461,7 +502,8 @@ pub(super) fn rebooting<C: Reboot>(
         if matches!(outcome, Outcome::Reset) && remaining == 0 {
             return Err("instruction budget exhausted at reset".into());
         }
-        return outcome.check(options, &machine.system.trace);
+        outcome.check(options, &machine.system.trace)?;
+        return Ok(check_cut(&nor)?);
     }
     unreachable!()
 }

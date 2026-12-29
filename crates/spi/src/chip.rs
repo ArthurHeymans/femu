@@ -63,7 +63,7 @@ enum Cut {
     Fired,
 }
 
-enum Operation {
+pub(crate) enum Operation {
     /// `len` bytes from `first` within the page, going on at its start.
     Program {
         first: usize,
@@ -296,6 +296,39 @@ impl NorFlash {
         } else {
             Cut::None
         };
+    }
+
+    /// A command that whoever sends it waits for, such as the PSP.
+    pub(crate) fn at_once(&self, operation: Operation, range: Range<usize>, effect: impl FnOnce()) {
+        if self.cut_happened() {
+            return;
+        }
+        let running = {
+            let mut inner = self.inner.borrow_mut();
+            let progress = &mut inner.progress;
+            let running = (progress.busy_until, progress.in_flight.take());
+            inner.begin(operation, range, 0);
+            running
+        };
+        effect();
+        self.inner.borrow_mut().maybe_cut();
+        if !self.cut_happened() {
+            // No time passed for a command that was running before.
+            let progress = &mut self.inner.borrow_mut().progress;
+            (progress.busy_until, progress.in_flight) = running;
+        }
+    }
+
+    /// The planned power cut, with the programs and erases that are left
+    /// until then.
+    pub fn planned_cut(&self) -> Option<(u32, f64)> {
+        match self.inner.borrow().progress.cut {
+            Cut::Armed {
+                remaining,
+                fraction,
+            } => Some((remaining, fraction)),
+            Cut::None | Cut::Fired => None,
+        }
     }
 
     /// Whether the planned power cut happened.

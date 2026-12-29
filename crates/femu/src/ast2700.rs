@@ -71,7 +71,7 @@ pub fn run(options: &Options, mut flash: Vec<u8>, trace: Trace) -> Result<(), Bo
     let mut machine = Machine::new(soc, clock, trace)?;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
         options.console.type_on(m.soc().console());
-        false
+        None
     })?;
     let flash = machine.soc().flash().clone();
     end_flash(&flash, options, machine.trace())?;

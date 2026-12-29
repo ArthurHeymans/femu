@@ -64,7 +64,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
             sensors.tick(&mut m.soc);
         }
         options.console.type_on(&mut m.soc.uart5);
-        fmc.cut_happened()
+        fmc.cut_happened().then_some(runner::Outcome::PowerCut)
     })?;
     let cut = fmc.cut_happened();
     if cut {
@@ -163,7 +163,7 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
             sensors.tick(&mut m.soc);
         }
         options.console.type_on(&mut m.soc.uart5);
-        false
+        None
     })?;
     if let Some(path) = &options.bmc.save {
         femu_aspeed::snapshot::save_ast2600(&machine, path)?;
