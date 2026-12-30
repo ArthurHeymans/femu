@@ -170,10 +170,14 @@ impl Hpet {
     /// The first nanosecond at which the running counter reaches
     /// `comparator`, or the present if it did.
     fn reaches_ns(&self, comparator: u64) -> u64 {
-        let ticks = comparator.saturating_sub(self.base);
+        if comparator <= self.counter() {
+            return self.clock.now();
+        }
+        // The counter may have wrapped since it was at `base`.
+        let ticks = comparator.wrapping_sub(self.base);
         let ns = (u128::from(ticks) * NS_PER_SEC).div_ceil(Self::HZ);
         let ns = u64::try_from(ns).unwrap_or(u64::MAX);
-        self.since.saturating_add(ns).max(self.clock.now())
+        self.since.saturating_add(ns)
     }
 
     /// When [`tick`](Self::tick) next has something to do. It drives an

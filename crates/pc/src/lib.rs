@@ -141,7 +141,8 @@ pub trait Chipset {
     /// [`package_idle`](Self::package_idle) changes nothing either, and the
     /// interrupt, message, SMI and reset queries keep their answers. The
     /// machine leaves out the ticks before while every processor sleeps.
-    /// Debug builds run them and check that none wakes a processor.
+    /// Debug builds run them and check that none wakes a processor. They do
+    /// not see a store to memory that wakes nobody.
     fn next_tick(&self) -> NextTick {
         NextTick::Every
     }

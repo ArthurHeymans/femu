@@ -74,6 +74,15 @@ pub enum Stop {
     Trace(io::Error),
 }
 
+/// What a step of the whole machine came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Every processor slept through it, and none was woken for the next.
+    Asleep,
+    /// An instruction ran, the machine was reset, or time was skipped.
+    Active,
+}
+
 pub struct Machine<C: Chipset> {
     /// The boot processor first.
     pub cpus: Vec<Cpu>,
@@ -315,8 +324,9 @@ impl<C: Chipset> Machine<C> {
         });
     }
 
-    /// Lets fast-forwarding move the clock up to `limit_ns`, when something
-    /// else that shares the clock has to run. A limit in the past suspends it.
+    /// Lets fast-forwarding and skipped sleep move the clock up to
+    /// `limit_ns`, when something else that shares the clock has to run. A
+    /// limit in the past suspends them.
     pub fn limit_fast_forward(&mut self, limit_ns: u64) {
         self.system.skip_limit_ns = limit_ns;
     }
@@ -327,9 +337,8 @@ impl<C: Chipset> Machine<C> {
         self.step_all().map(|_| ())
     }
 
-    /// Does what [`step`](Self::step) does. The outcome is `Asleep` if every
-    /// processor slept through it, and none was woken for the next step.
-    fn step_all(&mut self) -> Result<Outcome, Stop> {
+    /// Does what [`step`](Self::step) does, and tells whether anything ran.
+    fn step_all(&mut self) -> Result<Step, Stop> {
         let all_halted = self
             .cpus
             .iter()
@@ -400,13 +409,13 @@ impl<C: Chipset> Machine<C> {
         if let Some(kind) = self.system.chipset.take_reset() {
             self.drain_chipset_events();
             self.reset(kind);
-            return Ok(Outcome::Retired);
+            return Ok(Step::Active);
         }
 
         if any_retired {
             self.system.instructions += 1;
             self.system.clock.advance(NANOSECONDS_PER_INSTRUCTION);
-            return Ok(Outcome::Retired);
+            return Ok(Step::Active);
         } else if any_interruptible_halt {
             self.system.chipset.package_idle(self.system.clock.now());
             self.system.pages.devices_changed();
@@ -418,7 +427,7 @@ impl<C: Chipset> Machine<C> {
                 {
                     self.system.instructions += QUANTUM;
                     self.system.clock.advance(next - now);
-                    return Ok(Outcome::Halted);
+                    return Ok(Step::Active);
                 }
             }
             self.system.instructions += QUANTUM;
@@ -427,9 +436,9 @@ impl<C: Chipset> Machine<C> {
             return Err(Stop::Halted);
         }
         Ok(if all_asleep && !self.smi.contains(&true) {
-            Outcome::Asleep
+            Step::Asleep
         } else {
-            Outcome::Halted
+            Step::Active
         })
     }
 
@@ -437,37 +446,41 @@ impl<C: Chipset> Machine<C> {
     /// instructions or until one wakes. After the first of them, those in
     /// which no tick has anything to do are the same and only take their
     /// time. Debug builds run them all the same, to see that this is so.
-    fn sleep(&mut self, limit: u64) -> Result<(), Stop> {
+    fn sleep(&mut self, limit: u64, recent: &mut Recent) -> Result<(), Stop> {
         let asleep = (self.cpus.iter().zip(&self.waiting)).all(|(cpu, wait)| cpu.halted || *wait);
         let room = limit.saturating_sub(self.system.instructions);
         // A step alone gains nothing over the caller's own.
         if !asleep || room < 2 * QUANTUM || self.system.next_tick() == NextTick::Every {
             return Ok(());
         }
-        if self.step_all()? == Outcome::Asleep {
-            let steps = self.steps_without_work(limit);
-            if cfg!(debug_assertions) {
-                for _ in 0..steps {
-                    let outcome = self.step_all()?;
-                    assert_eq!(
-                        outcome,
-                        Outcome::Asleep,
-                        "a tick had work it did not announce"
-                    );
-                }
-            } else {
-                self.system.instructions += steps * QUANTUM;
-                self.system.clock.advance(steps * QUANTUM_NS);
+        let at = self.pc();
+        if self.step_all()? == Step::Active {
+            recent.push(at);
+            return Ok(());
+        }
+        let steps = self.steps_without_work(limit);
+        if cfg!(debug_assertions) {
+            for _ in 0..steps {
+                let step = self.step_all();
+                assert!(
+                    matches!(step, Ok(Step::Asleep)),
+                    "a tick had work it did not announce: {step:?}"
+                );
             }
+        } else {
+            self.system.instructions += steps * QUANTUM;
+            self.system.clock.advance(steps * QUANTUM_NS);
         }
         Ok(())
     }
 
     /// How many steps from now on fit below `limit` and begin at least a
-    /// quantum before a tick has something to do or MWAIT ends.
+    /// quantum before a tick has something to do, MWAIT ends, or something
+    /// else that shares the clock has to run.
     fn steps_without_work(&self, limit: u64) -> u64 {
-        let mwait = NextTick::At(self.mwait_deadline);
-        let until = self.system.next_tick().min(mwait).deadline().unwrap_or(0);
+        let others = self.mwait_deadline.min(self.system.skip_limit_ns);
+        let next = self.system.next_tick().min(NextTick::At(others));
+        let until = next.deadline().unwrap_or(0);
         let by_time = until.saturating_sub(self.system.clock.now()) / QUANTUM_NS;
         let by_count = limit.saturating_sub(self.system.instructions) / QUANTUM;
         by_time.min(by_count)
@@ -1417,7 +1430,7 @@ impl<C: Chipset> Runnable for Machine<C> {
         let before = self.system.instructions;
         self.run_burst(limit, recent);
         if self.system.instructions == before {
-            self.sleep(limit)?;
+            self.sleep(limit, recent)?;
         }
         Ok(())
     }
