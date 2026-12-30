@@ -243,8 +243,11 @@ pub(crate) fn unimplemented<T>(what: impl Into<String>) -> Exec<T> {
 pub enum Outcome {
     /// One instruction ran, or one batch of a repeated string instruction.
     Retired,
-    /// HLT. The processor stays halted until [`Cpu::interrupt`].
+    /// HLT or MWAIT ran. The processor stays halted until
+    /// [`Cpu::interrupt`] or the end of MWAIT.
     Halted,
+    /// Nothing ran, as the processor was halted before.
+    Asleep,
 }
 
 pub(crate) const CR0_PE: u64 = 1 << 0;
@@ -1047,7 +1050,7 @@ impl Cpu {
     /// Runs one instruction.
     pub fn step(&mut self, env: &mut impl Env) -> Result<Outcome, Trap> {
         if self.halted {
-            return Ok(Outcome::Halted);
+            return Ok(Outcome::Asleep);
         }
         let instr = Decoded::new(self.decode(env)?, Effect::Any, self.bitness());
         self.step_instr(env, &instr)
@@ -1060,7 +1063,7 @@ impl Cpu {
         cache: &mut DecodeCache,
     ) -> Result<Outcome, Trap> {
         if self.halted {
-            return Ok(Outcome::Halted);
+            return Ok(Outcome::Asleep);
         }
         let instr = self.decode_cached(env, cache)?;
         match instr.effect {

@@ -68,7 +68,7 @@ pub trait Runnable {
 
     /// May run some ordinary instructions at once, as [`step`](Self::step)
     /// would one by one, and adds the program counter of each to `recent`.
-    /// So it may for steps in which every processor sleeps, with one entry.
+    /// So it may for steps in which every processor sleeps, without an entry.
     /// It stops at `limit` total instructions, and no later than right after
     /// one that did something the caller could observe: a device access or a
     /// trace event.

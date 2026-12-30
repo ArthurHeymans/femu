@@ -147,7 +147,9 @@ impl Pit {
         let periods = if channel.periodic() {
             self.signalled + 1
         } else if self.interrupt.level() {
-            return None;
+            // After a reload, the next tick takes back the last interrupt.
+            let now = self.clock.now();
+            return (!channel.output(now)).then_some(now);
         } else {
             1
         };

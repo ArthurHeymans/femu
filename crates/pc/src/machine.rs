@@ -324,13 +324,12 @@ impl<C: Chipset> Machine<C> {
     /// Runs one instruction on every running processor, advances the shared
     /// clock, and delivers interrupts to any processor that has one pending.
     pub fn step(&mut self) -> Result<(), Stop> {
-        self.step_until(self.system.instructions)
+        self.step_all().map(|_| ())
     }
 
-    /// Like [`step`](Self::step), but if every processor sleeps, also the
-    /// steps after it that begin before `limit` instructions and would be the
-    /// same.
-    fn step_until(&mut self, limit: u64) -> Result<(), Stop> {
+    /// Does what [`step`](Self::step) does. The outcome is `Asleep` if every
+    /// processor slept through it, and none was woken for the next step.
+    fn step_all(&mut self) -> Result<Outcome, Stop> {
         let all_halted = self
             .cpus
             .iter()
@@ -338,7 +337,15 @@ impl<C: Chipset> Machine<C> {
             .filter(|(i, _)| !self.waiting[*i])
             .all(|(i, cpu)| cpu.halted || self.system.cores[i].cc6);
         if all_halted || self.system.instructions.is_multiple_of(QUANTUM) {
-            self.tick();
+            self.system.tick_chipset();
+            self.drain_chipset_events();
+            let clock_ticks = self.system.clock_ticks();
+            for core in &mut self.system.cores {
+                if let Some(vector) = self.system.chipset.take_msi(core.topology.apic_id) {
+                    core.lapic.raise(vector);
+                }
+                core.lapic.tick(clock_ticks.wrapping_add(core.tsc_offset));
+            }
             // Devices store to memory in the tick above, so nothing is missed by
             // looking at the lines processors sleep on only this often.
             let now = self.system.clock.now();
@@ -363,6 +370,7 @@ impl<C: Chipset> Machine<C> {
         self.system.others_run = running > 1;
         let mut any_retired = false;
         let mut any_interruptible_halt = false;
+        let mut all_asleep = true;
         for index in 0..self.cpus.len() {
             if self.waiting[index] {
                 continue;
@@ -374,28 +382,31 @@ impl<C: Chipset> Machine<C> {
                 any_retired = true;
                 continue;
             }
-            match self.step_cpu(index)? {
+            let outcome = self.step_cpu(index)?;
+            all_asleep &= outcome == Outcome::Asleep;
+            match outcome {
                 Outcome::Retired => any_retired = true,
-                Outcome::Halted
+                Outcome::Halted | Outcome::Asleep
                     if self.cpus[index].interruptible()
                         || self.cpus[index].in_mwait()
                         || self.system.cores[index].cc6 =>
                 {
                     any_interruptible_halt = true;
                 }
-                Outcome::Halted => {}
+                Outcome::Halted | Outcome::Asleep => {}
             }
         }
 
         if let Some(kind) = self.system.chipset.take_reset() {
             self.drain_chipset_events();
             self.reset(kind);
-            return Ok(());
+            return Ok(Outcome::Retired);
         }
 
         if any_retired {
             self.system.instructions += 1;
             self.system.clock.advance(NANOSECONDS_PER_INSTRUCTION);
+            return Ok(Outcome::Retired);
         } else if any_interruptible_halt {
             self.system.chipset.package_idle(self.system.clock.now());
             self.system.pages.devices_changed();
@@ -407,77 +418,59 @@ impl<C: Chipset> Machine<C> {
                 {
                     self.system.instructions += QUANTUM;
                     self.system.clock.advance(next - now);
-                    return Ok(());
+                    return Ok(Outcome::Halted);
                 }
             }
-            self.sleep(self.steps_asleep(limit));
+            self.system.instructions += QUANTUM;
+            self.system.clock.advance(QUANTUM_NS);
         } else {
             return Err(Stop::Halted);
+        }
+        Ok(if all_asleep && !self.smi.contains(&true) {
+            Outcome::Asleep
+        } else {
+            Outcome::Halted
+        })
+    }
+
+    /// Runs the steps in which every processor sleeps, up to `limit`
+    /// instructions or until one wakes. After the first of them, those in
+    /// which no tick has anything to do are the same and only take their
+    /// time. Debug builds run them all the same, to see that this is so.
+    fn sleep(&mut self, limit: u64) -> Result<(), Stop> {
+        let asleep = (self.cpus.iter().zip(&self.waiting)).all(|(cpu, wait)| cpu.halted || *wait);
+        let room = limit.saturating_sub(self.system.instructions);
+        // A step alone gains nothing over the caller's own.
+        if !asleep || room < 2 * QUANTUM || self.system.next_tick() == NextTick::Every {
+            return Ok(());
+        }
+        if self.step_all()? == Outcome::Asleep {
+            let steps = self.steps_without_work(limit);
+            if cfg!(debug_assertions) {
+                for _ in 0..steps {
+                    let outcome = self.step_all()?;
+                    assert_eq!(
+                        outcome,
+                        Outcome::Asleep,
+                        "a tick had work it did not announce"
+                    );
+                }
+            } else {
+                self.system.instructions += steps * QUANTUM;
+                self.system.clock.advance(steps * QUANTUM_NS);
+            }
         }
         Ok(())
     }
 
-    /// Whether every processor sleeps and only a tick can wake one.
-    fn asleep(&self) -> bool {
-        (self.cpus.iter().zip(&self.waiting))
-            .zip(&self.system.cores)
-            .all(|((cpu, &waiting), core)| waiting || cpu.halted && !core.cc6)
-            && !self.smi.contains(&true)
-    }
-
-    /// For how many steps the present one stands, in which nothing woke: the
-    /// ones after it that begin before `limit` instructions and in which no
-    /// tick has anything to do. No more than one if a processor runs.
-    fn steps_asleep(&self, limit: u64) -> u64 {
-        if !self.asleep() {
-            return 1;
-        }
-        // The deadline is asked for before the clock moves on, right after a
-        // tick, so no timer has expired that is still to interrupt.
-        let next = self
-            .system
-            .next_tick()
-            .min(NextTick::At(self.mwait_deadline));
-        let until = next.deadline().unwrap_or(0);
+    /// How many steps from now on fit below `limit` and begin at least a
+    /// quantum before a tick has something to do or MWAIT ends.
+    fn steps_without_work(&self, limit: u64) -> u64 {
+        let mwait = NextTick::At(self.mwait_deadline);
+        let until = self.system.next_tick().min(mwait).deadline().unwrap_or(0);
         let by_time = until.saturating_sub(self.system.clock.now()) / QUANTUM_NS;
-        let by_count = limit.saturating_sub(self.system.instructions);
-        by_time.min(by_count.div_ceil(QUANTUM)).max(1)
-    }
-
-    /// Lets the time of `steps` steps go by.
-    fn sleep(&mut self, steps: u64) {
-        self.system.instructions += steps * QUANTUM;
-        if cfg!(debug_assertions) {
-            let pending = self.system.pending();
-            for _ in 1..steps {
-                self.system.clock.advance(QUANTUM_NS);
-                self.tick();
-                assert_eq!(
-                    self.system.pending(),
-                    pending,
-                    "an interrupt in a skipped tick"
-                );
-                assert!(!self.system.chipset.take_smi(), "an SMI in a skipped tick");
-                let reset = self.system.chipset.take_reset();
-                assert!(reset.is_none(), "a reset in a skipped tick");
-            }
-            self.system.clock.advance(QUANTUM_NS);
-        } else {
-            self.system.clock.advance(steps * QUANTUM_NS);
-        }
-    }
-
-    /// Lets the chipset and the local APIC timers catch up with the clock.
-    fn tick(&mut self) {
-        self.system.tick_chipset();
-        self.drain_chipset_events();
-        let clock_ticks = self.system.clock_ticks();
-        for core in &mut self.system.cores {
-            if let Some(vector) = self.system.chipset.take_msi(core.topology.apic_id) {
-                core.lapic.raise(vector);
-            }
-            core.lapic.tick(clock_ticks.wrapping_add(core.tsc_offset));
-        }
+        let by_count = limit.saturating_sub(self.system.instructions) / QUANTUM;
+        by_time.min(by_count)
     }
 
     /// Sets the reset vector `CS.base` used for the BSP and any AP released
@@ -744,18 +737,16 @@ impl<C: Chipset> System<C> {
         self.core_tsc(self.current)
     }
 
-    /// The clock time in nanoseconds at which `core`'s TSC reaches `deadline`,
-    /// rounded up; a deadline already reached gives the present.
+    /// The first nanosecond at which `core`'s TSC reaches `deadline`; a
+    /// deadline already reached gives the present.
     fn tsc_deadline_ns(&self, core: usize, deadline: u64) -> u64 {
         let now_tsc = self.core_tsc(core);
         if deadline <= now_tsc {
             return self.clock.now();
         }
-        let delta_ticks = deadline - now_tsc;
-        let ns = (u128::from(delta_ticks) * 1000).div_ceil(u128::from(self.tsc_mhz));
-        self.clock
-            .now()
-            .saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
+        let ticks = u128::from(self.clock_ticks()) + u128::from(deadline - now_tsc);
+        let ns = (ticks * 1000).div_ceil(u128::from(self.tsc_mhz));
+        u64::try_from(ns).unwrap_or(u64::MAX)
     }
 
     /// When the first local APIC timer expires.
@@ -773,18 +764,6 @@ impl<C: Chipset> System<C> {
         self.chipset
             .next_tick()
             .min(NextTick::at_deadline(self.next_timer_ns()))
-    }
-
-    /// The interrupts that wait for each processor.
-    fn pending(&mut self) -> Vec<(Option<u8>, bool)> {
-        let chipset = &mut self.chipset;
-        self.cores
-            .iter()
-            .map(|core| {
-                let external = chipset.interrupt_pending_for(core.topology.apic_id);
-                (core.lapic.pending_vector(), external)
-            })
-            .collect()
     }
 
     fn next_event_ns(&self) -> Option<u64> {
@@ -1437,11 +1416,8 @@ impl<C: Chipset> Runnable for Machine<C> {
     fn burst(&mut self, limit: u64, recent: &mut Recent) -> Result<(), StopReason> {
         let before = self.system.instructions;
         self.run_burst(limit, recent);
-        let ran = self.system.instructions > before;
-        // One step can stand for many, unless each of them has a tick to run.
-        if !ran && self.asleep() && self.system.next_tick() != NextTick::Every {
-            recent.push(self.pc());
-            self.step_until(limit)?;
+        if self.system.instructions == before {
+            self.sleep(limit)?;
         }
         Ok(())
     }
@@ -1563,8 +1539,13 @@ impl<C: Chipset> Runnable for Machine<C> {
 #[cfg(test)]
 mod tests {
     use femu_bus::{Line, Ram, Rom};
+    use iced_x86::IcedError;
+    use iced_x86::code_asm::{
+        CodeAssembler, ah, al, ax, byte_ptr, ds, dword_ptr, eax, ecx, edi, edx, sp, ss, word_ptr,
+    };
 
     use super::*;
+    use crate::lapic::LvtTimer;
     use crate::pic::Pic;
     use crate::pit::Pit;
 
@@ -1694,7 +1675,8 @@ mod tests {
         let model = CpuModel {
             vendor: CpuVendor::Intel,
             signature: 0x6e8,
-            cpuid: |_, _, _| [0; 4],
+            // MONITOR and MWAIT.
+            cpuid: |leaf, _, _| [u32::from(leaf == 0), 0, u32::from(leaf == 1) << 3, 0],
             msrs,
             cores,
             topology: Vec::new(),
@@ -1708,109 +1690,210 @@ mod tests {
         machine_with_cores(code, 1)
     }
 
+    /// Assembles a real-mode program for offset `at` of the flash.
+    fn assemble(
+        at: u16,
+        program: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> (u16, Vec<u8>) {
+        let mut a = CodeAssembler::new(16).unwrap();
+        program(&mut a).unwrap();
+        (at, a.assemble(at.into()).unwrap())
+    }
+
+    /// What wakes the processor in [`sleeper`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Waker {
+        PeriodicPit,
+        OneShotPit,
+        PeriodicApic,
+    }
+
+    const TICKS: u32 = 0x500;
+    const COUNTS: u32 = 0x502;
+    const STACK: u32 = 0x7000;
+    const APIC_EOI: u64 = 0xfee0_00b0;
+
+    /// Starts counter 0 to end in half a millisecond, before MWAIT does.
+    fn start_pit(a: &mut CodeAssembler, waker: Waker) -> Result<(), IcedError> {
+        a.mov(
+            al,
+            if waker == Waker::OneShotPit {
+                0x30
+            } else {
+                0x34
+            },
+        )?;
+        a.out(0x43, al)?;
+        for byte in 597u16.to_le_bytes() {
+            a.mov(al, u32::from(byte))?;
+            a.out(0x40, al)?;
+        }
+        Ok(())
+    }
+
+    /// Halts between interrupts. The handler counts them, and adds up the
+    /// counts of the PIT that it finds, which tell when they came.
+    fn sleeper(waker: Waker) -> [(u16, Vec<u8>); 2] {
+        const HANDLER: u16 = 0x200;
+        let main = assemble(0x100, |a| {
+            a.cli()?;
+            a.xor(ax, ax)?;
+            a.mov(ds, ax)?;
+            a.mov(ss, ax)?;
+            a.mov(sp, STACK)?;
+            a.mov(word_ptr(0x20 * 4), u32::from(HANDLER))?;
+            a.mov(word_ptr(0x20 * 4 + 2), 0xf000u32)?;
+            let mask = if waker == Waker::PeriodicApic {
+                0xff
+            } else {
+                0xfe
+            };
+            // Interrupts from vector 20h, and at most IRQ0 of them.
+            for (port, value) in [
+                (0x20, 0x11),
+                (0x21, 0x20),
+                (0x21, 4),
+                (0x21, 1),
+                (0x21, mask),
+            ] {
+                a.mov(al, value)?;
+                a.out(port, al)?;
+            }
+            start_pit(a, waker)?;
+            let mut idle = a.create_label();
+            a.set_label(&mut idle)?;
+            a.sti()?;
+            a.hlt()?;
+            a.jmp(idle)
+        });
+        let handler = assemble(HANDLER, |a| {
+            a.inc(word_ptr(TICKS))?;
+            a.xor(ax, ax)?;
+            a.out(0x43, al)?;
+            a.in_(al, 0x40)?;
+            a.mov(ah, al)?;
+            a.in_(al, 0x40)?;
+            a.xchg(al, ah)?;
+            a.add(word_ptr(COUNTS), ax)?;
+            match waker {
+                Waker::PeriodicPit => {}
+                Waker::OneShotPit => start_pit(a, waker)?,
+                Waker::PeriodicApic => {
+                    a.mov(edi, APIC_EOI as u32)?;
+                    a.mov(dword_ptr(edi).es(), 0u32)?;
+                }
+            }
+            a.mov(al, 0x20u32)?;
+            a.out(0x20, al)?;
+            a.iret()
+        });
+        [main, handler]
+    }
+
+    /// Runs to `limit` instructions or until nothing can wake the machine.
+    /// Returns how many times it had to be asked.
+    fn run_to(machine: &mut Machine<Minimal>, limit: u64) -> u64 {
+        let mut recent = Recent::default();
+        let mut calls = 0;
+        while machine.system.instructions < limit {
+            let before = machine.system.instructions;
+            let mut ran = Runnable::burst(machine, limit, &mut recent);
+            assert!(machine.system.instructions <= limit);
+            if ran.is_ok() && machine.system.instructions == before {
+                ran = Runnable::step(machine);
+            }
+            match ran {
+                Ok(()) => {}
+                Err(StopReason::Halted) => break,
+                Err(stop) => panic!("{stop:?}"),
+            }
+            calls += 1;
+        }
+        calls
+    }
+
     /// Skipped sleep ends as stepping through it would: at the same time, with
     /// the same interrupts taken.
     #[test]
     fn skipped_sleep_ends_where_stepping_would() {
-        // Vector 20h counts at 0:500 the interrupts, and adds up at 0:502 the
-        // counts of the PIT it finds, which tell when they came. In between
-        // the processor halts.
-        const SETUP: &[u8] = &[
-            0xfa, // cli
-            0x31, 0xc0, // xor ax, ax
-            0x8e, 0xd8, // mov ds, ax
-            0x8e, 0xd0, // mov ss, ax
-            0xbc, 0x00, 0x70, // mov sp, 0x7000
-            0xc7, 0x06, 0x80, 0x00, 0x00, 0x02, // mov word [0x80], handler
-            0xc7, 0x06, 0x82, 0x00, 0x00, 0xf0, // mov word [0x82], 0xf000
-            0xb0, 0x11, 0xe6, 0x20, // ICW1
-            0xb0, 0x20, 0xe6, 0x21, // ICW2: vectors from 20h
-            0xb0, 0x04, 0xe6, 0x21, // ICW3
-            0xb0, 0x01, 0xe6, 0x21, // ICW4
-        ];
-        const IDLE: &[u8] = &[
-            0xfb, // idle: sti
-            0xf4, // hlt
-            0xeb, 0xfc, // jmp idle
-        ];
-        const COUNT: &[u8] = &[
-            0xff, 0x06, 0x00, 0x05, // inc word [0x500]
-            0xb0, 0x00, 0xe6, 0x43, // latch counter 0
-            0xe4, 0x40, 0x88, 0xc4, 0xe4, 0x40, 0x86, 0xc4, // ax = its count
-            0x01, 0x06, 0x02, 0x05, // add [0x502], ax
-        ];
-        // 1193 clocks are a millisecond.
-        const LOAD: &[u8] = &[0xb0, 0xa9, 0xe6, 0x40, 0xb0, 0x04, 0xe6, 0x40];
-        const PIC_EOI: &[u8] = &[0xb0, 0x20, 0xe6, 0x20];
-        const APIC_EOI: &[u8] = &[
-            // mov dword [es:0xfee000b0], 0
-            0x26, 0x67, 0x66, 0xc7, 0x05, 0xb0, 0x00, 0xe0, 0xfe, 0, 0, 0, 0,
-        ];
-        const IRET: &[u8] = &[0xcf];
-        const ONLY_IRQ0: &[u8] = &[0xb0, 0xfe, 0xe6, 0x21];
-        const NO_IRQ: &[u8] = &[0xb0, 0xff, 0xe6, 0x21];
-        const PERIODIC: &[u8] = &[0xb0, 0x34, 0xe6, 0x43];
-        const ONE_SHOT: &[u8] = &[0xb0, 0x30, 0xe6, 0x43];
-        // A tenth of a second.
-        const LIMIT: u64 = 10_000_000;
-
-        let run = |code: &[(u16, &[u8])], apic: bool, tells: bool| {
-            let mut machine = machine(code);
-            machine.system.chipset.tells = tells;
-            if apic {
-                // Its timer is periodic with vector 20h, and ES reaches it.
-                machine.cpus[0].seg[seg::ES].limit = u32::MAX;
-                let lapic = &mut machine.system.cores[0].lapic;
-                lapic.write(0xf0, Width::B4, 0x1ff);
-                lapic.write(0x320, Width::B4, 1 << 17 | 0x20);
-                lapic.write(0x380, Width::B4, 70_001);
-            }
-            let mut recent = Recent::default();
-            let mut steps = 0;
-            while machine.system.instructions < LIMIT {
-                let before = machine.system.instructions;
-                Runnable::burst(&mut machine, LIMIT, &mut recent).unwrap();
-                if machine.system.instructions == before {
-                    machine.step().unwrap();
+        for waker in [Waker::PeriodicPit, Waker::OneShotPit, Waker::PeriodicApic] {
+            let code = sleeper(waker);
+            let code = code.each_ref().map(|(at, bytes)| (*at, &bytes[..]));
+            let [(stepped, all_calls), (skipped, fewer_calls)] = [false, true].map(|tells| {
+                let mut machine = machine(&code);
+                machine.system.chipset.tells = tells;
+                if waker == Waker::PeriodicApic {
+                    machine.cpus[0].seg[seg::ES].limit = u32::MAX;
+                    let lapic = &mut machine.system.cores[0].lapic;
+                    let timer = LvtTimer::MODE::Periodic + LvtTimer::VECTOR.val(0x20);
+                    lapic.write(0xf0, Width::B4, 0x1ff);
+                    lapic.write(0x320, Width::B4, timer.value.into());
+                    lapic.write(0x380, Width::B4, 70_001);
                 }
-                steps += 1;
-            }
-            let cpu = &machine.cpus[0];
-            let ram = &mut machine.system.chipset.ram;
-            let ticks = ram.read(0x500, Width::B2);
-            let counts = ram.read(0x502, Width::B2);
-            let end = (
-                machine.system.instructions,
-                machine.system.clock.now(),
-                cpu.ip,
-                cpu.halted,
-                cpu.gpr,
-                ticks,
-                counts,
-            );
-            (end, steps)
-        };
-        let periodic = [SETUP, ONLY_IRQ0, PERIODIC, LOAD, IDLE].concat();
-        let one_shot = [SETUP, ONLY_IRQ0, ONE_SHOT, LOAD, IDLE].concat();
-        let apic = [SETUP, NO_IRQ, PERIODIC, LOAD, IDLE].concat();
-        let count = [COUNT, PIC_EOI, IRET].concat();
-        let reload = [COUNT, ONE_SHOT, LOAD, PIC_EOI, IRET].concat();
-        let apic_count = [COUNT, APIC_EOI, IRET].concat();
-        for (name, main, handler, uses_apic) in [
-            ("periodic PIT", &periodic, &count, false),
-            ("one-shot PIT", &one_shot, &reload, false),
-            ("periodic local APIC", &apic, &apic_count, true),
-        ] {
-            let code: [(u16, &[u8]); 2] = [(0x100, main), (0x200, handler)];
-            let (stepped, all_steps) = run(&code, uses_apic, false);
-            let (skipped, fewer_steps) = run(&code, uses_apic, true);
-            assert_eq!(skipped, stepped, "{name}");
-            assert!(stepped.5 > 50, "{name}: {} interrupts", stepped.5);
+                // A tenth of a second, and not a whole quantum at the end.
+                let calls = run_to(&mut machine, 10_000_001);
+                let ram = &mut machine.system.chipset.ram;
+                let ticks = ram.read(TICKS.into(), Width::B2);
+                let counts = ram.read(COUNTS.into(), Width::B2);
+                let time = (machine.system.instructions, machine.system.clock.now());
+                ((ticks, counts, time, machine.cpus[0].gpr), calls)
+            });
+            assert_eq!(skipped, stepped, "{waker:?}");
+            assert!(stepped.0 > 50, "{waker:?}: {} interrupts", stepped.0);
             assert!(
-                fewer_steps * 20 < all_steps,
-                "{name}: {fewer_steps} of {all_steps} steps"
+                fewer_calls * 20 < all_calls,
+                "{waker:?}: {fewer_calls} of {all_calls} calls"
             );
         }
+    }
+
+    /// An interrupt that is taken wakes whoever watches the stack, even if the
+    /// processor that takes it halts again at once.
+    #[test]
+    fn a_push_by_an_interrupt_ends_mwait_on_time() {
+        const WATCHER: u16 = 0x300;
+        const WOKEN_AT: u32 = 0x506;
+        let [main, _] = sleeper(Waker::PeriodicPit);
+        let handler = assemble(0x200, |a| a.hlt());
+        let watcher = assemble(WATCHER, |a| {
+            a.xor(ax, ax)?;
+            a.mov(ds, ax)?;
+            a.xor(ecx, ecx)?;
+            a.xor(edx, edx)?;
+            a.mov(ax, STACK - 2)?;
+            a.monitor()?;
+            a.xor(eax, eax)?;
+            a.mwait()?;
+            a.out(0x43, al)?;
+            a.in_(al, 0x40)?;
+            a.mov(byte_ptr(WOKEN_AT), al)?;
+            a.in_(al, 0x40)?;
+            a.mov(byte_ptr(WOKEN_AT + 1), al)?;
+            a.cli()?;
+            a.hlt()
+        });
+        let code = [&main, &handler, &watcher].map(|(at, bytes)| (*at, &bytes[..]));
+        let [stepped, skipped] = [false, true].map(|tells| {
+            let mut machine = machine_with_cores(&code, 2);
+            machine.system.chipset.tells = tells;
+            // MONITOR watches cached memory only.
+            for core in 0..2 {
+                machine.system.current = core;
+                enable(&mut machine.system, 0, 0x1_0000);
+            }
+            machine.waiting[1] = false;
+            machine.cpus[1].ip = WATCHER.into();
+            machine.cpus[1].seg[seg::CS].base = 0xf_0000;
+            run_to(&mut machine, 1_000_000);
+            assert!(!machine.cpus[1].in_mwait() && machine.cpus[1].halted);
+            let ram = &mut machine.system.chipset.ram;
+            (
+                ram.read(WOKEN_AT.into(), Width::B2),
+                machine.system.clock.now(),
+            )
+        });
+        assert_ne!(stepped.0, 0, "the watcher woke");
+        assert_eq!(skipped, stepped);
     }
 
     #[test]

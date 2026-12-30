@@ -353,8 +353,8 @@ pub trait PciEndpoint: Any {
     fn tick(&mut self, _dma: &mut PciDma<'_>) {}
 
     /// When [`tick`](Self::tick) next has work. A chipset may leave out the
-    /// ticks before, but ticks after every access to the configuration space
-    /// or a BAR.
+    /// ticks before, except for the first one after an access to the
+    /// configuration space or a BAR.
     fn next_tick(&self) -> NextTick {
         NextTick::Every
     }
@@ -367,9 +367,9 @@ pub trait PciEndpoint: Any {
     /// The message from [`pending_msi`](Self::pending_msi) reached a processor.
     fn msi_sent(&mut self) {}
 
-    /// The time worth moving the clock to when nothing else goes on. Only an
-    /// endpoint that needs every tick and still knows such a time has to say
-    /// so itself.
+    /// The time worth moving the clock to when nothing else goes on. This is
+    /// a hint. An endpoint gives its own if that is not when its next tick is
+    /// due, such as one that polls memory on every tick.
     fn next_event_ns(&self) -> Option<u64> {
         self.next_tick().deadline()
     }

@@ -117,6 +117,10 @@ impl PciEndpoint for EhciController {
         self.update_irq();
     }
 
+    fn next_event_ns(&self) -> Option<u64> {
+        EhciController::next_event_ns(self)
+    }
+
     fn next_tick(&self) -> NextTick {
         EhciController::next_tick(self)
     }
@@ -153,7 +157,7 @@ impl MmioPeripheral for EhciController {
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        EhciController::next_tick(self).deadline()
+        EhciController::next_event_ns(self)
     }
 
     fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {

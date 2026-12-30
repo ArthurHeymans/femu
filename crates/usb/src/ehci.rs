@@ -12,6 +12,7 @@ use crate::violation::Violation;
 pub const EHCI_MMIO_LEN: u64 = 0x400;
 
 const MICROFRAME_NS: u64 = 125_000;
+const FRAME_NS: u64 = 1_000_000;
 /// The interrupts of `USBSTS`, which are write 1 to clear, and of `USBINTR`.
 const INTERRUPTS: u32 = 0x3f;
 /// Queue head and qTD pointers keep their flags below the address.
@@ -436,6 +437,20 @@ impl EhciController {
             errs.push(format!("EHCI {v}"));
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// The time worth moving the clock to: once a frame is enough, as
+    /// [`process`](Self::process) runs every microframe since the last.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        let mut earliest = self.bus.borrow().next_event_ns();
+        if self
+            .usbcmd
+            .matches_all(UsbCmd::RUN::SET + UsbCmd::PERIODIC_EN::SET)
+        {
+            let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
+            earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
+        }
+        earliest
     }
 
     fn hcsparams(&self) -> u32 {
@@ -1262,12 +1277,12 @@ mod tests {
     fn frindex_counts_only_while_the_controller_runs() {
         let clock = Clock::new();
         let mut ehci = EhciController::new(EhciConfig::intel_pch(1), clock.clone());
-        clock.advance(8 * MICROFRAME_NS);
+        clock.advance(FRAME_NS);
         ehci.write(0x20, Width::B4, 0x01);
-        clock.advance(8 * MICROFRAME_NS);
+        clock.advance(FRAME_NS);
         assert_eq!(ehci.read(0x2c, Width::B4), 8);
         ehci.write(0x20, Width::B4, 0x00);
-        clock.advance(8 * MICROFRAME_NS);
+        clock.advance(FRAME_NS);
         assert_eq!(ehci.read(0x2c, Width::B4), 8);
         ehci.write(0x20, Width::B4, 0x01);
         clock.advance(MICROFRAME_NS);

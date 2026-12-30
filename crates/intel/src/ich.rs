@@ -657,23 +657,23 @@ impl Device for IchGpio {
     }
 }
 
-/// A [`PciEndpoint`] and when it needs its next tick. Whoever may change the
-/// endpoint gets it through [`access`](Self::access), which makes it due.
+/// A [`PciEndpoint`], and whether it was accessed since its last tick. An
+/// access is work for the next one, whatever the endpoint itself says.
 pub struct Attached {
     endpoint: Box<dyn PciEndpoint>,
-    next_tick: NextTick,
+    accessed: bool,
 }
 
 impl Attached {
     fn new(endpoint: Box<dyn PciEndpoint>) -> Self {
         Self {
             endpoint,
-            next_tick: NextTick::Every,
+            accessed: true,
         }
     }
 
     pub fn access(&mut self) -> &mut dyn PciEndpoint {
-        self.next_tick = NextTick::Every;
+        self.accessed = true;
         &mut *self.endpoint
     }
 
@@ -684,15 +684,25 @@ impl Attached {
     fn tick(&mut self, memory: &mut dyn Memory) {
         let master = self.is_bus_master();
         self.endpoint.tick(&mut PciDma::new(memory, master));
-        self.next_tick = self.endpoint.next_tick();
+        self.accessed = false;
+    }
+
+    /// The endpoint is asked every time, as others may have changed what it
+    /// depends on: a USB bus has more than one owner.
+    fn next_tick(&self) -> NextTick {
+        if self.accessed {
+            NextTick::Every
+        } else {
+            self.endpoint.next_tick()
+        }
     }
 
     /// Runs a tick that would be left out, to see that it has nothing to do.
     fn check_idle(&mut self) {
-        let promised = (self.next_tick, self.pending_msi());
+        let promised = (self.next_tick(), self.pending_msi());
         self.tick(&mut NoDma(self.endpoint.label()));
         assert_eq!(
-            (self.next_tick, self.pending_msi()),
+            (self.next_tick(), self.pending_msi()),
             promised,
             "{} had something to do before the tick it asked for",
             self.label()
@@ -1366,11 +1376,12 @@ impl IchSouthbridge {
             .map(|(&bdf, ep)| (bdf, ep))
             .chain(bridged)
         {
-            if !ep.next_tick.is_due(now) {
+            if !ep.next_tick().is_due(now) {
                 if cfg!(debug_assertions) {
-                    let changed = self.endpoint_irq_changed.get();
+                    let changed = self.endpoint_irq_changed.replace(false);
                     ep.check_idle();
-                    assert_eq!(self.endpoint_irq_changed.get(), changed, "{}", ep.label());
+                    let interrupts = self.endpoint_irq_changed.replace(changed);
+                    assert!(!interrupts, "{} moved its interrupt line", ep.label());
                 }
                 continue;
             }
@@ -1397,7 +1408,7 @@ impl IchSouthbridge {
         self.pci_endpoints
             .values()
             .chain(self.pci_bridge_endpoints.values())
-            .map(|ep| ep.next_tick)
+            .map(Attached::next_tick)
             .fold(timer, NextTick::min)
     }
 
