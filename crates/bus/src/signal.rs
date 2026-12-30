@@ -78,6 +78,44 @@ impl Clock {
     }
 }
 
+/// When a tick next has something to do, for as long as software reaches no
+/// register before. It is a promise: whoever ticks may leave out every tick
+/// until then. In order, so that the least of several is that of all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NextTick {
+    /// Any tick may find something, such as memory that is polled. Also the
+    /// answer of a model that cannot tell.
+    Every,
+    /// Not before this time on the [`Clock`], in nanoseconds.
+    At(u64),
+    /// Only an access gives it something to do.
+    OnAccess,
+}
+
+impl NextTick {
+    /// For a model that only waits for `deadline`, if for anything.
+    pub fn at_deadline(deadline: Option<u64>) -> Self {
+        deadline.map_or(Self::OnAccess, Self::At)
+    }
+
+    /// The time it waits for, if it waits for one.
+    pub fn deadline(self) -> Option<u64> {
+        match self {
+            Self::At(time) => Some(time),
+            Self::Every | Self::OnAccess => None,
+        }
+    }
+
+    /// Whether a tick at `now` may find something to do.
+    pub fn is_due(self, now: u64) -> bool {
+        match self {
+            Self::Every => true,
+            Self::At(time) => now >= time,
+            Self::OnAccess => false,
+        }
+    }
+}
+
 /// The device an access was decoded to.
 pub struct Hit<'a> {
     pub device: &'a mut dyn crate::Device,

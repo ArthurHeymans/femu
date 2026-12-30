@@ -30,7 +30,7 @@ pub mod tpm;
 pub mod uart;
 pub mod ucsi;
 
-use femu_bus::{Hit, Ram, Width};
+use femu_bus::{Hit, NextTick, Ram, Width};
 
 pub use femu_core::{AccessEvent, Audit, Coverage, Pc, Runnable, StopReason, Trace};
 pub use femu_x86::isa::{Extension, Mismatch};
@@ -137,14 +137,13 @@ pub trait Chipset {
         None
     }
 
-    /// The clock time up to which, while no processor reaches a device,
-    /// [`tick`](Self::tick) and [`package_idle`](Self::package_idle) change
-    /// nothing and the interrupt, SMI and reset queries keep their answers.
-    /// Unlike [`next_event_ns`](Self::next_event_ns) it is a promise: the
-    /// machine skips the ticks before it while every processor sleeps.
-    /// `None` if the chipset cannot tell, and every tick is run.
-    fn quiet_until(&self) -> Option<u64> {
-        None
+    /// When [`tick`](Self::tick) next has something to do, asked right after
+    /// one. Before that [`package_idle`](Self::package_idle) changes nothing
+    /// either, and the interrupt, message, SMI and reset queries keep their
+    /// answers. The machine leaves out the ticks before while every processor
+    /// sleeps. Debug builds run them and check.
+    fn next_tick(&self) -> NextTick {
+        NextTick::Every
     }
 
     /// Consume a message-signalled interrupt targeting this local APIC.

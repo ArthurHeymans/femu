@@ -23,7 +23,9 @@ use zerocopy::{
     little_endian::{U16, U32, U64},
 };
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, DmaView, DmaViolation, Reg, Width};
+use femu_bus::{
+    Clock, Device, DmaBus, DmaConfig, DmaPort, DmaView, DmaViolation, NextTick, Reg, Width,
+};
 use femu_pci::{
     Bdf, CMD_MEM_ENABLE, DeviceViolation, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
@@ -2029,8 +2031,11 @@ impl PciEndpoint for Nvme {
         self.process(dma);
     }
 
-    fn next_event_ns(&self) -> Option<u64> {
-        Nvme::next_event_ns(self)
+    fn next_tick(&self) -> NextTick {
+        if self.pending && self.state == CtrlState::Ready {
+            return NextTick::Every;
+        }
+        NextTick::at_deadline(Nvme::next_event_ns(self))
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {

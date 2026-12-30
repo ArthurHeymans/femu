@@ -1,6 +1,6 @@
 //! Strict EHCI (USB 2.0) host controller model with shared topology, DMA, and spec checks.
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, Reg, Width};
+use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, NextTick, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
@@ -12,7 +12,6 @@ use crate::violation::Violation;
 pub const EHCI_MMIO_LEN: u64 = 0x400;
 
 const MICROFRAME_NS: u64 = 125_000;
-const FRAME_NS: u64 = 1_000_000;
 /// The interrupts of `USBSTS`, which are write 1 to clear, and of `USBINTR`.
 const INTERRUPTS: u32 = 0x3f;
 /// Queue head and qTD pointers keep their flags below the address.
@@ -439,18 +438,6 @@ impl EhciController {
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 
-    pub fn next_event_ns(&self) -> Option<u64> {
-        let mut earliest = self.bus.borrow().next_event_ns();
-        if self
-            .usbcmd
-            .matches_all(UsbCmd::RUN::SET + UsbCmd::PERIODIC_EN::SET)
-        {
-            let next_frame = self.last_frame_ns.saturating_add(FRAME_NS);
-            earliest = Some(earliest.map_or(next_frame, |cur| cur.min(next_frame)));
-        }
-        earliest
-    }
-
     fn hcsparams(&self) -> u32 {
         let config = &self.config;
         (HcsParams::PORTS.val(config.num_ports.into())
@@ -612,28 +599,26 @@ impl EhciController {
         self.usbcmd.is_set(UsbCmd::ASYNC_EN) && self.asynclistaddr != 0
     }
 
-    /// When the controller next has something to do without software
-    /// touching a register: the start of the next microframe while a
-    /// schedule runs, or whatever the bus waits for.
-    pub fn next_tick_ns(&self) -> Option<u64> {
-        let mut next = self.bus.borrow().next_event_ns();
-        if self.usbcmd.is_set(UsbCmd::ASYNC_ADVANCE_DOORBELL) {
-            return Some(0);
+    /// When [`process`](Self::process) next has something to do: in the next
+    /// microframe while a schedule runs, or when the bus has.
+    pub fn next_tick(&self) -> NextTick {
+        let bus = NextTick::at_deadline(self.bus.borrow().next_event_ns());
+        if !self.usbcmd.is_set(UsbCmd::RUN) {
+            return bus;
         }
-        if self.usbcmd.is_set(UsbCmd::RUN) {
-            let periodic = self.periodic_enabled();
-            let asynchronous = self.async_enabled();
-            if (periodic && self.periodic_walked != Some(self.microframe))
-                || (asynchronous && self.async_walked != Some(self.microframe))
-            {
-                return Some(0);
-            }
-            if periodic || asynchronous {
-                let frame = self.last_frame_ns + MICROFRAME_NS;
-                next = Some(next.map_or(frame, |t| t.min(frame)));
-            }
+        let schedules = [
+            (self.periodic_enabled(), self.periodic_walked),
+            (self.async_enabled(), self.async_walked),
+        ];
+        let unwalked = |(enabled, walked)| enabled && walked != Some(self.microframe);
+        if self.usbcmd.is_set(UsbCmd::ASYNC_ADVANCE_DOORBELL) || schedules.into_iter().any(unwalked)
+        {
+            NextTick::Every
+        } else if schedules.into_iter().any(|(enabled, _)| enabled) {
+            bus.min(NextTick::At(self.last_frame_ns + MICROFRAME_NS))
+        } else {
+            bus
         }
-        next
     }
 
     pub fn process(&mut self, port: &mut DmaPort<'_>) {
@@ -1259,7 +1244,7 @@ mod tests {
         assert!(!qtd_done(&mut ram), "microframe 0 is not in the S-mask");
 
         // The controller looks again only in the next microframe.
-        assert_eq!(ehci.next_tick_ns(), Some(MICROFRAME_NS));
+        assert_eq!(ehci.next_tick(), NextTick::At(MICROFRAME_NS));
 
         // Ticks that come late still run every microframe in between.
         clock.advance(2 * MICROFRAME_NS);
@@ -1277,12 +1262,12 @@ mod tests {
     fn frindex_counts_only_while_the_controller_runs() {
         let clock = Clock::new();
         let mut ehci = EhciController::new(EhciConfig::intel_pch(1), clock.clone());
-        clock.advance(FRAME_NS);
+        clock.advance(8 * MICROFRAME_NS);
         ehci.write(0x20, Width::B4, 0x01);
-        clock.advance(FRAME_NS);
+        clock.advance(8 * MICROFRAME_NS);
         assert_eq!(ehci.read(0x2c, Width::B4), 8);
         ehci.write(0x20, Width::B4, 0x00);
-        clock.advance(FRAME_NS);
+        clock.advance(8 * MICROFRAME_NS);
         assert_eq!(ehci.read(0x2c, Width::B4), 8);
         ehci.write(0x20, Width::B4, 0x01);
         clock.advance(MICROFRAME_NS);

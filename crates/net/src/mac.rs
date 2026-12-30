@@ -2,7 +2,7 @@
 
 use std::any::Any;
 
-use femu_bus::{Device, DmaBus, DmaConfig, DmaPort, Latch, Line, Reg, Width};
+use femu_bus::{Device, DmaBus, DmaConfig, DmaPort, Latch, Line, NextTick, Reg, Width};
 use femu_pci::{
     Bdf, CMD_BUS_MASTER, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue,
 };
@@ -1282,10 +1282,14 @@ impl PciEndpoint for IntelGbE {
     /// frames come in from the wire, and it reaches the rings only as a bus
     /// master. Everything else changes with an access to its registers,
     /// which ticks it anyway.
-    fn next_tick_ns(&self) -> Option<u64> {
+    fn next_tick(&self) -> NextTick {
         let bme = self.pci.header.command.get() & CMD_BUS_MASTER != 0;
         let rings = self.rctl.is_set(RCTL::EN) || self.tctl.is_set(TCTL::EN);
-        (bme && rings && self.dma_master_enabled() && !self.spt.hung).then_some(0)
+        if bme && rings && self.dma_master_enabled() && !self.spt.hung {
+            NextTick::Every
+        } else {
+            NextTick::OnAccess
+        }
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {

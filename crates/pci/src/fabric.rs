@@ -9,7 +9,7 @@ use std::fmt;
 use std::ops::Range;
 
 use femu_bus::block::overlap;
-use femu_bus::{Clock, Device, DmaViolation, Hit, Ram, Width};
+use femu_bus::{Clock, Device, DmaViolation, Hit, NextTick, Ram, Width};
 
 use crate::{BAR_BYTES, BAR_COUNT, Bdf, ConfigAddress, Header, Identity, PcieFunction};
 
@@ -352,14 +352,11 @@ pub trait PciEndpoint: Any {
     /// an ancestor bridge; DMA permission is enforced at the [`PciDma`] boundary.
     fn tick(&mut self, _dma: &mut PciDma<'_>) {}
 
-    /// The machine time in nanoseconds at which [`tick`](Self::tick) next has
-    /// work that no access to the endpoint started: a timer, or memory the
-    /// device reads on its own. `None` means only an access to its
-    /// configuration space or BARs gives it work. A chipset may then leave
-    /// out the ticks before; it ticks after every access. The default asks
-    /// for every tick.
-    fn next_tick_ns(&self) -> Option<u64> {
-        Some(0)
+    /// When [`tick`](Self::tick) next has work. A chipset may leave out the
+    /// ticks before, but ticks after every access to the configuration space
+    /// or a BAR.
+    fn next_tick(&self) -> NextTick {
+        NextTick::Every
     }
 
     /// Address and data of an interrupt message that waits to be sent.
@@ -370,10 +367,11 @@ pub trait PciEndpoint: Any {
     /// The message from [`pending_msi`](Self::pending_msi) reached a processor.
     fn msi_sent(&mut self) {}
 
-    /// Earliest machine timestamp in nanoseconds at which this endpoint has a
-    /// scheduled event.
+    /// The time worth moving the clock to when nothing else goes on. Only an
+    /// endpoint that needs every tick and still knows such a time has to say
+    /// so itself.
     fn next_event_ns(&self) -> Option<u64> {
-        None
+        self.next_tick().deadline()
     }
 
     /// Drains any typed violations recorded by this endpoint.
@@ -799,10 +797,10 @@ impl PciEndpoint for StrictPcieFunction {
         self
     }
 
-    fn next_event_ns(&self) -> Option<u64> {
+    fn next_tick(&self) -> NextTick {
         match self.config.crs {
-            Crs::UntilNs(until) if self.clock.now() < until => Some(until),
-            _ => None,
+            Crs::UntilNs(until) if self.clock.now() < until => NextTick::At(until),
+            _ => NextTick::OnAccess,
         }
     }
 

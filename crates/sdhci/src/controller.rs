@@ -3,7 +3,8 @@
 use std::any::Any;
 
 use femu_bus::{
-    Clock, Device, DeviceViolation, DmaBus, DmaConfig, DmaPort, MmioPeripheral, Reg, Width,
+    Clock, Device, DeviceViolation, DmaBus, DmaConfig, DmaPort, MmioPeripheral, NextTick, Reg,
+    Width,
 };
 use femu_pci::{
     Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, PcieFunction, QuiesceIssue,
@@ -1555,8 +1556,8 @@ impl PciEndpoint for SdhciController {
         self.process(dma);
     }
 
-    fn next_event_ns(&self) -> Option<u64> {
-        SdhciController::next_event_ns(self)
+    fn next_tick(&self) -> NextTick {
+        NextTick::at_deadline(SdhciController::next_event_ns(self))
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {

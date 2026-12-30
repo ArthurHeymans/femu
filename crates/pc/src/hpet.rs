@@ -1,7 +1,7 @@
 //! High Precision Event Timer (HPET) at `0xfed0_0000` (14.31818 MHz main
 //! counter, 3 timers with IOAPIC and optional legacy IRQ0 delivery).
 
-use femu_bus::{Clock, Device, Latch, Line, Width};
+use femu_bus::{Clock, Device, Latch, Line, NextTick, Width};
 use tock_registers::register_bitfields;
 
 use crate::ioapic::IoApic;
@@ -160,37 +160,40 @@ impl Hpet {
         if !self.enabled() {
             return None;
         }
-        let now_ticks = self.counter();
-        let now_ns = self.clock.now();
         self.timers
             .iter()
             .filter(|t| t.armed && TN_CFG::INT_ENB.is_set(t.config))
-            .map(|t| {
-                let rem_ticks = t.comparator.saturating_sub(now_ticks);
-                // Convert 14.31818 MHz ticks back to nanoseconds (rounding up).
-                let rem_ns = u64::try_from((u128::from(rem_ticks) * NS_PER_SEC).div_ceil(Self::HZ))
-                    .unwrap_or(u64::MAX);
-                now_ns.saturating_add(rem_ns)
-            })
+            .map(|t| self.reaches_ns(t.comparator))
             .min()
     }
 
-    /// When [`legacy_irq0`](Self::legacy_irq0) next changes anything, if it
-    /// is the timer interrupt: `None` selects the PIT, and `u64::MAX` means
-    /// that timer 0 is not armed. Its interrupt enable does not count, as
-    /// the comparator moves on without it.
-    pub fn legacy_irq0_due(&self) -> Option<u64> {
-        if !GEN_CFG::LEG_RT.is_set(self.config) {
-            return None;
+    /// When the running counter reaches `comparator`, rounded up.
+    fn reaches_ns(&self, comparator: u64) -> u64 {
+        let ticks = comparator.saturating_sub(self.counter());
+        let ns = (u128::from(ticks) * NS_PER_SEC).div_ceil(Self::HZ);
+        let now = self.clock.now();
+        now.saturating_add(u64::try_from(ns).unwrap_or(u64::MAX))
+    }
+
+    /// When [`tick`](Self::tick) next has something to do. It drives an
+    /// asserted level each time, as the pin may have other sources.
+    pub fn next_tick(&self) -> NextTick {
+        if self.enabled() && self.int_status != 0 {
+            NextTick::Every
+        } else {
+            NextTick::at_deadline(self.next_event_ns())
         }
-        let t = &self.timers[0];
-        if !self.enabled() || !t.armed {
-            return Some(u64::MAX);
-        }
-        let rem_ticks = t.comparator.saturating_sub(self.counter());
-        let rem_ns = u64::try_from((u128::from(rem_ticks) * NS_PER_SEC).div_ceil(Self::HZ))
-            .unwrap_or(u64::MAX);
-        Some(self.clock.now().saturating_add(rem_ns))
+    }
+
+    /// When [`legacy_irq0`](Self::legacy_irq0) next changes anything. `None`
+    /// selects the PIT as well. The interrupt enable of timer 0 does not
+    /// count, as the comparator moves on without it.
+    pub fn next_legacy_irq0(&self) -> Option<NextTick> {
+        let timer = &self.timers[0];
+        let runs = self.enabled() && timer.armed;
+        GEN_CFG::LEG_RT
+            .is_set(self.config)
+            .then(|| NextTick::at_deadline(runs.then(|| self.reaches_ns(timer.comparator))))
     }
 
     /// Legacy replacement poll for Intel ICH/PCH: `None` selects the PIT.

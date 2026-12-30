@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use femu_bus::{Device, Latch, Line, Reg};
+use femu_bus::{Device, Latch, Line, NextTick, Reg};
 use femu_pci::{Bdf, Header, Identity, PciEndpoint};
 use tock_registers::register_bitfields;
 
@@ -571,8 +571,8 @@ impl PciEndpoint for Heci {
     }
 
     /// The interface answers register accesses and has no tick.
-    fn next_tick_ns(&self) -> Option<u64> {
-        None
+    fn next_tick(&self) -> NextTick {
+        NextTick::OnAccess
     }
 
     fn config(&self) -> &Header {
