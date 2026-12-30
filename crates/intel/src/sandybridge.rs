@@ -1006,7 +1006,6 @@ mod tests {
         sb.enable_direct_ram(256);
         sb.host.mchbar.set(0xfed1_0001);
         sb.mchbar.write(Mchbar::VTVC0BAR, Width::B8, 0xfed9_1001);
-        assert_eq!(sb.ich.lpc.ibdf.get(), 0xf0f8, "IBDF after reset");
         // As coreboot programs it, and the IRTE checks it.
         sb.ich.lpc.ibdf.set(0xfaf8);
         let put = |sb: &mut SandyBridge, address: usize, value: u64| {

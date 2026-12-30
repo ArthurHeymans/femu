@@ -331,9 +331,8 @@ pub struct Lpc {
     /// PIRQE..PIRQH routing control (bit 7 = disabled, bits 3:0 = 8259 IRQ).
     #[reg(0x68, mask = 0x8f, reset = 0x80)]
     pub pirq_efgh: [Reg<u8>; 4],
-    /// IBDF: the requester ID the I/O APIC sends its interrupts with,
-    /// F0:1F.0 after reset.
-    #[reg(0x6c, reset = 0xf0f8)]
+    /// IBDF: the requester ID the I/O APIC sends its interrupts with.
+    #[reg(0x6c, reset = 0x00f8)]
     pub ibdf: Reg<u16>,
     #[block(0x6e, len = 0x6e)]
     pub specific_6e: Latch<0x6e>,
@@ -1285,15 +1284,12 @@ impl IchSouthbridge {
             Some(false) => {}
         }
         self.poll_ata_irqs();
-        // Devices behind 00:1e.0 request with the bridge's secondary bus.
-        let secondary_bus = self
-            .functions
-            .get_mut(&PCI_BRIDGE)
-            .map_or(0, |b| b.header.read(0x19, Width::B1) as u8);
+        // A conventional PCI bridge requests for the devices behind it with
+        // its own ID (VT-d specification, 3.9.2).
         let bridged = self
             .pci_bridge_endpoints
-            .iter_mut()
-            .map(|(&(device, function), ep)| (Bdf::new(secondary_bus, device, function), ep));
+            .values_mut()
+            .map(|ep| (PCI_BRIDGE, ep));
         for (bdf, ep) in self
             .pci_endpoints
             .iter_mut()
