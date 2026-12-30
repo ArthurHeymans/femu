@@ -421,7 +421,8 @@ impl<C: Chipset> Machine<C> {
         self.system
             .clock
             .advance(elapsed * NANOSECONDS_PER_INSTRUCTION);
-        if !any_retired {
+        // A processor that halts in this step may have an interrupt waiting.
+        if all_halted && !any_retired {
             self.skip_sleep();
         }
         Ok(())
@@ -1659,43 +1660,63 @@ mod tests {
         machine_with_cores(code, 1)
     }
 
-    /// Sleep between timer interrupts is skipped, and it ends as stepping
-    /// through it would: at the same time, with the same interrupts taken.
+    /// Skipped sleep ends as stepping through it would: at the same time, with
+    /// the same interrupts taken.
     #[test]
     fn skipped_sleep_ends_where_stepping_would() {
-        // Vector 8 counts at 0:500 what IRQ0 brings, and adds up at 0:502
-        // the count of the PIT it finds, which tells when it came. The PIT
-        // interrupts every millisecond, and in between the processor halts.
-        const CODE: &[u8] = &[
+        // Vector 20h counts at 0:500 the interrupts, and adds up at 0:502 the
+        // counts of the PIT it finds, which tell when they came. In between
+        // the processor halts.
+        const SETUP: &[u8] = &[
             0xfa, // cli
             0x31, 0xc0, // xor ax, ax
             0x8e, 0xd8, // mov ds, ax
             0x8e, 0xd0, // mov ss, ax
             0xbc, 0x00, 0x70, // mov sp, 0x7000
-            0xc7, 0x06, 0x20, 0x00, 0x3a, 0x01, // mov word [0x20], handler
-            0xc7, 0x06, 0x22, 0x00, 0x00, 0xf0, // mov word [0x22], 0xf000
+            0xc7, 0x06, 0x80, 0x00, 0x00, 0x02, // mov word [0x80], handler
+            0xc7, 0x06, 0x82, 0x00, 0x00, 0xf0, // mov word [0x82], 0xf000
             0xb0, 0x11, 0xe6, 0x20, // ICW1
-            0xb0, 0x08, 0xe6, 0x21, // ICW2: vectors from 8
+            0xb0, 0x20, 0xe6, 0x21, // ICW2: vectors from 20h
             0xb0, 0x04, 0xe6, 0x21, // ICW3
             0xb0, 0x01, 0xe6, 0x21, // ICW4
-            0xb0, 0xfe, 0xe6, 0x21, // only IRQ0 unmasked
-            0xb0, 0x34, 0xe6, 0x43, // counter 0, mode 2
-            0xb0, 0xa9, 0xe6, 0x40, 0xb0, 0x04, 0xe6, 0x40, // 1193 clocks
+        ];
+        const IDLE: &[u8] = &[
             0xfb, // idle: sti
             0xf4, // hlt
             0xeb, 0xfc, // jmp idle
-            0xff, 0x06, 0x00, 0x05, // handler: inc word [0x500]
+        ];
+        const COUNT: &[u8] = &[
+            0xff, 0x06, 0x00, 0x05, // inc word [0x500]
             0xb0, 0x00, 0xe6, 0x43, // latch counter 0
             0xe4, 0x40, 0x88, 0xc4, 0xe4, 0x40, 0x86, 0xc4, // ax = its count
             0x01, 0x06, 0x02, 0x05, // add [0x502], ax
-            0xb0, 0x20, 0xe6, 0x20, // EOI
-            0xcf, // iret
         ];
+        // 1193 clocks are a millisecond.
+        const LOAD: &[u8] = &[0xb0, 0xa9, 0xe6, 0x40, 0xb0, 0x04, 0xe6, 0x40];
+        const PIC_EOI: &[u8] = &[0xb0, 0x20, 0xe6, 0x20];
+        const APIC_EOI: &[u8] = &[
+            // mov dword [es:0xfee000b0], 0
+            0x26, 0x67, 0x66, 0xc7, 0x05, 0xb0, 0x00, 0xe0, 0xfe, 0, 0, 0, 0,
+        ];
+        const IRET: &[u8] = &[0xcf];
+        const ONLY_IRQ0: &[u8] = &[0xb0, 0xfe, 0xe6, 0x21];
+        const NO_IRQ: &[u8] = &[0xb0, 0xff, 0xe6, 0x21];
+        const PERIODIC: &[u8] = &[0xb0, 0x34, 0xe6, 0x43];
+        const ONE_SHOT: &[u8] = &[0xb0, 0x30, 0xe6, 0x43];
         // A tenth of a second.
         const LIMIT: u64 = 10_000_000;
-        let run = |skip: bool| {
-            let mut machine = machine(&[(0x100, CODE)]);
-            machine.system.chipset.quiet = skip;
+
+        let run = |code: &[(u16, &[u8])], apic: bool, tells: bool| {
+            let mut machine = machine(code);
+            machine.system.chipset.quiet = tells;
+            if apic {
+                // Its timer is periodic with vector 20h, and ES reaches it.
+                machine.cpus[0].seg[seg::ES].limit = u32::MAX;
+                let lapic = &mut machine.system.cores[0].lapic;
+                lapic.write(0xf0, Width::B4, 0x1ff);
+                lapic.write(0x320, Width::B4, 1 << 17 | 0x20);
+                lapic.write(0x380, Width::B4, 70_001);
+            }
             let mut recent = Recent::default();
             let mut steps = 0;
             while machine.system.instructions < LIMIT {
@@ -1721,14 +1742,27 @@ mod tests {
             );
             (end, steps)
         };
-        let (stepped, all_steps) = run(false);
-        let (skipped, fewer_steps) = run(true);
-        assert_eq!(skipped, stepped);
-        assert!((99..=101).contains(&stepped.5), "{} ticks", stepped.5);
-        assert!(
-            fewer_steps * 20 < all_steps,
-            "{fewer_steps} of {all_steps} steps"
-        );
+        let periodic = [SETUP, ONLY_IRQ0, PERIODIC, LOAD, IDLE].concat();
+        let one_shot = [SETUP, ONLY_IRQ0, ONE_SHOT, LOAD, IDLE].concat();
+        let apic = [SETUP, NO_IRQ, PERIODIC, LOAD, IDLE].concat();
+        let count = [COUNT, PIC_EOI, IRET].concat();
+        let reload = [COUNT, ONE_SHOT, LOAD, PIC_EOI, IRET].concat();
+        let apic_count = [COUNT, APIC_EOI, IRET].concat();
+        for (name, main, handler, uses_apic) in [
+            ("periodic PIT", &periodic, &count, false),
+            ("one-shot PIT", &one_shot, &reload, false),
+            ("periodic local APIC", &apic, &apic_count, true),
+        ] {
+            let code: [(u16, &[u8]); 2] = [(0x100, main), (0x200, handler)];
+            let (stepped, all_steps) = run(&code, uses_apic, false);
+            let (skipped, fewer_steps) = run(&code, uses_apic, true);
+            assert_eq!(skipped, stepped, "{name}");
+            assert!(stepped.5 > 50, "{name}: {} interrupts", stepped.5);
+            assert!(
+                fewer_steps * 20 < all_steps,
+                "{name}: {fewer_steps} of {all_steps} steps"
+            );
+        }
     }
 
     #[test]
