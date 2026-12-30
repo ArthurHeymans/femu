@@ -142,8 +142,7 @@ pub fn within(addr: u64, base: u64, len: u64) -> Option<u64> {
 }
 
 /// Where the DMA of each requester reaches main memory: an IOMMU in front
-/// of the host bridge. Any [`DmaTranslator`] is one that does not ask who
-/// requests.
+/// of the host bridge.
 pub(crate) trait RequesterDma {
     /// Where `iova` is for `requester`, or how it is refused there.
     fn translate(
@@ -153,18 +152,6 @@ pub(crate) trait RequesterDma {
         iova: u64,
         write: bool,
     ) -> Result<u64, Refused>;
-}
-
-impl<T: DmaTranslator> RequesterDma for T {
-    fn translate(
-        &self,
-        _requester: Bdf,
-        memory: &dyn Memory,
-        iova: u64,
-        write: bool,
-    ) -> Result<u64, Refused> {
-        DmaTranslator::translate(self, memory, iova, write).ok_or_else(|| self.refused(iova, 1))
-    }
 }
 
 /// One requester's view of a [`RequesterDma`].

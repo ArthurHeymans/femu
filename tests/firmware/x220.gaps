@@ -130,6 +130,7 @@ StorageOnly write dmibar+000001f8-000001fc/4
 StorageOnly write dmibar+00000238/4
 StorageOnly write dmibar+00000250/4
 StorageOnly write dmibar+00000d04/4
+StorageOnly write gfxvt+00000ff0/4
 StorageOnly write pci 00:02.0+00000062/1
 StorageOnly write pci 00:02.0+000000e8/2
 StorageOnly write pci 00:02.0+000000fc/4
@@ -172,7 +173,6 @@ StorageOnly write pci 00:1d.0+000000fc/4
 StorageOnly write pci 00:1f.0+00000064/1
 StorageOnly write pci 00:1f.0+000000a2-000000a6:2/1
 StorageOnly write pci 00:1f.0+000000a9/1
-StorageOnly write pci 00:1f.0+0000006c/2
 StorageOnly write pci 00:1f.0+00000070-00000082/2
 StorageOnly write pci 00:1f.0+000000a0/2
 StorageOnly write pci 00:1f.0+000000a4/2
@@ -245,6 +245,7 @@ StorageOnly write rcba+00003a28-00003a2c/4
 StorageOnly write rcba+00003a6c/4
 StorageOnly write rcba+00003a80-00003a88/4
 StorageOnly write rcba+00003f02/4
+StorageOnly write vtvc0+00000ff0/4
 Unmapped read MEM+4000001a/2
 Unmapped read MEM+fed15d14/2
 Unmapped write IO+0000000d/1
@@ -258,8 +259,6 @@ Unmapped write MEM+40000082/1
 Unmapped write MEM+40000004/2
 Unmapped write MEM+40000012-40000016/2
 Unmapped write MEM+4000001a/2
-Unmapped write MEM+fed90ff0/4
-Unmapped write MEM+fed91ff0/4
 Unmodelled read cpu0.msr+0000002e/8
 Unmodelled read cpu0.msr+0000013c/8
 Unmodelled read cpu0.msr+00000179/8

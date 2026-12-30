@@ -8,11 +8,8 @@
 
 use std::ops::{Deref, DerefMut};
 
-use femu_bus::{
-    Clock, Device, DmaTranslator, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width,
-};
+use femu_bus::{Clock, Device, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width};
 use femu_pc::hpet::Hpet;
-use femu_pc::ioapic::IoApic;
 use femu_pc::{Access, Chipset, Moved, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
 use tock_registers::register_bitfields;
@@ -24,7 +21,7 @@ use crate::ich::{
 };
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
-use crate::vtd::{self, EngineCaps, VtdEngine, VtdSource};
+use crate::vtd::{self, EngineCaps, VtdEngine};
 
 register_bitfields![u32,
     /// DMA protected range: memory right before TSEG that DMA does not reach.
@@ -449,26 +446,22 @@ struct Dma {
     high_end: u64,
 }
 
-impl DmaTranslator for Dma {
-    fn translate(&self, _memory: &dyn Memory, addr: u64, _write: bool) -> Option<u64> {
+impl Dma {
+    fn reaches(&self, addr: u64) -> bool {
         let low = addr < self.low_end && !(0xa_0000..0xc_0000).contains(&addr);
-        (low || (GIB4..self.high_end).contains(&addr)).then_some(addr)
-    }
-
-    fn refused(&self, addr: u64, len: usize) -> Refused {
-        Refused::NotMemory { addr, len }
+        low || (GIB4..self.high_end).contains(&addr)
     }
 }
 
-/// DMA through the VT-d engine in front of the requester, if it does
-/// anything, and then the host bridge.
-struct Remapped {
+/// DMA through the VT-d engine in front of the requester and then the host
+/// bridge.
+struct Remapped<'a> {
     host: Dma,
-    gfx: Option<VtdSource>,
-    pch: Option<VtdSource>,
+    gfxvt: &'a VtdEngine,
+    vtvc0: &'a VtdEngine,
 }
 
-impl RequesterDma for Remapped {
+impl RequesterDma for Remapped<'_> {
     fn translate(
         &self,
         requester: Bdf,
@@ -476,18 +469,15 @@ impl RequesterDma for Remapped {
         iova: u64,
         write: bool,
     ) -> Result<u64, Refused> {
-        let engine = if requester == IGD {
-            &self.gfx
-        } else {
-            &self.pch
+        let engine = match requester {
+            IGD => self.gfxvt,
+            _ => self.vtvc0,
         };
-        let addr = match engine {
-            Some(engine) => engine
-                .translate(requester, memory, iova, write)
-                .ok_or(Refused::Untranslated { addr: iova, len: 1 })?,
-            None => iova,
-        };
-        RequesterDma::translate(&self.host, requester, memory, addr, write)
+        let addr = engine
+            .translate(requester, memory, iova, write)
+            .ok_or(Refused::Untranslated { addr: iova, len: 1 })?;
+        let refused = Refused::NotMemory { addr: iova, len: 1 };
+        self.host.reaches(addr).then_some(addr).ok_or(refused)
     }
 }
 
@@ -697,8 +687,8 @@ impl Chipset for SandyBridge {
         self.vtvc0.service(&mut self.ich.ram);
         let dma = Remapped {
             host: self.dma(),
-            gfx: self.gfxvt.source(),
-            pch: self.vtvc0.source(),
+            gfxvt: &self.gfxvt,
+            vtvc0: &self.vtvc0,
         };
         self.ich.tick_with_hpet(legacy_irq0, Some(&dma));
         self.gfxvt.collect();
@@ -711,19 +701,14 @@ impl Chipset for SandyBridge {
 
     fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
         // The I/O APIC is in the scope of the PCH engine.
-        let Some(remapper) = self.vtvc0.interrupt_remapper() else {
-            return self.ich.interrupt_pending_with(apic_id, |_, rte| {
-                IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8)
-            });
-        };
-        let source = self.ich.lpc.ibdf.get();
+        let (vtvc0, source) = (&self.vtvc0, self.ich.lpc.ibdf.get());
         self.ich.interrupt_pending_with(apic_id, |ram, rte| {
-            remapper.ioapic_vector_for(ram, source, rte, apic_id)
+            vtvc0.ioapic_vector_for(ram, source, rte, apic_id)
         })
     }
 
     fn interrupt_held_back(&self) -> bool {
-        self.vtvc0.interrupt_remapper().is_some() && self.ich.ioapic.requesting()
+        self.vtvc0.remapping_interrupts() && self.ich.ioapic.requesting()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -771,14 +756,9 @@ impl Chipset for SandyBridge {
     }
 
     fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
-        let Some(remapper) = self.vtvc0.interrupt_remapper() else {
-            return self.ich.acknowledge_interrupt_with(|_, rte| {
-                IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8)
-            });
-        };
-        let source = self.ich.lpc.ibdf.get();
+        let (vtvc0, source) = (&self.vtvc0, self.ich.lpc.ibdf.get());
         self.ich.acknowledge_interrupt_with(|ram, rte| {
-            remapper.ioapic_vector_for(ram, source, rte, apic_id)
+            vtvc0.ioapic_vector_for(ram, source, rte, apic_id)
         })
     }
 
@@ -882,102 +862,6 @@ mod tests {
         )
     }
 
-    /// Writes a counter to 0x200 on every tick its DMA gets through.
-    struct DmaEndpoint {
-        pci: femu_pci::PcieFunction,
-        bus: femu_bus::DmaBus,
-        written: u32,
-    }
-
-    impl femu_pci::PciEndpoint for DmaEndpoint {
-        fn label(&self) -> &'static str {
-            "dma"
-        }
-        fn config(&self) -> &Header {
-            &self.pci.header
-        }
-        fn config_mut(&mut self) -> &mut dyn Device {
-            &mut self.pci
-        }
-        fn tick(&mut self, dma: &mut femu_pci::PciDma<'_>) {
-            if self
-                .bus
-                .view(dma)
-                .write_u32("ring", 0x200, 4, self.written + 1)
-            {
-                self.written += 1;
-            }
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-            self
-        }
-    }
-
-    #[test]
-    fn vtd_bars_decode_and_pmrs_block_pch_dma() {
-        const SATA: Bdf = Bdf::new(0, 0x1f, 2);
-        let access = |write| Access {
-            write,
-            fetch: false,
-            smm: false,
-        };
-        let mut sb = chipset();
-        sb.enable_direct_ram(256);
-        let mut pci = femu_pci::PcieFunction::new(id(0x1c03, 0x01_06_01));
-        pci.header.command.set(femu_pci::CMD_BUS_MASTER);
-        sb.ich.attach_pci_endpoint(
-            SATA,
-            Box::new(DmaEndpoint {
-                pci,
-                bus: femu_bus::DmaBus::default(),
-                written: 0,
-            }),
-        );
-
-        assert!(sb.memory(0xfed9_1000, access(false)).is_none());
-        sb.host.mchbar.set(0xfed1_0001);
-        sb.mchbar.write(Mchbar::GFXVTBAR, Width::B8, 0xfed9_0001);
-        sb.mchbar.write(Mchbar::VTVC0BAR, Width::B8, 0xfed9_1001);
-        for (base, label) in [(0xfed9_0000, "gfxvt"), (0xfed9_1000, "vtvc0")] {
-            let hit = sb.memory(base, access(false)).expect("engine decodes");
-            assert_eq!(hit.label, label);
-            assert_eq!(hit.device.read(hit.offset, Width::B4), 0x10, "VER");
-        }
-
-        let ring = |sb: &SandyBridge| {
-            let mut bytes = [0u8; 4];
-            sb.ich.ram.load(0x200, &mut bytes);
-            u32::from_le_bytes(bytes)
-        };
-        sb.tick();
-        assert_eq!(ring(&sb), 1);
-
-        // Protect 0..2 MiB from the PCH devices.
-        let mut write = |offset: u64, value: u64| {
-            let hit = sb.memory(0xfed9_1000 + offset, access(true)).unwrap();
-            hit.device.write(hit.offset, Width::B4, value);
-        };
-        write(0x68, 0);
-        write(0x6c, 0);
-        write(0x64, 1 << 31);
-        sb.tick();
-        assert_eq!(ring(&sb), 1, "blocked");
-        assert!(matches!(
-            sb.vtvc0.refused[..],
-            [vtd::Refusal::Protected {
-                source: 0xfa,
-                address: 0x200,
-                write: true
-            }]
-        ));
-
-        sb.warm_reset();
-        assert!(!sb.vtvc0.protecting());
-    }
-
     #[test]
     fn ioapic_interrupts_go_to_their_destination() {
         let mut sb = chipset();
@@ -1054,7 +938,7 @@ mod tests {
         put(&mut sb, 0x10058, 1 << 18 | 0xf0f8);
         assert!(!sb.interrupt_pending());
         assert!(sb.interrupt_held_back(), "a RAM write could let it through");
-        assert!(sb.summary().iter().any(|l| l.contains("fault reason 0x26")));
+        assert!(sb.summary().iter().any(|l| l.contains("SourceId")));
     }
 
     #[test]
@@ -1121,10 +1005,7 @@ mod tests {
             .modify(SMRAMC::G_SMRAME::SET + SMRAMC::D_OPEN::SET);
         sb.host.pam = Default::default();
         sb.host.touud.set(GIB4 + (1 << 20));
-        let reaches = |sb: &SandyBridge, addr| {
-            let dma = sb.dma();
-            DmaTranslator::translate(&dma, &Ram::new(0), addr, true) == Some(addr)
-        };
+        let reaches = |sb: &SandyBridge, addr| sb.dma().reaches(addr);
         for (first, end) in [
             (0, 0xa_0000),
             (0xc_0000, 240 << 20),

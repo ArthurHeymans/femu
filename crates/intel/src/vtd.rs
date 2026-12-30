@@ -1,345 +1,488 @@
-//! Intel VT-d DMA remapping engine (Intel VT-d specification, the subset a
-//! version 1.0 engine on Sandy Bridge implements).
+//! Intel VT-d remapping engine: the subset of the Intel VT-d specification
+//! (D51397, sections by revision 2.2) that a version 1.0 engine on Sandy Bridge implements.
 //!
 //! Modelled:
-//! - the register file, with capability values read from an i5-2540M
-//!   (ThinkPad X220);
 //! - the protected memory regions (PMEN, PLMBASE/LIMIT, PHMBASE/LIMIT);
-//! - DMA translation through the root and context tables and 3-level or
-//!   4-level second-level page tables, with the CAP limits on address width
-//!   and super pages enforced;
-//! - primary fault recording (FSTS, FRCD, FECTL.IP) without the fault event
-//!   interrupt;
+//! - DMA translation through the root and context tables and second-level
+//!   page tables, within what CAP and ECAP advertise;
+//! - primary fault recording for DMA;
 //! - register-based context-cache and IOTLB invalidation, which complete at
 //!   once, and the queued invalidation interface with wait descriptors;
-//! - interrupt remapping of I/O APIC interrupts: remappable entries go
-//!   through the interrupt remapping table with source-id checks, and
-//!   compatibility format entries pass only while CFI is set.
+//! - interrupt remapping of I/O APIC interrupts.
 //!
-//! Not modelled: fault records for blocked interrupts (the last one shows
-//! in the summary), interrupt remapping of MSIs (nothing on Sandy Bridge
-//! sends them yet), caching (so a missing invalidation goes unnoticed), the
-//! advanced fault log and device TLBs.
-//!
-//! The PMR checks apply to the final address, also with translation enabled.
-//! The specification leaves room here; firmware (edk2's IntelVTdDxe) and
-//! Linux turn the PMRs off right after enabling translation, as if they did.
+//! Not modelled:
+//! - the fault and invalidation completion interrupts. FECTL.IP stays set
+//!   instead, and programming their messages shows up as a gap;
+//! - fault records for blocked interrupts. The last one is in the summary;
+//! - interrupt remapping of MSIs. Nothing on Sandy Bridge sends them yet;
+//! - caching, so a missing invalidation goes unnoticed.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::ops::RangeInclusive;
 
-use femu_bus::{Device, Memory, Ram, Width};
+use femu_bus::{Device, Latch, Memory, Ram, Reg, Width};
+use femu_pc::ioapic::IoApic;
 use femu_pc::lapic::Destination;
 use femu_pci::Bdf;
+use tock_registers::fields::FieldValue;
+use tock_registers::register_bitfields;
 
 /// Size of the register window an engine BAR maps.
 pub const LEN: u64 = 0x1000;
 
-const VER: u64 = 0x00;
-const CAP: u64 = 0x08;
-const ECAP: u64 = 0x10;
-const GCMD: u64 = 0x18;
-const GSTS: u64 = 0x1c;
-const RTADDR: u64 = 0x20;
-const CCMD: u64 = 0x28;
-const FSTS: u64 = 0x34;
-const FECTL: u64 = 0x38;
-const PMEN: u64 = 0x64;
-const PLMBASE: u64 = 0x68;
-const PLMLIMIT: u64 = 0x6c;
-const PHMBASE: u64 = 0x70;
-const PHMLIMIT: u64 = 0x78;
-const IQH: u64 = 0x80;
-const IQT: u64 = 0x88;
-const IQA: u64 = 0x90;
-const ICS: u64 = 0x9c;
-const IRTA: u64 = 0xb8;
+register_bitfields![u32,
+    /// GCMD, and GSTS with the status of each command at the same position.
+    GLOBAL [
+        /// Translation enable.
+        TE OFFSET(31) NUMBITS(1) [],
+        /// Set root table pointer.
+        SRTP OFFSET(30) NUMBITS(1) [],
+        /// Queued invalidation enable.
+        QIE OFFSET(26) NUMBITS(1) [],
+        /// Interrupt remapping enable.
+        IRE OFFSET(25) NUMBITS(1) [],
+        /// Set interrupt remapping table pointer.
+        SIRTP OFFSET(24) NUMBITS(1) [],
+        /// Compatibility format interrupts pass.
+        CFI OFFSET(23) NUMBITS(1) []
+    ],
+    FSTS [
+        /// Primary fault overflow.
+        PFO OFFSET(0) NUMBITS(1) [],
+        /// Primary pending fault: the F bit of the fault record.
+        PPF OFFSET(1) NUMBITS(1) [],
+        /// Invalidation queue error.
+        IQE OFFSET(4) NUMBITS(1) []
+    ],
+    FECTL [
+        /// Interrupt mask.
+        IM OFFSET(31) NUMBITS(1) [],
+        /// Interrupt pending.
+        IP OFFSET(30) NUMBITS(1) []
+    ],
+    PMEN [
+        /// Enable protected memory.
+        EPM OFFSET(31) NUMBITS(1) [],
+        /// Protected region status.
+        PRS OFFSET(0) NUMBITS(1) []
+    ],
+    ICS [
+        /// Invalidation wait descriptor complete.
+        IWC OFFSET(0) NUMBITS(1) []
+    ]
+];
 
-/// GCMD commands and the GSTS status bits at the same positions.
-const TE: u32 = 1 << 31;
-const SRTP: u32 = 1 << 30;
-const SFL: u32 = 1 << 29;
-const EAFL: u32 = 1 << 28;
-const QIE: u32 = 1 << 26;
-const IRE: u32 = 1 << 25;
-const SIRTP: u32 = 1 << 24;
-const CFI: u32 = 1 << 23;
-/// Enables that GSTS reports as long as GCMD keeps them set.
-const LEVEL_ENABLES: u32 = TE | EAFL | QIE | IRE | CFI;
+register_bitfields![u64,
+    CAP [
+        /// Domain IDs have 4 + 2 * ND bits.
+        ND OFFSET(0) NUMBITS(3) [],
+        SAGAW OFFSET(8) NUMBITS(5) [],
+        /// Super pages: bit 0 for 2 MiB, bit 1 for 1 GiB.
+        SLLPS OFFSET(34) NUMBITS(4) []
+    ],
+    ECAP [
+        /// Pass-through contexts.
+        PT OFFSET(6) NUMBITS(1) []
+    ],
+    CCMD [
+        /// Invalidate the context cache.
+        ICC OFFSET(63) NUMBITS(1) [],
+        /// Granularity requested, and performed.
+        CIRG OFFSET(61) NUMBITS(2) [],
+        CAIG OFFSET(59) NUMBITS(2) []
+    ],
+    IOTLB [
+        /// Invalidate the IOTLB.
+        IVT OFFSET(63) NUMBITS(1) [],
+        /// Granularity requested, and performed.
+        IIRG OFFSET(60) NUMBITS(2) [],
+        IAIG OFFSET(57) NUMBITS(2) []
+    ],
+    IQA [
+        /// The queue has 1 << QS pages.
+        QS OFFSET(0) NUMBITS(3) []
+    ],
+    IRTA [
+        /// Extended interrupt mode: destinations are 32-bit x2APIC IDs.
+        EIME OFFSET(11) NUMBITS(1) [],
+        /// The table has 2 << S entries.
+        S OFFSET(0) NUMBITS(4) []
+    ],
+    /// The upper half of the fault record.
+    FRCD [
+        F OFFSET(63) NUMBITS(1) [],
+        /// The request was a read.
+        T OFFSET(62) NUMBITS(1) [],
+        FR OFFSET(32) NUMBITS(8) [],
+        SID OFFSET(0) NUMBITS(16) []
+    ],
+    ROOT_ENTRY [
+        P OFFSET(0) NUMBITS(1) []
+    ],
+    CONTEXT_LOW [
+        P OFFSET(0) NUMBITS(1) [],
+        /// Fault processing disable.
+        FPD OFFSET(1) NUMBITS(1) [],
+        /// Translation type.
+        T OFFSET(2) NUMBITS(2) [
+            Translated = 0,
+            PassThrough = 2
+        ]
+    ],
+    CONTEXT_HIGH [
+        /// Address width: tables of AW + 2 levels.
+        AW OFFSET(0) NUMBITS(3) []
+    ],
+    PAGE_ENTRY [
+        R OFFSET(0) NUMBITS(1) [],
+        W OFFSET(1) NUMBITS(1) [],
+        /// Super page, above the last level.
+        SP OFFSET(7) NUMBITS(1) []
+    ],
+    /// The lower half of an interrupt remapping table entry.
+    IRTE_LOW [
+        P OFFSET(0) NUMBITS(1) [],
+        /// Destination mode: logical.
+        DM OFFSET(2) NUMBITS(1) [],
+        /// Delivery mode.
+        DLM OFFSET(5) NUMBITS(3) [],
+        VECTOR OFFSET(16) NUMBITS(8) [],
+        DST OFFSET(32) NUMBITS(32) []
+    ],
+    /// The upper half: which requesters may use the entry.
+    IRTE_HIGH [
+        SID OFFSET(0) NUMBITS(16) [],
+        /// Function bits of SID to ignore.
+        SQ OFFSET(16) NUMBITS(2) [],
+        /// Source validation type.
+        SVT OFFSET(18) NUMBITS(2) [
+            None = 0,
+            RequesterId = 1,
+            BusRange = 2
+        ]
+    ],
+    /// An I/O APIC redirection entry in remappable format.
+    REMAPPABLE [
+        VECTOR OFFSET(0) NUMBITS(8) [],
+        /// Bit 15 of the interrupt index.
+        INDEX_HIGH OFFSET(11) NUMBITS(1) [],
+        /// Set in this format, clear in compatibility format.
+        FORMAT OFFSET(48) NUMBITS(1) [],
+        INDEX OFFSET(49) NUMBITS(15) []
+    ],
+    /// The lower half of an invalidation queue descriptor.
+    DESCRIPTOR [
+        TYPE OFFSET(0) NUMBITS(4) [
+            ContextCache = 1,
+            Iotlb = 2,
+            InterruptEntryCache = 4,
+            Wait = 5
+        ],
+        /// Context cache and IOTLB: granularity, where 0 is reserved.
+        G OFFSET(4) NUMBITS(2) [],
+        /// Wait: set ICS.IWC.
+        IF OFFSET(4) NUMBITS(1) [],
+        /// Wait: write the status data.
+        SW OFFSET(5) NUMBITS(1) [],
+        STATUS_DATA OFFSET(32) NUMBITS(32) []
+    ]
+];
 
-const PMEN_EPM: u32 = 1 << 31;
-const PMEN_PRS: u32 = 1;
+/// Bits of a register or table entry that hold the address of a page. The
+/// processor has 36 address bits, and those above are reserved.
+const PAGE_ADDRESS: u64 = 0xf_ffff_f000;
+/// Bits 51:36 of a page table entry are reserved, and without ECAP.DT and
+/// ECAP.SC so are TM (62) and SNP (11).
+const PAGE_ENTRY_RESERVED: u64 = 1 << 62 | 0x000f_fff0_0000_0000 | 1 << 11;
+/// Bits 14:12, 15 (posted interrupts) and 31:24 of an IRTE are reserved.
+const IRTE_LOW_RESERVED: u64 = 0xff00_f000;
+/// So are bits 127:84.
+const IRTE_HIGH_RESERVED: u64 = !0xf_ffff;
+/// Offset bits of IQH and IQT.
+const QUEUE_OFFSET: u64 = 0x7_fff0;
+/// The protected regions have a granularity of 2 MiB. That is a guess: it is
+/// not documented for Sandy Bridge, and firmware finds it by writing ones.
+const PMR_GRANULE: u64 = 2 << 20;
+/// The highest address in the 39 bits of CAP.MGAW.
+const HIGHEST_ADDRESS: u64 = (1 << 39) - 1;
 
-const FSTS_PFO: u32 = 1 << 0;
-const FSTS_PPF: u32 = 1 << 1;
-const FSTS_IQE: u32 = 1 << 4;
-/// Status bits that software clears by writing 1 (PPF follows the records).
-const FSTS_RW1C: u32 = FSTS_PFO | FSTS_IQE | 1 << 5 | 1 << 6;
-const FECTL_IP: u32 = 1 << 30;
-const ICS_IWC: u32 = 1;
-
-/// Fault reasons (VT-d specification, appendix A).
-pub mod reason {
-    pub const ROOT_NOT_PRESENT: u8 = 0x1;
-    pub const CONTEXT_NOT_PRESENT: u8 = 0x2;
-    pub const CONTEXT_INVALID: u8 = 0x3;
-    pub const BEYOND_ADDRESS_WIDTH: u8 = 0x4;
-    pub const WRITE: u8 = 0x5;
-    pub const READ: u8 = 0x6;
-    pub const TABLE_ACCESS: u8 = 0x7;
-    pub const ROOT_RESERVED: u8 = 0xa;
-    pub const CONTEXT_RESERVED: u8 = 0xb;
-    pub const PAGE_RESERVED: u8 = 0xc;
-    pub const INTERRUPT_RESERVED: u8 = 0x20;
-    pub const INTERRUPT_INDEX: u8 = 0x21;
-    pub const IRTE_NOT_PRESENT: u8 = 0x22;
-    pub const IRTE_ACCESS: u8 = 0x23;
-    pub const IRTE_RESERVED: u8 = 0x24;
-    pub const COMPATIBILITY_BLOCKED: u8 = 0x25;
-    pub const SOURCE_ID: u8 = 0x26;
+/// Why the engine blocked a request (VT-d specification, appendix A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Reason {
+    RootNotPresent = 0x1,
+    ContextNotPresent = 0x2,
+    ContextInvalid = 0x3,
+    BeyondAddressWidth = 0x4,
+    Write = 0x5,
+    Read = 0x6,
+    PageTableAccess = 0x7,
+    RootTableAccess = 0x8,
+    ContextTableAccess = 0x9,
+    RootReserved = 0xa,
+    ContextReserved = 0xb,
+    PageTableReserved = 0xc,
+    InterruptIndex = 0x21,
+    IrteNotPresent = 0x22,
+    IrteAccess = 0x23,
+    IrteReserved = 0x24,
+    CompatibilityBlocked = 0x25,
+    SourceId = 0x26,
 }
 
-const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
-
-/// The fixed identification of an engine.
+/// What an engine can do. Both have their registers at the same offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineCaps {
-    pub ver: u32,
-    pub cap: u64,
-    pub ecap: u64,
-    /// Low address bits the PMR base and limit registers hardwire to zero.
-    /// Not documented for Sandy Bridge; firmware finds it by writing ones.
-    pub pmr_align_bits: u32,
+    cap: u64,
+    ecap: u64,
 }
 
 impl EngineCaps {
-    /// The engine for the integrated graphics (GFXVTBAR).
-    pub const SANDY_BRIDGE_GFX: Self = Self {
-        ver: 0x10,
-        cap: 0x00c0_0000_20e6_0262,
-        ecap: 0x00f0_101a,
-        pmr_align_bits: 21,
-    };
+    /// The engine for the integrated graphics (GFXVTBAR) of an i5-2540M.
+    pub const SANDY_BRIDGE_GFX: Self = Self::new(0x00c0_0000_20e6_0262, 0x00f0_101a);
+    /// Its engine for every other device (VTVC0BAR).
+    pub const SANDY_BRIDGE_PCH: Self = Self::new(0x00c9_0080_2066_0262, 0x00f0_105a);
 
-    /// The engine for every other device (VTVC0BAR).
-    pub const SANDY_BRIDGE_PCH: Self = Self {
-        ver: 0x10,
-        cap: 0x00c9_0080_2066_0262,
-        ecap: 0x00f0_105a,
-        pmr_align_bits: 21,
-    };
-
-    fn fault_record_offset(&self) -> u64 {
-        (self.cap >> 24 & 0x3ff) * 16
-    }
-
-    fn fault_records(&self) -> u64 {
-        (self.cap >> 40 & 0xff) + 1
-    }
-
-    fn iotlb_offset(&self) -> u64 {
-        (self.ecap >> 8 & 0x3ff) * 16
-    }
-
-    fn sagaw(&self) -> u64 {
-        self.cap >> 8 & 0x1f
-    }
-
-    fn mgaw(&self) -> u32 {
-        (self.cap >> 16 & 0x3f) as u32 + 1
-    }
-
-    /// Super page sizes (bit 0: 2 MiB, bit 1: 1 GiB).
-    fn sllps(&self) -> u64 {
-        self.cap >> 34 & 0xf
-    }
-
-    fn pass_through(&self) -> bool {
-        self.ecap & 1 << 6 != 0
+    const fn new(cap: u64, ecap: u64) -> Self {
+        // CAP.FRO and NFR: one fault record, at 200h. ECAP.IRO: the IOTLB
+        // registers are at 100h. CAP.MGAW: 39 bits.
+        assert!(cap >> 24 & 0x3ff == 0x20 && cap >> 40 & 0xff == 0);
+        assert!(ecap >> 8 & 0x3ff == 0x10);
+        assert!(2 << (cap >> 16 & 0x3f) == HIGHEST_ADDRESS + 1);
+        Self { cap, ecap }
     }
 }
 
 /// A DMA request the engine refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// A translation fault, recorded unless the context disables it.
-    Fault {
-        source: u16,
-        address: u64,
-        reason: u8,
-        write: bool,
-        record: bool,
-    },
-    /// The physical address is in a protected memory region.
-    Protected {
-        source: u16,
-        address: u64,
-        write: bool,
-    },
+pub struct Refusal {
+    pub source: Bdf,
+    pub address: u64,
+    pub write: bool,
+    pub why: Why,
 }
 
-/// What the translators of one tick need from the engine.
-#[derive(Clone, Copy, Debug)]
-struct State {
-    caps: EngineCaps,
-    translate: bool,
-    root_table: u64,
-    /// Protected ranges, inclusive.
-    low: Option<(u64, u64)>,
-    high: Option<(u64, u64)>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A translation fault, recorded unless the context entry disables that.
+    Fault { reason: Reason, record: bool },
+    /// The physical address is in a protected memory region.
+    Protected,
 }
 
 /// One engine: a 4 KiB register window behind a BAR.
+#[derive(Device)]
+#[device(reset = Self::after_reset)]
 pub struct VtdEngine {
+    #[reg(0x00, ro, reset = 0x10)]
+    ver: Reg<u32>,
+    #[reg(0x08, ro, reset = self.caps.cap)]
+    cap: Reg<u64, CAP::Register>,
+    #[reg(0x10, ro, reset = self.caps.ecap)]
+    ecap: Reg<u64, ECAP::Register>,
+    #[reg(0x18, write = Self::command)]
+    gcmd: Reg<u32, GLOBAL::Register>,
+    #[reg(0x1c, ro)]
+    gsts: Reg<u32, GLOBAL::Register>,
+    #[reg(0x20, mask = PAGE_ADDRESS)]
+    rtaddr: Reg<u64>,
+    #[reg(0x28, mask = !CCMD::CAIG::SET.value, write = Self::context_command)]
+    ccmd: Reg<u64, CCMD::Register>,
+    #[reg(0x34, mask = 0, w1c = (FSTS::PFO::SET + FSTS::IQE::SET).value, write = Self::fault_status_written)]
+    fsts: Reg<u32, FSTS::Register>,
+    #[reg(0x38, mask = FECTL::IM::SET.value, reset = FECTL::IM::SET.value)]
+    fectl: Reg<u32, FECTL::Register>,
+    #[reg(0x64, mask = PMEN::EPM::SET.value, write = Self::protection_written)]
+    pmen: Reg<u32, PMEN::Register>,
+    #[reg(0x68, mask = !(PMR_GRANULE as u32 - 1))]
+    plmbase: Reg<u32>,
+    #[reg(0x6c, mask = !(PMR_GRANULE as u32 - 1))]
+    plmlimit: Reg<u32>,
+    #[reg(0x70, mask = HIGHEST_ADDRESS & !(PMR_GRANULE - 1))]
+    phmbase: Reg<u64>,
+    #[reg(0x78, mask = HIGHEST_ADDRESS & !(PMR_GRANULE - 1))]
+    phmlimit: Reg<u64>,
+    #[reg(0x80, ro)]
+    iqh: Reg<u64>,
+    #[reg(0x88, mask = QUEUE_OFFSET)]
+    iqt: Reg<u64>,
+    #[reg(0x90, mask = PAGE_ADDRESS | IQA::QS::SET.value)]
+    iqa: Reg<u64, IQA::Register>,
+    #[reg(0x9c, mask = 0, w1c = ICS::IWC::SET.value)]
+    ics: Reg<u32, ICS::Register>,
+    #[reg(0xb8, mask = PAGE_ADDRESS | (IRTA::EIME::SET + IRTA::S::SET).value)]
+    irta: Reg<u64, IRTA::Register>,
+    #[reg(0x100)]
+    iva: Reg<u64>,
+    #[reg(0x108, mask = !IOTLB::IAIG::SET.value, write = Self::iotlb_command)]
+    iotlb: Reg<u64, IOTLB::Register>,
+    #[reg(0x200, ro)]
+    fault_address: Reg<u64>,
+    #[reg(0x208, mask = 0, w1c = FRCD::F::SET.value, write = Self::fault_record_written)]
+    fault: Reg<u64, FRCD::Register>,
+    /// The registers without a model, such as the interrupt messages.
+    #[rest]
+    rest: Latch<{ LEN as usize }>,
+
     caps: EngineCaps,
-    regs: Box<[u8; LEN as usize]>,
-    /// The root table address latched by SRTP.
+    /// RTADDR as latched by SRTP.
     root_table: u64,
     /// IRTA as latched by SIRTP.
-    interrupt_table: u64,
-    /// The last interrupt the remapping unit blocked: index and reason.
-    interrupt_blocked: Rc<Cell<Option<(u16, u8)>>>,
-    refusals: Rc<RefCell<Vec<Refusal>>>,
-    /// IQT moved: the queue runs at the next [`Self::service`].
-    queue_pending: bool,
-    /// The first refusals, recorded or not.
+    interrupt_table: Reg<u64, IRTA::Register>,
+    /// What DMA was refused since the last [`Self::collect`].
+    refusals: RefCell<Vec<Refusal>>,
+    /// The first refusals of the run, and how many there were.
     pub refused: Vec<Refusal>,
-    /// How many requests the engine refused.
     pub refusals_total: u64,
+    /// The last interrupt that was blocked in the run, with its index.
+    interrupt_blocked: Cell<Option<(u16, Reason)>>,
 }
 
 /// How many refusals [`VtdEngine::refused`] keeps.
 const REFUSALS_KEPT: usize = 16;
 
+/// A 16-byte table entry or descriptor.
+fn load_pair(memory: &dyn Memory, address: u64) -> Option<[u64; 2]> {
+    Some([
+        memory.get(address, Width::B8)?,
+        memory.get(address.checked_add(8)?, Width::B8)?,
+    ])
+}
+
+fn requester_id(bdf: Bdf) -> u16 {
+    u16::from_be_bytes([bdf.bus, bdf.device << 3 | bdf.function])
+}
+
 impl VtdEngine {
     pub fn new(caps: EngineCaps) -> Self {
         let mut engine = Self {
+            ver: Reg::default(),
+            cap: Reg::default(),
+            ecap: Reg::default(),
+            gcmd: Reg::default(),
+            gsts: Reg::default(),
+            rtaddr: Reg::default(),
+            ccmd: Reg::default(),
+            fsts: Reg::default(),
+            fectl: Reg::default(),
+            pmen: Reg::default(),
+            plmbase: Reg::default(),
+            plmlimit: Reg::default(),
+            phmbase: Reg::default(),
+            phmlimit: Reg::default(),
+            iqh: Reg::default(),
+            iqt: Reg::default(),
+            iqa: Reg::default(),
+            ics: Reg::default(),
+            irta: Reg::default(),
+            iva: Reg::default(),
+            iotlb: Reg::default(),
+            fault_address: Reg::default(),
+            fault: Reg::default(),
+            rest: Latch::default(),
             caps,
-            regs: Box::new([0; LEN as usize]),
             root_table: 0,
-            interrupt_table: 0,
-            interrupt_blocked: Rc::default(),
-            refusals: Rc::default(),
-            queue_pending: false,
+            interrupt_table: Reg::default(),
+            refusals: RefCell::default(),
             refused: Vec::new(),
             refusals_total: 0,
+            interrupt_blocked: Cell::default(),
         };
-        engine.power_on();
+        engine.reset();
         engine
     }
 
-    fn power_on(&mut self) {
-        self.regs.fill(0);
+    fn after_reset(&mut self) {
         self.root_table = 0;
-        self.interrupt_table = 0;
-        self.interrupt_blocked.set(None);
-        self.queue_pending = false;
-        self.store(VER, Width::B4, u64::from(self.caps.ver));
-        self.store(CAP, Width::B8, self.caps.cap);
-        self.store(ECAP, Width::B8, self.caps.ecap);
-        // Fault events start masked.
-        self.store(FECTL, Width::B4, 1 << 31);
-        self.refusals.borrow_mut().clear();
-    }
-
-    fn load(&self, offset: u64, width: Width) -> u64 {
-        let at = offset as usize;
-        let len = width.bytes() as usize;
-        let mut bytes = [0u8; 8];
-        if let Some(src) = self.regs.get(at..at + len) {
-            bytes[..len].copy_from_slice(src);
-        }
-        u64::from_le_bytes(bytes)
-    }
-
-    fn store(&mut self, offset: u64, width: Width, value: u64) {
-        let at = offset as usize;
-        let len = width.bytes() as usize;
-        if let Some(dst) = self.regs.get_mut(at..at + len) {
-            dst.copy_from_slice(&value.to_le_bytes()[..len]);
-        }
-    }
-
-    fn load32(&self, offset: u64) -> u32 {
-        self.load(offset, Width::B4) as u32
-    }
-
-    fn store32(&mut self, offset: u64, value: u32) {
-        self.store(offset, Width::B4, u64::from(value));
-    }
-
-    fn load64(&self, offset: u64) -> u64 {
-        self.load(offset, Width::B8)
-    }
-
-    fn store64(&mut self, offset: u64, value: u64) {
-        self.store(offset, Width::B8, value);
-    }
-
-    /// Whether DMA through this engine is translated or checked at all.
-    pub fn active(&self) -> bool {
-        self.load32(GSTS) & TE != 0 || self.load32(PMEN) & PMEN_PRS != 0
+        self.interrupt_table = Reg::default();
     }
 
     pub fn translating(&self) -> bool {
-        self.load32(GSTS) & TE != 0
+        self.gsts.is_set(GLOBAL::TE)
     }
 
     pub fn protecting(&self) -> bool {
-        self.load32(PMEN) & PMEN_PRS != 0
+        self.pmen.is_set(PMEN::PRS)
     }
 
-    fn state(&self) -> State {
-        let protect = self.protecting();
-        let align = (1u64 << self.caps.pmr_align_bits) - 1;
-        let range =
-            |base: u64, limit: u64| (protect && base <= limit).then_some((base, limit | align));
-        State {
-            caps: self.caps,
-            translate: self.translating(),
-            root_table: self.root_table,
-            low: range(
-                u64::from(self.load32(PLMBASE)),
-                u64::from(self.load32(PLMLIMIT)),
-            ),
-            high: range(self.load64(PHMBASE), self.load64(PHMLIMIT)),
+    pub fn remapping_interrupts(&self) -> bool {
+        self.gsts.is_set(GLOBAL::IRE)
+    }
+
+    fn command(&mut self, _old: u32) {
+        if self.gcmd.is_set(GLOBAL::SRTP) {
+            self.root_table = self.rtaddr.get();
+            self.gsts.modify(GLOBAL::SRTP::SET);
+        }
+        if self.gcmd.is_set(GLOBAL::SIRTP) {
+            self.interrupt_table = self.irta;
+            self.gsts.modify(GLOBAL::SIRTP::SET);
+        }
+        // Done, so that a write to another byte does not do it again.
+        self.gcmd.modify(GLOBAL::SRTP::CLEAR + GLOBAL::SIRTP::CLEAR);
+        // The rest is on for as long as software keeps it set. The write
+        // buffer and the advanced fault log are not in CAP.
+        self.gsts.modify(
+            GLOBAL::TE.val(self.gcmd.read(GLOBAL::TE))
+                + GLOBAL::QIE.val(self.gcmd.read(GLOBAL::QIE))
+                + GLOBAL::IRE.val(self.gcmd.read(GLOBAL::IRE))
+                + GLOBAL::CFI.val(self.gcmd.read(GLOBAL::CFI)),
+        );
+        if !self.gsts.is_set(GLOBAL::QIE) {
+            self.iqh.set(0);
         }
     }
 
-    /// A translator source for this tick, or `None` while the engine lets
-    /// every request through.
-    pub fn source(&self) -> Option<VtdSource> {
-        self.active().then(|| VtdSource {
-            state: self.state(),
-            refusals: self.refusals.clone(),
-        })
+    /// Nothing is cached, so an invalidation is done at once, as asked for.
+    fn context_command(&mut self, _old: u64) {
+        if self.ccmd.is_set(CCMD::ICC) {
+            let done = CCMD::CAIG.val(self.ccmd.read(CCMD::CIRG));
+            self.ccmd.modify(CCMD::ICC::CLEAR + done);
+        }
     }
 
-    /// The interrupt remapping unit, while software has it enabled.
-    pub fn interrupt_remapper(&self) -> Option<InterruptRemapper> {
-        let gsts = self.load32(GSTS);
-        (gsts & IRE != 0).then(|| InterruptRemapper {
-            table: self.interrupt_table & ADDRESS_MASK,
-            entries: 2 << (self.interrupt_table & 0xf),
-            x2apic: self.interrupt_table & 1 << 11 != 0 && self.caps.ecap & 1 << 4 != 0,
-            compatibility: gsts & CFI != 0,
-            blocked: self.interrupt_blocked.clone(),
-        })
+    fn iotlb_command(&mut self, _old: u64) {
+        if self.iotlb.is_set(IOTLB::IVT) {
+            let done = IOTLB::IAIG.val(self.iotlb.read(IOTLB::IIRG));
+            self.iotlb.modify(IOTLB::IVT::CLEAR + done);
+        }
     }
 
-    /// Records the faults of the last tick in the fault registers.
+    fn protection_written(&mut self, _old: u32) {
+        let enabled = self.pmen.read(PMEN::EPM);
+        self.pmen.modify(PMEN::PRS.val(enabled));
+    }
+
+    fn fault_record_written(&mut self, _old: u64) {
+        self.fsts
+            .modify(FSTS::PPF.val(self.fault.read(FRCD::F) as u32));
+        self.fault_status_written(0);
+    }
+
+    /// The interrupt is no longer pending once software cleared its causes.
+    fn fault_status_written(&mut self, _old: u32) {
+        if self.fsts.get() == 0 {
+            self.fectl.modify(FECTL::IP::CLEAR);
+        }
+    }
+
+    /// Sets a cause of the fault interrupt. It is only sent for the first.
+    fn raise_fault_event(&mut self, cause: FieldValue<u32, FSTS::Register>) {
+        if self.fsts.get() == 0 {
+            self.fectl.modify(FECTL::IP::SET);
+        }
+        self.fsts.modify(cause);
+    }
+
+    /// Accounts for the DMA that was refused since the last time.
     pub fn collect(&mut self) {
-        let refusals = std::mem::take(&mut *self.refusals.borrow_mut());
-        for refusal in refusals {
-            if let Refusal::Fault {
-                source,
-                address,
+        for refusal in self.refusals.take() {
+            if let Why::Fault {
                 reason,
-                write,
                 record: true,
-            } = refusal
+            } = refusal.why
             {
-                self.record_fault(source, address, reason, write);
+                self.record_fault(&refusal, reason);
             }
             self.refusals_total += 1;
             if self.refused.len() < REFUSALS_KEPT {
@@ -348,592 +491,336 @@ impl VtdEngine {
         }
     }
 
-    fn record_fault(&mut self, source: u16, address: u64, reason: u8, write: bool) {
-        let base = self.caps.fault_record_offset();
-        let free = (0..self.caps.fault_records())
-            .map(|index| base + index * 16)
-            .find(|&record| self.load64(record + 8) & 1 << 63 == 0);
-        let fsts = self.load32(FSTS);
-        let Some(record) = free else {
-            self.store32(FSTS, fsts | FSTS_PFO);
+    fn record_fault(&mut self, refusal: &Refusal, reason: Reason) {
+        // Until software clears the overflow, no fault is recorded.
+        if self.fsts.is_set(FSTS::PFO) {
             return;
-        };
-        self.store64(record, address & !0xfff);
-        // F, T (1: read), fault reason and source identifier.
-        let high = 1 << 63 | u64::from(!write) << 62 | u64::from(reason) << 32 | u64::from(source);
-        self.store64(record + 8, high);
-        let index = (record - base) / 16;
-        self.store32(FSTS, fsts & !(0xff << 8) | FSTS_PPF | (index as u32) << 8);
-        let fectl = self.load32(FECTL);
-        self.store32(FECTL, fectl | FECTL_IP);
-    }
-
-    fn update_pending_fault(&mut self) {
-        let base = self.caps.fault_record_offset();
-        let pending = (0..self.caps.fault_records())
-            .any(|index| self.load64(base + index * 16 + 8) & 1 << 63 != 0);
-        let fsts = self.load32(FSTS);
-        self.store32(
-            FSTS,
-            if pending {
-                fsts | FSTS_PPF
-            } else {
-                fsts & !FSTS_PPF
-            },
+        }
+        if self.fault.is_set(FRCD::F) {
+            self.fsts.modify(FSTS::PFO::SET);
+            return;
+        }
+        self.fault_address.set(refusal.address & !0xfff);
+        self.fault.write(
+            FRCD::F::SET
+                + FRCD::T.val((!refusal.write).into())
+                + FRCD::FR.val(reason as u64)
+                + FRCD::SID.val(requester_id(refusal.source).into()),
         );
-        if !pending {
-            let fectl = self.load32(FECTL);
-            self.store32(FECTL, fectl & !FECTL_IP);
-        }
+        self.raise_fault_event(FSTS::PPF::SET);
     }
 
-    fn command(&mut self, command: u32) {
-        let mut status = self.load32(GSTS) & !LEVEL_ENABLES | command & LEVEL_ENABLES;
-        if command & SRTP != 0 {
-            self.root_table = self.load64(RTADDR) & ADDRESS_MASK;
-            status |= SRTP;
-        }
-        if command & SIRTP != 0 {
-            self.interrupt_table = self.load64(IRTA);
-            status |= SIRTP;
-        }
-        if command & SFL != 0 {
-            status |= SFL;
-        }
-        let old = self.load32(GSTS);
-        if old & QIE == 0 && status & QIE != 0 {
-            self.store64(IQH, 0);
-        }
-        self.store32(GSTS, status);
-    }
-
-    /// Runs the invalidation queue from IQH to IQT.
-    fn run_queue(&mut self, ram: &mut Ram) {
-        if self.load32(GSTS) & QIE == 0 {
-            return;
-        }
-        let iqa = self.load64(IQA);
-        let base = iqa & ADDRESS_MASK;
-        let size = 0x1000u64 << (iqa & 7);
-        let tail = self.load64(IQT) & 0x7fff0;
-        let mut head = self.load64(IQH) & 0x7fff0;
-        while head != tail {
-            let mut descriptor = [0u8; 16];
-            if ram.load((base + head) as usize, &mut descriptor) != 16 {
-                let fsts = self.load32(FSTS);
-                self.store32(FSTS, fsts | FSTS_IQE);
-                break;
-            }
-            let low = u64::from_le_bytes(descriptor[..8].try_into().unwrap());
-            let high = u64::from_le_bytes(descriptor[8..].try_into().unwrap());
-            match low & 0xf {
-                // Context-cache, IOTLB, device-TLB and interrupt entry cache
-                // invalidation: nothing is cached.
-                1..=4 => {}
-                5 => {
-                    if low & 1 << 5 != 0 {
-                        let data = (low >> 32) as u32;
-                        ram.store((high & !3) as usize, &data.to_le_bytes());
-                    }
-                    if low & 1 << 4 != 0 {
-                        let ics = self.load32(ICS);
-                        self.store32(ICS, ics | ICS_IWC);
-                    }
-                }
-                _ => {
-                    let fsts = self.load32(FSTS);
-                    self.store32(FSTS, fsts | FSTS_IQE);
-                    break;
-                }
-            }
-            head = (head + 16) % size;
-        }
-        self.store64(IQH, head);
-    }
-
-    /// Does the work that needs memory: runs the invalidation queue after
-    /// software moved its tail.
+    /// Runs the invalidation queue. Does the work that needs memory, so
+    /// that a register write does not have to.
     pub fn service(&mut self, ram: &mut Ram) {
-        if std::mem::take(&mut self.queue_pending) {
-            self.run_queue(ram);
-        }
-    }
-
-    fn write_registers(&mut self, offset: u64, width: Width, value: u64) {
-        let end = offset + width.bytes();
-        let covers = |reg: u64, len: u64| offset < reg + len && end > reg;
-        let iotlb = self.caps.iotlb_offset();
-        let frcd = self.caps.fault_record_offset();
-        let frcd_end = frcd + 16 * self.caps.fault_records();
-
-        // Read-only registers.
-        if covers(VER, 4) || covers(CAP, 8) || covers(ECAP, 8) || covers(IQH, 8) {
-            return;
-        }
-        if covers(GCMD, 4) {
-            let command = if offset <= GCMD {
-                value >> (8 * (GCMD - offset))
+        let base = self.iqa.get() & PAGE_ADDRESS;
+        let len = 0x1000 << self.iqa.read(IQA::QS);
+        while self.gsts.is_set(GLOBAL::QIE)
+            && !self.fsts.is_set(FSTS::IQE)
+            && self.iqh.get() != self.iqt.get()
+        {
+            let head = self.iqh.get();
+            // The tail can be beyond the end of the queue.
+            let descriptor = (self.iqt.get() < len)
+                .then(|| load_pair(ram, base + head))
+                .flatten();
+            if descriptor.is_some_and(|descriptor| self.invalidate(ram, descriptor)) {
+                self.iqh.set((head + 16) % len);
             } else {
-                value << (8 * (offset - GCMD))
-            };
-            self.command(command as u32);
-            return;
-        }
-        if covers(GSTS, 4) {
-            return;
-        }
-        if covers(FSTS, 4) {
-            let fsts = self.load32(FSTS);
-            self.store32(FSTS, fsts & !(value as u32 & FSTS_RW1C));
-            return;
-        }
-        if covers(ICS, 4) {
-            let ics = self.load32(ICS);
-            self.store32(ICS, ics & !(value as u32 & ICS_IWC));
-            return;
-        }
-        if offset >= frcd && end <= frcd_end {
-            let record = frcd + (offset - frcd) / 16 * 16;
-            // Only F (bit 127) is writable: write 1 to clear.
-            let mut old = [0u8; 16];
-            old.copy_from_slice(&self.regs[record as usize..record as usize + 16]);
-            let mut new = old;
-            let at = (offset - record) as usize;
-            new[at..at + width.bytes() as usize]
-                .copy_from_slice(&value.to_le_bytes()[..width.bytes() as usize]);
-            if new[15] & 0x80 != 0 && old[15] & 0x80 != 0 {
-                old[15] &= 0x7f;
-            }
-            self.regs[record as usize..record as usize + 16].copy_from_slice(&old);
-            self.update_pending_fault();
-            return;
-        }
-
-        self.store(offset, width, value);
-        let align = !((1u64 << self.caps.pmr_align_bits) - 1);
-        let address = (1u64 << self.caps.mgaw()) - 1;
-        if covers(PMEN, 4) {
-            let pmen = self.load32(PMEN) & PMEN_EPM;
-            self.store32(PMEN, if pmen != 0 { pmen | PMEN_PRS } else { 0 });
-        }
-        if covers(PLMBASE, 4) {
-            let v = u64::from(self.load32(PLMBASE)) & align;
-            self.store32(PLMBASE, v as u32);
-        }
-        if covers(PLMLIMIT, 4) {
-            let v = u64::from(self.load32(PLMLIMIT)) & align;
-            self.store32(PLMLIMIT, v as u32);
-        }
-        if covers(PHMBASE, 8) {
-            let v = self.load64(PHMBASE) & align & address;
-            self.store64(PHMBASE, v);
-        }
-        if covers(PHMLIMIT, 8) {
-            let v = self.load64(PHMLIMIT) & align & address;
-            self.store64(PHMLIMIT, v);
-        }
-        if covers(RTADDR, 8) {
-            let v = self.load64(RTADDR) & ADDRESS_MASK;
-            self.store64(RTADDR, v);
-        }
-        if covers(IRTA, 8) {
-            let v = self.load64(IRTA) & (ADDRESS_MASK | 1 << 11 | 0xf);
-            self.store64(IRTA, v);
-        }
-        if covers(IQT, 8) {
-            let v = self.load64(IQT) & 0x7fff0;
-            self.store64(IQT, v);
-            self.queue_pending = true;
-        }
-        if covers(CCMD + 4, 4) {
-            // ICC: the context cache invalidates at once; CAIG = CIRG.
-            let ccmd = self.load64(CCMD);
-            if ccmd & 1 << 63 != 0 {
-                let granularity = ccmd >> 61 & 3;
-                self.store64(CCMD, ccmd & !(1 << 63 | 3 << 59) | granularity << 59);
-            }
-        }
-        if covers(iotlb + 12, 4) {
-            // IVT: the IOTLB invalidates at once; IAIG = IIRG.
-            let reg = self.load64(iotlb + 8);
-            if reg & 1 << 63 != 0 {
-                let granularity = reg >> 60 & 3;
-                self.store64(iotlb + 8, reg & !(1 << 63 | 3 << 57) | granularity << 57);
+                self.raise_fault_event(FSTS::IQE::SET);
             }
         }
     }
-}
 
-impl Device for VtdEngine {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        self.load(offset, width)
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        self.write_registers(offset, width, value);
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        let iotlb = self.caps.iotlb_offset();
-        let frcd = self.caps.fault_record_offset();
-        let name = match offset {
-            VER => "ver",
-            CAP => "cap",
-            0x0c => "cap+4",
-            ECAP => "ecap",
-            0x14 => "ecap+4",
-            GCMD => "gcmd",
-            GSTS => "gsts",
-            RTADDR => "rtaddr",
-            0x24 => "rtaddr+4",
-            CCMD => "ccmd",
-            0x2c => "ccmd+4",
-            FSTS => "fsts",
-            FECTL => "fectl",
-            0x3c => "fedata",
-            0x40 => "feaddr",
-            0x44 => "feuaddr",
-            PMEN => "pmen",
-            PLMBASE => "plmbase",
-            PLMLIMIT => "plmlimit",
-            PHMBASE => "phmbase",
-            0x74 => "phmbase+4",
-            PHMLIMIT => "phmlimit",
-            0x7c => "phmlimit+4",
-            IQH => "iqh",
-            IQT => "iqt",
-            IQA => "iqa",
-            ICS => "ics",
-            IRTA => "irta",
-            o if o == iotlb => "iva",
-            o if o == iotlb + 8 => "iotlb",
-            o if o == iotlb + 12 => "iotlb+4",
-            o if (frcd..frcd + 16 * self.caps.fault_records()).contains(&o) => "frcd",
-            _ => return None,
-        };
-        Some(name.into())
-    }
-
-    fn reset(&mut self) {
-        self.power_on();
-    }
-}
-
-impl VtdEngine {
-    /// The engine's state for the end-of-run report.
-    pub fn summary(&self, label: &str) -> Vec<String> {
-        let gsts = self.load32(GSTS);
-        let mut lines = vec![format!(
-            "vt-d {label}: translation {}, root table {:#x}, protected memory {}, \
-             low {:#x}..{:#x}, high {:#x}..{:#x}, {} refused",
-            if gsts & TE != 0 { "on" } else { "off" },
-            self.root_table,
-            if self.protecting() { "on" } else { "off" },
-            self.load32(PLMBASE),
-            self.load32(PLMLIMIT),
-            self.load64(PHMBASE),
-            self.load64(PHMLIMIT),
-            self.refusals_total,
-        )];
-        if let Some(remapper) = self.interrupt_remapper() {
-            lines.push(format!(
-                "vt-d {label}: interrupt remapping on, table {:#x}, {} entries, \
-                 compatibility format {}",
-                remapper.table,
-                remapper.entries,
-                if remapper.compatibility {
-                    "allowed"
-                } else {
-                    "blocked"
-                },
-            ));
-        }
-        if let Some((index, reason)) = self.interrupt_blocked.get() {
-            lines.push(format!(
-                "  last blocked interrupt: index {index}, fault reason {reason:#x}"
-            ));
-        }
-        for refusal in &self.refused {
-            let bdf = |source: u16| {
-                format!(
-                    "{:02x}:{:02x}.{}",
-                    source >> 8,
-                    source >> 3 & 0x1f,
-                    source & 7
-                )
-            };
-            let kind = |write: bool| if write { "write" } else { "read" };
-            lines.push(match *refusal {
-                Refusal::Fault {
-                    source,
-                    address,
-                    reason,
-                    write,
-                    record,
-                } => format!(
-                    "  {} {} {address:#x}: fault reason {reason:#x}{}",
-                    bdf(source),
-                    kind(write),
-                    if record { "" } else { " (not recorded)" }
-                ),
-                Refusal::Protected {
-                    source,
-                    address,
-                    write,
-                } => format!(
-                    "  {} {} {address:#x}: protected memory",
-                    bdf(source),
-                    kind(write)
-                ),
-            });
-        }
-        lines
-    }
-}
-
-/// Resolves interrupt requests through the interrupt remapping table.
-pub struct InterruptRemapper {
-    table: u64,
-    entries: u64,
-    /// EIME: destinations are 32-bit x2APIC IDs.
-    x2apic: bool,
-    /// CFIS: compatibility format interrupts pass unremapped.
-    compatibility: bool,
-    blocked: Rc<Cell<Option<(u16, u8)>>>,
-}
-
-/// Where a remapped interrupt goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InterruptTarget {
-    pub vector: u8,
-    pub destination: Destination,
-    /// Whether `destination` is an x2APIC one.
-    pub x2apic: bool,
-}
-
-impl InterruptTarget {
-    /// Whether the local APIC `apic_id` takes the interrupt.
-    pub fn reaches(&self, apic_id: u32) -> bool {
-        self.destination.matches_apic(apic_id, self.x2apic)
-    }
-}
-
-impl InterruptRemapper {
-    /// The vector an I/O APIC redirection entry `rte` delivers, sent by the
-    /// I/O APIC with requester ID `source`; `None` if the request is blocked.
-    pub fn ioapic_vector(&self, ram: &Ram, source: u16, rte: u64) -> Option<u8> {
-        self.ioapic_target(ram, source, rte)
-            .map(|target| target.vector)
-    }
-
-    /// The vector `rte` delivers to the local APIC `apic_id`; `None` if the
-    /// request is blocked or goes to other processors.
-    pub fn ioapic_vector_for(&self, ram: &Ram, source: u16, rte: u64, apic_id: u32) -> Option<u8> {
-        let target = self.ioapic_target(ram, source, rte)?;
-        target.reaches(apic_id).then_some(target.vector)
-    }
-
-    /// Where `rte` goes; `None` if the request is blocked.
-    pub fn ioapic_target(&self, ram: &Ram, source: u16, rte: u64) -> Option<InterruptTarget> {
-        self.ioapic_entry(ram, source, rte)
-            .inspect_err(|&(index, reason)| self.blocked.set(Some((index, reason))))
-            .ok()
-    }
-
-    fn ioapic_entry(&self, ram: &Ram, source: u16, rte: u64) -> Result<InterruptTarget, (u16, u8)> {
-        // Remappable format: bit 48 set, interrupt index 14:0 in bits 63:49
-        // and index 15 in bit 11.
-        if rte & 1 << 48 == 0 {
-            return if self.compatibility {
-                Ok(InterruptTarget {
-                    vector: rte as u8,
-                    destination: Destination::from_mode((rte >> 56) as u32, rte & 1 << 11 != 0),
-                    x2apic: false,
-                })
-            } else {
-                Err((0, reason::COMPATIBILITY_BLOCKED))
-            };
-        }
-        let index = (rte >> 49 & 0x7fff | (rte >> 11 & 1) << 15) as u16;
-        let fault = |reason| (index, reason);
-        if u64::from(index) >= self.entries {
-            return Err(fault(reason::INTERRUPT_INDEX));
-        }
-        let mut entry = [0u8; 16];
-        if ram.load((self.table + u64::from(index) * 16) as usize, &mut entry) != 16 {
-            return Err(fault(reason::IRTE_ACCESS));
-        }
-        let low = u64::from_le_bytes(entry[..8].try_into().unwrap());
-        let high = u64::from_le_bytes(entry[8..].try_into().unwrap());
-        if low & 1 == 0 {
-            return Err(fault(reason::IRTE_NOT_PRESENT));
-        }
-        // Reserved: 14:12, IM (15, posted interrupts are not supported),
-        // 31:24, 127:84, and delivery modes 3 and 6.
-        let mode = low >> 5 & 7;
-        if low & 0xff00_f000 != 0 || high >> 20 != 0 || mode == 3 || mode == 6 {
-            return Err(fault(reason::IRTE_RESERVED));
-        }
-        let sid = high as u16;
-        let sq = high >> 16 & 3;
-        let valid = match high >> 18 & 3 {
-            0 => true,
-            // Compare the requester ID, ignoring function bits per SQ.
-            1 => {
-                let ignore = [0, 0b100, 0b110, 0b111][sq as usize];
-                (source ^ sid) & !ignore == 0
+    /// Runs one descriptor, or returns false if it is not valid.
+    fn invalidate(&mut self, ram: &mut Ram, [low, high]: [u64; 2]) -> bool {
+        match DESCRIPTOR::TYPE.read_as_enum(low) {
+            Some(DESCRIPTOR::TYPE::Value::ContextCache | DESCRIPTOR::TYPE::Value::Iotlb) => {
+                DESCRIPTOR::G.read(low) != 0
             }
-            // The requester's bus is within SID[15:8]..=SID[7:0].
-            2 => ((sid >> 8)..=(sid & 0xff)).contains(&(source >> 8)),
-            _ => return Err(fault(reason::IRTE_RESERVED)),
-        };
-        if !valid {
-            return Err(fault(reason::SOURCE_ID));
+            Some(DESCRIPTOR::TYPE::Value::InterruptEntryCache) => true,
+            Some(DESCRIPTOR::TYPE::Value::Wait) => {
+                let data = DESCRIPTOR::STATUS_DATA.read(low) as u32;
+                if DESCRIPTOR::SW.is_set(low)
+                    && ram.store_at(high & !3, &data.to_le_bytes()).is_err()
+                {
+                    return false;
+                }
+                if DESCRIPTOR::IF.is_set(low) {
+                    self.ics.modify(ICS::IWC::SET);
+                }
+                true
+            }
+            None => false,
         }
-        // xAPIC: the destination is in bits 47:40; x2APIC: 63:32.
-        let destination = if self.x2apic {
-            (low >> 32) as u32
-        } else {
-            u32::from((low >> 40) as u8)
-        };
-        Ok(InterruptTarget {
-            vector: (low >> 16) as u8,
-            destination: Destination::from_mode(destination, low & 1 << 2 != 0),
-            x2apic: self.x2apic,
-        })
     }
-}
 
-/// Translates the DMA of the devices behind an engine for one tick.
-pub struct VtdSource {
-    state: State,
-    refusals: Rc<RefCell<Vec<Refusal>>>,
-}
-
-fn read_entry(memory: &dyn Memory, address: u64) -> Option<u64> {
-    memory.get(address, Width::B8)
-}
-
-impl VtdSource {
-    /// Where DMA from `requester` to `iova` goes; `None` if the engine
-    /// refuses it. `memory` holds the tables.
+    /// Where DMA from `source` to `iova` goes; `None` if the engine refuses
+    /// it. `memory` holds the tables.
     pub fn translate(
         &self,
-        requester: Bdf,
+        source: Bdf,
         memory: &dyn Memory,
         iova: u64,
         write: bool,
     ) -> Option<u64> {
-        let source = u16::from(requester.bus) << 8
-            | u16::from(requester.device) << 3
-            | u16::from(requester.function);
-        let address = if self.state.translate {
-            match self.walk(memory, source, iova, write) {
-                Ok(address) => address,
-                Err((reason, record)) => {
-                    self.refusals.borrow_mut().push(Refusal::Fault {
-                        source,
-                        address: iova,
-                        reason,
-                        write,
-                        record,
-                    });
-                    return None;
-                }
-            }
+        let address = if self.translating() {
+            self.walk(memory, source, iova, write)
         } else {
-            iova
+            Ok(iova)
         };
-        if self.protected(address) {
-            self.refusals.borrow_mut().push(Refusal::Protected {
-                source,
-                address,
-                write,
-            });
-            return None;
-        }
-        Some(address)
+        let (address, why) = match address {
+            Ok(address) if !self.protects(address) => return Some(address),
+            Ok(address) => (address, Why::Protected),
+            Err(why) => (iova, why),
+        };
+        self.refusals.borrow_mut().push(Refusal {
+            source,
+            address,
+            write,
+            why,
+        });
+        None
     }
 
-    /// Walks the tables for `iova`. Errors carry the fault reason and whether
-    /// to record it.
-    fn walk(
+    /// Whether `address` is in a protected region. With translation on, the
+    /// specification only requires the check for pass-through contexts. This
+    /// always checks the final address, so that firmware or an operating
+    /// system that forgets to turn the regions off is noticed.
+    fn protects(&self, address: u64) -> bool {
+        self.protecting()
+            && self
+                .protected_regions()
+                .iter()
+                .any(|region| region.contains(&address))
+    }
+
+    /// PLMBASE to PLMLIMIT and PHMBASE to PHMLIMIT. A base above its limit
+    /// makes a region empty.
+    fn protected_regions(&self) -> [RangeInclusive<u64>; 2] {
+        [
+            (self.plmbase.get().into(), self.plmlimit.get().into()),
+            (self.phmbase.get(), self.phmlimit.get()),
+        ]
+        .map(|(base, limit): (u64, u64)| base..=limit | (PMR_GRANULE - 1))
+    }
+
+    /// Walks the tables for `iova`.
+    fn walk(&self, memory: &dyn Memory, source: Bdf, iova: u64, write: bool) -> Result<u64, Why> {
+        let fault = |reason| Why::Fault {
+            reason,
+            record: true,
+        };
+        let [bus, devfn] = requester_id(source).to_be_bytes().map(u64::from);
+
+        let [root, root_high] =
+            load_pair(memory, self.root_table + bus * 16).ok_or(fault(Reason::RootTableAccess))?;
+        if !ROOT_ENTRY::P.is_set(root) {
+            return Err(fault(Reason::RootNotPresent));
+        }
+        if root & !PAGE_ADDRESS != ROOT_ENTRY::P::SET.value || root_high != 0 {
+            return Err(fault(Reason::RootReserved));
+        }
+
+        let [low, high] = load_pair(memory, (root & PAGE_ADDRESS) + devfn * 16)
+            .ok_or(fault(Reason::ContextTableAccess))?;
+        // FPD counts whether or not the entry is present.
+        let fault = |reason| Why::Fault {
+            reason,
+            record: !CONTEXT_LOW::FPD.is_set(low),
+        };
+        if !CONTEXT_LOW::P.is_set(low) {
+            return Err(fault(Reason::ContextNotPresent));
+        }
+        // Only the lowest four bits next to the address have a meaning, and
+        // above it AW, four ignored bits and the domain ID.
+        let domains = (1 << (4 + 2 * self.cap.read(CAP::ND))) - 1;
+        if low & !(PAGE_ADDRESS | 0xf) != 0 || high & !(domains << 8 | 0x7f) != 0 {
+            return Err(fault(Reason::ContextReserved));
+        }
+        let width = CONTEXT_HIGH::AW.read(high);
+        if self.cap.read(CAP::SAGAW) >> width & 1 == 0 {
+            return Err(fault(Reason::ContextInvalid));
+        }
+        let levels = width as u32 + 2;
+        let translated = match CONTEXT_LOW::T.read_as_enum(low) {
+            Some(CONTEXT_LOW::T::Value::Translated) => true,
+            Some(CONTEXT_LOW::T::Value::PassThrough) if self.ecap.is_set(ECAP::PT) => false,
+            _ => return Err(fault(Reason::ContextInvalid)),
+        };
+        if iova > HIGHEST_ADDRESS || iova >> (12 + 9 * levels) != 0 {
+            return Err(fault(Reason::BeyondAddressWidth));
+        }
+        if !translated {
+            return Ok(iova);
+        }
+
+        let mut table = low & PAGE_ADDRESS;
+        for level in (0..levels).rev() {
+            let shift = 12 + 9 * level;
+            let entry = memory
+                .get(table + (iova >> shift & 0x1ff) * 8, Width::B8)
+                .ok_or(fault(if level + 1 == levels {
+                    Reason::ContextInvalid
+                } else {
+                    Reason::PageTableAccess
+                }))?;
+            if write && !PAGE_ENTRY::W.is_set(entry) {
+                return Err(fault(Reason::Write));
+            }
+            if !write && !PAGE_ENTRY::R.is_set(entry) {
+                return Err(fault(Reason::Read));
+            }
+            if entry & PAGE_ENTRY_RESERVED != 0 {
+                return Err(fault(Reason::PageTableReserved));
+            }
+            let super_page = level > 0 && PAGE_ENTRY::SP.is_set(entry);
+            if super_page && self.cap.read(CAP::SLLPS) >> (level - 1) & 1 == 0 {
+                return Err(fault(Reason::PageTableReserved));
+            }
+            if level == 0 || super_page {
+                let page = (1 << shift) - 1;
+                return Ok(entry & PAGE_ADDRESS & !page | iova & page);
+            }
+            table = entry & PAGE_ADDRESS;
+        }
+        unreachable!("the walk ends at the last level")
+    }
+
+    /// The vector that the redirection entry `rte` of the I/O APIC with
+    /// requester ID `source` raises on the processor with `apic_id`. `None`
+    /// if it goes to others, or the engine blocks it.
+    pub fn ioapic_vector_for(
         &self,
         memory: &dyn Memory,
         source: u16,
-        iova: u64,
-        write: bool,
-    ) -> Result<u64, (u8, bool)> {
-        let caps = &self.state.caps;
-        let bus = u64::from(source >> 8);
-        let devfn = u64::from(source & 0xff);
-
-        let root = self.state.root_table + bus * 16;
-        let root_low = read_entry(memory, root).ok_or((reason::TABLE_ACCESS, true))?;
-        if root_low & 1 == 0 {
-            return Err((reason::ROOT_NOT_PRESENT, true));
+        rte: u64,
+        apic_id: u32,
+    ) -> Option<u8> {
+        let unremapped = || IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8);
+        if !self.remapping_interrupts() {
+            return unremapped();
         }
-        if root_low & 0xffe != 0 {
-            return Err((reason::ROOT_RESERVED, true));
-        }
-
-        let context = (root_low & ADDRESS_MASK) + devfn * 16;
-        let low = read_entry(memory, context).ok_or((reason::TABLE_ACCESS, true))?;
-        let high = read_entry(memory, context + 8).ok_or((reason::TABLE_ACCESS, true))?;
-        if low & 1 == 0 {
-            return Err((reason::CONTEXT_NOT_PRESENT, true));
-        }
-        let record = low & 2 == 0;
-        if low & 0xff0 != 0 || high & !0x00ff_ff7f != 0 {
-            return Err((reason::CONTEXT_RESERVED, record));
-        }
-        match low >> 2 & 3 {
-            0 => {}
-            2 if caps.pass_through() => return Ok(iova),
-            _ => return Err((reason::CONTEXT_INVALID, record)),
-        }
-        let width = high & 7;
-        if caps.sagaw() >> width & 1 == 0 || width > 3 {
-            return Err((reason::CONTEXT_INVALID, record));
-        }
-        let levels = width as u32 + 2;
-        let covered = (12 + 9 * levels).min(caps.mgaw());
-        if iova >> covered != 0 {
-            return Err((reason::BEYOND_ADDRESS_WIDTH, record));
-        }
-
-        let mut table = low & ADDRESS_MASK;
-        for level in (1..=levels).rev() {
-            let shift = 12 + 9 * (level - 1);
-            let entry = read_entry(memory, table + (iova >> shift & 0x1ff) * 8)
-                .ok_or((reason::TABLE_ACCESS, record))?;
-            if write && entry & 2 == 0 {
-                return Err((reason::WRITE, record));
+        let x2apic = self.interrupt_table.is_set(IRTA::EIME);
+        let index = (REMAPPABLE::INDEX_HIGH.read(rte) << 15 | REMAPPABLE::INDEX.read(rte)) as u16;
+        if !REMAPPABLE::FORMAT.is_set(rte) {
+            if self.gsts.is_set(GLOBAL::CFI) && !x2apic {
+                return unremapped();
             }
-            if !write && entry & 1 == 0 {
-                return Err((reason::READ, record));
-            }
-            let super_page = level > 1 && entry & 1 << 7 != 0;
-            if super_page {
-                // Level 2: 2 MiB (SLLPS bit 0), level 3: 1 GiB (bit 1).
-                if level > 3 || caps.sllps() >> (level - 2) & 1 == 0 {
-                    return Err((reason::PAGE_RESERVED, record));
-                }
-            }
-            if level == 1 || super_page {
-                let page = (1u64 << shift) - 1;
-                return Ok(entry & ADDRESS_MASK & !page | iova & page);
-            }
-            table = entry & ADDRESS_MASK;
+            let blocked = (0, Reason::CompatibilityBlocked);
+            self.interrupt_blocked.set(Some(blocked));
+            return None;
         }
-        unreachable!("the walk ends at level 1")
+        match self.interrupt_entry(memory, source, index) {
+            Ok((vector, destination)) => {
+                destination.matches_apic(apic_id, x2apic).then_some(vector)
+            }
+            Err(reason) => {
+                self.interrupt_blocked.set(Some((index, reason)));
+                None
+            }
+        }
     }
 
-    fn protected(&self, address: u64) -> bool {
-        [self.state.low, self.state.high]
-            .into_iter()
-            .flatten()
-            .any(|(base, limit)| (base..=limit).contains(&address))
+    /// The vector and destination in entry `index` of the interrupt
+    /// remapping table, if `source` may use it.
+    fn interrupt_entry(
+        &self,
+        memory: &dyn Memory,
+        source: u16,
+        index: u16,
+    ) -> Result<(u8, Destination), Reason> {
+        if u64::from(index) >= 2 << self.interrupt_table.read(IRTA::S) {
+            return Err(Reason::InterruptIndex);
+        }
+        let table = self.interrupt_table.get() & PAGE_ADDRESS;
+        let [low, high] =
+            load_pair(memory, table + u64::from(index) * 16).ok_or(Reason::IrteAccess)?;
+        if !IRTE_LOW::P.is_set(low) {
+            return Err(Reason::IrteNotPresent);
+        }
+        let destination = IRTE_LOW::DST.read(low) as u32;
+        // An xAPIC ID is in bits 15:8, and the others are reserved.
+        let destination = if self.interrupt_table.is_set(IRTA::EIME) {
+            destination
+        } else if destination & !0xff00 == 0 {
+            destination >> 8
+        } else {
+            return Err(Reason::IrteReserved);
+        };
+        if low & IRTE_LOW_RESERVED != 0
+            || high & IRTE_HIGH_RESERVED != 0
+            || matches!(IRTE_LOW::DLM.read(low), 3 | 6)
+        {
+            return Err(Reason::IrteReserved);
+        }
+        let allowed = IRTE_HIGH::SID.read(high) as u16;
+        let valid = match IRTE_HIGH::SVT.read_as_enum(high) {
+            Some(IRTE_HIGH::SVT::Value::None) => true,
+            Some(IRTE_HIGH::SVT::Value::RequesterId) => {
+                let ignored = [0, 0b100, 0b110, 0b111][IRTE_HIGH::SQ.read(high) as usize];
+                (source ^ allowed) & !ignored == 0
+            }
+            Some(IRTE_HIGH::SVT::Value::BusRange) => {
+                let [first, last] = allowed.to_be_bytes();
+                (first..=last).contains(&source.to_be_bytes()[0])
+            }
+            None => return Err(Reason::IrteReserved),
+        };
+        if !valid {
+            return Err(Reason::SourceId);
+        }
+        Ok((
+            IRTE_LOW::VECTOR.read(low) as u8,
+            Destination::from_mode(destination, IRTE_LOW::DM.is_set(low)),
+        ))
+    }
+
+    /// What software uses the engine for and what it refused, for the report
+    /// at the end of a run. Empty if there is nothing to say.
+    pub fn summary(&self, label: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.translating() {
+            let table = self.root_table;
+            lines.push(format!(
+                "vt-d {label}: DMA remapping on, root table {table:#x}"
+            ));
+        }
+        if self.protecting() {
+            let [low, high] = self.protected_regions();
+            lines.push(format!(
+                "vt-d {label}: protected memory on, low {low:#x?}, high {high:#x?}"
+            ));
+        }
+        if self.remapping_interrupts() {
+            lines.push(format!(
+                "vt-d {label}: interrupt remapping on, table {:#x}, {} entries",
+                self.interrupt_table.get() & PAGE_ADDRESS,
+                2 << self.interrupt_table.read(IRTA::S),
+            ));
+        }
+        if let Some((index, reason)) = self.interrupt_blocked.get() {
+            lines.push(format!(
+                "vt-d {label}: last blocked interrupt: index {index}, {reason:?}"
+            ));
+        }
+        if self.refusals_total > 0 {
+            let total = self.refusals_total;
+            lines.push(format!(
+                "vt-d {label}: refused {total} DMA requests, first:"
+            ));
+        }
+        lines.extend(self.refused.iter().map(|refusal| {
+            let Refusal {
+                source,
+                address,
+                write,
+                why,
+            } = refusal;
+            let kind = if *write { "write" } else { "read" };
+            format!("  {source} {kind} {address:#x}: {why:?}")
+        }));
+        lines
     }
 }
 
@@ -942,6 +829,13 @@ mod tests {
     use super::*;
 
     const AHCI: Bdf = Bdf::new(0, 0x1f, 2);
+    const IOAPIC: u16 = 0xfaf8;
+    /// Where [`tables`] has the context entry of [`AHCI`].
+    const CONTEXT: u64 = 0x11000 + 0xfa * 16;
+    const PRESENT: u64 = 1;
+    const FPD: u64 = 1 << 1;
+    const READ: u64 = 1;
+    const WRITE: u64 = 1 << 1;
 
     fn engine() -> VtdEngine {
         VtdEngine::new(EngineCaps::SANDY_BRIDGE_PCH)
@@ -951,308 +845,278 @@ mod tests {
         ram.store(address as usize, &value.to_le_bytes());
     }
 
-    fn translate(engine: &VtdEngine, ram: &mut Ram, iova: u64, write: bool) -> Option<u64> {
-        let source = engine.source()?;
-        source.translate(AHCI, &*ram, iova, write)
+    /// Maps `iova` to `entry` for [`AHCI`] in tables of 3 levels.
+    fn tables(ram: &mut Ram, iova: u64, entry: u64) {
+        put(ram, 0x10000, 0x11000 | PRESENT);
+        put(ram, CONTEXT, 0x12000 | PRESENT);
+        put(ram, CONTEXT + 8, 5 << 8 | 1);
+        put(ram, 0x12000 + (iova >> 30) * 8, 0x13000 | READ | WRITE);
+        let index = |shift: u32| (iova >> shift & 0x1ff) * 8;
+        put(ram, 0x13000 + index(21), 0x14000 | READ | WRITE);
+        put(ram, 0x14000 + index(12), entry);
+    }
+
+    fn command(engine: &mut VtdEngine, command: FieldValue<u32, GLOBAL::Register>) {
+        engine.write(0x18, Width::B4, command.value.into());
+    }
+
+    fn enable_translation(engine: &mut VtdEngine) {
+        engine.write(0x20, Width::B8, 0x10000);
+        command(engine, GLOBAL::SRTP::SET);
+        command(engine, GLOBAL::TE::SET);
+        assert!(engine.translating());
+    }
+
+    /// Why a read of `iova` by [`AHCI`] is refused.
+    fn why(engine: &mut VtdEngine, ram: &Ram, iova: u64) -> Why {
+        assert_eq!(engine.translate(AHCI, ram, iova, false), None);
+        engine.collect();
+        engine.refused.pop().unwrap().why
+    }
+
+    fn fault(reason: Reason) -> Why {
+        Why::Fault {
+            reason,
+            record: true,
+        }
     }
 
     #[test]
-    fn interrupt_remapping_resolves_ioapic_entries() {
-        const IOAPIC: u16 = 0xf0f8;
+    fn protected_regions_report_their_granularity_and_block() {
         let mut e = engine();
+        let ram = Ram::new(0);
+        e.write(0x6c, Width::B4, 0xffff_ffff);
+        assert_eq!(e.read(0x6c, Width::B4), 0xffe0_0000);
+        // As firmware does on a 32-bit processor, in two halves.
+        e.write(0x78, Width::B4, 0xffff_ffff);
+        e.write(0x7c, Width::B4, 0xffff_ffff);
+        assert_eq!(e.read(0x78, Width::B8), 0x7f_ffe0_0000);
+
+        e.write(0x68, Width::B4, 0);
+        e.write(0x6c, Width::B4, 0x1fff_ffff);
+        e.write(0x70, Width::B8, 1 << 32);
+        e.write(0x78, Width::B8, (5 << 30) - 1);
+        assert_eq!(e.translate(AHCI, &ram, 0x1000, true), Some(0x1000));
+        e.write(0x64, Width::B4, 1 << 31);
+        assert_eq!(e.read(0x64, Width::B4), 1 << 31 | 1);
+        for (address, blocked) in [
+            (0x1000, true),
+            (0x1fff_ffff, true),
+            (0x2000_0000, false),
+            (0x1_3fff_f000, true),
+            (0x1_4000_0000, false),
+        ] {
+            let through = (!blocked).then_some(address);
+            assert_eq!(e.translate(AHCI, &ram, address, true), through);
+        }
+        e.collect();
+        assert_eq!(e.refusals_total, 3);
+        assert_eq!(e.read(0x34, Width::B4), 0, "these are not faults");
+
+        // A base above the limit protects nothing.
+        e.write(0x68, Width::B4, 0x4000_0000);
+        assert_eq!(e.translate(AHCI, &ram, 0x1000, true), Some(0x1000));
+    }
+
+    #[test]
+    fn translates_and_records_faults() {
         let mut ram = Ram::new(0x20000);
-        assert!(e.interrupt_remapper().is_none());
-
-        // A 4-entry table (S = 1) at 0x10000; x2APIC format.
-        e.write(IRTA, Width::B8, 0x10000 | 1 << 11 | 1);
-        e.write(GCMD, Width::B4, u64::from(SIRTP));
-        assert_eq!(e.read(GSTS, Width::B4) as u32 & SIRTP, SIRTP);
-        e.write(GCMD, Width::B4, u64::from(IRE));
-        assert_eq!(e.read(GSTS, Width::B4) as u32 & IRE, IRE);
-
-        // IRTE 0: vector 0x31, verify the full requester ID.
-        put(&mut ram, 0x10000, 0x31 << 16 | 1);
-        put(&mut ram, 0x10008, 1 << 18 | u64::from(IOAPIC));
-        // IRTE 2: vector 0x42, any requester on bus 0xf0..=0xf1.
-        put(&mut ram, 0x10020, 0x42 << 16 | 1 << 4 | 1);
-        put(&mut ram, 0x10028, 2 << 18 | 0xf0f1);
-        // IRTE 3: not present.
-        put(&mut ram, 0x10030, 0x53 << 16);
-        let remappable = |index: u64| 1 << 48 | (index & 0x7fff) << 49 | (index >> 15) << 11;
-
-        let r = e.interrupt_remapper().unwrap();
-        // The vector field of the entry is the pin, as Linux programs it.
-        assert_eq!(r.ioapic_vector(&ram, IOAPIC, remappable(0) | 2), Some(0x31));
-        assert_eq!(r.ioapic_vector(&ram, IOAPIC, remappable(2) | 9), Some(0x42));
-        assert_eq!(r.ioapic_vector(&ram, 0xf100, remappable(2)), Some(0x42));
-        assert_eq!(e.interrupt_blocked.get(), None);
-
-        let blocked = |ram: &Ram, rte: u64, source: u16| {
-            assert_eq!(r.ioapic_vector(ram, source, rte), None);
-            e.interrupt_blocked.get().unwrap()
-        };
-        assert_eq!(
-            blocked(&ram, remappable(0), 0xfaf8),
-            (0, reason::SOURCE_ID),
-            "another requester ID"
-        );
-        assert_eq!(blocked(&ram, remappable(2), 0xf200), (2, reason::SOURCE_ID));
-        assert_eq!(
-            blocked(&ram, remappable(3), IOAPIC),
-            (3, reason::IRTE_NOT_PRESENT)
-        );
-        assert_eq!(
-            blocked(&ram, remappable(4), IOAPIC),
-            (4, reason::INTERRUPT_INDEX)
-        );
-        assert_eq!(
-            blocked(&ram, remappable(0x8000), IOAPIC),
-            (0x8000, reason::INTERRUPT_INDEX),
-            "index bit 15 comes from bit 11"
-        );
-        assert_eq!(
-            blocked(&ram, 0x30, IOAPIC),
-            (0, reason::COMPATIBILITY_BLOCKED)
-        );
-
-        // Posted interrupts are reserved on Sandy Bridge.
-        put(&mut ram, 0x10000, 1 << 15 | 0x31 << 16 | 1);
-        assert_eq!(
-            blocked(&ram, remappable(0), IOAPIC),
-            (0, reason::IRTE_RESERVED)
-        );
-
-        // x2APIC format (EIME): a 32-bit destination; logical (DM) clusters.
-        put(
-            &mut ram,
-            0x10000,
-            0x0001_0004 << 32 | 1 << 2 | 0x31 << 16 | 1,
-        );
-        let target = r.ioapic_target(&ram, IOAPIC, remappable(0)).unwrap();
-        assert_eq!(target.vector, 0x31);
-        assert!(target.x2apic);
-        assert!(target.reaches(0x12), "cluster 1, bit 2");
-        assert!(!target.reaches(0x02));
-        assert_eq!(
-            r.ioapic_vector_for(&ram, IOAPIC, remappable(0), 0x12),
-            Some(0x31)
-        );
-        assert_eq!(r.ioapic_vector_for(&ram, IOAPIC, remappable(0), 0), None);
-
-        // CFI lets compatibility format entries through unremapped.
-        e.write(GCMD, Width::B4, u64::from(IRE | CFI));
-        let r = e.interrupt_remapper().unwrap();
-        assert_eq!(r.ioapic_vector(&ram, IOAPIC, 0x30), Some(0x30));
-        assert!(
-            e.summary("vtvc0")
-                .iter()
-                .any(|l| l.contains("interrupt remapping on"))
-        );
-
-        e.reset();
-        assert!(e.interrupt_remapper().is_none());
-        assert_eq!(e.interrupt_blocked.get(), None);
-    }
-
-    #[test]
-    fn identification_matches_the_x220() {
         let mut e = engine();
-        assert_eq!(e.read(VER, Width::B4), 0x10);
-        assert_eq!(e.read(CAP, Width::B8), 0x00c9_0080_2066_0262);
-        assert_eq!(e.read(ECAP, Width::B4), 0x00f0_105a);
-        e.write(CAP, Width::B4, 0);
-        assert_eq!(e.read(CAP, Width::B4), 0x2066_0262);
-        assert!(e.source().is_none());
-    }
-
-    #[test]
-    fn pmr_registers_report_their_alignment_and_protect() {
-        let mut e = engine();
-        e.write(PLMLIMIT, Width::B4, 0xffff_ffff);
-        let limit = e.read(PLMLIMIT, Width::B4);
-        assert_eq!(limit, 0xffe0_0000, "2 MiB granularity");
-        assert_eq!(!limit as u32 as u64 + 1, 1 << 21);
-        e.write(PHMLIMIT, Width::B8, u64::MAX);
-        assert_eq!(e.read(PHMLIMIT, Width::B8), 0x7f_ffe0_0000, "39-bit MGAW");
-
-        e.write(PLMBASE, Width::B4, 0);
-        e.write(PLMLIMIT, Width::B4, 0x1fff_ffff);
-        e.write(PHMBASE, Width::B8, 1 << 32);
-        e.write(PHMLIMIT, Width::B8, (5 << 30) - 1);
-        let mut ram = Ram::new(0x1000);
-        assert_eq!(
-            translate(&e, &mut ram, 0x1000, false),
-            None,
-            "not enabled yet"
-        );
-
-        e.write(PMEN, Width::B4, u64::from(PMEN_EPM));
-        assert_eq!(e.read(PMEN, Width::B4) as u32, PMEN_EPM | PMEN_PRS);
-        assert_eq!(translate(&e, &mut ram, 0x1000, false), None);
-        assert_eq!(translate(&e, &mut ram, 0x1fff_ffff, true), None);
-        assert_eq!(
-            translate(&e, &mut ram, 0x2000_0000, true),
-            Some(0x2000_0000)
-        );
-        assert_eq!(translate(&e, &mut ram, 0x1_3fff_f000, true), None);
-        assert_eq!(
-            translate(&e, &mut ram, 0x1_4000_0000, true),
-            Some(0x1_4000_0000)
-        );
-        e.collect();
-        assert_eq!(e.refused.len(), 3);
-        assert_eq!(e.read(FSTS, Width::B4), 0, "PMR hits are not faults");
-
-        e.write(PMEN, Width::B4, 0);
-        assert_eq!(e.read(PMEN, Width::B4), 0);
-        assert!(e.source().is_none());
-    }
-
-    /// Builds root, context and 3-level tables mapping `iova` to `page` for
-    /// AHCI, with a context entry of address width `width`.
-    fn tables(ram: &mut Ram, iova: u64, entry: u64, width: u64) {
-        let (root, context, l3, l2, l1) = (0x10000, 0x11000, 0x12000, 0x13000, 0x14000);
-        put(ram, root, context | 1);
-        let devfn = u64::from(AHCI.device) << 3 | u64::from(AHCI.function);
-        put(ram, context + devfn * 16, l3 | 1);
-        put(ram, context + devfn * 16 + 8, 5 << 8 | width);
-        put(ram, l3 + (iova >> 30 & 0x1ff) * 8, l2 | 3);
-        put(ram, l2 + (iova >> 21 & 0x1ff) * 8, l1 | 3);
-        put(ram, l1 + (iova >> 12 & 0x1ff) * 8, entry);
-    }
-
-    fn enable_translation(e: &mut VtdEngine) {
-        e.write(RTADDR, Width::B8, 0x10000);
-        e.write(GCMD, Width::B4, u64::from(SRTP));
-        assert_eq!(e.read(GSTS, Width::B4) as u32 & SRTP, SRTP);
-        e.write(GCMD, Width::B4, u64::from(TE));
-        assert_eq!(e.read(GSTS, Width::B4) as u32 & TE, TE);
-    }
-
-    #[test]
-    fn translates_through_three_level_tables() {
-        let mut ram = Ram::new(0x10_0000);
-        let mut e = engine();
-        tables(&mut ram, 0x4000_3000, 0x7000 | 1, 1);
+        tables(&mut ram, 0x4000_3000, 0x7000 | READ);
         enable_translation(&mut e);
-        assert_eq!(translate(&e, &mut ram, 0x4000_3010, false), Some(0x7010));
-        assert_eq!(
-            translate(&e, &mut ram, 0x4000_3010, true),
-            None,
-            "read only"
-        );
+        assert_eq!(e.translate(AHCI, &ram, 0x4000_3010, false), Some(0x7010));
+        assert_eq!(e.translate(AHCI, &ram, 0x4000_3010, true), None);
         e.collect();
-        assert_eq!(e.read(FSTS, Width::B4) as u32, FSTS_PPF);
-        let frcd = EngineCaps::SANDY_BRIDGE_PCH.fault_record_offset();
-        assert_eq!(e.read(frcd, Width::B8), 0x4000_3000);
-        let high = e.read(frcd + 8, Width::B8);
-        assert_eq!(high >> 63, 1);
-        assert_eq!(high >> 62 & 1, 0, "a write");
-        assert_eq!(high >> 32 & 0xff, u64::from(reason::WRITE));
-        assert_eq!(high & 0xffff, 0xfa);
-        assert_eq!(e.read(FECTL, Width::B4) as u32 & FECTL_IP, FECTL_IP);
+        assert_eq!(e.read(0x34, Width::B4), 2, "PPF");
+        assert_eq!(e.read(0x38, Width::B4), 3 << 30, "masked and pending");
+        assert_eq!(e.read(0x200, Width::B8), 0x4000_3000);
+        assert_eq!(e.read(0x208, Width::B8), 1 << 63 | 5 << 32 | 0xfa);
 
-        // A second fault finds no free record.
-        assert_eq!(translate(&e, &mut ram, 0x1000, false), None);
-        e.collect();
-        assert_eq!(e.read(FSTS, Width::B4) as u32, FSTS_PPF | FSTS_PFO);
-
-        e.write(frcd + 12, Width::B4, 1 << 31);
-        e.write(FSTS, Width::B4, u64::from(FSTS_PFO));
-        assert_eq!(e.read(FSTS, Width::B4), 0);
-        assert_eq!(e.read(FECTL, Width::B4) as u32 & FECTL_IP, 0);
+        // There is one record. Until the overflow is cleared, a free one
+        // does not help.
+        assert_eq!(why(&mut e, &ram, 0x1000), fault(Reason::Read));
+        assert_eq!(e.read(0x34, Width::B4), 3, "PPF and PFO");
+        e.write(0x20c, Width::B4, 1 << 31);
+        assert_eq!(why(&mut e, &ram, 0x1000), fault(Reason::Read));
+        assert_eq!(e.read(0x34, Width::B4), 1, "PFO");
+        // Unmasking does not touch the read-only pending bit.
+        e.write(0x38, Width::B4, 0);
+        assert_eq!(e.read(0x38, Width::B4), 1 << 30);
+        e.write(0x34, Width::B4, 1);
+        assert_eq!(e.read(0x34, Width::B4), 0);
+        assert_eq!(e.read(0x38, Width::B4), 0);
     }
 
     #[test]
     fn refuses_what_sandy_bridge_does_not_support() {
-        let mut ram = Ram::new(0x10_0000);
+        let mut ram = Ram::new(0x20000);
         let mut e = engine();
-        // 4-level tables: SAGAW has 3-level only.
-        tables(&mut ram, 0x3000, 0x7000 | 3, 2);
+        tables(&mut ram, 0x3000, 0x7000 | READ);
         enable_translation(&mut e);
-        assert_eq!(translate(&e, &mut ram, 0x3000, false), None);
-        // A present 2 MiB page: SLLPS is 0.
-        tables(&mut ram, 0x3000, 0x7000 | 3, 1);
-        put(&mut ram, 0x13000, 0x20_0000 | 1 << 7 | 3);
-        assert_eq!(translate(&e, &mut ram, 0x3000, false), None);
-        // Above the 39-bit address width.
-        assert_eq!(translate(&e, &mut ram, 1 << 39, false), None);
-        e.collect();
-        let reasons: Vec<u8> = e
-            .refused
-            .iter()
-            .map(|r| match r {
-                Refusal::Fault { reason, .. } => *reason,
-                Refusal::Protected { .. } => 0,
-            })
-            .collect();
+        let e = &mut e;
+        assert_eq!(e.translate(AHCI, &ram, 0x3000, false), Some(0x7000));
+
+        put(&mut ram, CONTEXT + 8, 5 << 8 | 2);
+        assert_eq!(why(e, &ram, 0x3000), fault(Reason::ContextInvalid), "AW");
+        put(&mut ram, CONTEXT + 8, 0x100 << 8 | 1);
+        let nine_bits = "a domain ID has 8 bits";
         assert_eq!(
-            reasons,
-            [
-                reason::CONTEXT_INVALID,
-                reason::PAGE_RESERVED,
-                reason::BEYOND_ADDRESS_WIDTH
-            ]
+            why(e, &ram, 0),
+            fault(Reason::ContextReserved),
+            "{nine_bits}"
         );
+        put(&mut ram, CONTEXT + 8, 5 << 8 | 1);
+        assert_eq!(why(e, &ram, 1 << 39), fault(Reason::BeyondAddressWidth));
+        put(&mut ram, 0x13000, 1 << 7 | READ);
+        assert_eq!(why(e, &ram, 0x3000), fault(Reason::PageTableReserved));
+        put(&mut ram, 0x13000, 0x14000 | 1 << 11 | READ);
+        let snoop = "no snoop control";
+        assert_eq!(
+            why(e, &ram, 0x3000),
+            fault(Reason::PageTableReserved),
+            "{snoop}"
+        );
+
+        // Tables that are not in memory, from the last to the first.
+        put(&mut ram, 0x13000, 1 << 32 | READ);
+        assert_eq!(why(e, &ram, 0x3000), fault(Reason::PageTableAccess));
+        put(&mut ram, CONTEXT, 1 << 32 | PRESENT);
+        assert_eq!(why(e, &ram, 0x3000), fault(Reason::ContextInvalid));
+        put(&mut ram, 0x10000, 1 << 32 | PRESENT);
+        assert_eq!(why(e, &ram, 0x3000), fault(Reason::ContextTableAccess));
+        assert_eq!(why(e, &Ram::new(0), 0x3000), fault(Reason::RootTableAccess));
     }
 
     #[test]
     fn pass_through_and_disabled_fault_recording() {
-        let mut ram = Ram::new(0x10_0000);
+        let mut ram = Ram::new(0x20000);
+        tables(&mut ram, 0x3000, 0);
+        put(&mut ram, CONTEXT, 2 << 2 | PRESENT);
         let mut e = engine();
-        tables(&mut ram, 0x3000, 0, 1);
-        let devfn = u64::from(AHCI.device) << 3 | u64::from(AHCI.function);
-        put(&mut ram, 0x11000 + devfn * 16, 2 << 2 | 1);
         enable_translation(&mut e);
         assert_eq!(
-            translate(&e, &mut ram, 0x1234_5678, true),
+            e.translate(AHCI, &ram, 0x1234_5678, true),
             Some(0x1234_5678)
         );
+        let mut graphics = VtdEngine::new(EngineCaps::SANDY_BRIDGE_GFX);
+        enable_translation(&mut graphics);
+        let reason = fault(Reason::ContextInvalid);
+        assert_eq!(why(&mut graphics, &ram, 0x3000), reason, "no ECAP.PT");
 
-        // FPD: the fault refuses the request without a record.
-        put(&mut ram, 0x11000 + devfn * 16, 0x12000 | 2 | 1);
-        assert_eq!(translate(&e, &mut ram, 0x3000, false), None);
-        e.collect();
-        assert_eq!(e.read(FSTS, Width::B4), 0);
-        assert_eq!(e.refused.len(), 1);
-
-        // GFXVT has no pass-through.
-        let mut g = VtdEngine::new(EngineCaps::SANDY_BRIDGE_GFX);
-        put(&mut ram, 0x11000 + devfn * 16, 2 << 2 | 1);
-        enable_translation(&mut g);
-        assert_eq!(translate(&g, &mut ram, 0x3000, false), None);
+        // FPD holds in an entry that is not present, too.
+        for (entry, reason) in [
+            (0x12000 | FPD | PRESENT, Reason::Read),
+            (FPD, Reason::ContextNotPresent),
+        ] {
+            put(&mut ram, CONTEXT, entry);
+            let record = false;
+            assert_eq!(why(&mut e, &ram, 0x3000), Why::Fault { reason, record });
+        }
+        assert_eq!(e.read(0x34, Width::B4), 0);
     }
 
     #[test]
-    fn register_invalidation_completes_at_once() {
+    fn the_invalidation_queue_stops_at_an_error() {
+        let mut ram = Ram::new(0x40000);
         let mut e = engine();
-        e.write(CCMD, Width::B8, 1 << 63 | 1 << 61);
-        assert_eq!(e.read(CCMD, Width::B8), 1 << 61 | 1 << 59);
-        let iotlb = EngineCaps::SANDY_BRIDGE_PCH.iotlb_offset() + 8;
-        e.write(iotlb, Width::B4, 0);
-        e.write(iotlb + 4, Width::B4, 1 << 31 | 1 << 28);
-        assert_eq!(e.read(iotlb, Width::B8), 1 << 60 | 1 << 57);
-    }
-
-    #[test]
-    fn queued_invalidation_runs_wait_descriptors() {
-        let mut ram = Ram::new(0x10_0000);
-        let mut e = engine();
-        e.write(IQA, Width::B8, 0x20000);
-        e.write(IQT, Width::B8, 0);
-        e.write(GCMD, Width::B4, u64::from(QIE));
-        assert_eq!(e.read(GSTS, Width::B4) as u32 & QIE, QIE);
-        // An IOTLB invalidation, then a wait that writes 0xabcd and sets IWC.
-        put(&mut ram, 0x20000, 2);
+        e.write(0x90, Width::B8, 0x20000);
+        command(&mut e, GLOBAL::QIE::SET);
+        // A global IOTLB invalidation, a wait that writes 0xabcd and sets
+        // IWC, and an invalidation without a granularity.
+        put(&mut ram, 0x20000, 1 << 4 | 2);
         put(&mut ram, 0x20010, 0xabcd << 32 | 1 << 5 | 1 << 4 | 5);
         put(&mut ram, 0x20018, 0x30000);
-        e.write(IQT, Width::B8, 0x20);
-        assert_eq!(e.read(IQH, Width::B8), 0, "runs at the next service");
+        put(&mut ram, 0x20020, 1);
+        e.write(0x88, Width::B8, 0x20);
         e.service(&mut ram);
-        assert_eq!(e.read(IQH, Width::B8), 0x20);
-        assert_eq!(read_entry(&ram, 0x30000).map(|v| v as u32), Some(0xabcd));
-        assert_eq!(e.read(ICS, Width::B4), 1);
-        e.write(ICS, Width::B4, 1);
-        assert_eq!(e.read(ICS, Width::B4), 0);
+        assert_eq!(e.read(0x80, Width::B8), 0x20);
+        assert_eq!(ram.get(0x30000, Width::B4), Some(0xabcd));
+        assert_eq!(e.read(0x9c, Width::B4), 1);
+
+        e.write(0x88, Width::B8, 0x30);
+        e.service(&mut ram);
+        assert_eq!(e.read(0x80, Width::B8), 0x20, "the head stays there");
+        assert_eq!(e.read(0x34, Width::B4), 1 << 4);
+        // Software replaces it. The queue goes on once it cleared the error.
+        put(&mut ram, 0x20020, 1 << 4 | 1);
+        e.service(&mut ram);
+        assert_eq!(e.read(0x80, Width::B8), 0x20);
+        e.write(0x34, Width::B4, 1 << 4);
+        e.service(&mut ram);
+        assert_eq!(e.read(0x80, Width::B8), 0x30);
+
+        // The queue has one page, which this tail is not in.
+        e.write(0x88, Width::B8, 0x1000);
+        e.service(&mut ram);
+        assert_eq!(e.read(0x34, Width::B4), 1 << 4);
+        command(&mut e, GLOBAL::QIE::CLEAR);
+        assert_eq!(e.read(0x80, Width::B8), 0);
+    }
+
+    #[test]
+    fn interrupt_remapping_checks_the_table() {
+        let mut e = engine();
+        let mut ram = Ram::new(0x20000);
+        let vector =
+            |e: &VtdEngine, ram: &Ram, rte, apic_id| e.ioapic_vector_for(ram, IOAPIC, rte, apic_id);
+        let remappable = |index: u64| 1 << 48 | (index & 0x7fff) << 49 | (index >> 15) << 11;
+        let to_apic_3 = 3 << 56 | 0x51;
+        assert_eq!(vector(&e, &ram, to_apic_3, 3), Some(0x51), "still off");
+
+        // A table of 4 entries, with xAPIC destinations.
+        e.write(0xb8, Width::B8, 0x10000 | 1);
+        command(&mut e, GLOBAL::SIRTP::SET);
+        command(&mut e, GLOBAL::IRE::SET + GLOBAL::CFI::SET);
+        assert_eq!(vector(&e, &ram, to_apic_3, 3), Some(0x51));
+        command(&mut e, GLOBAL::IRE::SET);
+
+        let entry = |vector: u64, destination: u64| destination << 32 | vector << 16 | PRESENT;
+        let requester = 1 << 18 | u64::from(IOAPIC);
+        put(&mut ram, 0x10000, entry(0x31, 2 << 8));
+        put(&mut ram, 0x10008, requester);
+        // The vector field of the redirection entry does not matter.
+        assert_eq!(vector(&e, &ram, remappable(0) | 9, 2), Some(0x31));
+        assert_eq!(vector(&e, &ram, remappable(0) | 9, 0), None);
+        assert_eq!(e.interrupt_blocked.get(), None, "it goes elsewhere");
+        // Any requester on the buses from F0h to FFh.
+        put(&mut ram, 0x10008, 2 << 18 | 0xf0ff);
+        assert_eq!(vector(&e, &ram, remappable(0), 2), Some(0x31));
+
+        let blocked = |e: &VtdEngine, ram: &Ram, rte| {
+            assert_eq!(vector(e, ram, rte, 2), None);
+            e.interrupt_blocked.take().unwrap()
+        };
+        for (low, high, reason) in [
+            (entry(0x31, 2 << 8), 1 << 18 | 0xf0f8, Reason::SourceId),
+            (entry(0x31, 2 << 8), 2 << 18 | 0xfbff, Reason::SourceId),
+            (entry(0x31, 2 << 8), 3 << 18, Reason::IrteReserved),
+            (entry(0x31, 2), requester, Reason::IrteReserved),
+            // A posted interrupt.
+            (
+                entry(0x31, 2 << 8) | 1 << 15,
+                requester,
+                Reason::IrteReserved,
+            ),
+            (0, requester, Reason::IrteNotPresent),
+        ] {
+            put(&mut ram, 0x10000, low);
+            put(&mut ram, 0x10008, high);
+            assert_eq!(blocked(&e, &ram, remappable(0)), (0, reason));
+        }
+        let index = |index| (index, Reason::InterruptIndex);
+        assert_eq!(blocked(&e, &ram, remappable(4)), index(4));
+        assert_eq!(blocked(&e, &ram, remappable(0x8000)), index(0x8000));
+        let compatibility = (0, Reason::CompatibilityBlocked);
+        assert_eq!(blocked(&e, &ram, to_apic_3), compatibility);
+
+        // With x2APIC destinations, compatibility format never passes.
+        e.write(0xb8, Width::B8, 0x10000 | 1 << 11 | 1);
+        command(&mut e, GLOBAL::SIRTP::SET);
+        command(&mut e, GLOBAL::IRE::SET + GLOBAL::CFI::SET);
+        assert_eq!(blocked(&e, &ram, to_apic_3), compatibility);
+        // Logical: bit 2 of cluster 1.
+        put(&mut ram, 0x10000, entry(0x31, 0x0001_0004) | 1 << 2);
+        assert_eq!(vector(&e, &ram, remappable(0), 0x12), Some(0x31));
+        assert_eq!(vector(&e, &ram, remappable(0), 2), None);
     }
 }
