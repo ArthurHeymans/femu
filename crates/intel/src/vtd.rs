@@ -298,9 +298,9 @@ pub struct VtdEngine {
     plmbase: Reg<u32>,
     #[reg(0x6c, mask = !(PMR_GRANULE as u32 - 1))]
     plmlimit: Reg<u32>,
-    #[reg(0x70, mask = HIGHEST_ADDRESS & !(PMR_GRANULE - 1))]
+    #[reg(0x70, mask = PAGE_ADDRESS & !(PMR_GRANULE - 1))]
     phmbase: Reg<u64>,
-    #[reg(0x78, mask = HIGHEST_ADDRESS & !(PMR_GRANULE - 1))]
+    #[reg(0x78, mask = PAGE_ADDRESS & !(PMR_GRANULE - 1))]
     phmlimit: Reg<u64>,
     #[reg(0x80, ro)]
     iqh: Reg<u64>,
@@ -665,18 +665,19 @@ impl VtdEngine {
                 } else {
                     Reason::PageTableAccess
                 }))?;
+            // An entry that allows nothing is not present, and its other bits
+            // do not matter. A reserved bit counts before the access rights.
+            let present = PAGE_ENTRY::R.is_set(entry) || PAGE_ENTRY::W.is_set(entry);
+            let super_page = level > 0 && PAGE_ENTRY::SP.is_set(entry);
+            let unsupported = super_page && self.cap.read(CAP::SLLPS) >> (level - 1) & 1 == 0;
+            if present && (entry & PAGE_ENTRY_RESERVED != 0 || unsupported) {
+                return Err(fault(Reason::PageTableReserved));
+            }
             if write && !PAGE_ENTRY::W.is_set(entry) {
                 return Err(fault(Reason::Write));
             }
             if !write && !PAGE_ENTRY::R.is_set(entry) {
                 return Err(fault(Reason::Read));
-            }
-            if entry & PAGE_ENTRY_RESERVED != 0 {
-                return Err(fault(Reason::PageTableReserved));
-            }
-            let super_page = level > 0 && PAGE_ENTRY::SP.is_set(entry);
-            if super_page && self.cap.read(CAP::SLLPS) >> (level - 1) & 1 == 0 {
-                return Err(fault(Reason::PageTableReserved));
             }
             if level == 0 || super_page {
                 let page = (1 << shift) - 1;
@@ -890,7 +891,7 @@ mod tests {
         // As firmware does on a 32-bit processor, in two halves.
         e.write(0x78, Width::B4, 0xffff_ffff);
         e.write(0x7c, Width::B4, 0xffff_ffff);
-        assert_eq!(e.read(0x78, Width::B8), 0x7f_ffe0_0000);
+        assert_eq!(e.read(0x78, Width::B8), 0xf_ffe0_0000);
 
         e.write(0x68, Width::B4, 0);
         e.write(0x6c, Width::B4, 0x1fff_ffff);
@@ -969,7 +970,9 @@ mod tests {
         assert_eq!(why(e, &ram, 1 << 39), fault(Reason::BeyondAddressWidth));
         put(&mut ram, 0x13000, 1 << 7 | READ);
         assert_eq!(why(e, &ram, 0x3000), fault(Reason::PageTableReserved));
-        put(&mut ram, 0x13000, 0x14000 | 1 << 11 | READ);
+        put(&mut ram, 0x13000, 0x14000 | 1 << 11);
+        assert_eq!(why(e, &ram, 0x3000), fault(Reason::Read), "not present");
+        put(&mut ram, 0x13000, 0x14000 | 1 << 11 | WRITE);
         let snoop = "no snoop control";
         assert_eq!(
             why(e, &ram, 0x3000),
