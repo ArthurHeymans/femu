@@ -753,12 +753,11 @@ impl Chipset for SandyBridge {
     }
 
     fn eoi(&mut self, vector: u8) {
-        let Some(remapper) = self.vtvc0.interrupt_remapper() else {
-            return self.ich.ioapic.eoi(vector);
-        };
-        let source = self.ich.lpc.ibdf.get();
-        self.ich
-            .eoi_with(vector, |ram, rte| remapper.ioapic_vector(ram, source, rte));
+        // Also with interrupt remapping, the I/O APIC compares the vector
+        // with its redirection entries. Software has to program the vector
+        // of the remapping table there too, or use the EOI register (VT-d
+        // specification, 5.5.1).
+        self.ich.ioapic.eoi(vector);
     }
 
     fn summary(&self) -> Vec<String> {
@@ -1037,6 +1036,11 @@ mod tests {
         assert_eq!(sb.acknowledge_interrupt(), 0x41);
         assert!(!sb.interrupt_pending(), "in service");
         sb.eoi(0x41);
+        assert!(
+            !sb.interrupt_pending(),
+            "the redirection entry has vector 9"
+        );
+        sb.ich.ioapic.write(0x40, Width::B4, 9);
         assert!(sb.interrupt_pending(), "the level is still high");
 
         // Linux spreads its interrupts: the vector is the one of APIC 2.
@@ -1044,7 +1048,7 @@ mod tests {
         assert!(!sb.interrupt_pending());
         assert!(sb.interrupt_pending_for(2));
         assert_eq!(sb.acknowledge_interrupt_for(2), 0x41);
-        sb.eoi(0x41);
+        sb.ich.ioapic.write(0x40, Width::B4, 9);
 
         // An IRTE for another requester blocks the interrupt.
         put(&mut sb, 0x10058, 1 << 18 | 0xf0f8);

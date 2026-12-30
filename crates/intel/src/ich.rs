@@ -1550,13 +1550,6 @@ impl IchSouthbridge {
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
-    /// Broadcasts a local APIC EOI for `vector`, with the I/O APIC
-    /// redirection entries resolved to vectors by `resolve`.
-    pub fn eoi_with(&mut self, vector: u8, resolve: impl Fn(&Ram, u64) -> Option<u8>) {
-        let ram = &self.ram;
-        self.ioapic.eoi_with(vector, |rte| resolve(ram, rte));
-    }
-
     /// The RAM behind the GM965 graphics aperture (GMADR, BAR2) at `addr`.
     fn gm965_aperture(&self, addr: u64) -> Option<u64> {
         const LEN: u64 = 256 << 20;
