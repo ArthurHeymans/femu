@@ -1278,14 +1278,15 @@ impl PciEndpoint for IntelGbE {
         self.update_irq();
     }
 
-    /// Only enabled descriptor rings give the controller work of its own:
-    /// frames come in from the wire, and it reaches the rings only as a bus
-    /// master. Everything else changes with an access to its registers,
+    /// Only enabled descriptor rings and the cable give the controller work of
+    /// its own: frames come in from the wire, and it reaches the rings only as
+    /// a bus master. Everything else changes with an access to its registers,
     /// which ticks it anyway.
     fn next_tick(&self) -> NextTick {
         let bme = self.pci.header.command.get() & CMD_BUS_MASTER != 0;
         let rings = self.rctl.is_set(RCTL::EN) || self.tctl.is_set(TCTL::EN);
-        if bme && rings && self.dma_master_enabled() && !self.spt.hung {
+        let runs = bme && rings && self.dma_master_enabled() && !self.spt.hung;
+        if runs || self.wire.link_up() != self.phy.cable() {
             NextTick::Every
         } else {
             NextTick::OnAccess
