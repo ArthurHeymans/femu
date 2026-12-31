@@ -9,6 +9,7 @@ use femu_net::{
     IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, MeMode, NetViolation, NvmBank,
     UlpBoot,
 };
+use femu_pci::{PciDma, PciEndpoint};
 
 #[test]
 fn pci_and_pcie_eerd_read_the_same_mac_with_distinct_commands() {
@@ -126,6 +127,28 @@ fn firmware_release_phy_wake_and_cable_reconnect() {
         assert_eq!(nic.read(0x20, Width::B4) & 4 != 0, up);
     }
     assert!(nic.take_violations().is_empty());
+}
+
+/// The link goes down with the cable, also if it is back before software looks
+/// and the controller has nothing else to do.
+#[test]
+fn a_short_cable_loss_restarts_negotiation() {
+    let wire = femu_net::QueueWire::new();
+    let mut nic = IntelGbE::new(IntelGbEConfig::new(MacFamily::Pch2), Box::new(wire.clone()))
+        .with_negotiation_delay(1);
+    for up in [false, true] {
+        assert_eq!(nic.read(8, Width::B4) & 2 != 0, up);
+    }
+    for plugged in [false, true] {
+        wire.set_link_up(plugged);
+        // As a chipset does that leaves out the ticks without work.
+        if nic.next_tick().is_due(0) {
+            nic.tick(&mut PciDma::new(&mut Ram::new(0), false));
+        }
+    }
+    for up in [false, true] {
+        assert_eq!(nic.read(8, Width::B4) & 2 != 0, up);
+    }
 }
 
 #[test]

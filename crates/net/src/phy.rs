@@ -198,6 +198,11 @@ impl IntelPhy {
         };
     }
 
+    /// Whether the cable was connected at the last look.
+    pub(crate) fn cable(&self) -> bool {
+        self.cable
+    }
+
     pub(crate) fn set_cable(&mut self, connected: bool) {
         if connected != self.cable {
             self.cable = connected;
