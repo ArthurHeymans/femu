@@ -574,6 +574,10 @@ fn data_fabric(
 
     df.set(v4::INSTANCES, word(0x0400_0040));
     df.set(v4::INSTANCE_INFO, word(1));
+    if soc == AmdSoc::Siena {
+        // As on an S8047, whose vendor BIOS does not write it.
+        df.set(v4::GLOBAL_CTRL, word(0xe086_6601));
+    }
     let on_socket = |id: u16| FabricId(u16::from(socket) << 8 | id);
     let id = |FabricId(id)| v4::InstanceId::FABRIC_ID.val(id.into());
     df.set(v4::INSTANCE_ID, id(on_socket(local[0].id.0)));
