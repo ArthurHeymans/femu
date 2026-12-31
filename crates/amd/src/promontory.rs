@@ -88,6 +88,7 @@ pub fn promontory_sata_config() -> AhciConfig {
         pcs_enable_mask: 0,
         pcs_oob_retry: false,
         intel_sir: false,
+        pch_capabilities: false,
         hba_reset_delay_ns: 0,
         bios_handoff_delay_ns: 0,
         stop_delay_ns: 0,
