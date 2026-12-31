@@ -175,6 +175,24 @@ impl Hpet {
             .min()
     }
 
+    /// When [`legacy_irq0`](Self::legacy_irq0) next changes anything, if it
+    /// is the timer interrupt: `None` selects the PIT, and `u64::MAX` means
+    /// that timer 0 is not armed. Its interrupt enable does not count, as
+    /// the comparator moves on without it.
+    pub fn legacy_irq0_due(&self) -> Option<u64> {
+        if !GEN_CFG::LEG_RT.is_set(self.config) {
+            return None;
+        }
+        let t = &self.timers[0];
+        if !self.enabled() || !t.armed {
+            return Some(u64::MAX);
+        }
+        let rem_ticks = t.comparator.saturating_sub(self.counter());
+        let rem_ns = u64::try_from((u128::from(rem_ticks) * NS_PER_SEC).div_ceil(Self::HZ))
+            .unwrap_or(u64::MAX);
+        Some(self.clock.now().saturating_add(rem_ns))
+    }
+
     /// Legacy replacement poll for Intel ICH/PCH: `None` selects the PIT.
     /// In legacy mode the comparator replaces the PIT even when its own
     /// interrupt output is masked.

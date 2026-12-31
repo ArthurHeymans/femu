@@ -352,6 +352,16 @@ pub trait PciEndpoint: Any {
     /// an ancestor bridge; DMA permission is enforced at the [`PciDma`] boundary.
     fn tick(&mut self, _dma: &mut PciDma<'_>) {}
 
+    /// The machine time in nanoseconds at which [`tick`](Self::tick) next has
+    /// work that no access to the endpoint started: a timer, or memory the
+    /// device reads on its own. `None` means only an access to its
+    /// configuration space or BARs gives it work. A chipset may then leave
+    /// out the ticks before; it ticks after every access. The default asks
+    /// for every tick.
+    fn next_tick_ns(&self) -> Option<u64> {
+        Some(0)
+    }
+
     /// Address and data of an interrupt message that waits to be sent.
     fn pending_msi(&self) -> Option<(u64, u16)> {
         None

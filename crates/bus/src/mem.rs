@@ -81,6 +81,15 @@ impl Ram {
     /// Fills `buf` from `at`, as far as there is memory. Returns how far.
     #[inline]
     pub fn load(&self, at: usize, buf: &mut [u8]) -> usize {
+        // Nearly every load is within the first bank. Copying it in one
+        // go lets a caller with a fixed size inline the copy, where the
+        // loop below always calls memmove.
+        if let Some(bank) = self.0.first()
+            && let Some(source) = at.checked_add(buf.len()).and_then(|end| bank.get(at..end))
+        {
+            buf.copy_from_slice(source);
+            return buf.len();
+        }
         let mut done = 0;
         while done < buf.len() {
             let source = self.bank_from(at.saturating_add(done));

@@ -570,6 +570,11 @@ impl PciEndpoint for Heci {
         self.label
     }
 
+    /// The interface answers register accesses and has no tick.
+    fn next_tick_ns(&self) -> Option<u64> {
+        None
+    }
+
     fn config(&self) -> &Header {
         &self.function.header
     }

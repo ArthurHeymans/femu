@@ -96,6 +96,16 @@ impl Effect {
                     | M::Cld
                     | M::Std
                     | M::Nop
+                    // Hints and fences. One instruction at a time and no
+                    // store buffer: there is nothing for them to do.
+                    | M::Pause
+                    | M::Lfence
+                    | M::Mfence
+                    | M::Sfence
+                    | M::Prefetcht0
+                    | M::Prefetcht1
+                    | M::Prefetcht2
+                    | M::Prefetchnta
             );
         if integer
             && near
@@ -179,7 +189,7 @@ struct CacheEntry {
 }
 
 impl DecodeCache {
-    const MASK: usize = 4095;
+    const MASK: usize = 65535;
 
     /// `features` are those of every processor that runs from this cache.
     pub fn new(features: FeatureSet) -> Self {
@@ -198,7 +208,7 @@ impl DecodeCache {
         let instr = Decoder::with_ip(bitness, code, ip, DecoderOptions::NONE).decode();
         let decoded = Decoded::new(instr, Effect::of(&instr, self.features), bitness);
         let mask = u128::MAX >> (128 - 8 * instr.len() as u32);
-        self.entries[(paddr as usize) & Self::MASK] = Some(CacheEntry {
+        self.entries[Self::index(paddr)] = Some(CacheEntry {
             paddr,
             ip,
             bitness,
@@ -207,6 +217,12 @@ impl DecodeCache {
             decoded,
         });
         decoded
+    }
+
+    /// Code at the same offset in different pages goes to different entries.
+    #[inline]
+    fn index(paddr: u64) -> usize {
+        ((paddr ^ (paddr >> 12) ^ (paddr >> 24)) as usize) & Self::MASK
     }
 
     /// The instruction at `paddr`, if it was decoded there from the same
@@ -219,7 +235,7 @@ impl DecodeCache {
         bitness: u32,
         code: [u8; 16],
     ) -> Option<&Decoded> {
-        let entry = self.entries[(paddr as usize) & Self::MASK].as_ref()?;
+        let entry = self.entries[Self::index(paddr)].as_ref()?;
         (entry.paddr == paddr
             && entry.ip == ip
             && entry.bitness == bitness

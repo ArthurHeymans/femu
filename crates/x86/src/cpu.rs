@@ -377,20 +377,21 @@ struct TlbEntry {
     nx: bool,
 }
 
+/// As many as the second-level TLB of Sandy Bridge has for 4 KiB pages.
 #[cfg(not(kani))]
-const TLB_SIZE: usize = 16;
+const TLB_SIZE: usize = 512;
 // Direct-mapped proof properties are independent of table size; 4 keeps CBMC fast.
 #[cfg(kani)]
 const TLB_SIZE: usize = 4;
 
+/// The translations a processor caches. They are not part of the state an
+/// instruction puts back when it faults (see [`Cpu::snapshot`]).
 #[derive(Clone)]
-pub(crate) struct Tlb([std::cell::Cell<TlbEntry>; TLB_SIZE]);
+pub(crate) struct Tlb(Box<[std::cell::Cell<TlbEntry>]>);
 
 impl Default for Tlb {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| {
-            std::cell::Cell::new(TlbEntry::default())
-        }))
+        Self((0..TLB_SIZE).map(|_| std::cell::Cell::default()).collect())
     }
 }
 
@@ -410,6 +411,11 @@ impl PartialEq for Tlb {
 impl Eq for Tlb {}
 
 impl Tlb {
+    /// None at all, to stand in while the real one is taken out.
+    fn detached() -> Self {
+        Self(Box::default())
+    }
+
     fn lookup(&self, vpn: u64) -> Option<TlbEntry> {
         let entry = self.0[(vpn as usize) & (TLB_SIZE - 1)].get();
         (entry.valid && entry.vpn == vpn).then_some(entry)
@@ -1072,13 +1078,40 @@ impl Cpu {
         }
     }
 
+    /// The processor as it is, for [`restore`](Self::restore) to put back if
+    /// what comes next faults. The TLB stays out of it: a processor may keep
+    /// a translation it walked for an instruction that faulted later (SDM
+    /// Vol. 3A 4.10.2.3), and the walk set the accessed and dirty bits in
+    /// memory, which stay set anyway.
+    fn snapshot(&mut self) -> Self {
+        let tlb = std::mem::replace(&mut self.tlb, Tlb::detached());
+        let before = self.clone();
+        self.tlb = tlb;
+        before
+    }
+
+    /// Goes back to `before` from [`snapshot`](Self::snapshot), keeping the
+    /// TLB unless the paging registers changed in between, whose
+    /// translations it may then hold.
+    fn restore(&mut self, before: Self) {
+        let paging = |cpu: &Self| (cpu.cr0, cpu.cr3, cpu.cr4, cpu.efer);
+        let changed = paging(self) != paging(&before);
+        let tlb = std::mem::replace(&mut self.tlb, Tlb::detached());
+        *self = before;
+        self.tlb = tlb;
+        if changed {
+            self.tlb.flush();
+        }
+    }
+
     /// Runs an [`Effect::Integer`] instruction, which needs only the state it
-    /// can change put back if it faults.
+    /// can change put back if it faults. The TLB keeps what it walked, as
+    /// with [`snapshot`](Self::snapshot).
     fn step_integer(&mut self, env: &mut impl Env, instr: &Decoded) -> Result<Outcome, Trap> {
-        let before = (self.gpr, self.flags, self.ip, self.tlb.clone());
+        let before = (self.gpr, self.flags, self.ip);
         self.ip = self.next_ip(instr);
         if let Err(abort) = self.perform(env, instr) {
-            (self.gpr, self.flags, self.ip, self.tlb) = before;
+            (self.gpr, self.flags, self.ip) = before;
             return Err(Trap::from(abort).named(instr));
         }
         self.interrupt_shadow = false;
@@ -1105,7 +1138,7 @@ impl Cpu {
     }
 
     fn step_instr(&mut self, env: &mut impl Env, instr: &Decoded) -> Result<Outcome, Trap> {
-        let before = self.clone();
+        let before = self.snapshot();
         self.interrupt_shadow = false;
         self.last_io = None;
         self.ip = self.next_ip(instr);
@@ -1138,14 +1171,14 @@ impl Cpu {
                         self.gpr[gpr::AX],
                     );
                     let status = self.flags & crate::alu::STATUS;
-                    *self = before;
+                    self.restore(before);
                     self.gpr[gpr::SI] = si;
                     self.gpr[gpr::DI] = di;
                     self.gpr[gpr::CX] = cx;
                     self.gpr[gpr::AX] = ax;
                     self.flags = (self.flags & !crate::alu::STATUS) | status;
                 } else {
-                    *self = before;
+                    self.restore(before);
                 }
                 Err(Trap::from(trap).named(instr))
             }
@@ -1154,12 +1187,12 @@ impl Cpu {
 
     /// Enters the handler for a fault that [`Cpu::step`] reported.
     pub fn deliver(&mut self, env: &mut impl Env, fault: Fault) -> Result<(), Trap> {
-        let before = self.clone();
+        let before = self.snapshot();
         if let Fault::PageFault { addr, .. } = fault {
             self.cr2 = addr;
         }
         self.enter_handler(env, fault.vector(), fault.error_code(), false)
-            .inspect_err(|_| *self = before)
+            .inspect_err(|_| self.restore(before))
             .map_err(Trap::from)
     }
 
@@ -1198,11 +1231,11 @@ impl Cpu {
 
     /// Takes a maskable external interrupt and leaves the halted state.
     pub fn interrupt(&mut self, env: &mut impl Env, vector: u8) -> Result<(), Trap> {
-        let before = self.clone();
+        let before = self.snapshot();
         self.halted = false;
         self.monitor = None;
         self.enter_handler(env, vector, None, false)
-            .inspect_err(|_| *self = before)
+            .inspect_err(|_| self.restore(before))
             .map_err(Trap::from)
     }
 

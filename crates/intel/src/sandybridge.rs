@@ -711,6 +711,18 @@ impl Chipset for SandyBridge {
         self.vtvc0.remapping_interrupts() && self.ich.ioapic.requesting()
     }
 
+    // The tick also backs DRAM, which takes no time. The VT-d engines have
+    // work only after an access or DMA, and a tick leaves none of it.
+    fn quiet_until(&self) -> Option<u64> {
+        let legacy_irq0 = self.hpet.legacy_irq0_due();
+        let quiet = self.ich.quiet_until(legacy_irq0)?;
+        let timers = match legacy_irq0 {
+            Some(_) => None,
+            None => self.hpet.next_event_ns(),
+        };
+        Some(timers.map_or(quiet, |timer| timer.min(quiet)))
+    }
+
     fn take_smi(&mut self) -> bool {
         self.ich.take_smi()
     }

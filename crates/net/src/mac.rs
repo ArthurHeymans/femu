@@ -3,7 +3,9 @@
 use std::any::Any;
 
 use femu_bus::{Device, DmaBus, DmaConfig, DmaPort, Latch, Line, Reg, Width};
-use femu_pci::{Bdf, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue};
+use femu_pci::{
+    Bdf, CMD_BUS_MASTER, EndpointViolation, Header, Identity, PciDma, PciEndpoint, QuiesceIssue,
+};
 
 use crate::model::{IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind};
 use crate::nvm::Nvm;
@@ -1101,6 +1103,8 @@ impl IntelGbE {
 
 impl Device for IntelGbE {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        // Software sees the cable as it is, whenever the last tick was.
+        self.phy.set_cable(self.wire.link_up());
         if offset >= BAR2_IO_OFFSET {
             let rel = offset - BAR2_IO_OFFSET;
             return match rel {
@@ -1132,6 +1136,7 @@ impl Device for IntelGbE {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.phy.set_cable(self.wire.link_up());
         if offset >= BAR2_IO_OFFSET {
             let rel = offset - BAR2_IO_OFFSET;
             match rel {
@@ -1271,6 +1276,16 @@ impl PciEndpoint for IntelGbE {
     fn tick(&mut self, dma: &mut PciDma<'_>) {
         self.process(dma);
         self.update_irq();
+    }
+
+    /// Only enabled descriptor rings give the controller work of its own:
+    /// frames come in from the wire, and it reaches the rings only as a bus
+    /// master. Everything else changes with an access to its registers,
+    /// which ticks it anyway.
+    fn next_tick_ns(&self) -> Option<u64> {
+        let bme = self.pci.header.command.get() & CMD_BUS_MASTER != 0;
+        let rings = self.rctl.is_set(RCTL::EN) || self.tctl.is_set(TCTL::EN);
+        (bme && rings && self.dma_master_enabled() && !self.spt.hung).then_some(0)
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
