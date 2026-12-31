@@ -272,6 +272,9 @@ where
             })
     });
     save_run_outputs(options, &flash_snap, &cmos_dump, disk_bytes)?;
+    for line in machine.system.chipset.summary() {
+        eprintln!("{line}");
+    }
     let vga = machine.system.chipset.vga_text();
     if !vga.is_empty() {
         eprintln!("vga text:");

@@ -19,6 +19,10 @@ const LEVEL_TRIGGERED: u64 = 1 << 15;
 const REMOTE_IRR: u64 = 1 << 14;
 /// Delivery status and remote IRR are read-only; the rest is reserved.
 const ENTRY_WRITABLE: u64 = 0xff00_0000_0001_afff;
+/// The extended destination ID (bits 55:48) of an Intel ICH9 and later
+/// I/O APIC. Under VT-d interrupt remapping it carries bit 48, the
+/// remappable format, and the low bits of the interrupt index.
+const EXTENDED_DESTINATION: u64 = 0x00ff_0000_0000_0000;
 
 /// Width of the `IOAPIC_ID` register field (bits 27:24 on Intel 82093AA,
 /// bits 31:24 on AMD FCH/NBIO).
@@ -51,6 +55,8 @@ pub struct IoApic {
     id_width: IdWidth,
     pins: usize,
     redirection_policy: Redirection,
+    /// The redirection entry bits software can write.
+    entry_writable: u64,
     pub redirection: [u64; MAX_PINS],
     /// Latched pending edge interrupts.
     pending: u128,
@@ -68,6 +74,7 @@ impl Default for IoApic {
             id_width: IdWidth::Four,
             pins: PINS,
             redirection_policy: Redirection::Fixed,
+            entry_writable: ENTRY_WRITABLE,
             redirection: [MASKED; MAX_PINS],
             pending: 0,
             line_level: 0,
@@ -105,6 +112,13 @@ impl IoApic {
             redirection_policy: Redirection::WriteOnce,
             ..Self::default()
         }
+    }
+
+    /// Makes the extended destination ID (redirection entry bits 55:48)
+    /// writable, as on an Intel ICH9 or later I/O APIC.
+    pub fn with_extended_destination(mut self) -> Self {
+        self.entry_writable |= EXTENDED_DESTINATION;
+        self
     }
 
     /// Returns the current raw `IOAPIC_ID` register value.
@@ -292,7 +306,7 @@ impl Device for IoApic {
                 self.redirection_policy = Redirection::Locked;
             }
             (Self::DATA, _, Some((pin, shift))) if width == Width::B4 => {
-                let writable = ENTRY_WRITABLE & 0xffff_ffff << shift;
+                let writable = self.entry_writable & 0xffff_ffff << shift;
                 let entry = &mut self.redirection[pin];
                 *entry = *entry & !writable | value << shift & writable;
             }
@@ -305,6 +319,7 @@ impl Device for IoApic {
 
     fn reset(&mut self) {
         let id_width = self.id_width;
+        let entry_writable = self.entry_writable;
         let redirection_policy = match self.redirection_policy {
             Redirection::Fixed => Redirection::Fixed,
             Redirection::WriteOnce | Redirection::Locked => Redirection::WriteOnce,
@@ -316,6 +331,7 @@ impl Device for IoApic {
         };
         *self = Self {
             id_width,
+            entry_writable,
             pins,
             redirection_policy,
             ..Self::default()
@@ -358,6 +374,22 @@ mod tests {
         apic.write(0x10, Width::B4, 0x0100_0000);
         assert_eq!(apic.redirection[2], 0x0100_0000_0001_afff);
         assert_eq!(apic.name(0x10).as_deref(), Some("redirection[2].high"));
+    }
+
+    #[test]
+    fn extended_destination_is_writable_where_present() {
+        for (mut apic, high) in [
+            (IoApic::default(), 0xff00_0000),
+            (IoApic::default().with_extended_destination(), 0xffff_0000),
+        ] {
+            apic.write(0x00, Width::B1, 0x11);
+            apic.write(0x10, Width::B4, 0xffff_ffff);
+            assert_eq!(apic.read(0x10, Width::B4), high);
+            apic.reset();
+            apic.write(0x00, Width::B1, 0x11);
+            apic.write(0x10, Width::B4, 0xffff_ffff);
+            assert_eq!(apic.read(0x10, Width::B4), high, "kept across reset");
+        }
     }
 
     #[test]

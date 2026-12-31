@@ -24,5 +24,6 @@ pub mod snb_dram;
 pub mod snb_igd;
 pub mod spi;
 pub mod sunrise_point;
+pub mod vtd;
 pub mod wellsburg;
 pub mod yonah;

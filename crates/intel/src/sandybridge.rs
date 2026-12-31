@@ -8,9 +8,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use femu_bus::{
-    Clock, Device, DmaTranslator, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width,
-};
+use femu_bus::{Clock, Device, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width};
 use femu_pc::hpet::Hpet;
 use femu_pc::{Access, Chipset, Moved, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
@@ -18,11 +16,12 @@ use tock_registers::register_bitfields;
 
 use crate::bd82x6x::{Heci, MEI, MeFirmware};
 use crate::ich::{
-    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, LowDram, MIB, PEG, SMRAMC,
+    GIB4, HOST_BRIDGE, IGD, IchGeneration, IchSouthbridge, LowDram, MIB, PEG, RequesterDma, SMRAMC,
     decode_pciexbar, within,
 };
 use crate::snb_dram::Dram;
 use crate::snb_igd::{self, SnbIgd};
+use crate::vtd::{self, EngineCaps, VtdEngine};
 
 register_bitfields![u32,
     /// DMA protected range: memory right before TSEG that DMA does not reach.
@@ -261,6 +260,9 @@ impl Mchbar {
     const MC_BIOS_REQ: u64 = 0x5e00;
     const MC_BIOS_DATA: u64 = 0x5e04;
     const MAD_DIMM_CH0: u64 = 0x5004;
+    /// VT-d engine BARs: graphics, and everything else.
+    pub const GFXVTBAR: u64 = 0x5400;
+    pub const VTVC0BAR: u64 = 0x5410;
     /// The 64-bit scratchpad, kept across warm resets.
     const SSKPD: u64 = 0x5d10;
 
@@ -351,6 +353,10 @@ pub struct SandyBridge {
     pub hpet: Hpet,
     /// Graphics MMIO and GTT (GTTMMADR, 4 MiB).
     pub igd_mmio: SnbIgd,
+    /// VT-d engine for the IGD (GFXVTBAR).
+    pub gfxvt: VtdEngine,
+    /// VT-d engine for all other devices (VTVC0BAR).
+    pub vtvc0: VtdEngine,
     pub reset_control: ResetControl,
     pub ich: IchSouthbridge,
     /// By which the last access was decoded.
@@ -382,6 +388,8 @@ struct MemoryMap {
     pciexbar: u64,
     gttmmadr: Option<u64>,
     hpet: Option<u64>,
+    gfxvtbar: Option<u64>,
+    vtvc0bar: Option<u64>,
     dram: LowDram,
     /// The end of the DRAM above 4 GiB.
     high_dram: u64,
@@ -396,6 +404,8 @@ enum Reached {
     Config(Bdf, u64),
     Graphics(u64),
     Hpet(u64),
+    Gfxvt(u64),
+    Vtvc0(u64),
     Dram,
     Pch,
 }
@@ -415,6 +425,10 @@ impl MemoryMap {
             Reached::Graphics(offset)
         } else if let Some(offset) = window(self.hpet, Hpet::LEN) {
             Reached::Hpet(offset)
+        } else if let Some(offset) = window(self.gfxvtbar, vtd::LEN) {
+            Reached::Gfxvt(offset)
+        } else if let Some(offset) = window(self.vtvc0bar, vtd::LEN) {
+            Reached::Vtvc0(offset)
         } else if (GIB4..self.high_dram).contains(&addr) || self.dram.reaches(addr, access) {
             Reached::Dram
         } else {
@@ -432,14 +446,38 @@ struct Dma {
     high_end: u64,
 }
 
-impl DmaTranslator for Dma {
-    fn translate(&self, _memory: &dyn Memory, addr: u64, _write: bool) -> Option<u64> {
+impl Dma {
+    fn reaches(&self, addr: u64) -> bool {
         let low = addr < self.low_end && !(0xa_0000..0xc_0000).contains(&addr);
-        (low || (GIB4..self.high_end).contains(&addr)).then_some(addr)
+        low || (GIB4..self.high_end).contains(&addr)
     }
+}
 
-    fn refused(&self, addr: u64, len: usize) -> Refused {
-        Refused::NotMemory { addr, len }
+/// DMA through the VT-d engine in front of the requester and then the host
+/// bridge.
+struct Remapped<'a> {
+    host: Dma,
+    gfxvt: &'a VtdEngine,
+    vtvc0: &'a VtdEngine,
+}
+
+impl RequesterDma for Remapped<'_> {
+    fn translate(
+        &self,
+        requester: Bdf,
+        memory: &dyn Memory,
+        iova: u64,
+        write: bool,
+    ) -> Result<u64, Refused> {
+        let engine = match requester {
+            IGD => self.gfxvt,
+            _ => self.vtvc0,
+        };
+        let addr = engine
+            .translate(requester, memory, iova, write)
+            .ok_or(Refused::Untranslated { addr: iova, len: 1 })?;
+        let refused = Refused::NotMemory { addr: iova, len: 1 };
+        self.host.reaches(addr).then_some(addr).ok_or(refused)
     }
 }
 
@@ -463,6 +501,8 @@ impl SandyBridge {
             epbar: Latch::default(),
             hpet: Hpet::intel_pch(clock.clone()),
             igd_mmio: SnbIgd::new(panel_edid),
+            gfxvt: VtdEngine::new(EngineCaps::SANDY_BRIDGE_GFX),
+            vtvc0: VtdEngine::new(EngineCaps::SANDY_BRIDGE_PCH),
             reset_control: ResetControl::default(),
             ich: IchSouthbridge::new(flash, ids.lpc, functions, IchGeneration::Pch6, clock),
             map: MemoryMap::default(),
@@ -533,6 +573,12 @@ impl SandyBridge {
         }
     }
 
+    /// A VT-d engine BAR, while MCHBAR is decoded and the BAR is enabled.
+    fn vtd_bar(&self, register: u64) -> Option<u64> {
+        let bar = self.mchbar.dram.load(register, Width::B8);
+        (self.host.mchbar.get() & 1 != 0 && bar & 1 != 0).then_some(bar & 0x7f_ffff_f000)
+    }
+
     /// Where the DRAM below 4 GiB ends.
     fn low_dram_end(&self) -> u64 {
         self.host.tolud_bytes().min(self.mchbar.dram_bytes())
@@ -586,6 +632,8 @@ impl SandyBridge {
                 .filter(|_| host.igd_enabled())
                 .and_then(|igd| igd.header.mmio64_base(0)),
             hpet: self.ich.hpet_base(),
+            gfxvtbar: self.vtd_bar(Mchbar::GFXVTBAR),
+            vtvc0bar: self.vtd_bar(Mchbar::VTVC0BAR),
             dram: LowDram {
                 top: self.low_dram_end(),
                 tseg: self.host.tseg_range(),
@@ -629,12 +677,38 @@ impl Chipset for SandyBridge {
 
     fn tick(&mut self) {
         self.back_dram();
-        let dma = self.dma();
-        self.ich.tick_with_hpet(self.hpet.legacy_irq0(), Some(&dma));
+        let legacy_irq0 = self.hpet.legacy_irq0();
+        if legacy_irq0.is_none() {
+            // Not in legacy replacement mode: the timers interrupt through
+            // the IOAPIC pins they are routed to.
+            self.hpet.tick(&mut self.ich.ioapic);
+        }
+        self.gfxvt.service(&mut self.ich.ram);
+        self.vtvc0.service(&mut self.ich.ram);
+        let dma = Remapped {
+            host: self.dma(),
+            gfxvt: &self.gfxvt,
+            vtvc0: &self.vtvc0,
+        };
+        self.ich.tick_with_hpet(legacy_irq0, Some(&dma));
+        self.gfxvt.collect();
+        self.vtvc0.collect();
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.ich.interrupt_pending()
+        self.interrupt_pending_for(0)
+    }
+
+    fn interrupt_pending_for(&mut self, apic_id: u32) -> bool {
+        // The I/O APIC is in the scope of the PCH engine.
+        let (vtvc0, source) = (&self.vtvc0, self.ich.lpc.ibdf.get());
+        self.ich.interrupt_pending_with(apic_id, |ram, rte| {
+            vtvc0.ioapic_vector_for(ram, source, rte, apic_id)
+        })
+    }
+
+    fn interrupt_held_back(&self) -> bool {
+        self.vtvc0.remapping_interrupts() && self.ich.ioapic.requesting()
     }
 
     fn take_smi(&mut self) -> bool {
@@ -656,17 +730,36 @@ impl Chipset for SandyBridge {
         self.epbar.reset();
         self.hpet.reset();
         self.igd_mmio.reset();
+        self.gfxvt.reset();
+        self.vtvc0.reset();
         self.reset_control.reset();
         self.ich.warm_reset();
         self.configure();
     }
 
     fn eoi(&mut self, vector: u8) {
+        // Also with interrupt remapping, the I/O APIC compares the vector
+        // with its redirection entries. Software has to program the vector
+        // of the remapping table there too, or use the EOI register (VT-d
+        // specification, 5.5.1).
         self.ich.ioapic.eoi(vector);
     }
 
+    fn summary(&self) -> Vec<String> {
+        let mut lines = self.gfxvt.summary("gfxvt");
+        lines.extend(self.vtvc0.summary("vtvc0"));
+        lines
+    }
+
     fn acknowledge_interrupt(&mut self) -> u8 {
-        self.ich.acknowledge_interrupt()
+        self.acknowledge_interrupt_for(0)
+    }
+
+    fn acknowledge_interrupt_for(&mut self, apic_id: u32) -> u8 {
+        let (vtvc0, source) = (&self.vtvc0, self.ich.lpc.ibdf.get());
+        self.ich.acknowledge_interrupt_with(|ram, rte| {
+            vtvc0.ioapic_vector_for(ram, source, rte, apic_id)
+        })
     }
 
     fn memory(&mut self, addr: u64, access: Access) -> Option<Hit<'_>> {
@@ -688,6 +781,8 @@ impl Chipset for SandyBridge {
             }
             Reached::Graphics(offset) => Hit::new(&mut self.igd_mmio, offset, "igd"),
             Reached::Hpet(offset) => Hit::new(&mut self.hpet, offset, "hpet"),
+            Reached::Gfxvt(offset) => Hit::new(&mut self.gfxvt, offset, "gfxvt"),
+            Reached::Vtvc0(offset) => Hit::new(&mut self.vtvc0, offset, "vtvc0"),
             Reached::Dram => {
                 self.back_dram();
                 self.ich.ram_hit(addr, addr, [map.hpet])
@@ -772,6 +867,85 @@ mod tests {
     }
 
     #[test]
+    fn ioapic_interrupts_go_to_their_destination() {
+        let mut sb = chipset();
+        // Pin 10: edge, vector 0x51, physical destination APIC 3.
+        let rte: u64 = 3 << 56 | 0x51;
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 10 * 2);
+        sb.ich.ioapic.write(0x10, Width::B4, rte & 0xffff_ffff);
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 10 * 2 + 1);
+        sb.ich.ioapic.write(0x10, Width::B4, rte >> 32);
+        sb.ich.ioapic.raise(10);
+        assert!(!sb.interrupt_pending(), "not for the BSP");
+        assert!(sb.interrupt_pending_for(3));
+        assert_eq!(sb.acknowledge_interrupt_for(3), 0x51);
+        assert!(!sb.interrupt_pending_for(3));
+    }
+
+    #[test]
+    fn remapped_ioapic_interrupts_follow_the_remapping_table() {
+        let access = Access {
+            write: true,
+            fetch: false,
+            smm: false,
+        };
+        let mut sb = chipset();
+        sb.enable_direct_ram(256);
+        sb.host.mchbar.set(0xfed1_0001);
+        sb.mchbar.write(Mchbar::VTVC0BAR, Width::B8, 0xfed9_1001);
+        // As coreboot programs it, and the IRTE checks it.
+        sb.ich.lpc.ibdf.set(0xfaf8);
+        let put = |sb: &mut SandyBridge, address: usize, value: u64| {
+            sb.ich.ram.store(address, &value.to_le_bytes());
+        };
+        // IRTE 5: vector 0x41, level, from IOAPIC FA:1F.0 only.
+        put(&mut sb, 0x10050, 0x41 << 16 | 1 << 4 | 1);
+        put(&mut sb, 0x10058, 1 << 18 | 0xfaf8);
+        let vtd = |sb: &mut SandyBridge, offset: u64, width: Width, value: u64| {
+            let hit = sb.memory(0xfed9_1000 + offset, access).unwrap();
+            hit.device.write(hit.offset, width, value);
+        };
+        vtd(&mut sb, 0xb8, Width::B8, 0x10000 | 3);
+        vtd(&mut sb, 0x18, Width::B4, 1 << 24);
+        vtd(&mut sb, 0x18, Width::B4, 1 << 25);
+
+        // Pin 9: remappable, index 5, level, vector field = pin.
+        let rte: u64 = 1 << 48 | 5 << 49 | 1 << 15 | 9;
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 9 * 2);
+        sb.ich.ioapic.write(0x10, Width::B4, rte & 0xffff_ffff);
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 9 * 2 + 1);
+        sb.ich.ioapic.write(0x10, Width::B4, rte >> 32);
+        assert_eq!(sb.ich.ioapic.redirection[9], rte, "bits 55:48 are writable");
+
+        sb.ich.ioapic.set_level(9, true);
+        assert!(!sb.interrupt_pending_for(1), "for APIC 0 only");
+        assert!(sb.interrupt_pending());
+        assert!(sb.interrupt_held_back());
+        assert_eq!(sb.acknowledge_interrupt(), 0x41);
+        assert!(!sb.interrupt_pending(), "in service");
+        sb.eoi(0x41);
+        assert!(
+            !sb.interrupt_pending(),
+            "the redirection entry has vector 9"
+        );
+        sb.ich.ioapic.write(0x40, Width::B4, 9);
+        assert!(sb.interrupt_pending(), "the level is still high");
+
+        // Linux spreads its interrupts: the vector is the one of APIC 2.
+        put(&mut sb, 0x10050, 2 << 40 | 0x41 << 16 | 1 << 4 | 1);
+        assert!(!sb.interrupt_pending());
+        assert!(sb.interrupt_pending_for(2));
+        assert_eq!(sb.acknowledge_interrupt_for(2), 0x41);
+        sb.ich.ioapic.write(0x40, Width::B4, 9);
+
+        // An IRTE for another requester blocks the interrupt.
+        put(&mut sb, 0x10058, 1 << 18 | 0xf0f8);
+        assert!(!sb.interrupt_pending());
+        assert!(sb.interrupt_held_back(), "a RAM write could let it through");
+        assert!(sb.summary().iter().any(|l| l.contains("SourceId")));
+    }
+
+    #[test]
     fn lpc_bios_control_gates_pch_flash_cycles() {
         use crate::ich::LPC;
         use femu_spi::{BIOS_CNTL_BWE, BIOS_CNTL_SMM_BWP, Erase};
@@ -837,10 +1011,7 @@ mod tests {
             .modify(SMRAMC::G_SMRAME::SET + SMRAMC::D_OPEN::SET);
         sb.host.pam = Default::default();
         sb.host.touud.set(GIB4 + (1 << 20));
-        let reaches = |sb: &SandyBridge, addr| {
-            let dma = sb.dma();
-            dma.translate(&Ram::new(0), addr, true) == Some(addr)
-        };
+        let reaches = |sb: &SandyBridge, addr| sb.dma().reaches(addr);
         for (first, end) in [
             (0, 0xa_0000),
             (0xc_0000, 240 << 20),

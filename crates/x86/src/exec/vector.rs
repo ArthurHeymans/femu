@@ -243,6 +243,16 @@ impl Cpu {
                 );
             }
 
+            // SSE (MMX forms) and SSE2.
+            M::Pminub | M::Pmaxub | M::Pminsw | M::Pmaxsw => {
+                let mnemonic = instr.mnemonic();
+                let size = lane_size(mnemonic);
+                let signed = matches!(mnemonic, M::Pminsw | M::Pmaxsw);
+                let max = matches!(mnemonic, M::Pmaxub | M::Pmaxsw);
+                // The upper lanes of an MMX form are zero on both sides.
+                let (dst, a, b) = self.packed(env, instr)?;
+                self.set_packed(dst, simd::pminmax(a, b, size, signed, max));
+            }
             // SSE4.1.
             M::Pminsb
             | M::Pminsd
@@ -485,7 +495,14 @@ impl Cpu {
 fn lane_size(mnemonic: Mnemonic) -> usize {
     use Mnemonic as M;
     match mnemonic {
-        M::Pabsb | M::Psignb | M::Pminsb | M::Pmaxsb | M::Punpcklbw | M::Punpckhbw => 1,
+        M::Pabsb
+        | M::Psignb
+        | M::Pminsb
+        | M::Pmaxsb
+        | M::Pminub
+        | M::Pmaxub
+        | M::Punpcklbw
+        | M::Punpckhbw => 1,
         M::Pabsw
         | M::Psignw
         | M::Phaddw
@@ -494,6 +511,8 @@ fn lane_size(mnemonic: Mnemonic) -> usize {
         | M::Phsubsw
         | M::Pminuw
         | M::Pmaxuw
+        | M::Pminsw
+        | M::Pmaxsw
         | M::Punpcklwd
         | M::Punpckhwd => 2,
         M::Pabsd

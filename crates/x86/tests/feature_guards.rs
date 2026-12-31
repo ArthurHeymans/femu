@@ -562,3 +562,67 @@ fn endbr_executes_as_nop_without_cet_ibt() {
     cpu64.step(&mut env).unwrap();
     assert_eq!(cpu64.ip, 0x1004);
 }
+
+#[test]
+fn rdssp_executes_as_nop_without_cet_ss() {
+    let base_features = FeatureSet::from_cpuid(|leaf, _sub| match leaf {
+        0 => [1, 0, 0, 0],
+        1 => [0, 0, 0, 1 << 0],
+        _ => [0; 4],
+    });
+    let mut env = Flat::new(0x1_0000);
+    let mut cpu64 = long64_cpu(base_features, &mut env);
+    // glibc setjmp: XOR EAX,EAX; RDSSPQ RAX (F3 48 0F 1E C8). RAX stays 0.
+    env.load(0x1000, &[0x31, 0xc0, 0xf3, 0x48, 0x0f, 0x1e, 0xc8]);
+    cpu64.step(&mut env).unwrap();
+    cpu64.step(&mut env).unwrap();
+    assert_eq!(cpu64.ip, 0x1007);
+    assert_eq!(cpu64.gpr[0], 0);
+
+    // RDSSPD ECX (F3 0F 1E C9) in 32-bit mode leaves ECX alone.
+    env.load(0x1000, &[0xf3, 0x0f, 0x1e, 0xc9]);
+    let mut cpu32 = protected32_cpu(base_features);
+    cpu32.gpr[1] = 0x1234_5678;
+    cpu32.step(&mut env).unwrap();
+    assert_eq!(cpu32.ip, 0x1004);
+    assert_eq!(cpu32.gpr[1], 0x1234_5678);
+}
+
+#[test]
+fn sse2_packed_min_max() {
+    // SSE and SSE2 (CPUID.1:EDX bits 25 and 26), as glibc's string functions use them.
+    let features = FeatureSet::from_cpuid(|leaf, _sub| match leaf {
+        0 => [1, 0, 0, 0],
+        1 => [0, 0, 0, 1 << 0 | 1 << 23 | 1 << 25 | 1 << 26],
+        _ => [0; 4],
+    });
+    let mut env = Flat::new(0x1_0000);
+    let mut cpu = long64_cpu(features, &mut env);
+    let a = u128::from_le_bytes([1, 0xff, 0x80, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]);
+    let b = u128::from_le_bytes([2, 0x00, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20]);
+    // PMINUB xmm0,[rax+50h] (66 0F DA 40 50), the instruction init stopped on.
+    env.load(0x5050, &b.to_le_bytes());
+    cpu.gpr[0] = 0x5000;
+    cpu.xmm[0] = a;
+    // PMAXSW xmm1,xmm2 (66 0F EE CA); PMAXUB mm3,mm4 (0F DE DC).
+    cpu.xmm[1] = a;
+    cpu.xmm[2] = b;
+    cpu.mm[3] = a as u64;
+    cpu.mm[4] = b as u64;
+    env.load(
+        0x1000,
+        &[
+            0x66, 0x0f, 0xda, 0x40, 0x50, 0x66, 0x0f, 0xee, 0xca, 0x0f, 0xde, 0xdc,
+        ],
+    );
+    for _ in 0..3 {
+        cpu.step(&mut env).unwrap();
+    }
+    assert_eq!(cpu.ip, 0x100c);
+    let pminub = cpu.xmm[0].to_le_bytes();
+    assert_eq!(pminub[..4], [1, 0, 0x7f, 0x7f]);
+    assert_eq!(pminub[15], 0x10);
+    // Words: a = ff01 (-255), 7f80; b = 0002, 807f (-32641).
+    assert_eq!(cpu.xmm[1] as u32, 0x7f80_0002);
+    assert_eq!(cpu.mm[3].to_le_bytes()[..4], [2, 0xff, 0x80, 0x80]);
+}

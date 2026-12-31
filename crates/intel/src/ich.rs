@@ -3,10 +3,12 @@
 //! Northbridge chipsets (`i945`, `gm965`, `sandybridge`) compose
 //! [`IchSouthbridge`] with their own host bridge and MCHBAR decoders.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use femu_bus::{
-    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Ram, Reg, Translated, Width,
+    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Memory, Ram, Refused, Reg,
+    Translated, Width,
 };
 use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
@@ -139,6 +141,58 @@ pub fn within(addr: u64, base: u64, len: u64) -> Option<u64> {
     addr.checked_sub(base).filter(|offset| *offset < len)
 }
 
+/// Where the DMA of each requester reaches main memory: an IOMMU in front
+/// of the host bridge.
+pub(crate) trait RequesterDma {
+    /// Where `iova` is for `requester`, or how it is refused there.
+    fn translate(
+        &self,
+        requester: Bdf,
+        memory: &dyn Memory,
+        iova: u64,
+        write: bool,
+    ) -> Result<u64, Refused>;
+}
+
+/// One requester's view of a [`RequesterDma`].
+struct ForRequester<'a> {
+    dma: &'a dyn RequesterDma,
+    requester: Bdf,
+    /// How the last refused page was refused.
+    refused: Cell<Refused>,
+}
+
+impl<'a> ForRequester<'a> {
+    fn new(dma: &'a dyn RequesterDma, requester: Bdf) -> Self {
+        Self {
+            dma,
+            requester,
+            refused: Cell::new(Refused::Untranslated { addr: 0, len: 0 }),
+        }
+    }
+}
+
+impl DmaTranslator for ForRequester<'_> {
+    fn translate(&self, memory: &dyn Memory, iova: u64, write: bool) -> Option<u64> {
+        self.dma
+            .translate(self.requester, memory, iova, write)
+            .inspect_err(|&refused| self.refused.set(refused))
+            .ok()
+    }
+
+    fn refused(&self, addr: u64, len: usize) -> Refused {
+        match self.refused.get() {
+            Refused::Untranslated { .. } => Refused::Untranslated { addr, len },
+            Refused::NotMemory { .. } => Refused::NotMemory { addr, len },
+        }
+    }
+}
+
+/// The vector of an I/O APIC redirection entry that nothing remaps.
+fn raw_vector(_: &Ram, rte: u64) -> Option<u8> {
+    Some(rte as u8)
+}
+
 /// The southbridge generation: decides register layouts that moved between
 /// otherwise compatible parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,8 +318,11 @@ pub struct Lpc {
     /// PIRQE..PIRQH routing control (bit 7 = disabled, bits 3:0 = 8259 IRQ).
     #[reg(0x68, mask = 0x8f, reset = 0x80)]
     pub pirq_efgh: [Reg<u8>; 4],
-    #[block(0x6c, len = 0x70)]
-    pub specific_6c: Latch<0x70>,
+    /// IBDF: the requester ID the I/O APIC sends its interrupts with.
+    #[reg(0x6c, reset = 0x00f8)]
+    pub ibdf: Reg<u16>,
+    #[block(0x6e, len = 0x6e)]
+    pub specific_6e: Latch<0x6e>,
     #[reg(0xdc, read = Self::read_bios_control, write = Self::bios_control_written)]
     bios_control: Reg<u8>,
     #[block(0xdd, len = 0x13)]
@@ -707,7 +764,8 @@ impl IchSouthbridge {
                 pirq_abcd: Default::default(),
                 specific_64: Latch::default(),
                 pirq_efgh: Default::default(),
-                specific_6c: Latch::default(),
+                ibdf: Reg::default(),
+                specific_6e: Latch::default(),
                 bios_control: Reg::default(),
                 specific_dd: Latch::default(),
                 pch_spi: match &spi {
@@ -740,7 +798,10 @@ impl IchSouthbridge {
             irqs,
             cmos: Cmos::new(clock.clone()),
             ec: AcpiEc::default(),
-            ioapic: IoApic::default(),
+            ioapic: match generation {
+                IchGeneration::Pch6 => IoApic::default().with_extended_destination(),
+                IchGeneration::Ich7 | IchGeneration::Ich8 => IoApic::default(),
+            },
             rcba: Latch::default(),
             iobp: CptIobp::default(),
             power_management: PowerManagement::new(clock),
@@ -1198,11 +1259,12 @@ impl IchSouthbridge {
         self.tick_with_hpet(None, None);
     }
 
-    /// `dma` is where DMA reaches main memory, for a host bridge that has a say.
+    /// `dma` is where DMA reaches main memory, for a host bridge that has a
+    /// say, by requester.
     pub(crate) fn tick_with_hpet(
         &mut self,
         legacy_irq0: Option<bool>,
-        dma: Option<&dyn DmaTranslator>,
+        dma: Option<&dyn RequesterDma>,
     ) {
         match legacy_irq0 {
             None => self.pit.tick(),
@@ -1210,17 +1272,24 @@ impl IchSouthbridge {
             Some(false) => {}
         }
         self.poll_ata_irqs();
-        for ep in self
-            .pci_endpoints
+        // A conventional PCI bridge requests for the devices behind it with
+        // its own ID (VT-d specification, 3.9.2).
+        let bridged = self
+            .pci_bridge_endpoints
             .values_mut()
-            .chain(self.pci_bridge_endpoints.values_mut())
+            .map(|ep| (PCI_BRIDGE, ep));
+        for (bdf, ep) in self
+            .pci_endpoints
+            .iter_mut()
+            .map(|(&bdf, ep)| (bdf, ep))
+            .chain(bridged)
         {
             let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
             match dma {
-                Some(translator) => {
+                Some(dma) => {
                     let mut memory = Translated {
                         memory: &mut self.ram,
-                        translator,
+                        translator: ForRequester::new(dma, bdf),
                     };
                     ep.tick(&mut PciDma::new(&mut memory, bme));
                 }
@@ -1344,6 +1413,18 @@ impl IchSouthbridge {
     }
 
     pub fn interrupt_pending(&mut self) -> bool {
+        self.interrupt_pending_with(0, raw_vector)
+    }
+
+    /// Whether an interrupt waits for the local APIC `apic_id`: the 8259
+    /// only interrupts the bootstrap processor, and `resolve` gives the
+    /// vector an I/O APIC redirection entry delivers there, if any, as the
+    /// destination or an interrupt remapping unit decides.
+    pub fn interrupt_pending_with(
+        &mut self,
+        apic_id: u32,
+        resolve: impl Fn(&Ram, u64) -> Option<u8>,
+    ) -> bool {
         self.poll_ata_irqs();
         let (pic, mut edges) = self.pic.pending_with_edges();
         while edges != 0 {
@@ -1354,7 +1435,12 @@ impl IchSouthbridge {
                 self.ioapic.raise(if irq == 0 { 2 } else { irq });
             }
         }
-        pic || self.ioapic.pending()
+        let ram = &self.ram;
+        apic_id == 0 && pic
+            || self
+                .ioapic
+                .highest_pending_vector_with(|rte| resolve(ram, rte))
+                .is_some()
     }
 
     pub fn take_smi(&mut self) -> bool {
@@ -1440,8 +1526,15 @@ impl IchSouthbridge {
     }
 
     pub fn acknowledge_interrupt(&mut self) -> u8 {
+        self.acknowledge_interrupt_with(raw_vector)
+    }
+
+    /// Like [`Self::acknowledge_interrupt`], with the I/O APIC redirection
+    /// entries resolved to vectors by `resolve`.
+    pub fn acknowledge_interrupt_with(&mut self, resolve: impl Fn(&Ram, u64) -> Option<u8>) -> u8 {
+        let ram = &self.ram;
         self.ioapic
-            .acknowledge()
+            .acknowledge_with(|rte| resolve(ram, rte))
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
