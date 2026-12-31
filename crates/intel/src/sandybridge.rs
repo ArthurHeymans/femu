@@ -707,6 +707,14 @@ impl Chipset for SandyBridge {
         })
     }
 
+    fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
+        // The IGD, which has the other engine, sends none.
+        let vtvc0 = &self.vtvc0;
+        self.ich.take_msi_with(|ram, source, address, data| {
+            vtvc0.msi_vector_for(ram, source, address, data, apic_id)
+        })
+    }
+
     fn interrupt_held_back(&self) -> bool {
         self.vtvc0.remapping_interrupts() && self.ich.ioapic.requesting()
     }

@@ -8,13 +8,12 @@
 //! - primary fault recording for DMA;
 //! - register-based context-cache and IOTLB invalidation, which complete at
 //!   once, and the queued invalidation interface with wait descriptors;
-//! - interrupt remapping of I/O APIC interrupts.
+//! - interrupt remapping of I/O APIC interrupts and PCI messages.
 //!
 //! Not modelled:
 //! - the fault and invalidation completion interrupts. FECTL.IP stays set
 //!   instead, and programming their messages shows up as a gap;
 //! - fault records for blocked interrupts. The last one is in the summary;
-//! - interrupt remapping of MSIs. Nothing on Sandy Bridge sends them yet;
 //! - caching, so a missing invalidation goes unnoticed.
 
 use std::cell::{Cell, RefCell};
@@ -22,7 +21,7 @@ use std::ops::RangeInclusive;
 
 use femu_bus::{Device, Latch, Memory, NextTick, Ram, Reg, Width};
 use femu_pc::ioapic::IoApic;
-use femu_pc::lapic::Destination;
+use femu_pc::lapic::{Destination, msi_vector};
 use femu_pci::Bdf;
 use tock_registers::fields::FieldValue;
 use tock_registers::register_bitfields;
@@ -169,6 +168,18 @@ register_bitfields![u64,
         /// Set in this format, clear in compatibility format.
         FORMAT OFFSET(48) NUMBITS(1) [],
         INDEX OFFSET(49) NUMBITS(15) []
+    ],
+    /// The address of an interrupt message in remappable format.
+    MESSAGE [
+        /// Bit 15 of the handle.
+        HANDLE_HIGH OFFSET(2) NUMBITS(1) [],
+        /// The data has a subhandle to add to the handle.
+        SHV OFFSET(3) NUMBITS(1) [],
+        /// Set in this format, clear in compatibility format.
+        FORMAT OFFSET(4) NUMBITS(1) [],
+        HANDLE OFFSET(5) NUMBITS(15) [],
+        /// FEEh, or it is no interrupt.
+        IDENTIFIER OFFSET(20) NUMBITS(44) []
     ],
     /// The lower half of an invalidation queue descriptor.
     DESCRIPTOR [
@@ -335,7 +346,7 @@ pub struct VtdEngine {
     pub refused: Vec<Refusal>,
     pub refusals_total: u64,
     /// The last interrupt that was blocked in the run, with its index.
-    interrupt_blocked: Cell<Option<(u16, Reason)>>,
+    interrupt_blocked: Cell<Option<(u32, Reason)>>,
 }
 
 /// How many refusals [`VtdEngine::refused`] keeps.
@@ -712,29 +723,66 @@ impl VtdEngine {
         rte: u64,
         apic_id: u32,
     ) -> Option<u8> {
-        let unremapped = || IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8);
-        if !self.remapping_interrupts() {
-            return unremapped();
+        let index = REMAPPABLE::INDEX_HIGH.read(rte) << 15 | REMAPPABLE::INDEX.read(rte);
+        let index = REMAPPABLE::FORMAT.is_set(rte).then_some(index as u32);
+        let unremapped = IoApic::rte_matches_apic(rte, apic_id).then_some(rte as u8);
+        let vector = self.vector_for(memory, source, index, unremapped, apic_id);
+        vector.ok().flatten()
+    }
+
+    /// The vector that an interrupt message from `source` raises on the
+    /// processor with `apic_id`. `None` if it goes to others, and an error if
+    /// the engine blocks it.
+    pub fn msi_vector_for(
+        &self,
+        memory: &dyn Memory,
+        source: Bdf,
+        address: u64,
+        data: u16,
+        apic_id: u32,
+    ) -> Result<Option<u8>, Reason> {
+        if MESSAGE::IDENTIFIER.read(address) != 0xfee {
+            return Ok(None);
         }
+        let handle = MESSAGE::HANDLE_HIGH.read(address) << 15 | MESSAGE::HANDLE.read(address);
+        let subhandle = if MESSAGE::SHV.is_set(address) {
+            data
+        } else {
+            0
+        };
+        let index = handle as u32 + u32::from(subhandle);
+        let index = MESSAGE::FORMAT.is_set(address).then_some(index);
+        let unremapped = msi_vector(address, data, apic_id);
+        self.vector_for(memory, requester_id(source), index, unremapped, apic_id)
+    }
+
+    /// The vector that an interrupt from `source` raises on the processor
+    /// with `apic_id`: through entry `index` of the interrupt remapping table,
+    /// or `unremapped` if it has the compatibility format and that passes.
+    fn vector_for(
+        &self,
+        memory: &dyn Memory,
+        source: u16,
+        index: Option<u32>,
+        unremapped: Option<u8>,
+        apic_id: u32,
+    ) -> Result<Option<u8>, Reason> {
         let x2apic = self.interrupt_table.is_set(IRTA::EIME);
-        let index = (REMAPPABLE::INDEX_HIGH.read(rte) << 15 | REMAPPABLE::INDEX.read(rte)) as u16;
-        if !REMAPPABLE::FORMAT.is_set(rte) {
-            if self.gsts.is_set(GLOBAL::CFI) && !x2apic {
-                return unremapped();
-            }
-            let blocked = (0, Reason::CompatibilityBlocked);
-            self.interrupt_blocked.set(Some(blocked));
-            return None;
+        let compatible = index.is_none() && self.gsts.is_set(GLOBAL::CFI) && !x2apic;
+        if !self.remapping_interrupts() || compatible {
+            return Ok(unremapped);
         }
-        match self.interrupt_entry(memory, source, index) {
-            Ok((vector, destination)) => {
+        let entry = index.map_or(Err(Reason::CompatibilityBlocked), |index| {
+            self.interrupt_entry(memory, source, index)
+        });
+        entry
+            .map(|(vector, destination)| {
                 destination.matches_apic(apic_id, x2apic).then_some(vector)
-            }
-            Err(reason) => {
-                self.interrupt_blocked.set(Some((index, reason)));
-                None
-            }
-        }
+            })
+            .inspect_err(|&reason| {
+                let blocked = (index.unwrap_or(0), reason);
+                self.interrupt_blocked.set(Some(blocked));
+            })
     }
 
     /// The vector and destination in entry `index` of the interrupt
@@ -743,7 +791,7 @@ impl VtdEngine {
         &self,
         memory: &dyn Memory,
         source: u16,
-        index: u16,
+        index: u32,
     ) -> Result<(u8, Destination), Reason> {
         if u64::from(index) >= 2 << self.interrupt_table.read(IRTA::S) {
             return Err(Reason::InterruptIndex);
@@ -1135,5 +1183,47 @@ mod tests {
         put(&mut ram, 0x10000, entry(0x31, 0x0001_0004) | 1 << 2);
         assert_eq!(vector(&e, &ram, remappable(0), 0x12), Some(0x31));
         assert_eq!(vector(&e, &ram, remappable(0), 2), None);
+    }
+
+    #[test]
+    fn messages_are_remapped_by_handle_and_subhandle() {
+        let mut e = engine();
+        let mut ram = Ram::new(0x20000);
+        let vector = |e: &VtdEngine, ram: &Ram, address, data, apic_id| {
+            e.msi_vector_for(ram, AHCI, address, data, apic_id)
+        };
+        let to_apic_2 = 0xfee0_2000;
+        assert_eq!(vector(&e, &ram, to_apic_2, 0x51, 2), Ok(Some(0x51)), "off");
+
+        // A table of 4 entries. Entry 3 has vector 0x41 for APIC 2.
+        e.write(0xb8, Width::B8, 0x10000 | 1);
+        command(&mut e, GLOBAL::SIRTP::SET);
+        command(&mut e, GLOBAL::IRE::SET);
+        put(&mut ram, 0x10030, 2 << 40 | 0x41 << 16 | PRESENT);
+        put(&mut ram, 0x10038, 1 << 18 | 0xfa);
+        let blocked = Err(Reason::CompatibilityBlocked);
+        assert_eq!(vector(&e, &ram, to_apic_2, 0x51, 2), blocked);
+        let remappable = |handle: u64| 0xfee0_0010 | handle << 5;
+        const SHV: u64 = 1 << 3;
+        for (address, data) in [
+            (remappable(3), 9),
+            (remappable(3) | SHV, 0),
+            (remappable(1) | SHV, 2),
+        ] {
+            assert_eq!(vector(&e, &ram, address, data, 2), Ok(Some(0x41)));
+            assert_eq!(vector(&e, &ram, address, data, 0), Ok(None));
+        }
+        // Handle bit 15, the end of the table, and a sum that does not wrap.
+        for (address, data) in [
+            (remappable(3) | 1 << 2, 0),
+            (remappable(4), 0),
+            (remappable(0x7fff) | 1 << 2 | SHV, 4),
+        ] {
+            let outside = Err(Reason::InterruptIndex);
+            assert_eq!(vector(&e, &ram, address, data, 2), outside);
+        }
+        put(&mut ram, 0x10038, 1 << 18 | 0xfb);
+        let foreign = Err(Reason::SourceId);
+        assert_eq!(vector(&e, &ram, remappable(3), 0, 2), foreign);
     }
 }

@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -19,6 +20,7 @@ use femu_pc::ec::AcpiEc;
 use femu_pc::hpet::Hpet;
 use femu_pc::i8042::I8042;
 use femu_pc::ioapic::IoApic;
+use femu_pc::lapic::msi_vector;
 use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pci::{
@@ -1414,14 +1416,29 @@ impl IchSouthbridge {
 
     /// Sends one waiting interrupt message, if it is for this processor.
     pub fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
-        self.pci_endpoints.values_mut().find_map(|endpoint| {
+        self.take_msi_with(|_, _, address, data| {
+            Ok::<_, Infallible>(msi_vector(address, data, apic_id))
+        })
+    }
+
+    /// Like [`Self::take_msi`], where `resolve` gives the vector that the
+    /// message of a requester raises on this processor. `None` leaves it to
+    /// the others. A message that it blocks is lost.
+    pub(crate) fn take_msi_with<E>(
+        &mut self,
+        resolve: impl Fn(&Ram, Bdf, u64, u16) -> Result<Option<u8>, E>,
+    ) -> Option<u8> {
+        let ram = &self.ram;
+        self.pci_endpoints.iter_mut().find_map(|(&bdf, endpoint)| {
             let (address, data) = endpoint.pending_msi()?;
             if !endpoint.is_bus_master() {
                 return None;
             }
-            let vector = femu_pc::lapic::msi_vector(address, data, apic_id)?;
-            endpoint.access().msi_sent();
-            Some(vector)
+            let vector = resolve(ram, bdf, address, data);
+            if !matches!(vector, Ok(None)) {
+                endpoint.access().msi_sent();
+            }
+            vector.ok().flatten()
         })
     }
 
