@@ -3,7 +3,7 @@
 
 use std::any::Any;
 
-use femu_bus::{Device, Width};
+use femu_bus::{Device, NextTick, Width};
 #[cfg(test)]
 use femu_pc::test_board::MmioPeripheral;
 #[cfg(test)]
@@ -121,8 +121,8 @@ impl PciEndpoint for EhciController {
         EhciController::next_event_ns(self)
     }
 
-    fn next_tick_ns(&self) -> Option<u64> {
-        EhciController::next_tick_ns(self)
+    fn next_tick(&self) -> NextTick {
+        EhciController::next_tick(self)
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {

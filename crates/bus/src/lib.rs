@@ -111,7 +111,7 @@ pub use mem::{Ram, Rom};
 pub use memory::{DmaTranslator, Fixed, Memory, Refused, Translated};
 pub use peripheral::{DeviceViolation, IoPeripheral, MmioPeripheral};
 pub use reg::{Reg, Register, Word};
-pub use signal::{Clock, Hit, HitKind, Line};
+pub use signal::{Clock, Hit, HitKind, Line, NextTick};
 
 mod width;
 pub use width::Width;

@@ -214,8 +214,11 @@ where
     }
     let sata_bdf = Bdf::new(0, 0x1f, 2);
     let loans = options.check_dma.and_then(|latency| {
-        let sata = chipset.pci_endpoints.get_mut(&sata_bdf)?.as_any_mut();
-        let ahci = sata.downcast_mut::<femu_ahci::AhciController>()?;
+        let sata = chipset.pci_endpoints.get_mut(&sata_bdf)?;
+        let ahci = sata
+            .access()
+            .as_any_mut()
+            .downcast_mut::<femu_ahci::AhciController>()?;
         Some(ahci.check_dma(latency))
     });
     let mut machine = Machine::new(chipset, cpu, clock, trace);
@@ -283,7 +286,7 @@ where
         }
     }
     for (&bdf, ep) in &mut machine.system.chipset.pci_endpoints {
-        let violations = ep.take_violations(bdf);
+        let violations = ep.access().take_violations(bdf);
         if !violations.is_empty() {
             eprintln!("pci endpoint {bdf} violations ({}):", violations.len());
             for v in &violations {
@@ -293,7 +296,7 @@ where
     }
     for (&(dev, func), ep) in &mut machine.system.chipset.pci_bridge_endpoints {
         let bdf = Bdf::new(1, dev, func);
-        let violations = ep.take_violations(bdf);
+        let violations = ep.access().take_violations(bdf);
         if !violations.is_empty() {
             eprintln!(
                 "pci bridge endpoint {bdf} violations ({}):",

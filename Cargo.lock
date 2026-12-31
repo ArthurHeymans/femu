@@ -311,6 +311,7 @@ dependencies = [
  "femu-pci",
  "femu-storage",
  "femu-x86",
+ "iced-x86",
  "sha1",
  "sha2",
  "tock-registers",

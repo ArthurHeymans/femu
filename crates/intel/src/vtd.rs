@@ -20,7 +20,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::RangeInclusive;
 
-use femu_bus::{Device, Latch, Memory, Ram, Reg, Width};
+use femu_bus::{Device, Latch, Memory, NextTick, Ram, Reg, Width};
 use femu_pc::ioapic::IoApic;
 use femu_pc::lapic::Destination;
 use femu_pci::Bdf;
@@ -510,15 +510,29 @@ impl VtdEngine {
         self.raise_fault_event(FSTS::PPF::SET);
     }
 
+    /// Whether the invalidation queue has a descriptor to run.
+    fn queue_runs(&self) -> bool {
+        self.gsts.is_set(GLOBAL::QIE)
+            && !self.fsts.is_set(FSTS::IQE)
+            && self.iqh.get() != self.iqt.get()
+    }
+
+    /// When [`service`](Self::service) or [`collect`](Self::collect) next has
+    /// something to do. Both finish what software or DMA left them.
+    pub fn next_tick(&self) -> NextTick {
+        if self.queue_runs() || !self.refusals.borrow().is_empty() {
+            NextTick::Every
+        } else {
+            NextTick::OnAccess
+        }
+    }
+
     /// Runs the invalidation queue. Does the work that needs memory, so
     /// that a register write does not have to.
     pub fn service(&mut self, ram: &mut Ram) {
         let base = self.iqa.get() & PAGE_ADDRESS;
         let len = 0x1000 << self.iqa.read(IQA::QS);
-        while self.gsts.is_set(GLOBAL::QIE)
-            && !self.fsts.is_set(FSTS::IQE)
-            && self.iqh.get() != self.iqt.get()
-        {
+        while self.queue_runs() {
             let head = self.iqh.get();
             // The tail can be beyond the end of the queue.
             let descriptor = (self.iqt.get() < len)

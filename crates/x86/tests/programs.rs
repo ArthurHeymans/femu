@@ -112,7 +112,7 @@ fn run_to_halt(cpu: &mut Cpu, env: &mut Flat) -> usize {
         assert_eq!(cached, *cpu, "cached step {steps}");
         match outcome {
             Ok(Outcome::Retired) => {}
-            Ok(Outcome::Halted) => {
+            Ok(Outcome::Halted | Outcome::Asleep) => {
                 assert!(cached_env.ram == env.ram, "cached memory differs");
                 return steps;
             }
@@ -911,7 +911,7 @@ fn mwait_sleeps_until_the_monitored_line_changes() {
     // A store next to the line does not wake the processor, one inside it does.
     env.ram[MAILBOX + 64] = 1;
     cpu.poll_monitor(&mut env);
-    assert_eq!(cpu.step(&mut env), Ok(Outcome::Halted));
+    assert_eq!(cpu.step(&mut env), Ok(Outcome::Asleep));
     env.ram[MAILBOX + 63] = 1;
     cpu.poll_monitor(&mut env);
 

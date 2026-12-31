@@ -5,11 +5,12 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::rc::Rc;
 
 use femu_bus::{
-    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Memory, Ram, Refused, Reg,
-    Translated, Width,
+    AddressMap, Clock, Device, DmaTranslator, Hit, Latch, Line, Memory, NextTick, Ram, Refused,
+    Reg, Translated, Width,
 };
 use femu_pc::Access;
 use femu_pc::ata::{self, AtaChannel};
@@ -656,51 +657,84 @@ impl Device for IchGpio {
     }
 }
 
-/// Where a [`PciEndpoint`] is attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EndpointSlot {
-    Root(Bdf),
-    /// Behind the PCI-to-PCI bridge, as `(device, function)`.
-    Bridge(u8, u8),
+/// A [`PciEndpoint`], and whether it was accessed since its last tick. An
+/// access is work for the next one, whatever the endpoint itself says.
+pub struct Attached {
+    endpoint: Box<dyn PciEndpoint>,
+    accessed: bool,
 }
 
-/// When the endpoints next ask for a tick ([`PciEndpoint::next_tick_ns`]).
-#[derive(Debug, Default)]
-struct TickSchedule {
-    /// The endpoints in the order a tick visits them, and when each is due.
-    /// Ticks look at every one, so they go by position, not by slot.
-    slots: Vec<EndpointSlot>,
-    due: Vec<u64>,
-    /// The earliest of them; until then a tick leaves all endpoints alone.
-    earliest: u64,
+impl Attached {
+    fn new(endpoint: Box<dyn PciEndpoint>) -> Self {
+        Self {
+            endpoint,
+            accessed: true,
+        }
+    }
+
+    pub fn access(&mut self) -> &mut dyn PciEndpoint {
+        self.accessed = true;
+        &mut *self.endpoint
+    }
+
+    fn is_bus_master(&self) -> bool {
+        self.config().command.get() & CMD_BUS_MASTER != 0
+    }
+
+    fn tick(&mut self, memory: &mut dyn Memory) {
+        let master = self.is_bus_master();
+        self.endpoint.tick(&mut PciDma::new(memory, master));
+        self.accessed = false;
+    }
+
+    /// The endpoint is asked every time, as others may have changed what it
+    /// depends on: a USB bus has more than one owner.
+    fn next_tick(&self) -> NextTick {
+        if self.accessed {
+            NextTick::Every
+        } else {
+            self.endpoint.next_tick()
+        }
+    }
+
+    /// Runs a tick that would be left out, to see that it has nothing to do.
+    fn check_idle(&mut self) {
+        let promised = (self.next_tick(), self.pending_msi());
+        self.tick(&mut NoDma(self.endpoint.label()));
+        assert_eq!(
+            (self.next_tick(), self.pending_msi()),
+            promised,
+            "{} had something to do before the tick it asked for",
+            self.label()
+        );
+    }
 }
 
-impl TickSchedule {
-    /// An access reached the endpoint at `slot`: it may have work now.
-    fn touch(&mut self, slot: EndpointSlot) {
-        if let Some(index) = self.slots.iter().position(|&s| s == slot) {
-            self.due[index] = 0;
-        }
-        self.earliest = 0;
+impl Deref for Attached {
+    type Target = dyn PciEndpoint;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.endpoint
+    }
+}
+
+/// What an endpoint reaches in a tick it did not ask for.
+struct NoDma(&'static str);
+
+impl Memory for NoDma {
+    fn check(&self, addr: u64, _len: usize, _write: bool) -> Result<(), Refused> {
+        panic!(
+            "DMA of {} at {addr:#x} before the tick it asked for",
+            self.0
+        )
     }
 
-    /// The endpoints changed, or a reset made each of them new.
-    fn forget(&mut self) {
-        self.slots.clear();
-        self.due.clear();
-        self.earliest = 0;
+    fn load_at(&self, addr: u64, buf: &mut [u8]) -> Result<(), Refused> {
+        self.check(addr, buf.len(), false)
     }
 
-    /// When the endpoint at `slot`, the `index`th a tick visits, is due. One
-    /// not seen there before is due now, and so are all after it.
-    fn due(&mut self, index: usize, slot: EndpointSlot) -> u64 {
-        if self.slots.get(index) != Some(&slot) {
-            self.slots.truncate(index);
-            self.due.truncate(index);
-            self.slots.push(slot);
-            self.due.push(0);
-        }
-        self.due[index]
+    fn store_at(&mut self, addr: u64, bytes: &[u8]) -> Result<(), Refused> {
+        self.check(addr, bytes.len(), true)
     }
 }
 
@@ -713,23 +747,18 @@ pub struct IchSouthbridge {
     pub lpc: Lpc,
     pub functions: BTreeMap<Bdf, Function>,
     /// Rich PCI endpoints (with BAR MMIO windows, DMA, and strict validation).
-    pub pci_endpoints: BTreeMap<Bdf, Box<dyn PciEndpoint>>,
+    pub pci_endpoints: BTreeMap<Bdf, Attached>,
     /// Per-endpoint interrupt lines routed dynamically through RCBA `DxxIP`/`DxxIR`.
     endpoint_irqs: BTreeMap<Bdf, (Line, Option<usize>)>,
     /// Set when any of `endpoint_irqs` changes level.
     endpoint_irq_changed: Rc<Cell<bool>>,
     /// Whether one of `endpoint_irqs` was high or rose at the last look.
     endpoint_irqs_active: bool,
-    /// When the endpoints next ask for a tick. Attach endpoints with
-    /// [`attach_pci_endpoint`](Self::attach_pci_endpoint) or
-    /// [`attach_endpoint_behind_pci_bridge`](Self::attach_endpoint_behind_pci_bridge),
-    /// which tell it.
-    endpoint_ticks: TickSchedule,
     clock: Clock,
     /// Devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`), keyed by `(dev, func)`.
     pci_bridge_children: BTreeMap<(u8, u8), Function>,
     /// Rich [`PciEndpoint`] devices attached behind the ICH PCI-to-PCI bridge (`00:1e.0`).
-    pub pci_bridge_endpoints: BTreeMap<(u8, u8), Box<dyn PciEndpoint>>,
+    pub pci_bridge_endpoints: BTreeMap<(u8, u8), Attached>,
     pub absent: Absent,
     pub ram: Ram,
     /// Legacy VGA video memory (A0000h..C0000h) when not claimed by SMRAM.
@@ -842,7 +871,6 @@ impl IchSouthbridge {
             endpoint_irqs: BTreeMap::new(),
             endpoint_irq_changed: Rc::default(),
             endpoint_irqs_active: false,
-            endpoint_ticks: TickSchedule::default(),
             clock: clock.clone(),
             pci_bridge_children: BTreeMap::new(),
             pci_bridge_endpoints: BTreeMap::new(),
@@ -965,9 +993,8 @@ impl IchSouthbridge {
         endpoint: Box<dyn PciEndpoint>,
     ) {
         self.pci_bridge_children.remove(&(device, function));
-        self.endpoint_ticks.forget();
         self.pci_bridge_endpoints
-            .insert((device, function), endpoint);
+            .insert((device, function), Attached::new(endpoint));
     }
 
     /// Decodes a PCI config access for LPC, southbridge functions, or children
@@ -986,9 +1013,7 @@ impl IchSouthbridge {
                 .pci_bridge_endpoints
                 .get_mut(&(bdf.device, bdf.function))
             {
-                self.endpoint_ticks
-                    .touch(EndpointSlot::Bridge(bdf.device, bdf.function));
-                return Hit::new(ep.config_mut(), register, label);
+                return Hit::new(ep.access().config_mut(), register, label);
             }
             if let Some(child) = self
                 .pci_bridge_children
@@ -1002,8 +1027,7 @@ impl IchSouthbridge {
             }
         }
         if let Some(ep) = self.pci_endpoints.get_mut(&bdf) {
-            self.endpoint_ticks.touch(EndpointSlot::Root(bdf));
-            return Hit::new(ep.config_mut(), register, label);
+            return Hit::new(ep.access().config_mut(), register, label);
         }
         let device: &mut dyn Device = match bdf {
             LPC => &mut self.lpc,
@@ -1319,8 +1343,7 @@ impl IchSouthbridge {
     /// Attaches a rich [`PciEndpoint`] at `bdf`, replacing any stub [`Function`].
     pub fn attach_pci_endpoint(&mut self, bdf: Bdf, endpoint: Box<dyn PciEndpoint>) {
         self.functions.remove(&bdf);
-        self.endpoint_ticks.forget();
-        self.pci_endpoints.insert(bdf, endpoint);
+        self.pci_endpoints.insert(bdf, Attached::new(endpoint));
     }
 
     pub fn tick(&mut self) {
@@ -1341,76 +1364,63 @@ impl IchSouthbridge {
         }
         self.poll_ata_irqs();
         let now = self.clock.now();
-        if now < self.endpoint_ticks.earliest {
-            self.poll_endpoint_irqs();
-            return;
-        }
-        let mut earliest = u64::MAX;
-        let mut index = 0;
-        for (slot, ep) in self
+        // A conventional PCI bridge requests for the devices behind it with
+        // its own ID (VT-d specification, 3.9.2).
+        let bridged = self
+            .pci_bridge_endpoints
+            .values_mut()
+            .map(|ep| (PCI_BRIDGE, ep));
+        for (bdf, ep) in self
             .pci_endpoints
             .iter_mut()
-            .map(|(&bdf, ep)| (EndpointSlot::Root(bdf), ep))
-            .chain(
-                self.pci_bridge_endpoints
-                    .iter_mut()
-                    .map(|(&(dev, func), ep)| (EndpointSlot::Bridge(dev, func), ep)),
-            )
+            .map(|(&bdf, ep)| (bdf, ep))
+            .chain(bridged)
         {
-            let due = self.endpoint_ticks.due(index, slot);
-            index += 1;
-            if now < due {
-                earliest = earliest.min(due);
+            if !ep.next_tick().is_due(now) {
+                if cfg!(debug_assertions) {
+                    let changed = self.endpoint_irq_changed.replace(false);
+                    ep.check_idle();
+                    let interrupts = self.endpoint_irq_changed.replace(changed);
+                    assert!(!interrupts, "{} moved its interrupt line", ep.label());
+                }
                 continue;
             }
-            // A conventional PCI bridge requests for the devices behind it with
-            // its own ID (VT-d specification, 3.9.2).
-            let requester = match slot {
-                EndpointSlot::Root(bdf) => bdf,
-                EndpointSlot::Bridge(..) => PCI_BRIDGE,
-            };
-            let bme = ep.config().command.get() & CMD_BUS_MASTER != 0;
             match dma {
-                Some(dma) => {
-                    let mut memory = Translated {
-                        memory: &mut self.ram,
-                        translator: ForRequester::new(dma, requester),
-                    };
-                    ep.tick(&mut PciDma::new(&mut memory, bme));
-                }
-                None => ep.tick(&mut PciDma::new(&mut self.ram, bme)),
+                Some(dma) => ep.tick(&mut Translated {
+                    memory: &mut self.ram,
+                    translator: ForRequester::new(dma, bdf),
+                }),
+                None => ep.tick(&mut self.ram),
             }
-            let due = ep.next_tick_ns().unwrap_or(u64::MAX);
-            self.endpoint_ticks.due[index - 1] = due;
-            earliest = earliest.min(due);
         }
-        self.endpoint_ticks.slots.truncate(index);
-        self.endpoint_ticks.due.truncate(index);
-        self.endpoint_ticks.earliest = earliest;
         self.poll_endpoint_irqs();
     }
 
-    /// Up to when [`tick_with_hpet`](Self::tick_with_hpet) changes nothing,
-    /// with the HPET's [`legacy_irq0_due`](Hpet::legacy_irq0_due)
-    /// for `legacy_irq0_due`. An endpoint line that is asserted, or changed
-    /// since the last look, is looked at again on every tick.
-    pub(crate) fn quiet_until(&self, legacy_irq0_due: Option<u64>) -> Option<u64> {
+    /// When [`tick_with_hpet`](Self::tick_with_hpet) next has something to
+    /// do, with [`Hpet::next_legacy_irq0`] for `legacy_irq0`. An endpoint
+    /// line that is asserted, or changed since the last look, is looked at
+    /// again on every tick.
+    pub(crate) fn next_tick(&self, legacy_irq0: Option<NextTick>) -> NextTick {
         if self.endpoint_irqs_active || self.endpoint_irq_changed.get() {
-            return None;
+            return NextTick::Every;
         }
-        let timer = legacy_irq0_due.unwrap_or_else(|| self.pit.next_event_ns().unwrap_or(u64::MAX));
-        Some(timer.min(self.endpoint_ticks.earliest))
+        let timer = legacy_irq0.unwrap_or_else(|| NextTick::at_deadline(self.pit.next_event_ns()));
+        self.pci_endpoints
+            .values()
+            .chain(self.pci_bridge_endpoints.values())
+            .map(Attached::next_tick)
+            .fold(timer, NextTick::min)
     }
 
     /// Sends one waiting interrupt message, if it is for this processor.
     pub fn take_msi(&mut self, apic_id: u32) -> Option<u8> {
         self.pci_endpoints.values_mut().find_map(|endpoint| {
             let (address, data) = endpoint.pending_msi()?;
-            if endpoint.config().command.get() & CMD_BUS_MASTER == 0 {
+            if !endpoint.is_bus_master() {
                 return None;
             }
             let vector = femu_pc::lapic::msi_vector(address, data, apic_id)?;
-            endpoint.msi_sent();
+            endpoint.access().msi_sent();
             Some(vector)
         })
     }
@@ -1593,12 +1603,12 @@ impl IchSouthbridge {
         for child in self.pci_bridge_children.values_mut() {
             child.reset();
         }
-        self.endpoint_ticks.forget();
         for ep in self
             .pci_endpoints
             .values_mut()
             .chain(self.pci_bridge_endpoints.values_mut())
         {
+            let ep = ep.access();
             ep.config_mut().reset();
             if let Some(dev) = ep.bar_device() {
                 dev.reset();
@@ -1772,15 +1782,10 @@ impl IchSouthbridge {
             }
         }
 
-        for (slot, ep) in self
+        for ep in self
             .pci_endpoints
-            .iter_mut()
-            .map(|(&bdf, ep)| (EndpointSlot::Root(bdf), ep))
-            .chain(
-                self.pci_bridge_endpoints
-                    .iter_mut()
-                    .map(|(&(dev, func), ep)| (EndpointSlot::Bridge(dev, func), ep)),
-            )
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
         {
             if ep.config().command.get() & 2 == 0 {
                 continue;
@@ -1793,8 +1798,7 @@ impl IchSouthbridge {
                 });
             if let Some((bar_idx, offset)) = hit {
                 let label = ep.label();
-                if let Some(dev) = ep.bar_device_for(bar_idx) {
-                    self.endpoint_ticks.touch(slot);
+                if let Some(dev) = ep.access().bar_device_for(bar_idx) {
                     return Some(Hit::new(dev, offset, label));
                 }
             }
@@ -1939,15 +1943,10 @@ impl IchSouthbridge {
             _ => {}
         }
 
-        for (slot, ep) in self
+        for ep in self
             .pci_endpoints
-            .iter_mut()
-            .map(|(&bdf, ep)| (EndpointSlot::Root(bdf), ep))
-            .chain(
-                self.pci_bridge_endpoints
-                    .iter_mut()
-                    .map(|(&(dev, func), ep)| (EndpointSlot::Bridge(dev, func), ep)),
-            )
+            .values_mut()
+            .chain(self.pci_bridge_endpoints.values_mut())
         {
             if ep.config().command.get() & 1 == 0 {
                 continue;
@@ -1961,8 +1960,7 @@ impl IchSouthbridge {
             if let Some((bar_idx, offset)) = hit {
                 let label = ep.label();
                 let bias = ep.io_bar_offset(bar_idx);
-                if let Some(dev) = ep.bar_device_for(bar_idx) {
-                    self.endpoint_ticks.touch(slot);
+                if let Some(dev) = ep.access().bar_device_for(bar_idx) {
                     return Some(Hit::new(dev, bias + offset, label));
                 }
             }

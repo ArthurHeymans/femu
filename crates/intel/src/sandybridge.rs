@@ -8,7 +8,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use femu_bus::{Clock, Device, Hit, HitKind, Latch, Memory, Ram, Refused, Reg, Width};
+use femu_bus::{Clock, Device, Hit, HitKind, Latch, Memory, NextTick, Ram, Refused, Reg, Width};
 use femu_pc::hpet::Hpet;
 use femu_pc::{Access, Chipset, Moved, ResetKind};
 use femu_pci::{Bdf, ConfigAddress, Header, Identity};
@@ -711,16 +711,18 @@ impl Chipset for SandyBridge {
         self.vtvc0.remapping_interrupts() && self.ich.ioapic.requesting()
     }
 
-    // The tick also backs DRAM, which takes no time. The VT-d engines have
-    // work only after an access or DMA, and a tick leaves none of it.
-    fn quiet_until(&self) -> Option<u64> {
-        let legacy_irq0 = self.hpet.legacy_irq0_due();
-        let quiet = self.ich.quiet_until(legacy_irq0)?;
-        let timers = match legacy_irq0 {
-            Some(_) => None,
-            None => self.hpet.next_event_ns(),
+    // All that `tick` runs, except that backing DRAM takes no time.
+    fn next_tick(&self) -> NextTick {
+        let legacy_irq0 = self.hpet.next_legacy_irq0();
+        let hpet = match legacy_irq0 {
+            Some(_) => NextTick::OnAccess,
+            None => self.hpet.next_tick(),
         };
-        Some(timers.map_or(quiet, |timer| timer.min(quiet)))
+        self.ich
+            .next_tick(legacy_irq0)
+            .min(hpet)
+            .min(self.gfxvt.next_tick())
+            .min(self.vtvc0.next_tick())
     }
 
     fn take_smi(&mut self) -> bool {
@@ -955,6 +957,37 @@ mod tests {
         assert!(!sb.interrupt_pending());
         assert!(sb.interrupt_held_back(), "a RAM write could let it through");
         assert!(sb.summary().iter().any(|l| l.contains("SourceId")));
+    }
+
+    #[test]
+    fn a_tick_is_due_for_hpet_pins_and_the_invalidation_queue() {
+        let clock = Clock::new();
+        let mut sb = chipset_at(clock.clone());
+        sb.tick();
+        assert_eq!(sb.next_tick(), NextTick::OnAccess);
+
+        // Timer 1 interrupts on pin 20, which has vector 0x51.
+        sb.ich.ioapic.write(0x00, Width::B1, 0x10 + 20 * 2);
+        sb.ich.ioapic.write(0x10, Width::B4, 0x51);
+        sb.hpet.write(0x120, Width::B4, 20 << 9 | 1 << 2);
+        sb.hpet.write(0x128, Width::B8, 1000);
+        sb.hpet.write(0x10, Width::B4, 1);
+        let NextTick::At(due) = sb.next_tick() else {
+            panic!("{:?}", sb.next_tick());
+        };
+        for (time, pending) in [(due - 1, false), (due, true)] {
+            clock.advance(time - clock.now());
+            sb.tick();
+            assert_eq!(sb.interrupt_pending(), pending, "at {time} of {due} ns");
+        }
+        assert_eq!(sb.next_tick(), NextTick::OnAccess);
+
+        // An empty descriptor stops the queue with an error.
+        sb.vtvc0.write(0x18, Width::B4, 1 << 26);
+        sb.vtvc0.write(0x88, Width::B8, 0x10);
+        assert_eq!(sb.next_tick(), NextTick::Every);
+        sb.tick();
+        assert_eq!(sb.next_tick(), NextTick::OnAccess);
     }
 
     #[test]

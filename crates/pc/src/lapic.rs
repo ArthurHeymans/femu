@@ -455,7 +455,8 @@ impl LocalApic {
         left as u32
     }
 
-    /// When the timer expires next, in clock nanoseconds.
+    /// When the timer expires next, in clock nanoseconds. That is in the past
+    /// if no [`tick`](Self::tick) came since.
     pub fn next_event_ns(&self, tsc_to_ns: impl FnOnce(u64) -> u64) -> Option<u64> {
         match self.timer {
             TimerState::Stopped => None,
@@ -463,14 +464,7 @@ impl LocalApic {
             TimerState::Countdown { start_ns } => {
                 let initial = u64::from(self.timer_initial_count.get());
                 let period = initial as f64 * Self::count_ns(self.timer_divide.get());
-                let mut deadline = start_ns + period as u64;
-                if self.timer_mode() == Some(LvtTimer::MODE::Value::Periodic)
-                    && deadline <= self.clock.now()
-                {
-                    let periods = (self.clock.now() - start_ns) as f64 / period;
-                    deadline = start_ns + ((periods.floor() + 1.0) * period) as u64;
-                }
-                Some(deadline)
+                Some(start_ns + period as u64)
             }
         }
     }

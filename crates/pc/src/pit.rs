@@ -140,13 +140,16 @@ impl Pit {
     }
 
     /// When [`Pit::tick`] next changes the timer interrupt, if counter 0 runs.
+    /// That is in the past if no tick came since.
     pub fn next_event_ns(&self) -> Option<u64> {
         let channel = &self.channels[0];
         let started = channel.started?;
         let periods = if channel.periodic() {
             self.signalled + 1
-        } else if channel.output(self.clock.now()) {
-            return None;
+        } else if self.interrupt.level() {
+            // After a reload, the next tick takes back the last interrupt.
+            let now = self.clock.now();
+            return (!channel.output(now)).then_some(now);
         } else {
             1
         };

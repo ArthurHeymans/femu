@@ -5,7 +5,9 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, LoanUse, Loans, Reg, Width};
+use femu_bus::{
+    Clock, Device, DmaBus, DmaConfig, DmaPort, Line, LoanUse, Loans, NextTick, Reg, Width,
+};
 use femu_pci::{
     Bdf, CMD_IO_ENABLE, CMD_MEM_ENABLE, EndpointViolation, Header, Identity, PciDma, PciEndpoint,
     PcieFunction, QuiesceIssue,
@@ -2277,11 +2279,11 @@ impl PciEndpoint for AhciController {
     /// The controller fetches commands only after software issues them in
     /// `PxCI`; until they are done it looks on every tick. Otherwise only
     /// its timers give it work.
-    fn next_tick_ns(&self) -> Option<u64> {
+    fn next_tick(&self) -> NextTick {
         if self.ports.iter().any(|p| p.ci != 0) {
-            return Some(0);
+            return NextTick::Every;
         }
-        AhciController::next_event_ns(self)
+        NextTick::at_deadline(AhciController::next_event_ns(self))
     }
 
     fn take_violations(&mut self, bdf: Bdf) -> Vec<EndpointViolation> {
