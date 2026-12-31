@@ -79,6 +79,8 @@ pub fn chipset(
     let ahci = |ports, pci_identity| AhciConfig {
         pci_identity,
         abar_len: 0x800,
+        // Grantley does not deliver messages yet.
+        pch_capabilities: false,
         ..AhciConfig::intel_cougar_point(ports).set_up_by_firmware()
     };
     let ssata = ahci(4, wellsburg::SSATA_ID);

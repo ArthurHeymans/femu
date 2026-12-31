@@ -164,6 +164,8 @@ pub struct AhciConfig {
     /// Intel SATA indexed registers: `SIRI` (`0xa0`) selects which of 64 dwords
     /// `STRD` (`0xa4`) accesses.
     pub intel_sir: bool,
+    /// The PCI capabilities of the SATA functions of a 6 or 7 series PCH.
+    pub pch_capabilities: bool,
     /// Virtual time for `GHC.HR` HBA reset to complete.
     pub hba_reset_delay_ns: u64,
     /// Virtual time for `BOHC` BIOS/OS handoff (0 = `CAP2.BOH = 0`).
@@ -190,6 +192,7 @@ impl AhciConfig {
     /// delays for fast POST polling override them in the board layer.
     pub fn sunrise_point_lp() -> Self {
         let mut cfg = Self::intel_cougar_point(3);
+        cfg.pch_capabilities = false;
         cfg.pci_identity = Identity::intel(0x9d03, 0x21, 0x01_06_01, 0x00);
         cfg.abar_len = SPT_ABAR_LEN;
         cfg.pcs_enable_mask = 0x07;
@@ -232,6 +235,7 @@ impl AhciConfig {
             pcs_enable_mask: 0x3f,
             pcs_oob_retry: false,
             intel_sir: true,
+            pch_capabilities: true,
             hba_reset_delay_ns: 5_000_000,
             bios_handoff_delay_ns: 0,
             stop_delay_ns: 1_000_000,
@@ -243,6 +247,7 @@ impl AhciConfig {
     pub fn intel_ich9(num_ports: u8) -> Self {
         let mut cfg = Self::intel_cougar_point(num_ports);
         cfg.pci_identity.device = 0x2922;
+        cfg.pch_capabilities = false;
         cfg.intel_pcs_quirk = true;
         cfg.supports_sss = false;
         cfg
@@ -328,20 +333,18 @@ impl SataInit {
     }
 }
 
-/// The capabilities of the ICH7-M SATA function from 70h on (datasheet 307013,
-/// 12.1.26 to 12.1.39 and table 12-1). It sends one message for all ports.
-#[derive(Default, Device)]
-struct Ich7Capabilities {
+/// The capabilities of an Intel SATA function from 70h on. It sends one
+/// message for all ports, with a 32-bit address, unlike [`femu_pci::Msi64`].
+#[derive(Device)]
+struct SataCapabilities {
     #[reg(0x00, ro, reset = 0xa801)]
     power_id: Reg<u16>,
-    #[reg(0x02, ro, reset = 0x4002)]
+    #[reg(0x02, ro, reset = self.power_defaults.0)]
     power: Reg<u16>,
-    #[reg(0x04, mask = 0x0103, w1c = 0x8000)]
+    #[reg(0x04, mask = 0x0103, w1c = 0x8000, reset = self.power_defaults.1)]
     power_control: Reg<u16>,
     #[reg(0x10, ro, reset = 0x7005)]
     msi_id: Reg<u16>,
-    /// Table 12-1 has 0 in the number of messages it can send, although the
-    /// text says four. Software may not enable more than that.
     #[reg(0x12, mask = 0x0001)]
     msi_control: Reg<u16>,
     #[reg(0x14, mask = 0xffff_fffc)]
@@ -352,11 +355,45 @@ struct Ich7Capabilities {
     sata: Reg<u32>,
     #[reg(0x3c, ro, reset = 0x0000_0048)]
     sata_bar: Reg<u32>,
+
+    /// The power management capabilities and control after reset.
+    power_defaults: (u16, u16),
 }
 
-impl Ich7Capabilities {
+impl SataCapabilities {
     const POWER: u8 = 0x70;
     const MSI: u8 = 0x80;
+
+    fn new(power_defaults: (u16, u16)) -> Self {
+        let mut capabilities = Self {
+            power_id: Reg::default(),
+            power: Reg::default(),
+            power_control: Reg::default(),
+            msi_id: Reg::default(),
+            msi_control: Reg::default(),
+            msi_address: Reg::default(),
+            msi_data: Reg::default(),
+            sata: Reg::default(),
+            sata_bar: Reg::default(),
+            power_defaults,
+        };
+        capabilities.reset();
+        capabilities
+    }
+
+    /// Datasheet 307013, 12.1.26 to 12.1.39 and table 12-1. The table has 0 in
+    /// the number of messages, although the text says four.
+    fn ich7m() -> Self {
+        Self::new((0x4002, 0))
+    }
+
+    /// The 6 series PCH (datasheet 324645, 14.1.23 to 14.1.35) and the 7
+    /// series (326776, 14.1.27 to 14.1.39). A return from D3hot does not reset
+    /// the function (NSFRST). The next capability would be the function level
+    /// reset at B0h. That is not modelled, so the list ends before it.
+    fn pch() -> Self {
+        Self::new((0x4003, 1 << 3))
+    }
 
     /// Where in the capabilities a configuration register is, if it is.
     fn offset(register: u64) -> Option<u64> {
@@ -365,17 +402,45 @@ impl Ich7Capabilities {
     }
 }
 
-/// What only the SATA function of an ICH7-M has.
-struct Ich7 {
+/// What a SATA function has besides AHCI.
+enum SataFunction {
+    Plain,
+    Pch(SataCapabilities),
     /// It resets in IDE mode. MAP[7:6] selects the visible PCI function.
-    map: u8,
-    capabilities: Ich7Capabilities,
+    Ich7M {
+        map: u8,
+        capabilities: SataCapabilities,
+    },
+}
+
+impl SataFunction {
+    fn capabilities(&self) -> Option<&SataCapabilities> {
+        match self {
+            Self::Plain => None,
+            Self::Pch(capabilities) | Self::Ich7M { capabilities, .. } => Some(capabilities),
+        }
+    }
+
+    fn capabilities_mut(&mut self) -> Option<&mut SataCapabilities> {
+        match self {
+            Self::Plain => None,
+            Self::Pch(capabilities) | Self::Ich7M { capabilities, .. } => Some(capabilities),
+        }
+    }
+
+    /// MAP of an ICH7-M.
+    fn map(&self) -> Option<u8> {
+        match self {
+            Self::Ich7M { map, .. } => Some(*map),
+            Self::Plain | Self::Pch(_) => None,
+        }
+    }
 }
 
 /// PCI configuration space wrapper that intercepts Intel PCS (`0x92`).
 pub struct AhciPci {
     pub func: PcieFunction,
-    ich7: Option<Ich7>,
+    function: SataFunction,
     abar_len: u64,
     pcs: Rc<RefCell<PcsState>>,
     sata_init: Option<SataInit>,
@@ -392,10 +457,17 @@ impl AhciPci {
             func.header.set_io_bar(4, u32::from(DECOY_IO_LEN));
         }
         func.header.set_mmio_bar(5, cfg.abar_len as u32);
+        let function = if cfg.pch_capabilities {
+            func.header.capabilities_ptr.set(SataCapabilities::MSI);
+            func.header.status.set(femu_pci::PCI_STATUS_CAP_LIST);
+            SataFunction::Pch(SataCapabilities::pch())
+        } else {
+            SataFunction::Plain
+        };
         Self {
             func,
             pcs,
-            ich7: None,
+            function,
             abar_len: cfg.abar_len,
             sata_init: cfg.intel_sir.then(SataInit::new),
         }
@@ -408,7 +480,7 @@ impl AhciPci {
     }
 
     fn abar_len(&self) -> u64 {
-        if self.ich7.is_some() {
+        if self.function.map().is_some() {
             ICH7_ABAR_LEN
         } else {
             self.abar_len
@@ -416,28 +488,26 @@ impl AhciPci {
     }
 
     fn ahci_selected(&self) -> bool {
-        self.ich7
-            .as_ref()
-            .is_none_or(|ich7| ich7.map & 0xc0 == 0x40)
+        self.function.map().is_none_or(|map| map & 0xc0 == 0x40)
     }
 
     /// In D3hot only the configuration space is there.
     fn ahci_runs(&self) -> bool {
-        let in_d3hot = |ich7: &Ich7| ich7.capabilities.power_control.get() & 3 == 3;
-        self.ahci_selected() && !self.ich7.as_ref().is_some_and(in_d3hot)
+        let in_d3hot = |capabilities: &SataCapabilities| capabilities.power_control.get() & 3 == 3;
+        self.ahci_selected() && !self.function.capabilities().is_some_and(in_d3hot)
     }
 
     /// The message for an interrupt, if software wants one instead of INTx.
     fn msi_message(&self) -> Option<(u64, u16)> {
-        let msi = &self.ich7.as_ref()?.capabilities;
+        let msi = self.function.capabilities()?;
         (msi.msi_control.get() & 1 != 0).then(|| (msi.msi_address.get().into(), msi.msi_data.get()))
     }
 
-    fn select_map(&mut self, map: u8) {
-        let Some(ich7) = &mut self.ich7 else {
+    fn select_map(&mut self, value: u8) {
+        let SataFunction::Ich7M { map, .. } = &mut self.function else {
             return;
         };
-        ich7.map = map;
+        *map = value;
         let (device, class) = if self.ahci_selected() {
             (0x27c5, 0x010601)
         } else {
@@ -446,20 +516,20 @@ impl AhciPci {
         self.func.header.device.set(device);
         self.func.header.revision_class.set(class << 8 | 2);
         // 12.1.18: an IDE function has no messages.
-        let first = if self.ahci_selected() && map & 3 == 0 {
-            Ich7Capabilities::MSI
+        let first = if self.ahci_selected() && value & 3 == 0 {
+            SataCapabilities::MSI
         } else {
-            Ich7Capabilities::POWER
+            SataCapabilities::POWER
         };
         self.func.header.capabilities_ptr.set(first);
     }
 
-    /// Firmware can hide the SATA capability with SCRD, 94h bit 30 (12.1.35).
-    /// It is not in the list of an IDE function either (12.1.26).
+    /// Firmware can hide the SATA capability of an ICH7-M with SCRD, 94h bit
+    /// 30 (12.1.35). It is not in the list of an IDE function either (12.1.26).
     fn update_sata_capability(&mut self) {
         let disabled = self.func.read(0x94, Width::B4) & (1 << 30) != 0;
         let listed = self.ahci_selected() && !disabled;
-        if let Some(Ich7 { capabilities, .. }) = &mut self.ich7 {
+        if let SataFunction::Ich7M { capabilities, .. } = &mut self.function {
             capabilities
                 .power_id
                 .set(if listed { 0xa801 } else { 0x0001 });
@@ -475,7 +545,7 @@ impl AhciPci {
 
     fn read_pcs_u16(&self) -> u16 {
         let st = self.pcs.borrow();
-        if self.ich7.is_some() {
+        if self.function.map().is_some() {
             return st.enable_mask & 0xf | (st.present_mask & st.enable_mask & 0xf) << 4;
         }
         let present = (st.present_mask & st.enable_mask & st.writable_mask) << 8;
@@ -493,10 +563,10 @@ impl Device for AhciPci {
         if let (Some(init), Some(at)) = (&mut self.sata_init, Self::sata_init_offset(offset)) {
             return init.read(at, width);
         }
-        if let Some(at) = Ich7Capabilities::offset(offset) {
+        if let Some(at) = SataCapabilities::offset(offset) {
             self.update_sata_capability();
-            if let Some(ich7) = &mut self.ich7 {
-                return ich7.capabilities.read(at, width);
+            if let Some(capabilities) = self.function.capabilities_mut() {
+                return capabilities.read(at, width);
             }
         }
         let pcs_enabled = self.pcs.borrow().enabled;
@@ -506,8 +576,8 @@ impl Device for AhciPci {
                 let [b0, b1, ..] = self.func.read(INTEL_MAP_OFFSET, Width::B2).to_le_bytes();
                 [b0, b1, 0, 0]
             });
-            if let Some(ich7) = &self.ich7 {
-                low = (low & 0xff00) | u32::from(ich7.map);
+            if let Some(map) = self.function.map() {
+                low = (low & 0xff00) | u32::from(map);
             }
             let [l0, l1, ..] = low.to_le_bytes();
             let [p0, p1] = self.read_pcs_u16().to_le_bytes();
@@ -533,8 +603,10 @@ impl Device for AhciPci {
         if let (Some(init), Some(at)) = (&mut self.sata_init, Self::sata_init_offset(offset)) {
             return init.write(at, width, value);
         }
-        if let (Some(ich7), Some(at)) = (&mut self.ich7, Ich7Capabilities::offset(offset)) {
-            return ich7.capabilities.write(at, width, value);
+        if let Some(at) = SataCapabilities::offset(offset)
+            && let Some(capabilities) = self.function.capabilities_mut()
+        {
+            return capabilities.write(at, width, value);
         }
         let pcs_enabled = self.pcs.borrow().enabled;
         if pcs_enabled && (0x90..0x94).contains(&offset) {
@@ -543,7 +615,7 @@ impl Device for AhciPci {
             for i in 0..n {
                 let reg = offset + i;
                 let byte = ((value >> (i * 8)) & 0xff) as u8;
-                if reg == 0x90 && self.ich7.is_some() {
+                if reg == 0x90 && self.function.map().is_some() {
                     self.select_map(byte);
                 } else if reg == INTEL_PCS_OFFSET {
                     let mask = self.pcs.borrow().writable_mask as u8;
@@ -567,10 +639,10 @@ impl Device for AhciPci {
         let pin = self.func.header.interrupt_pin.get();
         self.func.reset();
         self.func.header.interrupt_pin.set(pin);
-        if let Some(ich7) = &mut self.ich7 {
-            ich7.capabilities.reset();
-            self.select_map(0);
+        if let Some(capabilities) = self.function.capabilities_mut() {
+            capabilities.reset();
         }
+        self.select_map(0);
         self.pcs.borrow_mut().enable_mask = 0;
         if let Some(init) = &mut self.sata_init {
             init.reset();
@@ -943,10 +1015,10 @@ impl AhciController {
         cfg.abar_len = ICH7_ABAR_LEN;
         cfg.pcs_enable_mask = 0x0f;
         let mut hba = Self::new(cfg, clock).with_irq_line(irq);
-        hba.pci.ich7 = Some(Ich7 {
+        hba.pci.function = SataFunction::Ich7M {
             map: 0,
-            capabilities: Ich7Capabilities::default(),
-        });
+            capabilities: SataCapabilities::ich7m(),
+        };
         hba.pci
             .func
             .header
@@ -1172,7 +1244,7 @@ impl AhciController {
 
     fn cap_reg(&self) -> u32 {
         let config = &self.config;
-        let speed = if self.pci.ich7.is_some() {
+        let speed = if self.pci.function.map().is_some() {
             Cap::ISS::Gen1
         } else {
             Cap::ISS::Gen3
@@ -1722,7 +1794,7 @@ impl AhciController {
                 self.ghc.modify(Ghc::IE.val(value.read(Ghc::IE)));
                 self.update_irq();
             }
-            HBA_PI if self.pci.ich7.is_some() => {
+            HBA_PI if self.pci.function.map().is_some() => {
                 // Firmware can expose a subset of the chipset's SATA ports.
                 self.config.ports_implemented = value & ICH7_MOBILE_PORTS;
             }
@@ -1838,7 +1910,7 @@ impl AhciController {
             PX_SIG => p.sig,
             PX_SSTS => {
                 let status = p.ssts(now, pcs_ok);
-                if self.pci.ich7.is_some() && status & 0xf == 3 {
+                if self.pci.function.map().is_some() && status & 0xf == 3 {
                     (status & !0xf0) | 0x10
                 } else {
                     status
@@ -2188,7 +2260,7 @@ impl PciEndpoint for AhciController {
     }
 
     fn mmio_windows(&self) -> Vec<(u8, u64, u64)> {
-        if self.pci.func.header.command.get() & CMD_MEM_ENABLE == 0 {
+        if self.pci.func.header.command.get() & CMD_MEM_ENABLE == 0 || !self.pci.ahci_runs() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -2201,14 +2273,15 @@ impl PciEndpoint for AhciController {
             }
         }
         let abar = u64::from(self.pci.func.header.bar[5].get() & !0xf);
-        if abar != 0 && self.pci.ahci_runs() {
+        if abar != 0 {
             out.push((5, abar, self.pci.abar_len()));
         }
         out
     }
 
     fn io_windows(&self) -> Vec<(u8, u16, u16)> {
-        if !self.config.decoy_bars || self.pci.func.header.command.get() & CMD_IO_ENABLE == 0 {
+        let decoded = self.pci.func.header.command.get() & CMD_IO_ENABLE != 0;
+        if !self.config.decoy_bars || !decoded || !self.pci.ahci_runs() {
             return Vec::new();
         }
         let mut out = Vec::new();

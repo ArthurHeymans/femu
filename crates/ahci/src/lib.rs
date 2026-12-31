@@ -203,6 +203,39 @@ mod tests {
         assert_eq!(hba.pci.read(0xa8, Width::B8), 0);
     }
 
+    #[test]
+    fn a_pch_lists_its_capabilities() {
+        use femu_pci::PciEndpoint;
+        let mut hba = AhciController::new(AhciConfig::intel_cougar_point(6), Clock::new());
+        for _ in 0..2 {
+            let pci = &mut hba.pci;
+            assert_ne!(pci.read(6, Width::B2) & 0x10, 0);
+            let mut at = pci.read(0x34, Width::B1);
+            let list = std::iter::from_fn(|| {
+                let [id, next] = (pci.read(at, Width::B2) as u16).to_le_bytes();
+                let found = (at != 0).then_some((at, id));
+                at = next.into();
+                found
+            });
+            let list: Vec<_> = list.collect();
+            assert_eq!(list, [(0x80, 5), (0x70, 1), (0xa8, 0x12)]);
+            assert_eq!(pci.read(0x82, Width::B2), 0, "32 bits, one message");
+            pci.write(0x82, Width::B2, 0xffff);
+            assert_eq!(pci.read(0x82, Width::B2), 1);
+
+            // Only the configuration space is there in D3hot, and it stays.
+            hba.assign_bars(&mut 0x8000_0000, &mut 0x1000);
+            let windows = |hba: &AhciController| (hba.mmio_windows().len(), hba.io_windows().len());
+            assert_eq!(windows(&hba), (3, 3));
+            hba.pci.write(0x74, Width::B2, 3);
+            assert_eq!(windows(&hba), (0, 0));
+            hba.pci.write(0x74, Width::B2, 0);
+            assert_eq!(windows(&hba), (3, 3));
+            assert_eq!(hba.pci.read(0x82, Width::B2), 1);
+            hba.pci.reset();
+        }
+    }
+
     /// AHCI 1.3.1 figure 22, with two ports that interrupt for a D2H FIS.
     #[test]
     fn ich7m_sends_the_messages_that_a_driver_waits_for() {
