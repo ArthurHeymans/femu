@@ -2711,32 +2711,20 @@ impl Phoenix {
         Some(Hit::new(func, offset, "pci"))
     }
 
-    /// Active 16 MiB of flash decoded at `0xff00_0000..0x1_0000_0000` (AMD ROM2 window),
-    /// and full 64 MiB linear flash decoded at `0x0000_00fd_0000_0000..0x0000_00fd_0400_0000` (AMD ROM3 window).
+    /// The flash behind `addr` in one of the two windows to it: ROM2, the 16 MiB
+    /// below 4 GiB, and ROM3 with all of up to 64 MiB. ROM2 is the last quarter
+    /// of what an SPI address reaches. SPIx5C is XORed into the address bits 24
+    /// and 25 of both. The Tyan S8047's `RomLayoutPei` takes it out again to
+    /// read its DXE volume through ROM3.
     fn flash_offset(&self, addr: u64) -> Option<u64> {
+        const ROM3: u64 = 0x0000_00fd_0000_0000;
+        const REACH: u64 = 0x0400_0000;
         let len = self.flash.len() as u64;
-        if len == 0 {
-            return None;
-        }
-        if (0xff00_0000..0x1_0000_0000).contains(&addr) {
-            let from_top = 0x1_0000_0000 - addr;
-            let soc = self.host_bridge.smn.borrow().soc();
-            if soc != AmdSoc::Phoenix && len >= 2 * crate::psp_boot::ROM_HALF_SIZE as u64 {
-                let max_bank = (len >> 24).saturating_sub(1);
-                let bank = ((3 ^ u64::from(self.spi.rom_page())) & max_bank) << 24;
-                let half_off = bank + (addr - 0xff00_0000);
-                if half_off < len {
-                    return Some(half_off);
-                }
-            }
-            if from_top <= len {
-                return Some(len - from_top);
-            }
-        }
-        if (0x0000_00fd_0000_0000..0x0000_00fd_0400_0000).contains(&addr) {
-            return Some((addr - 0x0000_00fd_0000_0000) % len);
-        }
-        None
+        let linear = match addr {
+            0xff00_0000..=0xffff_ffff => addr % REACH,
+            _ => addr.checked_sub(ROM3).filter(|&offset| offset < REACH)?,
+        };
+        (linear ^ u64::from(self.spi.rom_page()) << 24).checked_rem(len)
     }
 }
 
@@ -3656,6 +3644,27 @@ impl Chipset for Phoenix {
 mod tests {
     use super::*;
 
+    /// The vendor BIOS of the Tyan S8047 reads flash at ROM3 plus the offset
+    /// with SPIx5C XORed in, and gets what is at the offset.
+    #[test]
+    fn the_rom_page_applies_to_both_flash_windows() {
+        const BANK: u64 = 1 << 24;
+        let mut phx = test_chipset_with(
+            vec![0xff; 2 * BANK as usize],
+            PhoenixConfig::default(),
+            Clock::new(),
+        );
+        for page in 0..2 {
+            phx.spi.write(0x5c, Width::B1, page);
+            for offset in [0x2_0000, BANK + 0x78] {
+                let rom3 = 0xfd_0000_0000 + (offset ^ (page * BANK));
+                assert_eq!(phx.flash_offset(rom3), Some(offset));
+            }
+            let bottom = phx.flash_offset(0xff00_0000);
+            assert_eq!(bottom, Some((1 - page) * BANK));
+        }
+    }
+
     #[test]
     fn fch_spi_jedec_program_and_erase_share_flash_backing() {
         let clock = Clock::new();
@@ -3932,6 +3941,10 @@ mod tests {
     }
 
     fn test_chipset(config: PhoenixConfig, clock: Clock) -> Phoenix {
+        test_chipset_with(vec![0xff; 0x1000], config, clock)
+    }
+
+    fn test_chipset_with(flash: Vec<u8>, config: PhoenixConfig, clock: Clock) -> Phoenix {
         let boot = PspBootImage {
             dram: Dram::default(),
             reset_image: Vec::new(),
