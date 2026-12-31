@@ -61,6 +61,7 @@ impl Placement {
             Board::S4056Turin => sp5::TURIN,
             Board::Turin2d24tm3 => sp5::TURIN2D24TM3,
             Board::S8040 => sp5::SIENA,
+            Board::S8047 => sp5::S8047,
             _ => &[],
         };
         if slots.is_empty() {

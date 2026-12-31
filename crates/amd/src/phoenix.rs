@@ -1126,7 +1126,8 @@ pub struct Phoenix {
 struct PcieSlot {
     root_port: Bdf,
     upstream_bridge: Option<PcieFunction>,
-    endpoint: Box<dyn femu_pci::PciEndpoint>,
+    /// By function number.
+    functions: Vec<Box<dyn femu_pci::PciEndpoint>>,
 }
 
 /// Primary IOMMU PCI function (`00:00.2`, `1022:14e9`) aliasing its capability
@@ -1898,6 +1899,17 @@ impl Phoenix {
         upstream_bridge: Option<PcieFunction>,
         endpoint: Box<dyn femu_pci::PciEndpoint>,
     ) {
+        self.attach_pcie_functions(root_port, upstream_bridge, vec![endpoint]);
+    }
+
+    /// [`Self::attach_pcie_endpoint`] for a device with more than one function.
+    pub fn attach_pcie_functions(
+        &mut self,
+        root_port: Bdf,
+        upstream_bridge: Option<PcieFunction>,
+        functions: Vec<Box<dyn femu_pci::PciEndpoint>>,
+    ) {
+        assert!((1..=8).contains(&functions.len()));
         self.pci_functions
             .entry(Bdf::new(root_port.bus, root_port.device, 0))
             .or_insert_with(|| PcieFunction::new(Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80)));
@@ -1910,24 +1922,31 @@ impl Phoenix {
         self.pcie_slots.push(PcieSlot {
             root_port,
             upstream_bridge,
-            endpoint,
+            functions,
         });
     }
 
-    /// Connect an installed x1 endpoint to MPIO instead of treating its
-    /// root port as already trained by the PSP.
+    /// [`Self::wire_mpio`] for a Gen2 x1 link.
     pub fn wire_mpio_x1(&mut self, lane: u16, root: Bdf) {
+        self.wire_mpio(pcie::OnboardLink {
+            lane,
+            width: 1,
+            reversed: false,
+            speed: 2,
+            root,
+        });
+    }
+
+    /// Connect an installed endpoint to MPIO instead of treating its
+    /// root port as already trained by the PSP.
+    pub fn wire_mpio(&mut self, link: pcie::OnboardLink) {
         let port = self
             .pci_functions
-            .get_mut(&root)
+            .get_mut(&link.root)
             .expect("attached root port");
+        port.set_link_capabilities(link.port_capabilities());
         port.set_link_status(0, 0x40);
-        self.host_bridge
-            .smn
-            .borrow_mut()
-            .plan
-            .onboard
-            .push((lane, root));
+        self.host_bridge.smn.borrow_mut().plan.onboard.push(link);
     }
 
     /// The line an LPC or eSPI peripheral raises serial IRQ `irq` on.
@@ -2125,8 +2144,9 @@ impl Phoenix {
 
     /// Returns the framebuffer of the first attached ASPEED VGA endpoint, if enabled.
     pub fn vga_screen(&self) -> Option<(u32, u32, Vec<u8>)> {
-        self.pcie_slots.iter().find_map(|slot| {
-            (&*slot.endpoint as &dyn std::any::Any)
+        let mut endpoints = self.pcie_slots.iter().flat_map(|slot| &slot.functions);
+        endpoints.find_map(|endpoint| {
+            (&**endpoint as &dyn std::any::Any)
                 .downcast_ref::<femu_aspeed::host::AstVga>()
                 .and_then(femu_aspeed::host::AstVga::screen)
         })
@@ -2638,43 +2658,45 @@ impl Phoenix {
                     .as_mut()
                     .map(|cxl| Hit::new(&mut cxl.endpoint.pci, offset, "cxl_pci"));
             }
-            if bdf.function == 0 {
-                // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
-                let mut found: Option<(usize, bool)> = None;
-                for (idx, slot) in self.pcie_slots.iter_mut().enumerate() {
-                    let Some(rp) = self.pci_functions.get_mut(&slot.root_port) else {
-                        continue;
-                    };
-                    let sec = rp.read(0x19, Width::B1) as u8;
-                    if !rp.link_active() || sec == 0 {
-                        continue;
+            // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
+            let mut found: Option<(usize, bool)> = None;
+            for (idx, slot) in self.pcie_slots.iter_mut().enumerate() {
+                let Some(rp) = self.pci_functions.get_mut(&slot.root_port) else {
+                    continue;
+                };
+                let sec = rp.read(0x19, Width::B1) as u8;
+                if !rp.link_active() || sec == 0 {
+                    continue;
+                }
+                if let Some(br) = slot.upstream_bridge.as_mut() {
+                    if sec == bdf.bus {
+                        if bdf.function != 0 {
+                            return None;
+                        }
+                        found = Some((idx, true));
+                        break;
                     }
-                    if let Some(br) = slot.upstream_bridge.as_mut() {
-                        if sec == bdf.bus {
-                            found = Some((idx, true));
-                            break;
-                        }
-                        let br_sec = br.read(0x19, Width::B1) as u8;
-                        if br_sec != 0 && br_sec == bdf.bus {
-                            found = Some((idx, false));
-                            break;
-                        }
-                    } else if sec == bdf.bus {
+                    let br_sec = br.read(0x19, Width::B1) as u8;
+                    if br_sec != 0 && br_sec == bdf.bus {
                         found = Some((idx, false));
                         break;
                     }
+                } else if sec == bdf.bus {
+                    found = Some((idx, false));
+                    break;
                 }
-                if let Some((idx, is_bridge)) = found {
-                    let slot = &mut self.pcie_slots[idx];
-                    if is_bridge {
-                        return slot
-                            .upstream_bridge
-                            .as_mut()
-                            .map(|br| Hit::new(br, offset, "pcie_bridge"));
-                    }
-                    let label = slot.endpoint.label();
-                    return Some(Hit::new(slot.endpoint.config_mut(), offset, label));
+            }
+            if let Some((idx, is_bridge)) = found {
+                let slot = &mut self.pcie_slots[idx];
+                if is_bridge {
+                    return slot
+                        .upstream_bridge
+                        .as_mut()
+                        .map(|br| Hit::new(br, offset, "pcie_bridge"));
                 }
+                let endpoint = slot.functions.get_mut(usize::from(bdf.function))?;
+                let label = endpoint.label();
+                return Some(Hit::new(endpoint.config_mut(), offset, label));
             }
             if self.internal_bus_a() == Some(bdf.bus) {
                 let xhci_fn = Self::internal_xhci_fn(soc);
@@ -2945,15 +2967,19 @@ impl Chipset for Phoenix {
             if !self.pci_functions.get(&slot.root_port)?.link_active() {
                 return None;
             }
-            slot.endpoint
-                .mmio_windows()
-                .into_iter()
-                .find(|&(_, base, len)| addr >= base && addr < base + len)
-                .map(|(bar, base, _)| (idx, bar, addr - base, slot.endpoint.label()))
+            slot.functions
+                .iter()
+                .enumerate()
+                .find_map(|(function, endpoint)| {
+                    endpoint
+                        .mmio_windows()
+                        .into_iter()
+                        .find(|&(_, base, len)| addr >= base && addr < base + len)
+                        .map(|(bar, base, _)| (idx, function, bar, addr - base, endpoint.label()))
+                })
         });
-        if let Some((idx, bar, off, label)) = slot_hit {
-            return self.pcie_slots[idx]
-                .endpoint
+        if let Some((idx, function, bar, off, label)) = slot_hit {
+            return self.pcie_slots[idx].functions[function]
                 .bar_device_for(bar)
                 .map(|dev| Hit::new(dev, off, label));
         }
@@ -3290,13 +3316,13 @@ impl Chipset for Phoenix {
                 port.sample_reset(&mut smn, &mut self.gpio, &mut self.fch_mmio);
             }
             if setup {
-                for &(lane, root) in &smn.plan.onboard {
+                for link in &smn.plan.onboard {
                     let up = smn
                         .mpio_links
-                        .get(&lane)
-                        .is_some_and(|(bdf, _)| *bdf == root);
-                    if let Some(port) = self.pci_functions.get_mut(&root) {
-                        port.set_link_status(if up { 0x2012 } else { 0 }, 0x40);
+                        .get(&link.lane)
+                        .is_some_and(|(bdf, _)| *bdf == link.root);
+                    if let Some(port) = self.pci_functions.get_mut(&link.root) {
+                        port.set_link_status(if up { link.status() } else { 0 }, 0x40);
                     }
                 }
             }
@@ -3961,13 +3987,7 @@ mod tests {
             efs_gen_word: 0,
             active_slot_range: None,
         };
-        Phoenix::with_config(
-            vec![0xff; 0x1000],
-            boot,
-            clock,
-            Box::new(std::io::sink()),
-            config,
-        )
+        Phoenix::with_config(flash, boot, clock, Box::new(std::io::sink()), config)
     }
 
     #[test]

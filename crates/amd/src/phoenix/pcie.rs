@@ -364,6 +364,40 @@ struct Request {
     trained: bool,
 }
 
+/// The link to a soldered device. `lane` is the lowest one of the PHY.
+#[derive(Clone, Copy, Debug)]
+pub struct OnboardLink {
+    pub lane: u16,
+    pub width: u16,
+    /// The PHY's lanes count down.
+    pub reversed: bool,
+    /// PCIe generation it trains to.
+    pub speed: u16,
+    pub root: Bdf,
+}
+
+impl OnboardLink {
+    fn matches(&self, request: &Request) -> bool {
+        self.lane == request.start
+            && self.width == request.width
+            && self.reversed == request.reversed
+            && request
+                .port
+                .is_none_or(|port| port == (self.root.device, self.root.function))
+    }
+
+    /// Link Capabilities of its root port: 32 GT/s at the link's width, as all
+    /// those of an S8047 have.
+    pub(super) fn port_capabilities(&self) -> u32 {
+        0x0010_0005 | u32::from(self.width) << 4
+    }
+
+    /// Link Status with the link active.
+    pub(super) fn status(&self) -> u16 {
+        0x2000 | self.width << 4 | self.speed
+    }
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -379,7 +413,7 @@ pub(crate) struct Plan {
     phase: Phase,
     rows: Vec<Request>,
     // Board-attached x1 ports, not a property of the CPU generation.
-    pub(super) onboard: Vec<(u16, Bdf)>,
+    pub(super) onboard: Vec<OnboardLink>,
 }
 
 const ASK: u64 = 0x34;
@@ -541,16 +575,12 @@ fn train(
             smn.plan
                 .onboard
                 .iter()
-                .find_map(|&(pin, bdf)| {
-                    (pin == lane
-                        && request.width == 1
-                        && request.port.is_none_or(|p| p == (bdf.device, bdf.function)))
-                    .then_some(bdf)
-                })
+                .find(|link| link.matches(request))
+                .map(|link| link.root)
                 .or_else(|| {
                     nic.filter(|n| {
                         request.port == Some((n.device, n.function))
-                            && !smn.plan.onboard.iter().any(|(_, root)| root == n)
+                            && !smn.plan.onboard.iter().any(|link| link.root == *n)
                     })
                 })
         } else {

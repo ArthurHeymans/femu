@@ -433,6 +433,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::K11 => k11::run(options, flash, trace, &spds),
         Board::Fw16 => fw16::run(options, flash, trace, &spds),
         Board::S8040 => sp5::run(options, flash, trace, &spds, AmdSoc::Siena, sp5::tyan_s8040),
+        Board::S8047 => sp5::run(options, flash, trace, &spds, AmdSoc::Siena, sp5::tyan_s8047),
         Board::S4056Genoa => sp5::run(options, flash, trace, &spds, AmdSoc::Genoa, sp5::msi_s4056),
         Board::S4056Turin => sp5::run(options, flash, trace, &spds, AmdSoc::Turin, sp5::msi_s4056),
         Board::Turin2d24tm3 => sp5::run(
