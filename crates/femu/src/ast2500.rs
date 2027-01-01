@@ -1,7 +1,10 @@
 //! AST2500 BMC of the Gigabyte MJ11 and AST2400 BMC of the OCP Leopard, running their flash on
 //! their own.
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::io::Write;
+use std::rc::Rc;
 
 use femu_aspeed::fmc::Fmc;
 use femu_aspeed::{Ast2500, Ast2500Config};
@@ -27,9 +30,25 @@ pub fn attach_devices(
     Ok(())
 }
 
+/// The console of the BMC, which puts the text of `--bmc-com1-send` in `due`.
+fn com1_writer(options: &Options, due: &Rc<RefCell<Vec<u8>>>) -> Box<dyn Write> {
+    let due = due.clone();
+    runner::on_serial_bytes(
+        options.console.writer(),
+        options
+            .bmc
+            .com1_sends
+            .iter()
+            .map(|s| (s.send.clone(), s.after.clone())),
+        || true,
+        move |text: Vec<u8>| due.borrow_mut().extend(text),
+    )
+}
+
 pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
     let clock = Clock::new();
     let leopard = options.board == Board::Ast2400;
+    let com1_due = Rc::default();
     let config = if leopard {
         Ast2500Config::leopard()
     } else {
@@ -40,10 +59,14 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         flash,
         None,
         clock.clone(),
-        options.console.writer(),
+        com1_writer(options, &com1_due),
         None,
         None,
     );
+    if let Some(path) = &options.bmc.com1 {
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        soc.com1.attach(Box::new(file));
+    }
     let mut sensors = (!leopard).then(|| Sensors::attach(&mut soc, clock.clone()));
     // After the board's parts, which an option may replace.
     attach_devices(&mut soc, options, clock.clone())?;
@@ -64,6 +87,9 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
             sensors.tick(&mut m.soc);
         }
         options.console.type_on(&mut m.soc.uart5);
+        m.soc
+            .com1
+            .send(&std::mem::take(&mut *com1_due.borrow_mut()));
         fmc.cut_happened().then_some(runner::Outcome::PowerCut)
     })?;
     let cut = fmc.cut_happened();

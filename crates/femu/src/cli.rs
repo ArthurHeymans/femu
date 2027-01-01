@@ -113,6 +113,11 @@ options:
   --bmc-wait-serial <text> hold host in reset until BMC UART5 prints <text>
   --bmc-save <file>        save the BMC state snapshot after the run
   --bmc-load <file>        restore the BMC state snapshot before running
+  --bmc-com1 <file>        write what the BMC types on the host's COM1 to a file
+  --bmc-com1-send <after>=<text>
+                           send text from the host's COM1 once the BMC console printed
+                           after; repeatable, in order, escapes as in --serial-send
+                           (--machine ast2400 and ast2500)
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on BMC I2C <bus> at 7-bit <hex>
   --bmc-net <dhcp|user|loopback|none>
                            what the BMC's management port (the MAC with the RTL8211E, on
@@ -603,6 +608,10 @@ pub struct BmcOptions {
     pub flash_cut: Option<(u32, f64)>,
     /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr, path)`.
     pub eeproms: Vec<(femu_aspeed::i2c::I2cBusId, femu_aspeed::i2c::Addr7, PathBuf)>,
+    /// Optional file for what the host receives on COM1.
+    pub com1: Option<PathBuf>,
+    /// What the host sends on COM1, and after what on the BMC console.
+    pub com1_sends: Vec<runner::SerialStep>,
     /// What the management port is cabled to; `None` when neither `--bmc-net` nor `--bmc-hostfwd` was given.
     pub net: Option<BmcNet>,
     /// What MAC1 is cabled to.
@@ -623,6 +632,8 @@ impl BmcOptions {
             || self.load.is_some()
             || self.flash_cut.is_some()
             || !self.eeproms.is_empty()
+            || self.com1.is_some()
+            || !self.com1_sends.is_empty()
             || self.ncsi != BmcNcsi::None
     }
 }
@@ -1160,6 +1171,8 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     }
                 };
             }
+            "--bmc-com1" => bmc.com1 = Some(PathBuf::from(value()?)),
+            "--bmc-com1-send" => bmc.com1_sends.push(parse_serial_send(&value()?)?),
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -1465,6 +1478,17 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
         return Err(
             "option --bmc-flash-cut is only supported on --machine ast2400 and ast2500".into(),
         );
+    }
+    if (options.bmc.com1.is_some() || !options.bmc.com1_sends.is_empty())
+        && !matches!(options.board, Board::Ast2400 | Board::Ast2500)
+    {
+        return Err(
+            "options --bmc-com1 and --bmc-com1-send are only supported on --machine ast2400 and ast2500"
+                .into(),
+        );
+    }
+    if options.bmc.com1_sends.iter().any(|s| s.after.is_empty()) {
+        return Err("--bmc-com1-send needs nonempty trigger text".into());
     }
     if matches!(options.board, Board::Ast2700) && options.bmc.has_flag_besides_net() {
         return Err(
@@ -1823,6 +1847,25 @@ mod tests {
             ])
             .contains("out of range")
         );
+    }
+
+    #[test]
+    fn com1_needs_a_bmc_of_its_own() {
+        let options = parse_ok(&[
+            "--machine",
+            "ast2500",
+            "--bmc-com1",
+            "host.txt",
+            "--bmc-com1-send",
+            r"up=login: \r",
+            "f.bin",
+        ]);
+        assert_eq!(options.bmc.com1_sends[0].send, b"login: \r");
+        assert!(options.bmc.com1.is_some());
+        for (machine, step) in [("ast2600", "up=x"), ("mj11", "up=x"), ("ast2500", "=x")] {
+            let error = parse_err(&["--machine", machine, "--bmc-com1-send", step, "f.bin"]);
+            assert!(error.contains("--bmc-com1-send"), "{machine}: {error}");
+        }
     }
 
     #[test]

@@ -9,6 +9,11 @@ use std::rc::Rc;
 use femu_bus::{Device, Width};
 use femu_core::KcsBmcSide;
 
+use crate::com1;
+
+/// The index of HICRA, the routes of the UARTs.
+pub(crate) const HICRA: usize = 0x9c / 4;
+
 pub struct Lpc {
     pub(crate) regs: [u32; 0x80],
     /// Live KCS channels linked to the host.
@@ -187,6 +192,12 @@ impl Device for Lpc {
                     k.write_str(v as u8);
                 }
             }
+            // HICRA (+0x9c): the routes of the UARTs
+            0x9c if com1::unknown_routes(v) => {
+                self.events.push(format!(
+                    "LPC HICRA <= {v:#010x} (a UART route that is not modelled)"
+                ));
+            }
             // HICRB (+0x100): bit 1 = IBFIE4, bit 6 = iLPC2AHB disable
             0x100 => {
                 self.sync_ilpc2ahb();
@@ -244,7 +255,6 @@ impl Device for Lpc {
         self.sync_ilpc2ahb();
         // Live MJ11 UART routing & LHCR0 defaults from sp4r2 capture.
         self.regs[0x98 / 4] = 0x0000_0a30;
-        self.regs[0x9c / 4] = 0x0806_0000;
         self.regs[0xa0 / 4] = 0x4040_ff00;
         if let Some(k) = &mut self.kcs2 {
             k.reset();

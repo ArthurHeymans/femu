@@ -25,6 +25,7 @@ pub(super) fn read_cmos_file(path: &Path) -> Result<[u8; 256], Box<dyn Error>> {
     })
 }
 
+#[derive(Debug)]
 pub(super) struct SerialStep {
     pub after: Vec<u8>,
     pub send: Vec<u8>,

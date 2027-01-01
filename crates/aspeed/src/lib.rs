@@ -5,6 +5,7 @@
 pub mod adc;
 pub mod ast2600;
 pub mod ast2700;
+pub mod com1;
 pub mod fan;
 pub mod fmc;
 pub mod ftgmac100;
@@ -30,6 +31,7 @@ use femu_bus::{Clock, Device, Hit, Latch, Ram, Reg, Width};
 use femu_core::KcsBmcSide;
 use femu_core::uart::Uart;
 
+use crate::com1::HostCom1;
 use crate::fmc::{Fmc, FmcCtrl, FmcFlashWindow};
 use crate::ftgmac100::{DmaMem, Ftgmac100};
 use crate::gpio::Gpio;
@@ -139,6 +141,8 @@ pub struct Ast2500 {
     pub uart3: Uart,
     pub uart4: Uart,
     pub uart5: Uart,
+    /// The host's side of UART1.
+    pub com1: HostCom1,
     pub sdram: Ram,
     pub i2c: AspeedI2c,
     sdhci_scratch: SdhciStub,
@@ -252,6 +256,7 @@ impl Ast2500 {
             mac2 = mac2.with_phy(Rtl8211e::new(phy_addr));
         }
         let wdt = Wdt::new(config.chip, clock.clone());
+        let com1_clock = clock.clone();
         let i2c = AspeedI2c::new(vic.line(12));
         let fans = FanController::new(clock.clone());
         let fmc = match config.chip {
@@ -277,7 +282,8 @@ impl Ast2500 {
         let uart3 = Uart::new(Box::new(std::io::sink()))
             .with_register_shift(2)
             .with_interrupt(vic.line(IRQ_UART3));
-        let uart4 = Uart::new(Box::new(std::io::sink()))
+        let com1 = HostCom1::new(com1_clock);
+        let uart4 = Uart::new(com1.uart4())
             .with_register_shift(2)
             .with_interrupt(vic.line(IRQ_UART4));
         let uart5 = Uart::new(console)
@@ -308,6 +314,7 @@ impl Ast2500 {
             uart3,
             uart4,
             uart5,
+            com1,
             sdram: Ram::new(config.sdram_size),
             i2c,
             sdhci_scratch: SdhciStub::default(),
@@ -642,6 +649,7 @@ impl Soc for Ast2500 {
         }
         self.wdt.tick();
         self.fans.tick();
+        self.com1.tick(self.lpc.regs[lpc::HICRA], &mut self.uart4);
         self.i2c.service_dma(sdram_base, self.sdram.as_mut_slice());
         self.fmc.service_dma(sdram_base, self.sdram.as_mut_slice());
         self.spi1.service_dma(sdram_base, self.sdram.as_mut_slice());
@@ -662,6 +670,7 @@ impl Soc for Ast2500 {
             self.wdt.next_event_ns(),
             self.mac1.next_event_ns(),
             self.mac2.next_event_ns(),
+            self.com1.next_event_ns(),
         ]
         .into_iter()
         .flatten()
@@ -699,10 +708,11 @@ impl Soc for Ast2500 {
         let flags = self.scu.borrow().regs[0x3c / 4];
         let handshake = self.scu.borrow().regs[0x40 / 4];
         // Only SRST# and a full-chip reset clear SCU80-SCU1DC, the pin muxes,
-        // and HICRB, the lock of iLPC2AHB.
+        // HICRB, the lock of iLPC2AHB, and HICRA, the routes of the UARTs.
         let keep_config = cause.is_some_and(|c| !c.full_chip);
         let pin_muxes = self.scu.borrow().regs[SCU_CONFIG].to_vec();
         let hicrb = self.lpc.regs[0x100 / 4];
+        let hicra = self.lpc.regs[lpc::HICRA];
 
         self.fmc_ctrl.reset();
         self.spi1_ctrl.reset();
@@ -731,6 +741,7 @@ impl Soc for Ast2500 {
         if keep_config {
             self.scu.borrow_mut().regs[SCU_CONFIG].copy_from_slice(&pin_muxes);
             self.lpc.write(0x100, Width::B4, hicrb.into());
+            self.lpc.regs[lpc::HICRA] = hicra;
         }
         self.uart1.reset();
         self.uart2.reset();
