@@ -1,6 +1,6 @@
 //! Broadcom BCM57502 (`14e4:1752`) as firmware sees it: the configuration
-//! space of one of its functions, as read on a Tyan S8047. Its registers are
-//! not modelled. No BAR decodes, so an access to one counts as unmapped.
+//! space of one of its functions, as read on a Tyan S8047 but without the VPD,
+//! MSI-X and extended capabilities. Its registers are not modelled. No BAR decodes, so an access to one counts as unmapped.
 
 use femu_bus::{Device, Width};
 use femu_pci::{Header, Identity, PciEndpoint, PcieFunction};

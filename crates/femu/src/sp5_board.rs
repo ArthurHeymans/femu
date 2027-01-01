@@ -218,9 +218,9 @@ fn attach_siena_x1_devices(soc: &mut Phoenix, mac: u8) {
     };
     soc.attach_nic(Box::new(i210(1).with_irq_line(soc.nic_irq_line())));
     soc.attach_pcie_endpoint(Bdf::new(0xc0, 0x05, 2), None, Box::new(i210(2)));
-    soc.wire_mpio_x1(132, soc.nic_bridge());
-    soc.wire_mpio_x1(133, Bdf::new(0xc0, 5, 2));
-    soc.wire_mpio_x1(134, Bdf::new(0xc0, 5, 3));
+    soc.wire_mpio_x1(132, 1, soc.nic_bridge());
+    soc.wire_mpio_x1(133, 1, Bdf::new(0xc0, 5, 2));
+    soc.wire_mpio_x1(134, 2, Bdf::new(0xc0, 5, 3));
 }
 
 /// Tyan S8047GM4NRE-2V: SP6 EPYC 8004 (Siena) + AST2600 BMC, with the S8040's

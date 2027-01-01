@@ -412,7 +412,7 @@ enum Phase {
 pub(crate) struct Plan {
     phase: Phase,
     rows: Vec<Request>,
-    // Board-attached x1 ports, not a property of the CPU generation.
+    // Board-attached links, not a property of the CPU generation.
     pub(super) onboard: Vec<OnboardLink>,
 }
 
