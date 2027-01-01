@@ -53,7 +53,7 @@ impl Device for KcsRegister {
 }
 
 pub struct LeopardOptions {
-    pub disk: Option<Vec<u8>>,
+    pub disk: Option<femu_ahci::Medium>,
     pub cores: usize,
 }
 

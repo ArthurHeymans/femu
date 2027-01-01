@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use femu_storage::medium::Medium;
 use femu_storage::tcg::{Direction, SecuritySubsystem};
 use femu_storage::{ata, scsi};
 
@@ -127,7 +128,7 @@ pub struct SataDisk {
     pub model: String,
     pub sector_size: u32,
     pub lba48: bool,
-    pub data: Vec<u8>,
+    pub data: Medium,
     pub faults: DriveFaults,
     pub link: LinkProfile,
     reads: Rc<Cell<u64>>,
@@ -142,12 +143,12 @@ pub struct SataDisk {
 }
 
 impl SataDisk {
-    pub fn new(model: impl Into<String>, data: Vec<u8>) -> Self {
+    pub fn new(model: impl Into<String>, data: impl Into<Medium>) -> Self {
         Self {
             model: model.into(),
             sector_size: 512,
             lba48: true,
-            data,
+            data: data.into(),
             faults: DriveFaults::default(),
             link: LinkProfile::Immediate,
             reads: Rc::new(Cell::new(0)),
@@ -230,8 +231,10 @@ impl SataDisk {
                 } else {
                     TransferKind::Dma
                 };
+                let mut read_data = vec![0; byte_len];
+                self.data.read(byte_off, &mut read_data);
                 CommandOutcome::Success {
-                    read_data: self.data[byte_off..byte_off + byte_len].to_vec(),
+                    read_data,
                     status: ATA_STS_DRDY,
                     transfer,
                     sector_count: 0,
@@ -254,7 +257,7 @@ impl SataDisk {
                         error: ATA_ERR_ABRT,
                     };
                 };
-                self.data[byte_off..byte_off + byte_len].copy_from_slice(&src[..byte_len]);
+                self.data.write(byte_off, &src[..byte_len]);
                 self.writes.set(self.writes.get() + 1);
                 let transfer = if matches!(cmd, ATA_CMD_WRITE_SECTORS | ATA_CMD_WRITE_SECTORS_EXT) {
                     TransferKind::PioOut
@@ -691,6 +694,49 @@ impl AhciDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A READ or WRITE DMA EXT of `count` sectors at `lba`.
+    fn dma_ext(command: u8, lba: u64, count: u16) -> [u8; 20] {
+        let mut fis = [0; 20];
+        let lba = lba.to_le_bytes();
+        fis[..8].copy_from_slice(&[0x27, 0x80, command, 0, lba[0], lba[1], lba[2], 0x40]);
+        fis[8..11].copy_from_slice(&lba[3..6]);
+        fis[12..14].copy_from_slice(&count.to_le_bytes());
+        fis
+    }
+
+    #[test]
+    fn writes_to_a_mapped_image_are_read_back_but_leave_the_file() {
+        let dir = std::env::temp_dir().join(format!("femu-sata-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.img");
+        std::fs::write(&path, vec![0u8; 64 * 512]).unwrap();
+        let mut disk = SataDisk::new("MAPPED", Medium::open(&path).unwrap());
+        assert_eq!(disk.sector_count(), 64);
+
+        let data: Vec<u8> = (0..2 * 512).map(|i| i as u8).collect();
+        let write = dma_ext(ATA_CMD_WRITE_DMA_EXT, 7, 2);
+        assert!(matches!(
+            disk.execute_ata(&write, Some(&data)),
+            CommandOutcome::Success { .. }
+        ));
+        // The image file is left as it was.
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0u8; 64 * 512]);
+
+        let CommandOutcome::Success { read_data, .. } =
+            disk.execute_ata(&dma_ext(ATA_CMD_READ_DMA_EXT, 7, 2), None)
+        else {
+            panic!("read failed");
+        };
+        assert_eq!(read_data, data);
+        // Past the end of the image the command aborts.
+        assert!(matches!(
+            disk.execute_ata(&dma_ext(ATA_CMD_READ_DMA_EXT, 63, 2), None),
+            CommandOutcome::TaskFileError { .. }
+        ));
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn trusted_commands_take_length_and_com_id_from_the_acs3_registers() {

@@ -102,3 +102,14 @@ pub fn attach_usb_devices(
     }
     Ok(())
 }
+
+/// Maps the `--disk` image read-only for a SATA disk, if one was given.
+/// Only the sectors the guest reads are touched. What it writes is held in
+/// memory and reaches a file only through `--save-disk`.
+pub(crate) fn open_sata_disk(options: &Options) -> Result<Option<femu_ahci::Medium>, String> {
+    options
+        .disk
+        .as_deref()
+        .map(|path| femu_ahci::Medium::open(path).map_err(|e| format!("{}: {e}", path.display())))
+        .transpose()
+}

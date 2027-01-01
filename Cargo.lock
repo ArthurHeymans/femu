@@ -359,6 +359,7 @@ dependencies = [
 name = "femu-storage"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tock-registers",
  "zerocopy",
 ]

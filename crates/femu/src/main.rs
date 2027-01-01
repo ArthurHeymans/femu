@@ -264,14 +264,15 @@ where
             .pci_endpoints
             .get(&sata_bdf)
             .and_then(|ep| ep.as_any().downcast_ref::<femu_ahci::AhciController>())
-            .and_then(|ahci| ahci.port_disk_bytes(0))
+            .and_then(|ahci| ahci.port_medium(0))
+            .map(SavedDisk::Medium)
             .or_else(|| {
                 machine
                     .system
                     .chipset
                     .ata_primary
                     .drive(0)
-                    .map(AtaDrive::data)
+                    .map(|drive| SavedDisk::Bytes(drive.data()))
             })
     });
     save_run_outputs(options, &flash_snap, &cmos_dump, disk_bytes)?;
@@ -342,7 +343,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::X60 => {
             let (mut chipset, uart) = x60::chipset(flash, clock.clone(), options.console.writer());
             if options.x60_ahci {
-                let disk = options.disk.as_ref().map(std::fs::read).transpose()?;
+                let disk = setup::open_sata_disk(options)?;
                 x60::attach_ahci(&mut chipset, clock.clone(), disk);
             }
             if options.x60_tpm {
@@ -384,10 +385,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             )
         }
         Board::Leopard => {
-            let disk = match &options.disk {
-                Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
-                None => None,
-            };
+            let disk = setup::open_sata_disk(options)?;
             let (chipset, com1) = leopard::chipset(
                 flash,
                 clock.clone(),
@@ -409,10 +407,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             } else {
                 (&t430::SPEC, model_206ax::i5_3320m())
             };
-            let disk = match &options.disk {
-                Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
-                None => None,
-            };
+            let disk = setup::open_sata_disk(options)?;
             let mut chipset = thinkpad::build_snb_thinkpad(
                 spec,
                 flash,
@@ -504,11 +499,29 @@ pub(crate) fn load_optional_kernel<C: femu_pc::Chipset>(
     Ok(())
 }
 
+/// A disk image to save after the run.
+pub(crate) enum SavedDisk<'a> {
+    /// An image held in memory as a whole.
+    Bytes(&'a [u8]),
+    /// A medium, which may be a file mapped in with what was written laid
+    /// over it.
+    Medium(&'a femu_ahci::Medium),
+}
+
+impl SavedDisk<'_> {
+    fn write_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Bytes(bytes) => out.write_all(bytes),
+            Self::Medium(medium) => medium.write_to(out),
+        }
+    }
+}
+
 pub(crate) fn save_run_outputs(
     options: &Options,
     flash: &[u8],
     cmos: &[u8],
-    disk: Option<&[u8]>,
+    disk: Option<SavedDisk<'_>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &options.save_flash {
         std::fs::write(path, flash).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -517,9 +530,22 @@ pub(crate) fn save_run_outputs(
         std::fs::write(path, cmos).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if let Some(path) = &options.save_disk
-        && let Some(bytes) = disk
+        && let Some(disk) = disk
     {
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The disk may be mapped from `path` itself: truncating that file
+        // would pull the pages from under the mapping, so the image is
+        // written beside it and renamed over it.
+        let mut temporary = path.clone().into_os_string();
+        temporary.push(".femu-tmp");
+        let temporary = std::path::PathBuf::from(temporary);
+        File::create(&temporary)
+            .and_then(|file| {
+                let mut out = std::io::BufWriter::new(file);
+                disk.write_to(&mut out)?;
+                out.into_inner().map_err(|e| e.into_error())?.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temporary, path))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
 }

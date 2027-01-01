@@ -1,10 +1,13 @@
-//! Storage command responses shared by IDE, AHCI and USB mass storage.
+//! Storage command responses shared by IDE, AHCI and USB mass storage, and
+//! the media behind them.
 
-#![forbid(unsafe_code)]
+// Only `medium`, which maps disk images on unix hosts, may use unsafe code.
+#![deny(unsafe_code)]
 
 use zerocopy::{FromBytes, IntoBytes, KnownLayout, Unaligned};
 
 pub mod ata;
+pub mod medium;
 pub mod scsi;
 pub mod tcg;
 
