@@ -574,6 +574,10 @@ fn data_fabric(
 
     df.set(v4::INSTANCES, word(0x0400_0040));
     df.set(v4::INSTANCE_INFO, word(1));
+    if soc == AmdSoc::Siena {
+        // As on an S8047, whose vendor BIOS does not write it.
+        df.set(v4::GLOBAL_CTRL, word(0xe086_6601));
+    }
     let on_socket = |id: u16| FabricId(u16::from(socket) << 8 | id);
     let id = |FabricId(id)| v4::InstanceId::FABRIC_ID.val(id.into());
     df.set(v4::INSTANCE_ID, id(on_socket(local[0].id.0)));
@@ -1126,7 +1130,8 @@ pub struct Phoenix {
 struct PcieSlot {
     root_port: Bdf,
     upstream_bridge: Option<PcieFunction>,
-    endpoint: Box<dyn femu_pci::PciEndpoint>,
+    /// By function number.
+    functions: Vec<Box<dyn femu_pci::PciEndpoint>>,
 }
 
 /// Primary IOMMU PCI function (`00:00.2`, `1022:14e9`) aliasing its capability
@@ -1898,6 +1903,17 @@ impl Phoenix {
         upstream_bridge: Option<PcieFunction>,
         endpoint: Box<dyn femu_pci::PciEndpoint>,
     ) {
+        self.attach_pcie_functions(root_port, upstream_bridge, vec![endpoint]);
+    }
+
+    /// [`Self::attach_pcie_endpoint`] for a device with more than one function.
+    pub fn attach_pcie_functions(
+        &mut self,
+        root_port: Bdf,
+        upstream_bridge: Option<PcieFunction>,
+        functions: Vec<Box<dyn femu_pci::PciEndpoint>>,
+    ) {
+        assert!((1..=8).contains(&functions.len()));
         self.pci_functions
             .entry(Bdf::new(root_port.bus, root_port.device, 0))
             .or_insert_with(|| PcieFunction::new(Identity::amd(0x14ea, 0x00, 0x06_00_00, 0x80)));
@@ -1910,24 +1926,31 @@ impl Phoenix {
         self.pcie_slots.push(PcieSlot {
             root_port,
             upstream_bridge,
-            endpoint,
+            functions,
         });
     }
 
-    /// Connect an installed x1 endpoint to MPIO instead of treating its
-    /// root port as already trained by the PSP.
+    /// [`Self::wire_mpio`] for a Gen2 x1 link.
     pub fn wire_mpio_x1(&mut self, lane: u16, root: Bdf) {
+        self.wire_mpio(pcie::OnboardLink {
+            lane,
+            width: 1,
+            reversed: false,
+            speed: 2,
+            root,
+        });
+    }
+
+    /// Connect an installed endpoint to MPIO instead of treating its
+    /// root port as already trained by the PSP.
+    pub fn wire_mpio(&mut self, link: pcie::OnboardLink) {
         let port = self
             .pci_functions
-            .get_mut(&root)
+            .get_mut(&link.root)
             .expect("attached root port");
+        port.set_link_capabilities(link.port_capabilities());
         port.set_link_status(0, 0x40);
-        self.host_bridge
-            .smn
-            .borrow_mut()
-            .plan
-            .onboard
-            .push((lane, root));
+        self.host_bridge.smn.borrow_mut().plan.onboard.push(link);
     }
 
     /// The line an LPC or eSPI peripheral raises serial IRQ `irq` on.
@@ -2125,8 +2148,9 @@ impl Phoenix {
 
     /// Returns the framebuffer of the first attached ASPEED VGA endpoint, if enabled.
     pub fn vga_screen(&self) -> Option<(u32, u32, Vec<u8>)> {
-        self.pcie_slots.iter().find_map(|slot| {
-            (&*slot.endpoint as &dyn std::any::Any)
+        let mut endpoints = self.pcie_slots.iter().flat_map(|slot| &slot.functions);
+        endpoints.find_map(|endpoint| {
+            (&**endpoint as &dyn std::any::Any)
                 .downcast_ref::<femu_aspeed::host::AstVga>()
                 .and_then(femu_aspeed::host::AstVga::screen)
         })
@@ -2638,43 +2662,45 @@ impl Phoenix {
                     .as_mut()
                     .map(|cxl| Hit::new(&mut cxl.endpoint.pci, offset, "cxl_pci"));
             }
-            if bdf.function == 0 {
-                // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
-                let mut found: Option<(usize, bool)> = None;
-                for (idx, slot) in self.pcie_slots.iter_mut().enumerate() {
-                    let Some(rp) = self.pci_functions.get_mut(&slot.root_port) else {
-                        continue;
-                    };
-                    let sec = rp.read(0x19, Width::B1) as u8;
-                    if !rp.link_active() || sec == 0 {
-                        continue;
+            // Check generic board-attached PCIe slots (optional intermediate bridge + endpoint).
+            let mut found: Option<(usize, bool)> = None;
+            for (idx, slot) in self.pcie_slots.iter_mut().enumerate() {
+                let Some(rp) = self.pci_functions.get_mut(&slot.root_port) else {
+                    continue;
+                };
+                let sec = rp.read(0x19, Width::B1) as u8;
+                if !rp.link_active() || sec == 0 {
+                    continue;
+                }
+                if let Some(br) = slot.upstream_bridge.as_mut() {
+                    if sec == bdf.bus {
+                        if bdf.function != 0 {
+                            return None;
+                        }
+                        found = Some((idx, true));
+                        break;
                     }
-                    if let Some(br) = slot.upstream_bridge.as_mut() {
-                        if sec == bdf.bus {
-                            found = Some((idx, true));
-                            break;
-                        }
-                        let br_sec = br.read(0x19, Width::B1) as u8;
-                        if br_sec != 0 && br_sec == bdf.bus {
-                            found = Some((idx, false));
-                            break;
-                        }
-                    } else if sec == bdf.bus {
+                    let br_sec = br.read(0x19, Width::B1) as u8;
+                    if br_sec != 0 && br_sec == bdf.bus {
                         found = Some((idx, false));
                         break;
                     }
+                } else if sec == bdf.bus {
+                    found = Some((idx, false));
+                    break;
                 }
-                if let Some((idx, is_bridge)) = found {
-                    let slot = &mut self.pcie_slots[idx];
-                    if is_bridge {
-                        return slot
-                            .upstream_bridge
-                            .as_mut()
-                            .map(|br| Hit::new(br, offset, "pcie_bridge"));
-                    }
-                    let label = slot.endpoint.label();
-                    return Some(Hit::new(slot.endpoint.config_mut(), offset, label));
+            }
+            if let Some((idx, is_bridge)) = found {
+                let slot = &mut self.pcie_slots[idx];
+                if is_bridge {
+                    return slot
+                        .upstream_bridge
+                        .as_mut()
+                        .map(|br| Hit::new(br, offset, "pcie_bridge"));
                 }
+                let endpoint = slot.functions.get_mut(usize::from(bdf.function))?;
+                let label = endpoint.label();
+                return Some(Hit::new(endpoint.config_mut(), offset, label));
             }
             if self.internal_bus_a() == Some(bdf.bus) {
                 let xhci_fn = Self::internal_xhci_fn(soc);
@@ -2711,32 +2737,20 @@ impl Phoenix {
         Some(Hit::new(func, offset, "pci"))
     }
 
-    /// Active 16 MiB of flash decoded at `0xff00_0000..0x1_0000_0000` (AMD ROM2 window),
-    /// and full 64 MiB linear flash decoded at `0x0000_00fd_0000_0000..0x0000_00fd_0400_0000` (AMD ROM3 window).
+    /// The flash behind `addr` in one of the two windows to it: ROM2, the 16 MiB
+    /// below 4 GiB, and ROM3 with all of up to 64 MiB. ROM2 is the last quarter
+    /// of what an SPI address reaches. SPIx5C is XORed into the address bits 24
+    /// and 25 of both. The Tyan S8047's `RomLayoutPei` takes it out again to
+    /// read its DXE volume through ROM3.
     fn flash_offset(&self, addr: u64) -> Option<u64> {
+        const ROM3: u64 = 0x0000_00fd_0000_0000;
+        const REACH: u64 = 0x0400_0000;
         let len = self.flash.len() as u64;
-        if len == 0 {
-            return None;
-        }
-        if (0xff00_0000..0x1_0000_0000).contains(&addr) {
-            let from_top = 0x1_0000_0000 - addr;
-            let soc = self.host_bridge.smn.borrow().soc();
-            if soc != AmdSoc::Phoenix && len >= 2 * crate::psp_boot::ROM_HALF_SIZE as u64 {
-                let max_bank = (len >> 24).saturating_sub(1);
-                let bank = ((3 ^ u64::from(self.spi.rom_page())) & max_bank) << 24;
-                let half_off = bank + (addr - 0xff00_0000);
-                if half_off < len {
-                    return Some(half_off);
-                }
-            }
-            if from_top <= len {
-                return Some(len - from_top);
-            }
-        }
-        if (0x0000_00fd_0000_0000..0x0000_00fd_0400_0000).contains(&addr) {
-            return Some((addr - 0x0000_00fd_0000_0000) % len);
-        }
-        None
+        let linear = match addr {
+            0xff00_0000..=0xffff_ffff => addr % REACH,
+            _ => addr.checked_sub(ROM3).filter(|&offset| offset < REACH)?,
+        };
+        (linear ^ u64::from(self.spi.rom_page()) << 24).checked_rem(len)
     }
 }
 
@@ -2957,15 +2971,19 @@ impl Chipset for Phoenix {
             if !self.pci_functions.get(&slot.root_port)?.link_active() {
                 return None;
             }
-            slot.endpoint
-                .mmio_windows()
-                .into_iter()
-                .find(|&(_, base, len)| addr >= base && addr < base + len)
-                .map(|(bar, base, _)| (idx, bar, addr - base, slot.endpoint.label()))
+            slot.functions
+                .iter()
+                .enumerate()
+                .find_map(|(function, endpoint)| {
+                    endpoint
+                        .mmio_windows()
+                        .into_iter()
+                        .find(|&(_, base, len)| addr >= base && addr < base + len)
+                        .map(|(bar, base, _)| (idx, function, bar, addr - base, endpoint.label()))
+                })
         });
-        if let Some((idx, bar, off, label)) = slot_hit {
-            return self.pcie_slots[idx]
-                .endpoint
+        if let Some((idx, function, bar, off, label)) = slot_hit {
+            return self.pcie_slots[idx].functions[function]
                 .bar_device_for(bar)
                 .map(|dev| Hit::new(dev, off, label));
         }
@@ -3302,13 +3320,13 @@ impl Chipset for Phoenix {
                 port.sample_reset(&mut smn, &mut self.gpio, &mut self.fch_mmio);
             }
             if setup {
-                for &(lane, root) in &smn.plan.onboard {
+                for link in &smn.plan.onboard {
                     let up = smn
                         .mpio_links
-                        .get(&lane)
-                        .is_some_and(|(bdf, _)| *bdf == root);
-                    if let Some(port) = self.pci_functions.get_mut(&root) {
-                        port.set_link_status(if up { 0x2012 } else { 0 }, 0x40);
+                        .get(&link.lane)
+                        .is_some_and(|(bdf, _)| *bdf == link.root);
+                    if let Some(port) = self.pci_functions.get_mut(&link.root) {
+                        port.set_link_status(if up { link.status() } else { 0 }, 0x40);
                     }
                 }
             }
@@ -3656,6 +3674,27 @@ impl Chipset for Phoenix {
 mod tests {
     use super::*;
 
+    /// The vendor BIOS of the Tyan S8047 reads flash at ROM3 plus the offset
+    /// with SPIx5C XORed in, and gets what is at the offset.
+    #[test]
+    fn the_rom_page_applies_to_both_flash_windows() {
+        const BANK: u64 = 1 << 24;
+        let mut phx = test_chipset_with(
+            vec![0xff; 2 * BANK as usize],
+            PhoenixConfig::default(),
+            Clock::new(),
+        );
+        for page in 0..2 {
+            phx.spi.write(0x5c, Width::B1, page);
+            for offset in [0x2_0000, BANK + 0x78] {
+                let rom3 = 0xfd_0000_0000 + (offset ^ (page * BANK));
+                assert_eq!(phx.flash_offset(rom3), Some(offset));
+            }
+            let bottom = phx.flash_offset(0xff00_0000);
+            assert_eq!(bottom, Some((1 - page) * BANK));
+        }
+    }
+
     #[test]
     fn fch_spi_jedec_program_and_erase_share_flash_backing() {
         let clock = Clock::new();
@@ -3932,6 +3971,10 @@ mod tests {
     }
 
     fn test_chipset(config: PhoenixConfig, clock: Clock) -> Phoenix {
+        test_chipset_with(vec![0xff; 0x1000], config, clock)
+    }
+
+    fn test_chipset_with(flash: Vec<u8>, config: PhoenixConfig, clock: Clock) -> Phoenix {
         let boot = PspBootImage {
             dram: Dram::default(),
             reset_image: Vec::new(),
@@ -3948,13 +3991,7 @@ mod tests {
             efs_gen_word: 0,
             active_slot_range: None,
         };
-        Phoenix::with_config(
-            vec![0xff; 0x1000],
-            boot,
-            clock,
-            Box::new(std::io::sink()),
-            config,
-        )
+        Phoenix::with_config(flash, boot, clock, Box::new(std::io::sink()), config)
     }
 
     #[test]

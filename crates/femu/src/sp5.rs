@@ -16,7 +16,8 @@ use crate::phoenix;
 use crate::setup::SpdEntry;
 
 pub use femu::sp5_board::{
-    GENOA, SIENA, TURIN, TURIN2D24TM3, asrock_turin2d24tm3, msi_s4056, tyan_s8040,
+    GENOA, S8047, SIENA, TURIN, TURIN2D24TM3, asrock_turin2d24tm3, msi_s4056, tyan_s8040,
+    tyan_s8047,
 };
 
 type Board = fn(
@@ -28,7 +29,7 @@ type Board = fn(
     Option<Vec<(u16, u16, KcsHostSide)>>,
 ) -> Result<Phoenix, Box<dyn Error>>;
 
-/// Runs [`tyan_s8040`], [`msi_s4056`], or [`asrock_turin2d24tm3`] with `soc` in every socket.
+/// Runs [`tyan_s8040`], [`tyan_s8047`], [`msi_s4056`], or [`asrock_turin2d24tm3`] with `soc` in every socket.
 pub fn run(
     options: &Options,
     flash: Vec<u8>,

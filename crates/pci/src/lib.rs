@@ -571,6 +571,17 @@ impl PcieFunction {
             .write(rp.cap_offset + 0x1a - 0x40, Width::B2, slot_status.into());
     }
 
+    /// Overrides the read-only Link Capabilities register (`cap + 0x0c`).
+    pub fn set_link_capabilities(&mut self, link_cap: u32) {
+        let rp = self.pcie_root_port.as_mut().expect("PCIe root port");
+        rp.link_cap = link_cap;
+        self.specific.write(
+            rp.cap_offset - HEADER_LEN + PCIE_CAP_LINK_CAP_OFF,
+            Width::B4,
+            link_cap.into(),
+        );
+    }
+
     /// Overrides the read-only PCIe Root Capabilities register (`cap + 0x1e`).
     pub fn set_root_capabilities(&mut self, root_cap: u16) {
         if let Some(rp) = &mut self.pcie_root_port {

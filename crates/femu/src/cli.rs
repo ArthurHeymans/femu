@@ -22,7 +22,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2400|ast2500|ast2600|kommando|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
+  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2400|ast2500|ast2600|kommando|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s8047|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
@@ -33,7 +33,7 @@ options:
   --vga                    ASPEED VGA card in the x16 slot (b450-*, ms7b90-*)
   --sockets <1|2>          socket count on AMD server boards (default 1; 2 on turin2d24tm3)
   --mmconf-base <hex>      override initial ECAM (MMCONF) base on AMD SP5 boards
-  --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
+  --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s8047/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
   --save-flash <file>      save the (possibly modified) SPI flash image after the run.
                            A program or erase still running is cut short
@@ -101,8 +101,8 @@ options:
                            link speed/state for the NIC (default 1000)
   --nic-ulp                enable SPT ULP boot mode for --nic i219lm/i219v
   --pxe, --pxe-file <file> serve <file> over in-process DHCP+ARP+TFTP (x220/t430/AMD server boards)
-  --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0/s8040/s4056)
-  --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030/s8040/s4056)
+  --spi-lock               start SPI100 write-protected (mj11/s8030/md25-cg0/s8040/s8047/s4056)
+  --spi-protect <start>+<len>  protect hex flash range from SPI writes (mj11/s8030/s8040/s8047/s4056)
   --mailbox-log <file>     write structured SMU/MPIO/PSP/CXL/PXE log (md25-cg0)
   --cxl                    attach a 4 GiB CXL 2.0/3.0 Type-3 expander on AMD SP5/SP6/SP7 boards
   --tpm <crb|tis>          attach a TPM 2.0 (CRB or TIS at 0xFED4_0000) on AMD boards
@@ -187,6 +187,7 @@ pub enum Board {
     S8030Milan,
     Md25Cg0,
     S8040,
+    S8047,
     S4056Genoa,
     S4056Turin,
     Turin2d24tm3,
@@ -256,7 +257,7 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 40] = [
+    const ALL: [Self; 41] = [
         Self::X60,
         Self::X61,
         Self::X220,
@@ -276,6 +277,7 @@ impl Board {
         Self::S8030Milan,
         Self::Md25Cg0,
         Self::S8040,
+        Self::S8047,
         Self::S4056Genoa,
         Self::S4056Turin,
         Self::Turin2d24tm3,
@@ -486,6 +488,10 @@ impl Board {
                 tpm: true,
                 usb_host: true,
                 ..BoardCaps::NONE
+            },
+            Self::S8047 => BoardCaps {
+                name: "s8047",
+                ..Self::S8040.caps()
             },
             Self::S4056Genoa => BoardCaps {
                 name: "s4056-genoa",
@@ -1358,7 +1364,11 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if let Some(base) = options.mmconf_base {
         if !matches!(
             options.board,
-            Board::S8040 | Board::S4056Genoa | Board::S4056Turin | Board::Turin2d24tm3
+            Board::S8040
+                | Board::S8047
+                | Board::S4056Genoa
+                | Board::S4056Turin
+                | Board::Turin2d24tm3
         ) {
             return Err(format!("--mmconf-base is not supported on {name}"));
         }

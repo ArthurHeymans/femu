@@ -36,7 +36,7 @@ pub struct AmdSpi100Config {
     pub require_wren: bool,
     /// Optional list of write-protected flash byte ranges (e.g., active PSP A/B slot bounds).
     pub protected_ranges: Vec<(String, Range<u32>)>,
-    /// Initial `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2 (`0..=3`).
+    /// Initial `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2 and ROM3 (`0..=3`).
     pub initial_rom_page: u8,
 }
 
@@ -135,7 +135,7 @@ impl AmdSpi100State {
             regs[0x60..0x64].copy_from_slice(&0x0000_0000u32.to_le_bytes());
             regs[0x64..0x68].copy_from_slice(&0x0000_00fdu32.to_le_bytes());
         }
-        // SPI_ROM_PAGE (SPIx5C): controller-side 16 MiB bank selector for ROM2.
+        // SPI_ROM_PAGE (SPIx5C): controller-side 16 MiB bank selector for ROM2 and ROM3.
         // Kept independent of the flash chip's WREAR/EAR register.
         regs[0x5c] = config.initial_rom_page & 0x03;
         Self {
@@ -563,7 +563,7 @@ impl AmdSpi100Controller {
             .push((name.into(), range));
     }
 
-    /// Current `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2.
+    /// Current `SPI_ROM_PAGE` (`SPIx5C`) 16 MiB bank selector for ROM2 and ROM3.
     pub fn rom_page(&self) -> u8 {
         self.state.borrow().regs[0x5c] & 0x03
     }

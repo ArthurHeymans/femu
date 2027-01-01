@@ -229,6 +229,8 @@ pub(crate) mod v4 {
     /// Whether an instance is there, among others.
     pub const INSTANCE_INFO: DfReg = DfReg::new(0, 0x44);
     pub const INSTANCE_ID: DfReg<InstanceId::Register> = DfReg::new(0, 0x50);
+    /// The fabric's watchdogs, among others. A processor's has to be shorter.
+    pub const GLOBAL_CTRL: DfReg = DfReg::new(3, 0x44);
     pub(super) const BUS_BASE: DfReg<BusBase::Register> = DfReg::new(0, 0xc80);
     pub(super) const BUS_LIMIT: DfReg<BusLimit::Register> = DfReg::new(0, 0xc84);
     pub(super) const PORT_BASE: DfReg<PortBase::Register> = DfReg::new(0, 0xd00);

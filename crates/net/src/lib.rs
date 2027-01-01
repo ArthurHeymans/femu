@@ -1,7 +1,9 @@
-//! Strict Intel GbE Ethernet controller models (82573/82574 and ICH8–SPT integrated LAN).
+//! Strict Intel GbE Ethernet controller models (82573/82574 and ICH8–SPT integrated LAN),
+//! and the configuration space of a Broadcom BCM57502.
 
 #![forbid(unsafe_code)]
 
+pub mod bcm57502;
 pub mod channel;
 pub mod frame;
 pub mod mac;
@@ -16,6 +18,7 @@ pub mod user;
 pub mod violation;
 pub mod wire;
 
+pub use bcm57502::Bcm57502;
 pub use channel::Connector;
 pub use mac::IntelGbE;
 pub use model::{

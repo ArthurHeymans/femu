@@ -1,5 +1,6 @@
 //! AMD SP5 / SP6 server board assembly (library-side, free of CLI/runner dependencies):
 //! - Tyan S8040 (SP6, EPYC 8004 Siena + AST2600 BMC)
+//! - Tyan S8047 (SP6, EPYC 8004 Siena + AST2600 BMC)
 //! - MSI S4056 / MS-S378 (SP5, Genoa / Turin + AST2600 BMC)
 //! - ASRock Rack TURIN2D24TM3-2L+ (dual-socket SP5 Turin + AST2600 BMC)
 
@@ -10,13 +11,16 @@ use std::rc::Rc;
 use femu_amd::dram::Dram;
 use femu_amd::fabric::{CoreCount, SocketCount};
 use femu_amd::fch::SerialIrq;
-use femu_amd::phoenix::{Phoenix, PhoenixConfig, pcie::M2Slot};
+use femu_amd::phoenix::{
+    Phoenix, PhoenixConfig,
+    pcie::{M2Slot, OnboardLink},
+};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
 use femu_aspeed::host::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_bus::{Clock, Ram};
 use femu_core::KcsHostSide;
-use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
+use femu_net::{Bcm57502, IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
 use femu_pci::Bdf;
 use femu_spi::NorFlash;
 
@@ -31,6 +35,13 @@ pub const TURIN: &[M2Slot] = &[
 pub const SIENA: &[M2Slot] = &[
     M2Slot::new("m2-1", Bdf::new(0x40, 3, 3), 88, 89),
     M2Slot::new("m2-2", Bdf::new(0x40, 3, 4), 90, 91),
+];
+/// The x4 ports with a fixed function, and the third link of MCIO5/MCIO6,
+/// where the board in the lab has its drive. The PHY of these lanes counts down.
+pub const S8047: &[M2Slot] = &[
+    M2Slot::new("m2-1", Bdf::new(0xc0, 3, 1), 111, 108),
+    M2Slot::new("m2-2", Bdf::new(0xc0, 3, 2), 107, 104),
+    M2Slot::new("mcio56-3", Bdf::new(0x40, 1, 3), 23, 20),
 ];
 pub const TURIN2D24TM3: &[M2Slot] = &[M2Slot::new("m2-1", Bdf::new(0x10, 3, 1), 128, 131)];
 const TURIN2D24TM3_HIGH_ECAM: &[M2Slot] = &[M2Slot::new("m2-1", Bdf::new(0x20, 3, 1), 128, 131)];
@@ -188,25 +199,82 @@ pub fn tyan_s8040(
         opts,
         live_kcs,
     )?;
+    attach_siena_x1_devices(&mut soc, 0x40);
+    Ok(soc)
+}
+
+/// The three x1 devices of the Tyan Siena boards: the I210s on lanes 132 and
+/// 133 and the BMC's display on 134. `mac` tells the boards' MAC addresses apart.
+fn attach_siena_x1_devices(soc: &mut Phoenix, mac: u8) {
     soc.attach_pcie_endpoint(
         Bdf::new(0xc0, 0x05, 3),
         Some(AstVga::ast1150_bridge()),
         Box::new(AstVga::ast2600()),
     );
-    let i210 = |mac| {
-        let cfg = IntelGbEConfig::new(MacFamily::DiscreteI210).with_mac(mac);
+    let i210 = |port| {
+        let cfg = IntelGbEConfig::new(MacFamily::DiscreteI210)
+            .with_mac([0x00, 0x16, 0x3e, 0x80, mac, port]);
         IntelGbE::new(cfg, Box::new(LoopbackWire::new()))
     };
-    let first = i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]);
-    soc.attach_nic(Box::new(first.with_irq_line(soc.nic_irq_line())));
-    soc.attach_pcie_endpoint(
-        Bdf::new(0xc0, 0x05, 2),
-        None,
-        Box::new(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02])),
-    );
+    soc.attach_nic(Box::new(i210(1).with_irq_line(soc.nic_irq_line())));
+    soc.attach_pcie_endpoint(Bdf::new(0xc0, 0x05, 2), None, Box::new(i210(2)));
     soc.wire_mpio_x1(132, soc.nic_bridge());
     soc.wire_mpio_x1(133, Bdf::new(0xc0, 5, 2));
     soc.wire_mpio_x1(134, Bdf::new(0xc0, 5, 3));
+}
+
+/// Tyan S8047GM4NRE-2V: SP6 EPYC 8004 (Siena) + AST2600 BMC, with the S8040's
+/// BMC channels and x1 devices, and a BCM57502 on package lanes 104 to 111,
+/// which are 103 down to 96 of the PHY. Lanes and root ports are those of a
+/// board running its vendor BIOS V0.07, as are the BMC's firmware revision and
+/// manufacturer. The rest of the BMC's identity is made up.
+pub fn tyan_s8047(
+    flash: NorFlash,
+    recycled: Option<Ram>,
+    clock: Clock,
+    console_writer: &dyn Fn() -> Box<dyn Write>,
+    opts: Sp5BoardOptions,
+    live_kcs: Option<Vec<(u16, u16, KcsHostSide)>>,
+) -> Result<Phoenix, Box<dyn Error>> {
+    let mut soc = build_sp5_chipset(
+        Sp5BoardSpec {
+            name: "s8047",
+            m2: S8047,
+            bmc_id: BmcIdentity {
+                manufacturer: "TYAN".into(),
+                product: "S8047GM4NRE-2V".into(),
+                part_number: "S8047GM4NRE-2V".into(),
+                serial: "FEMU-S8047-0001".into(),
+                device_rev: 0x81,
+                fw_rev: [59, 0x99],
+                manufacturer_id: [0xc5, 0x2a, 0x00],
+                product_id: [0x00, 0x26],
+                msi_sku: None,
+                oem_netfn_2e: None,
+                guid: [
+                    0x53, 0x38, 0x30, 0x34, 0x37, 0x00, 0x40, 0x00, 0x80, 0x00, 0xfe, 0xed, 0xfa,
+                    0xce, 0x80, 0x47,
+                ],
+            },
+            kcs_channels: &[(0x0ca8, 4), (0x0ca2, 1)],
+        },
+        flash,
+        recycled,
+        clock,
+        console_writer,
+        opts,
+        live_kcs,
+    )?;
+    attach_siena_x1_devices(&mut soc, 0x47);
+    let bcm57502 = Bdf::new(0xc0, 0x03, 3);
+    soc.attach_pcie_functions(bcm57502, None, Bcm57502::ports());
+    soc.wire_mpio(OnboardLink {
+        lane: 96,
+        width: 8,
+        reversed: true,
+        speed: 4,
+        root: bcm57502,
+    });
     Ok(soc)
 }
 
