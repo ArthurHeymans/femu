@@ -309,6 +309,8 @@ pub struct SnbThinkPadSpec {
     pub pch_revision: u8,
     pub functions: &'static [(Bdf, Identity)],
     pub gpio_lvl_strap: u32,
+    /// Board-strapped levels of GPIO32-63, read through `GP_LVL2`.
+    pub gpio_lvl2_strap: u32,
     pub sata_device: u16,
     pub sata_ports_implemented: u32,
     pub xhci: Option<Identity>,
@@ -348,6 +350,7 @@ pub fn build_snb_thinkpad(
     }
     chipset.mchbar.dram.calibration = x220_dram_calibration();
     chipset.set_gpio_lvl_strap(spec.gpio_lvl_strap);
+    chipset.set_gpio_lvl2_strap(spec.gpio_lvl2_strap);
 
     let uart_irq = chipset.irq_line(4);
     chipset

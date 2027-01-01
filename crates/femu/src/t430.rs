@@ -82,6 +82,7 @@ pub const SPEC: SnbThinkPadSpec = SnbThinkPadSpec {
     functions: FUNCTIONS,
     // GPIO21 = DGPU_NOT_INSTALLED (coreboot hybrid_graphics); GPIO22 = active-low recovery strap.
     gpio_lvl_strap: (1 << 21) | (1 << 22),
+    gpio_lvl2_strap: 0,
     sata_device: 0x1e03,
     // coreboot `variants/t430/overridetree.cb`: sata_port_map = 0x17.
     sata_ports_implemented: 0x17,

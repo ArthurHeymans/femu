@@ -12,6 +12,26 @@ use crate::thinkpad::SnbThinkPadSpec;
 const PCH_REVISION: u8 = 0x05;
 const ROOT_PORT_REVISION: u8 = 0xb5;
 
+/// The planar (board) ID the emulated X220 reports. Pulls on four PCH GPIO
+/// inputs set its bits: GPIO48 is bit 0, GPIO49 bit 1, GPIO38 bit 2 and
+/// GPIO39 bit 3. Bit 0 tells a pre-production (FVT, high) from a
+/// production (PDV, low) board.
+const PLANAR_ID: u8 = 12;
+
+/// The `GP_LVL2` (GPIO32-63) levels that the planar ID straps.
+const fn planar_id_lvl2_strap(id: u8) -> u32 {
+    const PINS: [u32; 4] = [48, 49, 38, 39];
+    let mut strap = 0;
+    let mut bit = 0;
+    while bit < PINS.len() {
+        if id & (1 << bit) != 0 {
+            strap |= 1 << (PINS[bit] - 32);
+        }
+        bit += 1;
+    }
+    strap
+}
+
 /// The functions on bus 0 besides the host bridge, LPC bridge and MEI.
 const FUNCTIONS: &[(Bdf, Identity)] = &[
     (
@@ -75,6 +95,7 @@ pub const SPEC: SnbThinkPadSpec = SnbThinkPadSpec {
     functions: FUNCTIONS,
     // GPIO22 is the active-low ThinkPad BIOS recovery / clear-NVRAM strap; pull high for normal boot.
     gpio_lvl_strap: 1 << 22,
+    gpio_lvl2_strap: planar_id_lvl2_strap(PLANAR_ID),
     sata_device: 0x1c03,
     sata_ports_implemented: 0x3f,
     xhci: None,
@@ -88,3 +109,19 @@ pub const SPEC: SnbThinkPadSpec = SnbThinkPadSpec {
     serial_number: b"R9A1234",
     version: b"ThinkPad X220",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planar_id_straps_gpio38_39_48_49() {
+        assert_eq!(planar_id_lvl2_strap(0), 0);
+        assert_eq!(planar_id_lvl2_strap(0b0001), 1 << 16);
+        assert_eq!(planar_id_lvl2_strap(0b0010), 1 << 17);
+        assert_eq!(planar_id_lvl2_strap(0b0100), 1 << 6);
+        assert_eq!(planar_id_lvl2_strap(0b1000), 1 << 7);
+        // The default of 12 sets GPIO38 and GPIO39.
+        assert_eq!(SPEC.gpio_lvl2_strap, (1 << 6) | (1 << 7));
+    }
+}
