@@ -524,8 +524,8 @@ fn exec_branch_and_misc(
             let target = cpu.reg(14).wrapping_sub(imm8);
             let spsr = cpu.spsr();
             cpu.write_cpsr(spsr);
-            cpu.r[15] = target;
-            cpu.pc_written = true;
+            // In the state that it returns to, which drops bits of the address.
+            cpu.set_reg(15, target);
             cpu.context_changed = true;
             return Ok(());
         }
@@ -653,6 +653,31 @@ fn exec_store_single(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> R
     Ok(())
 }
 
+/// RFEDB and RFEIA: loads the PC and the CPSR.
+fn return_from_exception(
+    cpu: &mut Cpu,
+    env: &mut impl Env,
+    hw1: u16,
+    hw2: u16,
+) -> Result<(), Stop> {
+    if hw2 != 0xc000 || !cpu.privileged() {
+        return Err(unimpl(hw1, hw2));
+    }
+    let rn = usize::from(hw1 & 0xf);
+    let base = cpu.reg(rn);
+    let after = hw1 >> 7 & 3 == 3;
+    let from = if after { base } else { base.wrapping_sub(8) };
+    let pc = cpu.read_mem(env, from, Width::B4, false)?;
+    let cpsr = cpu.read_mem(env, from.wrapping_add(4), Width::B4, false)?;
+    if hw1 & 1 << 5 != 0 {
+        cpu.set_reg(rn, if after { base.wrapping_add(8) } else { from });
+    }
+    cpu.write_cpsr(cpsr);
+    cpu.context_changed = true;
+    cpu.set_reg(15, pc);
+    Ok(())
+}
+
 fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result<(), Stop> {
     let op = (hw1 >> 7) & 3; // 1 = IA, 2 = DB
     let l = ((hw1 >> 4) & 1) != 0;
@@ -661,6 +686,9 @@ fn exec_ldm_stm(cpu: &mut Cpu, env: &mut impl Env, hw1: u16, hw2: u16) -> Result
     let reglist = hw2;
     let count = reglist.count_ones();
     let base = cpu.reg(rn);
+    if l && matches!(op, 0 | 3) {
+        return return_from_exception(cpu, env, hw1, hw2);
+    }
 
     let (mut addr, final_base) = match op {
         1 => (base, base.wrapping_add(count * 4)), // IA

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod fabric;
 pub mod kcs_link;
 pub mod trace;
 pub mod uart;
@@ -12,8 +13,9 @@ pub mod uart;
 use std::io;
 
 pub use audit::{AccessEvent, Audit, Coverage};
+pub use fabric::Fabric;
 pub use kcs_link::{KcsBmcSide, KcsChannel, KcsHostSide};
-pub use trace::{Pc, Trace};
+pub use trace::{Access, Pc, Trace};
 
 /// Why a runnable machine stopped executing.
 #[derive(Debug)]

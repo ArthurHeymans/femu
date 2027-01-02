@@ -191,6 +191,16 @@ impl Uart {
         self.update_interrupt();
     }
 
+    /// What the input clock is divided by, before the 16 of the receiver.
+    pub fn divisor(&self) -> u16 {
+        self.divisor
+    }
+
+    /// Whether a write at `offset` sends a byte out of the chip.
+    pub fn sends(&self, offset: u64) -> bool {
+        offset >> self.shift == RBR_THR && !self.dlab() && !self.loopback()
+    }
+
     /// Whether the receive FIFO (or holding register) is empty.
     pub fn rx_empty(&self) -> bool {
         self.rx.is_empty()

@@ -158,6 +158,15 @@ impl<const N: usize> Default for Latch<N> {
     }
 }
 
+impl<const N: usize> Latch<N> {
+    /// The word at `offset`, as the bus reads it.
+    pub fn get(&self, offset: u64) -> u32 {
+        let at = usize::try_from(offset).ok();
+        let bytes = at.and_then(|at| self.0.get(at..)?.first_chunk());
+        bytes.map_or(0, |&bytes| u32::from_le_bytes(bytes))
+    }
+}
+
 impl<const N: usize> Device for Latch<N> {
     fn storage_only(&self, _offset: u64) -> bool {
         true

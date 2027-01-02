@@ -1,4 +1,13 @@
-Unmapped read ARM_MEM+a0100000/4
-Unmapped write ARM_MEM+a0100000/4
+StorageOnly read sdhci+000001fe/2
+StorageOnly read sdhci+000002fe/2
+StorageOnly read sdhci+00000140/4
+StorageOnly read sdhci+00000240/4
+StorageOnly write sdhci+00000129/1
+StorageOnly write sdhci+00000229/1
+StorageOnly write sdhci+000000f4/4
+StorageOnly write sdhci+00000134-00000138/4
+StorageOnly write sdhci+00000234-00000238/4
+Unmapped read MEM+a0100000/4
+Unmapped write MEM+a0100000/4
 Unmodelled read arm.cp15+00000027/4
 Unmodelled read arm.cp15+00000034/4

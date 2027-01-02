@@ -1,0 +1,221 @@
+//! What a processor with 64-bit addresses needs from the chip around it, and
+//! the bus between the two for a while.
+
+use std::io;
+
+use femu_bus::{Clock, Hit, HitKind, Width};
+
+use crate::{Access, Audit, Pc, Recent, Trace};
+
+/// How often in a row software reads the time before it only waits, and how far
+/// time then moves with each more.
+const IDLE_READS: u32 = 32;
+const IDLE_READ_NS: u64 = 100;
+
+/// The memory and devices of a chip.
+pub trait Fabric {
+    /// The device or memory at `addr`.
+    fn memory(&mut self, addr: u64) -> Option<Hit<'_>>;
+    /// Copies memory, without side effects, and returns how much of it there is.
+    fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize;
+    /// The DRAM and its address. It is empty until its addresses are in order.
+    fn ram(&mut self) -> (u64, &mut [u8]);
+    fn tick(&mut self);
+    fn next_event_ns(&self) -> Option<u64>;
+    /// When a device will be done that software keeps polling. Asked after every
+    /// read, so that it is about that read.
+    fn take_poll(&mut self) -> Option<u64>;
+    /// Whether the chip has to start over.
+    fn take_reset(&mut self) -> bool;
+    fn reset(&mut self);
+    fn report_gaps(&self, audit: &mut Audit);
+    fn take_trace_events(&mut self) -> Vec<String>;
+}
+
+/// The chip as its processor sees it for a turn, in which time passes with the
+/// instructions.
+pub struct Port<'a, F> {
+    pub fabric: &'a mut F,
+    pub trace: &'a mut Trace,
+    clock: &'a Clock,
+    recent: Option<&'a mut Recent>,
+    /// Reads of the time since anything else reached the bus.
+    idle_reads: &'a mut u32,
+    instruction_ns: u64,
+    pc: u64,
+    /// Instructions that began, and how many of them the clock shows.
+    began: u64,
+    passed: u64,
+    had_ram: bool,
+    touched_device: bool,
+    ram_changed: bool,
+    awaited_ns: Option<u64>,
+    error: Option<io::Error>,
+}
+
+/// What a turn came to.
+pub struct Turn {
+    pub instructions: u64,
+    /// The DRAM appeared or went away, so what the processor remembers about
+    /// addresses may be wrong.
+    pub ram_changed: bool,
+    /// Software polls a device that will have something new at this time. Time
+    /// may go on until then, or until anything else happens.
+    pub awaited_ns: Option<u64>,
+}
+
+impl<'a, F: Fabric> Port<'a, F> {
+    pub fn new(
+        fabric: &'a mut F,
+        clock: &'a Clock,
+        trace: &'a mut Trace,
+        recent: Option<&'a mut Recent>,
+        idle_reads: &'a mut u32,
+        instruction_ns: u64,
+    ) -> Self {
+        let had_ram = !fabric.ram().1.is_empty();
+        Self {
+            fabric,
+            trace,
+            clock,
+            recent,
+            idle_reads,
+            instruction_ns,
+            pc: 0,
+            began: 0,
+            passed: 0,
+            had_ram,
+            touched_device: false,
+            ram_changed: false,
+            awaited_ns: None,
+            error: None,
+        }
+    }
+
+    /// The instruction at `pc` starts.
+    #[inline]
+    pub fn begin(&mut self, pc: u64) {
+        self.pc = pc;
+        self.began += 1;
+        if let Some(recent) = &mut self.recent {
+            recent.push(Pc::Flat(pc));
+        }
+    }
+
+    /// Brings the clock and the trace to the running instruction. Only what
+    /// looks at them needs that, not every instruction.
+    pub fn catch_up(&mut self) {
+        let behind = self.began - self.passed;
+        self.clock.advance(behind * self.instruction_ns);
+        self.passed = self.began;
+        self.trace.at = Pc::Flat(self.pc);
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now() + (self.began - self.passed) * self.instruction_ns
+    }
+
+    /// Software read the time, perhaps to wait.
+    pub fn time_read(&mut self) {
+        *self.idle_reads += 1;
+        if *self.idle_reads > IDLE_READS {
+            self.catch_up();
+            self.clock.advance(IDLE_READ_NS);
+        }
+    }
+
+    /// Whether the turn has to end, because the runner may be waiting for what
+    /// a device did.
+    pub fn touched_device(&self) -> bool {
+        self.touched_device
+    }
+
+    /// Keeps the first error of the log for the end of the turn.
+    pub fn note(&mut self, result: io::Result<()>) {
+        if let Err(error) = result {
+            self.error.get_or_insert(error);
+        }
+    }
+
+    pub fn finish(mut self) -> io::Result<Turn> {
+        self.catch_up();
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(Turn {
+                instructions: self.began,
+                ram_changed: self.ram_changed,
+                awaited_ns: self.awaited_ns,
+            }),
+        }
+    }
+
+    pub fn fetch<const N: usize>(&mut self, addr: u64) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        (self.fabric.peek(addr, &mut bytes) == N).then_some(bytes)
+    }
+
+    pub fn read(&mut self, addr: u64, width: Width) -> u64 {
+        if width == Width::B8 && !self.is_memory(addr) {
+            // The register buses are 32 bits wide.
+            let low = self.access(addr, Width::B4, None);
+            return low | self.access(addr + 4, Width::B4, None) << 32;
+        }
+        self.access(addr, width, None)
+    }
+
+    pub fn write(&mut self, addr: u64, width: Width, value: u64) {
+        if width == Width::B8 && !self.is_memory(addr) {
+            self.access(addr, Width::B4, Some(value & 0xffff_ffff));
+            self.access(addr + 4, Width::B4, Some(value >> 32));
+        } else {
+            self.access(addr, width, Some(value));
+        }
+    }
+
+    fn is_memory(&mut self, addr: u64) -> bool {
+        let hit = self.fabric.memory(addr);
+        hit.is_some_and(|hit| hit.kind != HitKind::Register)
+    }
+
+    fn access(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
+        self.catch_up();
+        *self.idle_reads = 0;
+        let mut hit = self.fabric.memory(addr);
+        let value = match (&mut hit, write) {
+            (Some(hit), None) => hit.device.read(hit.offset, width) & width.mask(),
+            (Some(hit), Some(value)) => {
+                hit.device.write(hit.offset, width, value);
+                value
+            }
+            (None, write) => write.unwrap_or(width.mask()),
+        };
+        let registers = hit.as_ref().is_none_or(|hit| hit.kind == HitKind::Register);
+        let access = Access {
+            addr,
+            width,
+            write: write.is_some(),
+            value,
+        };
+        let logged = self.trace.access(hit.as_ref(), access);
+        self.note(logged);
+        if registers {
+            self.touched_device = true;
+            self.ram_changed |= self.fabric.ram().1.is_empty() == self.had_ram;
+            if write.is_none() {
+                self.awaited_ns = self.fabric.take_poll();
+            }
+        }
+        value
+    }
+}
+
+/// Counts of a counter at `hz` that have passed at `now_ns`.
+pub fn ticks(now_ns: u64, hz: u64) -> u64 {
+    (u128::from(now_ns) * u128::from(hz) / 1_000_000_000) as u64
+}
+
+/// The machine time at which a counter at `hz` reaches `count`.
+pub fn time_of(count: u64, hz: u64) -> u64 {
+    let ns = (u128::from(count) * 1_000_000_000).div_ceil(u128::from(hz.max(1)));
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}

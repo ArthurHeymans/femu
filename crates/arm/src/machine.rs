@@ -4,7 +4,7 @@ use std::fmt::Arguments;
 use std::io;
 
 use femu_bus::{Clock, Hit, HitKind, Width};
-use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
+use femu_core::{Access, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
 use crate::{Cpu, Env, MemAccess, Soc, Trap};
 
@@ -19,15 +19,6 @@ const CORTEX_A7_NANOSECONDS_PER_INSTRUCTION: u64 = 1;
 const QUANTUM: u64 = 64;
 /// The same for a Cortex-A7, which runs more instructions in the same time.
 const CORTEX_A7_QUANTUM: u64 = 256;
-
-fn suffix(width: Width) -> char {
-    match width {
-        Width::B1 => 'b',
-        Width::B2 => 'w',
-        Width::B4 => 'l',
-        Width::B8 => 'q',
-    }
-}
 
 pub struct Machine<S: Soc> {
     pub cpu: Cpu,
@@ -171,6 +162,7 @@ impl<S: Soc> Machine<S> {
             retired: 0,
             passed: 0,
             observable: false,
+            awaited_ns: None,
         };
         let limit = until.saturating_sub(self.instructions).max(1);
         let result = loop {
@@ -182,6 +174,9 @@ impl<S: Soc> Machine<S> {
         };
         env.catch_up();
         self.instructions += env.retired;
+        if let Some(done) = env.awaited_ns {
+            self.wait(done);
+        }
         if let Some(err) = self.trace_error.take() {
             return Err(StopReason::Trace(err));
         }
@@ -189,6 +184,21 @@ impl<S: Soc> Machine<S> {
             Trap::Unimplemented(what) => StopReason::Unimplemented(what),
             Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(u64::from(addr)),
         })
+    }
+}
+
+impl<S: Soc> Machine<S> {
+    /// Moves the clock to `until`, or to the next event if that is earlier.
+    fn wait(&mut self, until: u64) {
+        let now = self.clock.now();
+        let timer = self.cpu.cp15.next_timer_ns(now);
+        let events = self.soc.next_event_ns().into_iter().chain(timer);
+        let until = events.fold(until, u64::min);
+        if until > now {
+            self.clock.advance(until - now);
+            self.cpu.cp15.tick_timers(self.clock.now());
+            self.soc.tick();
+        }
     }
 }
 
@@ -208,6 +218,8 @@ struct MachineEnv<'a, S: Soc> {
     passed: u64,
     /// An instruction did something the runner may be waiting for.
     observable: bool,
+    /// When the device that software polls will be done.
+    awaited_ns: Option<u64>,
 }
 
 impl<S: Soc> MachineEnv<'_, S> {
@@ -220,17 +232,6 @@ impl<S: Soc> MachineEnv<'_, S> {
         self.trace.at = Pc::Flat(u64::from(self.pc));
     }
 
-    /// Moves the clock to `until`, or to the next event if that is earlier.
-    fn wait(&mut self, until: u64) {
-        let now = self.clock.now();
-        let until = self.soc.next_event_ns().map_or(until, |at| at.min(until));
-        if until > now {
-            self.clock.advance(until - now);
-            self.soc.tick();
-            self.observable = true;
-        }
-    }
-
     fn log(&mut self, what: Arguments<'_>) {
         self.observable = true;
         if self.trace_error.is_none()
@@ -240,69 +241,15 @@ impl<S: Soc> MachineEnv<'_, S> {
         }
     }
 
-    fn log_hit(
+    fn log_access(
         trace: &mut Trace,
         trace_error: &mut Option<io::Error>,
-        hit: &Hit<'_>,
-        addr: u32,
-        width: Width,
-        write: bool,
-        value: u32,
+        hit: Option<&Hit<'_>>,
+        access: Access,
     ) {
-        if hit.kind != HitKind::Register {
-            return;
+        if let Err(error) = trace.access(hit, access) {
+            trace_error.get_or_insert(error);
         }
-        if let Some(audit) = &mut trace.audit {
-            audit.record(AccessEvent {
-                target: &hit.label,
-                offset: hit.offset,
-                width,
-                write,
-                value: u64::from(value),
-                coverage: Coverage::Decoded,
-            });
-        }
-        if !trace.text_enabled() {
-            return;
-        }
-        let op = if write { "write" } else { "read" };
-        let arrow = if write { "<=" } else { "=>" };
-        let s = suffix(width);
-        let name = hit
-            .device
-            .name(hit.offset)
-            .unwrap_or_else(|| format!("+{:#x}", hit.offset));
-        if trace_error.is_none()
-            && let Err(err) = trace.event(format_args!(
-                "MEM {op}{s} {addr:08x} {arrow} {value:08x}  {} {name}",
-                hit.label
-            ))
-        {
-            *trace_error = Some(err);
-        }
-    }
-
-    fn log_unmapped(&mut self, addr: u32, width: Width, write: bool, value: u32) {
-        self.observable = true;
-        if let Some(audit) = &mut self.trace.audit {
-            audit.record(AccessEvent {
-                target: "ARM_MEM",
-                offset: u64::from(addr),
-                width,
-                write,
-                value: u64::from(value),
-                coverage: Coverage::Unmapped,
-            });
-        }
-        if !self.trace.text_enabled() {
-            return;
-        }
-        let op = if write { "write" } else { "read" };
-        let arrow = if write { "<=" } else { "=>" };
-        let s = suffix(width);
-        self.log(format_args!(
-            "MEM {op}{s} {addr:08x} {arrow} {value:08x}  (unmapped)"
-        ));
     }
 }
 
@@ -335,7 +282,13 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             let is_timer =
                 hit.kind == HitKind::Register && matches!(hit.label.as_ref(), "timers" | "vic");
             let val = hit.device.read(hit.offset, width) as u32;
-            Self::log_hit(self.trace, self.trace_error, &hit, addr, width, false, val);
+            let access = Access {
+                addr: addr.into(),
+                width,
+                write: false,
+                value: val.into(),
+            };
+            Self::log_access(self.trace, self.trace_error, Some(&hit), access);
             if is_timer && self.fast_forward {
                 *self.idle_timer_reads = self.idle_timer_reads.saturating_add(1);
                 if *self.idle_timer_reads >= 32 {
@@ -344,15 +297,21 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
                 }
             }
             let poll = self.soc.take_poll();
-            if self.fast_forward
-                && let Some(done) = poll
-            {
-                self.wait(done);
+            if self.fast_forward && poll.is_some() {
+                self.awaited_ns = poll;
+                self.observable = true;
             }
             val
         } else {
             let val = width.mask() as u32;
-            self.log_unmapped(addr, width, false, val);
+            self.observable = true;
+            let access = Access {
+                addr: addr.into(),
+                width,
+                write: false,
+                value: val.into(),
+            };
+            Self::log_access(self.trace, self.trace_error, None, access);
             val
         }
     }
@@ -379,15 +338,21 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
             write: true,
             fetch: false,
         };
+        let logged = Access {
+            addr: addr.into(),
+            width,
+            write: true,
+            value: value.into(),
+        };
+        self.observable = true;
         if let Some(hit) = self.soc.memory(addr, access) {
-            self.observable = true;
             if hit.kind == HitKind::Register {
                 *self.idle_timer_reads = 0;
             }
             hit.device.write(hit.offset, width, u64::from(value));
-            Self::log_hit(self.trace, self.trace_error, &hit, addr, width, true, value);
+            Self::log_access(self.trace, self.trace_error, Some(&hit), logged);
         } else {
-            self.log_unmapped(addr, width, true, value);
+            Self::log_access(self.trace, self.trace_error, None, logged);
         }
     }
 
@@ -453,18 +418,6 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
     #[inline]
     fn paused(&self) -> bool {
         self.observable
-    }
-
-    fn on_wfi(&mut self) {
-        if self.fast_forward {
-            self.catch_up();
-            let now = self.clock.now();
-            if let Some(next) = self.soc.next_event_ns()
-                && next > now
-            {
-                self.clock.advance(next - now);
-            }
-        }
     }
 
     fn skip_rounds(&mut self, rounds: u32, instructions: u32) -> u32 {
