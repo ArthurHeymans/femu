@@ -17,9 +17,10 @@ use crate::syscon::Syscon;
 use crate::timer::{Timers, WatchdogKind};
 use crate::uart::{self, Console};
 
-/// Registers that belong together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Block {
+/// Registers that belong together, in a chip whose interrupt controller has the
+/// parts `P`.
+#[derive(Clone, Copy, Debug)]
+pub enum Block<P> {
     Ccu,
     DramController,
     Mmc0,
@@ -27,8 +28,7 @@ pub enum Block {
     Timers,
     /// The first one is the console.
     Uart(usize),
-    /// One of the parts of the interrupt controller.
-    Interrupts(usize),
+    Interrupts(P),
     /// Names the chip, among others.
     Syscon,
     /// Only keeps what is written.
@@ -36,13 +36,13 @@ pub enum Block {
 }
 
 /// Where a block is, how many bytes it has, and what the log calls it.
-pub type Mapping = (Block, u64, u64, &'static str);
+pub type Mapping<P> = (Block<P>, u64, u64, &'static str);
 
 /// The clock control unit of a chip.
 pub trait Clocks: Device {
     fn new(clock: &Clock) -> Self;
     /// Whether the registers of `block` have a clock and are out of reset.
-    fn reaches(&self, block: Block) -> bool;
+    fn reaches<P>(&self, block: Block<P>) -> bool;
     /// Whether the processor has a clock.
     fn cpu_runs(&self) -> bool;
     /// Whether the DRAM and its controller keep running.
@@ -69,10 +69,12 @@ pub trait DramController: Device {
 
 /// The interrupt controller of a chip.
 pub trait Interrupts {
+    /// What the address map has of it.
+    type Part: Copy + 'static;
     fn new(clock: &Clock) -> Self;
     /// The input of a shared interrupt, by its number in the manual.
     fn line(&self, number: u32) -> Line;
-    fn part(&mut self, n: usize) -> &mut dyn Device;
+    fn part(&mut self, part: Self::Part) -> &mut dyn Device;
     /// When a timer in it goes off.
     fn next_event_ns(&self) -> Option<u64> {
         None
@@ -96,10 +98,10 @@ pub struct Board {
 }
 
 /// Numbers that differ between the chips.
-pub struct Spec {
-    pub map: &'static [Mapping],
+pub struct Spec<P: 'static> {
+    pub map: &'static [Mapping<P>],
     /// More of it, for a chip that is otherwise like another.
-    pub more: &'static [Mapping],
+    pub more: &'static [Mapping<P>],
     /// The SRAMs: where they are and how large. The image goes to the first.
     pub srams: &'static [(u64, usize)],
     /// The number that the chip calls itself.
@@ -125,7 +127,7 @@ pub trait Variant {
     type Clocks: Clocks;
     type DramController: DramController;
     type Interrupts: Interrupts;
-    const SPEC: Spec;
+    const SPEC: Spec<<Self::Interrupts as Interrupts>::Part>;
 }
 
 /// Where DRAM starts on every chip here.
@@ -174,7 +176,7 @@ impl<V: Variant> Chip<V> {
             .map
             .iter()
             .chain(spec.more)
-            .filter(|(block, ..)| *block == Block::Stored)
+            .filter(|(block, ..)| matches!(block, Block::Stored))
             .map(|&(_, base, ..)| (base, Latch::default()));
         let mut uart_lines = spec.uart_irqs.iter().map(|&irq| interrupts.line(irq));
         let console = Console::new(terminal, uart_lines.next().unwrap_or_default());
@@ -250,7 +252,7 @@ impl<V: Variant> Chip<V> {
             .iter()
             .chain(V::SPEC.more)
             .find(|(_, base, len, _)| (*base..base + len).contains(&addr))?;
-        self.polled_mmc0 = block == Block::Mmc0;
+        self.polled_mmc0 = matches!(block, Block::Mmc0);
         let device: &mut dyn Device = if self.ccu.reaches(block) {
             self.stale = true;
             match block {
@@ -261,7 +263,7 @@ impl<V: Variant> Chip<V> {
                 Block::Timers => &mut self.timers,
                 Block::Uart(0) => &mut self.console,
                 Block::Uart(n) => &mut self.uarts[n - 1],
-                Block::Interrupts(n) => self.interrupts.part(n),
+                Block::Interrupts(part) => self.interrupts.part(part),
                 Block::Syscon => &mut self.syscon,
                 Block::Stored => self.stored.get_mut(&base)?,
             }

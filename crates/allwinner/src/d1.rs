@@ -10,7 +10,7 @@ use crate::chip::{Block, Board, Chip, Clocks, Mapping, Pins, Spec, Variant};
 use crate::clock::LOCK_NS;
 use crate::dram::{Geometry, dw};
 use crate::pio::Generation;
-use crate::plic::{CLINT, PLIC, TheadInterrupts};
+use crate::plic::{Part, TheadInterrupts};
 use crate::timer::WatchdogKind;
 
 /// The Sipeed Lichee RV Dock, with one 512 MiB DDR3 chip with 16 data lines. Its
@@ -216,7 +216,7 @@ impl Clocks for Ccu {
         ccu
     }
 
-    fn reaches(&self, block: Block) -> bool {
+    fn reaches<P>(&self, block: Block<P>) -> bool {
         match block {
             Block::Mmc0 => on(&self.mmc_gating, 0),
             Block::DramController => on(&self.dram_gating, 0),
@@ -278,7 +278,7 @@ impl Clocks for Ccu {
 
 const INTERRUPT_BASE: u64 = 0x1000_0000;
 
-const MAP: &[Mapping] = &[
+const MAP: &[Mapping<Part>] = &[
     (Block::Pio, 0x0200_0000, 0x800, "pio"),
     (Block::Ccu, 0x0200_1000, 0x1000, "ccu"),
     (Block::Timers, 0x0205_0000, 0x100, "timers"),
@@ -298,8 +298,18 @@ const MAP: &[Mapping] = &[
     (Block::Stored, 0x0700_1000, 0x1000, "ppu"),
     (Block::Stored, 0x0701_0000, 0x1000, "prcm"),
     (Block::Stored, 0x0709_0000, 0x1000, "rtc"),
-    (Block::Interrupts(PLIC), INTERRUPT_BASE, 0x400_0000, "plic"),
-    (Block::Interrupts(CLINT), 0x1400_0000, 0x1_0000, "clint"),
+    (
+        Block::Interrupts(Part::Plic),
+        INTERRUPT_BASE,
+        0x400_0000,
+        "plic",
+    ),
+    (
+        Block::Interrupts(Part::Clint),
+        0x1400_0000,
+        0x1_0000,
+        "clint",
+    ),
 ];
 
 const PB: usize = 1;
@@ -312,7 +322,7 @@ impl Variant for Sun20iD1 {
     type DramController = dw::Controller<dw::D1>;
     type Interrupts = TheadInterrupts;
 
-    const SPEC: Spec = Spec {
+    const SPEC: Spec<Part> = Spec {
         map: MAP,
         more: &[],
         // SRAM A1 and C.

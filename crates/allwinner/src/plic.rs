@@ -7,9 +7,11 @@ use femu_riscv::c906::{Privilege, interrupt};
 use crate::OSC24M;
 use crate::chip::Interrupts;
 
-/// The parts that an address map names.
-pub const PLIC: usize = 0;
-pub const CLINT: usize = 1;
+#[derive(Clone, Copy, Debug)]
+pub enum Part {
+    Plic,
+    Clint,
+}
 
 /// Sources, of which the first does not exist.
 const SOURCES: usize = 176;
@@ -321,6 +323,8 @@ impl TheadInterrupts {
 }
 
 impl Interrupts for TheadInterrupts {
+    type Part = Part;
+
     fn new(clock: &Clock) -> Self {
         Self {
             plic: Plic::new(),
@@ -332,10 +336,10 @@ impl Interrupts for TheadInterrupts {
         self.plic.lines[number as usize].clone()
     }
 
-    fn part(&mut self, n: usize) -> &mut dyn Device {
-        match n {
-            PLIC => &mut self.plic,
-            _ => &mut self.clint,
+    fn part(&mut self, part: Part) -> &mut dyn Device {
+        match part {
+            Part::Plic => &mut self.plic,
+            Part::Clint => &mut self.clint,
         }
     }
 

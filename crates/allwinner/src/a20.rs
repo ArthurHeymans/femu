@@ -8,7 +8,7 @@ use crate::brom;
 use crate::chip::{Block, Board, Chip, Clocks, Mapping, Pins, Spec, Variant};
 use crate::clock::{MODULE_CLOCK, module_rate};
 use crate::dram::{Geometry, sun4i};
-use crate::gic::{CPU_INTERFACE, DISTRIBUTOR, Gic};
+use crate::gic::{Gic, Part};
 use crate::pio::Generation;
 use crate::timer::WatchdogKind;
 
@@ -114,7 +114,7 @@ impl Clocks for Ccu {
         ccu
     }
 
-    fn reaches(&self, block: Block) -> bool {
+    fn reaches<P>(&self, block: Block<P>) -> bool {
         // Without a clock on the buses, no register answers.
         let from_cpu = self.cpu_ahb_apb0.matches_all(CPU_CLOCK::AHB_SOURCE::Axi);
         (from_cpu || self.periph().is_some())
@@ -157,7 +157,7 @@ impl Clocks for Ccu {
     }
 }
 
-const MAP: &[Mapping] = &[
+const MAP: &[Mapping<Part>] = &[
     (Block::Syscon, 0x01c0_0000, 0x1000, "syscon"),
     (Block::DramController, 0x01c0_1000, 0x1000, "dramc"),
     (Block::Mmc0, 0x01c0_f000, 0x1000, "mmc0"),
@@ -173,9 +173,14 @@ const MAP: &[Mapping] = &[
     (Block::Uart(6), 0x01c2_9800, 0x400, "uart6"),
     (Block::Uart(7), 0x01c2_9c00, 0x400, "uart7"),
     (Block::Stored, 0x01c6_0000, 0x1000, "high_speed_timer"),
-    (Block::Interrupts(DISTRIBUTOR), 0x01c8_1000, 0x1000, "gicd"),
     (
-        Block::Interrupts(CPU_INTERFACE),
+        Block::Interrupts(Part::Distributor),
+        0x01c8_1000,
+        0x1000,
+        "gicd",
+    ),
+    (
+        Block::Interrupts(Part::CpuInterface),
         0x01c8_2000,
         0x2000,
         "gicc",
@@ -193,7 +198,7 @@ impl Variant for Sun7iA20 {
     type DramController = sun4i::Controller;
     type Interrupts = Gic;
 
-    const SPEC: Spec = Spec {
+    const SPEC: Spec<Part> = Spec {
         map: MAP,
         more: &[],
         // SRAM A1 to A4.
