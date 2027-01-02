@@ -6,6 +6,7 @@ mod battery;
 mod board;
 mod charger;
 mod diode;
+mod flash;
 mod gpio;
 mod lpc;
 pub mod pd;
@@ -45,6 +46,7 @@ use diode::Diodes;
 use femu_arc600::{Bus, Cpu};
 use femu_bus::{Clock, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
+use flash::Flash;
 use host::Host;
 use lpc::Lpc;
 use power::Power;
@@ -55,6 +57,10 @@ use timing::Timing;
 
 const SRAM: u32 = 0x800000;
 const SRAM_LEN: usize = 0x4000;
+/// Where the EC runs code from SRAM (DS00001592B §16.4.2).
+const SRAM_CODE: u32 = 0x60000;
+/// AHB SRAM Configuration Register.
+const SRAM_CONFIG: u32 = 0xf0fc00;
 const FLASH_LIMIT: usize = 0x46000;
 
 /// Value of input bits that no model drives.
@@ -110,6 +116,7 @@ enum Target {
     Lpc,
     Ps2,
     Diodes,
+    Flash,
     Unknown,
 }
 
@@ -145,6 +152,8 @@ impl Target {
             | 0xff4400..=0xff443f => Self::Board,
             0xf08800..=0xf0880f => Self::Ps2,
             0xf04c00..=0xf04cff => Self::Diodes,
+            SRAM_CONFIG => Self::Flash,
+            _ if Flash::owns(addr) => Self::Flash,
             _ if Lpc::owns(addr) => Self::Lpc,
             _ => Self::Unknown,
         }
@@ -161,6 +170,7 @@ impl Target {
             Self::Lpc => "mec.lpc",
             Self::Ps2 => "mec.ps2",
             Self::Diodes => "mec.diodes",
+            Self::Flash => "mec.flash",
             Self::Unknown => "mec.unknown",
         }
     }
@@ -188,7 +198,9 @@ impl Target {
 }
 
 struct Devices {
-    flash: Vec<u8>,
+    flash: Flash,
+    /// RAM_Select: SRAM is also instruction memory (§16.9).
+    ram_select: bool,
     ram: Box<[u8; SRAM_LEN]>,
     clock: Clock,
     timer: Timing,
@@ -262,6 +274,10 @@ impl Devices {
         self.power.set_bgpo_levels(self.timer.bgpo_levels());
         self.power.tick(now);
         self.timer.tick(now, self.power.bpwrg());
+        self.flash.tick(now);
+        if self.flash.take_activity() {
+            self.timer.note_flash_activity();
+        }
         self.thermal.set_cpu_powered(self.power.bpwrg());
         self.thermal.tick(now);
         self.battery
@@ -294,10 +310,31 @@ impl Devices {
 
     fn memory(&self, addr: u32) -> Option<&[u8]> {
         if addr < self.flash.len() as u32 {
-            self.flash.get(addr as usize..)
-        } else {
-            self.ram.get(addr.checked_sub(SRAM)? as usize..)
+            return self.flash.bytes().get(addr as usize..);
         }
+        let base = if addr < SRAM && self.ram_select {
+            SRAM_CODE
+        } else {
+            SRAM
+        };
+        self.ram.get(addr.checked_sub(base)? as usize..)
+    }
+
+    /// Whether the EC can fetch an instruction at `pc`.
+    fn fetchable(&self, pc: u32) -> Result<(), String> {
+        let in_flash = (pc as usize) < self.flash.len();
+        let in_sram = self.ram_select && (SRAM_CODE..SRAM_CODE + SRAM_LEN as u32).contains(&pc);
+        if in_flash && self.flash.is_detached() {
+            return Err(format!(
+                "instruction fetch at {pc:#x} while the registers own the flash"
+            ));
+        }
+        if !in_flash && !in_sram {
+            return Err(format!(
+                "instruction fetch outside flash and SRAM at {pc:#x}"
+            ));
+        }
+        Ok(())
     }
 
     fn access(&mut self, addr: u32, size: u8, write: Option<u32>) -> Result<u32, String> {
@@ -325,6 +362,11 @@ impl Devices {
                 Target::Lpc => self.lpc.write(addr, size, v),
                 Target::Ps2 => self.ps2.write(addr, size, v, self.clock.now()),
                 Target::Diodes => self.diodes.write(addr, size, v),
+                Target::Flash if addr == SRAM_CONFIG => {
+                    self.ram_select = v == 1;
+                    size == 4 && v <= 1
+                }
+                Target::Flash => self.flash.write(addr, size, v, self.clock.now()),
                 Target::Unknown => false,
             };
             if ok && (0xf0c400..0xf0c700).contains(&addr) {
@@ -354,6 +396,10 @@ impl Devices {
                 Target::Lpc => self.lpc.read(addr, size),
                 Target::Ps2 => self.ps2.read(addr, size),
                 Target::Diodes => self.diodes.read(addr, size),
+                Target::Flash if addr == SRAM_CONFIG => {
+                    (size == 4).then_some(self.ram_select.into())
+                }
+                Target::Flash => self.flash.read(addr, size),
                 Target::Unknown => None,
             }
         };
@@ -422,6 +468,12 @@ impl Devices {
 
 impl Bus for Devices {
     fn read(&mut self, addr: u32, size: u8) -> Result<u32, String> {
+        if (addr as usize) < self.flash.len() && self.flash.is_detached() {
+            return Err(format!(
+                "read of {addr:#x} at {:#x} while the registers own the flash",
+                self.pc
+            ));
+        }
         if let Some(bytes) = self.memory(addr) {
             let mut out = [0; 4];
             let n = usize::from(size);
@@ -475,7 +527,8 @@ impl Machine {
         let mut machine = Self {
             cpu: Cpu::new(),
             dev: Devices {
-                flash,
+                flash: Flash::new(flash),
+                ram_select: false,
                 ram: Box::new([0; SRAM_LEN]),
                 clock: Clock::new(),
                 timer: Timing::default(),
@@ -585,6 +638,10 @@ impl Machine {
     pub fn battery(&mut self) -> &mut Battery {
         &mut self.dev.battery
     }
+    /// The flash array as it is now.
+    pub fn flash(&self) -> &[u8] {
+        self.dev.flash.bytes()
+    }
     /// Plug a PS/2 device into the ClickPad connector.
     pub fn attach_clickpad(&mut self, device: Box<dyn Ps2Device>) {
         self.dev.ps2.attach(device);
@@ -657,6 +714,8 @@ impl Machine {
         self.dev.host.warm_reset();
         self.dev.battery.warm_reset(now);
         self.dev.thermal.warm_reset(now);
+        self.dev.flash.reset();
+        self.dev.ram_select = false;
         self.dev.lpc = Lpc::default();
         self.dev.ps2.warm_reset();
         self.dev.diodes = Diodes::default();
@@ -695,12 +754,7 @@ impl Machine {
         }
         self.dev.pc = self.cpu.pc;
         self.dev.trace.at = self.pc();
-        if self.cpu.pc as usize >= self.dev.flash.len() {
-            return Err(format!(
-                "instruction fetch outside flash at {:#x}",
-                self.cpu.pc
-            ));
-        }
+        self.dev.fetchable(self.cpu.pc)?;
         if self.cpu.is_asleep() {
             self.asleep_ns += self.dev.instruction_ns();
         }

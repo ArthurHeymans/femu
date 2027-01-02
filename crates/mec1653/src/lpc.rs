@@ -14,7 +14,7 @@ const SIRQ: u32 = 0xff3340;
 const DEVICE_MODE: u32 = 0xffff24;
 
 /// A logical device whose BAR the EC programs: BAR address, its reset value
-/// (Table 5-6; 0xff33a0 as the MEC1653 uses it, for the EM interface) and the
+/// (Table 5-6) and the
 /// device's Activate register, if it has one.
 struct Ldn {
     name: &'static str,
@@ -49,14 +49,13 @@ const LDNS: [Ldn; 5] = [
         control: Some(0xff8730),
     },
     Ldn {
-        name: "emi",
+        name: "rtc",
         bar: 0xff33a0,
         reset: 0x0000_111f,
         control: None,
     },
 ];
-/// Bits 13:8, the frame, are read-only; the mask is too, except on the EM
-/// interface, where stock writes the value it resets to.
+/// The frame (bits 13:8) and the mask are read-only.
 const BAR_WRITABLE: u32 = 0xffff_8000;
 const BAR_VALID: u32 = 1 << 15;
 /// The 8042's Activate register; its BAR is the 8042 model's.
