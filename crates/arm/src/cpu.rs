@@ -22,6 +22,12 @@ pub const CPSR_I: u32 = 1 << 7;
 pub const CPSR_F: u32 = 1 << 6;
 pub const CPSR_T: u32 = 1 << 5;
 pub const CPSR_MODE_MASK: u32 = 0x1f;
+const CPSR_J: u32 = 1 << 24;
+/// `IT[7:2]` in bits 15:10 and `IT[1:0]` in bits 26:25.
+const CPSR_IT: u32 = 0xfc << 8 | 0x03 << 25;
+/// What MRS reads as zero from the CPSR and MSR does not write there. Both
+/// access it in an SPSR.
+pub(crate) const CPSR_EXECUTION_STATE: u32 = CPSR_J | CPSR_T | CPSR_IT;
 
 /// Fault status of an alignment fault.
 const FAULT_ALIGNMENT: u32 = 0x1;
@@ -465,9 +471,8 @@ impl Cpu {
     /// Packs an 8-bit Thumb-2 ITSTATE into CPSR.
     #[inline]
     pub fn set_it_state(&mut self, it: u8) {
-        let clear = (0xfc << 8) | (0x03 << 25);
         let bits = (u32::from(it & 0xfc) << 8) | (u32::from(it & 0x03) << 25);
-        self.cpsr = (self.cpsr & !clear) | bits;
+        self.cpsr = (self.cpsr & !CPSR_IT) | bits;
     }
 
     #[inline]
@@ -497,9 +502,8 @@ impl Cpu {
             Exception::Irq => (Mode::Irq, 0x18, self.r[15].wrapping_add(4), false),
             Exception::Fiq => (Mode::Fiq, 0x1c, self.r[15].wrapping_add(4), true),
         };
-        let clear_it = (0xfc << 8) | (0x03 << 25);
         let mut new_cpsr =
-            (old_cpsr & !(CPSR_MODE_MASK | CPSR_T | clear_it)) | (target_mode as u32) | CPSR_I;
+            (old_cpsr & !(CPSR_MODE_MASK | CPSR_T | CPSR_IT)) | (target_mode as u32) | CPSR_I;
         if mask_fiq {
             new_cpsr |= CPSR_F;
         }
