@@ -405,8 +405,8 @@ pub enum Crs {
     /// Function responds immediately with its real Vendor/Device ID.
     #[default]
     Off,
-    /// Function returns [`PCI_CRS_ID`] on Vendor/Device ID reads while virtual
-    /// time is strictly before `until_ns`.
+    /// Function returns [`PCI_CRS_ID`] on Vendor/Device ID reads until the given
+    /// number of virtual nanoseconds has elapsed since creation or the last reset.
     UntilNs(u64),
     /// Function always returns [`PCI_CRS_ID`] on Vendor/Device ID reads.
     Forever,
@@ -432,14 +432,24 @@ pub struct StrictFunctionConfig {
     pub quiesce_policy: QuiescePolicy,
 }
 
+impl StrictFunctionConfig {
+    fn sticky_status_bits(self) -> u16 {
+        self.sticky_status & STATUS_W1C_MASK
+    }
+}
+
 /// A 4 KiB PCIe function with strict W1C, BAR, CRS, and quiesce enforcement.
 pub struct StrictPcieFunction {
+    /// Live configuration. Use the strict function's setup methods to set
+    /// the pre-firmware Command, BAR addresses, and extended reset values.
     pub inner: PcieFunction,
     bdf: Bdf,
     config: StrictFunctionConfig,
     clock: Clock,
+    crs_started_ns: u64,
     crs_sv_visible: bool,
     initial_command: u16,
+    initial_config: BTreeMap<u64, (Width, u64)>,
     violations: Vec<PciViolation>,
     reads: u64,
     writes: u64,
@@ -459,18 +469,17 @@ impl StrictPcieFunction {
         clock: Clock,
     ) -> Self {
         let mut inner = PcieFunction::new(identity);
-        let sticky = config.sticky_status & STATUS_W1C_MASK;
-        if sticky != 0 {
-            let cur = inner.header.status.get();
-            inner.header.status.set(cur | sticky);
-        }
+        let status = inner.header.status.get() | config.sticky_status_bits();
+        inner.header.status.set(status);
         Self {
             inner,
             bdf,
             config,
+            crs_started_ns: clock.now(),
             clock,
             crs_sv_visible: true,
             initial_command: 0,
+            initial_config: BTreeMap::new(),
             violations: Vec::new(),
             reads: 0,
             writes: 0,
@@ -481,6 +490,14 @@ impl StrictPcieFunction {
 
     pub fn set_crs_sv_visible(&mut self, visible: bool) {
         self.crs_sv_visible = visible;
+    }
+
+    fn pending_crs_deadline(&self) -> Option<u64> {
+        let Crs::UntilNs(duration_ns) = self.config.crs else {
+            return None;
+        };
+        let deadline = self.crs_started_ns.saturating_add(duration_ns);
+        (self.clock.now() < deadline).then_some(deadline)
     }
 
     pub fn bdf(&self) -> Bdf {
@@ -500,23 +517,23 @@ impl StrictPcieFunction {
     /// Configures and assigns a 32-bit MMIO BAR.
     pub fn set_mmio32_bar(&mut self, index: usize, base: u32, size: u32) {
         self.inner.header.set_mmio_bar(index, size);
-        let offset = 0x10 + (index as u64) * 4;
-        self.inner.write(offset, Width::B4, u64::from(base));
+        let offset = BAR_OFFSET + index as u64 * BAR_BYTES;
+        self.write_initial_config(offset, Width::B4, u64::from(base));
     }
 
     /// Configures and assigns a 64-bit MMIO BAR (`index` and `index + 1`).
     pub fn set_mmio64_bar(&mut self, index: usize, base: u64, size: u32, prefetchable: bool) {
         self.inner.header.set_mmio64_bar(index, size, prefetchable);
-        let offset = 0x10 + (index as u64) * 4;
-        self.inner.write(offset, Width::B4, base & 0xffff_ffff);
-        self.inner.write(offset + 4, Width::B4, base >> 32);
+        let offset = BAR_OFFSET + index as u64 * BAR_BYTES;
+        self.write_initial_config(offset, Width::B4, base & 0xffff_ffff);
+        self.write_initial_config(offset + BAR_BYTES, Width::B4, base >> 32);
     }
 
     /// Configures and assigns an I/O BAR.
     pub fn set_io_bar(&mut self, index: usize, base: u16, size: u32) {
         self.inner.header.set_io_bar(index, size);
-        let offset = 0x10 + (index as u64) * 4;
-        self.inner.write(offset, Width::B4, u64::from(base));
+        let offset = BAR_OFFSET + index as u64 * BAR_BYTES;
+        self.write_initial_config(offset, Width::B4, u64::from(base));
     }
 
     /// Configures a Type-1 bridge's 16-bit I/O Base/Limit window (`0x1c`).
@@ -524,13 +541,18 @@ impl StrictPcieFunction {
         let base_byte = (io_base >> 8) & 0xf0;
         let limit_byte = (io_limit >> 8) & 0xf0;
         let reg = base_byte | (limit_byte << 8);
-        self.inner.write(0x1c, Width::B2, u64::from(reg));
+        self.write_initial_config(0x1c, Width::B2, u64::from(reg));
     }
 
     /// Populates a 32-bit register in PCIe extended config space (`0x100..=0xffc`).
     pub fn set_ext_dword(&mut self, offset: u64, value: u32) {
         assert!((0x100..=0xffc).contains(&offset) && offset.is_multiple_of(4));
-        self.inner.write(offset, Width::B4, u64::from(value));
+        self.write_initial_config(offset, Width::B4, u64::from(value));
+    }
+
+    fn write_initial_config(&mut self, offset: u64, width: Width, value: u64) {
+        self.inner.write(offset, width, value);
+        self.initial_config.insert(offset, (width, value));
     }
 
     pub fn command(&self) -> u16 {
@@ -593,7 +615,7 @@ impl StrictPcieFunction {
             QuiescePolicy::Ignore => {}
         }
 
-        let sticky = self.config.sticky_status & STATUS_W1C_MASK;
+        let sticky = self.config.sticky_status_bits();
         if sticky != 0 {
             let status = self.status();
             let lost = sticky & !status;
@@ -666,13 +688,11 @@ impl Device for StrictPcieFunction {
         // PCIe CRS Software Visibility applies only to reads that include both
         // Vendor ID bytes (0x00..0x02) when the upstream Root Port / Root Complex
         // has CRS Software Visibility enabled.
-        let crs_active = match self.config.crs {
-            Crs::Off => false,
-            Crs::UntilNs(until) => self.clock.now() < until,
-            Crs::Forever => true,
-        };
         let includes_vendor_id = offset == 0 && matches!(width, Width::B2 | Width::B4);
-        if includes_vendor_id && crs_active && self.crs_sv_visible {
+        if includes_vendor_id
+            && self.crs_sv_visible
+            && (self.config.crs == Crs::Forever || self.pending_crs_deadline().is_some())
+        {
             return Self::slice_dword(PCI_CRS_ID, offset, width);
         }
 
@@ -775,6 +795,24 @@ impl Device for StrictPcieFunction {
         self.inner.write(offset, width, value);
     }
 
+    fn reset(&mut self) {
+        // Keep violation history so a firmware reset cannot hide its errors.
+
+        // Initialization can return CRS again following Conventional Reset
+        // (PCIe r3.0 §§2.3.1, 6.6.1).
+        self.crs_started_ns = self.clock.now();
+        self.inner.reset();
+        // Header reset discards guest Command and Interrupt Line (PCIe r3.0
+        // §§7.5.1.1, 7.5.1.5). The strict topology overlays its configured
+        // pre-firmware state on those hardware defaults.
+        self.inner.header.command.set(self.initial_command);
+        let status = self.inner.header.status.get() | self.config.sticky_status_bits();
+        self.inner.header.status.set(status);
+        for (&offset, &(width, value)) in &self.initial_config {
+            self.inner.write(offset, width, value);
+        }
+    }
+
     fn name(&self, offset: u64) -> Option<String> {
         self.inner.name(offset)
     }
@@ -798,10 +836,8 @@ impl PciEndpoint for StrictPcieFunction {
     }
 
     fn next_tick(&self) -> NextTick {
-        match self.config.crs {
-            Crs::UntilNs(until) if self.clock.now() < until => NextTick::At(until),
-            _ => NextTick::OnAccess,
-        }
+        self.pending_crs_deadline()
+            .map_or(NextTick::OnAccess, NextTick::At)
     }
 
     fn take_violations(&mut self, _bdf: Bdf) -> Vec<EndpointViolation> {
@@ -1039,10 +1075,10 @@ impl PciFabric {
         func.inner.header.configure_type1_bridge();
         let bus_reg =
             u32::from(bdf.bus) | (u32::from(secondary) << 8) | (u32::from(subordinate) << 16);
-        func.inner.write(0x18, Width::B4, u64::from(bus_reg));
+        func.write_initial_config(0x18, Width::B4, u64::from(bus_reg));
         func.set_bridge_io_window(0xc000, 0xcfff);
         let mem_reg = ((mmio_base >> 16) & 0xfff0) | (mmio_limit & 0xfff0_0000);
-        func.inner.write(0x20, Width::B4, u64::from(mem_reg));
+        func.write_initial_config(0x20, Width::B4, u64::from(mem_reg));
         func.set_initial_command(CMD_IO_ENABLE | CMD_MEM_ENABLE | CMD_BUS_MASTER);
         self.endpoints.insert(bdf, Box::new(func));
         self.strict_function_mut(bdf).unwrap()
@@ -1588,23 +1624,82 @@ mod tests {
     }
 
     #[test]
+    fn reset_endpoints_restores_strict_function_configuration() {
+        let mut fabric = PciFabric::new();
+        let ecam = 0xb000_0000;
+        fabric.set_ecam(EcamWindow::new(ecam, 0, 0, 1));
+        let bridge = Bdf::new(0, 0x1c, 0);
+        fabric.add_bridge(
+            bridge,
+            1,
+            1,
+            0xe800_0000,
+            0xefff_ffff,
+            StrictFunctionConfig::default(),
+        );
+        let dev = fabric.add_function(
+            Bdf::new(0, 2, 0),
+            Identity::intel(0x3e9b, 0, 0x03_00_00, 0),
+            StrictFunctionConfig {
+                sticky_status: 0x8900,
+                ..StrictFunctionConfig::default()
+            },
+        );
+        dev.set_mmio64_bar(0, 0x1_e800_0000, 0x0100_0000, true);
+        dev.set_mmio32_bar(2, 0xe000_0000, 0x1_0000);
+        dev.set_io_bar(4, 0x3000, 64);
+        dev.set_ext_dword(0x100, 0x0001_0001); // AER extended capability header
+        dev.set_initial_command(CMD_IO_ENABLE | CMD_MEM_ENABLE | CMD_BUS_MASTER);
+
+        let writes = [
+            (0x04, Width::B4, 0x8900_0000), // clear Command and the W1C Status bits
+            (0x3c, Width::B1, 11),          // Interrupt Line
+            (0x10, Width::B8, 0x2_d000_0000),
+            (0x18, Width::B4, 0xd100_0000),
+            (0x20, Width::B4, 0x4000),
+            (0x100, Width::B4, 0),
+            (0x108, Width::B4, 1),
+        ];
+        let cfg = ecam + (2 << 15);
+        let read_config = |fabric: &mut PciFabric| {
+            writes.map(|(reg, width, _)| {
+                let hit = fabric.ecam_hit(cfg + reg).unwrap();
+                hit.device.read(hit.offset, width)
+            })
+        };
+        let initial = read_config(&mut fabric);
+        for (reg, width, value) in writes {
+            let hit = fabric.ecam_hit(cfg + reg).unwrap();
+            hit.device.write(hit.offset, width, value);
+        }
+        // Firmware also deconfigures the bridge; reset must make bus 1 reachable again.
+        fabric
+            .endpoint_mut(bridge)
+            .unwrap()
+            .config_mut()
+            .write(0x18, Width::B4, 0);
+        fabric.reset_endpoints();
+        assert_eq!(read_config(&mut fabric), initial);
+        assert!(fabric.mmio_forwarded(1, 0xe800_0000));
+        assert!(fabric.io_forwarded(1, 0xc000));
+    }
+
+    #[test]
     fn crs_virtual_time_until_ns_and_forever() {
         let clock = Clock::new();
         let mut fabric = PciFabric::with_clock(0, clock.clone());
         let timed_bdf = Bdf::new(0, 4, 0);
-        fabric.add_function(
-            timed_bdf,
-            Identity {
-                vendor: 0x1b21,
-                device: 0x2142,
-                class: 0x0c_03_30,
-                ..Identity::default()
-            },
-            StrictFunctionConfig {
-                crs: Crs::UntilNs(50_000_000),
-                ..StrictFunctionConfig::default()
-            },
-        );
+        let identity = Identity {
+            vendor: 0x1b21,
+            device: 0x2142,
+            class: 0x0c_03_30,
+            ..Identity::default()
+        };
+        let config = StrictFunctionConfig {
+            crs: Crs::UntilNs(50_000_000),
+            ..StrictFunctionConfig::default()
+        };
+        fabric.add_function(timed_bdf, identity, config);
         let stuck_bdf = Bdf::new(0, 5, 0);
         fabric.add_function(
             stuck_bdf,
@@ -1639,6 +1734,26 @@ mod tests {
                 .read(0x00, Width::B4),
             0x2142_1b21
         );
+
+        fabric.reset_endpoints();
+        let read_id = |fabric: &mut PciFabric| {
+            fabric
+                .strict_function_mut(timed_bdf)
+                .unwrap()
+                .read(0, Width::B4)
+        };
+        assert_eq!(read_id(&mut fabric), u64::from(PCI_CRS_ID));
+        assert_eq!(fabric.next_event_ns(), Some(100_000_000));
+        clock.advance(49_999_999);
+        assert_eq!(read_id(&mut fabric), u64::from(PCI_CRS_ID));
+        clock.advance(1);
+        assert_eq!(read_id(&mut fabric), 0x2142_1b21);
+        assert_eq!(fabric.next_event_ns(), None);
+
+        // Starting a new function after power-on also gets a full window.
+        fabric.add_function(timed_bdf, identity, config);
+        assert_eq!(read_id(&mut fabric), u64::from(PCI_CRS_ID));
+        assert_eq!(fabric.next_event_ns(), Some(150_000_000));
 
         // Crs::Forever still returns PCI_CRS_ID.
         assert_eq!(
