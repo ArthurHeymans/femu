@@ -131,7 +131,10 @@ pub fn chipset(
 #[cfg(test)]
 mod tests {
     use femu_bus::Width;
+    use femu_intel::i801::{HST_CNT, HST_STS, XMIT_SLVA};
+    use femu_intel::ich::SMBUS;
     use femu_pc::Chipset;
+    use femu_pci::CMD_IO_ENABLE;
 
     use super::*;
 
@@ -150,5 +153,48 @@ mod tests {
         assert_eq!(interrupt_pin(&mut pc), 1, "INTA# before warm reset");
         Chipset::warm_reset(&mut pc);
         assert_eq!(interrupt_pin(&mut pc), 1, "INTA# after warm reset");
+    }
+
+    #[test]
+    fn warm_reset_aborts_smbus_block_read() {
+        const SMBASE: u16 = 0x400;
+        let (mut pc, _) = chipset(
+            Vec::new(),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            LinkMode::default(),
+        );
+        let enable_smbus = |pc: &mut Gm965Ich8| {
+            for (reg, width, value) in [
+                (0x20, Width::B4, u64::from(SMBASE | 1)), // SMB_BASE
+                (0x04, Width::B2, u64::from(CMD_IO_ENABLE)),
+                (0x40, Width::B1, 1), // HOSTC.HST_EN
+            ] {
+                let hit = pc.config_southbridge(SMBUS, reg);
+                hit.device.write(hit.offset, width, value);
+            }
+        };
+        let start_block_read = |pc: &mut Gm965Ich8| {
+            let clockgen = XMIT_SLVA::ADDRESS.val(0x69) + XMIT_SLVA::READ::SET;
+            let start = HST_CNT::START::SET + HST_CNT::SMB_CMD::Block;
+            for (reg, value) in [(0x03, 0), (0x04, clockgen.value), (0x02, start.value)] {
+                let hit = pc.port(SMBASE + reg, Width::B1).expect("SMBus I/O");
+                hit.device.write(hit.offset, Width::B1, u64::from(value));
+            }
+        };
+        let status = |pc: &mut Gm965Ich8| {
+            let hit = pc.port(SMBASE, Width::B1).expect("SMBus I/O");
+            hit.device.read(hit.offset, Width::B1)
+        };
+        let block_pending = u64::from((HST_STS::HOST_BUSY::SET + HST_STS::BYTE_DONE::SET).value);
+
+        enable_smbus(&mut pc);
+        start_block_read(&mut pc);
+        assert_eq!(status(&mut pc), block_pending, "block read started");
+        Chipset::warm_reset(&mut pc);
+        enable_smbus(&mut pc);
+        assert_eq!(status(&mut pc), 0, "host status after warm reset");
+        start_block_read(&mut pc);
+        assert_eq!(status(&mut pc) & block_pending, block_pending);
     }
 }
