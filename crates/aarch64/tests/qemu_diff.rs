@@ -9,7 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use femu_aarch64::{CodeCache, Context, Cpu, Env, Exit, Features, Interrupts, SysReg, Timer};
+use femu_aarch64::{
+    CodeCache, Context, Cpu, Env, Exit, Features, Interrupts, Model, SysReg, Timer,
+};
 use femu_bus::Width;
 
 /// Encoding classes: the bits that are fixed and their values.
@@ -313,6 +315,7 @@ fn interpret(elf: &[u8], tests: &[(u32, String)]) -> Vec<u8> {
         }
     }
     let mut cpu = Cpu::new(Features {
+        model: Model::CortexA35,
         core: 0,
         reset_vector: long(24) as u64,
     });

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::cpu::{Cpu, Stop};
 use crate::decode::Invalidate;
 use crate::mmu::Kind;
-use crate::{Env, Trap};
+use crate::{Env, Features, Model, Trap};
 
 /// A system register by its encoding: `op0`, `op1`, `CRn`, `CRm`, `op2`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,6 +82,7 @@ pub(crate) mod sctlr {
 /// The registers with a behaviour. Arrays are indexed by exception level.
 #[derive(Default)]
 pub(crate) struct SysRegs {
+    model: Model,
     pub sctlr: [u64; 4],
     pub tcr: [u64; 4],
     pub ttbr0: [u64; 4],
@@ -112,37 +113,51 @@ pub(crate) struct SysRegs {
     stored: BTreeMap<SysReg, u64>,
 }
 
-/// `MIDR_EL1` of a Cortex-A35 r0p2.
-const MIDR: u64 = 0x410f_d042;
+impl Model {
+    /// `MIDR_EL1`
+    fn midr(self) -> u64 {
+        match self {
+            Self::CortexA35 => 0x410f_d042,
+            Self::CortexA53 => 0x410f_d034,
+        }
+    }
+
+    /// Whether the GIC CPU interface is in system registers.
+    fn gic_registers(self) -> bool {
+        self == Self::CortexA35
+    }
+}
+
 const SCTLR_RES1: u64 = 0x30c5_0830;
 const SCTLR_EL1_RES1: u64 = 0x30d0_0800;
 
 impl SysRegs {
-    pub fn new(core: u8, reset_vector: u64) -> Self {
-        let mpidr = 1 << 31 | u64::from(core);
+    pub fn new(features: Features) -> Self {
+        let mpidr = 1 << 31 | u64::from(features.core);
         let mut regs = Self {
+            model: features.model,
             sctlr: [0, SCTLR_EL1_RES1, SCTLR_RES1, SCTLR_RES1],
             mpidr,
             vmpidr: mpidr,
-            vpidr: MIDR,
+            vpidr: features.model.midr(),
             hypervisor_timers: 3,
             ..Self::default()
         };
         // RVBAR_EL3
         regs.stored
-            .insert(SysReg::new(3, 6, 12, 0, 1), reset_vector);
+            .insert(SysReg::new(3, 6, 12, 0, 1), features.reset_vector);
         regs
     }
 }
 
 /// Registers of the CPU that software may read but whose value is fixed.
-fn identification(reg: SysReg) -> Option<u64> {
+fn identification(model: Model, reg: SysReg) -> Option<u64> {
     Some(match reg.parts() {
-        (3, 0, 0, 0, 0) => MIDR,
+        (3, 0, 0, 0, 0) => model.midr(),
         (3, 0, 0, 0, 6) => 0,
-        // PFR0: both states at EL0 to EL3 and GICv3 system registers, as the
-        // Cortex-A35 has them. Entering AArch32 state stops the run.
-        (3, 0, 0, 4, 0) => 0x0100_2222,
+        // PFR0: both states at EL0 to EL3, and maybe GICv3 system registers.
+        // Entering AArch32 state stops the run.
+        (3, 0, 0, 4, 0) => 0x2222 | u64::from(model.gic_registers()) << 24,
         // DFR0: debug v8, PMUv3 not implemented here, 6 breakpoints.
         (3, 0, 0, 5, 0) => 0x1030_5006,
         // ISAR0: AES with PMULL, SHA1, SHA256, CRC32.
@@ -372,13 +387,16 @@ impl Cpu {
             (3, 3, 13, 0, 3) => self.el != 0,
             // CNTFRQ belongs to the highest level.
             (3, 3, 14, 0, 0) => self.el == 3,
-            _ => identification(reg).is_none(),
+            _ => identification(self.sys.model, reg).is_none(),
         }
     }
 
     /// Refuses or traps accesses that this level may not make.
     fn check_register(&self, reg: SysReg, rt: u8, read: bool) -> Result<(), Box<Stop>> {
         self.check_access(reg)?;
+        if Self::is_gic(reg) && !self.sys.model.gic_registers() {
+            return Err(Stop::undefined());
+        }
         let trap = match reg.parts() {
             (3, 3, 4, 2, 1) if self.el == 0 && !self.el0_may(sctlr::UMA) => Some(1),
             (3, 3, 4, 4, 0 | 1) => return self.check_fp(),
@@ -440,7 +458,7 @@ impl Cpu {
             _ => {
                 if let Some(value) = self.plain(reg) {
                     *value
-                } else if let Some(value) = identification(reg) {
+                } else if let Some(value) = identification(self.sys.model, reg) {
                     value
                 } else {
                     let value = self.sys.stored.get(&reg).copied();
