@@ -125,48 +125,57 @@ impl F80 {
 
     /// The nearest `f64`.
     pub(crate) fn to_f64(self) -> f64 {
+        f64::from_bits(self.narrow(Format::DOUBLE, 0))
+    }
+
+    /// The number in `format`, rounded once as the rounding control `rc` says.
+    pub(crate) fn narrow(self, format: Format, rc: u8) -> u64 {
+        let Format {
+            fraction_bits,
+            max_exponent,
+        } = format;
         let negative = self.sign_exponent & SIGN != 0;
-        let sign = if negative { -1.0 } else { 1.0 };
-        let mant = self.significand;
-        let exp = i32::from(self.sign_exponent & MAX_EXPONENT);
-        if mant == 0 && exp == 0 {
-            return sign * 0.0;
-        }
-        if exp == i32::from(MAX_EXPONENT) {
-            let fraction = (mant & !INTEGER_BIT) >> 11;
-            return if mant == INTEGER_BIT {
-                sign * f64::INFINITY
-            } else {
-                let quiet = f64::INFINITY.to_bits() | 1 << 51 | fraction;
-                f64::from_bits(u64::from(negative) << 63 | quiet)
-            };
-        }
-        let bias = if exp == 0 {
-            EXPONENT_BIAS - 1
+        let infinity = max_exponent << fraction_bits;
+        let exponent = self.sign_exponent & MAX_EXPONENT;
+        // Of the format's normal numbers, the smallest have exponent 0 here.
+        let scale = i32::from(exponent) - EXPONENT_BIAS + format.bias() - 1;
+        let magnitude = if exponent == MAX_EXPONENT {
+            infinity | (self.significand & !INTEGER_BIT) >> (63 - fraction_bits)
         } else {
-            EXPONENT_BIAS
+            // The significand to keep, above the 64 bits rounded away.
+            let shift = (63 - fraction_bits).saturating_add_signed((-scale).max(0));
+            let exact = match shift {
+                0..=64 => u128::from(self.significand) << 64 >> shift,
+                _ => u128::from(self.significand != 0),
+            };
+            let (kept, lost) = ((exact >> 64) as u64, exact as u64);
+            let up = match rc {
+                0 => lost > 1 << 63 || lost == 1 << 63 && kept & 1 != 0,
+                1 => negative && lost != 0,
+                2 => !negative && lost != 0,
+                _ => false,
+            };
+            // The integer bit, and a carry out of the fraction, add one to
+            // the exponent.
+            let finite = (scale.max(0) as u64) << fraction_bits;
+            if scale < max_exponent as i32 && finite + kept + u64::from(up) < infinity {
+                finite + kept + u64::from(up)
+            } else {
+                let away = match rc {
+                    0 => true,
+                    1 => negative,
+                    2 => !negative,
+                    _ => false,
+                };
+                infinity - u64::from(!away)
+            }
         };
-        let mut e = exp - bias - 63;
-        if e < -2000 {
-            return sign * 0.0;
+        let sign = (max_exponent + 1) << fraction_bits;
+        if negative {
+            sign | magnitude
+        } else {
+            magnitude
         }
-        if e > 2000 {
-            return sign * f64::INFINITY;
-        }
-        // Scale in steps so values near f64's subnormal range (e.g. 2^-1020)
-        // do not underflow the intermediate power-of-two factor to 0.0.
-        let mut val = mant as f64;
-        while e < -1022 {
-            let step = (e + 1022).max(-1022);
-            val *= 2.0f64.powi(step);
-            e -= step;
-        }
-        while e > 1023 {
-            let step = (e - 1023).min(1023);
-            val *= 2.0f64.powi(step);
-            e -= step;
-        }
-        sign * val * 2.0f64.powi(e)
     }
 }
 
@@ -343,10 +352,10 @@ impl From<i64> for F80 {
 /// The x87 state, which is also the MMX state.
 ///
 /// Registers hold all 80 bits, so loads, exchanges, 80-bit stores and saved
-/// images are exact, and so are compares. Arithmetic rounds the significand to
-/// 53 bits, whatever the precision control says. Conversions to integers go
-/// through `f64`. Exceptions are never delivered: an invalid operation always
-/// has its masked response.
+/// images are exact, and so are compares. Narrower stores round once.
+/// Arithmetic rounds the significand to 53 bits, whatever the precision
+/// control says. Conversions to integers go through `f64`. Exceptions are
+/// never delivered: an invalid operation always has its masked response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fpu {
     pub control: u16,

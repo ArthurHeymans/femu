@@ -305,17 +305,22 @@ mod host {
         available: [u128; 6],
     }
 
-    /// TOP, C1, SF and IE. C0, C2 and C3 are undefined after most x87
+    /// TOP, SF and IE. C0, C2 and C3 are undefined after most x87
     /// instructions.
-    const X87_STATUS: u16 = 7 << 11 | 1 << 9 | 1 << 6 | 1;
+    const X87_STATUS: u16 = 7 << 11 | SF | 1;
+    const SF: u16 = 1 << 6;
+    /// Tells an overflow from an underflow after a stack fault. Otherwise it
+    /// is how a result was rounded, which the interpreter does not say.
+    const C1: u16 = 1 << 9;
 
     impl Fxsave {
         /// What the interpreter models: no last instruction and operand, and
         /// the XMM registers are compared on their own.
         fn modelled(&self) -> Self {
+            let c1 = if self.status & SF != 0 { C1 } else { 0 };
             Self {
                 control: self.control,
-                status: self.status & X87_STATUS,
+                status: self.status & (X87_STATUS | c1),
                 tag: self.tag,
                 st: self.st.map(|st| st & ((1 << 80) - 1)),
                 ..Self::default()
@@ -400,8 +405,8 @@ mod host {
             || instr.flow_control() != iced_x86::FlowControl::Next
     }
 
-    /// The x87 instructions that do not round: the interpreter computes with
-    /// 53-bit significands and raises no precision exception.
+    /// The x87 instructions without arithmetic, for which the interpreter has
+    /// only 53-bit significands.
     fn moves_x87(instr: &Instruction) -> bool {
         use Code as C;
         matches!(
@@ -417,6 +422,10 @@ mod host {
                 | C::Fild_m64int
                 | C::Fst_sti
                 | C::Fstp_sti
+                | C::Fst_m32fp
+                | C::Fst_m64fp
+                | C::Fstp_m32fp
+                | C::Fstp_m64fp
                 | C::Fstp_m80fp
                 | C::Fxch_st0_sti
                 | C::Fchs
@@ -625,14 +634,23 @@ mod host {
             }
         }
         state.fx = Fxsave {
-            control: 0x037f,
+            control: 0x037f | (rng.next() as u16 & 3) << 10,
             status: (rng.next() as u16 & 7) << 11,
             tag: rng.next() as u8,
             mxcsr: 0x1f80,
             ..Fxsave::default()
         };
         for st in &mut state.fx.st {
-            *st = u128::from(rng.value(style)) | u128::from(rng.next() as u16) << 64;
+            let r = rng.next() as u16;
+            // Any exponent, or one near where a narrower format overflows,
+            // turns subnormal or reaches zero.
+            let limits = [128, -126, -149, 1024, -1022, -1074];
+            let exponent = match limits.get(rng.next() as usize % 12) {
+                Some(limit) => (16383 + limit) as u16 + r % 8 - 4,
+                None => r & 0x7fff,
+            };
+            let sign_exponent = r & 0x8000 | exponent;
+            *st = u128::from(rng.value(style)) | u128::from(sign_exponent) << 64;
         }
     }
 

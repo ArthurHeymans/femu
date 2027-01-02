@@ -346,6 +346,28 @@ fn x87_arithmetic_has_the_range_of_an_80_bit_number() {
     assert_eq!(env.ram[0x2010..0x201a], [0; 10]);
 }
 
+/// Both numbers are just below the middle of two results. Rounding to 53 bits
+/// on the way would put them on it, and then up to the even one.
+#[test]
+fn x87_stores_round_once() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.fld(tword_ptr(0x1000))?;
+        a.fstp(qword_ptr(0x2000))?;
+        a.fld(tword_ptr(0x1010))?;
+        a.fstp(dword_ptr(0x2008))?;
+        a.hlt()?;
+        Ok(())
+    });
+    // A subnormal f64, and 1 + 1.5 * 2^-23.
+    env.ram[0x1000..0x1008].copy_from_slice(&0x8000_0000_0017_ffffu64.to_le_bytes());
+    env.ram[0x1008..0x100a].copy_from_slice(&(16383 - 1031u16).to_le_bytes());
+    env.ram[0x1010..0x1018].copy_from_slice(&0x8000_017f_ffff_ffffu64.to_le_bytes());
+    env.ram[0x1018..0x101a].copy_from_slice(&16383u16.to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(env.ram[0x2000..0x2008], 0x0800_0000_0001u64.to_le_bytes());
+    assert_eq!(env.ram[0x2008..0x200c], 0x3f80_0001u32.to_le_bytes());
+}
+
 /// PUNPCKxx and PSHUFB share mnemonics between their MMX and XMM forms. The
 /// MMX form works on 8 bytes and leaves the XMM register of that number alone.
 #[test]
