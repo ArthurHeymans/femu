@@ -1,11 +1,13 @@
-//! RV32IMC interpreter with the machine mode of the lowRISC Ibex core.
+//! RISC-V interpreters: RV32IMC with the machine mode of the lowRISC Ibex, and
+//! the 64-bit T-Head C906 in [`c906`].
 //!
-//! The core reaches memory and interrupts only through [`Env`]. Ibex differs
+//! The Ibex reaches memory and interrupts only through [`Env`]. Ibex differs
 //! from a generic RISC-V core in ways firmware notices: `mtvec` is always
 //! vectored, and it has fifteen fast local interrupts above the standard ones.
 
 #![forbid(unsafe_code)]
 
+pub mod c906;
 mod compressed;
 mod cpu;
 mod csr;
@@ -20,7 +22,7 @@ pub use csr::{Csrs, Interrupt};
 #[derive(Debug)]
 pub enum Trap {
     Unimplemented(String),
-    FetchedUnmapped(u32),
+    FetchedUnmapped(u64),
 }
 
 /// The bus and the interrupt inputs of a hart.

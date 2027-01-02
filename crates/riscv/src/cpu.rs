@@ -70,10 +70,10 @@ impl Cpu {
         let pc = self.pc;
         env.begin(pc);
         self.csrs.count();
-        let low = env.fetch(pc).ok_or(Trap::FetchedUnmapped(pc))?;
+        let low = env.fetch(pc).ok_or(Trap::FetchedUnmapped(pc.into()))?;
         let (word, length) = if low & 3 == 3 {
             let next = pc.wrapping_add(2);
-            let high = env.fetch(next).ok_or(Trap::FetchedUnmapped(next))?;
+            let high = env.fetch(next).ok_or(Trap::FetchedUnmapped(next.into()))?;
             (Some(u32::from(high) << 16 | u32::from(low)), 4)
         } else {
             (expand(low), 2)

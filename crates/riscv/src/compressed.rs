@@ -1,4 +1,4 @@
-//! Expansion of the 16-bit instructions of the C extension.
+//! Expansion of the 16-bit instructions of the C extension, for RV32 and RV64.
 
 /// `value[hi:lo]` moved to bit `at`.
 fn bits(value: u16, hi: u32, lo: u32, at: u32) -> u32 {
@@ -41,8 +41,52 @@ fn branch(offset: u32, rs1: u32, funct3: u32) -> u32 {
         | 0x63
 }
 
-/// The 32-bit instruction that `c` stands for, or `None` if it is reserved
-/// or belongs to an extension the core lacks.
+/// The 32-bit instruction that `c` stands for on RV64 with the D extension, or
+/// `None` if it is reserved. Most are as on RV32.
+pub fn expand64(c: u16) -> Option<u32> {
+    let rd_low = bits(c, 4, 2, 0) + 8;
+    let rs1_low = bits(c, 9, 7, 0) + 8;
+    let rd = bits(c, 11, 7, 0);
+    let rs2 = bits(c, 6, 2, 0);
+    let imm6 = sign_extend(bits(c, 12, 12, 5) | bits(c, 6, 2, 0), 6) & 0xfff;
+    let shift = bits(c, 12, 12, 5) | bits(c, 6, 2, 0);
+    let offset = bits(c, 12, 10, 3) | bits(c, 6, 5, 6);
+    let from_stack = bits(c, 12, 12, 5) | bits(c, 6, 5, 3) | bits(c, 4, 2, 6);
+    let to_stack = bits(c, 12, 10, 3) | bits(c, 9, 7, 6);
+    // The opcodes of the floating-point loads and stores.
+    const LOAD_FP: u32 = 0x07;
+    const STORE_FP: u32 = 0x27 ^ 0x23;
+
+    Some(match (c & 3, c >> 13) {
+        // c.fld, c.ld, c.fsd, c.sd
+        (0, 1) => i_type(offset, rs1_low, 3, rd_low, LOAD_FP),
+        (0, 3) => i_type(offset, rs1_low, 3, rd_low, 0x03),
+        (0, 5) => s_type(offset, rd_low, rs1_low, 3) | STORE_FP,
+        (0, 7) => s_type(offset, rd_low, rs1_low, 3),
+        // c.addiw
+        (1, 1) if rd == 0 => return None,
+        (1, 1) => i_type(imm6, rd, 0, rd, 0x1b),
+        // c.srli, c.srai, c.subw, c.addw
+        (1, 4) => match (bits(c, 11, 10, 0), bits(c, 12, 12, 0), bits(c, 6, 5, 0)) {
+            (0, ..) => i_type(shift, rs1_low, 5, rs1_low, 0x13),
+            (1, ..) => i_type(shift | 0x400, rs1_low, 5, rs1_low, 0x13),
+            (3, 1, 0) => r_type(0x20, rd_low, rs1_low, 0, rs1_low) | 8,
+            (3, 1, 1) => r_type(0, rd_low, rs1_low, 0, rs1_low) | 8,
+            _ => return expand(c),
+        },
+        // c.slli, c.fldsp, c.ldsp, c.fsdsp, c.sdsp
+        (2, 0) => i_type(shift, rd, 1, rd, 0x13),
+        (2, 1) => i_type(from_stack, 2, 3, rd, LOAD_FP),
+        (2, 3) if rd == 0 => return None,
+        (2, 3) => i_type(from_stack, 2, 3, rd, 0x03),
+        (2, 5) => s_type(to_stack, rs2, 2, 3) | STORE_FP,
+        (2, 7) => s_type(to_stack, rs2, 2, 3),
+        _ => return expand(c),
+    })
+}
+
+/// The 32-bit instruction that `c` stands for on RV32, or `None` if it is
+/// reserved or belongs to an extension the core lacks.
 pub fn expand(c: u16) -> Option<u32> {
     // Registers in the three-bit fields are x8 to x15.
     let rd_low = bits(c, 4, 2, 0) + 8;
