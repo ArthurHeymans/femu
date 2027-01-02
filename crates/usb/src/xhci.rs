@@ -10,6 +10,7 @@ use femu_pci::{Identity, PcieFunction};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use crate::bus::{ControlPipe, PortOwner, SetupPacket, SharedBus, TransferResult, UsbBus};
+use crate::registers::DwordWrite;
 use crate::violation::Violation;
 
 #[path = "xhci_wire.rs"]
@@ -1846,142 +1847,176 @@ impl Device for XhciController {
         (u64::from(val) >> shift) & width.mask()
     }
 
+    /// A qword write is two dword writes, the low one first. Software writes the
+    /// 64-bit registers in one of these two ways (xHCI 1.2 §5.1).
     fn write(&mut self, offset: u64, width: Width, value: u64) {
-        if width == Width::B8 {
-            self.write(offset, Width::B4, value & 0xffff_ffff);
-            self.write(offset + 4, Width::B4, value >> 32);
-            return;
-        }
-        let val = value as u32;
         let layout = self.config.layout;
         let leg_offset = layout.xecp_offset + layout.xecp_stride * 2;
-        let op = offset.checked_sub(layout.cap_len);
-        match offset {
-            _ if op == Some(0x00) => {
-                if Reg::<u32, UsbCmd::Register>::new(val).is_set(UsbCmd::HCRST) {
-                    self.hcrst();
-                } else {
-                    self.set_usbcmd(val);
-                }
-            }
-            _ if op == Some(0x04) => {
-                let w1c = val & (UsbSts::HSE::SET.value | UsbSts::EINT::SET.value);
-                let next = self.usbsts_w1c.get() & !w1c;
-                self.usbsts_w1c.set(next);
-            }
-            _ if op == Some(0x14) => self.dnctrl = val,
-            _ if op == Some(0x18) => {
-                self.crcr = (self.crcr & 0xffff_ffff_0000_0000) | u64::from(val);
-                self.cmd_dequeue = self.crcr & !0x3f;
-                self.cmd_cycle = self.crcr & 1 != 0;
-            }
-            _ if op == Some(0x1c) => {
-                self.crcr = (self.crcr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                self.cmd_dequeue = self.crcr & !0x3f;
-            }
-            _ if op == Some(0x30) => {
-                self.dcbaap = (self.dcbaap & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f);
-            }
-            _ if op == Some(0x34) => {
-                self.dcbaap = (self.dcbaap & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-            }
-            _ if op == Some(0x38) => self.max_slots_en = (val & 0xff) as u8,
-            r if (layout.port_base
-                ..layout.port_base + u64::from(self.config.total_ports()) * 0x10)
-                .contains(&r) =>
-            {
-                let port_idx = ((r - layout.port_base) / 0x10) as usize;
-                if (r - layout.port_base).is_multiple_of(0x10) {
-                    self.write_portsc(port_idx, val);
-                }
-            }
-            r if self.config.bios_owned_handoff && (leg_offset..leg_offset + 4).contains(&r) => {
-                let shift = (r - leg_offset) * 8;
-                let os_owned = ((val << shift) & (1 << 24)) != 0;
-                if os_owned {
-                    self.usblegsup = (self.usblegsup | (1 << 24)) & !(1 << 16);
-                }
-            }
-            r if r == layout.rts_offset + 0x20 => {
-                // IP (bit 0) is W1C; IE (bit 1) is RW.
-                let next = Reg::<u32, Iman::Register>::new(val);
-                let keep_ip = self.iman.is_set(Iman::IP) && !next.is_set(Iman::IP);
-                self.set_iman(
-                    (Iman::IP.val(u32::from(keep_ip)) + Iman::IE.val(next.read(Iman::IE))).value,
-                );
-            }
-            r if r == layout.rts_offset + 0x24 => self.imod = val,
-            r if r == layout.rts_offset + 0x28 => self.erstsz = val & 0xffff,
-            r if r == layout.rts_offset + 0x30 => {
-                self.erstba = (self.erstba & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f);
-                self.event_ring_base = 0;
-            }
-            r if r == layout.rts_offset + 0x34 => {
-                self.erstba = (self.erstba & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                self.event_ring_base = 0;
-            }
-            r if r == layout.rts_offset + 0x38 => {
-                // ERDP.EHB (bit 3) is separate from IMAN.IP (bit 0); EHB is not latched.
-                self.erdp = (self.erdp & 0xffff_ffff_0000_0000) | u64::from(val & !0xf);
-                let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
-                if self.erdp == enq_addr {
-                    self.events_since_erdp = 0;
-                }
-            }
-            r if r == layout.rts_offset + 0x3c => {
-                self.erdp = (self.erdp & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
-                let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
-                if self.erdp == enq_addr {
-                    self.events_since_erdp = 0;
-                }
-            }
-            r if (layout.db_offset..layout.db_offset + 0x400).contains(&r) => {
-                let slot_id = ((r - layout.db_offset) / 4) as u8;
-                let target = (val & 0xff) as u8;
-                if !self.usbcmd.is_set(UsbCmd::RS) {
-                    self.violations
-                        .push(Violation::XhciDoorbellWhileHalted { slot_id, target });
-                } else if slot_id == 0 {
-                    self.pending_cmd_doorbell = true;
-                } else if let Some(dci) = Dci::new(target)
-                    && let Some(ep) = endpoint(&mut self.slots, slot_id, dci)
-                {
-                    match ep.state {
-                        EpState::Idle => ep.state = EpState::Running,
-                        EpState::Stopped => ep.state = EpState::Restarting,
-                        _ => {}
+        for write in DwordWrite::split(offset, width, value) {
+            let op = write.at.checked_sub(layout.cap_len);
+            match write.at {
+                _ if op == Some(0x00) => {
+                    let command = write.apply(self.usbcmd.get(), u32::MAX, 0);
+                    if Reg::<u32, UsbCmd::Register>::new(command).is_set(UsbCmd::HCRST) {
+                        self.hcrst();
+                    } else {
+                        self.set_usbcmd(command);
                     }
                 }
-            }
-            _r if layout
-                .vendor_range
-                .is_some_and(|(s, e)| offset >= s && offset + width.bytes() <= e) =>
-            {
-                let cfg1 = u64::from(SPT_DUAL_ROLE_CFG1);
-                // DUAL_ROLE_CFG1 is read-only status derived from DUAL_ROLE_CFG0.
-                self.vendor_regs.write_with(offset, width, value, |addr| {
-                    !(cfg1..cfg1 + 4).contains(&u64::from(addr))
-                });
-                if offset <= u64::from(SPT_DUAL_ROLE_CFG0) + 3
-                    && offset + width.bytes() > u64::from(SPT_DUAL_ROLE_CFG0)
-                {
-                    let cfg0 = self.vendor_regs.get_u32(SPT_DUAL_ROLE_CFG0);
-                    let host_active = if cfg0 & SPT_DUAL_ROLE_SW != 0 {
-                        cfg0 & SPT_DUAL_ROLE_ID == 0
-                    } else {
-                        true
-                    };
-                    self.vendor_regs.set_u32(
-                        SPT_DUAL_ROLE_CFG1,
-                        if host_active {
-                            SPT_DUAL_ROLE_HOST_ACTIVE
-                        } else {
-                            0
-                        },
-                    );
+                _ if op == Some(0x04) => {
+                    let w1c = UsbSts::HSE::SET.value | UsbSts::EINT::SET.value;
+                    let next = write.apply(self.usbsts_w1c.get(), 0, w1c);
+                    self.usbsts_w1c.set(next);
                 }
+                // xHCI 1.2 §5.4.4: "This register shall be written as a Dword."
+                _ if op == Some(0x14) => {
+                    if let Some(val) = write.whole("xHCI DNCTRL", &mut self.violations) {
+                        self.dnctrl = val;
+                    }
+                }
+                _ if op == Some(0x18) => {
+                    let Some(val) = write.whole("xHCI CRCR", &mut self.violations) else {
+                        continue;
+                    };
+                    self.crcr = (self.crcr & 0xffff_ffff_0000_0000) | u64::from(val);
+                    self.cmd_dequeue = self.crcr & !0x3f;
+                    self.cmd_cycle = self.crcr & 1 != 0;
+                }
+                _ if op == Some(0x1c) => {
+                    let Some(val) = write.whole("xHCI CRCR", &mut self.violations) else {
+                        continue;
+                    };
+                    self.crcr = (self.crcr & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                    self.cmd_dequeue = self.crcr & !0x3f;
+                }
+                _ if op == Some(0x30) => {
+                    let Some(val) = write.whole("xHCI DCBAAP", &mut self.violations) else {
+                        continue;
+                    };
+                    self.dcbaap = (self.dcbaap & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f);
+                }
+                _ if op == Some(0x34) => {
+                    let Some(val) = write.whole("xHCI DCBAAP", &mut self.violations) else {
+                        continue;
+                    };
+                    self.dcbaap = (self.dcbaap & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                }
+                _ if op == Some(0x38) => {
+                    self.max_slots_en = write.apply(self.max_slots_en.into(), 0xff, 0) as u8
+                }
+                r if (layout.port_base
+                    ..layout.port_base + u64::from(self.config.total_ports()) * 0x10)
+                    .contains(&r) =>
+                {
+                    let port_idx = ((r - layout.port_base) / 0x10) as usize;
+                    if (r - layout.port_base).is_multiple_of(0x10) {
+                        // Every bit that the model acts on does so when written as one.
+                        self.write_portsc(port_idx, write.value());
+                    }
+                }
+                r if self.config.bios_owned_handoff && r == leg_offset => {
+                    let os_owned = write.value() & (1 << 24) != 0;
+                    if os_owned {
+                        self.usblegsup = (self.usblegsup | (1 << 24)) & !(1 << 16);
+                    }
+                }
+                r if r == layout.rts_offset + 0x20 => {
+                    // IP (bit 0) is W1C; IE (bit 1) is RW.
+                    let (ip, ie) = (Iman::IP::SET.value, Iman::IE::SET.value);
+                    self.set_iman(write.apply(self.iman.get(), ie, ip));
+                }
+                r if r == layout.rts_offset + 0x24 => {
+                    self.imod = write.apply(self.imod, u32::MAX, 0)
+                }
+                r if r == layout.rts_offset + 0x28 => {
+                    self.erstsz = write.apply(self.erstsz, 0xffff, 0)
+                }
+                r if r == layout.rts_offset + 0x30 => {
+                    let Some(val) = write.whole("xHCI ERSTBA", &mut self.violations) else {
+                        continue;
+                    };
+                    self.erstba = (self.erstba & 0xffff_ffff_0000_0000) | u64::from(val & !0x3f);
+                    self.event_ring_base = 0;
+                }
+                r if r == layout.rts_offset + 0x34 => {
+                    let Some(val) = write.whole("xHCI ERSTBA", &mut self.violations) else {
+                        continue;
+                    };
+                    self.erstba = (self.erstba & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                    self.event_ring_base = 0;
+                }
+                r if r == layout.rts_offset + 0x38 => {
+                    let Some(val) = write.whole("xHCI ERDP", &mut self.violations) else {
+                        continue;
+                    };
+                    // ERDP.EHB (bit 3) is separate from IMAN.IP (bit 0); EHB is not latched.
+                    self.erdp = (self.erdp & 0xffff_ffff_0000_0000) | u64::from(val & !0xf);
+                    let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
+                    if self.erdp == enq_addr {
+                        self.events_since_erdp = 0;
+                    }
+                }
+                r if r == layout.rts_offset + 0x3c => {
+                    let Some(val) = write.whole("xHCI ERDP", &mut self.violations) else {
+                        continue;
+                    };
+                    self.erdp = (self.erdp & 0x0000_0000_ffff_ffff) | (u64::from(val) << 32);
+                    let enq_addr = self.event_ring_base + u64::from(self.event_enqueue) * 16;
+                    if self.erdp == enq_addr {
+                        self.events_since_erdp = 0;
+                    }
+                }
+                r if (layout.db_offset..layout.db_offset + 0x400).contains(&r) => {
+                    // xHCI 1.2 §5.6: "using only Dword accesses."
+                    let Some(val) = write.whole("xHCI doorbell", &mut self.violations) else {
+                        continue;
+                    };
+                    let slot_id = ((r - layout.db_offset) / 4) as u8;
+                    let target = (val & 0xff) as u8;
+                    if !self.usbcmd.is_set(UsbCmd::RS) {
+                        self.violations
+                            .push(Violation::XhciDoorbellWhileHalted { slot_id, target });
+                    } else if slot_id == 0 {
+                        self.pending_cmd_doorbell = true;
+                    } else if let Some(dci) = Dci::new(target)
+                        && let Some(ep) = endpoint(&mut self.slots, slot_id, dci)
+                    {
+                        match ep.state {
+                            EpState::Idle => ep.state = EpState::Running,
+                            EpState::Stopped => ep.state = EpState::Restarting,
+                            _ => {}
+                        }
+                    }
+                }
+                r if layout
+                    .vendor_range
+                    .is_some_and(|(s, e)| (s..e).contains(&r)) =>
+                {
+                    let reg = r as u32;
+                    // DUAL_ROLE_CFG1 is read-only status derived from DUAL_ROLE_CFG0.
+                    if reg != SPT_DUAL_ROLE_CFG1 {
+                        let old = self.vendor_regs.get_u32(reg);
+                        self.vendor_regs.set_u32(reg, write.apply(old, u32::MAX, 0));
+                    }
+                    if reg == SPT_DUAL_ROLE_CFG0 {
+                        let cfg0 = self.vendor_regs.get_u32(SPT_DUAL_ROLE_CFG0);
+                        let host_active = if cfg0 & SPT_DUAL_ROLE_SW != 0 {
+                            cfg0 & SPT_DUAL_ROLE_ID == 0
+                        } else {
+                            true
+                        };
+                        self.vendor_regs.set_u32(
+                            SPT_DUAL_ROLE_CFG1,
+                            if host_active {
+                                SPT_DUAL_ROLE_HOST_ACTIVE
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -1999,6 +2034,7 @@ impl Device for XhciController {
         self.hcrst();
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

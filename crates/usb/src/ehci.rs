@@ -5,6 +5,7 @@ use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
 use crate::bus::{PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::registers::DwordWrite;
 use crate::transaction::{self, Endpoints, Pid, Target};
 use crate::violation::Violation;
 
@@ -1073,58 +1074,80 @@ impl Device for EhciController {
         (u64::from(val) >> shift) & width.mask()
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let val = value as u32;
-        match offset {
-            0x20 => {
-                let command = Reg::<u32, UsbCmd::Register>::new(val);
-                if command.is_set(UsbCmd::HOST_RESET) {
-                    if self.usbcmd.is_set(UsbCmd::RUN) {
-                        self.violations.push(Violation::EhciHcresetWhileRunning);
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        for write in DwordWrite::split(offset, width, value) {
+            match write.at {
+                0x20 => {
+                    let command = write.apply(self.usbcmd.get(), u32::MAX, 0);
+                    let command = Reg::<u32, UsbCmd::Register>::new(command);
+                    if command.is_set(UsbCmd::HOST_RESET) {
+                        if self.usbcmd.is_set(UsbCmd::RUN) {
+                            self.violations.push(Violation::EhciHcresetWhileRunning);
+                        }
+                        self.hcreset();
+                    } else {
+                        self.advance_frames();
+                        if command.is_set(UsbCmd::RUN) && !self.usbcmd.is_set(UsbCmd::RUN) {
+                            // The microframe starts when the controller does.
+                            self.last_frame_ns = self.clock.now();
+                        }
+                        self.usbcmd = command;
                     }
-                    self.hcreset();
-                } else {
-                    self.advance_frames();
-                    if command.is_set(UsbCmd::RUN) && !self.usbcmd.is_set(UsbCmd::RUN) {
-                        // The microframe starts when the controller does.
-                        self.last_frame_ns = self.clock.now();
-                    }
-                    self.usbcmd = command;
                 }
-            }
-            0x24 => {
-                let status = self.usbsts_w1c.get() & !(val & INTERRUPTS);
-                self.usbsts_w1c.set(status);
-                self.update_irq();
-            }
-            0x28 => {
-                self.usbintr = val & INTERRUPTS;
-                self.update_irq();
-            }
-            0x2c => self.frindex = val & 0x3fff,
-            0x30 => self.ctrldssegment = val,
-            0x34 => self.periodiclistbase = val & !0xfff,
-            0x38 => self.asynclistaddr = val & LINK_ADDRESS,
-            0x60 => {
-                let prev = self.configflag & 1;
-                self.configflag = val & 1;
-                if prev == 0 && self.configflag == 1 {
-                    let mut bus = self.bus.borrow_mut();
-                    for i in 0..usize::from(self.config.num_ports) {
-                        if bus
-                            .ports
-                            .get(i)
-                            .is_some_and(|p| matches!(p.owner, PortOwner::Companion(_)))
-                        {
-                            bus.set_owner(i, PortOwner::Ehci);
+                0x24 => {
+                    let status = write.apply(self.usbsts_w1c.get(), 0, INTERRUPTS);
+                    self.usbsts_w1c.set(status);
+                    self.update_irq();
+                }
+                0x28 => {
+                    self.usbintr = write.apply(self.usbintr, INTERRUPTS, 0);
+                    self.update_irq();
+                }
+                // EHCI 1.0 §2.3.4 to §2.3.7: "Writes must be DWord Writes."
+                0x2c => {
+                    if let Some(val) = write.whole("EHCI FRINDEX", &mut self.violations) {
+                        self.frindex = val & 0x3fff;
+                    }
+                }
+                0x30 => {
+                    if let Some(val) = write.whole("EHCI CTRLDSSEGMENT", &mut self.violations) {
+                        self.ctrldssegment = val;
+                    }
+                }
+                0x34 => {
+                    if let Some(val) = write.whole("EHCI PERIODICLISTBASE", &mut self.violations) {
+                        self.periodiclistbase = val & !0xfff;
+                    }
+                }
+                0x38 => {
+                    if let Some(val) = write.whole("EHCI ASYNCLISTADDR", &mut self.violations) {
+                        self.asynclistaddr = val & LINK_ADDRESS;
+                    }
+                }
+                0x60 => {
+                    let prev = self.configflag & 1;
+                    self.configflag = write.apply(self.configflag, 1, 0);
+                    if prev == 0 && self.configflag == 1 {
+                        let mut bus = self.bus.borrow_mut();
+                        for i in 0..usize::from(self.config.num_ports) {
+                            if bus
+                                .ports
+                                .get(i)
+                                .is_some_and(|p| matches!(p.owner, PortOwner::Companion(_)))
+                            {
+                                bus.set_owner(i, PortOwner::Ehci);
+                            }
                         }
                     }
                 }
+                off if (0x64..0x64 + u64::from(self.config.num_ports) * 4).contains(&off) => {
+                    let index = ((off - 0x64) / 4) as usize;
+                    let changes = PortSc::CONNECT_CHANGE::SET + PortSc::ENABLE_CHANGE::SET;
+                    let old = self.read_portsc(index) & !changes.value;
+                    self.write_portsc(index, write.apply(old, u32::MAX, 0));
+                }
+                _ => {}
             }
-            off if (0x64..0x64 + u64::from(self.config.num_ports) * 4).contains(&off) => {
-                self.write_portsc(((off - 0x64) / 4) as usize, val);
-            }
-            _ => {}
         }
     }
 

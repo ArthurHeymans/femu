@@ -1,10 +1,12 @@
 //! Strict UHCI (USB 1.1) host controller model with shared topology and 1 ms frame timing.
 
+use femu_bus::block::Write;
 use femu_bus::{Clock, Device, DmaBus, DmaConfig, DmaPort, Line, Reg, Width};
 use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
 use crate::bus::{PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::registers::covers;
 use crate::transaction::{self, Endpoints, Pid, Target};
 use crate::violation::Violation;
 
@@ -488,31 +490,57 @@ impl Device for UhciController {
         r.finish(0)
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        match offset {
-            0x00 => {
-                let cmd = Reg::<u16, UsbCmd::Register>::new(value as u16);
-                if cmd.is_set(UsbCmd::HOST_RESET) || cmd.is_set(UsbCmd::GLOBAL_RESET) {
-                    self.hcreset();
-                } else {
-                    self.usbcmd = cmd;
-                }
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let write = Write::new(offset, width, value);
+        if let Some(part) = write.part(0x00, 2) {
+            let cmd = part.apply(self.usbcmd.get().into(), 0xffff, 0);
+            let cmd = Reg::<u16, UsbCmd::Register>::new(cmd as u16);
+            if cmd.is_set(UsbCmd::HOST_RESET) || cmd.is_set(UsbCmd::GLOBAL_RESET) {
+                self.hcreset();
+            } else {
+                self.usbcmd = cmd;
             }
-            0x02 => {
-                let status = self.usbsts_w1c.get() & !(value as u16 & USBSTS_W1C_MASK);
-                self.usbsts_w1c.set(status);
-                self.update_irq();
+        }
+        if let Some(part) = write.part(0x02, 2) {
+            let status = part.apply(self.usbsts_w1c.get().into(), 0, USBSTS_W1C_MASK.into());
+            self.usbsts_w1c.set(status as u16);
+            self.update_irq();
+        }
+        if let Some(part) = write.part(0x04, 2) {
+            let enabled = part.apply(self.usbintr.get().into(), USBINTR_MASK.into(), 0);
+            self.usbintr.set(enabled as u16);
+            self.update_irq();
+        }
+        if let Some(part) = write.part(0x08, 4) {
+            self.frbaseadd = part.apply(self.frbaseadd.into(), 0xffff_f000, 0) as u32;
+        }
+        if let Some(part) = write.part(0x0c, 1) {
+            self.sofmod = part.apply(self.sofmod.into(), 0xff, 0) as u8;
+        }
+        // These take words only. Byte writes have unpredictable effects (UHCI
+        // 1.1 §2.1, table 2).
+        for (at, register) in [
+            (0x06, "UHCI FRNUM"),
+            (0x10, "UHCI PORTSC1"),
+            (0x12, "UHCI PORTSC2"),
+        ] {
+            let Some(part) = write.part(at, 2) else {
+                continue;
+            };
+            if !covers(offset, width, at, 2) {
+                self.violations.push(Violation::PartialRegisterWrite {
+                    register,
+                    offset,
+                    width,
+                });
+                continue;
             }
-            0x04 => {
-                self.usbintr.set(value as u16 & USBINTR_MASK);
-                self.update_irq();
+            let value = part.apply(0, 0xffff, 0) as u16;
+            match at {
+                0x06 => self.frnum = value & 0x7ff,
+                0x10 => self.write_portsc(0, value),
+                _ => self.write_portsc(1, value),
             }
-            0x06 => self.frnum = (value as u16) & 0x7ff,
-            0x08 => self.frbaseadd = (value as u32) & !0xfff,
-            0x0c => self.sofmod = value as u8,
-            0x10 => self.write_portsc(0, value as u16),
-            0x12 => self.write_portsc(1, value as u16),
-            _ => {}
         }
     }
 
