@@ -10,6 +10,7 @@ mod wire;
 
 pub use controller::{AHCI_MMIO_LEN, AhciConfig, AhciController};
 pub use device::{AhciDevice, AtapiDrive, DriveFaults, LinkProfile, SataDisk};
+pub use femu_storage::medium::Medium;
 pub use violation::AhciViolation;
 
 #[cfg(test)]

@@ -136,7 +136,11 @@ fn attach_usb(chipset: &mut I945Ich7, clock: Clock) {
     chipset.attach_pci_endpoint(ehci_bdf, Box::new(ehci));
 }
 
-pub fn attach_ahci(ich: &mut femu_intel::ich::IchSouthbridge, clock: Clock, disk: Option<Vec<u8>>) {
+pub fn attach_ahci(
+    ich: &mut femu_intel::ich::IchSouthbridge,
+    clock: Clock,
+    disk: Option<femu_ahci::Medium>,
+) {
     use femu_ahci::{AhciController, AhciDevice, SataDisk};
     use femu_intel::ich::SATA;
     let mut hba = AhciController::ich7m(clock, ich.endpoint_irq_line(SATA));

@@ -269,7 +269,7 @@ pub(crate) const PANEL_EDID_1366X768: [u8; 128] = [
 
 /// Runtime options for Sandy Bridge / Ivy Bridge ThinkPads (X220, T430).
 pub struct SnbThinkPadOptions {
-    pub disk: Option<Vec<u8>>,
+    pub disk: Option<femu_ahci::Medium>,
     pub pxe: Option<(String, Vec<u8>)>,
     pub nic_link: LinkMode,
     /// No firmware runs to set up the chipset.

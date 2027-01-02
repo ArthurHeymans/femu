@@ -16,7 +16,7 @@ pub fn attach_ahci(
     bdf: Bdf,
     config: AhciConfig,
     interrupt_pin: Option<u8>,
-    disk: Option<Vec<u8>>,
+    disk: Option<femu_ahci::Medium>,
     clock: Clock,
 ) {
     let config = AhciConfig {

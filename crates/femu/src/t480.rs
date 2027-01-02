@@ -44,7 +44,7 @@ const FUNCTIONS: &[(Bdf, Identity)] = &[
 
 pub struct T480Options {
     pub ec_flash: Option<Vec<u8>>,
-    pub disk: Option<Vec<u8>>,
+    pub disk: Option<femu_ahci::Medium>,
     pub pxe: Option<PxePayload>,
     pub nic_link: LinkMode,
     pub spds: Vec<SpdEntry>,
@@ -572,11 +572,7 @@ pub fn run(
         .as_ref()
         .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
         .transpose()?;
-    let disk = options
-        .disk
-        .as_ref()
-        .map(|p| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
-        .transpose()?;
+    let disk = setup::open_sata_disk(options)?;
     let pxe = setup::read_pxe(options, "boot.efi")?;
     let (mut chipset, handles) = chipset(
         flash,
@@ -656,7 +652,8 @@ pub fn run(
             .fabric
             .endpoint(SATA)
             .and_then(|ep| ep.as_any().downcast_ref::<AhciController>())
-            .and_then(|ahci| ahci.port_disk_bytes(0))
+            .and_then(|ahci| ahci.port_medium(0))
+            .map(crate::SavedDisk::Medium)
     });
     crate::save_run_outputs(
         options,

@@ -1178,8 +1178,8 @@ impl AhciController {
         }
     }
 
-    /// Returns the raw disk image bytes of a SATA disk attached to `port`, if any.
-    pub fn port_disk_bytes(&self, port: usize) -> Option<&[u8]> {
+    /// Returns the medium of a SATA disk attached to `port`, if any.
+    pub fn port_medium(&self, port: usize) -> Option<&femu_storage::medium::Medium> {
         match self.ports.get(port)?.device.as_ref()? {
             AhciDevice::Sata(disk) => Some(&disk.data),
             AhciDevice::Atapi(_) => None,
