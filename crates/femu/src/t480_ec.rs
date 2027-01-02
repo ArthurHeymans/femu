@@ -12,7 +12,7 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
     let mut button = options.ec_button_ms.map(|ms| u64::from(ms) * 1_000_000);
     let outcome = runner::execute(&mut ec, options, options.max_instructions, |ec| {
         if button.is_some_and(|at| ec.now_ns() >= at) {
-            ec.power().wake(0, 2);
+            ec.power().wake(0, 4);
             button = None;
         }
         None

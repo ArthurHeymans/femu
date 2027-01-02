@@ -387,7 +387,7 @@ pub fn chipset(
         let mut ec_machine = femu_mec1653::Machine::new(ec_flash)?;
         // Strict mode would reject the EC's first read of an unmodeled pad.
         ec_machine.explore_undetermined(femu_mec1653::Fill::Zeros);
-        ec_machine.power().wake(0, 2);
+        ec_machine.power().wake(0, 4);
         let live = Rc::new(RefCell::new(LiveEc {
             machine: ec_machine,
             clock: clock.clone(),

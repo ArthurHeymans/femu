@@ -6,7 +6,7 @@ use femu_mec1653::{Fill, Machine, Reset};
 
 use crate::charge::charge_invariants;
 use crate::ec0::{ac_lid, identity, startup};
-use crate::{HIGH, LOW, MS, TE_PATH, advance, exploring, in_s0, run_for, settle};
+use crate::{BUTTON, HIGH, LOW, MS, TE_PATH, advance, exploring, in_s0, run_for, settle};
 
 /// `FEMU_RANDOM_SEEDS` runs (default 32), from seed index
 /// `FEMU_RANDOM_FIRST` (default 1).
@@ -153,7 +153,7 @@ fn random_run(flash: &[u8], seed: u64) -> Result<String, String> {
         match (event, host) {
             (Event::Sleep | Event::Shutdown, Host::S0 { .. }) if !host.settled_s0(now) => continue,
             (Event::Sleep, Host::Off) => {
-                m.power().wake(0, 2);
+                m.power().wake(0, BUTTON);
                 log.push(format!("{}ms button", now / MS));
                 let on = settle(&mut m, 150 * MS, in_s0)?;
                 ensure!(on, "S5->S0 incomplete after {log:?}");
@@ -221,7 +221,12 @@ fn random_run(flash: &[u8], seed: u64) -> Result<String, String> {
                 log.push(format!("{}ms 100C", now / MS));
                 let shut = settle(&mut m, 250 * MS, |m| m.power().rails() == LOW)?;
                 m.thermal().set_temp(40);
-                ensure!(shut, "no thermal shutdown after {log:?}");
+                ensure!(
+                    shut,
+                    "no thermal shutdown ({}, duty {}) after {log:?}",
+                    state(&mut m),
+                    m.thermal().duty()
+                );
                 host = Host::Off;
             }
             (Event::Battery, _) => {

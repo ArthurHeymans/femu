@@ -1265,7 +1265,7 @@ fn run(config: Config) -> Result<(), String> {
     {
         return Err("missing live EC0 traffic or unexpected EC reset".into());
     }
-    if clock.now().abs_diff(stats.ec.now_ns()) >= femu_mec1653::INSTRUCTION_NS {
+    if clock.now().abs_diff(stats.ec.now_ns()) >= stats.ec.instruction_ns() {
         return Err("host and EC clocks diverged".into());
     }
     // Interrupt phase: EC events only through SCI, keys only through IRQ1.
