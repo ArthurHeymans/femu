@@ -1625,11 +1625,7 @@ impl IchSouthbridge {
             .values_mut()
             .chain(self.pci_bridge_endpoints.values_mut())
         {
-            let ep = ep.access();
-            ep.config_mut().reset();
-            if let Some(dev) = ep.bar_device() {
-                dev.reset();
-            }
+            ep.access().reset_endpoint();
         }
         for (line, asserted) in self.endpoint_irqs.values_mut() {
             line.set(false);
