@@ -46,9 +46,6 @@ use power::Power;
 use thermal::Thermal;
 use timing::Timing;
 
-/// Simulation parameter shared by the two direct-entry profiles. This is
-/// not a measured frequency. Peripherals advance on the same nanosecond axis.
-pub const INSTRUCTION_NS: u64 = 16;
 const SRAM: u32 = 0x800000;
 const SRAM_LEN: usize = 0x4000;
 const FLASH_LIMIT: usize = 0x46000;
@@ -189,6 +186,8 @@ struct Devices {
     thermal: Thermal,
     trace: Trace,
     fault: Option<Access>,
+    /// Part of the last EC clock cycle below 1 ns, in `1 / MCLK_HZ` ns.
+    cycle_remainder: u64,
     last_mmio: Option<(Access, u32)>,
     /// What input bits that no model drives read as.
     fill: Fill,
@@ -199,6 +198,24 @@ struct Devices {
 }
 
 impl Devices {
+    /// The EC clock period in `1 / MCLK_HZ` ns: MCLK over EC_CLK_DIV
+    /// (DS00001592B Table 7-37).
+    fn cycle(&self) -> u64 {
+        NS_PER_SEC * u64::from(self.timer.ec_clock_divider())
+    }
+
+    /// Time the next instruction takes. One cycle each is the best case:
+    /// the multi-cycle instructions and stalls of the ARC625D are not modeled.
+    fn instruction_ns(&self) -> u64 {
+        (self.cycle() + self.cycle_remainder) / MCLK_HZ
+    }
+
+    fn advance_instruction(&mut self) {
+        let elapsed = self.cycle() + self.cycle_remainder;
+        self.cycle_remainder = elapsed % MCLK_HZ;
+        self.clock.advance(elapsed / MCLK_HZ);
+    }
+
     fn connect_pads(&mut self) {
         let bgpo = self.timer.bgpo_levels();
         self.board.bgpo = bgpo;
@@ -435,6 +452,7 @@ impl Machine {
                 thermal: Thermal::default(),
                 trace,
                 fault: None,
+                cycle_remainder: 0,
                 last_mmio: None,
                 fill: Fill::Reject,
                 last_undetermined: 0,
@@ -456,6 +474,10 @@ impl Machine {
     }
     pub fn now_ns(&self) -> u64 {
         self.dev.clock.now()
+    }
+    /// Time the next instruction takes at the programmed EC clock.
+    pub fn instruction_ns(&self) -> u64 {
+        self.dev.instruction_ns()
     }
     pub fn ec_ready(&self) -> bool {
         self.dev.host.ec_ready()
@@ -628,7 +650,7 @@ impl Machine {
         }
         self.cpu.execute_current(&mut self.dev)?;
         self.instructions += 1;
-        self.dev.clock.advance(INSTRUCTION_NS);
+        self.dev.advance_instruction();
         Ok(())
     }
 
@@ -637,7 +659,7 @@ impl Machine {
         if ns < self.now_ns() {
             return Err("cannot run the EC clock backwards".into());
         }
-        while ns - self.now_ns() >= INSTRUCTION_NS {
+        while ns - self.now_ns() >= self.instruction_ns() {
             self.step_once()?;
         }
         Ok(())

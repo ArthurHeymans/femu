@@ -16,7 +16,7 @@ const STOCK: &str = "befcb425b9f2a83b959c0ef3ee490420b7c5e5ffa2a792fda821d0ff355
 /// The last one reads GPIO173's Pin Control word while the pin is still an
 /// unconfigured input. Its net, USB_ON1, only reaches the TPS2069C enable
 /// (NM-B501 sheets 40, 56), so the pad bit stock tests is undefined.
-const FRONTIER_MMIO: usize = 2515;
+const FRONTIER_MMIO: usize = 1107;
 /// Every explored trace reaches its accesses well before this.
 const TRACE_LIMIT_NS: u64 = 200 * MS;
 /// TPS65988 IntMask1 and IntClear1.
@@ -158,8 +158,10 @@ struct Checkpoints {
     timer_irqs: u64,
 }
 
-/// Hash the first `n` stock accesses, with undriven bits as zeros, the way
-/// the QEMU fixture modeled them: a Pin Control read returned the stored
+/// Hash the first `n` distinct stock accesses, with undriven bits as zeros,
+/// the way the QEMU fixture modeled them. A run of equal accesses counts
+/// once: how often stock polls the clock lock depends on the EC clock, which
+/// the fixture did not model. a Pin Control read returned the stored
 /// word, so bit 24 reads 0 and bit 16 the last value written (every reset
 /// value has it clear).
 fn qemu_view(flash: &[u8], n: usize) -> Result<String, String> {
@@ -167,6 +169,7 @@ fn qemu_view(flash: &[u8], n: usize) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut written = HashMap::new();
     let mut done = 0;
+    let mut last = String::new();
     while done < n {
         ensure!(m.now_ns() < TRACE_LIMIT_NS, "only {done} of {n} accesses");
         let before = m.mmio_count();
@@ -174,7 +177,6 @@ fn qemu_view(flash: &[u8], n: usize) -> Result<String, String> {
         if m.mmio_count() == before {
             continue;
         }
-        done += 1;
         let (a, mut value) = m.last_mmio().expect("completed MMIO access");
         let pin_control = (0xf0c400..0xf0c700).contains(&a.addr) && a.size == 4;
         match a.write {
@@ -188,7 +190,12 @@ fn qemu_view(flash: &[u8], n: usize) -> Result<String, String> {
             _ => {}
         }
         let op = if a.write.is_some() { "write" } else { "read" };
-        hash.update(format!("{op} {:#x}/{} {value:#x}\n", a.addr, a.size));
+        let line = format!("{op} {:#x}/{} {value:#x}\n", a.addr, a.size);
+        if line != last {
+            hash.update(&line);
+            done += 1;
+            last = line;
+        }
     }
     Ok(format!("{:x}", hash.finalize()))
 }
@@ -272,8 +279,8 @@ fn frontier(flash: &[u8]) -> Result<(), String> {
     // returned zero for the bits these models now leave undriven. The hash
     // is a test oracle only, never device input.
     ensure_eq!(
-        qemu_view(flash, 2455)?,
-        "871448575a7cdd18aa75a9b13a99fd5306fd6fcc6409d6965e6c66fd558ac94f"
+        qemu_view(flash, 372)?,
+        "1906c60a15ad49851104535b269a11631d0e7500152ea99c3e5d4713c18374d6"
     );
     ensure_eq!(zeros.power().register(TE_PATH), 0x90);
     ensure_eq!(zeros.power().register(0x105), 0xa7);

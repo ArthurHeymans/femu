@@ -493,23 +493,14 @@ pub fn charge_invariants(m: &mut Machine) -> Result<(), String> {
             !(ac && from != PATH_NONE && to != PATH_NONE && from != to),
             "direct pack switch on AC at {t1} ns"
         );
-        // Unrouting a pack on AC while the charger still charges: the Rust
-        // firmware writes the route first and the stop 0.3-3.8 ms later
-        // (measured over all profiles). Stock's order is not measured.
+        // Detaching a pack on AC: the charger stopped first, so its current
+        // never loses the pack it flows into. Stock's order is not measured.
         if from != PATH_NONE && to == PATH_NONE && ac {
             let (inhibited, ma) = charger_at(t1);
-            if inhibited == Some(false) && ma != 0 {
-                let stop = c.writes.iter().find(|w| {
-                    w.0 >= t1
-                        && ((w.1 == CHARGE_OPTION0 && w.2 & CHRG_INHIBIT != 0)
-                            || (w.1 == CHARGE_CURRENT && w.2 == 0))
-                });
-                let gap = stop.map(|w| w.0 - t1);
-                ensure!(
-                    gap.is_some_and(|g| g <= 5 * MS),
-                    "pack unrouted at {t1} ns while charging, stop after {gap:?} ns"
-                );
-            }
+            ensure!(
+                inhibited == Some(true) || ma == 0,
+                "pack unrouted at {t1} ns while charging at {ma} mA"
+            );
         }
         // Attaching a pack on AC from the no-pack route: the charger
         // acknowledged an inhibit with 0 mA, and the route held for stock's

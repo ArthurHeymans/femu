@@ -1768,6 +1768,11 @@ impl Timing {
         );
     }
 
+    /// EC_CLK_DIV: the EC clock is MCLK over this (DS00001592B §7.8.1).
+    pub fn ec_clock_divider(&self) -> u32 {
+        self.pcr.clk_div
+    }
+
     pub fn kicks(&self) -> u64 {
         self.wdt.kicks
     }
