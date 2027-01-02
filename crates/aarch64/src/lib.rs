@@ -1,4 +1,5 @@
-//! AArch64 interpreter modelled on the Cortex-A35.
+//! AArch64 interpreter modelled on the Cortex-A35 and Cortex-A53, with the
+//! machine loop of a SoC that has one core.
 //!
 //! Covers ARMv8.0-A in AArch64 state at EL0 to EL3 with both security states,
 //! the stage 1 MMU, the generic timers, floating point, Advanced SIMD and the
@@ -15,6 +16,7 @@ mod crypto;
 mod decode;
 mod exec;
 mod fp;
+mod machine;
 mod mem;
 mod mmu;
 mod op;
@@ -23,8 +25,9 @@ mod sysreg;
 
 use femu_bus::Width;
 
-pub use cpu::{Cpu, Exit, Features};
+pub use cpu::{Cpu, Exit, Features, Model};
 pub use decode::CodeCache;
+pub use machine::{Machine, Soc};
 pub use sysreg::{SysReg, Timer};
 
 /// Whether the core has the instruction `word`.
@@ -66,7 +69,9 @@ pub struct Context {
 /// What surrounds a core: memory, the interrupt controller and time.
 pub trait Env {
     /// The main memory, which most accesses go to, and its physical address.
-    /// Its size is a multiple of the page size.
+    /// Its size is a multiple of the page size. While there is none, such as
+    /// before firmware has set up the DRAM, it is empty and accesses go to
+    /// [`Self::read`] and [`Self::write`]. Flush the translations if it changes.
     fn ram(&mut self) -> (u64, &mut [u8]);
     /// Reads outside of the main memory. Some devices show each security
     /// state something else.

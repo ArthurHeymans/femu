@@ -8,7 +8,7 @@ use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
 use super::scu::Coprocessor;
 use super::{Ast2700, DRAM_BASE, Master};
-use femu_aarch64::{CodeCache, Context, Exit, Features, Interrupts, SysReg, Timer};
+use femu_aarch64::{CodeCache, Context, Exit, Features, Interrupts, Model, SysReg, Timer};
 use femu_arm::CortexM;
 
 /// Machine time of one turn. Every awake processor runs for this long.
@@ -629,6 +629,7 @@ impl Machine {
             self.ca35 = (0..CA35_CORES)
                 .map(|n| Ca35 {
                     cpu: femu_aarch64::Cpu::new(Features {
+                        model: Model::CortexA35,
                         core: n as u8,
                         reset_vector: self.shared.soc.scu0.reset_vector(n),
                     }),

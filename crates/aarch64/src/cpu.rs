@@ -129,9 +129,21 @@ pub enum Exit {
     Yielded,
 }
 
+/// Which core it is. They differ here in how they identify themselves, and in
+/// whether the GIC has system registers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Model {
+    /// r0p2 with a GICv3 CPU interface.
+    #[default]
+    CortexA35,
+    /// r0p4 with the CPU interface of a GIC-400 in memory.
+    CortexA53,
+}
+
 /// What a core is built with.
 #[derive(Clone, Copy, Debug)]
 pub struct Features {
+    pub model: Model,
     /// The number of the core in its cluster.
     pub core: u8,
     pub reset_vector: u64,
@@ -186,7 +198,7 @@ impl Cpu {
             sp: [0; 4],
             fpcr: 0,
             fpsr: 0,
-            sys: SysRegs::new(features.core, features.reset_vector),
+            sys: SysRegs::new(features),
             tlb: Tlb::default(),
             exclusive: None,
             fp_trap: None,
@@ -516,6 +528,7 @@ pub(crate) fn is_defined(word: u32) -> bool {
         Op::Undefined => false,
         Op::Vector { run, word } => run(
             &mut Cpu::new(Features {
+                model: Model::CortexA35,
                 core: 0,
                 reset_vector: 0,
             }),

@@ -139,7 +139,9 @@ dependencies = [
 name = "femu-aarch64"
 version = "0.1.0"
 dependencies = [
+ "femu-arm",
  "femu-bus",
+ "femu-core",
 ]
 
 [[package]]
