@@ -32,7 +32,7 @@ use femu_aspeed::host::Ast2500SuperIo;
 use femu_bus::{Clock, Ram};
 use femu_core::{KcsHostSide, Recent, Runnable, StopReason, Trace};
 use femu_net::{LinkMode, LoopbackWire};
-use femu_pc::{CpuModel, Machine};
+use femu_pc::Machine;
 use femu_spi::NorFlash;
 use femu_usb::{HidKeyboard, KeyboardProfile, PortPath};
 use wasm_bindgen::prelude::*;
@@ -332,12 +332,12 @@ impl Sp5Parts {
         } else {
             SocketCount::One
         };
-        let cpu: CpuModel = phoenix::cpu_model_for(soc, CoreCount::ONE);
+        let cores = CoreCount::ONE;
         let opts = Sp5BoardOptions {
             dram: Default::default(),
             soc,
             sockets,
-            cores: CoreCount::ONE,
+            cores,
             slot: None,
             spi_lock: false,
             spi_protected_ranges: Vec::new(),
@@ -382,6 +382,15 @@ impl Sp5Parts {
                 Box::new(HidKeyboard::new(KeyboardProfile::default())),
             )
             .map_err(|error| format!("USB keyboard: {error}"))?;
+        // Match the CLI's Phoenix reset setup; its runner is not available here.
+        let mut cpu = phoenix::cpu_model_for_sockets(soc, sockets, cores);
+        let mmconf = cpu
+            .msrs
+            .iter_mut()
+            .find(|msr| msr.index == 0xc001_0058)
+            .expect("AMD CPU model defines MSR_MMIO_CONF_BASE (0xc001_0058)");
+        mmconf.reset = chipset.initial_mmconf_msr();
+        chipset.boot.dram.set_msrs(&mut cpu);
         let reset_base = chipset.boot.reset_cs_base;
         let mut host = Machine::new(chipset, cpu, self.clock.clone(), Trace::discard());
         host.set_fast_forward(true);
