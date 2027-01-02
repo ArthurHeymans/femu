@@ -295,6 +295,57 @@ fn fxsave_and_fxrstor_keep_the_x87_stack() {
     assert_eq!(&env.ram[0x1020..0x1028], 1.5f64.to_le_bytes());
 }
 
+/// An MMX value is no x87 operand, and neither is the difference of two
+/// infinities a number. Both set IE and give the indefinite value (SDM Vol. 1
+/// table 8-10).
+#[test]
+fn invalid_x87_arithmetic_sets_the_status_word() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.mov(eax, 1)?;
+        a.movd(mm0, eax)?;
+        a.fadd_2(st0, st0)?;
+        a.fnstsw(word_ptr(0x2000))?;
+        a.fstp(tword_ptr(0x2010))?;
+        a.fninit()?;
+        a.fld(qword_ptr(0x1000))?;
+        a.fsub_2(st0, st0)?;
+        a.fnstsw(word_ptr(0x2002))?;
+        a.fstp(tword_ptr(0x2020))?;
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[0x1000..0x1008].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(
+        [env.ram[0x2000] & 1, env.ram[0x2002] & 1],
+        [1, 1],
+        "FSW.IE after the MMX value and after the infinities"
+    );
+    let indefinite = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
+    assert_eq!(env.ram[0x2010..0x201a], indefinite);
+    assert_eq!(env.ram[0x2020..0x202a], indefinite);
+}
+
+/// An 80-bit exponent reaches far beyond that of a double. The difference of
+/// two such numbers is not that of two infinities.
+#[test]
+fn x87_arithmetic_has_the_range_of_an_80_bit_number() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.fld(tword_ptr(0x1000))?;
+        a.fsub_2(st0, st0)?;
+        a.fnstsw(word_ptr(0x2000))?;
+        a.fstp(tword_ptr(0x2010))?;
+        a.hlt()?;
+        Ok(())
+    });
+    // 2^2000
+    env.ram[0x1000..0x1008].copy_from_slice(&(1u64 << 63).to_le_bytes());
+    env.ram[0x1008..0x100a].copy_from_slice(&(16383 + 2000u16).to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+    assert_eq!(env.ram[0x2000..0x2002], 0x3800u16.to_le_bytes(), "FSW");
+    assert_eq!(env.ram[0x2010..0x201a], [0; 10]);
+}
+
 /// PUNPCKxx and PSHUFB share mnemonics between their MMX and XMM forms. The
 /// MMX form works on 8 bytes and leaves the XMM register of that number alone.
 #[test]

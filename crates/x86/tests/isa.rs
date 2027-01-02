@@ -407,6 +407,8 @@ mod host {
         matches!(
             instr.code(),
             C::Fld_sti
+                | C::Fld_m32fp
+                | C::Fld_m64fp
                 | C::Fld_m80fp
                 | C::Fld1
                 | C::Fldz
