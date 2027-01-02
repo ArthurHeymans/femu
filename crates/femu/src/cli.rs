@@ -17,12 +17,13 @@ use crate::{report, runner};
 pub const USAGE: &str = "\
 usage: femu [options] <flash image>
 
-The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
+The image is the machine's flash part (or BIOS region), mapped below 4 GiB, or
+the SD card of a board with an Allwinner SoC.
 
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2400|ast2500|ast2600|kommando|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s8047|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
+  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2400|ast2500|ast2600|kommando|ast2700|orangepi-r1|bananapi-m1|orangepi-pc2|licheerv-dock|s8030-rome|s8030-milan|md25-cg0|s8040|s8047|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
@@ -62,6 +63,7 @@ options:
                            \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
                            --expect-serial then counts only later output
                            (--machine ast2400, ast2500, ast2600, kommando, ast2700, leopard,
+                           orangepi-r1, bananapi-m1, orangepi-pc2, licheerv-dock,
                            x60, x61, mj11, s8030-*, b450-*, ms7b90-*)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
@@ -181,6 +183,10 @@ pub enum Board {
     Ast2600,
     Kommando,
     Ast2700,
+    OrangePiR1,
+    BananaPiM1,
+    OrangePiPc2,
+    LicheeRvDock,
     T480,
     T480Ec,
     S8030Rome,
@@ -257,7 +263,7 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 41] = [
+    const ALL: [Self; 45] = [
         Self::X60,
         Self::X61,
         Self::X220,
@@ -273,6 +279,10 @@ impl Board {
         Self::Ast2600,
         Self::Kommando,
         Self::Ast2700,
+        Self::OrangePiR1,
+        Self::BananaPiM1,
+        Self::OrangePiPc2,
+        Self::LicheeRvDock,
         Self::S8030Rome,
         Self::S8030Milan,
         Self::Md25Cg0,
@@ -442,6 +452,23 @@ impl Board {
                 name: "ast2700",
                 serial_input: true,
                 ..BoardCaps::NONE
+            },
+            Self::OrangePiR1 => BoardCaps {
+                name: "orangepi-r1",
+                serial_input: true,
+                ..BoardCaps::NONE
+            },
+            Self::BananaPiM1 => BoardCaps {
+                name: "bananapi-m1",
+                ..Self::OrangePiR1.caps()
+            },
+            Self::OrangePiPc2 => BoardCaps {
+                name: "orangepi-pc2",
+                ..Self::OrangePiR1.caps()
+            },
+            Self::LicheeRvDock => BoardCaps {
+                name: "licheerv-dock",
+                ..Self::OrangePiR1.caps()
             },
             Self::S8030Rome => BoardCaps {
                 name: "s8030-rome",

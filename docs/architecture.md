@@ -62,8 +62,8 @@ the DIMMs' SPD images.
 
 - `crates/bus`: `Device`, `Reg`, `Latch`, `Line`, `Clock`, RAM and ROM.
 - `crates/core`: architecture-agnostic runtime primitives: access tracing,
-  coverage auditing, generic runnable machine interface, 16550A UART, and
-  host-BMC links.
+  coverage auditing, generic runnable machine interface, the bus of 64-bit
+  processors (`Fabric`), 16550A UART, and host-BMC links.
 - `crates/derive`: the `Device` derive macro.
 - `crates/arc600`: the ARCompact processor, independent of board devices.
 - `crates/mec1653`: the T480 EC machine, peripherals and board signals.
@@ -72,10 +72,16 @@ the DIMMs' SPD images.
 - `crates/arm`: ARMv5TE (`ARM926EJ-S`), ARMv6 (`ARM1176JZF-S`) and ARMv7-A
   (Cortex-A7) instruction interpreter, CP15, MMU, and SoC machine loop. `CortexM` runs the same Thumb-2
   instructions as a Cortex-M4F.
-- `crates/aarch64`: the Cortex-A35 at EL0 to EL3 with its MMU, timers, SIMD
-  and cryptographic instructions. AArch32 state and stage 2 translation stop
-  the run.
-- `crates/riscv`: RV32IMC with the machine mode of the lowRISC Ibex.
+- `crates/aarch64`: the Cortex-A35 and Cortex-A53 at EL0 to EL3 with their MMU,
+  timers, SIMD and cryptographic instructions. Stage 2 translation and a return
+  to AArch32 state stop the run. Its machine loop starts a Cortex-A53 in AArch32
+  state, which runs on `crates/arm` until the warm reset to AArch64.
+- `crates/riscv`: RV32IMC with the machine mode of the lowRISC Ibex, and the
+  T-Head C906 (`c906`) with its machine loop: RV64IMAC with machine, supervisor
+  and user mode, Sv39 and physical memory protection. Floating-point arithmetic
+  and vector instructions stop the run.
+- `crates/gic`: the GIC-400 with its Security Extensions.
+- `crates/allwinner`: the [Allwinner SoCs](#the-allwinner-socs).
 - `crates/aspeed`: the ASPEED BMC SoCs. The AST2500, with the AST2400 as a
   variant of it, and the AST2600 implement
   `femu_arm::Soc`. The [AST2700](#the-ast2700) has a machine loop of its own.
@@ -151,6 +157,47 @@ exceptions: `IC` drops whole pages for all cores, so it hides a missing
 invalidation of a neighbouring line, and `FPSR` only collects saturation. A
 fault on a Cortex-M4 goes to its fault handler. A second one locks that core up,
 which the event log shows, and the others run on.
+
+## The Allwinner SoCs
+
+| Machine | SoC | Processor | Boots |
+|---|---|---|---|
+| `orangepi-r1` | H2+, as the H3 | Cortex-A7 | fstart, Linux |
+| `bananapi-m1` | A20 | Cortex-A7 | fstart, Linux |
+| `orangepi-pc2` | H5 | Cortex-A53 | fstart, TF-A, Linux |
+| `licheerv-dock` | D1 | T-Head C906 | fstart, OpenSBI, Linux |
+
+The image is that of the SD card. `brom.rs` stands in for the boot ROM: it
+checks the eGON header and checksum, copies the image to SRAM and tells it where
+it came from. From there on the firmware does the work.
+
+`Chip` in `chip.rs` is the address decoder with the devices that all chips share.
+A chip is a `Variant`: its clocks, its DRAM controller, its interrupt controller
+and a table of addresses, pins and interrupts. The crates of the processors own
+the machine loops.
+
+What firmware gets wrong shows:
+
+- A device without its bus clock or in reset reads as zero, and the log says so.
+- DRAM answers once its PLL runs, the PHY went through its steps and refresh is
+  on. Accesses go through the geometry in the controller to a cell of the chips,
+  so firmware finds the size from addresses that alias. Training fails on lanes
+  and ranks that are not there.
+- The SD card only answers through its pins, at no more than 400 kHz before it
+  has an address, and with the same bus width on both ends.
+- The terminal reads 115200 baud from the right pins. The event log
+  (`--event-log`) has anything else.
+
+Stand-ins, which prove nothing about the hardware:
+
+- Training never fails on lanes that are there, whatever the delays and timings
+  are. `--coverage` counts it as `AssumedSuccess`.
+- PLLs lock almost at once, and impedance calibration always finds the middle.
+- There is one core. Linux reports that the others do not start.
+- The DMA engine of the SD host, interrupts from pins, and the blocks that an
+  address map lists as `Stored` are missing.
+- The state after the boot ROM is a guess, apart from the peripheral PLL of the
+  D1, which oreboot recorded on a board.
 
 ## The x86 interpreter
 

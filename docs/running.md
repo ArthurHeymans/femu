@@ -199,6 +199,22 @@ BIOS regions. It does not reproduce the board's ME, GbE, straps or access
 permissions. Never flash this image. Use `--save-flash after.rom` and boot
 `after.rom` in a new process to test whether firmware reuses its data.
 
+## Boot an Allwinner board
+
+Pass the image of the whole SD card. fstart's build leaves the part that starts
+8 KiB into the card:
+
+```sh
+truncate -s 8K sd.img && cat orangepi-r1.ffs >> sd.img
+cargo run --release -- sd.img --machine orangepi-r1 --no-trace \
+    --max-instructions 1000000000 --event-log events.log
+```
+
+The machines are `orangepi-r1`, `bananapi-m1`, `orangepi-pc2` and
+`licheerv-dock`. [What they model](architecture.md#the-allwinner-socs) has its
+limits. Look at the event log if the console stays silent: it says when the UART
+sends at a rate or on pins that no terminal reads.
+
 ## Boot an AST2700 BMC
 
 Pass the whole flash image (`.static.mtd`). The silicon revision, A1 or A2,

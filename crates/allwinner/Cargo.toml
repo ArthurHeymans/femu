@@ -1,0 +1,19 @@
+[package]
+name = "femu-allwinner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+femu-aarch64.workspace = true
+femu-arm.workspace = true
+femu-bus.workspace = true
+femu-core.workspace = true
+femu-gic.workspace = true
+femu-riscv.workspace = true
+femu-sdhci.workspace = true
+tock-registers.workspace = true

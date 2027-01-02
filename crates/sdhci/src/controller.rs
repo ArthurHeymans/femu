@@ -13,7 +13,7 @@ use femu_pci::{
 use tock_registers::fields::FieldValue;
 use tock_registers::register_bitfields;
 
-use crate::card::{Card, CardResponse};
+use crate::card::{Card, CardResponse, encode_sdhci_r2};
 use crate::violation::Violation;
 
 /// Standard SDHCI MMIO window size (4 KiB, registers at 0x00..0x100).
@@ -853,7 +853,7 @@ impl SdhciController {
                 );
             }
             CardResponse::Long(words) => {
-                self.regs.response = words;
+                self.regs.response = encode_sdhci_r2(words);
                 self.release_busy_for_command(pending.needs_dat);
                 self.set_int_bits(Interrupt::CMD_COMPLETE::SET);
             }
