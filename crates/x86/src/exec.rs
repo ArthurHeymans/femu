@@ -1425,11 +1425,7 @@ impl Cpu {
                 }
             }
             M::Fxch => {
-                let i = if instr.op_count() > 0 && instr.op_kind(0) == OpKind::Register {
-                    instr.op_register(0).number()
-                } else {
-                    1
-                };
+                let i = instr.op_register(1).number();
                 let a = self.fpu.st(0);
                 let b = self.fpu.st(i);
                 self.fpu.set_st(0, b);
