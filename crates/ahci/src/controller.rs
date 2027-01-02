@@ -5,6 +5,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use femu_bus::block::Write;
 use femu_bus::{
     Clock, Device, DmaBus, DmaConfig, DmaPort, Line, LoanUse, Loans, NextTick, Reg, Width,
 };
@@ -2176,9 +2177,7 @@ impl Device for AhciController {
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         self.update_timers();
         let aligned = offset & !3;
-        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(aligned, 4) else {
-            return;
-        };
+        let part = Write::new(offset, width, value).first_u32();
         let is_w1c = if aligned < PORT_BASE {
             aligned == HBA_IS
         } else {
@@ -2190,7 +2189,7 @@ impl Device for AhciController {
         let write_val = if is_w1c {
             // Do not read-modify-write W1C/RW1 registers: writing back existing
             // 1-bits would spuriously clear sibling bits or re-trigger commands.
-            part.apply(0, u32::MAX.into(), 0)
+            part.written()
         } else {
             let cur = if aligned < PORT_BASE {
                 self.read_hba_reg(aligned)
@@ -2205,8 +2204,8 @@ impl Device for AhciController {
             } else {
                 cur
             };
-            part.apply(u64::from(old), u32::MAX.into(), 0)
-        } as u32;
+            part.merge(old)
+        };
 
         if aligned < PORT_BASE {
             self.write_hba_reg(aligned, write_val);

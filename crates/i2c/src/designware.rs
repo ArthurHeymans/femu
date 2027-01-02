@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 
+use femu_bus::block::Write;
 use femu_bus::{Clock, Device, DeviceViolation, DmaPort, MmioPeripheral, Reg, Width};
 use tock_registers::register_bitfields;
 
@@ -516,11 +517,9 @@ impl Device for DesignWareI2c {
     fn write(&mut self, offset: u64, width: Width, value: u64) {
         self.process();
         let aligned = offset & !3;
-        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(aligned, 4) else {
-            return;
-        };
+        let part = Write::new(offset, width, value).first_u32();
         let val = if aligned == REG_IC_DATA_CMD {
-            part.apply(0, u32::MAX.into(), 0)
+            part.written()
         } else {
             let cur = match aligned {
                 REG_IC_CON => self.ic_con.get(),
@@ -537,8 +536,8 @@ impl Device for DesignWareI2c {
                 REG_IC_FS_SPKLEN => self.fs_spklen,
                 _ => 0,
             };
-            part.apply(u64::from(cur), u32::MAX.into(), 0)
-        } as u32;
+            part.merge(cur)
+        };
         match aligned {
             REG_IC_CON => {
                 if self.check_disabled("IC_CON", offset, val) {

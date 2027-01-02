@@ -1,5 +1,5 @@
 //! Lays one bus access over the registers of a block. This is the runtime
-//! half of `#[derive(Device)]`; devices do not use it directly.
+//! half of `#[derive(Device)]`, and of devices that decode by hand.
 //!
 //! Registers behave as if the bus had byte enables: an access may cover part
 //! of a register, all of it, or several registers at once.
@@ -126,6 +126,13 @@ impl Write {
         })
     }
 
+    /// The part that lands in the aligned dword where the write starts. The
+    /// bytes after that dword are not in it.
+    pub fn first_u32(&self) -> DwordPart {
+        let part = self.part(self.offset & !3, 4);
+        DwordPart(part.expect("a write covers the byte where it starts"))
+    }
+
     /// Writes to a nested device at `at`.
     pub fn forward(&self, at: u64, len: u64, device: &mut dyn Device) {
         if let Some((first, count)) = overlap(self.offset, self.width, at, len) {
@@ -144,6 +151,23 @@ impl Part {
         let plain = self.bits & writable & !write_one_to_clear;
         let cleared = self.bits & self.value & write_one_to_clear;
         (old & !plain | self.value & plain) & !cleared
+    }
+}
+
+/// The part of a write that lands in one dword register.
+pub struct DwordPart(Part);
+
+impl DwordPart {
+    /// The register with the written bytes replaced, for plain storage.
+    pub fn merge(&self, old: u32) -> u32 {
+        self.0.apply(old.into(), u32::MAX.into(), 0) as u32
+    }
+
+    /// The written bytes, with zeros in the others. This is for registers
+    /// where a one is a command, such as write-one-to-clear: merging would
+    /// repeat the ones that they read as.
+    pub fn written(&self) -> u32 {
+        self.0.value as u32
     }
 }
 
