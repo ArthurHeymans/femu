@@ -2,7 +2,7 @@
 
 use femu_bus::Width;
 
-use super::csr::{extended, status};
+use super::csr::{EXTENDED, STATUS, TrapMode};
 use super::mmu::Kind;
 use super::{Cpu, Env, Privilege, Stop, cause};
 use crate::Trap;
@@ -249,7 +249,7 @@ impl Cpu {
                 return Err(Stop::Trap(Trap::Unimplemented(what)));
             }
             // The T-Head instructions. Those without a result maintain caches.
-            0x0b if self.csrs.mxstatus & extended::INSTRUCTIONS != 0 => {
+            0x0b if self.csrs.mxstatus.is_set(EXTENDED::INSTRUCTIONS) => {
                 if insn.funct3() != 0 || insn.rd() != 0 {
                     let what = format!("a T-Head instruction, {:08x}", insn.0);
                     return Err(Stop::Trap(Trap::Unimplemented(what)));
@@ -315,7 +315,7 @@ impl Cpu {
 
     /// Moves of floating-point registers. Arithmetic stops the run.
     fn execute_float(&mut self, env: &mut impl Env, insn: Insn, a: u64) -> Result<(), Stop> {
-        if self.csrs.mstatus & status::FS == 0 {
+        if self.csrs.mstatus.matches_all(STATUS::FS::Off) {
             return Err(illegal(insn));
         }
         let (rs1, rs2) = (self.f[insn.rs1()], self.f[insn.rs2()]);
@@ -359,7 +359,7 @@ impl Cpu {
             }
         };
         self.f[insn.rd()] = value;
-        self.csrs.mstatus |= status::FS;
+        self.csrs.mstatus.modify(STATUS::FS::Dirty);
         Ok(())
     }
 
@@ -371,8 +371,6 @@ impl Cpu {
             self.access_csr(env, insn)?;
             return Ok(next);
         }
-        let traps =
-            |bit: u64| self.privilege == Privilege::Supervisor && self.csrs.mstatus & bit != 0;
         match insn.0 {
             // ECALL
             0x0000_0073 => Err(Stop::new(
@@ -383,14 +381,20 @@ impl Cpu {
             0x0010_0073 => Err(Stop::new(cause::BREAKPOINT, self.pc)),
             // MRET
             0x3020_0073 if self.privilege == Privilege::Machine => {
-                Ok(self.return_from(Privilege::Machine))
+                Ok(self.return_from(TrapMode::Machine))
             }
             // SRET
-            0x1020_0073 if self.privilege >= Privilege::Supervisor && !traps(status::TSR) => {
-                Ok(self.return_from(Privilege::Supervisor))
+            0x1020_0073
+                if self.privilege >= Privilege::Supervisor
+                    && !self.supervisor_traps(STATUS::TSR) =>
+            {
+                Ok(self.return_from(TrapMode::Supervisor))
             }
             // WFI
-            0x1050_0073 if self.privilege >= Privilege::Supervisor && !traps(status::TW) => {
+            0x1050_0073
+                if self.privilege >= Privilege::Supervisor
+                    && !self.supervisor_traps(STATUS::TW) =>
+            {
                 self.sleeping = true;
                 self.recheck = true;
                 Ok(next)
@@ -398,7 +402,7 @@ impl Cpu {
             // SFENCE.VMA
             word if word & 0xfe00_7fff == 0x1200_0073
                 && self.privilege >= Privilege::Supervisor
-                && !traps(status::TVM) =>
+                && !self.supervisor_traps(STATUS::TVM) =>
             {
                 self.tlb.flush();
                 Ok(next)
