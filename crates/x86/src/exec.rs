@@ -2934,19 +2934,14 @@ impl Cpu {
         }
         let (seg, off) = self.effective_address(instr)?;
         let base = self.linear(seg, off);
-        let val = match instr.memory_size().size() {
-            10 => val,
-            _ => self.fpu.operand(val),
+        let format = match instr.memory_size().size() {
+            4 => Format::SINGLE,
+            8 => Format::DOUBLE,
+            10 => return self.write_f80(env, base, val.unwrap_or(F80::INDEFINITE)),
+            _ => return unimplemented(format!("fpu mem write: {}", **instr)),
         };
-        let val = val.unwrap_or(F80::INDEFINITE);
-        match instr.memory_size().size() {
-            4 => {
-                let bits = (val.to_f64() as f32).to_bits();
-                self.write_linear(env, base, Width::B4, u64::from(bits))
-            }
-            8 => self.write_linear(env, base, Width::B8, val.to_f64().to_bits()),
-            10 => self.write_f80(env, base, val),
-            _ => unimplemented(format!("fpu mem write: {}", **instr)),
-        }
+        let val = self.fpu.operand(val).unwrap_or(F80::INDEFINITE);
+        let bits = val.narrow(format, self.fpu_rc());
+        self.write_linear(env, base, width_of(instr.memory_size().size())?, bits)
     }
 }
