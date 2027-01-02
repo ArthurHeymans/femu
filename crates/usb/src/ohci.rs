@@ -8,6 +8,7 @@ use femu_pci::{Function, Identity};
 use tock_registers::register_bitfields;
 
 use crate::bus::{PortOwner, SharedBus, TransferResult, UsbBus, UsbSpeed};
+use crate::registers::DwordWrite;
 use crate::transaction::{self, Endpoints, Pid, Target};
 use crate::violation::Violation;
 
@@ -667,43 +668,55 @@ impl Device for OhciController {
         r.finish(0)
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
-        let val = value as u32;
-        match offset & !3 {
-            0x04 => self.control.set(val),
-            0x08 => {
-                let command = Reg::<u32, CommandStatus::Register>::new(val);
-                if command.is_set(CommandStatus::RESET) {
-                    self.hc_reset();
-                } else {
-                    self.cmd_status = command;
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        for write in DwordWrite::split(offset, width, value) {
+            let pointer = |old: u32| write.apply(old, LINK_ADDRESS, 0);
+            match write.at {
+                0x04 => self.control = Reg::new(write.apply(self.control.get(), u32::MAX, 0)),
+                0x08 => {
+                    let command = write.apply(self.cmd_status.get(), u32::MAX, 0);
+                    let command = Reg::<u32, CommandStatus::Register>::new(command);
+                    if command.is_set(CommandStatus::RESET) {
+                        self.hc_reset();
+                    } else {
+                        self.cmd_status = command;
+                    }
                 }
-            }
-            0x0c => self.int_status = Reg::new(self.int_status.get() & !val),
-            0x10 => self.int_enable = Reg::new(self.int_enable.get() | val),
-            0x14 => self.int_enable = Reg::new(self.int_enable.get() & !val),
-            0x18 => self.hcca = val & !0xff,
-            0x20 => self.control_list.head = val & LINK_ADDRESS,
-            0x24 => self.control_list.current = val & LINK_ADDRESS,
-            0x28 => self.bulk_list.head = val & LINK_ADDRESS,
-            0x2c => self.bulk_list.current = val & LINK_ADDRESS,
-            0x34 => self.fm_interval = val,
-            0x50 => {
-                if Reg::<u32, RhStatus::Register>::new(val).is_set(RhStatus::SET_GLOBAL_POWER) {
-                    let mut bus = self.bus.borrow_mut();
-                    for i in 0..usize::from(self.num_ports) {
-                        if let Some(port) = bus.ports.get_mut(self.port_offset + i)
-                            && port.owner == self.owner
-                        {
-                            port.set_power(true);
+                0x0c => self.int_status = Reg::new(write.apply(self.int_status.get(), 0, u32::MAX)),
+                0x10 => self.int_enable = Reg::new(self.int_enable.get() | write.value()),
+                0x14 => self.int_enable = Reg::new(self.int_enable.get() & !write.value()),
+                0x18 => self.hcca = write.apply(self.hcca, !0xff, 0),
+                0x20 => self.control_list.head = pointer(self.control_list.head),
+                0x24 => self.control_list.current = pointer(self.control_list.current),
+                0x28 => self.bulk_list.head = pointer(self.bulk_list.head),
+                0x2c => self.bulk_list.current = pointer(self.bulk_list.current),
+                0x34 => self.fm_interval = write.apply(self.fm_interval, u32::MAX, 0),
+                // OHCI 1.0a §7.4, on the root hub registers: "Each register is
+                // read and written as a Dword."
+                0x50 => {
+                    let Some(val) = write.whole("OHCI HcRhStatus", &mut self.violations) else {
+                        continue;
+                    };
+                    let status = Reg::<u32, RhStatus::Register>::new(val);
+                    if status.is_set(RhStatus::SET_GLOBAL_POWER) {
+                        let mut bus = self.bus.borrow_mut();
+                        for i in 0..usize::from(self.num_ports) {
+                            if let Some(port) = bus.ports.get_mut(self.port_offset + i)
+                                && port.owner == self.owner
+                            {
+                                port.set_power(true);
+                            }
                         }
                     }
                 }
+                off if (0x54..0x54 + u64::from(self.num_ports) * 4).contains(&off) => {
+                    let Some(val) = write.whole("OHCI HcRhPortStatus", &mut self.violations) else {
+                        continue;
+                    };
+                    self.write_port(((off - 0x54) / 4) as usize, val);
+                }
+                _ => {}
             }
-            off if (0x54..0x54 + u64::from(self.num_ports) * 4).contains(&off) => {
-                self.write_port(((off - 0x54) / 4) as usize, val);
-            }
-            _ => {}
         }
     }
 

@@ -2,12 +2,19 @@
 
 use std::fmt;
 
-use femu_bus::DmaViolation;
+use femu_bus::{DmaViolation, Width};
 
 /// Any USB hardware or protocol contract violation caught during emulation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Violation {
     Dma(DmaViolation),
+    /// A write to part of a register that has to be written whole. The model
+    /// ignores it.
+    PartialRegisterWrite {
+        register: &'static str,
+        offset: u64,
+        width: Width,
+    },
     /// Two or more enabled devices on the same controller bus are simultaneously at address 0.
     AddressZeroCollision {
         count: usize,
@@ -143,6 +150,15 @@ impl fmt::Display for Violation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dma(v) => write!(f, "{v}"),
+            Self::PartialRegisterWrite {
+                register,
+                offset,
+                width,
+            } => write!(
+                f,
+                "{}-byte write at {offset:#x} covers only part of {register}, which has to be written whole",
+                width.bytes()
+            ),
             Self::AddressZeroCollision { count } => {
                 write!(
                     f,
