@@ -505,26 +505,29 @@ fn fistp_sets_ie_and_f80_to_f64_preserves_small_exponents() {
     let mut env = Flat::new(0x10000);
     let mut cpu = protected32_cpu(FeatureSet::all());
     let mut a = CodeAssembler::new(32).unwrap();
+    a.fld(qword_ptr(0x8020u64)).unwrap();
     a.fistp(dword_ptr(0x8000u64)).unwrap();
     env.load(0x1000, &a.assemble(0x1000).unwrap());
-    cpu.fpu_st[0] = f64::NAN.to_bits();
+    env.load(0x8020, &f64::NAN.to_le_bytes());
+    cpu.step(&mut env).unwrap();
     cpu.step(&mut env).unwrap();
     assert_eq!(
         u32::from_le_bytes(env.ram[0x8000..0x8004].try_into().unwrap()),
         i32::MIN as u32
     );
-    assert_ne!(cpu.fpu_sw & 1, 0, "FISTP on NaN must set FSW.IE");
+    assert_ne!(cpu.fpu.status & 1, 0, "FISTP on NaN must set FSW.IE");
 
     cpu.ip = 0x1000;
-    cpu.fpu_cw = 0x037f | (2 << 10); // round up (+inf)
-    cpu.fpu_sw = 0;
-    cpu.fpu_st[0] = 2.25f64.to_bits();
+    cpu.fpu.control = 0x037f | (2 << 10); // round up (+inf)
+    cpu.fpu.status = 0;
+    env.load(0x8020, &2.25f64.to_le_bytes());
+    cpu.step(&mut env).unwrap();
     cpu.step(&mut env).unwrap();
     assert_eq!(
         i32::from_le_bytes(env.ram[0x8000..0x8004].try_into().unwrap()),
         3
     );
-    assert_eq!(cpu.fpu_sw & 1, 0);
+    assert_eq!(cpu.fpu.status & 1, 0);
 
     // 80-bit representation of 2^-1020: mant = 1 << 63, exp = 16383 - 1020.
     env.load(0x8010, &(1u64 << 63).to_le_bytes());
@@ -534,7 +537,7 @@ fn fistp_sets_ie_and_f80_to_f64_preserves_small_exponents() {
     a.fstp(qword_ptr(0x8020u64)).unwrap();
     env.load(0x1000, &a.assemble(0x1000).unwrap());
     cpu.ip = 0x1000;
-    cpu.fpu_sw = 0;
+    cpu.fpu.status = 0;
     cpu.step(&mut env).unwrap();
     cpu.step(&mut env).unwrap();
     let got = f64::from_bits(u64::from_le_bytes(
@@ -607,8 +610,8 @@ fn sse2_packed_min_max() {
     // PMAXSW xmm1,xmm2 (66 0F EE CA); PMAXUB mm3,mm4 (0F DE DC).
     cpu.xmm[1] = a;
     cpu.xmm[2] = b;
-    cpu.mm[3] = a as u64;
-    cpu.mm[4] = b as u64;
+    cpu.fpu.registers[3].significand = a as u64;
+    cpu.fpu.registers[4].significand = b as u64;
     env.load(
         0x1000,
         &[
@@ -624,5 +627,8 @@ fn sse2_packed_min_max() {
     assert_eq!(pminub[15], 0x10);
     // Words: a = ff01 (-255), 7f80; b = 0002, 807f (-32641).
     assert_eq!(cpu.xmm[1] as u32, 0x7f80_0002);
-    assert_eq!(cpu.mm[3].to_le_bytes()[..4], [2, 0xff, 0x80, 0x80]);
+    assert_eq!(
+        cpu.fpu.registers[3].significand.to_le_bytes()[..4],
+        [2, 0xff, 0x80, 0x80]
+    );
 }

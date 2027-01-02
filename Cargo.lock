@@ -398,6 +398,7 @@ version = "0.1.0"
 dependencies = [
  "femu-bus",
  "iced-x86",
+ "zerocopy",
 ]
 
 [[package]]

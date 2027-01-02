@@ -25,6 +25,7 @@ mod proofs;
 mod simd;
 mod smm;
 mod system;
+mod x87;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};
 pub use burst::MemoryEnv;
@@ -32,6 +33,7 @@ pub use cpu::{Cpu, CpuVendor, Env, Fault, Outcome, Segment, SmmFormat, Table, Tr
 pub use decode::DecodeCache;
 pub use femu_bus::Width;
 pub use isa::{Extension, FeatureSet};
+pub use x87::{F80, Fpu};
 
 pub mod arith {
     //! The flag-producing arithmetic, exposed for testing against hardware.
