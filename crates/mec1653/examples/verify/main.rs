@@ -3,6 +3,7 @@
 //!
 //! Profiles (`verify <profile> <raw EC image>`):
 //! - `stock`, `stock-pd`: Lenovo N24HT37W, pinned by hash.
+//! - `peripherals`: either image; stock passing it checks the expectations.
 //! - `release`, `random`, `charge`, `charge-long`: a `T480RS01` build of the
 //!   Rust firmware that charges BT0 first.
 
@@ -38,6 +39,7 @@ macro_rules! ensure_eq {
 
 mod charge;
 mod ec0;
+mod peripherals;
 mod random;
 mod release;
 mod stock;
@@ -59,7 +61,12 @@ const PATH_NONE: u8 = 0x90;
 const PATH_BT0: u8 = 0x99;
 const PATH_BT1: u8 = 0x96;
 
-const USAGE: &str = "usage: verify stock|stock-pd|release|random|charge|charge-long <raw EC image>";
+/// ThinkEngine wake latch (0x4a) bit that powers stock on. Stock takes bits
+/// 2 to 5 alike; bit 1 alone is its lid-open wake.
+const BUTTON: u8 = 1 << 2;
+
+const USAGE: &str =
+    "usage: verify stock|stock-pd|release|random|charge|charge-long|peripherals <raw EC image>";
 
 fn advance(m: &mut Machine, deadline: u64) -> Result<(), String> {
     m.advance_to(deadline).map_err(|e| {
@@ -132,6 +139,7 @@ fn main() -> Result<(), String> {
         "random" => random::run(&flash),
         "charge" => charge::run(&flash),
         "charge-long" => charge::run_long(&flash),
+        "peripherals" => peripherals::run(&flash),
         _ => Err(USAGE.into()),
     }
 }

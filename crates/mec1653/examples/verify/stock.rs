@@ -9,7 +9,7 @@ use femu_mec1653::{Access, Fill, Machine};
 use sha2::{Digest, Sha256};
 
 use crate::charge::IIN_HOST;
-use crate::{MS, TE_PATH, advance, exploring};
+use crate::{MS, TE_PATH, advance, exploring, settle_or};
 
 const STOCK: &str = "befcb425b9f2a83b959c0ef3ee490420b7c5e5ffa2a792fda821d0ff355e77cf";
 /// Matching normalized MMIO accesses across all stock fills (measured).
@@ -105,11 +105,17 @@ pub fn check_stock_pd_driver(m: &mut Machine) -> Result<(), String> {
         .iter()
         .find(|e| matches!(e, PdEvent::Command { .. }));
     ensure!(cmd.is_none(), "4CC command sent: {cmd:x?}");
-    for pin in [0o141, 0o142] {
-        let control = m.pin_control(pin);
-        ensure_eq!(control, SMB05_IDLE, "SMB05 pin {pin:o}");
-    }
-    Ok(())
+    // A poll may be under way.
+    settle_or(
+        m,
+        20 * MS,
+        |m| {
+            [0o141, 0o142]
+                .iter()
+                .all(|&pin| m.pin_control(pin) == SMB05_IDLE)
+        },
+        "SMB05 not released",
+    )
 }
 
 /// Stock's TPS65988 driver with undriven inputs as ones (with zeros stock

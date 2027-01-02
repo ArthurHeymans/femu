@@ -3,16 +3,17 @@
 //! every one of them shares.
 
 use femu_mec1653::pd::Adapter;
+use femu_mec1653::power::CompanionLink;
 use femu_mec1653::{
-    Fill, Machine, SBS_FULLY_CHARGED, SBS_FULLY_DISCHARGED, SBS_OVER_CHARGED_ALARM,
+    Fill, Machine, Reset, SBS_FULLY_CHARGED, SBS_FULLY_DISCHARGED, SBS_OVER_CHARGED_ALARM,
     SBS_OVER_TEMP_ALARM, SBS_TERMINATE_CHARGE_ALARM,
 };
 
 use crate::ec0::{ec_read, identity, startup};
 use crate::stock::check_stock_pd_driver;
 use crate::{
-    LOW, MS, PATH_BT0, PATH_BT1, PATH_NONE, TE_PATH, advance, exploring, in_s0, run_for, settle,
-    settle_or,
+    BUTTON, LOW, MS, PATH_BT0, PATH_BT1, PATH_NONE, TE_PATH, advance, exploring, in_s0, run_for,
+    settle, settle_or,
 };
 
 /// BQ25700A registers (TI SLUSCQ8A Table 6).
@@ -124,6 +125,12 @@ enum Charge {
     Pd(Contract),
     /// Booted to S0 first.
     S0(S0Charge),
+    /// The EC resets while a pack charges, and the ThinkEngine is silent for
+    /// this many microseconds after it: the charger still stops first.
+    Reset { silent_us: u64 },
+    /// The EC resets while a pack charges, and for two seconds the bus is too
+    /// slow to stop the charger: the pack stays with it.
+    SlowReset,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +192,10 @@ pub fn run(flash: &[u8]) -> Result<(), String> {
         Charge::Off,
         Charge::Pd(Contract::W65),
         Charge::Pd(Contract::W45),
+        Charge::Reset { silent_us: 0 },
+        Charge::Reset { silent_us: 1_000 },
+        Charge::Reset { silent_us: 30_000 },
+        Charge::SlowReset,
     ];
     for s in s0.into_iter().chain(rest) {
         for fill in [Fill::Zeros, Fill::Ones] {
@@ -206,6 +217,8 @@ fn charge(flash: &[u8], scenario: Charge, fill: Fill) -> Result<(), String> {
         Charge::Off => off(flash, fill)?,
         Charge::Pd(contract) => pd(flash, fill, contract)?,
         Charge::S0(s) => s0(flash, fill, s)?,
+        Charge::Reset { silent_us } => reset(flash, fill, silent_us)?,
+        Charge::SlowReset => slow_reset(flash, fill)?,
     };
     charge_invariants(&mut m)?;
     let paths = routes(&mut m);
@@ -214,13 +227,44 @@ fn charge(flash: &[u8], scenario: Charge, fill: Fill) -> Result<(), String> {
     Ok(())
 }
 
+fn reset(flash: &[u8], fill: Fill, silent_us: u64) -> Result<Machine, String> {
+    let mut m = off(flash, fill)?;
+    wait_charging(&mut m, Some(Pack::Bt0), 500 * MS)?;
+    m.reset(Reset::External);
+    if silent_us > 0 {
+        m.power().set_companion(CompanionLink::NoReply);
+        run_for(&mut m, silent_us * 1_000)?;
+        m.power().set_companion(CompanionLink::Responding);
+    }
+    run_for(&mut m, 500 * MS)?;
+    wait_charging(&mut m, Some(Pack::Bt0), 1_000 * MS)?;
+    Ok(m)
+}
+
+fn slow_reset(flash: &[u8], fill: Fill) -> Result<Machine, String> {
+    let mut m = off(flash, fill)?;
+    wait_charging(&mut m, Some(Pack::Bt0), 500 * MS)?;
+    m.reset(Reset::External);
+    m.battery().set_delay(2 * MS);
+    run_for(&mut m, 2_000 * MS)?;
+    ensure!(!charger_stopped(&mut m), "the bus was fast enough");
+    ensure_eq!(
+        m.power().register(TE_PATH),
+        PATH_BT0,
+        "route while charging"
+    );
+    m.battery().set_delay(MS / 20);
+    wait_charging(&mut m, Some(Pack::Bt0), 5_000 * MS)?;
+    Ok(m)
+}
+
 fn boot_s0(flash: &[u8], fill: Fill, setup: impl FnOnce(&mut Machine)) -> Result<Machine, String> {
     let mut m = exploring(flash, fill)?;
     setup(&mut m);
     advance(&mut m, 30 * MS)?;
     startup(&mut m)?;
     advance(&mut m, 35 * MS)?;
-    m.power().wake(0, 2);
+    m.power().wake(0, BUTTON);
     advance(&mut m, 150 * MS)?;
     ensure!(in_s0(&mut m), "not in S0");
     Ok(m)
@@ -278,7 +322,7 @@ fn off(flash: &[u8], fill: Fill) -> Result<Machine, String> {
     // The asleep cap in 64 mA steps.
     ensure_eq!(m.battery().charger().charge_ma, 2176);
     // Turning on keeps the same pack and drops to the S0 cap.
-    m.power().wake(0, 2);
+    m.power().wake(0, BUTTON);
     settle_or(
         &mut m,
         500 * MS,
@@ -347,7 +391,13 @@ fn pd(flash: &[u8], fill: Fill, contract: Contract) -> Result<Machine, String> {
         }
         expect_iin(&mut m, want, what)?;
         if adapter.is_some_and(|a| matches!(a, Contract::W45)) {
-            ensure_eq!(m.battery().charger().charge_ma, 2688, "{what}: charge");
+            // The low cap holds until the charger acknowledged the new limit.
+            settle_or(
+                &mut m,
+                30 * MS,
+                |m| m.battery().charger().charge_ma == 2688,
+                &format!("{what}: charge not back"),
+            )?;
         }
     }
     // The contract goes, AC stays (another source): the low cap.
@@ -493,12 +543,13 @@ pub fn charge_invariants(m: &mut Machine) -> Result<(), String> {
             !(ac && from != PATH_NONE && to != PATH_NONE && from != to),
             "direct pack switch on AC at {t1} ns"
         );
-        // Detaching a pack on AC: the charger stopped first, so its current
-        // never loses the pack it flows into. Stock's order is not measured.
+        // Detaching a pack on AC: the charger acknowledged an inhibit and
+        // 0 mA first, so its current never loses the pack it flows into.
+        // Stock's order is not measured.
         if from != PATH_NONE && to == PATH_NONE && ac {
             let (inhibited, ma) = charger_at(t1);
             ensure!(
-                inhibited == Some(true) || ma == 0,
+                inhibited == Some(true) && ma == 0,
                 "pack unrouted at {t1} ns while charging at {ma} mA"
             );
         }
@@ -558,7 +609,8 @@ fn s0(flash: &[u8], fill: Fill, scenario: S0Charge) -> Result<Machine, String> {
         wait_charging(&mut m, Some(Pack::Bt0), 500 * MS)?;
         // 1200 mA request under the 1000 mA S0 cap, 64 mA steps.
         ensure_eq!(m.battery().charger().charge_ma, 960);
-        run_for(&mut m, 100 * MS)?;
+        // The firmware reads each pack's current at its own pace.
+        run_for(&mut m, 300 * MS)?;
         ensure!(
             m.battery().pack(bt0).is_some_and(|p| p.2 > 0),
             "BT0 not charging"
