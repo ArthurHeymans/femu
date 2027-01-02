@@ -13,7 +13,8 @@ const UPDATE: [u8; 16] = *b"update from host";
 const MS: u64 = 1_000_000;
 
 /// Takes 16 bytes from EC0, then runs `routine` at `RUN_AT` to put them at
-/// `TARGET`, and answers with the first byte there.
+/// `TARGET`, and answers with the first byte there and the error bits of the
+/// flash status.
 const GUEST: &str = r#"
  .global _start, routine
 _start:
@@ -22,6 +23,12 @@ _start:
 reset:
  flag 0
  nop
+ mov r1,0xff3110           ; LPC: 24 MHz handshake, activate
+ mov r0,5
+ st.di r0,[r1]
+ mov r1,0xff3330
+ mov r0,1
+ stb.di r0,[r1]
  mov r1,0xff336c           ; open EC0 at 0x62/0x66
  mov r0,0x00628004
  st.di r0,[r1]
@@ -54,7 +61,11 @@ reset:
  mov r1,0xff0900
  stb.di r0,[r1]
 3:
- b 3b
+ ldb.di r0,[r1,4]
+ bbit1 r0,0,3b             ; OBF
+ stb.di r6,[r1]
+7:
+ b 7b
 
  .balign 4
 routine:
@@ -86,6 +97,7 @@ routine:
 6:
  ld.di r0,[r1,0xc]
  bbit1 r0,0,6b
+ lsr r6,r0,8               ; errors
  mov r0,0x100
  st.di r0,[r1,8]
  mov r0,4                  ; back to the EC, Boot_Lock stays
@@ -159,6 +171,23 @@ fn send_update(m: &mut Machine) {
     }
 }
 
+/// The guest finished: the byte at its target, and the flash's errors.
+fn answer(m: &mut Machine) -> (u8, u8) {
+    let mut byte = || {
+        for _ in 0..500 {
+            if m.inb(0x66).expect("EC0 open") & 1 != 0 {
+                return m.inb(0x62).expect("EC0 open");
+            }
+            m.advance_to(m.now_ns() + MS / 10).expect("guest runs");
+        }
+        panic!("no answer");
+    };
+    (byte(), byte())
+}
+
+/// PROTECT_ERR, bit 10 of the status.
+const PROTECTED: u8 = 1 << 2;
+
 #[test]
 #[ignore = "requires ARC_GNU_ROOT"]
 fn the_ec_programs_an_update_while_running_from_sram() {
@@ -166,13 +195,8 @@ fn the_ec_programs_an_update_while_running_from_sram() {
     let mut m = Machine::new(image.clone()).expect("machine");
     send_update(&mut m);
     let sent = m.now_ns();
-    while m.inb(0x66).expect("EC0 open") & 1 == 0 {
-        let next = m.now_ns() + MS / 10;
-        m.advance_to(next).expect("guest runs");
-        assert!(m.now_ns() < sent + 50 * MS, "no answer");
-    }
+    assert_eq!(answer(&mut m), (UPDATE[0], 0));
     assert!(m.now_ns() - sent >= 5 * MS, "erase took no time");
-    assert_eq!(m.inb(0x62), Ok(UPDATE[0]));
     let mut want = image;
     want[PAGE..PAGE + 2048].fill(0xff);
     want[PAGE..PAGE + 16].copy_from_slice(&UPDATE);
@@ -199,9 +223,10 @@ fn a_reset_during_the_erase_ruins_only_that_page() {
     let page = &m.flash()[PAGE..PAGE + 2048];
     assert!(page != &image[PAGE..PAGE + 2048] && page.iter().any(|b| *b != 0xff));
     assert!(m.flash()[..PAGE] == image[..PAGE]);
+    assert!(m.flash()[PAGE + 2048..] == image[PAGE + 2048..]);
     // The code is intact, so the host can send the update again.
     send_update(&mut m);
-    m.advance_to(m.now_ns() + 50 * MS).expect("guest runs");
+    assert_eq!(answer(&mut m), (UPDATE[0], 0));
     assert_eq!(m.flash()[PAGE..PAGE + 16], UPDATE);
 }
 
@@ -211,6 +236,6 @@ fn boot_lock_keeps_the_first_4_kib() {
     let image = guest("boot", "0x60200", 0x800);
     let mut m = Machine::new(image.clone()).expect("machine");
     send_update(&mut m);
-    m.advance_to(m.now_ns() + 50 * MS).expect("guest runs");
+    assert_eq!(answer(&mut m), (image[0x800], PROTECTED));
     assert!(m.flash() == image);
 }

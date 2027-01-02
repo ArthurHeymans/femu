@@ -134,23 +134,58 @@ impl Default for Led {
 
 const LED_BASE: u32 = 0xf08400;
 
-/// LED and register index of an LED block address.
-fn led_register(addr: u32) -> Option<(usize, usize)> {
-    let offset = addr.checked_sub(LED_BASE)?;
-    let (led, register) = (offset as usize / 0x80, offset as usize % 0x80);
-    (led < 3 && register <= 0x14 && register.is_multiple_of(4)).then_some((led, register / 4))
+#[derive(Clone, Copy)]
+enum LedRegister {
+    Config,
+    /// Index into `Led::parameters`.
+    Parameter(usize),
+}
+
+/// LED and register of an LED block address.
+fn led_register(addr: u32) -> Option<(usize, LedRegister)> {
+    let offset = addr.checked_sub(LED_BASE)? as usize;
+    let (led, register) = (offset / 0x80, offset % 0x80);
+    let register = match register {
+        0 => LedRegister::Config,
+        4..=0x14 if register.is_multiple_of(4) => LedRegister::Parameter(register / 4 - 1),
+        _ => return None,
+    };
+    (led < 3).then_some((led, register))
+}
+
+/// What an LED shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LedState {
+    Off,
+    On,
+    Blinking,
+    Breathing,
+    /// Set to breathe, with limits or steps that leave it at one level.
+    Frozen,
 }
 
 impl Led {
-    fn read(&self, register: usize) -> u32 {
-        match register.checked_sub(1) {
-            None => self.config.get(),
-            Some(i) => self.parameters[i],
+    fn state(&self) -> LedState {
+        let [limits, _, step, interval, _] = self.parameters;
+        let (min, max) = (limits & 0xff, limits >> 8 & 0xff);
+        match self.config.read(LED_CFG::CONTROL) {
+            0 => LedState::Off,
+            1 if max > min && step != 0 && interval != 0 => LedState::Breathing,
+            1 => LedState::Frozen,
+            2 => LedState::Blinking,
+            _ => LedState::On,
         }
     }
 
-    fn write(&mut self, register: usize, value: u32) -> bool {
-        if let Some(i) = register.checked_sub(1) {
+    fn read(&self, register: LedRegister) -> u32 {
+        match register {
+            LedRegister::Config => self.config.get(),
+            LedRegister::Parameter(i) => self.parameters[i],
+        }
+    }
+
+    fn write(&mut self, register: LedRegister, value: u32) -> bool {
+        if let LedRegister::Parameter(i) = register {
             self.parameters[i] = value;
             return true;
         }
@@ -169,7 +204,8 @@ impl Led {
 /// VBAT-powered control interface, DS00001592B §34 (MEC1632 sibling).
 ///
 /// VCI_IN2# is `-HOTKEY` and VCI_IN3# `-LID_CLOSE` (NM-B501 sheets 55, 56).
-/// The other T480 inputs are held deasserted (high) since VBAT POR.
+/// The other T480 inputs never assert a latch here, and read as bits no
+/// model drives. The interrupts of this block (GIRQ23) are not modeled.
 ///
 /// §34.11.3 leaves reads of the latch-reset strobe undefined, so the machine
 /// fills them. A strobe only deasserts latches: while none is asserted any
@@ -216,6 +252,9 @@ impl Rtc {
 }
 
 const VCI_INPUTS: u8 = 0x3f;
+/// VCI_IN2# and VCI_IN3#.
+const HOTKEY: u32 = 1 << 2;
+const LID_CLOSE: u32 = 1 << 3;
 const VCI_REGISTER: u32 = 0xf0d000;
 pub const VCI_LATCH_RESET: u32 = 0xf0d008;
 
@@ -280,10 +319,12 @@ impl Vci {
         self.control.get() | (VCI_REG::IN.val(inputs.into()) + VCI_REG::OUT.val(out.into())).value
     }
 
-    /// Nothing models VCI_OVRD_IN. It drives VCI_OUT unless firmware does.
+    /// Nothing models VCI_OVRD_IN, which drives VCI_OUT unless firmware
+    /// does, nor what the other enabled inputs are wired to.
     fn undetermined_status(&self) -> u32 {
+        let others = self.enable & !(HOTKEY | LID_CLOSE) & u32::from(VCI_INPUTS);
         let out = !self.control.is_set(VCI_REG::GPO_NEXT) && self.status() & 0x3f == 0x3f;
-        (VCI_REG::OVRD_IN::SET + VCI_REG::OUT.val(out.into())).value
+        others | (VCI_REG::OVRD_IN::SET + VCI_REG::OUT.val(out.into())).value
     }
 
     fn quiescent(&self) -> bool {
@@ -469,22 +510,22 @@ impl Board {
         self.eeprom.bytes = contents;
     }
 
-    /// CONTROL of LED0..2: off, breathe, blink, on.
-    pub fn leds(&self) -> [u8; 3] {
-        let muxed = [0o156, 0o157, 0o153].map(|pin| self.all_on(&[(pin, PinMux::Func1)]));
+    /// LED0..2 as their pins show them.
+    pub fn leds(&self) -> [LedState; 3] {
+        let pins = [0o156, 0o157, 0o153];
         std::array::from_fn(|i| {
-            if muxed[i] {
-                self.leds[i].config.read(LED_CFG::CONTROL) as u8
+            if self.all_on(&[(pins[i], PinMux::Func1)]) {
+                self.leds[i].state()
             } else {
-                0
+                LedState::Off
             }
         })
     }
 
     /// Levels of `-HOTKEY` and `-LID_CLOSE`.
     pub fn set_vci_pins(&mut self, hotkey_n: bool, lid_close_n: bool) {
-        let pins =
-            VCI_INPUTS & !(1 << 2 | 1 << 3) | u8::from(hotkey_n) << 2 | u8::from(lid_close_n) << 3;
+        let low = if hotkey_n { 0 } else { HOTKEY } | if lid_close_n { 0 } else { LID_CLOSE };
+        let pins = VCI_INPUTS & !(low as u8);
         if pins != self.vci.pins {
             self.vci.set_pins(pins);
         }
@@ -507,6 +548,22 @@ impl Board {
             _ if pin_reset(addr).is_some() => self.pin_control(addr).1,
             _ => self.vci.undetermined(addr),
         }
+    }
+
+    /// The level a GPIO output is set to, with an open-drain high as high.
+    /// `None` for any other use of the pin.
+    pub fn output(&self, pin: u32) -> Option<bool> {
+        let bgpo = match pin {
+            0o173 => self.bgpo[4],
+            0o174 => self.bgpo[5],
+            _ => None,
+        };
+        bgpo.or_else(|| {
+            let control = self.pins[pin as usize];
+            control
+                .drives_alt_data()
+                .then(|| control.raw() & PIN_ALT_DATA_BIT != 0)
+        })
     }
 
     /// Pad level of a pin (octal GPIO number), if a model drives it: this EC

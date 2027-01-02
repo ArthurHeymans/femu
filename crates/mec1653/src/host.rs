@@ -191,6 +191,10 @@ mod acpi_ec {
         }
 
         /// GIRQ20 (OBF, IBF) source bits (Table 17-57).
+        ///
+        /// IBF is a level. OBF is modeled as an edge when the host empties
+        /// it, unlike the inverted level of the sibling's Table 9-2: stock
+        /// enables it before its first output and would never leave it.
         const fn irqs(self) -> (u32, u32) {
             match self {
                 Self::Ec0 => (1 << 4, 1 << 5),
@@ -350,6 +354,8 @@ mod acpi_ec {
 
         pub fn host_inb(&mut self, offset: u8, irqs: &mut IrqEdges) -> Option<u8> {
             match offset {
+                // Byte 3 ends a four-byte transfer, which is not modeled.
+                0x00 if self.four_byte => None,
                 0x00 => match self.ec_to_host.take() {
                     Some(byte) => {
                         irqs.girq20 |= self.channel.irqs().0;
@@ -370,7 +376,8 @@ mod acpi_ec {
                 0x04 => HostWriteKind::Command,
                 _ => return false,
             };
-            if self.host_to_ec.is_some() {
+            let unsupported = self.four_byte && matches!(kind, HostWriteKind::Data);
+            if self.host_to_ec.is_some() || unsupported {
                 return false;
             }
             self.host_to_ec = Some(value);
@@ -392,6 +399,8 @@ mod kbc {
     pub const ADDR_AUX_DATA: u32 = 0x00ff_050c;
     pub const ADDR_PCOBF: u32 = 0x00ff_0514;
     pub const ADDR_BAR: u32 = 0x00ff_3368;
+    /// Activate (Table 5-12).
+    pub const ADDR_ACTIVATE: u32 = 0x00ff_0730;
 
     const STAT_OBF: u8 = 1 << 0;
     const STAT_IBF: u8 = 1 << 1;
@@ -499,6 +508,8 @@ mod kbc {
         /// Firmware `PCOBF` latch at `0xff0514` bit 0 (selected onto KIRQ when `PCOBFEN = 1`).
         pcobf_fw: bool,
         ctrl: KbcControl,
+        /// Powered (§5.9.1).
+        active: bool,
     }
 
     impl Default for Kbc {
@@ -514,6 +525,7 @@ mod kbc {
                 last_output_source: OutputSource::Keyboard,
                 pcobf_fw: false,
                 ctrl: KbcControl::default(),
+                active: false,
             }
         }
     }
@@ -523,6 +535,7 @@ mod kbc {
             Self {
                 bar: self.bar,
                 ctrl: self.ctrl,
+                active: self.active,
                 ..Self::default()
             }
         }
@@ -532,16 +545,20 @@ mod kbc {
         }
 
         pub const fn is_ready(&self) -> bool {
-            self.bar.is_open()
+            self.active && self.bar.is_open()
         }
 
         pub const fn match_port(&self, port: u16) -> Option<u8> {
-            self.bar.match_port(port)
+            if self.active {
+                self.bar.match_port(port)
+            } else {
+                None
+            }
         }
 
         /// Live host-side KIRQ (IRQ1) and MIRQ (IRQ12) levels per Tables 10-11 & 10-12.
         pub fn host_irqs(&self) -> (bool, bool) {
-            if !self.ctrl.obfen() {
+            if !self.active || !self.ctrl.obfen() {
                 return (false, false);
             }
             let kirq = if self.ctrl.pcobfen() {
@@ -580,7 +597,10 @@ mod kbc {
             if addr == ADDR_BAR {
                 return (size == 4).then(|| self.bar.read_u32());
             }
-            if size != 1 || !self.bar.is_open() {
+            if addr == ADDR_ACTIVATE {
+                return (size == 1).then_some(self.active.into());
+            }
+            if size != 1 || !self.is_ready() {
                 return None;
             }
             match addr {
@@ -608,7 +628,14 @@ mod kbc {
             if addr == ADDR_BAR {
                 return size == 4 && self.bar.write_u32(value);
             }
-            if size != 1 || !self.bar.is_open() {
+            if addr == ADDR_ACTIVATE {
+                let valid = size == 1 && value <= 1;
+                if valid {
+                    self.active = value == 1;
+                }
+                return valid;
+            }
+            if size != 1 || !self.is_ready() {
                 return false;
             }
             match addr {
@@ -1033,7 +1060,8 @@ impl Host {
             | kbc::ADDR_CTRL
             | kbc::ADDR_AUX_DATA
             | kbc::ADDR_PCOBF
-            | kbc::ADDR_BAR => self.kbc.mmio_read(addr, size),
+            | kbc::ADDR_BAR
+            | kbc::ADDR_ACTIVATE => self.kbc.mmio_read(addr, size),
             ksc::ADDR_KSO_SEL
             | ksc::ADDR_KSI_IN
             | ksc::ADDR_KSI_STATUS
@@ -1056,7 +1084,8 @@ impl Host {
             | kbc::ADDR_CTRL
             | kbc::ADDR_AUX_DATA
             | kbc::ADDR_PCOBF
-            | kbc::ADDR_BAR => self.kbc.mmio_write(addr, size, value),
+            | kbc::ADDR_BAR
+            | kbc::ADDR_ACTIVATE => self.kbc.mmio_write(addr, size, value),
             ksc::ADDR_KSO_SEL
             | ksc::ADDR_KSI_IN
             | ksc::ADDR_KSI_STATUS
@@ -1253,6 +1282,7 @@ mod tests {
 
         // Open KBC on the exact same ports -> conflict rejects ambiguous host access.
         assert!(h.write(0xff3368, 4, 0x1600_8004));
+        assert!(h.write(0xff0730, 1, 1));
         assert_eq!(h.inb(0x1604), None);
         assert!(!h.outb(0x1604, 0xae));
     }
@@ -1268,6 +1298,13 @@ mod tests {
 
         // Open KBC BAR at 0x60/0x64.
         assert!(h.write(0xff3368, 4, 0x0060_8004));
+        // The BAR alone does not power the 8042.
+        assert!(!h.kbc_ready() && h.claims_port(0x64).is_none());
+        assert_eq!(h.inb(0x64), None);
+        assert!(!h.outb(0x64, 0xaa));
+        assert!(!h.write(0xff0730, 4, 1) && !h.write(0xff0730, 1, 3));
+        assert!(!h.kbc_ready());
+        assert!(h.write(0xff0730, 1, 1));
         assert!(h.kbc_ready());
         assert_eq!(h.read(0xff3368, 4), Some(0x0060_8104));
 

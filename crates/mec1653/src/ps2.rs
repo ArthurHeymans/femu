@@ -1,6 +1,7 @@
 //! PS/2 port 0 (DS00001592B Ch. 37) and the ClickPad on PS2_0A (NM-B501
 //! sheets 55, 59). Bytes move whole: the model has no clock or data lines,
-//! so it raises no parity, framing or bit time-out errors.
+//! so it raises no parity, framing or bit time-out errors, and accepts only
+//! the standard framing.
 
 use std::collections::VecDeque;
 
@@ -97,6 +98,20 @@ impl Ps2 {
 
     pub fn set_mux(&mut self, muxed: bool) {
         self.muxed = muxed;
+        if muxed {
+            return;
+        }
+        match self.line {
+            Line::Receiving(byte, _) => {
+                self.queued.push_front(byte);
+                self.line = Line::Idle;
+            }
+            // The device's clock is gone: the byte times out.
+            Line::Sending(Some(_), until) => {
+                self.line = Line::Sending(None, until - BYTE_NS + START_TIMEOUT_NS);
+            }
+            _ => {}
+        }
     }
 
     pub fn take_irqs(&mut self) -> u32 {
@@ -188,7 +203,8 @@ impl Ps2 {
                 }
             }
             CONTROL => {
-                if value & 0xc0 != 0 {
+                // Odd parity and a high stop bit, as the device sends them.
+                if value & !3 != 0 {
                     return false;
                 }
                 self.control.set(value);

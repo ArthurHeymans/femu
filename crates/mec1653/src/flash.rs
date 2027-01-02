@@ -1,8 +1,9 @@
 //! Embedded flash and its register interface (DS00001592B Ch. 14, MEC1632
 //! sibling; the array is the MEC1653's 280 KiB).
 //!
-//! The EC owns the registers. Handing them to the host (`Host_Ctl`) is not
-//! modeled and rejected, as are the read-protect modes.
+//! The EC owns the registers. Handing them to the host (`Host_Ctl`) and the
+//! host's way to hand them back (`EC_Int`) are not modeled and rejected, as
+//! are the read-protect modes.
 
 use std::collections::VecDeque;
 
@@ -18,6 +19,8 @@ const ERASE_PAGE_NS: u64 = 5_000_000;
 const ERASE_ALL_NS: u64 = 40_000_000;
 /// Address bits 23:19 of a mass erase (Table 14-9).
 const MASS_ERASE: u32 = 0x1f << 19;
+/// The address bits that Read and Program mode look at (§14.12.2).
+const DWORD_ADDRESS: u32 = (1 << 19) - 1;
 const FIFO: usize = 2;
 
 register_bitfields![u32,
@@ -63,13 +66,20 @@ pub(crate) struct Flash {
     data: VecDeque<u32>,
     /// The operation under way and when it ends.
     busy: Option<(Operation, u64)>,
-    /// A program or erase started since the last `take_activity`.
+    /// Program or Erase mode was entered since the last `take_activity`.
     activity: bool,
+    /// Embedded Flash Initialization: the dword at 0xffc at power-on
+    /// (§14.10.4). Programming it shows only after the next one.
+    initialization: u32,
 }
 
 impl Flash {
     pub fn new(array: Vec<u8>) -> Self {
+        let initialization = array.get(0xffc..0x1000).map_or(u32::MAX, |w| {
+            u32::from_le_bytes(w.try_into().expect("four bytes"))
+        });
         Self {
+            initialization,
             array,
             command: Reg::new(0),
             errors: Reg::new(0),
@@ -116,7 +126,23 @@ impl Flash {
             }
             None => {}
         }
-        *self = Self::new(std::mem::take(&mut self.array));
+        // An EC reset is not the power-on that loads the initialization word.
+        *self = Self {
+            initialization: self.initialization,
+            ..Self::new(std::mem::take(&mut self.array))
+        };
+    }
+
+    /// GIRQ15 error sources (§14.5), asserted while the bit is.
+    pub fn error_irqs(&self) -> u32 {
+        [
+            (STATUS::BUSY_ERR, 1 << 5),
+            (STATUS::CMD_ERR, 1 << 6),
+            (STATUS::PROTECT_ERR, 1 << 7),
+        ]
+        .into_iter()
+        .filter(|(error, _)| self.errors.is_set(*error))
+        .fold(0, |irqs, (_, irq)| irqs | irq)
     }
 
     pub fn take_activity(&mut self) -> bool {
@@ -129,6 +155,13 @@ impl Flash {
 
     pub fn tick(&mut self, now: u64) {
         if let Some((operation, _)) = self.busy.take_if(|(_, until)| now >= *until) {
+            // The heads move on when the array is done with them (§14.9.3).
+            if let Operation::Program { .. } = operation {
+                self.data.pop_front();
+                self.advance_address();
+            } else {
+                self.addresses.pop_front();
+            }
             match operation {
                 Operation::Program { address, data } => {
                     // Programming only clears bits.
@@ -155,29 +188,28 @@ impl Flash {
         };
         match self.command.read_as_enum(COMMAND::MODE) {
             Some(COMMAND::MODE::Value::Read) if self.data.len() < FIFO => {
-                let word = self.array.get(address as usize..address as usize + 4);
-                let word = word.map_or(u32::MAX, |w| {
-                    u32::from_le_bytes(w.try_into().expect("four bytes"))
-                });
+                let word = &self.array[address as usize..][..4];
+                let word = u32::from_le_bytes(word.try_into().expect("four bytes"));
                 self.data.push_back(word);
                 self.advance_address();
             }
             Some(COMMAND::MODE::Value::Program) => {
-                let Some(data) = self.data.pop_front() else {
+                let Some(&data) = self.data.front() else {
                     return;
                 };
-                self.advance_address();
                 if address < BOOT_BLOCK && self.boot_locked() {
                     self.errors.modify(STATUS::PROTECT_ERR::SET);
+                    self.data.pop_front();
+                    self.advance_address();
                 } else {
                     self.begin(Operation::Program { address, data }, now + PROGRAM_NS);
                 }
             }
             Some(COMMAND::MODE::Value::Erase) => {
-                self.addresses.pop_front();
                 let all = address & MASS_ERASE == MASS_ERASE;
                 if self.boot_locked() && (all || address < BOOT_BLOCK) {
                     self.errors.modify(STATUS::PROTECT_ERR::SET);
+                    self.addresses.pop_front();
                 } else if all {
                     self.begin(Operation::EraseAll, now + ERASE_ALL_NS);
                 } else {
@@ -191,17 +223,42 @@ impl Flash {
 
     fn begin(&mut self, operation: Operation, until: u64) {
         self.busy = Some((operation, until));
-        self.activity = true;
     }
 
-    /// Burst mode moves on to the next dword (§14.9.3.2).
     fn advance_address(&mut self) {
-        if let Some(address) = self.addresses.pop_front()
-            && self.command.is_set(COMMAND::BURST)
-            && self.addresses.is_empty()
+        self.addresses.pop_front();
+        self.fill_tail();
+    }
+
+    /// Burst keeps the next dword's address in the tail while the head is
+    /// valid (§14.9.2.2, §14.9.3.2). Guess: none after the array's last.
+    fn fill_tail(&mut self) {
+        let erase = self.command.matches_all(COMMAND::MODE::Erase);
+        if self.command.is_set(COMMAND::BURST)
+            && !erase
+            && let (1, Some(&head)) = (self.addresses.len(), self.addresses.front())
+            && self.holds_dword(head + 4)
         {
-            self.addresses.push_back(address + 4);
+            self.addresses.push_back(head + 4);
         }
+    }
+
+    fn holds_dword(&self, address: u32) -> bool {
+        address as usize + 4 <= self.array.len()
+    }
+
+    /// The address as the current mode takes it, if the array has it.
+    fn decode_address(&self, value: u32) -> Option<u32> {
+        if value & 3 != 0 {
+            return None;
+        }
+        if self.command.matches_all(COMMAND::MODE::Erase) {
+            let mass = value & MASS_ERASE == MASS_ERASE;
+            let page = value as usize & !(PAGE - 1);
+            return (mass || page + PAGE <= self.array.len()).then_some(value);
+        }
+        let address = value & DWORD_ADDRESS;
+        self.holds_dword(address).then_some(address)
     }
 
     pub fn read(&mut self, addr: u32, size: u8) -> Option<u32> {
@@ -221,14 +278,8 @@ impl Flash {
             }
             0x10 => self.config.get(),
             // Loaded from the flash's dword at 0xffc.
-            0x14 => self.initialization(),
+            0x14 => self.initialization,
             _ => return None,
-        })
-    }
-
-    fn initialization(&self) -> u32 {
-        self.array.get(0xffc..0x1000).map_or(u32::MAX, |w| {
-            u32::from_le_bytes(w.try_into().expect("four bytes"))
         })
     }
 
@@ -247,11 +298,11 @@ impl Flash {
             0x00 => self.data.push_back(value),
             0x04 if self.addresses.len() == FIFO => self.errors.modify(STATUS::BUSY_ERR::SET),
             0x04 => {
-                let in_array = ((value & !3) as usize) < self.array.len();
-                if value & 3 != 0 || !in_array && value & MASS_ERASE != MASS_ERASE {
+                let Some(address) = self.decode_address(value) else {
                     return false;
-                }
-                self.addresses.push_back(value);
+                };
+                self.addresses.push_back(address);
+                self.fill_tail();
             }
             0x08 => return self.write_command(value),
             0x0c => {
@@ -291,10 +342,84 @@ impl Flash {
             self.errors.modify(STATUS::CMD_ERR::SET);
             self.command.modify(COMMAND::MODE::Standby);
         }
-        if self.command.matches_all(COMMAND::MODE::Standby) {
-            self.addresses.clear();
-            self.data.clear();
-        }
+        // Standby flushes the FIFOs, and on the way out of it only what is
+        // written from then on counts (§14.9.1).
+        self.addresses.clear();
+        self.data.clear();
+        self.activity |= self.command.matches_all(COMMAND::MODE::Program)
+            || self.command.matches_all(COMMAND::MODE::Erase);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DATA: u32 = BASE;
+    const ADDRESS: u32 = BASE + 4;
+    const STATUS: u32 = BASE + 0xc;
+    const LEN: usize = 0x46000;
+    const ADDRESS_FULL: u32 = 1 << 2;
+    const REG_CTL: u32 = 0x100;
+
+    fn in_mode(mode: u32) -> Flash {
+        in_mode_of(LEN, mode)
+    }
+
+    fn in_mode_of(len: usize, mode: u32) -> Flash {
+        let mut flash = Flash::new((0..len).map(|i| (i / 4) as u8).collect());
+        assert!(flash.write(BASE + 0x10, 4, 1, 0));
+        assert!(flash.write(BASE + 8, 4, REG_CTL | mode, 0));
+        flash
+    }
+
+    #[test]
+    fn a_mass_erase_address_is_one_only_in_erase_mode() {
+        let (program, erase) = (2, 3);
+        let mut flash = in_mode(program);
+        assert!(flash.write(ADDRESS, 4, MASS_ERASE, 0));
+        assert!(flash.write(DATA, 4, 0, 0));
+        flash.tick(PROGRAM_NS);
+        assert_eq!(flash.bytes()[..4], [0; 4]);
+        assert_eq!(flash.bytes()[4..8], [1; 4]);
+        // The last dword exists, the one after it does not.
+        assert!(flash.write(ADDRESS, 4, LEN as u32 - 4, PROGRAM_NS));
+        assert!(!flash.write(ADDRESS, 4, LEN as u32, PROGRAM_NS));
+
+        let mut flash = in_mode(erase);
+        assert!(!flash.write(ADDRESS, 4, LEN as u32, 0));
+        assert!(flash.write(ADDRESS, 4, MASS_ERASE, 0));
+        flash.tick(ERASE_ALL_NS);
+        assert!(flash.bytes().iter().all(|b| *b == 0xff));
+
+        // An image that ends inside a page has no such page to erase.
+        let mut flash = in_mode_of(PAGE + 4, erase);
+        assert!(!flash.write(ADDRESS, 4, PAGE as u32, 0));
+        assert!(flash.write(ADDRESS, 4, PAGE as u32 - 4, 0));
+        flash.tick(ERASE_PAGE_NS);
+        assert_eq!(flash.bytes()[PAGE - 1], 0xff);
+    }
+
+    #[test]
+    fn burst_keeps_the_address_tail_filled() {
+        let (burst_read, burst_program) = (5, 6);
+        let mut flash = in_mode(burst_program);
+        assert!(flash.write(ADDRESS, 4, 0x2000, 0));
+        assert_eq!(flash.read(STATUS, 4), Some(ADDRESS_FULL));
+
+        let mut flash = in_mode(burst_read);
+        assert!(flash.write(ADDRESS, 4, LEN as u32 - 12, 0));
+        let mut now = 0;
+        for i in (1..=3).rev() {
+            for _ in 0..2 {
+                now += 1;
+                flash.tick(now);
+            }
+            let want = u32::from_le_bytes([((LEN / 4 - i) & 0xff) as u8; 4]);
+            assert_eq!(flash.read(DATA, 4), Some(want));
+        }
+        flash.tick(now + 1);
+        assert_eq!(flash.read(DATA, 4), None);
     }
 }

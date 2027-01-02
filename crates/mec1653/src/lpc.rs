@@ -17,7 +17,6 @@ const DEVICE_MODE: u32 = 0xffff24;
 /// (Table 5-6) and the
 /// device's Activate register, if it has one.
 struct Ldn {
-    name: &'static str,
     bar: u32,
     reset: u32,
     control: Option<u32>,
@@ -25,31 +24,26 @@ struct Ldn {
 
 const LDNS: [Ldn; 5] = [
     Ldn {
-        name: "config",
         bar: 0xff3360,
         reset: 0x002e_0c01,
         control: None,
     },
     Ldn {
-        name: "mailbox",
         bar: 0xff3364,
         reset: 0x0000_0001,
         control: None,
     },
     Ldn {
-        name: "debug0",
         bar: 0xff3398,
         reset: 0x0000_2000,
         control: Some(0xff8330),
     },
     Ldn {
-        name: "debug1",
         bar: 0xff339c,
         reset: 0x0000_2100,
         control: Some(0xff8730),
     },
     Ldn {
-        name: "rtc",
         bar: 0xff33a0,
         reset: 0x0000_111f,
         control: None,
@@ -57,14 +51,21 @@ const LDNS: [Ldn; 5] = [
 ];
 /// The frame (bits 13:8) and the mask are read-only.
 const BAR_WRITABLE: u32 = 0xffff_8000;
-const BAR_VALID: u32 = 1 << 15;
-/// The 8042's Activate register; its BAR is the 8042 model's.
-const KBC_ACTIVATE: u32 = 0xff0730;
+/// EC Clock Control.
+const HANDSHAKE: u8 = 1 << 2;
+/// SIRQ Interrupt Configuration: the 8042's frame, and its second interrupt.
+const KBC_FRAME: u8 = 1;
+const SIRQ_SELECT: u8 = 1 << 7;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum KbcIrq {
+    Keyboard,
+    Aux,
+}
 
 pub(crate) struct Lpc {
     bars: [u32; LDNS.len()],
     controls: [bool; LDNS.len()],
-    kbc_active: bool,
     active: bool,
     serirq: bool,
     ec_irq: bool,
@@ -78,7 +79,6 @@ impl Default for Lpc {
         Self {
             bars: LDNS.map(|l| l.reset),
             controls: [false; LDNS.len()],
-            kbc_active: false,
             active: false,
             serirq: false,
             ec_irq: false,
@@ -92,7 +92,7 @@ impl Lpc {
     pub fn owns(addr: u32) -> bool {
         matches!(
             addr,
-            LPC_BUS_MONITOR | EC_SERIRQ | EC_CLOCK_CONTROL | ACTIVATE | DEVICE_MODE | KBC_ACTIVATE
+            LPC_BUS_MONITOR | EC_SERIRQ | EC_CLOCK_CONTROL | ACTIVATE | DEVICE_MODE
         ) || (SIRQ..SIRQ + 16).contains(&addr)
             || LDNS
                 .iter()
@@ -106,18 +106,25 @@ impl Lpc {
         }
     }
 
-    /// Host I/O base of each open device.
-    pub fn open(&self) -> impl Iterator<Item = (&'static str, u16)> + '_ {
-        LDNS.iter()
-            .zip(self.bars)
-            .filter(|(_, bar)| bar & BAR_VALID != 0)
-            .map(|(l, bar)| (l.name, (bar >> 16) as u16))
+    /// The interface answers the host: activated (§6.9), and with the
+    /// handshake that the T480's 24 MHz LPC clock needs (§6.10.4).
+    pub fn is_up(&self) -> bool {
+        self.active && self.clock_control & HANDSHAKE != 0
+    }
+
+    /// Whether the 8042's interrupt `line` reaches the host's IRQ 1 or 12
+    /// over SERIRQ (§5.7).
+    pub fn routes(&self, line: KbcIrq) -> bool {
+        let (irq, source) = match line {
+            KbcIrq::Keyboard => (1, KBC_FRAME),
+            KbcIrq::Aux => (12, SIRQ_SELECT | KBC_FRAME),
+        };
+        self.is_up() && self.serirq && self.sirq[irq] == source
     }
 
     /// The enable bit at `addr`, for the one-bit registers.
     fn flag(&mut self, addr: u32) -> Option<&mut bool> {
         match addr {
-            KBC_ACTIVATE => Some(&mut self.kbc_active),
             ACTIVATE => Some(&mut self.active),
             _ => {
                 let i = LDNS.iter().position(|l| l.control == Some(addr))?;

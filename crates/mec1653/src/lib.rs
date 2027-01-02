@@ -12,7 +12,7 @@ mod lpc;
 pub mod pd;
 pub use battery::{
     SBS_DISCHARGING, SBS_FULLY_CHARGED, SBS_FULLY_DISCHARGED, SBS_OVER_CHARGED_ALARM,
-    SBS_OVER_TEMP_ALARM, SBS_TERMINATE_CHARGE_ALARM,
+    SBS_OVER_TEMP_ALARM, SBS_TERMINATE_CHARGE_ALARM, SBS_TERMINATE_DISCHARGE_ALARM,
 };
 pub use charger::ChargerView;
 pub mod host;
@@ -42,13 +42,13 @@ pub(crate) fn crc8(bytes: &[u8]) -> u8 {
 
 use battery::Battery;
 use board::Board;
-use diode::Diodes;
+pub use board::LedState;
 use femu_arc600::{Bus, Cpu};
 use femu_bus::{Clock, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
 use flash::Flash;
 use host::Host;
-use lpc::Lpc;
+use lpc::{KbcIrq, Lpc};
 use power::Power;
 use ps2::Ps2;
 pub use ps2::Ps2Device;
@@ -141,7 +141,7 @@ impl Target {
             | 0xf0c5e8
             | 0xff3394
             | 0xffc100..=0xffc1ff => Self::Power,
-            0xf02000..=0xf020ff | 0xff0500..=0xff05ff | 0xff3368 => Self::Host,
+            0xf02000..=0xf020ff | 0xff0500..=0xff05ff | 0xff0730 | 0xff3368 => Self::Host,
             _ if Host::owns_acpi(addr) => Self::Host,
             0xf01800..=0xf019ff | 0xf02400..=0xf0253f => Self::Battery,
             0xf05800..=0xf06bff => Self::Thermal,
@@ -211,7 +211,6 @@ struct Devices {
     thermal: Thermal,
     lpc: Lpc,
     ps2: Ps2,
-    diodes: Diodes,
     trace: Trace,
     fault: Option<Access>,
     /// Part of the last EC clock cycle below 1 ns, in `1 / MCLK_HZ` ns.
@@ -238,8 +237,10 @@ impl Devices {
         (self.cycle() + self.cycle_remainder) / MCLK_HZ
     }
 
-    fn advance_instruction(&mut self) {
-        let elapsed = self.cycle() + self.cycle_remainder;
+    /// `cycle` as it was when the instruction started: a new divider counts
+    /// from the next one.
+    fn advance_instruction(&mut self, cycle: u64) {
+        let elapsed = cycle + self.cycle_remainder;
         self.cycle_remainder = elapsed % MCLK_HZ;
         self.clock.advance(elapsed / MCLK_HZ);
     }
@@ -295,6 +296,7 @@ impl Devices {
         self.ps2.tick(now);
         for (group, bits) in [
             (12, self.battery.take_irqs()),
+            (15, self.flash.error_irqs()),
             (16, peci | peci_level),
             (17, tach | tach_level),
             (18, ksc),
@@ -312,18 +314,22 @@ impl Devices {
         if addr < self.flash.len() as u32 {
             return self.flash.bytes().get(addr as usize..);
         }
-        let base = if addr < SRAM && self.ram_select {
-            SRAM_CODE
-        } else {
-            SRAM
+        self.ram.get(self.sram_offset(addr)?..)
+    }
+
+    /// SRAM is at its data address, and with RAM_Select also where code runs.
+    fn sram_offset(&self, addr: u32) -> Option<usize> {
+        let at = |base: u32| {
+            let offset = addr.checked_sub(base)? as usize;
+            (offset < SRAM_LEN).then_some(offset)
         };
-        self.ram.get(addr.checked_sub(base)? as usize..)
+        at(SRAM).or_else(|| self.ram_select.then(|| at(SRAM_CODE))?)
     }
 
     /// Whether the EC can fetch an instruction at `pc`.
     fn fetchable(&self, pc: u32) -> Result<(), String> {
         let in_flash = (pc as usize) < self.flash.len();
-        let in_sram = self.ram_select && (SRAM_CODE..SRAM_CODE + SRAM_LEN as u32).contains(&pc);
+        let in_sram = pc < SRAM && self.sram_offset(pc).is_some();
         if in_flash && self.flash.is_detached() {
             return Err(format!(
                 "instruction fetch at {pc:#x} while the registers own the flash"
@@ -361,7 +367,7 @@ impl Devices {
                 Target::Battery => self.battery.write(addr, size, v),
                 Target::Lpc => self.lpc.write(addr, size, v),
                 Target::Ps2 => self.ps2.write(addr, size, v, self.clock.now()),
-                Target::Diodes => self.diodes.write(addr, size, v),
+                Target::Diodes => diode::accepts(addr, size),
                 Target::Flash if addr == SRAM_CONFIG => {
                     self.ram_select = v == 1;
                     size == 4 && v <= 1
@@ -395,7 +401,7 @@ impl Devices {
                 Target::Battery => self.battery.read(addr, size),
                 Target::Lpc => self.lpc.read(addr, size),
                 Target::Ps2 => self.ps2.read(addr, size),
-                Target::Diodes => self.diodes.read(addr, size),
+                Target::Diodes => diode::accepts(addr, size).then_some(0),
                 Target::Flash if addr == SRAM_CONFIG => {
                     (size == 4).then_some(self.ram_select.into())
                 }
@@ -408,7 +414,7 @@ impl Devices {
                 .board
                 .undetermined_with(addr, |pin| self.external_gpio(pin)),
             (None, Target::Power, Some(_)) => self.power.undetermined(addr),
-            (None, Target::Diodes, Some(_)) => self.diodes.undetermined(addr),
+            (None, Target::Diodes, Some(_)) => 0xff,
             _ => 0,
         };
         let result = match result {
@@ -493,11 +499,11 @@ impl Bus for Devices {
             4 => value,
             _ => return Err(format!("invalid memory write {addr:#x}/{size}")),
         };
-        if let Some(offset) = addr.checked_sub(SRAM).filter(|&n| n < SRAM_LEN as u32) {
+        if let Some(offset) = self.sram_offset(addr) {
             let n = usize::from(size);
             let dst = self
                 .ram
-                .get_mut(offset as usize..offset as usize + n)
+                .get_mut(offset..offset + n)
                 .ok_or_else(|| format!("SRAM overrun {addr:#x}/{size}"))?;
             dst.copy_from_slice(&v.to_le_bytes()[..n]);
             return Ok(());
@@ -539,7 +545,6 @@ impl Machine {
                 thermal: Thermal::default(),
                 lpc: Lpc::default(),
                 ps2: Ps2::default(),
-                diodes: Diodes::default(),
                 trace,
                 fault: None,
                 cycle_remainder: 0,
@@ -589,7 +594,11 @@ impl Machine {
         self.dev.power.sci_pulses()
     }
     pub fn keyboard_irqs(&self) -> (bool, bool) {
-        self.dev.host.kbc_host_irqs()
+        let (keyboard, aux) = self.dev.host.kbc_host_irqs();
+        (
+            keyboard && self.dev.lpc.routes(KbcIrq::Keyboard),
+            aux && self.dev.lpc.routes(KbcIrq::Aux),
+        )
     }
     pub fn interrupts(&self) -> &[u64; 32] {
         &self.interrupts
@@ -646,10 +655,6 @@ impl Machine {
     pub fn attach_clickpad(&mut self, device: Box<dyn Ps2Device>) {
         self.dev.ps2.attach(device);
     }
-    /// LPC devices without a model that the EC opened, and their I/O base.
-    pub fn open_lpc_devices(&self) -> Vec<(&'static str, u16)> {
-        self.dev.lpc.open().collect()
-    }
     pub fn key(&mut self, col: u8, row: u8, down: bool) {
         self.dev.host.key(col, row, down);
     }
@@ -658,8 +663,12 @@ impl Machine {
         self.dev.board.pin(pin)
     }
 
-    /// CONTROL of LED0..2: off, breathe, blink, on.
-    pub fn leds(&self) -> [u8; 3] {
+    /// The level a GPIO output is set to (octal GPIO number).
+    pub fn output(&self, pin: u32) -> Option<bool> {
+        self.dev.board.output(pin)
+    }
+
+    pub fn leds(&self) -> [LedState; 3] {
         self.dev.board.leds()
     }
 
@@ -675,16 +684,21 @@ impl Machine {
     }
     /// Returns the owning host interface label if an open LPC BAR uniquely claims `port`.
     pub fn claims_port(&self, port: u16) -> Option<&'static str> {
+        if !self.dev.lpc.is_up() {
+            return None;
+        }
         self.dev.host.claims_port(port)
     }
     pub fn inb(&mut self, port: u16) -> Result<u8, String> {
         self.dev
-            .host
-            .inb(port)
+            .lpc
+            .is_up()
+            .then(|| self.dev.host.inb(port))
+            .flatten()
             .ok_or_else(|| format!("host read {port:#x} rejected"))
     }
     pub fn outb(&mut self, port: u16, value: u8) -> Result<(), String> {
-        if self.dev.host.outb(port, value) {
+        if self.dev.lpc.is_up() && self.dev.host.outb(port, value) {
             Ok(())
         } else {
             Err(format!("host write {port:#x} rejected"))
@@ -718,7 +732,6 @@ impl Machine {
         self.dev.ram_select = false;
         self.dev.lpc = Lpc::default();
         self.dev.ps2.warm_reset();
-        self.dev.diodes = Diodes::default();
         self.dev.connect_pads();
         self.dev.fault = None;
     }
@@ -758,9 +771,10 @@ impl Machine {
         if self.cpu.is_asleep() {
             self.asleep_ns += self.dev.instruction_ns();
         }
+        let cycle = self.dev.cycle();
         self.cpu.execute_current(&mut self.dev)?;
         self.instructions += 1;
-        self.dev.advance_instruction();
+        self.dev.advance_instruction(cycle);
         Ok(())
     }
 
