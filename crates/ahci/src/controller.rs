@@ -16,7 +16,6 @@ use femu_pci::{
 
 use tock_registers::fields::Field;
 use tock_registers::register_bitfields;
-use zerocopy::{FromZeros, IntoBytes};
 
 use crate::device::{
     ATA_CMD_IDENTIFY_PACKET, ATA_CMD_PACKET, ATA_STS_BSY, ATA_STS_DRDY, ATA_STS_DRQ, ATA_STS_ERR,
@@ -733,44 +732,42 @@ impl Command {
     fn read(dma: &mut DmaBus, port: &mut DmaPort<'_>, header_at: u64) -> Result<Self, BadCommand> {
         // Without 64-bit addressing the upper halves are reserved.
         let mask = dma.config().max_addr;
-        let mut read = |label, at, align, out: &mut [u8]| {
-            dma.read_bytes(port, label, at, align, out)
-                .then_some(())
-                .ok_or(BadCommand::Unreadable)
-        };
-        let mut header = CommandHeader::new_zeroed();
-        read("ahci.cmd_hdr", header_at, 32, header.as_mut_bytes())?;
+        let header: CommandHeader = dma
+            .read_record(port, "ahci.cmd_hdr", header_at, 32)
+            .ok_or(BadCommand::Unreadable)?;
         if !(5..=16).contains(&HeaderFlags::CFL.read(header.flags.get())) {
             return Err(BadCommand::Malformed("CFL must be between 5 and 16 DWORDs"));
         }
         let table = header.table_address.get() & mask;
-        let mut command = Self {
-            header,
-            table,
-            fis: RegisterH2d::new_zeroed(),
-            packet: [0; 16],
-            regions: Vec::new(),
-            interrupt: false,
-        };
-        read("ahci.cfis", table, 128, command.fis.as_mut_bytes())?;
+        let fis: RegisterH2d = dma
+            .read_record(port, "ahci.cfis", table, 128)
+            .ok_or(BadCommand::Unreadable)?;
         // The table is in memory, so these sums do not overflow.
-        read("ahci.acmd", table + 0x40, 16, &mut command.packet)?;
-        if command.fis.kind != 0x27 {
+        let packet = dma
+            .read_record(port, "ahci.acmd", table + 0x40, 16)
+            .ok_or(BadCommand::Unreadable)?;
+        if fis.kind != 0x27 {
             let reason = "CFIS must be H2D Register FIS (0x27)";
             return Err(BadCommand::Malformed(reason));
         }
-        Ok(command)
+        Ok(Self {
+            header,
+            table,
+            fis,
+            packet,
+            regions: Vec::new(),
+            interrupt: false,
+        })
     }
 
     /// Reads the buffers, up to one that the controller cannot read.
     fn read_regions(&mut self, dma: &mut DmaBus, port: &mut DmaPort<'_>) -> Result<(), BadCommand> {
         let mask = dma.config().max_addr;
         for index in 0..u64::from(self.header.prdt_length.get()) {
-            let mut region = PhysicalRegion::new_zeroed();
             let at = self.table + Self::REGIONS + index * size_of::<PhysicalRegion>() as u64;
-            if !dma.read_bytes(port, "ahci.prdt", at, 16, region.as_mut_bytes()) {
-                return Err(BadCommand::Unreadable);
-            }
+            let region: PhysicalRegion = dma
+                .read_record(port, "ahci.prdt", at, 16)
+                .ok_or(BadCommand::Unreadable)?;
             let flags = region.flags.get();
             let len = RegionFlags::BYTE_COUNT.read(flags) as usize + 1;
             let start = region.data_address.get() & mask;
@@ -1536,13 +1533,7 @@ impl AhciController {
                         let raise_irq = p.is.get() & p.ie != 0;
                         if fre {
                             let d2h = RegisterD2h::reset(sig);
-                            let _ = self.dma.write_bytes(
-                                port,
-                                "ahci.rfis",
-                                fb + 0x40,
-                                4,
-                                d2h.as_bytes(),
-                            );
+                            self.dma.write_record(port, "ahci.rfis", fb + 0x40, 4, &d2h);
                         }
                         if raise_irq {
                             self.hba_is |= 1 << port_idx;
@@ -1690,16 +1681,13 @@ impl AhciController {
                     if matches!(transfer, TransferKind::PioIn | TransferKind::PioOut) {
                         let pio =
                             PioSetup::new(status, transferred, transfer == TransferKind::PioIn);
-                        let _ =
-                            self.dma
-                                .write_bytes(port, "ahci.psfis", fb + 0x20, 4, pio.as_bytes());
+                        self.dma
+                            .write_record(port, "ahci.psfis", fb + 0x20, 4, &pio);
                     }
                     // PIO reads finish with E_Status in the setup FIS itself.
                     if transfer != TransferKind::PioIn {
                         let d2h = RegisterD2h::new(status, 0, sector_count);
-                        let _ =
-                            self.dma
-                                .write_bytes(port, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
+                        self.dma.write_record(port, "ahci.rfis", fb + 0x40, 4, &d2h);
                     }
                 }
 
@@ -1742,9 +1730,7 @@ impl AhciController {
         };
         if fre && fb != 0 {
             let d2h = RegisterD2h::new(status, error, 0);
-            let _ = self
-                .dma
-                .write_bytes(port, "ahci.rfis", fb + 0x40, 4, d2h.as_bytes());
+            self.dma.write_record(port, "ahci.rfis", fb + 0x40, 4, &d2h);
         }
         let p = &mut self.ports[port_idx];
         p.tfd = u32::from(status) | (u32::from(error) << 8);

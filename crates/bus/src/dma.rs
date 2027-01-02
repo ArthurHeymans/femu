@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
 use crate::{Memory, Refused};
 
 /// What a device is lent for its DMA while it runs: memory as it reaches it,
@@ -172,24 +174,42 @@ impl DmaView<'_> {
             .write_bytes(&mut self.port, label, addr, align, data)
     }
 
+    /// As [`DmaBus::read_record`].
+    pub fn read_record<T: FromBytes + IntoBytes>(
+        &mut self,
+        label: &'static str,
+        addr: u64,
+        align: u64,
+    ) -> Option<T> {
+        self.bus.read_record(&mut self.port, label, addr, align)
+    }
+
+    /// As [`DmaBus::write_record`].
+    pub fn write_record<T: IntoBytes + Immutable>(
+        &mut self,
+        label: &'static str,
+        addr: u64,
+        align: u64,
+        record: &T,
+    ) -> bool {
+        self.bus
+            .write_record(&mut self.port, label, addr, align, record)
+    }
+
     pub fn read_u32(&mut self, label: &'static str, addr: u64, align: u64) -> Option<u32> {
-        let mut buf = [0u8; 4];
-        self.read_bytes(label, addr, align, &mut buf)
-            .then(|| u32::from_le_bytes(buf))
+        self.read_record(label, addr, align).map(u32::from_le_bytes)
     }
 
     pub fn write_u32(&mut self, label: &'static str, addr: u64, align: u64, value: u32) -> bool {
-        self.write_bytes(label, addr, align, &value.to_le_bytes())
+        self.write_record(label, addr, align, &value.to_le_bytes())
     }
 
     pub fn read_u64(&mut self, label: &'static str, addr: u64, align: u64) -> Option<u64> {
-        let mut buf = [0u8; 8];
-        self.read_bytes(label, addr, align, &mut buf)
-            .then(|| u64::from_le_bytes(buf))
+        self.read_record(label, addr, align).map(u64::from_le_bytes)
     }
 
     pub fn write_u64(&mut self, label: &'static str, addr: u64, align: u64, value: u64) -> bool {
-        self.write_bytes(label, addr, align, &value.to_le_bytes())
+        self.write_record(label, addr, align, &value.to_le_bytes())
     }
 }
 
@@ -339,6 +359,33 @@ impl DmaBus {
                 .is_ok()
     }
 
+    /// Reads a structure that the guest laid out in memory, if all of it can
+    /// be read.
+    pub fn read_record<T: FromBytes + IntoBytes>(
+        &mut self,
+        port: &mut DmaPort<'_>,
+        label: &'static str,
+        addr: u64,
+        align: u64,
+    ) -> Option<T> {
+        let mut record = T::new_zeroed();
+        self.read_bytes(port, label, addr, align, record.as_mut_bytes())
+            .then_some(record)
+    }
+
+    /// Writes a structure for the guest, or nothing if not all of it can be
+    /// written. Returns whether it did.
+    pub fn write_record<T: IntoBytes + Immutable>(
+        &mut self,
+        port: &mut DmaPort<'_>,
+        label: &'static str,
+        addr: u64,
+        align: u64,
+        record: &T,
+    ) -> bool {
+        self.write_bytes(port, label, addr, align, record.as_bytes())
+    }
+
     pub fn read_u32(
         &mut self,
         port: &mut DmaPort<'_>,
@@ -346,9 +393,8 @@ impl DmaBus {
         addr: u64,
         align: u64,
     ) -> Option<u32> {
-        let mut buf = [0u8; 4];
-        self.read_bytes(port, label, addr, align, &mut buf)
-            .then(|| u32::from_le_bytes(buf))
+        self.read_record(port, label, addr, align)
+            .map(u32::from_le_bytes)
     }
 
     pub fn write_u32(
@@ -359,7 +405,7 @@ impl DmaBus {
         align: u64,
         value: u32,
     ) -> bool {
-        self.write_bytes(port, label, addr, align, &value.to_le_bytes())
+        self.write_record(port, label, addr, align, &value.to_le_bytes())
     }
 
     pub fn read_u64(
@@ -369,9 +415,8 @@ impl DmaBus {
         addr: u64,
         align: u64,
     ) -> Option<u64> {
-        let mut buf = [0u8; 8];
-        self.read_bytes(port, label, addr, align, &mut buf)
-            .then(|| u64::from_le_bytes(buf))
+        self.read_record(port, label, addr, align)
+            .map(u64::from_le_bytes)
     }
 
     pub fn write_u64(
@@ -382,7 +427,7 @@ impl DmaBus {
         align: u64,
         value: u64,
     ) -> bool {
-        self.write_bytes(port, label, addr, align, &value.to_le_bytes())
+        self.write_record(port, label, addr, align, &value.to_le_bytes())
     }
 }
 
