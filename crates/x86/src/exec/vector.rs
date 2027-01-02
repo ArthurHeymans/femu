@@ -40,7 +40,7 @@ impl Cpu {
         let n = reg.number();
         if reg.is_mm() {
             let src = self.read(env, instr, 1)?;
-            Ok((Packed::Mm(n), u128::from(self.mm[n]), u128::from(src)))
+            Ok((Packed::Mm(n), u128::from(self.fpu.mm(n)), u128::from(src)))
         } else {
             let src = self.read_vector(env, instr, 1)?;
             Ok((Packed::Xmm(n), self.xmm[n], src))
@@ -49,7 +49,7 @@ impl Cpu {
 
     fn set_packed(&mut self, dst: Packed, value: u128) {
         match dst {
-            Packed::Mm(n) => self.mm[n] = value as u64,
+            Packed::Mm(n) => self.fpu.set_mm(n, value as u64),
             Packed::Xmm(n) => self.xmm[n] = value,
         }
     }

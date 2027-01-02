@@ -10,6 +10,7 @@ iced-x86.workspace = true
 
 [dev-dependencies]
 iced-x86 = { version = "1.22", features = ["code_asm"] }
+zerocopy.workspace = true
 
 [lints]
 workspace = true

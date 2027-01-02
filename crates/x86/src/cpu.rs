@@ -6,6 +6,7 @@ use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, Mnemonic, NasmFo
 use crate::alu::{DF, IF};
 use crate::decode::{DecodeCache, Decoded, Effect};
 use crate::isa::{FeatureSet, PerfCounters, XsaveLayout};
+use crate::x87::Fpu;
 use crate::{gpr, seg};
 
 /// Everything outside the processor that an instruction can reach.
@@ -322,17 +323,14 @@ pub struct Cpu {
     pub sysenter_eip: u64,
     pub kernel_gs_base: u64,
     pub dr: [u64; 8],
-    /// The MMX registers. Early firmware keeps values in them while there is
-    /// no memory to keep them in.
-    pub mm: [u64; 8],
+    /// The x87 and MMX state. Early firmware keeps values in the MMX
+    /// registers while there is no memory to keep them in.
+    pub fpu: Fpu,
     /// The XMM registers, also used by pre-RAM firmware as a register stack.
     pub xmm: [u128; 16],
     /// Upper 128-bit halves of YMM0..YMM15 (bits 255:128) for AVX/AVX2.
     pub ymm_hi: [u128; 16],
-    /// x87 FPU control and status words (for POST FPU detection) and SSE MXCSR.
-    pub fpu_cw: u16,
-    pub fpu_sw: u16,
-    pub fpu_st: [u64; 8],
+    /// The SSE control and status register.
     pub mxcsr: u32,
     /// Extended Control Register 0 (XCR0, bit 0 = x87 always set).
     pub xcr0: u64,
@@ -545,12 +543,9 @@ impl Cpu {
             sysenter_eip: 0,
             kernel_gs_base: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
-            mm: [0; 8],
+            fpu: Fpu::default(),
             xmm: [0; 16],
             ymm_hi: [0; 16],
-            fpu_cw: 0x037f,
-            fpu_sw: 0,
-            fpu_st: [0; 8],
             mxcsr: 0x1f80,
             xcr0: 1,
             smm: false,

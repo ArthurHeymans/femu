@@ -202,7 +202,7 @@ fn mmx_registers_hold_values() {
     run_to_halt(&mut cpu, &mut env);
     assert_eq!(reg32(&cpu, gpr::BX), 0x8765_4321);
     assert_eq!(&env.ram[0x1000..0x1008], 0x8765_4321u64.to_le_bytes());
-    assert_eq!(cpu.mm[7], 0x1122_3344_5566_7788);
+    assert_eq!(cpu.fpu.registers[7].significand, 0x1122_3344_5566_7788);
 }
 
 /// The x87 compares from before the P6 report through the status word, which
@@ -247,7 +247,52 @@ fn x87_compares_set_the_status_word_and_pop() {
     );
     // Only the ordered compare objects to a quiet NaN.
     assert_eq!(status.map(|sw| sw & INVALID), [0, 0, 0, 0, INVALID]);
-    assert_eq!(cpu.fpu_sw >> 11 & 7, 0, "every operand was popped");
+    assert_eq!(cpu.fpu.status >> 11 & 7, 0, "every operand was popped");
+}
+
+/// A task switch. The x87 and MMX registers are one file, which FXSAVE stores
+/// from ST(0) up with a bit per physical register that holds a value (SDM
+/// Vol. 1 10.5.1).
+#[test]
+fn fxsave_and_fxrstor_keep_the_x87_stack() {
+    let (mut cpu, mut env) = machine(|a| {
+        a.fninit()?;
+        a.fld(qword_ptr(0x1000))?;
+        a.fild(qword_ptr(0x1008))?;
+        a.fxsave(ptr(0x2000))?;
+        // The other task uses MMX.
+        a.fninit()?;
+        a.movq(mm1, qword_ptr(0x1000))?;
+        a.fxsave(ptr(0x2200))?;
+        a.emms()?;
+        a.fxrstor(ptr(0x2000))?;
+        a.fstp(tword_ptr(0x1010))?;
+        a.fstp(qword_ptr(0x1020))?;
+        a.hlt()?;
+        Ok(())
+    });
+    env.ram[0x1000..0x1008].copy_from_slice(&1.5f64.to_le_bytes());
+    env.ram[0x1008..0x1010].copy_from_slice(&(i64::MIN + 1).to_le_bytes());
+    run_to_halt(&mut cpu, &mut env);
+
+    let status_and_tag = |at: usize| {
+        let status = u16::from_le_bytes(env.ram[at + 2..at + 4].try_into().unwrap());
+        (status, env.ram[at + 4])
+    };
+    let float80 = |at: usize| {
+        let significand = u64::from_le_bytes(env.ram[at..at + 8].try_into().unwrap());
+        let sign_exponent = u16::from_le_bytes(env.ram[at + 8..at + 10].try_into().unwrap());
+        (sign_exponent, significand)
+    };
+    let integer = (0x8000 | (16383 + 62), u64::MAX - 1);
+    assert_eq!(float80(0x1010), integer, "ST(0) after FXRSTOR");
+    assert_eq!(float80(0x2020), integer, "ST(0) in the image");
+    assert_eq!(float80(0x2030), (16383, 3 << 62), "ST(1) in the image");
+    assert_eq!(status_and_tag(0x2000), (6 << 11, 0b1100_0000));
+    // An MMX write makes every register valid and sets TOP to 0.
+    assert_eq!(float80(0x2230), (0xffff, 1.5f64.to_bits()), "MM1");
+    assert_eq!(status_and_tag(0x2200), (0, 0xff));
+    assert_eq!(&env.ram[0x1020..0x1028], 1.5f64.to_le_bytes());
 }
 
 /// PUNPCKxx and PSHUFB share mnemonics between their MMX and XMM forms. The
@@ -263,16 +308,16 @@ fn mmx_unpack_and_shuffle_leave_xmm_registers_alone() {
     });
     let xmm = std::array::from_fn(|i| 0xaaaa_0000 + i as u128);
     cpu.xmm = xmm;
-    cpu.mm[0] = 0x0706_0504_0302_0100;
-    cpu.mm[1] = 0x1716_1514_1312_1110;
-    cpu.mm[2] = 0x0706_0504_0302_0100;
-    cpu.mm[3] = 0x0706_0504_0302_0100;
+    cpu.fpu.registers[0].significand = 0x0706_0504_0302_0100;
+    cpu.fpu.registers[1].significand = 0x1716_1514_1312_1110;
+    cpu.fpu.registers[2].significand = 0x0706_0504_0302_0100;
+    cpu.fpu.registers[3].significand = 0x0706_0504_0302_0100;
     // Reverses the bytes. Bit 3 of an index is ignored; bit 7 stores zero.
-    cpu.mm[4] = 0x8101_0203_0405_060f;
+    cpu.fpu.registers[4].significand = 0x8101_0203_0405_060f;
     run_to_halt(&mut cpu, &mut env);
-    assert_eq!(cpu.mm[0], 0x1303_1202_1101_1000);
-    assert_eq!(cpu.mm[2], 0x1716_0706_1514_0504);
-    assert_eq!(cpu.mm[3], 0x0001_0203_0405_0607);
+    assert_eq!(cpu.fpu.registers[0].significand, 0x1303_1202_1101_1000);
+    assert_eq!(cpu.fpu.registers[2].significand, 0x1716_0706_1514_0504);
+    assert_eq!(cpu.fpu.registers[3].significand, 0x0001_0203_0405_0607);
     assert_eq!(cpu.xmm, xmm);
 }
 

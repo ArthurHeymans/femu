@@ -280,9 +280,48 @@ mod host {
 
     use femu_x86::{Cpu, Env, Outcome, Width};
     use iced_x86::code_asm::*;
-    use iced_x86::{CpuidFeature, Instruction, Mnemonic, OpKind, RflagsBits};
+    use iced_x86::{Code, CpuidFeature, Instruction, Mnemonic, OpKind, RflagsBits};
+    use zerocopy::{FromBytes, IntoBytes};
 
     use super::{CODE, encode, long_mode_cpu, opcode_space};
+
+    /// The FXSAVE image (SDM Vol. 1 10.5.1).
+    #[repr(C, align(16))]
+    #[derive(Clone, Default, PartialEq, Debug, FromBytes, IntoBytes)]
+    struct Fxsave {
+        control: u16,
+        status: u16,
+        /// One bit per physical register: set if it holds a value.
+        tag: u8,
+        reserved: u8,
+        opcode: u16,
+        instruction: u64,
+        operand: u64,
+        mxcsr: u32,
+        mxcsr_mask: u32,
+        /// ST(0) to ST(7), which are MM0 to MM7 when TOP is 0.
+        st: [u128; 8],
+        xmm: [u128; 16],
+        available: [u128; 6],
+    }
+
+    /// TOP, C1, SF and IE. C0, C2 and C3 are undefined after most x87
+    /// instructions.
+    const X87_STATUS: u16 = 7 << 11 | 1 << 9 | 1 << 6 | 1;
+
+    impl Fxsave {
+        /// What the interpreter models: no last instruction and operand, and
+        /// the XMM registers are compared on their own.
+        fn modelled(&self) -> Self {
+            Self {
+                control: self.control,
+                status: self.status & X87_STATUS,
+                tag: self.tag,
+                st: self.st.map(|st| st & ((1 << 80) - 1)),
+                ..Self::default()
+            }
+        }
+    }
 
     /// Register and memory state, shared by the host thunk and the interpreter.
     #[repr(C, align(64))]
@@ -294,8 +333,7 @@ mod host {
         flags: u64,
         /// Low 128 bits then high 128 bits of each YMM register.
         ymm: [[u128; 2]; 16],
-        mm: [u64; 8],
-        mxcsr: u32,
+        fx: Fxsave,
         host_rsp: u64,
         /// What RSP points at while the instruction runs.
         stack: [u64; 32],
@@ -330,7 +368,7 @@ mod host {
         use CpuidFeature as F;
         Some(match feature {
             F::INTEL8086 | F::INTEL186 | F::INTEL286 | F::INTEL386 | F::INTEL486 | F::X64 => true,
-            F::MMX | F::SSE | F::SSE2 => true,
+            F::FPU | F::MMX | F::SSE | F::SSE2 => true,
             F::SSE3 => is_x86_feature_detected!("sse3"),
             F::SSSE3 => is_x86_feature_detected!("ssse3"),
             F::SSE4_1 => is_x86_feature_detected!("sse4.1"),
@@ -357,8 +395,34 @@ mod host {
         matches!(
             instr.mnemonic(),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr | Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr
-        ) || instr.is_stack_instruction()
+        ) || instr.cpuid_features().contains(&CpuidFeature::FPU) && !moves_x87(instr)
+            || instr.is_stack_instruction()
             || instr.flow_control() != iced_x86::FlowControl::Next
+    }
+
+    /// The x87 instructions that do not round: the interpreter computes with
+    /// 53-bit significands and raises no precision exception.
+    fn moves_x87(instr: &Instruction) -> bool {
+        use Code as C;
+        matches!(
+            instr.code(),
+            C::Fld_sti
+                | C::Fld_m80fp
+                | C::Fld1
+                | C::Fldz
+                | C::Fild_m16int
+                | C::Fild_m32int
+                | C::Fild_m64int
+                | C::Fst_sti
+                | C::Fstp_sti
+                | C::Fstp_m80fp
+                | C::Fchs
+                | C::Fabs
+                | C::Fninit
+                | C::Fnstcw_m2byte
+                | C::Fnstsw_m2byte
+                | C::Fnstsw_AX
+        )
     }
 
     /// An RWX page holding the thunk.
@@ -409,7 +473,6 @@ mod host {
         let gprs = [
             rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14,
         ];
-        let mms = [mm0, mm1, mm2, mm3, mm4, mm5, mm6, mm7];
         let xmms = [
             xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
             xmm14, xmm15,
@@ -420,9 +483,8 @@ mod host {
         ];
         let gpr = |i: usize| (offset_of!(State, gpr) + i * 8) as i32;
         let ymm = |i: usize| (offset_of!(State, ymm) + i * 32) as i32;
-        let mm = |i: usize| (offset_of!(State, mm) + i * 8) as i32;
         let flags = offset_of!(State, flags) as i32;
-        let mxcsr = offset_of!(State, mxcsr) as i32;
+        let fx = offset_of!(State, fx) as i32;
         let host_rsp = offset_of!(State, host_rsp) as i32;
 
         let build = |a: &mut CodeAssembler| -> Result<(), IcedError> {
@@ -431,10 +493,7 @@ mod host {
             }
             a.mov(r15, rdi)?;
             a.mov(qword_ptr(r15 + host_rsp), rsp)?;
-            a.ldmxcsr(dword_ptr(r15 + mxcsr))?;
-            for (i, &r) in mms.iter().enumerate() {
-                a.movq(r, qword_ptr(r15 + mm(i)))?;
-            }
+            a.fxrstor(ptr(r15 + fx))?;
             for i in 0..16 {
                 if avx {
                     a.vmovdqu(ymms[i], ymmword_ptr(r15 + ymm(i)))?;
@@ -461,10 +520,8 @@ mod host {
                     a.movdqu(xmmword_ptr(r15 + ymm(i)), xmms[i])?;
                 }
             }
-            for (i, &r) in mms.iter().enumerate() {
-                a.movq(qword_ptr(r15 + mm(i)), r)?;
-            }
-            a.emms()?;
+            a.fxsave(ptr(r15 + fx))?;
+            a.fninit()?;
             for r in [r15, r14, r13, r12, rbp, rbx] {
                 a.pop(r)?;
             }
@@ -564,14 +621,23 @@ mod host {
                 *half = u128::from(rng.value(style)) | u128::from(rng.value(style)) << 64;
             }
         }
-        for r in &mut state.mm {
-            *r = rng.value(style);
+        state.fx = Fxsave {
+            control: 0x037f,
+            status: (rng.next() as u16 & 7) << 11,
+            tag: rng.next() as u8,
+            mxcsr: 0x1f80,
+            ..Fxsave::default()
+        };
+        for st in &mut state.fx.st {
+            *st = u128::from(rng.value(style)) | u128::from(rng.next() as u16) << 64;
         }
-        state.mxcsr = 0x1f80;
     }
 
+    /// Where the interpreter sees `state.fx`.
+    const FX: u64 = CODE + 0x1000;
+
     /// The interpreter's view of `state`'s memory: the two `mem` buffers at
-    /// their host addresses and the instruction at [`CODE`].
+    /// their host addresses, the FXSAVE image and the instruction at [`CODE`].
     struct Mirror<'a> {
         /// Where the guest sees `state.mem`: the host's buffer.
         base: u64,
@@ -582,6 +648,9 @@ mod host {
 
     impl Mirror<'_> {
         fn byte(&mut self, addr: u64) -> Option<&mut u8> {
+            if let Some(off) = addr.checked_sub(FX).filter(|&off| off < 512) {
+                return Some(&mut self.state.fx.as_mut_bytes()[off as usize]);
+            }
             match addr.checked_sub(self.base) {
                 Some(off) if off < 128 => {
                     Some(&mut self.state.mem[off as usize / 64][off as usize % 64])
@@ -642,37 +711,44 @@ mod host {
         }
     }
 
-    /// Runs `bytes` in the interpreter; an error if it faults or has no semantics.
+    /// Runs `bytes` in the interpreter; an error if it faults or has no
+    /// semantics. Guest code moves the x87 and MMX state, as in the thunk.
     fn interpret(bytes: &[u8], base: u64, state: &mut State) -> Result<(), String> {
+        let [fxrstor, fxsave] = [Code::Fxrstor_m512byte, Code::Fxsave_m512byte].map(|code| {
+            let image = iced_x86::MemoryOperand::with_displ(FX, 8);
+            encode(&Instruction::with1(code, image).unwrap())
+        });
+
         let mut cpu: Cpu = long_mode_cpu();
-        cpu.gpr = state.gpr;
-        cpu.flags = state.flags as u32;
-        for (i, [lo, hi]) in state.ymm.iter().enumerate() {
-            cpu.xmm[i] = *lo;
-            cpu.ymm_hi[i] = *hi;
-        }
-        cpu.mm = state.mm;
-        cpu.mxcsr = state.mxcsr;
+        let (gpr, flags, ymm) = (state.gpr, state.flags, state.ymm);
         let mut env = Mirror {
             base,
             state,
-            code: bytes.to_vec(),
+            code: Vec::new(),
             stray: None,
         };
-        let result = cpu.step(&mut env);
-        if let Some(addr) = env.stray {
-            return Err(format!("access outside the operands at {addr:#x}"));
-        }
-        match result {
-            Ok(Outcome::Retired) => {}
-            other => return Err(format!("{other:?}")),
-        }
+        let mut step = |cpu: &mut Cpu, code: &[u8]| {
+            env.code = code.to_vec();
+            cpu.ip = CODE;
+            let result = cpu.step(&mut env);
+            if let Some(addr) = env.stray {
+                return Err(format!("access outside the operands at {addr:#x}"));
+            }
+            match result {
+                Ok(Outcome::Retired) => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        };
+        step(&mut cpu, &fxrstor)?;
+        cpu.gpr = gpr;
+        cpu.flags = flags as u32;
+        cpu.xmm = ymm.map(|[lo, _]| lo);
+        cpu.ymm_hi = ymm.map(|[_, hi]| hi);
+        step(&mut cpu, bytes)?;
+        step(&mut cpu, &fxsave)?;
         state.gpr = cpu.gpr;
         state.flags = u64::from(cpu.flags);
-        for (i, reg) in state.ymm.iter_mut().enumerate() {
-            *reg = [cpu.xmm[i], cpu.ymm_hi[i]];
-        }
-        state.mm = cpu.mm;
+        state.ymm = std::array::from_fn(|i| [cpu.xmm[i], cpu.ymm_hi[i]]);
         Ok(())
     }
 
@@ -726,8 +802,7 @@ mod host {
             gpr: [0; 16],
             flags: 0,
             ymm: [[0; 2]; 16],
-            mm: [0; 8],
-            mxcsr: 0,
+            fx: Fxsave::default(),
             host_rsp: 0,
             stack: [0; 32],
         });
@@ -785,8 +860,8 @@ mod host {
                 emulated.flags &= defined;
                 native.host_rsp = 0;
                 emulated.host_rsp = 0;
-                native.mxcsr = 0;
-                emulated.mxcsr = 0;
+                native.fx = native.fx.modelled();
+                emulated.fx = emulated.fx.modelled();
                 emulated.gpr[R15] = native.gpr[R15];
                 let dot_format = match instr.mnemonic() {
                     Mnemonic::Dpps => Some(Float::F32),
@@ -846,10 +921,23 @@ mod host {
             }
         }
         for i in 0..8 {
-            if native.mm[i] != emulated.mm[i] {
+            if native.fx.st[i] != emulated.fx.st[i] {
                 out += &format!(
-                    "\n  mm{i}: in {:#x} host {:#x} femu {:#x}",
-                    input.mm[i], native.mm[i], emulated.mm[i]
+                    "\n  st{i}: in {:#x} host {:#x} femu {:#x}",
+                    input.fx.st[i], native.fx.st[i], emulated.fx.st[i]
+                );
+            }
+        }
+        for (name, word) in [
+            ("control", (|fx| fx.control) as fn(&Fxsave) -> u16),
+            ("status", |fx| fx.status),
+            ("tag", |fx| fx.tag.into()),
+        ] {
+            let (host, femu) = (word(&native.fx), word(&emulated.fx));
+            if host != femu {
+                out += &format!(
+                    "\n  x87 {name}: in {:#x} host {host:#x} femu {femu:#x}",
+                    word(&input.fx)
                 );
             }
         }
