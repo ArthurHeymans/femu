@@ -17,9 +17,10 @@ use crate::syscon::Syscon;
 use crate::timer::{Timers, WatchdogKind};
 use crate::uart::{self, Console};
 
-/// Registers that belong together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Block {
+/// Registers that belong together, in a chip whose interrupt controller has the
+/// parts `P`.
+#[derive(Clone, Copy, Debug)]
+pub enum Block<P> {
     Ccu,
     DramController,
     Mmc0,
@@ -27,8 +28,9 @@ pub enum Block {
     Timers,
     /// The first one is the console.
     Uart(usize),
-    /// One of the parts of the interrupt controller.
-    Interrupts(usize),
+    Interrupts(P),
+    /// Controls the processor.
+    Processor,
     /// Names the chip, among others.
     Syscon,
     /// Only keeps what is written.
@@ -36,13 +38,13 @@ pub enum Block {
 }
 
 /// Where a block is, how many bytes it has, and what the log calls it.
-pub type Mapping = (Block, u64, u64, &'static str);
+pub type Mapping<P> = (Block<P>, u64, u64, &'static str);
 
 /// The clock control unit of a chip.
 pub trait Clocks: Device {
     fn new(clock: &Clock) -> Self;
     /// Whether the registers of `block` have a clock and are out of reset.
-    fn reaches(&self, block: Block) -> bool;
+    fn reaches<P>(&self, block: Block<P>) -> bool;
     /// Whether the processor has a clock.
     fn cpu_runs(&self) -> bool;
     /// Whether the DRAM and its controller keep running.
@@ -69,10 +71,15 @@ pub trait DramController: Device {
 
 /// The interrupt controller of a chip.
 pub trait Interrupts {
+    /// What the address map has of it.
+    type Part: Copy + 'static;
+    /// What it looks at in who makes an access.
+    type Origin: Copy;
     fn new(clock: &Clock) -> Self;
     /// The input of a shared interrupt, by its number in the manual.
     fn line(&self, number: u32) -> Line;
-    fn part(&mut self, n: usize) -> &mut dyn Device;
+    /// The registers of `part` as `origin` gets to them.
+    fn part(&mut self, part: Self::Part, origin: Self::Origin) -> &mut dyn Device;
     /// When a timer in it goes off.
     fn next_event_ns(&self) -> Option<u64> {
         None
@@ -96,10 +103,10 @@ pub struct Board {
 }
 
 /// Numbers that differ between the chips.
-pub struct Spec {
-    pub map: &'static [Mapping],
+pub struct Spec<P: 'static> {
+    pub map: &'static [Mapping<P>],
     /// More of it, for a chip that is otherwise like another.
-    pub more: &'static [Mapping],
+    pub more: &'static [Mapping<P>],
     /// The SRAMs: where they are and how large. The image goes to the first.
     pub srams: &'static [(u64, usize)],
     /// The number that the chip calls itself.
@@ -125,7 +132,9 @@ pub trait Variant {
     type Clocks: Clocks;
     type DramController: DramController;
     type Interrupts: Interrupts;
-    const SPEC: Spec;
+    /// The registers that control the processor, if the map has any.
+    type Processor: Device + Default;
+    const SPEC: Spec<<Self::Interrupts as Interrupts>::Part>;
 }
 
 /// Where DRAM starts on every chip here.
@@ -147,14 +156,13 @@ pub struct Chip<V: Variant> {
     uarts: Vec<Uart>,
     mmc0: Mmc,
     pub(crate) interrupts: V::Interrupts,
+    pub(crate) processor: V::Processor,
     syscon: Syscon,
     /// The blocks that are only stored, by address.
     stored: BTreeMap<u64, Latch<STORED_LEN>>,
     off: Off,
     /// A register was written since the devices last learned of each other.
     stale: bool,
-    /// The last access was to the SD host, where software polls.
-    polled_mmc0: bool,
 }
 
 impl<V: Variant> Chip<V> {
@@ -174,7 +182,7 @@ impl<V: Variant> Chip<V> {
             .map
             .iter()
             .chain(spec.more)
-            .filter(|(block, ..)| *block == Block::Stored)
+            .filter(|(block, ..)| matches!(block, Block::Stored))
             .map(|&(_, base, ..)| (base, Latch::default()));
         let mut uart_lines = spec.uart_irqs.iter().map(|&irq| interrupts.line(irq));
         let console = Console::new(terminal, uart_lines.next().unwrap_or_default());
@@ -197,11 +205,11 @@ impl<V: Variant> Chip<V> {
                 clock.clone(),
             ),
             interrupts,
+            processor: V::Processor::default(),
             syscon: Syscon::new(spec.chip),
             stored: stored.collect(),
             off: Off,
             stale: true,
-            polled_mmc0: false,
         };
         if let Some(pin) = board.card_detect {
             chip.pio.drive(pin, false);
@@ -244,13 +252,16 @@ impl<V: Variant> Chip<V> {
         self.console.connect(muxed, self.ccu.uart_hz());
     }
 
-    fn registers(&mut self, addr: u64) -> Option<Hit<'_>> {
+    fn registers(
+        &mut self,
+        addr: u64,
+        origin: <V::Interrupts as Interrupts>::Origin,
+    ) -> Option<Hit<'_>> {
         let &(block, base, _, label) = V::SPEC
             .map
             .iter()
             .chain(V::SPEC.more)
             .find(|(_, base, len, _)| (*base..base + len).contains(&addr))?;
-        self.polled_mmc0 = block == Block::Mmc0;
         let device: &mut dyn Device = if self.ccu.reaches(block) {
             self.stale = true;
             match block {
@@ -261,7 +272,8 @@ impl<V: Variant> Chip<V> {
                 Block::Timers => &mut self.timers,
                 Block::Uart(0) => &mut self.console,
                 Block::Uart(n) => &mut self.uarts[n - 1],
-                Block::Interrupts(n) => self.interrupts.part(n),
+                Block::Interrupts(part) => self.interrupts.part(part, origin),
+                Block::Processor => &mut self.processor,
                 Block::Syscon => &mut self.syscon,
                 Block::Stored => self.stored.get_mut(&base)?,
             }
@@ -283,11 +295,6 @@ impl<V: Variant> Chip<V> {
             })
     }
 
-    /// A word of the block at `base`, if that is only stored.
-    pub(crate) fn stored_word(&self, base: u64, offset: u64) -> u32 {
-        self.stored.get(&base).map_or(0, |block| block.get(offset))
-    }
-
     /// Where in the DRAM window `addr` is.
     fn dram_at(addr: u64) -> Option<u64> {
         let window = DRAM_BASE..V::SPEC.dram_end;
@@ -296,7 +303,9 @@ impl<V: Variant> Chip<V> {
 }
 
 impl<V: Variant> Fabric for Chip<V> {
-    fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+    type Origin = <V::Interrupts as Interrupts>::Origin;
+
+    fn memory(&mut self, addr: u64, origin: Self::Origin) -> Option<Hit<'_>> {
         if let Some((n, at)) = Self::sram_at(addr) {
             return Some(Hit::new(&mut self.srams[n], at, "sram").quiet());
         }
@@ -305,7 +314,7 @@ impl<V: Variant> Fabric for Chip<V> {
             let dram = self.dram.answers().then_some(&mut self.dram)?;
             return Some(Hit::new(dram, at, "dram").quiet());
         }
-        self.registers(addr)
+        self.registers(addr, origin)
     }
 
     fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize {
@@ -343,8 +352,7 @@ impl<V: Variant> Fabric for Chip<V> {
 
     /// Only the SD host has something to wait for.
     fn take_poll(&mut self) -> Option<u64> {
-        let polled = std::mem::take(&mut self.polled_mmc0);
-        polled.then(|| self.mmc0.next_poll_ns()).flatten()
+        self.mmc0.take_poll()
     }
 
     fn take_reset(&mut self) -> bool {
@@ -360,6 +368,7 @@ impl<V: Variant> Fabric for Chip<V> {
         self.uarts.iter_mut().for_each(Device::reset);
         self.mmc0.reset();
         self.interrupts.reset();
+        self.processor.reset();
         self.syscon.reset();
         self.stored.values_mut().for_each(Device::reset);
         self.leave_boot_rom();

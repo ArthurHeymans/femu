@@ -40,10 +40,10 @@ pub fn run_h5(options: &Options, card: Vec<u8>, trace: Trace) -> Result<(), Box<
     let soc = H5::new(ORANGEPI_PC2, card, &clock, options.console.writer())?;
     let mut machine = femu_aarch64::Machine::new(soc, clock, trace);
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        options.console.type_on(m.soc.console());
+        options.console.type_on(m.system.soc.console());
         None
     })?;
-    outcome.check(options, &machine.trace)
+    outcome.check(options, &machine.system.trace)
 }
 
 /// Runs the Sipeed Lichee RV Dock.
@@ -53,8 +53,8 @@ pub fn run_d1(options: &Options, card: Vec<u8>, trace: Trace) -> Result<(), Box<
     let soc = D1::new(LICHEERV_DOCK, card, &clock, options.console.writer())?;
     let mut machine = femu_riscv::c906::Machine::new(soc, clock, trace);
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        options.console.type_on(m.soc.console());
+        options.console.type_on(m.system.soc.console());
         None
     })?;
-    outcome.check(options, &machine.trace)
+    outcome.check(options, &machine.system.trace)
 }

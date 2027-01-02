@@ -21,14 +21,71 @@ pub const SPI_BASE: u32 = 32;
 pub const PPI_VIRT_TIMER: u32 = 27;
 pub const PPI_PHYS_TIMER: u32 = 30;
 
-/// How the controller tells secure from non-secure software.
+/// What software gets to see through a set of registers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Security {
+enum View {
     /// Built without the Security Extensions, or nobody uses them: everyone
     /// sees all interrupts.
-    Off,
-    /// With them. The next access is secure or not.
-    On { secure: bool },
+    Everything,
+    Secure,
+    NonSecure,
+}
+
+impl View {
+    /// Whether this is non-secure software, which sees less.
+    fn restricted(self) -> bool {
+        self == Self::NonSecure
+    }
+
+    fn has_security(self) -> bool {
+        self != Self::Everything
+    }
+
+    /// What non-secure software sees where this is what secure software does.
+    fn without_secure(self) -> Self {
+        match self {
+            Self::Everything => Self::Everything,
+            Self::Secure | Self::NonSecure => Self::NonSecure,
+        }
+    }
+
+    /// A priority as software sees it. Non-secure software has the lower half
+    /// of the range and sees it as all of it.
+    fn shown_priority(self, priority: u8) -> u8 {
+        match self.restricted() {
+            true if priority < 0x80 => 0,
+            true => priority << 1,
+            false => priority,
+        }
+    }
+
+    fn stored_priority(self, shown: u8) -> u8 {
+        let kept = shown & 0xf8;
+        if self.restricted() {
+            0x80 | kept >> 1
+        } else {
+            kept
+        }
+    }
+
+    /// `GICD_CTLR` or `GICC_CTLR` as software sees it: non-secure software finds
+    /// the enable of group 1 at bit 0.
+    fn shown_control(self, value: u32) -> u32 {
+        if self.restricted() {
+            value >> 1 & 1 | (value & SPLIT_END_NON_SECURE) >> 1
+        } else {
+            value
+        }
+    }
+
+    fn merged_control(self, old: u32, written: u32) -> u32 {
+        if self.restricted() {
+            let mine = ENABLE_GROUP1 | SPLIT_END_NON_SECURE;
+            old & !mine | (written & 1) << 1 | (written & SPLIT_END_SECURE) << 1
+        } else {
+            written
+        }
+    }
 }
 
 /// What the CPU interface asks the processor for.
@@ -53,7 +110,8 @@ const SPLIT_END_NON_SECURE: u32 = 1 << 10;
 const GROUP1_PENDING: u32 = 1022;
 
 struct GicInner {
-    security: Security,
+    /// Built with the Security Extensions.
+    has_security: bool,
     /// A line or register changed since `best` was found.
     changed: Rc<Cell<bool>>,
     /// The interrupt the processor would get.
@@ -76,10 +134,10 @@ struct GicInner {
 }
 
 impl GicInner {
-    fn new(security: Security) -> Self {
+    fn new(has_security: bool) -> Self {
         let changed = Rc::new(Cell::new(true));
         let mut s = Self {
-            security,
+            has_security,
             lines: (0..NUM_IRQS)
                 .map(|_| Line::with_flag(changed.clone()))
                 .collect(),
@@ -121,66 +179,38 @@ impl GicInner {
         self.config = [0; NUM_IRQS / 16];
     }
 
-    /// Whether the next access is from non-secure software, which sees less.
-    fn restricted(&self) -> bool {
-        self.security == Security::On { secure: false }
-    }
-
-    fn has_security(&self) -> bool {
-        self.security != Security::Off
-    }
-
     fn is_group1(&self, intid: usize) -> bool {
         self.group[intid / 32] >> (intid % 32) & 1 != 0
     }
 
-    /// The interrupts of `word` that the next access may see.
-    fn visible(&self, word: usize) -> u32 {
-        if self.restricted() {
+    /// The interrupts of `word` that `view` has.
+    fn visible(&self, view: View, word: usize) -> u32 {
+        if view.restricted() {
             self.group[word]
         } else {
             u32::MAX
         }
     }
 
-    /// Whether the next access may see interrupt `intid`.
-    fn sees(&self, intid: usize) -> bool {
-        !self.restricted() || self.is_group1(intid)
+    /// Whether `view` has interrupt `intid`.
+    fn sees(&self, view: View, intid: usize) -> bool {
+        !view.restricted() || self.is_group1(intid)
     }
 
     /// The same for `word` of the configuration, with two bits for each.
-    fn visible_config(&self, word: usize) -> u32 {
+    fn visible_config(&self, view: View, word: usize) -> u32 {
         (0..16)
-            .filter(|n| self.sees(16 * word + n))
+            .filter(|n| self.sees(view, 16 * word + n))
             .fold(0, |bits, n| bits | 3 << (2 * n))
-    }
-
-    /// A priority as the next access sees it. Non-secure software has the lower
-    /// half of the range and sees it as all of it.
-    fn shown_priority(&self, priority: u8) -> u8 {
-        match self.restricted() {
-            true if priority < 0x80 => 0,
-            true => priority << 1,
-            false => priority,
-        }
-    }
-
-    fn stored_priority(&self, shown: u8) -> u8 {
-        let kept = shown & 0xf8;
-        if self.restricted() {
-            0x80 | kept >> 1
-        } else {
-            kept
-        }
     }
 
     /// Whether the group of an interrupt is on at both ends.
     fn group_enabled(&self, intid: usize) -> bool {
         let both = self.dist_ctrl & self.cpu_ctrl;
-        match self.security {
-            Security::Off => self.dist_ctrl & 3 != 0 && self.cpu_ctrl & 3 != 0,
-            Security::On { .. } if self.is_group1(intid) => both & ENABLE_GROUP1 != 0,
-            Security::On { .. } => both & ENABLE_GROUP0 != 0,
+        match self.has_security {
+            false => self.dist_ctrl & 3 != 0 && self.cpu_ctrl & 3 != 0,
+            true if self.is_group1(intid) => both & ENABLE_GROUP1 != 0,
+            true => both & ENABLE_GROUP0 != 0,
         }
     }
 
@@ -188,50 +218,28 @@ impl GicInner {
         let Some(intid) = self.highest_pending() else {
             return Signals::default();
         };
-        let fiq = self.has_security()
-            && !self.is_group1(intid as usize)
-            && self.cpu_ctrl & FIQ_ENABLE != 0;
+        let fiq =
+            self.has_security && !self.is_group1(intid as usize) && self.cpu_ctrl & FIQ_ENABLE != 0;
         Signals { irq: !fiq, fiq }
     }
 
     /// What an acknowledge register shows of the highest pending interrupt.
-    fn acknowledgeable(&mut self) -> Result<u32, u32> {
+    fn acknowledgeable(&mut self, view: View) -> Result<u32, u32> {
         let intid = self.highest_pending().ok_or(SPURIOUS_IRQ)?;
-        match (self.security, self.is_group1(intid as usize)) {
-            (Security::On { secure: false }, false) => Err(SPURIOUS_IRQ),
-            (Security::On { secure: true }, true) if self.cpu_ctrl & ACKNOWLEDGE_GROUP1 == 0 => {
-                Err(GROUP1_PENDING)
-            }
+        match (view, self.is_group1(intid as usize)) {
+            (View::NonSecure, false) => Err(SPURIOUS_IRQ),
+            (View::Secure, true) if self.cpu_ctrl & ACKNOWLEDGE_GROUP1 == 0 => Err(GROUP1_PENDING),
             _ => Ok(intid),
         }
     }
 
     /// Whether the end of an interrupt leaves it active until `GICC_DIR`.
-    fn splits_end(&self) -> bool {
-        let bit = match self.security {
-            Security::On { secure: false } => SPLIT_END_NON_SECURE,
+    fn splits_end(&self, view: View) -> bool {
+        let bit = match view {
+            View::NonSecure => SPLIT_END_NON_SECURE,
             _ => SPLIT_END_SECURE,
         };
         self.cpu_ctrl & bit != 0
-    }
-
-    /// `GICD_CTLR` or `GICC_CTLR` as the next access sees it: non-secure
-    /// software finds the enable of group 1 at bit 0.
-    fn shown_control(&self, value: u32) -> u32 {
-        if self.restricted() {
-            value >> 1 & 1 | (value & SPLIT_END_NON_SECURE) >> 1
-        } else {
-            value
-        }
-    }
-
-    fn merged_control(&self, old: u32, written: u32) -> u32 {
-        if self.restricted() {
-            let mine = ENABLE_GROUP1 | SPLIT_END_NON_SECURE;
-            old & !mine | (written & 1) << 1 | (written & SPLIT_END_SECURE) << 1
-        } else {
-            written
-        }
     }
 
     fn is_edge(&self, intid: usize) -> bool {
@@ -337,24 +345,23 @@ impl Default for Gic400 {
 impl Gic400 {
     pub fn new() -> Self {
         Self {
-            inner: Rc::new(RefCell::new(GicInner::new(Security::Off))),
+            inner: Rc::new(RefCell::new(GicInner::new(false))),
         }
     }
 
     /// A controller with the Security Extensions.
     pub fn with_security() -> Self {
-        let inner = GicInner::new(Security::On { secure: true });
+        let inner = GicInner::new(true);
         Self {
             inner: Rc::new(RefCell::new(inner)),
         }
     }
 
-    /// The next access comes from secure software, or from non-secure software.
-    /// Without the Security Extensions there is no difference.
-    pub fn set_secure_access(&self, secure: bool) {
-        let mut g = self.inner.borrow_mut();
-        if g.has_security() {
-            g.security = Security::On { secure };
+    /// What secure software sees, or everyone without the Security Extensions.
+    fn full_view(&self) -> View {
+        match self.inner.borrow().has_security {
+            true => View::Secure,
+            false => View::Everything,
         }
     }
 
@@ -373,12 +380,14 @@ impl Gic400 {
     pub fn distributor(&self) -> Gicd {
         Gicd {
             inner: Rc::clone(&self.inner),
+            view: self.full_view(),
         }
     }
 
     pub fn cpu_interface(&self) -> Gicc {
         Gicc {
             inner: Rc::clone(&self.inner),
+            view: self.full_view(),
         }
     }
 
@@ -446,49 +455,59 @@ impl Gic400 {
 /// GIC-400 Distributor MMIO device.
 pub struct Gicd {
     inner: Rc<RefCell<GicInner>>,
+    view: View,
+}
+
+impl Gicd {
+    /// The same registers as non-secure software sees them.
+    pub fn into_non_secure(self) -> Self {
+        let view = self.view.without_secure();
+        Self { view, ..self }
+    }
 }
 
 impl Device for Gicd {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
+        let view = self.view;
         let mut g = self.inner.borrow_mut();
         let aligned = (offset & !3) as usize;
         let word: u32 = match aligned {
-            0x000 => g.shown_control(g.dist_ctrl) & 3,
+            0x000 => view.shown_control(g.dist_ctrl) & 3,
             // ITLinesNumber = 7 (256 IRQs), CPUNumber = 0 (1 CPU), SecurityExtn
-            0x004 => (WORDS as u32 - 1) & 0x1f | u32::from(g.has_security()) << 10,
+            0x004 => (WORDS as u32 - 1) & 0x1f | u32::from(view.has_security()) << 10,
             0x008 => 0x0200_143b, // ARM GIC-400 r0p1
-            0x080..=0x09c if g.restricted() => 0,
+            0x080..=0x09c if view.restricted() => 0,
             0x080..=0x09c => g.group[(aligned - 0x080) / 4],
             0x100..=0x11c | 0x180..=0x19c => {
                 let n = (aligned & 0x1c) / 4;
-                g.enable[n] & g.visible(n)
+                g.enable[n] & g.visible(view, n)
             }
             0x200..=0x21c | 0x280..=0x29c => {
                 g.sample_lines();
                 let n = (aligned & 0x1c) / 4;
-                g.pending[n] & g.visible(n)
+                g.pending[n] & g.visible(view, n)
             }
             0x300..=0x31c | 0x380..=0x39c => {
                 let n = (aligned & 0x1c) / 4;
-                g.active[n] & g.visible(n)
+                g.active[n] & g.visible(view, n)
             }
             0x400..=0x4fc => {
                 let base = aligned - 0x400;
-                u32::from_le_bytes(std::array::from_fn(|i| match g.sees(base + i) {
-                    true => g.shown_priority(g.priority[base + i]),
+                u32::from_le_bytes(std::array::from_fn(|i| match g.sees(view, base + i) {
+                    true => view.shown_priority(g.priority[base + i]),
                     false => 0,
                 }))
             }
             0x800..=0x8fc => {
                 let base = aligned - 0x800;
-                u32::from_le_bytes(std::array::from_fn(|i| match g.sees(base + i) {
+                u32::from_le_bytes(std::array::from_fn(|i| match g.sees(view, base + i) {
                     true => g.targets[base + i],
                     false => 0,
                 }))
             }
             0xc00..=0xc3c => {
                 let n = (aligned - 0xc00) / 4;
-                g.config[n] & g.visible_config(n)
+                g.config[n] & g.visible_config(view, n)
             }
             // Peripheral ID2: ArchRev = 2 (GICv2)
             0xfe8 => 0x20,
@@ -499,6 +518,7 @@ impl Device for Gicd {
     }
 
     fn write(&mut self, offset: u64, width: Width, value: u64) {
+        let view = self.view;
         let mut g = self.inner.borrow_mut();
         g.changed.set(true);
         let aligned = (offset & !3) as usize;
@@ -506,57 +526,57 @@ impl Device for Gicd {
         let mask = (width.mask() << shift) as u32;
         let v = ((value << shift) as u32) & mask;
         match aligned {
-            0x000 => g.dist_ctrl = g.merged_control(g.dist_ctrl, v) & 3,
-            0x080..=0x09c if g.restricted() => {}
+            0x000 => g.dist_ctrl = view.merged_control(g.dist_ctrl, v) & 3,
+            0x080..=0x09c if view.restricted() => {}
             0x080..=0x09c => {
                 let idx = (aligned - 0x080) / 4;
                 g.group[idx] = (g.group[idx] & !mask) | v;
             }
             0x100..=0x11c => {
                 let idx = (aligned - 0x100) / 4;
-                g.enable[idx] |= v & g.visible(idx);
+                g.enable[idx] |= v & g.visible(view, idx);
             }
             0x180..=0x19c => {
                 let idx = (aligned - 0x180) / 4;
                 let clr = if idx == 0 { v & !0xffff } else { v };
-                g.enable[idx] &= !(clr & g.visible(idx));
+                g.enable[idx] &= !(clr & g.visible(view, idx));
             }
             0x200..=0x21c => {
                 let idx = (aligned - 0x200) / 4;
-                g.pending[idx] |= v & g.visible(idx);
+                g.pending[idx] |= v & g.visible(view, idx);
             }
             0x280..=0x29c => {
                 let idx = (aligned - 0x280) / 4;
-                g.pending[idx] &= !(v & g.visible(idx));
+                g.pending[idx] &= !(v & g.visible(view, idx));
             }
             0x300..=0x31c => {
                 let idx = (aligned - 0x300) / 4;
-                g.active[idx] |= v & g.visible(idx);
+                g.active[idx] |= v & g.visible(view, idx);
             }
             0x380..=0x39c => {
                 let idx = (aligned - 0x380) / 4;
-                g.active[idx] &= !(v & g.visible(idx));
+                g.active[idx] &= !(v & g.visible(view, idx));
                 g.dropped[idx] &= g.active[idx];
             }
             0x400..=0x4fc => {
                 let base = offset as usize - 0x400;
                 for i in 0..width.bytes() as usize {
-                    if base + i < NUM_IRQS && g.sees(base + i) {
-                        g.priority[base + i] = g.stored_priority((value >> (i * 8)) as u8);
+                    if base + i < NUM_IRQS && g.sees(view, base + i) {
+                        g.priority[base + i] = view.stored_priority((value >> (i * 8)) as u8);
                     }
                 }
             }
             0x800..=0x8fc => {
                 let base = offset as usize - 0x800;
                 for i in 0..width.bytes() as usize {
-                    if base + i >= 32 && base + i < NUM_IRQS && g.sees(base + i) {
+                    if base + i >= 32 && base + i < NUM_IRQS && g.sees(view, base + i) {
                         g.targets[base + i] = ((value >> (i * 8)) & 0xff) as u8;
                     }
                 }
             }
             0xc00..=0xc3c => {
                 let idx = (aligned - 0xc00) / 4;
-                let mask = mask & g.visible_config(idx);
+                let mask = mask & g.visible_config(view, idx);
                 if idx > 0 {
                     g.config[idx] = (g.config[idx] & !mask) | v & mask;
                 }
@@ -574,10 +594,10 @@ impl Device for Gicd {
                     let intid = (value & 0xf) as usize;
                     // Secure software says which group it means in NSATT.
                     let meant = value >> 15 & 1 != 0;
-                    let goes = match g.security {
-                        Security::Off => true,
-                        Security::On { secure: true } => g.is_group1(intid) == meant,
-                        Security::On { secure: false } => g.is_group1(intid),
+                    let goes = match view {
+                        View::Everything => true,
+                        View::Secure => g.is_group1(intid) == meant,
+                        View::NonSecure => g.is_group1(intid),
                     };
                     g.pending[0] |= u32::from(goes) << intid;
                 }
@@ -608,20 +628,30 @@ const DEACTIVATE: u64 = 0x1000;
 /// GIC-400 CPU Interface MMIO device.
 pub struct Gicc {
     inner: Rc<RefCell<GicInner>>,
+    view: View,
+}
+
+impl Gicc {
+    /// The same registers as non-secure software sees them.
+    pub fn into_non_secure(self) -> Self {
+        let view = self.view.without_secure();
+        Self { view, ..self }
+    }
 }
 
 impl Device for Gicc {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        let view = self.view;
         let mut g = self.inner.borrow_mut();
         match offset & !3 {
-            0x000 => u64::from(g.shown_control(g.cpu_ctrl)),
-            0x004 => u64::from(g.shown_priority(g.pmr as u8)),
+            0x000 => u64::from(view.shown_control(g.cpu_ctrl)),
+            0x004 => u64::from(view.shown_priority(g.pmr as u8)),
             0x008 => u64::from(g.bpr),
-            0x020 if g.restricted() => 0,
+            0x020 if view.restricted() => 0,
             0x00c | 0x020 => {
                 // GICC_IAR: acknowledge highest-priority pending IRQ
                 let shown = match offset & !3 {
-                    0x00c => g.acknowledgeable(),
+                    0x00c => g.acknowledgeable(view),
                     // GICC_AIAR: the same for group 1, from any software
                     _ => g
                         .highest_pending()
@@ -643,42 +673,43 @@ impl Device for Gicc {
                 match g.running_priority() {
                     // Idle looks the same to everyone.
                     0xff => 0xff,
-                    running => g.shown_priority(running).into(),
+                    running => view.shown_priority(running).into(),
                 }
             }
-            0x018 => u64::from(g.acknowledgeable().unwrap_or_else(|nothing| nothing)),
+            0x018 => u64::from(g.acknowledgeable(view).unwrap_or_else(|nothing| nothing)),
             0x0fc => 0x0202_143b,
             _ => 0,
         }
     }
 
     fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let view = self.view;
         let mut g = self.inner.borrow_mut();
         g.changed.set(true);
         let v = value as u32;
         match offset & !3 {
-            0x000 if g.has_security() => g.cpu_ctrl = g.merged_control(g.cpu_ctrl, v) & 0x7ff,
+            0x000 if view.has_security() => g.cpu_ctrl = view.merged_control(g.cpu_ctrl, v) & 0x7ff,
             0x000 => g.cpu_ctrl = v & 3,
             // Non-secure software cannot move a mask in the secure half.
-            0x004 if g.restricted() && g.pmr < 0x80 => {}
-            0x004 => g.pmr = g.stored_priority(v as u8).into(),
+            0x004 if view.restricted() && g.pmr < 0x80 => {}
+            0x004 => g.pmr = view.stored_priority(v as u8).into(),
             0x008 => g.bpr = v & 0x7,
             // GICC_EOIR and GICC_AEOIR end the priority, and the interrupt with
             // it unless GICC_DIR does.
             0x010 | 0x024 | DEACTIVATE => {
                 let intid = (v & 0x3ff) as usize;
                 let mine = match offset & !3 {
-                    _ if !g.has_security() => true,
+                    _ if !view.has_security() => true,
                     // Secure software ends group 1 through its own register.
-                    0x010 if !g.restricted() && g.cpu_ctrl & ACKNOWLEDGE_GROUP1 == 0 => {
+                    0x010 if !view.restricted() && g.cpu_ctrl & ACKNOWLEDGE_GROUP1 == 0 => {
                         intid < NUM_IRQS && !g.is_group1(intid)
                     }
-                    0x024 => intid < NUM_IRQS && !g.restricted() && g.is_group1(intid),
+                    0x024 => intid < NUM_IRQS && !view.restricted() && g.is_group1(intid),
                     _ => true,
                 };
-                if intid < NUM_IRQS && mine && g.sees(intid) {
+                if intid < NUM_IRQS && mine && g.sees(view, intid) {
                     let bit = 1u32 << (intid % 32);
-                    if offset & !3 != DEACTIVATE && g.splits_end() {
+                    if offset & !3 != DEACTIVATE && g.splits_end(view) {
                         g.dropped[intid / 32] |= bit;
                     } else {
                         g.active[intid / 32] &= !bit;
@@ -742,6 +773,8 @@ mod tests {
         const SECURE_SGI: u32 = 8;
         let gic = Gic400::with_security();
         let (mut gicd, mut gicc) = (gic.distributor(), gic.cpu_interface());
+        let mut their_gicd = gic.distributor().into_non_secure();
+        let mut their_gicc = gic.cpu_interface().into_non_secure();
         let line = gic.line(TIMER);
         gicd.write(0x080, Width::B4, 1 << TIMER);
         gicd.write(0x000, Width::B4, 3);
@@ -752,10 +785,9 @@ mod tests {
             (ENABLE_GROUP0 | ENABLE_GROUP1 | FIQ_ENABLE).into(),
         );
 
-        gic.set_secure_access(false);
-        gicd.write(0x100, Width::B4, 1 << TIMER);
-        gicd.write(0x400 + u64::from(TIMER), Width::B1, 0xa0);
-        gicc.write(0x000, Width::B4, (1 | SPLIT_END_SECURE).into());
+        their_gicd.write(0x100, Width::B4, 1 << TIMER);
+        their_gicd.write(0x400 + u64::from(TIMER), Width::B1, 0xa0);
+        their_gicc.write(0x000, Width::B4, (1 | SPLIT_END_SECURE).into());
         line.set(true);
         assert_eq!(
             gic.signals(),
@@ -764,16 +796,14 @@ mod tests {
                 fiq: false
             }
         );
-        gic.set_secure_access(true);
         assert_eq!(gicc.read(0x00c, Width::B4), GROUP1_PENDING.into());
-        gic.set_secure_access(false);
-        assert_eq!(gicc.read(0x00c, Width::B4), TIMER.into());
+        assert_eq!(their_gicc.read(0x00c, Width::B4), TIMER.into());
 
         // Its priority is over, but it stays away until it is deactivated.
-        gicc.write(0x010, Width::B4, TIMER.into());
-        assert_eq!(gicc.read(0x014, Width::B4), 0xff);
+        their_gicc.write(0x010, Width::B4, TIMER.into());
+        assert_eq!(their_gicc.read(0x014, Width::B4), 0xff);
         assert_eq!(gic.signals(), Signals::default());
-        gicc.write(DEACTIVATE, Width::B4, TIMER.into());
+        their_gicc.write(DEACTIVATE, Width::B4, TIMER.into());
         assert_eq!(
             gic.signals(),
             Signals {
@@ -784,7 +814,6 @@ mod tests {
         line.set(false);
 
         // Group 0 goes to the secure side as a FIQ, and only there.
-        gic.set_secure_access(true);
         gicd.write(0xf00, Width::B4, (2 << 24 | SECURE_SGI).into());
         assert_eq!(
             gic.signals(),
@@ -793,9 +822,7 @@ mod tests {
                 fiq: true
             }
         );
-        gic.set_secure_access(false);
-        assert_eq!(gicc.read(0x00c, Width::B4), SPURIOUS_IRQ.into());
-        gic.set_secure_access(true);
+        assert_eq!(their_gicc.read(0x00c, Width::B4), SPURIOUS_IRQ.into());
         assert_eq!(gicc.read(0x00c, Width::B4), SECURE_SGI.into());
     }
 }

@@ -281,10 +281,10 @@ impl c906::Env for Flat {
     fn ram(&mut self) -> (u64, &mut [u8]) {
         (0, &mut self.0)
     }
-    fn read(&mut self, addr: u64, _width: Width) -> u64 {
+    fn read(&mut self, addr: u64, _width: Width, _privilege: c906::Privilege) -> u64 {
         panic!("read at {addr:x}")
     }
-    fn write(&mut self, addr: u64, _width: Width, _value: u64) {
+    fn write(&mut self, addr: u64, _width: Width, _value: u64, _privilege: c906::Privilege) {
         panic!("write at {addr:x}")
     }
     fn fetch(&mut self, _addr: u64) -> Option<u16> {

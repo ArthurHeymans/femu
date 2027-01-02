@@ -19,7 +19,7 @@ pub use machine::{Machine, Soc};
 use crate::Trap;
 use crate::compressed::expand64;
 use crate::insn::Insn;
-use csr::Csrs;
+use csr::{Csrs, TrapMode};
 use mmu::Tlb;
 
 /// The levels of privilege, as the registers encode them.
@@ -55,10 +55,8 @@ pub trait Env {
     /// The main memory and its address. While there is none, it is empty and
     /// accesses go to [`Self::read`] and [`Self::write`].
     fn ram(&mut self) -> (u64, &mut [u8]);
-    fn read(&mut self, addr: u64, width: Width) -> u64;
-    fn write(&mut self, addr: u64, width: Width, value: u64);
-    /// The next accesses have this privilege.
-    fn set_privilege(&mut self, _privilege: Privilege) {}
+    fn read(&mut self, addr: u64, width: Width, privilege: Privilege) -> u64;
+    fn write(&mut self, addr: u64, width: Width, value: u64, privilege: Privilege);
     /// The 16-bit parcel at `addr` outside of the main memory.
     fn fetch(&mut self, addr: u64) -> Option<u16>;
     /// An entry of a page table outside of the main memory, or `None` if the bus
@@ -230,9 +228,9 @@ impl Cpu {
         self.sleeping = false;
         let to_machine = pending & !self.csrs.mideleg;
         let to_supervisor = pending & self.csrs.mideleg;
-        let taken = if self.interruptible(Privilege::Machine) && to_machine != 0 {
+        let taken = if self.interruptible(TrapMode::Machine) && to_machine != 0 {
             to_machine
-        } else if self.interruptible(Privilege::Supervisor) {
+        } else if self.interruptible(TrapMode::Supervisor) {
             to_supervisor
         } else {
             0
@@ -251,8 +249,9 @@ impl Cpu {
     }
 
     /// Whether interrupts for `target` get through now.
-    fn interruptible(&self, target: Privilege) -> bool {
-        self.privilege < target || self.privilege == target && self.csrs.interrupts_enabled(target)
+    fn interruptible(&self, target: TrapMode) -> bool {
+        let level = target.privilege();
+        self.privilege < level || self.privilege == level && self.csrs.interrupts_enabled(target)
     }
 
     /// Enters the handler for `cause`, which has its top bit set for an
@@ -267,21 +266,21 @@ impl Cpu {
         let to_supervisor =
             self.privilege <= Privilege::Supervisor && delegated >> (cause & 63) & 1 != 0;
         let target = if to_supervisor {
-            Privilege::Supervisor
+            TrapMode::Supervisor
         } else {
-            Privilege::Machine
+            TrapMode::Machine
         };
         self.pc = self
             .csrs
             .enter(target, self.privilege, self.pc, cause, value);
-        self.privilege = target;
+        self.privilege = target.privilege();
         self.reservation = None;
         self.sleeping = false;
         self.recheck = true;
     }
 
     /// `MRET` or `SRET`
-    fn return_from(&mut self, from: Privilege) -> u64 {
+    fn return_from(&mut self, from: TrapMode) -> u64 {
         let (pc, privilege) = self.csrs.leave(from);
         self.privilege = privilege;
         self.reservation = None;

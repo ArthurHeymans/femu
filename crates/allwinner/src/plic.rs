@@ -1,5 +1,8 @@
 //! The interrupt controllers of T-Head cores: a PLIC and a CLINT.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use femu_bus::{Clock, Device, Line, Width};
 use femu_core::fabric::{ticks, time_of};
 use femu_riscv::c906::{Privilege, interrupt};
@@ -7,9 +10,11 @@ use femu_riscv::c906::{Privilege, interrupt};
 use crate::OSC24M;
 use crate::chip::Interrupts;
 
-/// The parts that an address map names.
-pub const PLIC: usize = 0;
-pub const CLINT: usize = 1;
+#[derive(Clone, Copy, Debug)]
+pub enum Part {
+    Plic,
+    Clint,
+}
 
 /// Sources, of which the first does not exist.
 const SOURCES: usize = 176;
@@ -30,8 +35,6 @@ pub struct Plic {
     pending: [u32; WORDS],
     claimed: [u32; WORDS],
     delegated: bool,
-    /// Who makes the next access.
-    privilege: Privilege,
 }
 
 /// What an address in the PLIC is.
@@ -54,7 +57,6 @@ impl Plic {
             pending: [0; WORDS],
             claimed: [0; WORDS],
             delegated: false,
-            privilege: Privilege::Machine,
         }
     }
 
@@ -93,10 +95,10 @@ impl Plic {
         word.is_some_and(|word| word >> (source % 32) & 1 != 0)
     }
 
-    /// Whether the next access gets to `register`. Supervisor mode has its own
+    /// Whether `privilege` gets to `register`. Supervisor mode has its own
     /// threshold and claim register, and the others if machine mode lets it.
-    fn open(&self, register: &Register) -> bool {
-        match (self.privilege, register) {
+    fn open(&self, register: &Register, privilege: Privilege) -> bool {
+        match (privilege, register) {
             (Privilege::Machine, _) => true,
             (Privilege::User, _) | (_, Register::Delegation) => false,
             (_, Register::Threshold(1) | Register::Claim(1)) => true,
@@ -120,12 +122,11 @@ impl Plic {
         let best = self.best(context);
         best.is_some_and(|source| self.priority[source] > self.threshold[context])
     }
-}
 
-impl Device for Plic {
-    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+    fn read(&mut self, offset: u64, privilege: Privilege) -> u32 {
         self.sample();
-        let Some(register) = Self::decode(offset).filter(|register| self.open(register)) else {
+        let register = Self::decode(offset).filter(|register| self.open(register, privilege));
+        let Some(register) = register else {
             return 0;
         };
         match register {
@@ -146,15 +147,14 @@ impl Device for Plic {
             }
             Register::Delegation => self.delegated.into(),
         }
-        .into()
     }
 
-    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+    fn write(&mut self, offset: u64, value: u32, privilege: Privilege) {
         self.sample();
-        let Some(register) = Self::decode(offset).filter(|register| self.open(register)) else {
+        let register = Self::decode(offset).filter(|register| self.open(register, privilege));
+        let Some(register) = register else {
             return;
         };
-        let value = value as u32;
         match register {
             // There is no source 0. Priorities have five bits.
             Register::Priority(0) | Register::Pending(_) => {}
@@ -176,12 +176,37 @@ impl Device for Plic {
         }
     }
 
+    fn reset(&mut self) {
+        *self = Self {
+            lines: std::mem::take(&mut self.lines),
+            ..Self::new()
+        };
+    }
+}
+
+/// The registers of the PLIC as software with one privilege gets to them.
+struct PlicView {
+    plic: Rc<RefCell<Plic>>,
+    privilege: Privilege,
+}
+
+impl Device for PlicView {
+    fn read(&mut self, offset: u64, _width: Width) -> u64 {
+        let mut plic = self.plic.borrow_mut();
+        plic.read(offset, self.privilege).into()
+    }
+
+    fn write(&mut self, offset: u64, _width: Width, value: u64) {
+        let mut plic = self.plic.borrow_mut();
+        plic.write(offset, value as u32, self.privilege);
+    }
+
     fn storage_only(&self, offset: u64) -> bool {
-        Self::decode(offset).is_none()
+        Plic::decode(offset).is_none()
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        Some(match Self::decode(offset)? {
+        Some(match Plic::decode(offset)? {
             Register::Priority(source) => format!("priority{source}"),
             Register::Pending(word) => format!("pending[{word}]"),
             Register::Enable(context, word) => format!("enable{context}[{word}]"),
@@ -192,10 +217,7 @@ impl Device for Plic {
     }
 
     fn reset(&mut self) {
-        *self = Self {
-            lines: std::mem::take(&mut self.lines),
-            ..Self::new()
-        };
+        self.plic.borrow_mut().reset();
     }
 }
 
@@ -300,42 +322,55 @@ impl Device for Clint {
 }
 
 pub struct TheadInterrupts {
-    plic: Plic,
+    plic: Rc<RefCell<Plic>>,
+    machine: PlicView,
+    supervisor: PlicView,
+    user: PlicView,
     clint: Clint,
 }
 
 impl TheadInterrupts {
     /// The inputs of the hart, in the bit positions of `mip`.
     pub fn levels(&mut self) -> u64 {
+        let mut plic = self.plic.borrow_mut();
         let external = [
-            (self.plic.signals(0), interrupt::MACHINE_EXTERNAL),
-            (self.plic.signals(1), interrupt::SUPERVISOR_EXTERNAL),
+            (plic.signals(0), interrupt::MACHINE_EXTERNAL),
+            (plic.signals(1), interrupt::SUPERVISOR_EXTERNAL),
         ];
         let set = external.into_iter().filter(|(level, _)| *level);
         set.fold(self.clint.levels(), |all, (_, bit)| all | bit)
     }
-
-    pub fn set_privilege(&mut self, privilege: Privilege) {
-        self.plic.privilege = privilege;
-    }
 }
 
 impl Interrupts for TheadInterrupts {
+    type Part = Part;
+    type Origin = Privilege;
+
     fn new(clock: &Clock) -> Self {
+        let plic = Rc::new(RefCell::new(Plic::new()));
+        let view = |privilege| PlicView {
+            plic: plic.clone(),
+            privilege,
+        };
         Self {
-            plic: Plic::new(),
+            machine: view(Privilege::Machine),
+            supervisor: view(Privilege::Supervisor),
+            user: view(Privilege::User),
+            plic,
             clint: Clint::new(clock.clone()),
         }
     }
 
     fn line(&self, number: u32) -> Line {
-        self.plic.lines[number as usize].clone()
+        self.plic.borrow().lines[number as usize].clone()
     }
 
-    fn part(&mut self, n: usize) -> &mut dyn Device {
-        match n {
-            PLIC => &mut self.plic,
-            _ => &mut self.clint,
+    fn part(&mut self, part: Part, origin: Privilege) -> &mut dyn Device {
+        match (part, origin) {
+            (Part::Plic, Privilege::Machine) => &mut self.machine,
+            (Part::Plic, Privilege::Supervisor) => &mut self.supervisor,
+            (Part::Plic, Privilege::User) => &mut self.user,
+            (Part::Clint, _) => &mut self.clint,
         }
     }
 
@@ -344,7 +379,7 @@ impl Interrupts for TheadInterrupts {
     }
 
     fn reset(&mut self) {
-        self.plic.reset();
+        self.plic.borrow_mut().reset();
         self.clint.reset();
     }
 }

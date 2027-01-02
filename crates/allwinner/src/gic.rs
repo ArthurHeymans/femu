@@ -12,40 +12,51 @@ use crate::chip::{Chip, Interrupts, Variant};
 /// What the `CBAR` of the processors says.
 pub const GIC_BASE: u32 = 0x01c8_0000;
 
-/// The parts that an address map names.
-pub const DISTRIBUTOR: usize = 0;
-pub const CPU_INTERFACE: usize = 1;
-
-pub struct Gic {
-    pub gic: Gic400,
-    distributor: Gicd,
-    cpu_interface: Gicc,
+#[derive(Clone, Copy, Debug)]
+pub enum Part {
+    Distributor,
+    CpuInterface,
 }
 
-impl Gic {
-    pub fn with(gic: Gic400) -> Self {
-        Self {
-            distributor: gic.distributor(),
-            cpu_interface: gic.cpu_interface(),
-            gic,
+/// The registers, as some software sees them.
+pub struct Registers {
+    pub distributor: Gicd,
+    pub cpu_interface: Gicc,
+}
+
+impl Registers {
+    pub fn part(&mut self, part: Part) -> &mut dyn Device {
+        match part {
+            Part::Distributor => &mut self.distributor,
+            Part::CpuInterface => &mut self.cpu_interface,
         }
     }
 }
 
+pub struct Gic {
+    pub gic: Gic400,
+    registers: Registers,
+}
+
 impl Interrupts for Gic {
+    type Part = Part;
+    type Origin = ();
+
     fn new(_clock: &Clock) -> Self {
-        Self::with(Gic400::new())
+        let gic = Gic400::new();
+        let registers = Registers {
+            distributor: gic.distributor(),
+            cpu_interface: gic.cpu_interface(),
+        };
+        Self { gic, registers }
     }
 
     fn line(&self, number: u32) -> Line {
         self.gic.line(SPI_BASE + number)
     }
 
-    fn part(&mut self, n: usize) -> &mut dyn Device {
-        match n {
-            DISTRIBUTOR => &mut self.distributor,
-            _ => &mut self.cpu_interface,
-        }
+    fn part(&mut self, part: Part, (): ()) -> &mut dyn Device {
+        self.registers.part(part)
     }
 
     fn reset(&mut self) {
@@ -66,7 +77,7 @@ impl<V: Variant<Interrupts = Gic>> Chip<V> {
 
 impl<V: Variant<Interrupts = Gic>> Soc for Chip<V> {
     fn memory(&mut self, addr: u32, _access: MemAccess) -> Option<Hit<'_>> {
-        Fabric::memory(self, addr.into())
+        Fabric::memory(self, addr.into(), ())
     }
 
     fn peek(&mut self, addr: u32, buf: &mut [u8]) -> usize {

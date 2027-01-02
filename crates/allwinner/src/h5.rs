@@ -1,14 +1,14 @@
 //! The H5: an H3 with four Cortex-A53 in place of the Cortex-A7, of which only
 //! the one that boots is there. Its boot ROM is 32-bit code.
 
-use femu_aarch64::{Interrupts, Soc, Timer};
-use femu_bus::{Clock, Device, Line};
-use femu_gic::{Gic400, PPI_PHYS_TIMER, PPI_VIRT_TIMER};
+use femu_aarch64::{Context, Interrupts, Soc, Timer};
+use femu_bus::{Clock, Device, Latch, Line, Reg};
+use femu_gic::{Gic400, PPI_PHYS_TIMER, PPI_VIRT_TIMER, SPI_BASE};
 
 use crate::OSC24M;
 use crate::chip::{self, Block, Board, Chip, Mapping, Spec, Variant};
 use crate::dram::{Geometry, dw};
-use crate::gic::Gic;
+use crate::gic::{Part, Registers};
 use crate::h3::{Ccu, PF, Sun8iH3};
 
 /// The Xunlong Orange Pi PC2, with two 512 MiB DDR3 chips with 16 data lines
@@ -26,36 +26,66 @@ pub const ORANGEPI_PC2: Board = Board {
 
 /// Where the boot ROM puts the image, in SRAM A1.
 const ENTRY: u32 = 0x1_0000;
-/// The low word of the writable alias of `RVBAR`, in the processor block.
-const RVBAR: u64 = 0xa0;
 const PPI_HYP_TIMER: u32 = 26;
 const PPI_SECURE_TIMER: u32 = 29;
 
 /// The GIC of the H5, where TF-A keeps secure and non-secure software apart.
-pub struct SecureGic(Gic);
+pub struct SecureGic {
+    gic: Gic400,
+    secure: Registers,
+    non_secure: Registers,
+}
 
 impl chip::Interrupts for SecureGic {
+    type Part = Part;
+    type Origin = Context;
+
     fn new(_clock: &Clock) -> Self {
-        Self(Gic::with(Gic400::with_security()))
+        let gic = Gic400::with_security();
+        Self {
+            secure: Registers {
+                distributor: gic.distributor(),
+                cpu_interface: gic.cpu_interface(),
+            },
+            non_secure: Registers {
+                distributor: gic.distributor().into_non_secure(),
+                cpu_interface: gic.cpu_interface().into_non_secure(),
+            },
+            gic,
+        }
     }
 
     fn line(&self, number: u32) -> Line {
-        self.0.line(number)
+        self.gic.line(SPI_BASE + number)
     }
 
-    fn part(&mut self, n: usize) -> &mut dyn Device {
-        self.0.part(n)
+    fn part(&mut self, part: Part, origin: Context) -> &mut dyn Device {
+        let registers = match origin.secure {
+            true => &mut self.secure,
+            false => &mut self.non_secure,
+        };
+        registers.part(part)
     }
 
     fn reset(&mut self) {
-        self.0.reset();
+        self.gic.reset();
     }
 }
 
+/// The registers that control the processor.
+#[derive(Device, Default)]
+pub struct Cpucfg {
+    /// The writable alias of `RVBAR` of the first core. Those of the others
+    /// follow, which are not there.
+    #[reg(0xa0)]
+    rvbar: Reg<u64>,
+    #[rest]
+    rest: Latch<0x1000>,
+}
+
 /// What the H5 has besides the blocks of the H3.
-const CPUCFG: u64 = 0x0170_0000;
-const MAP: &[Mapping] = &[
-    (Block::Stored, CPUCFG, 0x1000, "cpucfg"),
+const MAP: &[Mapping<Part>] = &[
+    (Block::Processor, 0x0170_0000, 0x1000, "cpucfg"),
     (Block::Stored, 0x01f0_1c00, 0x400, "r_cpucfg"),
     (Block::Stored, 0x01c0_2000, 0x1000, "dma"),
     (Block::Stored, 0x01c2_3400, 0x400, "spc"),
@@ -67,8 +97,9 @@ impl Variant for Sun50iH5 {
     type Clocks = Ccu;
     type DramController = dw::Controller<dw::H3>;
     type Interrupts = SecureGic;
+    type Processor = Cpucfg;
 
-    const SPEC: Spec = Spec {
+    const SPEC: Spec<Part> = Spec {
         more: MAP,
         // SRAM A1, C and A2.
         srams: &[
@@ -84,12 +115,8 @@ impl Variant for Sun50iH5 {
 pub type H5 = Chip<Sun50iH5>;
 
 impl Soc for H5 {
-    fn set_secure_access(&mut self, secure: bool) {
-        self.interrupts.0.gic.set_secure_access(secure);
-    }
-
     fn interrupts(&mut self) -> Interrupts {
-        let signals = self.interrupts.0.gic.signals();
+        let signals = self.interrupts.gic.signals();
         Interrupts {
             irq: signals.irq,
             fiq: signals.fiq,
@@ -103,7 +130,7 @@ impl Soc for H5 {
             Timer::Secure => PPI_SECURE_TIMER,
             Timer::Physical => PPI_PHYS_TIMER,
         };
-        self.interrupts.0.gic.line(number).set(level);
+        self.interrupts.gic.line(number).set(level);
     }
 
     fn counter_hz(&self) -> u64 {
@@ -115,7 +142,6 @@ impl Soc for H5 {
     }
 
     fn reset_vector(&self) -> u64 {
-        let word = |offset| u64::from(self.stored_word(CPUCFG, offset));
-        word(RVBAR) | word(RVBAR + 4) << 32
+        self.processor.rvbar.get()
     }
 }

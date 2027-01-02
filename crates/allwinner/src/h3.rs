@@ -7,9 +7,9 @@ use tock_registers::register_bitfields;
 use crate::OSC24M;
 use crate::brom;
 use crate::chip::{Block, Board, Chip, Clocks, Mapping, Pins, Spec, Variant};
-use crate::clock::{MODULE_CLOCK, Pll, module_rate};
+use crate::clock::{MODULE_CLOCK, Off, Pll, module_rate};
 use crate::dram::{Geometry, dw};
-use crate::gic::{CPU_INTERFACE, DISTRIBUTOR, Gic};
+use crate::gic::{Gic, Part};
 use crate::pio::Generation;
 use crate::timer::WatchdogKind;
 
@@ -147,7 +147,7 @@ impl Clocks for Ccu {
         ccu
     }
 
-    fn reaches(&self, block: Block) -> bool {
+    fn reaches<P>(&self, block: Block<P>) -> bool {
         // Without a clock on the buses, no register answers.
         let buses_run =
             !self.ahb1_apb1.matches_all(AHB1_CLOCK::SOURCE::PllPeriph) || self.pll_periph0.locked();
@@ -190,7 +190,7 @@ impl Clocks for Ccu {
     }
 }
 
-const MAP: &[Mapping] = &[
+const MAP: &[Mapping<Part>] = &[
     (Block::Stored, 0x0100_0000, 0x1000, "de2_clocks"),
     (Block::Syscon, 0x01c0_0000, 0x1000, "syscon"),
     (Block::Mmc0, 0x01c0_f000, 0x1000, "mmc0"),
@@ -204,9 +204,14 @@ const MAP: &[Mapping] = &[
     (Block::Uart(3), 0x01c2_8c00, 0x400, "uart3"),
     (Block::Stored, 0x01c3_0000, 0x1000, "emac"),
     (Block::DramController, 0x01c6_2000, 0x2000, "dramc"),
-    (Block::Interrupts(DISTRIBUTOR), 0x01c8_1000, 0x1000, "gicd"),
     (
-        Block::Interrupts(CPU_INTERFACE),
+        Block::Interrupts(Part::Distributor),
+        0x01c8_1000,
+        0x1000,
+        "gicd",
+    ),
+    (
+        Block::Interrupts(Part::CpuInterface),
         0x01c8_2000,
         0x2000,
         "gicc",
@@ -225,8 +230,9 @@ impl Variant for Sun8iH3 {
     type Clocks = Ccu;
     type DramController = dw::Controller<dw::H3>;
     type Interrupts = Gic;
+    type Processor = Off;
 
-    const SPEC: Spec = Spec {
+    const SPEC: Spec<Part> = Spec {
         map: MAP,
         more: &[],
         // SRAM A1.

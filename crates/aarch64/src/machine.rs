@@ -3,7 +3,7 @@
 
 use femu_arm::ResetState;
 use femu_bus::{Clock, Line, Width};
-use femu_core::fabric::{Port, ticks, time_of};
+use femu_core::fabric::{Port, System, ticks, time_of};
 use femu_core::{Coverage, Fabric, Pc, Recent, Runnable, StopReason, Trace};
 
 use crate::{CodeCache, Context, Cpu, Env, Exit, Features, Interrupts, Model, SysReg, Timer, Trap};
@@ -17,9 +17,7 @@ const QUANTUM: u64 = 2_000;
 const YIELD_NS: u64 = 1_000;
 
 /// What the chip around the core gives it.
-pub trait Soc: Fabric {
-    /// The next access is a secure one, or not.
-    fn set_secure_access(&mut self, secure: bool);
+pub trait Soc: Fabric<Origin = Context> {
     fn interrupts(&mut self) -> Interrupts;
     fn timer_output(&mut self, timer: Timer, level: bool);
     /// What the system counter counts per second.
@@ -77,12 +75,7 @@ impl Core {
 pub struct Machine<S: Soc> {
     core: Core,
     code: CodeCache,
-    pub soc: S,
-    clock: Clock,
-    pub trace: Trace,
-    instructions: u64,
-    /// Reads of the time since anything else reached the bus.
-    idle_reads: u32,
+    pub system: System<S>,
 }
 
 impl<S: Soc> Machine<S> {
@@ -90,56 +83,32 @@ impl<S: Soc> Machine<S> {
         Self {
             core: Core::aarch32(soc.entry(), soc.counter_hz()),
             code: CodeCache::default(),
-            soc,
-            clock,
-            trace,
-            instructions: 0,
-            idle_reads: 0,
+            system: System::new(soc, clock, trace),
         }
-    }
-
-    fn look_at_devices(&mut self) -> Result<(), StopReason> {
-        self.soc.tick();
-        for event in self.soc.take_trace_events() {
-            self.trace
-                .firmware_event(format_args!("{event}"))
-                .map_err(StopReason::Trace)?;
-        }
-        if self.soc.take_reset() {
-            self.soc.reset();
-            self.core = Core::aarch32(self.soc.entry(), self.soc.counter_hz());
-            self.code = CodeCache::default();
-            self.trace
-                .event(format_args!("RESET"))
-                .map_err(StopReason::Trace)?;
-        }
-        Ok(())
     }
 
     /// Passes on the timers in AArch32 state. In AArch64 state, the core does.
     fn update_aarch32_timers(&mut self) {
         if let Core::Aarch32(core) = &mut self.core {
-            core.cpu.cp15.tick_timers(self.clock.now());
-            self.soc.timer_output(Timer::Secure, core.physical.level());
-            self.soc.timer_output(Timer::Virtual, core.virt.level());
+            core.cpu.cp15.tick_timers(self.system.now_ns());
+            let soc = &mut self.system.soc;
+            soc.timer_output(Timer::Secure, core.physical.level());
+            soc.timer_output(Timer::Virtual, core.virt.level());
         }
     }
 
     /// Runs until the next look at the devices, for `limit` instructions at
     /// most.
     fn turn(&mut self, limit: u64, recent: Option<&mut Recent>) -> Result<(), StopReason> {
-        self.look_at_devices()?;
+        if self.system.look_at_devices()? {
+            let soc = &self.system.soc;
+            self.core = Core::aarch32(soc.entry(), soc.counter_hz());
+            self.code = CodeCache::default();
+        }
         self.update_aarch32_timers();
         let mut port = Bus {
-            counter_hz: self.soc.counter_hz(),
-            port: Port::new(
-                &mut self.soc,
-                &self.clock,
-                &mut self.trace,
-                recent,
-                &mut self.idle_reads,
-                INSTRUCTION_NS,
-            ),
+            counter_hz: self.system.soc.counter_hz(),
+            port: self.system.port(recent, INSTRUCTION_NS),
         };
         let mut left = limit.min(QUANTUM);
         let exit = match &mut self.core {
@@ -164,8 +133,6 @@ impl<S: Soc> Machine<S> {
             }
         };
         let turn = port.port.finish().map_err(StopReason::Trace)?;
-        // A turn without an instruction counts too, so that a run ends.
-        self.instructions += turn.instructions.max(1);
         if turn.ram_changed {
             // What is cached says if an address is in the DRAM.
             if let Core::Aarch64(cpu) = &mut self.core {
@@ -173,31 +140,26 @@ impl<S: Soc> Machine<S> {
             }
             self.code = CodeCache::default();
         }
-        if let Some(done) = turn.awaited_ns {
-            let now = self.clock.now();
-            let until = self.next_event_ns().map_or(done, |at| at.min(done));
-            self.clock.advance(until.saturating_sub(now));
-        }
+        self.system.end_turn(&turn, self.next_timer_ns());
         match exit {
             Exit::Sleeping => self.sleep(),
             Exit::Yielded => {
-                self.clock.advance(YIELD_NS);
+                self.system.pass(YIELD_NS);
                 Ok(())
             }
             Exit::Budget | Exit::Paused => Ok(()),
         }
     }
 
-    /// When a device or a timer of the core next does something.
-    fn next_event_ns(&self) -> Option<u64> {
-        let timer = match &self.core {
-            Core::Aarch32(core) => core.cpu.cp15.next_timer_ns(self.clock.now()),
+    /// When a timer of the core next goes off.
+    fn next_timer_ns(&self) -> Option<u64> {
+        match &self.core {
+            Core::Aarch32(core) => core.cpu.cp15.next_timer_ns(self.system.now_ns()),
             Core::Aarch64(cpu) => {
                 let count = cpu.next_timer();
-                count.map(|count| time_of(count, self.soc.counter_hz()))
+                count.map(|count| time_of(count, self.system.soc.counter_hz()))
             }
-        };
-        self.soc.next_event_ns().into_iter().chain(timer).min()
+        }
     }
 
     /// Lets time pass until something wakes the core, or resets it if that is
@@ -206,23 +168,22 @@ impl<S: Soc> Machine<S> {
         if let Core::Aarch32(core) = &self.core
             && let Some(state) = core.cpu.warm_reset()
         {
-            let vector = self.soc.reset_vector();
+            let soc = &self.system.soc;
+            let vector = soc.reset_vector();
             self.core = match state {
                 ResetState::Aarch64 => Core::aarch64(vector),
-                ResetState::Aarch32 => Core::aarch32(vector as u32, self.soc.counter_hz()),
+                ResetState::Aarch32 => Core::aarch32(vector as u32, soc.counter_hz()),
             };
             let event = format_args!("warm reset to {state:?} state at {vector:#x}");
-            return self.trace.firmware_event(event).map_err(StopReason::Trace);
+            let logged = self.system.trace.firmware_event(event);
+            return logged.map_err(StopReason::Trace);
         }
         // An interrupt wakes it even if it is masked.
         self.update_aarch32_timers();
-        if self.soc.interrupts().any() {
+        if self.system.soc.interrupts().any() {
             return Ok(());
         }
-        let next = self.next_event_ns().ok_or(StopReason::Halted)?;
-        let now = self.clock.now();
-        self.clock.advance(next.saturating_sub(now).max(1));
-        Ok(())
+        self.system.sleep(self.next_timer_ns())
     }
 }
 
@@ -251,13 +212,11 @@ impl<S: Soc> Env for Bus<'_, S> {
     }
 
     fn read(&mut self, addr: u64, width: Width, context: Context) -> u64 {
-        self.port.fabric.set_secure_access(context.secure);
-        self.port.read(addr, width)
+        self.port.read(addr, width, context)
     }
 
     fn write(&mut self, addr: u64, width: Width, value: u64, context: Context) {
-        self.port.fabric.set_secure_access(context.secure);
-        self.port.write(addr, width, value);
+        self.port.write(addr, width, value, context);
     }
 
     fn fetch(&mut self, addr: u64) -> Option<u32> {
@@ -305,16 +264,21 @@ impl<S: Soc> Env for Bus<'_, S> {
     }
 }
 
-/// The core before its warm reset. It is secure then.
+/// The core before its warm reset. It is secure then, where AArch32 state has
+/// its privileged modes at EL3.
+const AARCH32: Context = Context {
+    el: 3,
+    secure: true,
+    ns: false,
+};
+
 impl<S: Soc> femu_arm::Env for Bus<'_, S> {
     fn read_phys(&mut self, addr: u32, width: Width) -> u32 {
-        self.port.fabric.set_secure_access(true);
-        self.port.read(addr.into(), width) as u32
+        self.port.read(addr.into(), width, AARCH32) as u32
     }
 
     fn write_phys(&mut self, addr: u32, width: Width, value: u32) {
-        self.port.fabric.set_secure_access(true);
-        self.port.write(addr.into(), width, value.into());
+        self.port.write(addr.into(), width, value.into(), AARCH32);
     }
 
     fn fetch_phys(&mut self, addr: u32, width: Width) -> Option<u32> {
@@ -367,7 +331,7 @@ impl<S: Soc> Runnable for Machine<S> {
     }
 
     fn burst(&mut self, limit: u64, recent: &mut Recent) -> Result<(), StopReason> {
-        let left = limit.saturating_sub(self.instructions);
+        let left = limit.saturating_sub(self.instructions());
         if left == 0 {
             return Ok(());
         }
@@ -383,25 +347,23 @@ impl<S: Soc> Runnable for Machine<S> {
     }
 
     fn instructions(&self) -> u64 {
-        self.instructions
+        self.system.instructions()
     }
 
     fn trace(&self) -> &Trace {
-        &self.trace
+        &self.system.trace
     }
 
     fn trace_mut(&mut self) -> &mut Trace {
-        &mut self.trace
+        &mut self.system.trace
     }
 
     fn peek_memory(&mut self, addr: u64, buf: &mut [u8]) -> usize {
-        self.soc.peek(addr, buf)
+        self.system.soc.peek(addr, buf)
     }
 
     fn report_gaps(&mut self) {
-        if let Some(audit) = &mut self.trace.audit {
-            self.soc.report_gaps(audit);
-        }
+        self.system.report_gaps();
     }
 
     fn dump_state(&self) {

@@ -205,6 +205,8 @@ pub struct Mmc {
     transfer: Option<Transfer>,
     /// What a command that is on the bus brings, and when.
     outcome: Option<(u64, Outcome)>,
+    /// The last read was of a register that shows progress.
+    polled: bool,
     rest: [u32; 0x400],
 }
 
@@ -229,6 +231,7 @@ impl Mmc {
             events: LocalRegisterCopy::new(0),
             transfer: None,
             outcome: None,
+            polled: false,
             rest: [0; 0x400],
         }
     }
@@ -321,9 +324,12 @@ impl Mmc {
         command.into_iter().chain(end).min()
     }
 
-    /// When software that polls finds something new, which may also be data or
-    /// room in the FIFO.
-    pub fn next_poll_ns(&self) -> Option<u64> {
+    /// If software just looked at the progress: when it finds something new,
+    /// which may also be data or room in the FIFO.
+    pub fn take_poll(&mut self) -> Option<u64> {
+        if !std::mem::take(&mut self.polled) {
+            return None;
+        }
         let command = self.outcome.as_ref().map(|&(done, _)| done);
         let data = self.crossed_ns(Transfer::awaited);
         command.into_iter().chain(data).min()
@@ -541,6 +547,8 @@ impl Mmc {
 impl Device for Mmc {
     fn read(&mut self, offset: u64, _width: Width) -> u64 {
         self.tick();
+        // The events and the state of the FIFO change by themselves.
+        self.polled = matches!(offset, 0x34 | 0x38 | 0x3c);
         match offset {
             0x00 => self.global.get(),
             0x04 => self.clock_control.get(),
@@ -639,7 +647,7 @@ mod tests {
         fn read_when_ready(&mut self) -> u32 {
             // FIFO_EMPTY
             if self.read(0x3c) & 1 << 2 != 0 {
-                let ready = self.mmc.next_poll_ns().unwrap();
+                let ready = self.mmc.take_poll().unwrap();
                 self.clock.advance(ready - self.clock.now());
             }
             self.read(0x200)

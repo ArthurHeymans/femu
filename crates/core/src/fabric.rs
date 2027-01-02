@@ -5,7 +5,7 @@ use std::io;
 
 use femu_bus::{Clock, Hit, HitKind, Width};
 
-use crate::{Access, Audit, Pc, Recent, Trace};
+use crate::{Access, Audit, Pc, Recent, StopReason, Trace};
 
 /// How often in a row software reads the time before it only waits, and how far
 /// time then moves with each more.
@@ -14,8 +14,11 @@ const IDLE_READ_NS: u64 = 100;
 
 /// The memory and devices of a chip.
 pub trait Fabric {
-    /// The device or memory at `addr`.
-    fn memory(&mut self, addr: u64) -> Option<Hit<'_>>;
+    /// What the bus says about who makes an access, for devices that look at it.
+    type Origin: Copy;
+    /// The device or memory at `addr` for an access by `origin`. Registers are
+    /// 32 bits wide.
+    fn memory(&mut self, addr: u64, origin: Self::Origin) -> Option<Hit<'_>>;
     /// Copies memory, without side effects, and returns how much of it there is.
     fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize;
     /// The DRAM and its address. It is empty until its addresses are in order.
@@ -30,6 +33,114 @@ pub trait Fabric {
     fn reset(&mut self);
     fn report_gaps(&self, audit: &mut Audit);
     fn take_trace_events(&mut self) -> Vec<String>;
+}
+
+/// All of a machine but the processor: the chip on its clock, and the log. The
+/// machine loop is that of the processor, which runs it in turns.
+pub struct System<F> {
+    pub soc: F,
+    pub trace: Trace,
+    clock: Clock,
+    instructions: u64,
+    /// Reads of the time since anything else reached the bus.
+    idle_reads: u32,
+}
+
+impl<F: Fabric> System<F> {
+    pub fn new(soc: F, clock: Clock, trace: Trace) -> Self {
+        Self {
+            soc,
+            trace,
+            clock,
+            instructions: 0,
+            idle_reads: 0,
+        }
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now()
+    }
+
+    pub fn instructions(&self) -> u64 {
+        self.instructions
+    }
+
+    /// Lets the devices catch up before a turn. Returns whether the chip started
+    /// over, which the processor then has to do too.
+    pub fn look_at_devices(&mut self) -> Result<bool, StopReason> {
+        self.soc.tick();
+        for event in self.soc.take_trace_events() {
+            self.trace
+                .firmware_event(format_args!("{event}"))
+                .map_err(StopReason::Trace)?;
+        }
+        let reset = self.soc.take_reset();
+        if reset {
+            self.soc.reset();
+            self.trace
+                .event(format_args!("RESET"))
+                .map_err(StopReason::Trace)?;
+        }
+        Ok(reset)
+    }
+
+    /// The bus for a turn, in which every instruction takes `instruction_ns`.
+    pub fn port<'a>(
+        &'a mut self,
+        recent: Option<&'a mut Recent>,
+        instruction_ns: u64,
+    ) -> Port<'a, F> {
+        let had_ram = !self.soc.ram().1.is_empty();
+        Port {
+            fabric: &mut self.soc,
+            trace: &mut self.trace,
+            clock: &self.clock,
+            recent,
+            idle_reads: &mut self.idle_reads,
+            instruction_ns,
+            pc: 0,
+            began: 0,
+            passed: 0,
+            had_ram,
+            touched_device: false,
+            ram_changed: false,
+            awaited_ns: None,
+            error: None,
+        }
+    }
+
+    /// Counts a turn, and skips the time that software would only poll away.
+    /// The processor itself does something next at `timer`.
+    pub fn end_turn(&mut self, turn: &Turn, timer: Option<u64>) {
+        // A turn without an instruction counts too, so that a run ends.
+        self.instructions += turn.instructions.max(1);
+        if let Some(done) = turn.awaited_ns {
+            let until = self.next_event_ns(timer).map_or(done, |at| at.min(done));
+            self.pass(until.saturating_sub(self.now_ns()));
+        }
+    }
+
+    /// Lets time pass until a device or the processor does something, which
+    /// next does so at `timer`.
+    pub fn sleep(&mut self, timer: Option<u64>) -> Result<(), StopReason> {
+        let next = self.next_event_ns(timer).ok_or(StopReason::Halted)?;
+        self.pass(next.saturating_sub(self.now_ns()).max(1));
+        Ok(())
+    }
+
+    pub fn pass(&mut self, ns: u64) {
+        self.clock.advance(ns);
+    }
+
+    fn next_event_ns(&self, timer: Option<u64>) -> Option<u64> {
+        self.soc.next_event_ns().into_iter().chain(timer).min()
+    }
+
+    pub fn report_gaps(&mut self) {
+        if let Some(audit) = &mut self.trace.audit {
+            self.soc.report_gaps(audit);
+        }
+    }
 }
 
 /// The chip as its processor sees it for a turn, in which time passes with the
@@ -64,34 +175,7 @@ pub struct Turn {
     pub awaited_ns: Option<u64>,
 }
 
-impl<'a, F: Fabric> Port<'a, F> {
-    pub fn new(
-        fabric: &'a mut F,
-        clock: &'a Clock,
-        trace: &'a mut Trace,
-        recent: Option<&'a mut Recent>,
-        idle_reads: &'a mut u32,
-        instruction_ns: u64,
-    ) -> Self {
-        let had_ram = !fabric.ram().1.is_empty();
-        Self {
-            fabric,
-            trace,
-            clock,
-            recent,
-            idle_reads,
-            instruction_ns,
-            pc: 0,
-            began: 0,
-            passed: 0,
-            had_ram,
-            touched_device: false,
-            ram_changed: false,
-            awaited_ns: None,
-            error: None,
-        }
-    }
-
+impl<F: Fabric> Port<'_, F> {
     /// The instruction at `pc` starts.
     #[inline]
     pub fn begin(&mut self, pc: u64) {
@@ -154,33 +238,39 @@ impl<'a, F: Fabric> Port<'a, F> {
         (self.fabric.peek(addr, &mut bytes) == N).then_some(bytes)
     }
 
-    pub fn read(&mut self, addr: u64, width: Width) -> u64 {
-        if width == Width::B8 && !self.is_memory(addr) {
-            // The register buses are 32 bits wide.
-            let low = self.access(addr, Width::B4, None);
-            return low | self.access(addr + 4, Width::B4, None) << 32;
+    pub fn read(&mut self, addr: u64, width: Width, origin: F::Origin) -> u64 {
+        let (value, done) = self.access(addr, width, None, origin);
+        if done == width {
+            return value;
         }
-        self.access(addr, width, None)
+        value | self.access(addr + 4, done, None, origin).0 << 32
     }
 
-    pub fn write(&mut self, addr: u64, width: Width, value: u64) {
-        if width == Width::B8 && !self.is_memory(addr) {
-            self.access(addr, Width::B4, Some(value & 0xffff_ffff));
-            self.access(addr + 4, Width::B4, Some(value >> 32));
-        } else {
-            self.access(addr, width, Some(value));
+    pub fn write(&mut self, addr: u64, width: Width, value: u64, origin: F::Origin) {
+        let (_, done) = self.access(addr, width, Some(value), origin);
+        if done != width {
+            self.access(addr + 4, done, Some(value >> 32), origin);
         }
     }
 
-    fn is_memory(&mut self, addr: u64) -> bool {
-        let hit = self.fabric.memory(addr);
-        hit.is_some_and(|hit| hit.kind != HitKind::Register)
-    }
-
-    fn access(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
+    /// Returns what was read and how wide the access was. That is less than
+    /// `width` for the first half of two registers.
+    fn access(
+        &mut self,
+        addr: u64,
+        width: Width,
+        write: Option<u64>,
+        origin: F::Origin,
+    ) -> (u64, Width) {
         self.catch_up();
         *self.idle_reads = 0;
-        let mut hit = self.fabric.memory(addr);
+        let mut hit = self.fabric.memory(addr, origin);
+        let registers = hit.as_ref().is_none_or(|hit| hit.kind == HitKind::Register);
+        let width = match width {
+            Width::B8 if registers => Width::B4,
+            _ => width,
+        };
+        let write = write.map(|value| value & width.mask());
         let value = match (&mut hit, write) {
             (Some(hit), None) => hit.device.read(hit.offset, width) & width.mask(),
             (Some(hit), Some(value)) => {
@@ -189,7 +279,6 @@ impl<'a, F: Fabric> Port<'a, F> {
             }
             (None, write) => write.unwrap_or(width.mask()),
         };
-        let registers = hit.as_ref().is_none_or(|hit| hit.kind == HitKind::Register);
         let access = Access {
             addr,
             width,
@@ -205,7 +294,7 @@ impl<'a, F: Fabric> Port<'a, F> {
                 self.awaited_ns = self.fabric.take_poll();
             }
         }
-        value
+        (value, width)
     }
 }
 

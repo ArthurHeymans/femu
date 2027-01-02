@@ -2,7 +2,9 @@
 
 use femu_bus::Width;
 
-use super::csr::{extended, status};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+use super::csr::{EXTENDED, SATP, STATUS};
 use super::{Cpu, Env, Privilege, Stop, cause};
 use crate::Trap;
 
@@ -32,18 +34,23 @@ impl Kind {
     }
 }
 
-/// Bits of a page table entry.
-mod pte {
-    pub const V: u64 = 1 << 0;
-    pub const R: u64 = 1 << 1;
-    pub const W: u64 = 1 << 2;
-    pub const X: u64 = 1 << 3;
-    pub const U: u64 = 1 << 4;
-    pub const A: u64 = 1 << 6;
-    pub const D: u64 = 1 << 7;
-    /// The T-Head attribute for devices: accesses stay in order.
-    pub const STRONG_ORDER: u64 = 1 << 63;
-}
+register_bitfields![u64,
+    /// A page table entry.
+    PTE [
+        VALID OFFSET(0) NUMBITS(1) [],
+        READ OFFSET(1) NUMBITS(1) [],
+        WRITE OFFSET(2) NUMBITS(1) [],
+        EXECUTE OFFSET(3) NUMBITS(1) [],
+        USER OFFSET(4) NUMBITS(1) [],
+        ACCESSED OFFSET(6) NUMBITS(1) [],
+        DIRTY OFFSET(7) NUMBITS(1) [],
+        PAGE OFFSET(10) NUMBITS(44) [],
+        /// The T-Head attribute for devices: accesses stay in order.
+        STRONG_ORDER OFFSET(63) NUMBITS(1) []
+    ]
+];
+
+type Pte = LocalRegisterCopy<u64, PTE::Register>;
 
 const PAGE: u64 = 0x1000;
 const SLOTS: usize = 1024;
@@ -53,14 +60,14 @@ struct Entry {
     /// The virtual page number, or a value that no address has.
     page: u64,
     physical: u64,
-    /// The page table entry. Without translation, one that allows all.
-    bits: u64,
+    /// Without translation, one that allows all.
+    pte: Pte,
 }
 
 const EMPTY: Entry = Entry {
     page: u64::MAX,
     physical: 0,
-    bits: 0,
+    pte: Pte::new(0),
 };
 
 pub(super) struct Tlb(Box<[Entry; SLOTS]>);
@@ -94,15 +101,16 @@ fn place(env: &mut impl Env, addr: u64, len: usize) -> Place {
 impl Cpu {
     /// The privilege that loads and stores have.
     fn data_privilege(&self) -> Privilege {
-        if self.csrs.mstatus & status::MPRV != 0 {
-            Privilege::from_bits(self.csrs.mstatus >> status::MPP_SHIFT)
+        let status = self.csrs.mstatus;
+        if status.is_set(STATUS::MPRV) {
+            Privilege::from_bits(status.read(STATUS::MPP))
         } else {
             self.privilege
         }
     }
 
     fn translates(&self) -> bool {
-        self.csrs.satp >> 60 != 0
+        !self.csrs.satp.matches_all(SATP::MODE::Bare)
     }
 
     /// The physical address of `va`, which stays within its page.
@@ -125,7 +133,7 @@ impl Cpu {
         if entry.page != page {
             entry = self.walk(env, va, kind)?;
         }
-        if self.translates() && !self.allows(entry.bits, kind, privilege) {
+        if self.translates() && !self.allows(entry.pte, kind, privilege) {
             return Err(Stop::new(kind.page_fault(), va));
         }
         if !self.csrs.pmp.allows(entry.physical, kind, false) {
@@ -135,23 +143,24 @@ impl Cpu {
         Ok(entry.physical | (va % PAGE))
     }
 
-    fn allows(&self, bits: u64, kind: Kind, privilege: Privilege) -> bool {
-        let user_page = bits & pte::U != 0;
+    fn allows(&self, pte: Pte, kind: Kind, privilege: Privilege) -> bool {
+        let status = self.csrs.mstatus;
+        let user_page = pte.is_set(PTE::USER);
         let reach = match privilege {
             Privilege::User => user_page,
             // Supervisor mode never runs user pages.
-            _ => !user_page || kind != Kind::Fetch && self.csrs.mstatus & status::SUM != 0,
+            _ => !user_page || kind != Kind::Fetch && status.is_set(STATUS::SUM),
         };
         let readable =
-            bits & pte::R != 0 || self.csrs.mstatus & status::MXR != 0 && bits & pte::X != 0;
+            pte.is_set(PTE::READ) || status.is_set(STATUS::MXR) && pte.is_set(PTE::EXECUTE);
         // Hardware does not set the accessed and dirty bits itself.
-        let used = bits & pte::A != 0;
+        let used = pte.is_set(PTE::ACCESSED);
         reach
             && used
             && match kind {
-                Kind::Fetch => bits & pte::X != 0,
+                Kind::Fetch => pte.is_set(PTE::EXECUTE),
                 Kind::Load => readable,
-                Kind::Store => bits & pte::W != 0 && bits & pte::D != 0,
+                Kind::Store => pte.is_set(PTE::WRITE) && pte.is_set(PTE::DIRTY),
             }
     }
 
@@ -162,14 +171,14 @@ impl Cpu {
             return Ok(Entry {
                 page,
                 physical: va & !(PAGE - 1),
-                bits: u64::MAX,
+                pte: Pte::new(u64::MAX),
             });
         }
         // Bits 63 to 39 are copies of bit 38.
         if (va as i64) << 25 >> 25 != va as i64 {
             return Err(fault());
         }
-        let mut table = (self.csrs.satp & 0xfff_ffff_ffff) * PAGE;
+        let mut table = self.csrs.satp.read(SATP::ROOT) * PAGE;
         for level in (0..3).rev() {
             let index = va >> (12 + 9 * level) & 0x1ff;
             let at = table + 8 * index;
@@ -180,12 +189,13 @@ impl Cpu {
                 Place::Ram(at) => Some(load_ram(env.ram().1, at, 8)),
                 Place::Bus(addr) => env.read_table(addr),
             };
-            let bits = bits.ok_or_else(|| Stop::new(kind.access_fault(), va))?;
-            let target = (bits >> 10 & 0xfff_ffff_ffff) * PAGE;
-            if bits & pte::V == 0 || bits & (pte::R | pte::W) == pte::W {
+            let pte = Pte::new(bits.ok_or_else(|| Stop::new(kind.access_fault(), va))?);
+            let target = pte.read(PTE::PAGE) * PAGE;
+            let readable = pte.is_set(PTE::READ);
+            if !pte.is_set(PTE::VALID) || pte.is_set(PTE::WRITE) && !readable {
                 return Err(fault());
             }
-            if bits & (pte::R | pte::X) == 0 {
+            if !readable && !pte.is_set(PTE::EXECUTE) {
                 table = target;
                 continue;
             }
@@ -196,7 +206,7 @@ impl Cpu {
             return Ok(Entry {
                 page,
                 physical: target | ((va % inside) & !(PAGE - 1)),
-                bits,
+                pte,
             });
         }
         Err(fault())
@@ -237,7 +247,7 @@ impl Cpu {
 
     /// Devices, and memory if misaligned accesses are off, want alignment.
     fn check_alignment(&self, va: u64, len: u64, kind: Kind, device: bool) -> Result<(), Stop> {
-        let works = self.csrs.mxstatus & extended::MISALIGNED != 0 && !device;
+        let works = self.csrs.mxstatus.is_set(EXTENDED::MISALIGNED) && !device;
         if va.is_multiple_of(len) || works {
             return Ok(());
         }
@@ -252,11 +262,11 @@ impl Cpu {
     fn check_device_page(&mut self, env: &mut impl Env, va: u64) {
         let checked = self.data_privilege() != Privilege::Machine
             && self.translates()
-            && self.csrs.mxstatus & extended::PAGE_ATTRIBUTES != 0;
+            && self.csrs.mxstatus.is_set(EXTENDED::PAGE_ATTRIBUTES);
         if checked {
             let page = va / PAGE;
             let entry = self.tlb.0[(page ^ page >> 10) as usize % SLOTS];
-            if entry.page == page && entry.bits & pte::STRONG_ORDER == 0 {
+            if entry.page == page && !entry.pte.is_set(PTE::STRONG_ORDER) {
                 env.weak_device_access(va);
             }
         }
@@ -281,8 +291,7 @@ impl Cpu {
                 self.check_alignment(va, len, Kind::Load, true)?;
                 self.check_device_page(env, va);
                 self.recheck = true;
-                env.set_privilege(self.data_privilege());
-                Ok(env.read(addr, width) & width.mask())
+                Ok(env.read(addr, width, self.data_privilege()) & width.mask())
             }
         }
     }
@@ -312,8 +321,7 @@ impl Cpu {
                 self.check_alignment(va, len, Kind::Store, true)?;
                 self.check_device_page(env, va);
                 self.recheck = true;
-                env.set_privilege(self.data_privilege());
-                env.write(addr, width, value & width.mask());
+                env.write(addr, width, value & width.mask(), self.data_privilege());
             }
         }
         Ok(())

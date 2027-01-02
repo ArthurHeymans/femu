@@ -3,34 +3,122 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use tock_registers::fields::Field;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
 use super::pmp::Pmp;
 use super::{Cpu, Env, Privilege, Stop, cause, interrupt};
 use crate::insn::Insn;
 
-/// Bits of `mstatus`.
-pub(super) mod status {
-    pub const SIE: u64 = 1 << 1;
-    pub const MIE: u64 = 1 << 3;
-    pub const SPIE: u64 = 1 << 5;
-    pub const MPIE: u64 = 1 << 7;
-    pub const SPP: u64 = 1 << 8;
-    pub const MPP_SHIFT: u32 = 11;
-    pub const MPP: u64 = 3 << MPP_SHIFT;
-    pub const FS: u64 = 3 << 13;
-    /// Where the C906 has the state of its vector unit.
-    pub const VS: u64 = 3 << 23;
-    pub const MPRV: u64 = 1 << 17;
-    pub const SUM: u64 = 1 << 18;
-    pub const MXR: u64 = 1 << 19;
-    pub const TVM: u64 = 1 << 20;
-    pub const TW: u64 = 1 << 21;
-    pub const TSR: u64 = 1 << 22;
-    /// Supervisor and user mode have 64 bits, always.
-    pub const XLEN: u64 = 2 << 34 | 2 << 32;
-    pub const DIRTY: u64 = 1 << 63;
+register_bitfields![u64,
+    /// `mstatus`, of which `sstatus` shows a part.
+    pub(super) STATUS [
+        SIE OFFSET(1) NUMBITS(1) [],
+        MIE OFFSET(3) NUMBITS(1) [],
+        SPIE OFFSET(5) NUMBITS(1) [],
+        MPIE OFFSET(7) NUMBITS(1) [],
+        SPP OFFSET(8) NUMBITS(1) [],
+        MPP OFFSET(11) NUMBITS(2) [],
+        FS OFFSET(13) NUMBITS(2) [Off = 0, Dirty = 3],
+        MPRV OFFSET(17) NUMBITS(1) [],
+        SUM OFFSET(18) NUMBITS(1) [],
+        MXR OFFSET(19) NUMBITS(1) [],
+        TVM OFFSET(20) NUMBITS(1) [],
+        TW OFFSET(21) NUMBITS(1) [],
+        TSR OFFSET(22) NUMBITS(1) [],
+        /// Where the C906 has the state of its vector unit.
+        VS OFFSET(23) NUMBITS(2) [Dirty = 3],
+        UXL OFFSET(32) NUMBITS(2) [Rv64 = 2],
+        SXL OFFSET(34) NUMBITS(2) [Rv64 = 2],
+        SD OFFSET(63) NUMBITS(1) []
+    ],
+    /// The T-Head `mxstatus`.
+    pub(super) EXTENDED [
+        /// Misaligned accesses to memory work.
+        MISALIGNED OFFSET(15) NUMBITS(1) [],
+        /// The top bits of a page table entry are memory attributes.
+        PAGE_ATTRIBUTES OFFSET(21) NUMBITS(1) [],
+        /// The T-Head instructions exist.
+        INSTRUCTIONS OFFSET(22) NUMBITS(1) [],
+        PRIVILEGE OFFSET(30) NUMBITS(2) []
+    ],
+    pub(super) SATP [
+        ROOT OFFSET(0) NUMBITS(44) [],
+        MODE OFFSET(60) NUMBITS(4) [Bare = 0, Sv39 = 8]
+    ]
+];
 
-    pub const SUPERVISOR: u64 = SIE | SPIE | SPP | FS | VS | SUM | MXR;
-    pub const MACHINE: u64 = SUPERVISOR | MIE | MPIE | MPP | MPRV | TVM | TW | TSR;
+type Status = LocalRegisterCopy<u64, STATUS::Register>;
+type StatusField = Field<u64, STATUS::Register>;
+
+/// What `sstatus` shows and software can change through it.
+const SUPERVISOR_STATUS: [StatusField; 7] = [
+    STATUS::SIE,
+    STATUS::SPIE,
+    STATUS::SPP,
+    STATUS::FS,
+    STATUS::VS,
+    STATUS::SUM,
+    STATUS::MXR,
+];
+/// What software can change through `mstatus` besides.
+const MACHINE_STATUS: [StatusField; 7] = [
+    STATUS::MIE,
+    STATUS::MPIE,
+    STATUS::MPP,
+    STATUS::MPRV,
+    STATUS::TVM,
+    STATUS::TW,
+    STATUS::TSR,
+];
+
+fn mask(fields: &[StatusField]) -> u64 {
+    let bits = fields.iter().map(|field| field.mask << field.shift);
+    bits.fold(0, |all, bits| all | bits)
+}
+
+/// A mode that handles traps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrapMode {
+    Supervisor,
+    Machine,
+}
+
+impl TrapMode {
+    /// Whose version of a register `csr` is, for one that both have.
+    fn of(csr: u16) -> Self {
+        match csr >> 8 & 3 {
+            3 => Self::Machine,
+            _ => Self::Supervisor,
+        }
+    }
+
+    pub fn privilege(self) -> Privilege {
+        match self {
+            Self::Supervisor => Privilege::Supervisor,
+            Self::Machine => Privilege::Machine,
+        }
+    }
+
+    /// Where `mstatus` has the interrupt enable of this mode, the enable from
+    /// before the trap, and the privilege from before it.
+    fn status(self) -> (StatusField, StatusField, StatusField) {
+        match self {
+            Self::Supervisor => (STATUS::SIE, STATUS::SPIE, STATUS::SPP),
+            Self::Machine => (STATUS::MIE, STATUS::MPIE, STATUS::MPP),
+        }
+    }
+}
+
+/// The registers that each mode with trap handlers has of its own.
+#[derive(Default)]
+struct TrapBank {
+    vector: u64,
+    counter_enable: u64,
+    scratch: u64,
+    epc: u64,
+    cause: u64,
+    value: u64,
 }
 
 /// RV64 with A, C, D, F, I, M, S, U, V and non-standard extensions.
@@ -44,34 +132,20 @@ const SUPERVISOR_INTERRUPTS: u64 =
 const MACHINE_INTERRUPTS: u64 =
     interrupt::MACHINE_SOFTWARE | interrupt::MACHINE_TIMER | interrupt::MACHINE_EXTERNAL;
 
-/// Bits of the T-Head `mxstatus`.
-pub(super) mod extended {
-    /// Misaligned accesses to memory work.
-    pub const MISALIGNED: u64 = 1 << 15;
-    /// The top bits of a page table entry are memory attributes.
-    pub const PAGE_ATTRIBUTES: u64 = 1 << 21;
-    /// The T-Head instructions exist.
-    pub const INSTRUCTIONS: u64 = 1 << 22;
-}
-
 pub(super) struct Csrs {
-    pub mstatus: u64,
+    pub mstatus: Status,
     pub medeleg: u64,
     pub mideleg: u64,
     pub mie: u64,
     /// The bits of `mip` that software sets.
     pub software_pending: u64,
-    vector: [u64; 2],
-    counter_enable: [u64; 2],
-    scratch: [u64; 2],
-    epc: [u64; 2],
-    cause: [u64; 2],
-    value: [u64; 2],
-    pub satp: u64,
+    supervisor: TrapBank,
+    machine: TrapBank,
+    pub satp: LocalRegisterCopy<u64, SATP::Register>,
     pub pmp: Pmp,
     /// Rounding mode and flags, which nothing here sets.
     fcsr: u64,
-    pub mxstatus: u64,
+    pub mxstatus: LocalRegisterCopy<u64, EXTENDED::Register>,
     pub retired: u64,
     /// What software added to the cycle and instruction counters.
     offsets: [u64; 2],
@@ -81,22 +155,20 @@ pub(super) struct Csrs {
 
 impl Default for Csrs {
     fn default() -> Self {
+        // Supervisor and user mode have 64 bits, always.
+        let xlen = STATUS::UXL::Rv64 + STATUS::SXL::Rv64;
         Self {
-            mstatus: status::XLEN,
+            mstatus: LocalRegisterCopy::new(xlen.value),
             medeleg: 0,
             mideleg: 0,
             mie: 0,
             software_pending: 0,
-            vector: [0; 2],
-            counter_enable: [0; 2],
-            scratch: [0; 2],
-            epc: [0; 2],
-            cause: [0; 2],
-            value: [0; 2],
-            satp: 0,
+            supervisor: TrapBank::default(),
+            machine: TrapBank::default(),
+            satp: LocalRegisterCopy::new(0),
             pmp: Pmp::default(),
             fcsr: 0,
-            mxstatus: extended::MISALIGNED,
+            mxstatus: LocalRegisterCopy::new(EXTENDED::MISALIGNED::SET.value),
             retired: 0,
             offsets: [0; 2],
             stored: BTreeMap::new(),
@@ -104,93 +176,76 @@ impl Default for Csrs {
     }
 }
 
-/// Where the supervisor and machine versions of a register are.
-const S: usize = 0;
-const M: usize = 1;
-
 impl Csrs {
-    pub fn interrupts_enabled(&self, level: Privilege) -> bool {
-        let bit = match level {
-            Privilege::Machine => status::MIE,
-            _ => status::SIE,
-        };
-        self.mstatus & bit != 0
+    fn bank(&self, mode: TrapMode) -> &TrapBank {
+        match mode {
+            TrapMode::Supervisor => &self.supervisor,
+            TrapMode::Machine => &self.machine,
+        }
+    }
+
+    fn bank_mut(&mut self, mode: TrapMode) -> &mut TrapBank {
+        match mode {
+            TrapMode::Supervisor => &mut self.supervisor,
+            TrapMode::Machine => &mut self.machine,
+        }
+    }
+
+    pub fn interrupts_enabled(&self, mode: TrapMode) -> bool {
+        let (enable, ..) = mode.status();
+        self.mstatus.is_set(enable)
     }
 
     /// Saves the state for the handler at `target` and returns where it is.
     pub fn enter(
         &mut self,
-        target: Privilege,
+        target: TrapMode,
         from: Privilege,
         pc: u64,
         cause: u64,
         value: u64,
     ) -> u64 {
-        let (bank, enable, previous) = match target {
-            Privilege::Machine => (M, status::MIE, status::MPIE),
-            _ => (S, status::SIE, status::SPIE),
-        };
-        let enabled = self.mstatus & enable != 0;
-        self.mstatus &= !(enable | previous);
-        if enabled {
-            self.mstatus |= previous;
-        }
-        if target == Privilege::Machine {
-            self.mstatus = self.mstatus & !status::MPP | (from as u64) << status::MPP_SHIFT;
-        } else {
-            self.mstatus &= !status::SPP;
-            if from == Privilege::Supervisor {
-                self.mstatus |= status::SPP;
-            }
-        }
-        self.epc[bank] = pc;
-        self.cause[bank] = cause;
-        self.value[bank] = value;
-        let base = self.vector[bank] & !3;
-        let vectored = self.vector[bank] & 1 != 0 && cause >> 63 != 0;
+        let (enable, previous, privilege) = target.status();
+        let enabled = self.mstatus.read(enable);
+        self.mstatus
+            .modify(enable.val(0) + previous.val(enabled) + privilege.val(from as u64));
+        let bank = self.bank_mut(target);
+        bank.epc = pc;
+        bank.cause = cause;
+        bank.value = value;
+        let base = bank.vector & !3;
+        let vectored = bank.vector & 1 != 0 && cause >> 63 != 0;
         base + if vectored { 4 * (cause & 63) } else { 0 }
     }
 
     /// Restores the state from before the handler at `from`.
-    pub fn leave(&mut self, from: Privilege) -> (u64, Privilege) {
-        let machine = from == Privilege::Machine;
-        let (bank, enable, previous) = if machine {
-            (M, status::MIE, status::MPIE)
-        } else {
-            (S, status::SIE, status::SPIE)
-        };
-        let to = if machine {
-            Privilege::from_bits(self.mstatus >> status::MPP_SHIFT)
-        } else {
-            Privilege::from_bits(u64::from(self.mstatus & status::SPP != 0))
-        };
-        let enabled = self.mstatus & previous != 0;
-        self.mstatus &= !enable;
-        if enabled {
-            self.mstatus |= enable;
-        }
-        self.mstatus |= previous;
-        self.mstatus &= !if machine { status::MPP } else { status::SPP };
+    pub fn leave(&mut self, from: TrapMode) -> (u64, Privilege) {
+        let (enable, previous, privilege) = from.status();
+        let to = Privilege::from_bits(self.mstatus.read(privilege));
+        let enabled = self.mstatus.read(previous);
+        self.mstatus
+            .modify(enable.val(enabled) + previous.val(1) + privilege.val(0));
         if to != Privilege::Machine {
-            self.mstatus &= !status::MPRV;
+            self.mstatus.modify(STATUS::MPRV::CLEAR);
         }
-        (self.epc[bank], to)
+        (self.bank(from).epc, to)
     }
 
     fn shown_status(&self) -> u64 {
-        let dirty = [status::FS, status::VS]
-            .iter()
-            .any(|&field| self.mstatus & field == field);
-        self.mstatus | if dirty { status::DIRTY } else { 0 }
+        let mut shown = self.mstatus;
+        if shown.matches_all(STATUS::FS::Dirty) || shown.matches_all(STATUS::VS::Dirty) {
+            shown.modify(STATUS::SD::SET);
+        }
+        shown.get()
     }
 
     fn set_status(&mut self, value: u64, writable: u64) {
-        let mut writable = writable;
+        let old = self.mstatus;
+        self.mstatus.set(old.get() & !writable | value & writable);
         // There is no mode 2.
-        if value >> status::MPP_SHIFT & 3 == 2 {
-            writable &= !status::MPP;
+        if self.mstatus.read(STATUS::MPP) == 2 {
+            self.mstatus.modify(STATUS::MPP.val(old.read(STATUS::MPP)));
         }
-        self.mstatus = self.mstatus & !writable | value & writable;
     }
 }
 
@@ -205,15 +260,15 @@ impl fmt::Display for Csrs {
             self.mie,
             self.mideleg,
             self.medeleg,
-            self.satp,
-            self.epc[M],
-            self.cause[M],
-            self.value[M],
-            self.vector[M],
-            self.epc[S],
-            self.cause[S],
-            self.value[S],
-            self.vector[S],
+            self.satp.get(),
+            self.machine.epc,
+            self.machine.cause,
+            self.machine.value,
+            self.machine.vector,
+            self.supervisor.epc,
+            self.supervisor.cause,
+            self.supervisor.value,
+            self.supervisor.vector,
         )
     }
 }
@@ -221,11 +276,12 @@ impl fmt::Display for Csrs {
 impl Cpu {
     /// Whether the performance counter `n` is open to this mode.
     fn counter_open(&self, n: u16) -> bool {
-        let open = |bank: usize| self.csrs.counter_enable[bank] >> n & 1 != 0;
+        let open = |bank: &TrapBank| bank.counter_enable >> n & 1 != 0;
+        let c = &self.csrs;
         match self.privilege {
             Privilege::Machine => true,
-            Privilege::Supervisor => open(M),
-            Privilege::User => open(M) && open(S),
+            Privilege::Supervisor => open(&c.machine),
+            Privilege::User => open(&c.machine) && open(&c.supervisor),
         }
     }
 
@@ -238,30 +294,39 @@ impl Cpu {
         )
     }
 
+    /// Whether machine mode wants to see what supervisor mode does here, which
+    /// `field` of `mstatus` says.
+    pub(super) fn supervisor_traps(&self, field: StatusField) -> bool {
+        self.privilege == Privilege::Supervisor && self.csrs.mstatus.is_set(field)
+    }
+
     fn read_csr(&mut self, env: &mut impl Env, csr: u16) -> Option<u64> {
         // The top bits of the number say who may use it.
         if (self.privilege as u16) < csr >> 8 & 3 {
             return None;
         }
-        let bank = usize::from(csr >> 8 & 3 == 3);
         let c = &self.csrs;
+        let bank = c.bank(TrapMode::of(csr));
         Some(match csr {
             0x001 => c.fcsr & 0x1f,
             0x002 => c.fcsr >> 5,
             0x003 => c.fcsr,
-            0x100 => c.shown_status() & (status::SUPERVISOR | status::DIRTY | 2 << 32),
+            0x100 => {
+                let fixed = mask(&[STATUS::UXL, STATUS::SD]);
+                c.shown_status() & (mask(&SUPERVISOR_STATUS) | fixed)
+            }
             0x104 => c.mie & c.mideleg,
-            0x105 | 0x305 => c.vector[bank],
-            0x106 | 0x306 => c.counter_enable[bank],
-            0x140 | 0x340 => c.scratch[bank],
-            0x141 | 0x341 => c.epc[bank],
-            0x142 | 0x342 => c.cause[bank],
-            0x143 | 0x343 => c.value[bank],
+            0x105 | 0x305 => bank.vector,
+            0x106 | 0x306 => bank.counter_enable,
+            0x140 | 0x340 => bank.scratch,
+            0x141 | 0x341 => bank.epc,
+            0x142 | 0x342 => bank.cause,
+            0x143 | 0x343 => bank.value,
             0x144 => (env.interrupts() | c.software_pending) & c.mideleg,
-            0x180 if self.privilege == Privilege::Supervisor && c.mstatus & status::TVM != 0 => {
+            0x180 if self.supervisor_traps(STATUS::TVM) => {
                 return None;
             }
-            0x180 => c.satp,
+            0x180 => c.satp.get(),
             0x300 => c.shown_status(),
             0x301 => MISA,
             0x302 => c.medeleg,
@@ -285,7 +350,11 @@ impl Cpu {
             }
             0xf11 => VENDOR,
             0xf12..=0xf14 => 0,
-            0x7c0 | 0x5c0 => c.mxstatus | (self.privilege as u64) << 30,
+            0x7c0 | 0x5c0 => {
+                let mut shown = c.mxstatus;
+                shown.modify(EXTENDED::PRIVILEGE.val(self.privilege as u64));
+                shown.get()
+            }
             0xfc1 => self.interrupt_base,
             _ if Self::is_stored(csr) => c.stored.get(&csr).copied().unwrap_or(0),
             _ => return None,
@@ -293,20 +362,20 @@ impl Cpu {
     }
 
     fn write_csr(&mut self, csr: u16, value: u64) -> Option<()> {
-        let bank = usize::from(csr >> 8 & 3 == 3);
         let c = &mut self.csrs;
+        let bank = TrapMode::of(csr);
         match csr {
             0x001 => c.fcsr = c.fcsr & !0x1f | value & 0x1f,
             0x002 => c.fcsr = c.fcsr & 0x1f | (value & 7) << 5,
             0x003 => c.fcsr = value & 0xff,
-            0x100 => c.set_status(value, status::SUPERVISOR),
+            0x100 => c.set_status(value, mask(&SUPERVISOR_STATUS)),
             0x104 => c.mie = c.mie & !c.mideleg | value & c.mideleg,
-            0x105 | 0x305 => c.vector[bank] = value & !2,
-            0x106 | 0x306 => c.counter_enable[bank] = value & 0xffff_ffff,
-            0x140 | 0x340 => c.scratch[bank] = value,
-            0x141 | 0x341 => c.epc[bank] = value & !1,
-            0x142 | 0x342 => c.cause[bank] = value,
-            0x143 | 0x343 => c.value[bank] = value,
+            0x105 | 0x305 => c.bank_mut(bank).vector = value & !2,
+            0x106 | 0x306 => c.bank_mut(bank).counter_enable = value & 0xffff_ffff,
+            0x140 | 0x340 => c.bank_mut(bank).scratch = value,
+            0x141 | 0x341 => c.bank_mut(bank).epc = value & !1,
+            0x142 | 0x342 => c.bank_mut(bank).cause = value,
+            0x143 | 0x343 => c.bank_mut(bank).value = value,
             // Supervisor mode raises and clears only its software interrupt.
             0x144 => {
                 let mine = interrupt::SUPERVISOR_SOFTWARE & c.mideleg;
@@ -314,12 +383,13 @@ impl Cpu {
             }
             0x180 => {
                 // A mode that does not exist leaves the register as it is.
-                if matches!(value >> 60, 0 | 8) {
-                    c.satp = value;
+                let satp = LocalRegisterCopy::new(value);
+                if satp.read_as_enum::<SATP::MODE::Value>(SATP::MODE).is_some() {
+                    c.satp = satp;
                     self.tlb.flush();
                 }
             }
-            0x300 => c.set_status(value, status::MACHINE),
+            0x300 => c.set_status(value, mask(&SUPERVISOR_STATUS) | mask(&MACHINE_STATUS)),
             0x301 => {}
             0x302 => c.medeleg = value & DELEGABLE_EXCEPTIONS,
             0x303 => c.mideleg = value & SUPERVISOR_INTERRUPTS,
@@ -338,7 +408,9 @@ impl Cpu {
                 c.offsets[usize::from(csr == 0xb02)] = value.wrapping_sub(c.retired);
             }
             0x7c0 => {
-                c.mxstatus = value & !(3 << 30);
+                c.mxstatus.set(value);
+                // Shows the mode that reads it.
+                c.mxstatus.modify(EXTENDED::PRIVILEGE::CLEAR);
                 self.tlb.flush();
             }
             _ if Self::is_stored(csr) => {
@@ -363,7 +435,7 @@ impl Cpu {
         let writes = operation == 1 || insn.rs1() != 0;
         let illegal = || Stop::new(cause::ILLEGAL_INSTRUCTION, insn.0.into());
         let float = matches!(csr, 1..=3);
-        if float && self.csrs.mstatus & status::FS == 0 {
+        if float && self.csrs.mstatus.matches_all(STATUS::FS::Off) {
             return Err(illegal());
         }
         let Some(old) = self.read_csr(env, csr) else {
@@ -387,7 +459,7 @@ impl Cpu {
                 return Err(illegal());
             }
             if float {
-                self.csrs.mstatus |= status::FS;
+                self.csrs.mstatus.modify(STATUS::FS::Dirty);
             }
         }
         self.set(insn.rd(), old);
