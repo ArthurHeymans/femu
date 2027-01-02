@@ -13,12 +13,10 @@ const INSTRUCTION_NS: u64 = 1;
 const QUANTUM: u64 = 2_000;
 
 /// What the chip around the hart gives it.
-pub trait Soc: Fabric {
+/// The interrupt controller of T-Head looks at the privilege of an access.
+pub trait Soc: Fabric<Origin = Privilege> {
     /// The interrupt inputs, in the bit positions of `mip`.
     fn interrupts(&mut self) -> u64;
-    /// The next accesses have this privilege, which the interrupt controller
-    /// of T-Head looks at.
-    fn set_privilege(&mut self, privilege: Privilege);
     /// What the `time` register counts per second.
     fn time_hz(&self) -> u64;
     /// Where the PLIC and the CLINT are.
@@ -118,16 +116,12 @@ impl<S: Soc> Env for Bus<'_, S> {
         self.port.fabric.ram()
     }
 
-    fn read(&mut self, addr: u64, width: Width) -> u64 {
-        self.port.read(addr, width)
+    fn read(&mut self, addr: u64, width: Width, privilege: Privilege) -> u64 {
+        self.port.read(addr, width, privilege)
     }
 
-    fn write(&mut self, addr: u64, width: Width, value: u64) {
-        self.port.write(addr, width, value);
-    }
-
-    fn set_privilege(&mut self, privilege: Privilege) {
-        self.port.fabric.set_privilege(privilege);
+    fn write(&mut self, addr: u64, width: Width, value: u64, privilege: Privilege) {
+        self.port.write(addr, width, value, privilege);
     }
 
     fn fetch(&mut self, addr: u64) -> Option<u16> {

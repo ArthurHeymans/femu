@@ -55,10 +55,8 @@ pub trait Env {
     /// The main memory and its address. While there is none, it is empty and
     /// accesses go to [`Self::read`] and [`Self::write`].
     fn ram(&mut self) -> (u64, &mut [u8]);
-    fn read(&mut self, addr: u64, width: Width) -> u64;
-    fn write(&mut self, addr: u64, width: Width, value: u64);
-    /// The next accesses have this privilege.
-    fn set_privilege(&mut self, _privilege: Privilege) {}
+    fn read(&mut self, addr: u64, width: Width, privilege: Privilege) -> u64;
+    fn write(&mut self, addr: u64, width: Width, value: u64, privilege: Privilege);
     /// The 16-bit parcel at `addr` outside of the main memory.
     fn fetch(&mut self, addr: u64) -> Option<u16>;
     /// An entry of a page table outside of the main memory, or `None` if the bus

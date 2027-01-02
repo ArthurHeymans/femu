@@ -281,8 +281,7 @@ impl Cpu {
                 self.check_alignment(va, len, Kind::Load, true)?;
                 self.check_device_page(env, va);
                 self.recheck = true;
-                env.set_privilege(self.data_privilege());
-                Ok(env.read(addr, width) & width.mask())
+                Ok(env.read(addr, width, self.data_privilege()) & width.mask())
             }
         }
     }
@@ -312,8 +311,7 @@ impl Cpu {
                 self.check_alignment(va, len, Kind::Store, true)?;
                 self.check_device_page(env, va);
                 self.recheck = true;
-                env.set_privilege(self.data_privilege());
-                env.write(addr, width, value & width.mask());
+                env.write(addr, width, value & width.mask(), self.data_privilege());
             }
         }
         Ok(())

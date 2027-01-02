@@ -17,9 +17,7 @@ const QUANTUM: u64 = 2_000;
 const YIELD_NS: u64 = 1_000;
 
 /// What the chip around the core gives it.
-pub trait Soc: Fabric {
-    /// The next access is a secure one, or not.
-    fn set_secure_access(&mut self, secure: bool);
+pub trait Soc: Fabric<Origin = Context> {
     fn interrupts(&mut self) -> Interrupts;
     fn timer_output(&mut self, timer: Timer, level: bool);
     /// What the system counter counts per second.
@@ -251,13 +249,11 @@ impl<S: Soc> Env for Bus<'_, S> {
     }
 
     fn read(&mut self, addr: u64, width: Width, context: Context) -> u64 {
-        self.port.fabric.set_secure_access(context.secure);
-        self.port.read(addr, width)
+        self.port.read(addr, width, context)
     }
 
     fn write(&mut self, addr: u64, width: Width, value: u64, context: Context) {
-        self.port.fabric.set_secure_access(context.secure);
-        self.port.write(addr, width, value);
+        self.port.write(addr, width, value, context);
     }
 
     fn fetch(&mut self, addr: u64) -> Option<u32> {
@@ -305,16 +301,21 @@ impl<S: Soc> Env for Bus<'_, S> {
     }
 }
 
-/// The core before its warm reset. It is secure then.
+/// The core before its warm reset. It is secure then, where AArch32 state has
+/// its privileged modes at EL3.
+const AARCH32: Context = Context {
+    el: 3,
+    secure: true,
+    ns: false,
+};
+
 impl<S: Soc> femu_arm::Env for Bus<'_, S> {
     fn read_phys(&mut self, addr: u32, width: Width) -> u32 {
-        self.port.fabric.set_secure_access(true);
-        self.port.read(addr.into(), width) as u32
+        self.port.read(addr.into(), width, AARCH32) as u32
     }
 
     fn write_phys(&mut self, addr: u32, width: Width, value: u32) {
-        self.port.fabric.set_secure_access(true);
-        self.port.write(addr.into(), width, value.into());
+        self.port.write(addr.into(), width, value.into(), AARCH32);
     }
 
     fn fetch_phys(&mut self, addr: u32, width: Width) -> Option<u32> {

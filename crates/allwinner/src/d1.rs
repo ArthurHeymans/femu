@@ -1,7 +1,7 @@
 //! The D1 with its T-Head C906.
 
 use femu_bus::{Clock, Device, Latch, Reg};
-use femu_riscv::c906::{Privilege, Soc};
+use femu_riscv::c906::Soc;
 use tock_registers::register_bitfields;
 
 use crate::OSC24M;
@@ -357,10 +357,6 @@ pub type D1 = Chip<Sun20iD1>;
 impl Soc for D1 {
     fn interrupts(&mut self) -> u64 {
         self.interrupts.levels()
-    }
-
-    fn set_privilege(&mut self, privilege: Privilege) {
-        self.interrupts.set_privilege(privilege);
     }
 
     fn time_hz(&self) -> u64 {

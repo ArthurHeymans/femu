@@ -14,8 +14,11 @@ const IDLE_READ_NS: u64 = 100;
 
 /// The memory and devices of a chip.
 pub trait Fabric {
-    /// The device or memory at `addr`.
-    fn memory(&mut self, addr: u64) -> Option<Hit<'_>>;
+    /// What the bus says about who makes an access, for devices that look at it.
+    type Origin: Copy;
+    /// The device or memory at `addr` for an access by `origin`. Registers are
+    /// 32 bits wide.
+    fn memory(&mut self, addr: u64, origin: Self::Origin) -> Option<Hit<'_>>;
     /// Copies memory, without side effects, and returns how much of it there is.
     fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize;
     /// The DRAM and its address. It is empty until its addresses are in order.
@@ -154,33 +157,39 @@ impl<'a, F: Fabric> Port<'a, F> {
         (self.fabric.peek(addr, &mut bytes) == N).then_some(bytes)
     }
 
-    pub fn read(&mut self, addr: u64, width: Width) -> u64 {
-        if width == Width::B8 && !self.is_memory(addr) {
-            // The register buses are 32 bits wide.
-            let low = self.access(addr, Width::B4, None);
-            return low | self.access(addr + 4, Width::B4, None) << 32;
+    pub fn read(&mut self, addr: u64, width: Width, origin: F::Origin) -> u64 {
+        let (value, done) = self.access(addr, width, None, origin);
+        if done == width {
+            return value;
         }
-        self.access(addr, width, None)
+        value | self.access(addr + 4, done, None, origin).0 << 32
     }
 
-    pub fn write(&mut self, addr: u64, width: Width, value: u64) {
-        if width == Width::B8 && !self.is_memory(addr) {
-            self.access(addr, Width::B4, Some(value & 0xffff_ffff));
-            self.access(addr + 4, Width::B4, Some(value >> 32));
-        } else {
-            self.access(addr, width, Some(value));
+    pub fn write(&mut self, addr: u64, width: Width, value: u64, origin: F::Origin) {
+        let (_, done) = self.access(addr, width, Some(value), origin);
+        if done != width {
+            self.access(addr + 4, done, Some(value >> 32), origin);
         }
     }
 
-    fn is_memory(&mut self, addr: u64) -> bool {
-        let hit = self.fabric.memory(addr);
-        hit.is_some_and(|hit| hit.kind != HitKind::Register)
-    }
-
-    fn access(&mut self, addr: u64, width: Width, write: Option<u64>) -> u64 {
+    /// Returns what was read and how wide the access was. That is less than
+    /// `width` for the first half of two registers.
+    fn access(
+        &mut self,
+        addr: u64,
+        width: Width,
+        write: Option<u64>,
+        origin: F::Origin,
+    ) -> (u64, Width) {
         self.catch_up();
         *self.idle_reads = 0;
-        let mut hit = self.fabric.memory(addr);
+        let mut hit = self.fabric.memory(addr, origin);
+        let registers = hit.as_ref().is_none_or(|hit| hit.kind == HitKind::Register);
+        let width = match width {
+            Width::B8 if registers => Width::B4,
+            _ => width,
+        };
+        let write = write.map(|value| value & width.mask());
         let value = match (&mut hit, write) {
             (Some(hit), None) => hit.device.read(hit.offset, width) & width.mask(),
             (Some(hit), Some(value)) => {
@@ -189,7 +198,6 @@ impl<'a, F: Fabric> Port<'a, F> {
             }
             (None, write) => write.unwrap_or(width.mask()),
         };
-        let registers = hit.as_ref().is_none_or(|hit| hit.kind == HitKind::Register);
         let access = Access {
             addr,
             width,
@@ -205,7 +213,7 @@ impl<'a, F: Fabric> Port<'a, F> {
                 self.awaited_ns = self.fabric.take_poll();
             }
         }
-        value
+        (value, width)
     }
 }
 

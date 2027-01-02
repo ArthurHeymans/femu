@@ -73,10 +73,13 @@ pub trait DramController: Device {
 pub trait Interrupts {
     /// What the address map has of it.
     type Part: Copy + 'static;
+    /// What it looks at in who makes an access.
+    type Origin: Copy;
     fn new(clock: &Clock) -> Self;
     /// The input of a shared interrupt, by its number in the manual.
     fn line(&self, number: u32) -> Line;
-    fn part(&mut self, part: Self::Part) -> &mut dyn Device;
+    /// The registers of `part` as `origin` gets to them.
+    fn part(&mut self, part: Self::Part, origin: Self::Origin) -> &mut dyn Device;
     /// When a timer in it goes off.
     fn next_event_ns(&self) -> Option<u64> {
         None
@@ -252,7 +255,11 @@ impl<V: Variant> Chip<V> {
         self.console.connect(muxed, self.ccu.uart_hz());
     }
 
-    fn registers(&mut self, addr: u64) -> Option<Hit<'_>> {
+    fn registers(
+        &mut self,
+        addr: u64,
+        origin: <V::Interrupts as Interrupts>::Origin,
+    ) -> Option<Hit<'_>> {
         let &(block, base, _, label) = V::SPEC
             .map
             .iter()
@@ -269,7 +276,7 @@ impl<V: Variant> Chip<V> {
                 Block::Timers => &mut self.timers,
                 Block::Uart(0) => &mut self.console,
                 Block::Uart(n) => &mut self.uarts[n - 1],
-                Block::Interrupts(part) => self.interrupts.part(part),
+                Block::Interrupts(part) => self.interrupts.part(part, origin),
                 Block::Processor => &mut self.processor,
                 Block::Syscon => &mut self.syscon,
                 Block::Stored => self.stored.get_mut(&base)?,
@@ -300,7 +307,9 @@ impl<V: Variant> Chip<V> {
 }
 
 impl<V: Variant> Fabric for Chip<V> {
-    fn memory(&mut self, addr: u64) -> Option<Hit<'_>> {
+    type Origin = <V::Interrupts as Interrupts>::Origin;
+
+    fn memory(&mut self, addr: u64, origin: Self::Origin) -> Option<Hit<'_>> {
         if let Some((n, at)) = Self::sram_at(addr) {
             return Some(Hit::new(&mut self.srams[n], at, "sram").quiet());
         }
@@ -309,7 +318,7 @@ impl<V: Variant> Fabric for Chip<V> {
             let dram = self.dram.answers().then_some(&mut self.dram)?;
             return Some(Hit::new(dram, at, "dram").quiet());
         }
-        self.registers(addr)
+        self.registers(addr, origin)
     }
 
     fn peek(&mut self, addr: u64, buf: &mut [u8]) -> usize {
