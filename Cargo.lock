@@ -114,7 +114,9 @@ dependencies = [
 name = "femu"
 version = "0.1.0"
 dependencies = [
+ "femu-aarch64",
  "femu-ahci",
+ "femu-allwinner",
  "femu-amd",
  "femu-arm",
  "femu-aspeed",
@@ -127,6 +129,7 @@ dependencies = [
  "femu-net",
  "femu-pc",
  "femu-pci",
+ "femu-riscv",
  "femu-sdhci",
  "femu-smbus",
  "femu-spi",
@@ -153,6 +156,20 @@ dependencies = [
  "femu-storage",
  "tock-registers",
  "zerocopy",
+]
+
+[[package]]
+name = "femu-allwinner"
+version = "0.1.0"
+dependencies = [
+ "femu-aarch64",
+ "femu-arm",
+ "femu-bus",
+ "femu-core",
+ "femu-gic",
+ "femu-riscv",
+ "femu-sdhci",
+ "tock-registers",
 ]
 
 [[package]]

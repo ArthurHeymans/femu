@@ -1,6 +1,7 @@
 //! Runs a firmware image from the reset vector and logs what it touches.
 #![forbid(unsafe_code)]
 
+mod allwinner;
 mod ast2500;
 mod ast2700;
 mod b450;
@@ -39,6 +40,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use cli::{Board, CliAction, NicSpec, Options, USAGE};
+use femu_allwinner::a20::{self, Sun7iA20};
+use femu_allwinner::h3::{self, Sun8iH3};
 use femu_amd::psp_boot::Sp3Gen;
 use femu_amd::smn::AmdSoc;
 use femu_bus::Clock;
@@ -449,6 +452,14 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Board::Ast2400 | Board::Ast2500 => ast2500::run(options, flash, trace),
         Board::Ast2600 | Board::Kommando => ast2500::run_ast2600(options, flash, trace),
         Board::Ast2700 => ast2700::run(options, flash, trace),
+        Board::OrangePiR1 => {
+            allwinner::run_cortex_a7::<Sun8iH3>(options, flash, trace, h3::ORANGEPI_R1)
+        }
+        Board::BananaPiM1 => {
+            allwinner::run_cortex_a7::<Sun7iA20>(options, flash, trace, a20::BANANAPI_M1)
+        }
+        Board::OrangePiPc2 => allwinner::run_h5(options, flash, trace),
+        Board::LicheeRvDock => allwinner::run_d1(options, flash, trace),
         Board::Mj11 => mj11_run::run(options, flash, trace),
         Board::S8030Rome => s8030::run(options, flash, trace, Sp3Gen::Rome),
         Board::S8030Milan => s8030::run(options, flash, trace, Sp3Gen::Milan),

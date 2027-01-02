@@ -57,10 +57,17 @@ pub mod cmd {
     pub const WRITE_SINGLE_BLOCK: u8 = 24;
     pub const WRITE_MULTIPLE_BLOCK: u8 = 25;
     pub const SD_APP_SEND_OP_COND: u8 = 41;
+    /// As an application command. The plain one is `SEND_STATUS`.
+    pub const SD_APP_SD_STATUS: u8 = 13;
+    pub const SD_APP_SEND_SCR: u8 = 51;
     pub const APP_CMD: u8 = 55;
 }
 
 /// OCR register bits.
+/// The SD Configuration Register of a version 3.0 SDHC card, as it is on the
+/// wire: data buses of one and four lines, and no optional commands.
+const SCR: [u8; 8] = [0x02, 0x35, 0x80, 0, 0, 0, 0, 0];
+
 pub const OCR_BUSY: u32 = 1 << 31;
 pub const OCR_HCS: u32 = 1 << 30;
 pub const OCR_VDD_1V8: u32 = 1 << 7;
@@ -117,7 +124,7 @@ pub enum CardResponse {
     None,
     /// 48-bit response (R1, R1b, R3, R6, R7) stored in `RESP0`.
     Short { resp0: u32, busy: bool },
-    /// 136-bit response (R2) already shifted into SDHCI `RESP0..3` layout.
+    /// 136-bit response (R2): bits 127 to 0 of the CID or CSD, high word first.
     Long([u32; 4]),
     /// Command accompanied by a card->host data transfer.
     DataRead { resp0: u32, data: Vec<u8> },
@@ -354,7 +361,7 @@ impl CardCore {
                     return self.state_violation();
                 }
                 self.state = CardState::Ident;
-                CardResponse::Long(encode_sdhci_r2(self.cid))
+                CardResponse::Long(self.cid)
             }
             cmd::SEND_CSD => {
                 if self.state != CardState::Standby {
@@ -363,7 +370,7 @@ impl CardCore {
                 if (arg >> 16) as u16 != self.rca {
                     return CardResponse::Timeout;
                 }
-                CardResponse::Long(encode_sdhci_r2(self.csd))
+                CardResponse::Long(self.csd)
             }
             cmd::SELECT_CARD => {
                 let req_rca = (arg >> 16) as u16;
@@ -708,6 +715,28 @@ impl SdCard {
                     busy: false,
                 }
             }
+            cmd::SD_APP_SD_STATUS => {
+                if self.core.state != CardState::Transfer {
+                    return self.core.state_violation();
+                }
+                // Of the 512 bits only the bus width at the top says something:
+                // the speed class and the erase sizes are "not defined".
+                let mut data = vec![0; 64];
+                data[0] = if self.core.bus_width == 4 { 0x80 } else { 0 };
+                CardResponse::DataRead {
+                    resp0: self.core.r1(R1_APP_CMD),
+                    data,
+                }
+            }
+            cmd::SD_APP_SEND_SCR => {
+                if self.core.state != CardState::Transfer {
+                    return self.core.state_violation();
+                }
+                CardResponse::DataRead {
+                    resp0: self.core.r1(R1_APP_CMD),
+                    data: SCR.to_vec(),
+                }
+            }
             _ => CardResponse::Short {
                 resp0: self.core.r1(R1_ILLEGAL_COMMAND),
                 busy: false,
@@ -906,6 +935,27 @@ impl Card {
             Self::Sd(card) => &mut card.core,
             Self::Emmc(card) => &mut card.core,
         }
+    }
+
+    pub fn state(&self) -> CardState {
+        self.core().state
+    }
+
+    pub fn bus_width(&self) -> u8 {
+        self.core().bus_width
+    }
+
+    /// Whether the card takes a clock of up to 50 MHz instead of 25 MHz.
+    pub fn is_high_speed(&self) -> bool {
+        match self {
+            Self::Sd(card) => card.is_high_speed(),
+            Self::Emmc(card) => card.hs_timing() != 0,
+        }
+    }
+
+    /// What is on the card.
+    pub fn data(&self) -> &[u8] {
+        &self.core().data
     }
 
     pub fn effective_block_len(&self, block_size: u32) -> u32 {

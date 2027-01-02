@@ -43,6 +43,14 @@ openbmc() {
     image "$1.mtd" "$2" "$1-default/image-bmc" \
         "https://github.com/AspeedTech-BMC/openbmc/releases/download/v09.08/$1-default-obmc.tar.gz"
 }
+# U-Boot of Debian 13 for a board, as the image of an SD card.
+debian() {
+    image "$1.deb" "$3" '' "https://snapshot.debian.org/file/$4"
+    ar p "$tmp/$1.deb" data.tar.xz |
+        tar xJO "./usr/lib/u-boot/$2/u-boot-sunxi-with-spl.bin" >"$tmp/$1.spl"
+    truncate -s 8K "$tmp/$1.sd"
+    cat "$tmp/$1.spl" >>"$tmp/$1.sd"
+}
 libreboot x60.rom f65fc66aa39f1243df6efd37ea5b06a79748a4ca041e1f11c09025a57520a27f x60_2mb
 libreboot x220.rom a211a7751135bc764a10a24279ccea5202f182b17b2a11242b5142160148106b x220_8mb
 # Not for a real X220: Libreboot appended a byte so that nobody flashes this
@@ -54,6 +62,12 @@ sed 's/#.*//' "$tmp/x220.hex" | xxd -r -p >"$tmp/x220.spd"
 openbmc ast2500 c0a2ba169efd19be5eb77c50ec2a6afd9d826e196a0be3432f969fc72d4b7c0e
 openbmc ast2600 a0414f14ad696550efe083c2156dbeda855c08cc9ae7f40fe1b41bf292295f82
 openbmc ast2700 eac3dc409b7ea3cd4b03d4792d3cebd469792ad893cb51e1d15f0fc20bd1e2cd
+# The Orange Pi Zero and the NanoPi NEO2 have the chips of these boards.
+armhf=(c34a1e756612a10ba3fa2abe4bdc6c0dd685cc472628879b0fe153251073c36a 3d548b718a84b53d6635c0a628be779d17397302)
+debian orangepi-r1 orangepi_zero "${armhf[@]}"
+debian bananapi-m1 Bananapi "${armhf[@]}"
+debian orangepi-pc2 nanopi_neo2 9d092a12efc2bac8502a5ee8380ab6f9afba756e47fa034636023aa54db4ca62 \
+    8d0fd2b88de5fbd9ebc213e448b9abb973c06381
 
 machines=()
 pids=()
@@ -73,6 +87,10 @@ boot x220 x220.rom --spd "50=$tmp/x220.spd" --expect-write 'IO+00000080/1=f8'
 boot ast2500 ast2500.mtd --expect-serial 'spi-nor spi0.0: n25q512ax3'
 boot ast2600 ast2600.mtd --expect-serial 'spi-nor spi0.0: n25q512ax3'
 boot ast2700 ast2700.mtd --expect-serial 'smp: Brought up 1 node, 4 CPUs'
+# U-Boot then turns on page tables with long descriptors, which are missing.
+boot orangepi-r1 orangepi-r1.sd --expect-serial 'DRAM:  256 MiB'
+boot bananapi-m1 bananapi-m1.sd --expect-serial 'DRAM:  1 GiB'
+boot orangepi-pc2 orangepi-pc2.sd --expect-serial 'In:    serial'
 
 failed=0
 for i in "${!pids[@]}"; do

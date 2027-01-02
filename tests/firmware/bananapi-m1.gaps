@@ -1,0 +1,14 @@
+AssumedSuccess write dram_training+00000000/4
+StorageOnly read ccu+000000d0/4
+StorageOnly read dramc+000000b4/4
+StorageOnly write ccu+000000d0/4
+StorageOnly write ccu+0000015c/4
+StorageOnly write dramc+00000014-0000001c/4
+StorageOnly write dramc+000000b4/4
+StorageOnly write dramc+000001f0-000001fc/4
+StorageOnly write dramc+0000023c/4
+StorageOnly write dramc+00000250-000002cc/4
+Unmapped read MEM+01c2ac0c-01c2ac10/4
+Unmapped write MEM+01c2ac00-01c2ac04/4
+Unmapped write MEM+01c2ac0c/4
+Unmapped write MEM+01c2ac14-01c2ac18/4
