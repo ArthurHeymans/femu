@@ -25,7 +25,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::rc::Rc;
 
-use femu_bus::{Clock, Device, Hit, Line, Ram, SparseRegs};
+use femu_bus::{Clock, Device, DmaPort, Hit, Line, Ram, SparseRegs};
 use femu_core::Audit;
 use femu_core::uart::Uart;
 use femu_sdhci::{SdhciConfig, SdhciController};
@@ -608,6 +608,8 @@ impl Ast2700 {
             self.service_flash_dma(n);
         }
         self.i2c.service(&mut Dram(&mut self.dram));
+        // Service the cardless controller's timers without granting DMA access.
+        self.emmc.process(&mut DmaPort::new(&mut self.dram, false));
         // All of the DRAM has the same upper address bits.
         let mut memory = DmaMem::new(0, self.dram.as_mut_slice(), u32::MAX, &mut []);
         for mac in &mut self.mac {
@@ -656,6 +658,7 @@ impl Ast2700 {
         [
             self.mcu_timer.next_event_ns(),
             self.watchdogs.next_event_ns(),
+            self.emmc.next_event_ns(),
         ]
         .into_iter()
         .flatten()
