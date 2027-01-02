@@ -1718,10 +1718,8 @@ impl Chipset for Sp3 {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let (fabric, ram) = (&self.fabric, &mut self.ram);
-        self.ioapic
-            .acknowledge_with(|rte| fabric.resolve_fch_ioapic_vector(ram, rte))
-            .or_else(|| self.fabric.acknowledge_interrupt(&mut self.ram))
+        self.fabric
+            .acknowledge_with_fch(&mut self.ioapic, &mut self.ram)
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
@@ -2100,6 +2098,22 @@ mod tests {
             .write(MP0_C2P_CMD, 0x51 << 16);
         sp3.tick();
         assert_eq!(sp3.ram.read(0x2004, Width::B4) as u32, 1);
+    }
+
+    #[test]
+    fn the_highest_vector_wins_over_all_ioapics() {
+        let new = || {
+            Sp3::new(
+                vec![0xff; 16 * 1024 * 1024],
+                dummy_boot(0),
+                Clock::new(),
+                Box::new(std::io::sink()),
+                Sp3Config::s8030(Sp3Gen::Rome, CoreCount::ONE),
+            )
+        };
+        crate::fabric::tests::check_highest_vector_wins(new, |sp3| {
+            (&mut sp3.ioapic, &mut sp3.fabric)
+        });
     }
 
     #[test]

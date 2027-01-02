@@ -1617,22 +1617,9 @@ impl Chipset for Venice {
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
-        let fch_iommu = self
-            .fabric
-            .rbs
-            .get(&PciSegBus::new(0, 0))
-            .and_then(|s| s.iommu.as_ref());
-        let ram = &mut self.ram;
-        if let Some(v) = self.fch_ioapic.acknowledge_with(|rte| match fch_iommu {
-            Some(slot) => slot.iommu.resolve_ioapic_vector(ram, 0x00a0, rte),
-            None => Some((rte & 0xff) as u8),
-        }) {
-            return v;
-        }
-        if let Some(v) = self.fabric.acknowledge_interrupt(&mut self.ram) {
-            return v;
-        }
-        self.pic.acknowledge()
+        self.fabric
+            .acknowledge_with_fch(&mut self.fch_ioapic, &mut self.ram)
+            .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
@@ -1861,6 +1848,14 @@ mod tests {
         };
         assert_eq!(vga_vid, 0x1a03);
         assert!(v.memory(0xfedc_2000, Access::default()).is_some()); // I2C0
+    }
+
+    #[test]
+    fn the_highest_vector_wins_over_all_ioapics() {
+        crate::fabric::tests::check_highest_vector_wins(
+            || test_venice(true),
+            |venice| (&mut venice.fch_ioapic, &mut venice.fabric),
+        );
     }
 
     /// The board runner rebuilds Venice through the PSP boot path and polls

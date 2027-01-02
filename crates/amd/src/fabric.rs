@@ -601,7 +601,8 @@ pub(crate) const NBIO_IOAPIC_DEV_ID: u16 = 0x0001;
 /// The FCH wins a tie. `resolve` maps a requester ID and redirection entry to
 /// the vector to deliver.
 ///
-/// SP3 and Venice do not use this: they always serve the FCH first.
+/// SP3 and Venice have all their NBIO IOAPICs in a [`ServerFabric`] and use
+/// [`ServerFabric::acknowledge_with_fch`].
 pub(crate) fn acknowledge_fch_or_nbio(
     fch: &mut IoApic,
     nbio: &mut IoApic,
@@ -954,20 +955,42 @@ impl<S: SmnNode> ServerFabric<S> {
         })
     }
 
-    /// Acknowledges the first pending NBIO IOAPIC interrupt across all nodes,
-    /// translating its RTE through that root bridge's IOMMU if enabled.
-    pub fn acknowledge_interrupt(&mut self, ram: &mut Ram) -> Option<u8> {
-        for slot in self.rbs.values_mut() {
-            let dev_id = slot.ioapic_dev_id;
-            let iommu = slot.iommu.as_ref();
-            if let Some(v) = slot
+    /// The highest vector pending on the NBIO IOAPICs, translated by the IOMMU
+    /// of its root bridge, and that root bridge. The first one wins a tie.
+    fn highest_pending(&self, ram: &mut Ram) -> Option<(u8, PciSegBus)> {
+        let pending = self.rbs.iter().filter_map(|(&bus, slot)| {
+            let (iommu, dev_id) = (slot.iommu.as_ref(), slot.ioapic_dev_id);
+            let vector = slot
                 .ioapic
-                .acknowledge_with(|rte| resolve_ioapic_vector(iommu, ram, dev_id, rte))
-            {
-                return Some(v);
-            }
+                .highest_pending_vector_with(|rte| resolve_ioapic_vector(iommu, ram, dev_id, rte));
+            Some((vector?, bus))
+        });
+        pending.min_by_key(|&(vector, _)| std::cmp::Reverse(vector))
+    }
+
+    /// Acknowledges the highest vector pending on the NBIO IOAPIC at `bus`.
+    fn acknowledge_at(&mut self, bus: PciSegBus, ram: &mut Ram) -> Option<u8> {
+        let slot = self.rbs.get_mut(&bus)?;
+        let (iommu, dev_id) = (slot.iommu.as_ref(), slot.ioapic_dev_id);
+        slot.ioapic
+            .acknowledge_with(|rte| resolve_ioapic_vector(iommu, ram, dev_id, rte))
+    }
+
+    /// Acknowledges the highest vector pending on the NBIO IOAPICs of all nodes.
+    pub fn acknowledge_interrupt(&mut self, ram: &mut Ram) -> Option<u8> {
+        let (_, bus) = self.highest_pending(ram)?;
+        self.acknowledge_at(bus, ram)
+    }
+
+    /// Acknowledges the highest vector pending on the FCH IOAPIC and the NBIO
+    /// IOAPICs of all nodes. The FCH wins a tie.
+    pub(crate) fn acknowledge_with_fch(&mut self, fch: &mut IoApic, ram: &mut Ram) -> Option<u8> {
+        let fch_vector =
+            fch.highest_pending_vector_with(|rte| self.resolve_fch_ioapic_vector(ram, rte));
+        match self.highest_pending(ram) {
+            Some((vector, bus)) if Some(vector) > fch_vector => self.acknowledge_at(bus, ram),
+            _ => fch.acknowledge_with(|rte| self.resolve_fch_ioapic_vector(ram, rte)),
         }
-        None
     }
 
     /// Acknowledges the first pending NBIO IOAPIC interrupt targeting `apic_id`.
@@ -1007,8 +1030,52 @@ impl<S: SmnNode> ServerFabric<S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use femu_pc::Chipset;
+
+    /// For the chipsets whose root bridges are all in a [`ServerFabric`].
+    /// `parts` gives the FCH IOAPIC and that fabric.
+    pub(crate) fn check_highest_vector_wins<C: Chipset, S: SmnNode>(
+        new: impl Fn() -> C,
+        parts: impl Fn(&mut C) -> (&mut IoApic, &mut ServerFabric<S>),
+    ) {
+        // Vectors on the FCH and on the first two root bridges, and who delivers.
+        for (vectors, from) in [
+            ([0x41, 0x00, 0x00], 0),
+            ([0x41, 0x51, 0x00], 1),
+            ([0x51, 0x41, 0x00], 0),
+            ([0x41, 0x41, 0x00], 0),
+            ([0x41, 0x31, 0x51], 2),
+            ([0x00, 0x41, 0x51], 2),
+            ([0x00, 0x41, 0x41], 1),
+        ] {
+            let mut chipset = new();
+            let (fch, fabric) = parts(&mut chipset);
+            let nbio = fabric.rbs.values_mut().map(|slot| &mut slot.ioapic);
+            for (apic, vector) in std::iter::once(fch).chain(nbio).zip(vectors) {
+                // Pin 4: level-triggered, so Remote IRR shows which IOAPIC delivered.
+                apic.write(0x00, Width::B1, 0x10 + 4 * 2);
+                if vector != 0 {
+                    apic.write(0x10, Width::B4, (1 << 15) | vector);
+                    apic.set_level(4, true);
+                }
+            }
+            let vector = u64::from(chipset.acknowledge_interrupt());
+            let (fch, fabric) = parts(&mut chipset);
+            let nbio = fabric.rbs.values_mut().map(|slot| &mut slot.ioapic);
+            let in_service: Vec<usize> = std::iter::once(fch)
+                .chain(nbio)
+                .enumerate()
+                .filter_map(|(i, apic)| (apic.read(0x10, Width::B4) & 1 << 14 != 0).then_some(i))
+                .collect();
+            assert_eq!(
+                (vector, in_service),
+                (vectors[from], vec![from]),
+                "{vectors:x?}"
+            );
+        }
+    }
 
     #[test]
     fn decode_ecam_handles_multi_segment_addresses() {
