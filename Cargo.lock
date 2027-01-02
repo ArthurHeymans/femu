@@ -340,6 +340,8 @@ name = "femu-riscv"
 version = "0.1.0"
 dependencies = [
  "femu-bus",
+ "femu-core",
+ "tock-registers",
 ]
 
 [[package]]

@@ -520,7 +520,7 @@ impl Machine {
                 femu_riscv::Trap::Unimplemented(what) => {
                     StopReason::Unimplemented(format!("bootmcu: {what}"))
                 }
-                femu_riscv::Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(addr.into()),
+                femu_riscv::Trap::FetchedUnmapped(addr) => StopReason::FetchedUnmapped(addr),
             })?;
             if self.bootmcu.halted {
                 return Ok(Turn::Asleep);

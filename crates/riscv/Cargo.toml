@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 femu-bus.workspace = true
+femu-core.workspace = true
+tock-registers.workspace = true
