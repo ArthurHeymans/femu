@@ -23,7 +23,7 @@ use std::rc::Rc;
 use femu_bus::block::{Read as BlockRead, Write as BlockWrite};
 use femu_bus::{Device, Hit, Width};
 
-use crate::{CMD_MEM_ENABLE, Header, Identity};
+use crate::{CMD_MEM_ENABLE, Header, Identity, PCI_STATUS_CAP_LIST};
 
 /// Size of CXL Component Registers BAR0 (64 KiB).
 pub const CXL_COMPONENT_LEN: u64 = 0x1_0000;
@@ -470,14 +470,19 @@ impl CxlType3Pci {
             class: 0x05_02_10,
             header_type: 0x00,
         });
-        header
-            .subsystem
-            .set(u32::from(CXL_VENDOR_ID) | (0x0d93u32 << 16));
         header.set_mmio_bar(0, CXL_COMPONENT_LEN as u32);
         header.set_mmio_bar(2, CXL_DEVICE_LEN as u32);
-        header.status.set(0x0010); // Capabilities List
-        header.capabilities_ptr.set(0x40);
+        Self::initialize_header(&mut header);
         Self { header, state }
+    }
+
+    fn initialize_header(header: &mut Header) {
+        let identity = header.identity();
+        header
+            .subsystem
+            .set(u32::from(identity.vendor) | (u32::from(identity.device) << 16));
+        header.status.set(PCI_STATUS_CAP_LIST);
+        header.capabilities_ptr.set(0x40);
     }
 
     fn mem_decode_enabled(&self) -> bool {
@@ -596,6 +601,24 @@ impl Device for CxlType3Pci {
             st.dvsec_lock |=
                 u16::try_from(part.apply(u64::from(st.dvsec_lock), u64::MAX, 0)).unwrap_or(0);
         }
+    }
+
+    fn reset(&mut self) {
+        self.header.reset();
+        Self::initialize_header(&mut self.header);
+
+        let mut st = self.state.borrow_mut();
+        // This is a fundamental reset, not a hot reset or the CXL Reset
+        // command. Clear CONFIG_LOCK and HDM programming (CXL 3.1
+        // §§8.1.3.6, 8.2.4.20, 9.1.1).
+        // Retaining volatile media is a model choice: CXL 3.1 §8.1.3.9
+        // permits it when clearing is not required.
+        *st = CxlType3State {
+            persistent_capacity: st.persistent_capacity,
+            pages: std::mem::take(&mut st.pages),
+            log: std::mem::take(&mut st.log),
+            ..CxlType3State::new(st.volatile_capacity)
+        };
     }
 
     fn name(&self, offset: u64) -> Option<String> {
@@ -1008,6 +1031,72 @@ mod tests {
         dev.write(0x204, Width::B4, 1);
         assert_eq!(dev.read(0x223, Width::B1), 0);
         assert_eq!(dev.read(0x224, Width::B2), 35);
+    }
+
+    #[test]
+    fn cxl_type3_conventional_reset_clears_programming_but_retains_media() {
+        let mut cxl = CxlType3::new(1 << 30);
+        let bar0 = 0xe910_0000;
+        let bar2 = bar0 + CXL_COMPONENT_LEN;
+        let hpa = 0x10_0000_0000;
+        let ctrl = u64::from(DVSEC_CTRL_MEM_ENABLE);
+        let subsystem = cxl.pci.read(0x2c, Width::B4);
+        let config = [(0x10, bar0), (0x18, bar2)];
+        let assign_bars = |pci: &mut CxlType3Pci| {
+            for (reg, base) in config {
+                pci.write(reg, Width::B4, base);
+            }
+            pci.write(0x04, Width::B2, u64::from(CMD_MEM_ENABLE));
+        };
+        assign_bars(&mut cxl.pci);
+        cxl.pci
+            .write(DVSEC_RANGE1_BASE_HI_OFF, Width::B4, hpa >> 32);
+        cxl.pci.write(DVSEC_CTRL_OFF, Width::B2, ctrl);
+        cxl.pci
+            .write(DVSEC_LOCK_OFF, Width::B2, u64::from(DVSEC_LOCK_CONFIG));
+
+        let comp = cxl.bar_memory(bar0).unwrap().device;
+        comp.write(0x1024, Width::B4, hpa >> 32);
+        comp.write(0x1028, Width::B4, 1 << 30);
+        comp.write(
+            0x1030,
+            Width::B4,
+            u64::from(HDM_CTRL_COMMIT | HDM_CTRL_LOCK_ON_COMMIT),
+        );
+        comp.write(HDM_GLOBAL_CTRL_OFF, Width::B4, u64::from(HDM_GLOBAL_ENABLE));
+        let mem = cxl.cxl_memory(hpa).unwrap();
+        mem.device.write(mem.offset, Width::B4, 0xdead_beef);
+        let dev = cxl.bar_memory(bar2).unwrap().device;
+        dev.write(MBOX_CMD_OFF, Width::B8, 0x4200); // Get Health Info
+        dev.write(MBOX_CTRL_OFF, Width::B4, u64::from(MBOX_CTRL_DOORBELL));
+        assert_eq!(dev.read(0x224, Width::B2), 35);
+
+        cxl.pci.reset();
+
+        assert_eq!(cxl.pci.read(0x04, Width::B4), 0x0010_0000); // Status keeps Capabilities List
+        assert_eq!(cxl.pci.read(0x34, Width::B1), 0x40);
+        assert_eq!(cxl.pci.read(0x2c, Width::B4), subsystem);
+        for (reg, _) in config {
+            assert_eq!(cxl.pci.read(reg, Width::B4), 0);
+        }
+        assert_eq!(cxl.pci.read(DVSEC_CTRL_OFF, Width::B2), 0);
+        assert_eq!(cxl.pci.read(DVSEC_LOCK_OFF, Width::B2), 0);
+        assert_eq!(cxl.pci.read(DVSEC_RANGE1_BASE_HI_OFF, Width::B4), 0);
+        assert!(!cxl.decodes_mem(hpa));
+
+        assign_bars(&mut cxl.pci);
+        let comp = cxl.bar_memory(bar0).unwrap().device;
+        assert_eq!(comp.read(HDM_GLOBAL_CTRL_OFF, Width::B4), 0);
+        assert_eq!(comp.read(0x1030, Width::B4), 0); // committed decoder is unlocked
+        let dev = cxl.bar_memory(bar2).unwrap().device;
+        assert_eq!(dev.read(MBOX_CMD_OFF, Width::B8), 0);
+        assert_eq!(dev.read(0x224, Width::B2), 0);
+
+        cxl.pci
+            .write(DVSEC_RANGE1_BASE_HI_OFF, Width::B4, hpa >> 32);
+        cxl.pci.write(DVSEC_CTRL_OFF, Width::B2, ctrl);
+        let mem = cxl.cxl_memory(hpa).unwrap();
+        assert_eq!(mem.device.read(mem.offset, Width::B4), 0xdead_beef);
     }
 
     #[test]
