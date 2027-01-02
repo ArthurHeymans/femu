@@ -87,6 +87,7 @@ pub fn run(
             if let Some(nic) = &mut cs.nic {
                 print_violations("nic violation", nic.take_violations(nic_bdf));
             }
+            print_violations("slot violation", cs.take_slot_violations());
             for (slot, nvme) in cs.drives() {
                 print_nvme(
                     "",
