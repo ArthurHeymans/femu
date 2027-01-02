@@ -641,6 +641,7 @@ impl Soc for Ast2500 {
             self.wdt.reset_mask = self.scu.borrow().regs[0x9c / 4];
         }
         self.wdt.tick();
+        self.fans.pins = self.scu.borrow().regs[0x88 / 4] as u8;
         self.fans.tick();
         self.i2c.service_dma(sdram_base, self.sdram.as_mut_slice());
         self.fmc.service_dma(sdram_base, self.sdram.as_mut_slice());
@@ -693,7 +694,8 @@ impl Soc for Ast2500 {
         // What a watchdog reset leaves alone: the SDRAM controller unless its
         // reset mask or a full-chip reset takes it, and with it the DRAM
         // contents and the handshake that tells the loader to skip training;
-        // the SCU's reset flags, which gain the flag of the watchdog.
+        // the SCU's reset flags, which gain the flag of the watchdog; and the
+        // PWM controller if the mask spares it.
         let cause = self.wdt.take_cause();
         let keep_sdram = cause.is_some_and(|c| !c.resets_sdram);
         let flags = self.scu.borrow().regs[0x3c / 4];
@@ -742,7 +744,9 @@ impl Soc for Ast2500 {
         self.mac1.reset();
         self.mac2.reset();
         self.adc.reset();
-        self.fans.reset();
+        if cause.is_none_or(|c| c.resets_pwm) {
+            self.fans.reset();
+        }
         self.misc_scratch.reset();
     }
 

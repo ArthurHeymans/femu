@@ -316,6 +316,9 @@ pub struct WdtCause {
     /// Whether the reset takes the SDRAM controller with it: a full-chip reset
     /// does, an SoC reset only if its reset mask (bit 2) says so.
     pub resets_sdram: bool,
+    /// Whether it takes the PWM controller with it (bit 17), which an ARM
+    /// reset never does.
+    pub resets_pwm: bool,
     /// Whether it is a full-chip reset, which also clears what SoC and ARM
     /// resets leave alone, such as the pin muxes and `HICRB`.
     pub full_chip: bool,
@@ -437,6 +440,7 @@ impl Wdt {
                         self.cause = Some(WdtCause {
                             channel: ch,
                             resets_sdram: reset_mode == 1 || (mask & (1 << 2)) != 0,
+                            resets_pwm: reset_mode == 1 || reset_mode == 0 && mask & (1 << 17) != 0,
                             full_chip: reset_mode == 1,
                         });
                     }
@@ -648,6 +652,7 @@ mod tests {
             Some(WdtCause {
                 channel: 1,
                 resets_sdram: false,
+                resets_pwm: true,
                 full_chip: false
             })
         );
@@ -657,6 +662,7 @@ mod tests {
             Some(WdtCause {
                 channel: 0,
                 resets_sdram: true,
+                resets_pwm: true,
                 full_chip: true
             })
         );

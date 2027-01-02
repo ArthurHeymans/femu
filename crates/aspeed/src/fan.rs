@@ -69,9 +69,16 @@ enum Kind {
 
 pub struct FanController {
     pub(crate) regs: [u32; REGISTERS / 4],
+    /// SCU88[7:0], the pins that are PWM outputs. The machine keeps it up to
+    /// date.
+    pub(crate) pins: u8,
     /// The fan on each PWM output. Its tachometer is on the input of the same
     /// number.
     fans: [Option<Fan>; FANS],
+    /// The outputs that hold their pin low, as of the last tick.
+    low: u8,
+    /// Those that began to since somebody asked.
+    stopped: u8,
     clock: Clock,
     updated_ns: u64,
 }
@@ -80,6 +87,9 @@ impl FanController {
     pub fn new(clock: Clock) -> Self {
         Self {
             regs: [0; REGISTERS / 4],
+            pins: 0,
+            low: 0,
+            stopped: 0,
             fans: [None; FANS],
             updated_ns: clock.now(),
             clock,
@@ -110,12 +120,16 @@ impl FanController {
         }
     }
 
-    /// The duty cycle of an output in percent. An output that is not driven
-    /// floats high, which a fan takes as full speed.
+    /// The duty cycle of an output in percent. A pin that is not a PWM output
+    /// floats high, which a fan takes as full speed. One that is, but whose
+    /// output is off, is held low: the fan stops.
     pub fn duty(&self, output: usize) -> u32 {
+        if self.pins >> output & 1 == 0 {
+            return 100;
+        }
         let (control, bit) = self.control(output);
         if control & 1 << (8 + bit) == 0 {
-            return 100;
+            return 0;
         }
         let duty = if output < 4 { DUTY } else { DUTY_EXT };
         let edges = self.regs[duty / 4 + bit / 2] >> (output % 2 * 16);
@@ -132,7 +146,18 @@ impl FanController {
         }
     }
 
+    /// The outputs with a fan whose pin went low since the last call, a bit for
+    /// each. It may have been too short for the speed to tell.
+    pub fn take_stopped(&mut self) -> u8 {
+        std::mem::take(&mut self.stopped)
+    }
+
     pub fn tick(&mut self) {
+        let low = (0..FANS)
+            .filter(|&output| self.fans[output].is_some() && self.duty(output) == 0)
+            .fold(0, |low, output| low | 1 << output);
+        self.stopped |= low & !self.low;
+        self.low = low;
         let now = self.clock.now();
         let elapsed = now - self.updated_ns;
         // The speed changes over seconds.
@@ -388,6 +413,9 @@ mod tests {
         let clock = Clock::new();
         let mut fans = FanController::new(clock.clone());
         fans.attach(2, Fan::new(10_000));
+        assert_eq!(fans.duty(2), 100, "the pin floats");
+        fans.pins = 1 << 2;
+        assert_eq!(fans.duty(2), 0, "the output is off");
         fans.write(CTRL as u64, Width::B4, 0xffff_0f01);
         fans.write(CLK_CTRL as u64, Width::B4, 0xff00);
         fans.write(0x0c, Width::B4, 128 << 8);
