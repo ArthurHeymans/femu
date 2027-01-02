@@ -127,3 +127,28 @@ pub fn chipset(
     chipset.attach_pci_endpoint(nic_bdf, Box::new(gbe));
     (chipset, uart)
 }
+
+#[cfg(test)]
+mod tests {
+    use femu_bus::Width;
+    use femu_pc::Chipset;
+
+    use super::*;
+
+    #[test]
+    fn warm_reset_keeps_gbe_inta() {
+        let (mut pc, _) = chipset(
+            Vec::new(),
+            Clock::new(),
+            Box::new(std::io::sink()),
+            LinkMode::default(),
+        );
+        let interrupt_pin = |pc: &mut Gm965Ich8| {
+            let hit = pc.config_southbridge(Bdf::new(0, 0x19, 0), 0x3d);
+            hit.device.read(hit.offset, Width::B1)
+        };
+        assert_eq!(interrupt_pin(&mut pc), 1, "INTA# before warm reset");
+        Chipset::warm_reset(&mut pc);
+        assert_eq!(interrupt_pin(&mut pc), 1, "INTA# after warm reset");
+    }
+}
