@@ -4,6 +4,7 @@
 //! 8-channel engines whose internal reference (2.5 V or 1.2 V) is selected by
 //! `ADC00[7:6]`.
 
+use femu_bus::block::Write;
 use femu_bus::{Device, Width};
 
 pub const CHANNELS: usize = 16;
@@ -109,9 +110,7 @@ impl Device for Adc {
         let Some(reg) = self.regs.get_mut(offset as usize / 4) else {
             return;
         };
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() << shift) as u32;
-        *reg = *reg & !mask | (value << shift) as u32 & mask;
+        *reg = Write::new(offset, width, value).first_u32().merge(*reg);
         if offset & !3 == CTRL {
             // Initialisation and calibration are over at once.
             *reg &= !CTRL_COMPENSATE;

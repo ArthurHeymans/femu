@@ -1,5 +1,6 @@
 //! ASPEED PWM and fan tachometer controllers (AST2500 and AST2600), with the fans.
 
+use femu_bus::block::Write;
 use femu_bus::{Clock, Device, Width};
 
 pub const FANS: usize = 8;
@@ -191,9 +192,7 @@ impl Device for FanController {
         let Some(reg) = self.regs.get_mut(offset as usize / 4) else {
             return;
         };
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() << shift) as u32;
-        *reg = *reg & !mask | (value << shift) as u32 & mask;
+        *reg = Write::new(offset, width, value).first_u32().merge(*reg);
     }
 
     fn reset(&mut self) {
@@ -351,9 +350,7 @@ impl Device for Ast2600FanController {
         let Some(reg) = self.regs.get_mut(idx) else {
             return;
         };
-        let shift = (offset & 3) * 8;
-        let mask = (width.mask() << shift) as u32;
-        *reg = (*reg & !mask) | ((value << shift) as u32 & mask);
+        *reg = Write::new(offset, width, value).first_u32().merge(*reg);
     }
 
     fn reset(&mut self) {

@@ -23,6 +23,7 @@ use zerocopy::{
     little_endian::{U16, U32, U64},
 };
 
+use femu_bus::block::Write;
 use femu_bus::{
     Clock, Device, DmaBus, DmaConfig, DmaPort, DmaView, DmaViolation, NextTick, Reg, Width,
 };
@@ -1816,12 +1817,10 @@ impl Device for Nvme {
             }
         }
         let aligned = offset & !3;
-        let Some(part) = femu_bus::block::Write::new(offset, width, value).part(aligned, 4) else {
-            return;
-        };
+        let part = Write::new(offset, width, value).first_u32();
         let val32 = if matches!(aligned, REG_INTMS | REG_INTMC) {
             // W1S/W1C registers: pass only explicitly written bits without RMW.
-            part.apply(0, u32::MAX.into(), 0)
+            part.written()
         } else {
             let cur = match aligned {
                 REG_CC => self.cc.get(),
@@ -1832,8 +1831,8 @@ impl Device for Nvme {
                 REG_ACQ_HI => (self.acq.addr() >> 32) as u32,
                 _ => 0,
             };
-            part.apply(u64::from(cur), u32::MAX.into(), 0)
-        } as u32;
+            part.merge(cur)
+        };
         if aligned >= 0x1000 {
             let stride = 4u64 << (self.config.dstrd & 0x0f);
             let rel = aligned - 0x1000;
