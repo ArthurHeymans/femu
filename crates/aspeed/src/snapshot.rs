@@ -20,6 +20,7 @@ const MAGIC_V6: &[u8; 8] = b"FEMUBMC6";
 const MAGIC_V7: &[u8; 8] = b"FEMUBMC7";
 const MAGIC_V8: &[u8; 8] = b"FEMUBMC8";
 const MAGIC_V9: &[u8; 8] = b"FEMUBMC9";
+const MAGIC_V10: &[u8; 8] = b"FEMUBMCA";
 const PAGE: usize = 4096;
 
 pub(crate) fn w32(out: &mut Vec<u8>, v: u32) {
@@ -57,7 +58,7 @@ fn rbool(d: &mut &[u8]) -> Result<bool, String> {
     Ok(v)
 }
 
-/// Saves a full AST2500 or AST2400 BMC machine state to `path`.
+/// Saves a full AST2500 or AST2400 BMC machine state to `path` in V10 format.
 pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     let mut raw = Vec::with_capacity(64 * 1024);
     // V9: the chip and the size of its SDRAM, which a machine has to match.
@@ -149,7 +150,8 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     soc.uart5.save_state(&mut raw);
     soc.i2c.save_state(&mut raw);
     soc.spi1.save_regs(&mut raw);
-    for kcs in [&soc.lpc.kcs3, &soc.lpc.kcs4] {
+    // V10 adds KCS2 after the two channels present since V3.
+    for kcs in [&soc.lpc.kcs3, &soc.lpc.kcs4, &soc.lpc.kcs2] {
         match kcs {
             Some(k) => {
                 raw.push(1);
@@ -176,8 +178,8 @@ pub fn save(machine: &Machine<Ast2500>, path: &Path) -> Result<(), String> {
     soc.i2c.save_parts(&mut raw);
 
     let compressed = miniz_oxide::deflate::compress_to_vec(&raw, 1);
-    let mut file_bytes = Vec::with_capacity(MAGIC_V9.len() + compressed.len());
-    file_bytes.extend_from_slice(MAGIC_V9);
+    let mut file_bytes = Vec::with_capacity(MAGIC_V10.len() + compressed.len());
+    file_bytes.extend_from_slice(MAGIC_V10);
     file_bytes.extend_from_slice(&compressed);
     fs::write(path, file_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -190,10 +192,11 @@ pub fn load(machine: &mut Machine<Ast2500>, path: &Path) -> Result<(), String> {
 
 /// Restores a machine from the bytes of a snapshot file.
 pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() < MAGIC_V6.len() {
+    if bytes.len() < MAGIC_V10.len() {
         return Err("invalid BMC snapshot magic".into());
     }
     let version: u8 = match &bytes[..8] {
+        m if m == MAGIC_V10 => 10,
         m if m == MAGIC_V9 => 9,
         m if m == MAGIC_V8 => 8,
         m if m == MAGIC_V7 => 7,
@@ -330,7 +333,10 @@ pub fn restore(machine: &mut Machine<Ast2500>, bytes: &[u8]) -> Result<(), Strin
         soc.uart5.load_state(&mut d)?;
         soc.i2c.load_state(&mut d)?;
         soc.spi1.load_regs(&mut d)?;
-        for kcs in [&mut soc.lpc.kcs3, &mut soc.lpc.kcs4] {
+        for kcs in [&mut soc.lpc.kcs3, &mut soc.lpc.kcs4]
+            .into_iter()
+            .chain((version >= 10).then_some(&mut soc.lpc.kcs2))
+        {
             let present = rbool(&mut d)?;
             if present {
                 if let Some(k) = kcs {
