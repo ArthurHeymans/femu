@@ -20,7 +20,7 @@ use crate::decode::Decoded;
 use crate::isa::{Extension, FeatureSet};
 use crate::operand::{Gpr, Operand, Part};
 use crate::system::{RF, VM};
-use crate::x87::{F80, Fpu};
+use crate::x87::{F80, Format, Fpu};
 use crate::{gpr, seg, simd, x87};
 
 /// How many iterations of a repeated string instruction run per step. The
@@ -1379,7 +1379,10 @@ impl Cpu {
                 self.fpu.push(Some(F80::from(v)));
             }
             M::Fld => {
-                let v = self.read_fpu_operand(env, instr, 0)?;
+                let mut v = self.read_fpu_operand(env, instr, 0)?;
+                if matches!(instr.memory_size().size(), 4 | 8) {
+                    v = self.fpu.operand(v);
+                }
                 self.fpu.push(v);
             }
             M::Fst | M::Fstp => {
@@ -1390,7 +1393,8 @@ impl Cpu {
                 }
             }
             M::Fist | M::Fistp | M::Fisttp => {
-                let v = self.fpu.st(0).map_or(f64::NAN, F80::to_f64);
+                let v = self.fpu.st(0);
+                let v = self.fpu.operand(v).map_or(f64::NAN, F80::to_f64);
                 let rc = if instr.mnemonic() == M::Fisttp {
                     3
                 } else {
@@ -1433,12 +1437,13 @@ impl Cpu {
             }
             M::Fchs | M::Fabs | M::Fsqrt | M::Frndint => {
                 let rc = self.fpu_rc();
-                let value = self.fpu.st(0).map(|v| match instr.mnemonic() {
-                    M::Fchs => v.negated(),
-                    M::Fabs => v.abs(),
-                    M::Fsqrt => v.to_f64().sqrt().into(),
-                    _ => simd::round_f64_mode(v.to_f64(), rc).into(),
-                });
+                let value = self.fpu.st(0);
+                let value = match instr.mnemonic() {
+                    M::Fchs => value.map(F80::negated),
+                    M::Fabs => value.map(F80::abs),
+                    M::Fsqrt => self.fpu.compute([value], |[v]| v.sqrt()),
+                    _ => self.fpu.compute([value], |[v]| v.round(rc)),
+                };
                 self.fpu.set_st(0, value);
             }
             M::Fadd
@@ -1462,17 +1467,14 @@ impl Cpu {
                 } else {
                     (1, self.fpu.st(1), self.fpu.st(0))
                 };
-                let res = a.zip(b).map(|(a, b)| {
-                    let (a, b) = (a.to_f64(), b.to_f64());
-                    F80::from(match instr.mnemonic() {
-                        M::Fadd | M::Faddp => a + b,
-                        M::Fsub | M::Fsubp => a - b,
-                        M::Fsubr | M::Fsubrp => b - a,
-                        M::Fmul | M::Fmulp => a * b,
-                        M::Fdiv | M::Fdivp => a / b,
-                        M::Fdivr | M::Fdivrp => b / a,
-                        _ => unreachable!(),
-                    })
+                let res = self.fpu.compute([a, b], |[a, b]| match instr.mnemonic() {
+                    M::Fadd | M::Faddp => a + b,
+                    M::Fsub | M::Fsubp => a - b,
+                    M::Fsubr | M::Fsubrp => b - a,
+                    M::Fmul | M::Fmulp => a * b,
+                    M::Fdiv | M::Fdivp => a / b,
+                    M::Fdivr | M::Fdivrp => b / a,
+                    _ => unreachable!(),
                 });
                 self.fpu.set_st(dst_idx, res);
                 if matches!(
@@ -1490,21 +1492,15 @@ impl Cpu {
                     // A register form also names ST(0), first.
                     (_, n) => self.read_fpu_operand(env, instr, n - 1)?,
                 };
-                let order = a
-                    .zip(b)
-                    .and_then(|(a, b)| a.to_f64().partial_cmp(&b.to_f64()));
+                let ordered = !matches!(instr.mnemonic(), M::Fucom | M::Fucomp | M::Fucompp);
                 // C3, C2 and C0 of the status word. C1 is cleared.
-                let condition = match order {
+                let condition = match self.fpu.compare(a, b, ordered) {
                     Some(Ordering::Greater) => 0,
                     Some(Ordering::Less) => 0x0100,
                     Some(Ordering::Equal) => 0x4000,
                     None => 0x4500,
                 };
                 self.fpu.status = self.fpu.status & !0x4700 | condition;
-                let ordered = !matches!(instr.mnemonic(), M::Fucom | M::Fucomp | M::Fucompp);
-                if ordered && condition == 0x4500 {
-                    self.fpu.status |= x87::IE;
-                }
                 let pops = match instr.mnemonic() {
                     M::Fcomp | M::Fucomp => 1,
                     M::Fcompp | M::Fucompp => 2,
@@ -1517,10 +1513,8 @@ impl Cpu {
             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
                 let a = self.fpu.st(0);
                 let b = self.fpu.st(instr.op_register(1).number());
-                let order = a
-                    .zip(b)
-                    .and_then(|(a, b)| a.to_f64().partial_cmp(&b.to_f64()));
-                let (zf, pf, cf) = match order {
+                let ordered = matches!(instr.mnemonic(), M::Fcomi | M::Fcomip);
+                let (zf, pf, cf) = match self.fpu.compare(a, b, ordered) {
                     None => (true, true, true),
                     Some(Ordering::Less) => (false, false, true),
                     Some(Ordering::Greater) => (false, false, false),
@@ -2918,10 +2912,10 @@ impl Cpu {
         let base = self.linear(seg, off);
         Ok(Some(match instr.memory_size().size() {
             4 => {
-                let bits = self.read_linear(env, base, Width::B4)? as u32;
-                f64::from(f32::from_bits(bits)).into()
+                let bits = self.read_linear(env, base, Width::B4)?;
+                F80::widen(bits, Format::SINGLE)
             }
-            8 => f64::from_bits(self.read_linear(env, base, Width::B8)?).into(),
+            8 => F80::widen(self.read_linear(env, base, Width::B8)?, Format::DOUBLE),
             10 => self.read_f80(env, base)?,
             _ => return unimplemented(format!("fpu mem read: {}", **instr)),
         }))
@@ -2938,9 +2932,13 @@ impl Cpu {
             self.fpu.set_st(instr.op_register(op).number(), val);
             return Ok(());
         }
-        let val = val.unwrap_or(F80::INDEFINITE);
         let (seg, off) = self.effective_address(instr)?;
         let base = self.linear(seg, off);
+        let val = match instr.memory_size().size() {
+            10 => val,
+            _ => self.fpu.operand(val),
+        };
+        let val = val.unwrap_or(F80::INDEFINITE);
         match instr.memory_size().size() {
             4 => {
                 let bits = (val.to_f64() as f32).to_bits();

@@ -1,5 +1,10 @@
 //! The register file that x87 and MMX instructions share.
 
+use std::cmp::Ordering;
+use std::ops::{Add, Div, Mul, Sub};
+
+use crate::simd::round_f64_mode;
+
 /// Invalid operation, of the status word.
 pub(crate) const IE: u16 = 1 << 0;
 /// The invalid operation was a stack overflow or underflow.
@@ -11,6 +16,8 @@ const TOP: u16 = 7 << TOP_SHIFT;
 
 const EXPONENT_BIAS: i32 = 16383;
 const INTEGER_BIT: u64 = 1 << 63;
+/// Clear in a signaling NaN.
+const QUIET_BIT: u64 = 1 << 62;
 const SIGN: u16 = 1 << 15;
 /// Set in every NaN and infinity, and by a write to the MMX register.
 const MAX_EXPONENT: u16 = 0x7fff;
@@ -49,7 +56,74 @@ impl F80 {
         }
     }
 
-    /// The nearest `f64`, which is what x87 arithmetic computes with here.
+    /// The exact value of a narrower number. A signaling NaN stays one.
+    pub(crate) fn widen(bits: u64, format: Format) -> Self {
+        let Format {
+            fraction_bits,
+            max_exponent,
+        } = format;
+        let fraction = bits & ((1 << fraction_bits) - 1);
+        let exponent = bits >> fraction_bits & max_exponent;
+        let negative = bits >> fraction_bits > max_exponent;
+        let rebias = EXPONENT_BIAS - format.bias();
+        let (significand, exponent) = if exponent == max_exponent {
+            (INTEGER_BIT | fraction << (63 - fraction_bits), MAX_EXPONENT)
+        } else if exponent != 0 {
+            (
+                INTEGER_BIT | fraction << (63 - fraction_bits),
+                (exponent as i32 + rebias) as u16,
+            )
+        } else if fraction != 0 {
+            let shift = fraction.leading_zeros();
+            let below_normal = shift as i32 - (63 - fraction_bits) as i32;
+            (fraction << shift, (1 + rebias - below_normal) as u16)
+        } else {
+            (0, 0)
+        };
+        Self {
+            significand,
+            sign_exponent: if negative { SIGN | exponent } else { exponent },
+        }
+    }
+
+    /// An encoding that is no number (SDM Vol. 1 8.2.2), as most MMX values
+    /// are.
+    fn is_unsupported(self) -> bool {
+        self.sign_exponent & MAX_EXPONENT != 0 && self.significand & INTEGER_BIT == 0
+    }
+
+    fn is_nan(self) -> bool {
+        self.sign_exponent & MAX_EXPONENT == MAX_EXPONENT && self.significand > INTEGER_BIT
+    }
+
+    fn is_signaling(self) -> bool {
+        self.is_nan() && self.significand & QUIET_BIT == 0
+    }
+
+    fn quieted(self) -> Self {
+        Self {
+            significand: self.significand | QUIET_BIT,
+            ..self
+        }
+    }
+
+    /// The order of two numbers that are not NaNs.
+    fn order(self, other: Self) -> Ordering {
+        // A denormal has the exponent of the smallest normal number.
+        let magnitude = |v: Self| ((v.sign_exponent & MAX_EXPONENT).max(1), v.significand);
+        let negative = |v: Self| v.sign_exponent & SIGN != 0;
+        if self.significand | other.significand == 0 {
+            return Ordering::Equal;
+        }
+        match (negative(self), negative(other)) {
+            (false, false) => magnitude(self).cmp(&magnitude(other)),
+            (true, true) => magnitude(other).cmp(&magnitude(self)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+        }
+    }
+
+    /// The nearest `f64`.
     pub(crate) fn to_f64(self) -> f64 {
         let negative = self.sign_exponent & SIGN != 0;
         let sign = if negative { -1.0 } else { 1.0 };
@@ -57,10 +131,6 @@ impl F80 {
         let exp = i32::from(self.sign_exponent & MAX_EXPONENT);
         if mant == 0 && exp == 0 {
             return sign * 0.0;
-        }
-        // Unsupported, and invalid as an operand (SDM Vol. 1 8.2.2).
-        if exp != 0 && mant & INTEGER_BIT == 0 {
-            return Self::INDEFINITE.to_f64();
         }
         if exp == i32::from(MAX_EXPONENT) {
             let fraction = (mant & !INTEGER_BIT) >> 11;
@@ -100,24 +170,152 @@ impl F80 {
     }
 }
 
-/// Exact.
-impl From<f64> for F80 {
-    fn from(val: f64) -> Self {
-        let bits = val.to_bits();
-        let sign = ((bits >> 63) as u16) << 15;
-        let exp64 = ((bits >> 52) & 0x7ff) as i32;
-        let frac = bits & 0x000f_ffff_ffff_ffff;
-        let (significand, exponent) = match (exp64, frac) {
-            (0, 0) => (0, 0),
-            (0, _) => {
-                let lz = frac.leading_zeros() as i32 - 11;
-                (frac << (11 + lz), (EXPONENT_BIAS - 1022 - lz) as u16)
+/// The layout of the narrower memory operands.
+#[derive(Clone, Copy)]
+pub(crate) struct Format {
+    fraction_bits: u32,
+    max_exponent: u64,
+}
+
+impl Format {
+    pub(crate) const SINGLE: Self = Self {
+        fraction_bits: 23,
+        max_exponent: 0xff,
+    };
+    pub(crate) const DOUBLE: Self = Self {
+        fraction_bits: 52,
+        max_exponent: 0x7ff,
+    };
+
+    fn bias(self) -> i32 {
+        (self.max_exponent >> 1) as i32
+    }
+}
+
+/// What x87 arithmetic computes with here: `fraction * 2^exponent`, with the
+/// 53-bit significand of a double and the range of an 80-bit number. An `f64`
+/// would take large finite numbers for infinities, and small ones for zeros.
+#[derive(Clone, Copy)]
+pub(crate) struct Scaled {
+    /// Below 2, zero or infinite as an operand; a NaN if the operation that
+    /// made it was invalid.
+    fraction: f64,
+    exponent: i32,
+}
+
+impl Scaled {
+    /// The fraction that goes with `exponent`, which is no smaller. A number
+    /// 2^500 times smaller than another does not change their sum, so neither
+    /// does making it larger than it is.
+    fn fraction_at(self, exponent: i32) -> f64 {
+        self.fraction * 2f64.powi((self.exponent - exponent).max(-500))
+    }
+
+    /// The square root, which is invalid below zero.
+    pub(crate) fn sqrt(self) -> Self {
+        let odd = self.exponent.rem_euclid(2);
+        Self {
+            fraction: (self.fraction * f64::from(1 + odd)).sqrt(),
+            exponent: self.exponent.div_euclid(2),
+        }
+    }
+
+    /// Rounds to an integer as the rounding control `rc` says.
+    pub(crate) fn round(self, rc: u8) -> Self {
+        if self.exponent > 52 {
+            return self;
+        }
+        // Everything below 1/2 rounds alike.
+        let value = self.fraction * 2f64.powi(self.exponent.max(-2));
+        Self {
+            fraction: round_f64_mode(value, rc),
+            exponent: 0,
+        }
+    }
+}
+
+impl Add for Scaled {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        let exponent = self.exponent.max(other.exponent);
+        Self {
+            fraction: self.fraction_at(exponent) + other.fraction_at(exponent),
+            exponent,
+        }
+    }
+}
+
+impl Sub for Scaled {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        let fraction = -other.fraction;
+        self + Self { fraction, ..other }
+    }
+}
+
+impl Mul for Scaled {
+    type Output = Self;
+
+    fn mul(self, other: Self) -> Self {
+        Self {
+            fraction: self.fraction * other.fraction,
+            exponent: self.exponent + other.exponent,
+        }
+    }
+}
+
+impl Div for Scaled {
+    type Output = Self;
+
+    fn div(self, other: Self) -> Self {
+        Self {
+            fraction: self.fraction / other.fraction,
+            exponent: self.exponent - other.exponent,
+        }
+    }
+}
+
+/// The number, which is no NaN, with its significand rounded to 53 bits.
+impl From<F80> for Scaled {
+    fn from(val: F80) -> Self {
+        let exponent = val.sign_exponent & MAX_EXPONENT;
+        let magnitude = if exponent == MAX_EXPONENT {
+            f64::INFINITY
+        } else {
+            val.significand as f64 / INTEGER_BIT as f64
+        };
+        let negative = val.sign_exponent & SIGN != 0;
+        Self {
+            fraction: if negative { -magnitude } else { magnitude },
+            exponent: i32::from(exponent.max(1)) - EXPONENT_BIAS,
+        }
+    }
+}
+
+/// Exact, unless the number is too large or too small for an F80.
+impl From<Scaled> for F80 {
+    fn from(val: Scaled) -> Self {
+        let fraction = Self::widen(val.fraction.to_bits(), Format::DOUBLE);
+        if val.fraction == 0.0 || val.fraction.is_infinite() {
+            return fraction;
+        }
+        let sign = fraction.sign_exponent & SIGN;
+        let exponent = i32::from(fraction.sign_exponent & MAX_EXPONENT) + val.exponent;
+        let (significand, exponent) = match exponent {
+            1..0x7fff => (fraction.significand, exponent as u16),
+            0x7fff.. => (INTEGER_BIT, MAX_EXPONENT),
+            // A denormal, rounded to nearest. It may round up to a normal
+            // number, which has the integer bit and exponent 1.
+            _ => {
+                let shift = exponent.abs_diff(1).min(65);
+                let exact = u128::from(fraction.significand) << 64 >> shift;
+                let (kept, lost) = ((exact >> 64) as u64, exact as u64);
+                let up = lost > 1 << 63 || lost == 1 << 63 && kept & 1 != 0;
+                let significand = kept + u64::from(up);
+                (significand, u16::from(significand >= INTEGER_BIT))
             }
-            (0x7ff, _) => (INTEGER_BIT | frac << 11, MAX_EXPONENT),
-            _ => (
-                INTEGER_BIT | frac << 11,
-                (exp64 - 1023 + EXPONENT_BIAS) as u16,
-            ),
         };
         Self {
             significand,
@@ -145,10 +343,10 @@ impl From<i64> for F80 {
 /// The x87 state, which is also the MMX state.
 ///
 /// Registers hold all 80 bits, so loads, exchanges, 80-bit stores and saved
-/// images are exact. Arithmetic, compares and conversions to integers go
-/// through `f64`: a 53-bit significand and the exponent range of a double,
-/// whatever the precision control says. Exceptions are never delivered: an
-/// invalid operation always has its masked response.
+/// images are exact, and so are compares. Arithmetic rounds the significand to
+/// 53 bits, whatever the precision control says. Conversions to integers go
+/// through `f64`. Exceptions are never delivered: an invalid operation always
+/// has its masked response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fpu {
     pub control: u16,
@@ -213,6 +411,70 @@ impl Fpu {
         let n = self.physical(i);
         self.registers[n] = value.unwrap_or(F80::INDEFINITE);
         self.tag |= 1 << n;
+    }
+
+    /// What a conversion to another format or a compare takes `value` for. A
+    /// signaling NaN and an unsupported encoding are invalid.
+    pub(crate) fn operand(&mut self, value: Option<F80>) -> Option<F80> {
+        let value = value?;
+        if value.is_signaling() || value.is_unsupported() {
+            self.status |= IE;
+        }
+        (!value.is_unsupported()).then(|| {
+            if value.is_nan() {
+                value.quieted()
+            } else {
+                value
+            }
+        })
+    }
+
+    /// Arithmetic on `operands`, with the results SDM Vol. 1 tables 4-8 and
+    /// 8-10 give for NaNs and invalid operations.
+    pub(crate) fn compute<const N: usize>(
+        &mut self,
+        operands: [Option<F80>; N],
+        f: impl FnOnce([Scaled; N]) -> Scaled,
+    ) -> Option<F80> {
+        let numbers = operands.map(|value| self.operand(value));
+        if numbers.contains(&None) {
+            return None;
+        }
+        // Of two NaNs the larger significand wins, before they are quieted:
+        // that prefers a quiet NaN.
+        let nan = operands
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_nan())
+            .max_by_key(|value| (value.significand, value.sign_exponent & SIGN == 0));
+        if let Some(nan) = nan {
+            return Some(nan.quieted());
+        }
+        let result = f(numbers.map(|value| value.unwrap_or(F80::INDEFINITE).into()));
+        if result.fraction.is_nan() {
+            self.status |= IE;
+            return None;
+        }
+        Some(result.into())
+    }
+
+    /// How `a` compares to `b`; `None` if they are unordered, which an
+    /// `ordered` compare objects to.
+    pub(crate) fn compare(
+        &mut self,
+        a: Option<F80>,
+        b: Option<F80>,
+        ordered: bool,
+    ) -> Option<Ordering> {
+        let order = self
+            .operand(a)
+            .zip(self.operand(b))
+            .filter(|(a, b)| !a.is_nan() && !b.is_nan())
+            .map(|(a, b)| a.order(b));
+        if ordered && order.is_none() {
+            self.status |= IE;
+        }
+        order
     }
 
     /// Pushes `value`, or what an invalid operation leaves. An underflow from
