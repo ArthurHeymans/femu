@@ -194,6 +194,12 @@ impl Sensors {
     pub fn tick(&mut self, soc: &mut Ast2500) {
         let now = self.clock.now();
         self.power.tick(soc, now);
+        let stopped = soc.fans.take_stopped();
+        for (name, output) in FANS {
+            if stopped >> output & 1 != 0 {
+                eprintln!("[bmc] {name} stops: its pin is a PWM output that is off");
+            }
+        }
         // A restored snapshot moves the clock without the heat.
         let elapsed = ((now - self.updated_ns) as f64 / 1e9).min(1.0);
         if elapsed < 0.05 {
