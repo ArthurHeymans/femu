@@ -1930,13 +1930,13 @@ impl Phoenix {
         });
     }
 
-    /// [`Self::wire_mpio`] for a Gen2 x1 link.
-    pub fn wire_mpio_x1(&mut self, lane: u16, root: Bdf) {
+    /// [`Self::wire_mpio`] for an x1 link that trains to generation `speed`.
+    pub fn wire_mpio_x1(&mut self, lane: u16, speed: u16, root: Bdf) {
         self.wire_mpio(pcie::OnboardLink {
             lane,
             width: 1,
             reversed: false,
-            speed: 2,
+            speed,
             root,
         });
     }
