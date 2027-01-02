@@ -69,7 +69,7 @@ impl IrqLine {
 /// Decoded MMIO register target. Rejects unsupported addresses, widths, and alignments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegAddr {
-    Pwm1(pwm::Reg),
+    Pwm(pwm::Channel, pwm::Reg),
     Tach0(tach::Reg),
     Peci(peci::Reg),
     Adc0(adc::Reg),
@@ -77,8 +77,8 @@ enum RegAddr {
 
 impl RegAddr {
     fn decode(addr: u32, size: u8) -> Option<Self> {
-        if let Some(reg) = pwm::Reg::decode(addr, size) {
-            return Some(Self::Pwm1(reg));
+        if let Some((channel, reg)) = pwm::decode(addr, size) {
+            return Some(Self::Pwm(channel, reg));
         }
         if let Some(reg) = tach::Reg::decode(addr, size) {
             return Some(Self::Tach0(reg));
@@ -102,7 +102,11 @@ pub struct Thermal {
     peci_muxed: bool,
     pending_irqs: [u32; 2],
     peci: peci::Peci,
-    pwm1: pwm::Pwm1,
+    pwm1: pwm::Pwm,
+    /// PWM0: the keyboard backlight (NM-B501 sheet 55).
+    backlight: pwm::Pwm,
+    /// PWM2: the speaker.
+    speaker: pwm::Pwm,
     tach0: tach::Tach0,
     plant: plant::FanPlant,
     adc0: adc::Adc0,
@@ -121,7 +125,9 @@ impl Default for Thermal {
             peci_muxed: true,
             pending_irqs: [0; 2],
             peci: peci::Peci::new(),
-            pwm1: pwm::Pwm1::new(),
+            pwm1: pwm::Pwm::new(),
+            backlight: pwm::Pwm::new(),
+            speaker: pwm::Pwm::new(),
             tach0: tach::Tach0::new(),
             plant: plant::FanPlant::new(),
             adc0: adc::Adc0::new(),
@@ -184,7 +190,7 @@ impl Thermal {
     /// Returns `None` for unmodeled addresses, unsupported widths, or misaligned accesses.
     pub fn read(&mut self, addr: u32, size: u8) -> Option<u32> {
         let val = match RegAddr::decode(addr, size)? {
-            RegAddr::Pwm1(reg) => self.pwm1.read(reg),
+            RegAddr::Pwm(channel, reg) => self.pwm(channel).read(reg),
             RegAddr::Tach0(reg) => self.tach0.read(reg),
             RegAddr::Peci(reg) => self.peci.read(reg),
             RegAddr::Adc0(reg) => self.adc0.read(reg),
@@ -200,7 +206,11 @@ impl Thermal {
             return false;
         };
         let ok = match target {
-            RegAddr::Pwm1(reg) => {
+            RegAddr::Pwm(pwm::Channel::Backlight, reg) => {
+                self.backlight.write(reg, value, self.now_ns)
+            }
+            RegAddr::Pwm(pwm::Channel::Speaker, reg) => self.speaker.write(reg, value, self.now_ns),
+            RegAddr::Pwm(pwm::Channel::Fan, reg) => {
                 let ok = self.pwm1.write(reg, value, self.now_ns);
                 if ok {
                     self.apply_duty();
@@ -224,6 +234,9 @@ impl Thermal {
             return;
         }
 
+        for pwm in [&mut self.backlight, &mut self.speaker] {
+            pwm.commit_at(now_ns);
+        }
         // Advance PWM1 holding commits, fan plant physics, and TACH0 edges in chronological order.
         let mut cursor = self.now_ns;
         while cursor < now_ns {
@@ -279,6 +292,19 @@ impl Thermal {
     /// `u64::MAX` stalls PECI transactions indefinitely until software soft-resets the block.
     pub fn set_delay(&mut self, ns: u64) {
         self.peci.set_delay(ns);
+    }
+
+    fn pwm(&self, channel: pwm::Channel) -> &pwm::Pwm {
+        match channel {
+            pwm::Channel::Backlight => &self.backlight,
+            pwm::Channel::Fan => &self.pwm1,
+            pwm::Channel::Speaker => &self.speaker,
+        }
+    }
+
+    /// Keyboard backlight duty in 500ths.
+    pub fn backlight_duty(&self) -> u16 {
+        self.backlight.duty_500ths()
     }
 
     /// Current active PWM1 duty cycle in 500ths (`0..=500`).
@@ -344,7 +370,6 @@ mod pwm {
         ],
     ];
 
-    const BASE: u32 = 0x00f0_5880;
     const CFG_VALID_MASK: u16 = CONFIG::ENABLE::SET.value
         | CONFIG::CLOCK_LOW::SET.value
         | CONFIG::INVERT::SET.value
@@ -357,18 +382,32 @@ mod pwm {
         Config,
     }
 
-    impl Reg {
-        pub(super) fn decode(addr: u32, size: u8) -> Option<Self> {
-            if size != 2 {
-                return None;
-            }
-            match addr.checked_sub(BASE)? {
-                0x00 => Some(Self::OnTime),
-                0x04 => Some(Self::OffTime),
-                0x08 => Some(Self::Config),
-                _ => None,
-            }
+    /// PWM0..2, the channels the T480 uses.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Channel {
+        Backlight,
+        Fan,
+        Speaker,
+    }
+
+    pub(super) fn decode(addr: u32, size: u8) -> Option<(Channel, Reg)> {
+        if size != 2 {
+            return None;
         }
+        let offset = addr.checked_sub(0x00f0_5800)?;
+        let channel = match offset >> 7 {
+            0 => Channel::Backlight,
+            1 => Channel::Fan,
+            2 => Channel::Speaker,
+            _ => return None,
+        };
+        let reg = match offset & 0x7f {
+            0x00 => Reg::OnTime,
+            0x04 => Reg::OffTime,
+            0x08 => Reg::Config,
+            _ => return None,
+        };
+        Some((channel, reg))
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,7 +423,7 @@ mod pwm {
     }
 
     #[derive(Debug)]
-    pub(super) struct Pwm1 {
+    pub(super) struct Pwm {
         on_time: u16,
         off_time: u16,
         config: u16,
@@ -392,7 +431,7 @@ mod pwm {
         holding: Holding,
     }
 
-    impl Pwm1 {
+    impl Pwm {
         pub(super) const fn new() -> Self {
             Self {
                 on_time: 0x0000,
@@ -1974,8 +2013,7 @@ mod tests {
 
         // Wrong channels and parent-owned GPIO/GIRQ spaces.
         for addr in [
-            0x00f0_5800, // PWM0
-            0x00f0_5900, // PWM2
+            0x00f0_5980, // PWM3
             0x00f0_6080, // TACH1
             0x00f0_c0a0, // GIRQ16
             0x00f0_c4a0, // GPIO050

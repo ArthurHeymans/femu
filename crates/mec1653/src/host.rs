@@ -121,8 +121,6 @@ impl IrqEdges {
     const GIRQ18_KEYSCAN: u32 = 1 << 16;
     const GIRQ19_KBD_OBF: u32 = 1 << 0;
     const GIRQ19_KBD_IBF: u32 = 1 << 1;
-    const GIRQ20_EC0_OBF: u32 = 1 << 4;
-    const GIRQ20_EC0_IBF: u32 = 1 << 5;
 
     fn raise_ksc(&mut self) {
         self.girq18 |= Self::GIRQ18_KEYSCAN;
@@ -130,18 +128,6 @@ impl IrqEdges {
 
     fn raise_kbc_obf_cleared(&mut self) {
         self.girq19 |= Self::GIRQ19_KBD_OBF;
-    }
-
-    fn raise_kbc_ibf(&mut self) {
-        self.girq19 |= Self::GIRQ19_KBD_IBF;
-    }
-
-    fn raise_ec0_obf_cleared(&mut self) {
-        self.girq20 |= Self::GIRQ20_EC0_OBF;
-    }
-
-    fn raise_ec0_ibf(&mut self) {
-        self.girq20 |= Self::GIRQ20_EC0_IBF;
     }
 
     fn take(&mut self) -> [u32; 3] {
@@ -153,14 +139,91 @@ impl IrqEdges {
     }
 }
 
-mod ec0 {
+mod acpi_ec {
     use super::bar::LpcIoBar;
     use super::{HostWriteKind, IrqEdges};
 
-    pub const ADDR_OUTPUT: u32 = 0x00ff_0900;
-    pub const ADDR_STATUS: u32 = 0x00ff_0904;
-    pub const ADDR_INPUT: u32 = 0x00ff_0908;
-    pub const ADDR_BAR: u32 = 0x00ff_336c;
+    /// EC-side registers of channel 0; each channel has its own 1 KiB frame.
+    const BASE: u32 = 0x00ff_0900;
+    const OUTPUT: u32 = 0x0;
+    const STATUS: u32 = 0x4;
+    const BYTE_CONTROL: u32 = 0x5;
+    const INPUT: u32 = 0x8;
+    const BARS: u32 = 0x00ff_336c;
+
+    /// An ACPI EC channel (DS00001592B Table 4-2).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Channel {
+        Ec0,
+        Ec1,
+        Ec2,
+        Ec3,
+    }
+
+    /// A channel register as the EC addresses it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Register {
+        Output,
+        Status,
+        ByteControl,
+        Input,
+        Bar,
+    }
+
+    impl Channel {
+        pub const ALL: [Self; 4] = [Self::Ec0, Self::Ec1, Self::Ec2, Self::Ec3];
+
+        pub fn decode(addr: u32) -> Option<(Self, Register)> {
+            Self::ALL.into_iter().enumerate().find_map(|(i, channel)| {
+                let i = i as u32;
+                if addr == BARS + 4 * i {
+                    return Some((channel, Register::Bar));
+                }
+                let register = match addr.checked_sub(BASE + 0x400 * i)? {
+                    OUTPUT => Register::Output,
+                    STATUS => Register::Status,
+                    BYTE_CONTROL => Register::ByteControl,
+                    INPUT => Register::Input,
+                    _ => return None,
+                };
+                Some((channel, register))
+            })
+        }
+
+        /// GIRQ20 (OBF, IBF) source bits (Table 17-57).
+        const fn irqs(self) -> (u32, u32) {
+            match self {
+                Self::Ec0 => (1 << 4, 1 << 5),
+                Self::Ec1 => (1 << 2, 1 << 3),
+                Self::Ec2 => (1 << 0, 1 << 1),
+                Self::Ec3 => (1 << 6, 1 << 7),
+            }
+        }
+
+        const fn bar(self) -> LpcIoBar {
+            match self {
+                // Table 5-6 Note 5-1: LDN 2h default 0x0062_0204, mask[3:0] writable.
+                Self::Ec0 => LpcIoBar::new(0x0062, 0x02, 0x04, 0x0f),
+                // Stock writes masks 4 and 7.
+                Self::Ec1 => LpcIoBar::new(0x0062, 0x03, 0x07, 0x07),
+                Self::Ec2 => LpcIoBar::new(0x0062, 0x04, 0x07, 0x07),
+                Self::Ec3 => LpcIoBar::new(0x0062, 0x05, 0x07, 0x07),
+            }
+        }
+
+        pub const fn port_label(self, command: bool) -> &'static str {
+            match (self, command) {
+                (Self::Ec0, false) => "ec0_data",
+                (Self::Ec0, true) => "ec0_cmd",
+                (Self::Ec1, false) => "ec1_data",
+                (Self::Ec1, true) => "ec1_cmd",
+                (Self::Ec2, false) => "ec2_data",
+                (Self::Ec2, true) => "ec2_cmd",
+                (Self::Ec3, false) => "ec3_data",
+                (Self::Ec3, true) => "ec3_cmd",
+            }
+        }
+    }
 
     const STAT_OBF: u8 = 1 << 0;
     const STAT_IBF: u8 = 1 << 1;
@@ -168,9 +231,13 @@ mod ec0 {
     /// Software-writable status bits: UD7 (7), SMI_EVT (6), SCI_EVT (5), BURST (4), UD2 (2).
     const STAT_SW_MASK: u8 = 0xf4;
 
-    /// ACPI Embedded Controller Channel 0 (LDN 2h, DS00001592B Chapter 9).
+    /// ACPI Embedded Controller channel (DS00001592B Chapter 9), in byte
+    /// mode: the upper bytes of a four-byte transfer are not modeled.
     #[derive(Clone, Debug)]
-    pub struct Ec0 {
+    pub struct AcpiEc {
+        channel: Channel,
+        /// Byte Control: bit 0, Four Byte Access.
+        four_byte: bool,
         bar: LpcIoBar,
         /// Pending EC -> Host byte (`Some` iff OBF = 1).
         ec_to_host: Option<u8>,
@@ -184,11 +251,12 @@ mod ec0 {
         sw_status: u8,
     }
 
-    impl Default for Ec0 {
-        fn default() -> Self {
+    impl AcpiEc {
+        pub const fn new(channel: Channel) -> Self {
             Self {
-                // DS00001592B Table 5-6 Note 5-1: LDN 2h default 0x0062_0204, mask[3:0] writable.
-                bar: LpcIoBar::new(0x0062, 0x02, 0x04, 0x0f),
+                channel,
+                four_byte: false,
+                bar: channel.bar(),
                 ec_to_host: None,
                 last_output: 0,
                 host_to_ec: None,
@@ -198,11 +266,24 @@ mod ec0 {
         }
     }
 
-    impl Ec0 {
+    impl AcpiEc {
+        pub const fn input_irq(&self) -> u32 {
+            if self.host_to_ec.is_some() {
+                self.channel.irqs().1
+            } else {
+                0
+            }
+        }
+
+        pub const fn channel(&self) -> Channel {
+            self.channel
+        }
+
         pub(super) fn pltrst(&self) -> Self {
             Self {
                 bar: self.bar,
-                ..Self::default()
+                four_byte: self.four_byte,
+                ..Self::new(self.channel)
             }
         }
         pub const fn is_ready(&self) -> bool {
@@ -227,12 +308,13 @@ mod ec0 {
             s
         }
 
-        pub fn mmio_read(&mut self, addr: u32, size: u8) -> Option<u32> {
-            match (addr, size) {
-                (ADDR_BAR, 4) => Some(self.bar.read_u32()),
-                (ADDR_OUTPUT, 1) => Some(u32::from(self.last_output)),
-                (ADDR_STATUS, 1) => Some(u32::from(self.status())),
-                (ADDR_INPUT, 1) => {
+        pub fn mmio_read(&mut self, register: Register, size: u8) -> Option<u32> {
+            match (register, size) {
+                (Register::Bar, 4) => Some(self.bar.read_u32()),
+                (Register::Output, 1) => Some(u32::from(self.last_output)),
+                (Register::Status, 1) => Some(u32::from(self.status())),
+                (Register::ByteControl, 1) => Some(self.four_byte.into()),
+                (Register::Input, 1) => {
                     // Reject reading OS2EC when IBF is clear; clears IBF while preserving CMD.
                     let byte = self.host_to_ec.take()?;
                     Some(u32::from(byte))
@@ -241,10 +323,10 @@ mod ec0 {
             }
         }
 
-        pub fn mmio_write(&mut self, addr: u32, size: u8, value: u32) -> bool {
-            match (addr, size) {
-                (ADDR_BAR, 4) => self.bar.write_u32(value),
-                (ADDR_OUTPUT, 1) => {
+        pub fn mmio_write(&mut self, register: Register, size: u8, value: u32) -> bool {
+            match (register, size) {
+                (Register::Bar, 4) => self.bar.write_u32(value),
+                (Register::Output, 1) => {
                     if self.ec_to_host.is_some() {
                         return false;
                     }
@@ -253,7 +335,11 @@ mod ec0 {
                     self.ec_to_host = Some(byte);
                     true
                 }
-                (ADDR_STATUS, 1) => {
+                (Register::ByteControl, 1) if value <= 1 => {
+                    self.four_byte = value == 1;
+                    true
+                }
+                (Register::Status, 1) => {
                     // Hardware bits (CMD, IBF, OBF) are read-only to the EC; SCI_EVT et al. are R/W.
                     self.sw_status = (value as u8) & STAT_SW_MASK;
                     true
@@ -266,7 +352,7 @@ mod ec0 {
             match offset {
                 0x00 => match self.ec_to_host.take() {
                     Some(byte) => {
-                        irqs.raise_ec0_obf_cleared();
+                        irqs.girq20 |= self.channel.irqs().0;
                         Some(byte)
                     }
                     // guess: returns the latched output byte on empty-OBF reads without raising an IRQ
@@ -278,7 +364,7 @@ mod ec0 {
             }
         }
 
-        pub fn host_outb(&mut self, offset: u8, value: u8, irqs: &mut IrqEdges) -> bool {
+        pub fn host_outb(&mut self, offset: u8, value: u8) -> bool {
             let kind = match offset {
                 0x00 => HostWriteKind::Data,
                 0x04 => HostWriteKind::Command,
@@ -289,11 +375,12 @@ mod ec0 {
             }
             self.host_to_ec = Some(value);
             self.last_write_kind = kind;
-            irqs.raise_ec0_ibf();
             true
         }
     }
 }
+
+use acpi_ec::{AcpiEc, Channel};
 
 mod kbc {
     use super::bar::LpcIoBar;
@@ -440,6 +527,10 @@ mod kbc {
             }
         }
 
+        pub const fn input_full(&self) -> bool {
+            self.host_to_ec.is_some()
+        }
+
         pub const fn is_ready(&self) -> bool {
             self.bar.is_open()
         }
@@ -573,7 +664,7 @@ mod kbc {
             }
         }
 
-        pub fn host_outb(&mut self, offset: u8, value: u8, irqs: &mut IrqEdges) -> bool {
+        pub fn host_outb(&mut self, offset: u8, value: u8) -> bool {
             let kind = match offset {
                 0x00 => HostWriteKind::Data,
                 0x04 => HostWriteKind::Command,
@@ -584,7 +675,6 @@ mod kbc {
             }
             self.host_to_ec = Some(value);
             self.last_write_kind = kind;
-            irqs.raise_kbc_ibf();
             true
         }
     }
@@ -848,16 +938,46 @@ mod ksc {
     }
 }
 
-/// Combined native MEC1653 host-facing peripheral model (EC0, KBC 8042, KSC matrix + GPIO161).
-#[derive(Clone, Debug, Default)]
+/// Combined native MEC1653 host-facing peripheral model (ACPI EC0..3, KBC 8042, KSC matrix + GPIO161).
+#[derive(Clone, Debug)]
 pub struct Host {
-    ec0: ec0::Ec0,
+    /// In channel order.
+    acpi: [AcpiEc; 4],
     kbc: kbc::Kbc,
     ksc: ksc::Ksc,
     irqs: IrqEdges,
 }
 
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            acpi: Channel::ALL.map(AcpiEc::new),
+            kbc: kbc::Kbc::default(),
+            ksc: ksc::Ksc::default(),
+            irqs: IrqEdges::default(),
+        }
+    }
+}
+
+/// The device whose open BAR claims a host port, and the offset in it.
+enum Claim {
+    Acpi(usize, u8),
+    Kbc(u8),
+}
+
 impl Host {
+    /// `None` when no BAR claims `port`, or more than one does.
+    fn claim(&self, port: u16) -> Option<Claim> {
+        let acpi = self
+            .acpi
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ec)| Some(Claim::Acpi(i, ec.match_port(port)?)));
+        let mut claims = acpi.chain(self.kbc.match_port(port).map(Claim::Kbc));
+        let claim = claims.next()?;
+        claims.next().is_none().then_some(claim)
+    }
+
     pub(crate) fn warm_reset(&mut self) {
         *self = Self {
             ksc: self.ksc.warm_reset(),
@@ -871,7 +991,7 @@ impl Host {
     /// ARC600 core is modeled (`guess`).
     pub(crate) fn pltrst(&mut self) {
         *self = Self {
-            ec0: self.ec0.pltrst(),
+            acpi: self.acpi.each_ref().map(AcpiEc::pltrst),
             kbc: self.kbc.pltrst(),
             ksc: self.ksc.clone(),
             irqs: IrqEdges {
@@ -889,10 +1009,10 @@ impl Host {
     /// Returns `None` for unowned addresses, wrong widths, write-only registers, or
     /// strictly rejected hardware states (empty IBF read, inactive KBC BAR).
     pub fn read(&mut self, addr: u32, size: u8) -> Option<u32> {
+        if let Some((channel, register)) = Channel::decode(addr) {
+            return self.acpi[channel as usize].mmio_read(register, size);
+        }
         match addr {
-            ec0::ADDR_OUTPUT | ec0::ADDR_STATUS | ec0::ADDR_INPUT | ec0::ADDR_BAR => {
-                self.ec0.mmio_read(addr, size)
-            }
             kbc::ADDR_DATA
             | kbc::ADDR_STATUS
             | kbc::ADDR_CTRL
@@ -912,10 +1032,10 @@ impl Host {
     /// Returns `false` for unowned addresses, wrong widths, read-only registers, or
     /// strictly rejected hardware states (OBF overwrite, inactive KBC BAR, invalid BAR value).
     pub fn write(&mut self, addr: u32, size: u8, value: u32) -> bool {
+        if let Some((channel, register)) = Channel::decode(addr) {
+            return self.acpi[channel as usize].mmio_write(register, size, value);
+        }
         match addr {
-            ec0::ADDR_OUTPUT | ec0::ADDR_STATUS | ec0::ADDR_INPUT | ec0::ADDR_BAR => {
-                self.ec0.mmio_write(addr, size, value)
-            }
             kbc::ADDR_DATA
             | kbc::ADDR_STATUS
             | kbc::ADDR_CTRL
@@ -931,40 +1051,56 @@ impl Host {
         }
     }
 
-    /// Drain pending edge-triggered interrupt masks for `[GIRQ18, GIRQ19, GIRQ20]`.
+    /// `[GIRQ18, GIRQ19, GIRQ20]` sources: pending edges, and the sources
+    /// that stay asserted while IBF is set: the 8042 (§10.4) and the ACPI
+    /// ECs (Table 9-2). Table 9-2 has the ACPI ECs' OBF interrupt follow
+    /// the inverted OBF too, but stock arms it before its first output byte
+    /// and must not take it there, so it is an edge, as in the 8042.
     pub fn take_irqs(&mut self) -> [u32; 3] {
-        self.irqs.take()
+        let [girq18, girq19, girq20] = self.irqs.take();
+        let kbc = if self.kbc.input_full() {
+            IrqEdges::GIRQ19_KBD_IBF
+        } else {
+            0
+        };
+        let acpi = self
+            .acpi
+            .iter()
+            .fold(0, |levels, ec| levels | ec.input_irq());
+        [girq18, girq19 | kbc, girq20 | acpi]
+    }
+
+    /// Whether `addr` is a register of an ACPI EC channel.
+    pub(crate) fn owns_acpi(addr: u32) -> bool {
+        Channel::decode(addr).is_some()
     }
 
     /// Returns the owning host interface label if an open LPC BAR uniquely claims `port`.
     pub fn claims_port(&self, port: u16) -> Option<&'static str> {
-        match (self.ec0.match_port(port), self.kbc.match_port(port)) {
-            (Some(0), None) => Some("ec0_data"),
-            (Some(_), None) => Some("ec0_cmd"),
-            (None, Some(0)) => Some("ec_kbc_data"),
-            (None, Some(_)) => Some("ec_kbc_cmd"),
-            _ => None,
-        }
+        Some(match self.claim(port)? {
+            Claim::Acpi(i, offset) => self.acpi[i].channel().port_label(offset != 0),
+            Claim::Kbc(0) => "ec_kbc_data",
+            Claim::Kbc(_) => "ec_kbc_cmd",
+        })
     }
 
     /// Host x86/LPC I/O port read (`inb`).
     /// Returns `None` only if no open BAR claims `port` or if BARs conflict.
     /// Reading a data register while `OBF = 0` returns the last latched output byte without side effects.
     pub fn inb(&mut self, port: u16) -> Option<u8> {
-        match (self.ec0.match_port(port), self.kbc.match_port(port)) {
-            (Some(offset), None) => self.ec0.host_inb(offset, &mut self.irqs),
-            (None, Some(offset)) => self.kbc.host_inb(offset, &mut self.irqs),
-            _ => None,
+        match self.claim(port)? {
+            Claim::Acpi(i, offset) => self.acpi[i].host_inb(offset, &mut self.irqs),
+            Claim::Kbc(offset) => self.kbc.host_inb(offset, &mut self.irqs),
         }
     }
 
     /// Host x86/LPC I/O port write (`outb`).
     /// Returns `false` if no open BAR claims `port`, if BARs conflict, or if `IBF = 1`.
     pub fn outb(&mut self, port: u16, value: u8) -> bool {
-        match (self.ec0.match_port(port), self.kbc.match_port(port)) {
-            (Some(offset), None) => self.ec0.host_outb(offset, value, &mut self.irqs),
-            (None, Some(offset)) => self.kbc.host_outb(offset, value, &mut self.irqs),
-            _ => false,
+        match self.claim(port) {
+            Some(Claim::Acpi(i, offset)) => self.acpi[i].host_outb(offset, value),
+            Some(Claim::Kbc(offset)) => self.kbc.host_outb(offset, value),
+            None => false,
         }
     }
 
@@ -976,7 +1112,7 @@ impl Host {
 
     /// Returns `true` when the EC0 LPC I/O BAR (`0xff336c`) is open (`VALID = 1`).
     pub fn ec_ready(&self) -> bool {
-        self.ec0.is_ready()
+        self.acpi[Channel::Ec0 as usize].is_ready()
     }
 
     /// Returns `true` when the KBC 8042 LPC I/O BAR (`0xff3368`) is open (`VALID = 1`).

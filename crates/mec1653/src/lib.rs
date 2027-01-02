@@ -5,7 +5,9 @@
 mod battery;
 mod board;
 mod charger;
+mod diode;
 mod gpio;
+mod lpc;
 pub mod pd;
 pub use battery::{
     SBS_DISCHARGING, SBS_FULLY_CHARGED, SBS_FULLY_DISCHARGED, SBS_OVER_CHARGED_ALARM,
@@ -14,6 +16,7 @@ pub use battery::{
 pub use charger::ChargerView;
 pub mod host;
 pub mod power;
+mod ps2;
 mod thermal;
 mod timing;
 
@@ -38,11 +41,15 @@ pub(crate) fn crc8(bytes: &[u8]) -> u8 {
 
 use battery::Battery;
 use board::Board;
+use diode::Diodes;
 use femu_arc600::{Bus, Cpu};
 use femu_bus::{Clock, Width};
 use femu_core::{AccessEvent, Coverage, Pc, Runnable, StopReason, Trace};
 use host::Host;
+use lpc::Lpc;
 use power::Power;
+use ps2::Ps2;
+pub use ps2::Ps2Device;
 use thermal::Thermal;
 use timing::Timing;
 
@@ -100,6 +107,9 @@ enum Target {
     Host,
     Battery,
     Thermal,
+    Lpc,
+    Ps2,
+    Diodes,
     Unknown,
 }
 
@@ -124,20 +134,18 @@ impl Target {
             | 0xf0c5e8
             | 0xff3394
             | 0xffc100..=0xffc1ff => Self::Power,
-            0xf02000..=0xf020ff
-            | 0xff0500..=0xff05ff
-            | 0xff0900..=0xff09ff
-            | 0xff3368
-            | 0xff336c => Self::Host,
+            0xf02000..=0xf020ff | 0xff0500..=0xff05ff | 0xff3368 => Self::Host,
+            _ if Host::owns_acpi(addr) => Self::Host,
             0xf01800..=0xf019ff | 0xf02400..=0xf0253f => Self::Battery,
             0xf05800..=0xf06bff => Self::Thermal,
             0xf02c00..=0xf02c0f
             | 0xf0c400..=0xf0c7ff
             | 0xf0d000..=0xf0d023
-            | 0xf08400
-            | 0xf08480
-            | 0xf08500
+            | 0xf08400..=0xf08514
             | 0xff4400..=0xff443f => Self::Board,
+            0xf08800..=0xf0880f => Self::Ps2,
+            0xf04c00..=0xf04cff => Self::Diodes,
+            _ if Lpc::owns(addr) => Self::Lpc,
             _ => Self::Unknown,
         }
     }
@@ -150,6 +158,9 @@ impl Target {
             Self::Host => "mec.host",
             Self::Battery => "mec.battery",
             Self::Thermal => "mec.thermal",
+            Self::Lpc => "mec.lpc",
+            Self::Ps2 => "mec.ps2",
+            Self::Diodes => "mec.diodes",
             Self::Unknown => "mec.unknown",
         }
     }
@@ -157,6 +168,8 @@ impl Target {
     fn coverage(self, addr: u32) -> Coverage {
         match self {
             Self::Board => Board::coverage(addr),
+            Self::Lpc => Lpc::coverage(addr),
+            Self::Diodes => Coverage::StorageOnly,
             Self::Timing if addr == 0xf0c808 => Coverage::AssumedSuccess,
             Self::Timing
                 if matches!(
@@ -184,6 +197,9 @@ struct Devices {
     power: Power,
     battery: Battery,
     thermal: Thermal,
+    lpc: Lpc,
+    ps2: Ps2,
+    diodes: Diodes,
     trace: Trace,
     fault: Option<Access>,
     /// Part of the last EC clock cycle below 1 ns, in `1 / MCLK_HZ` ns.
@@ -247,16 +263,20 @@ impl Devices {
         self.battery.tick(now, &mut self.ram[..]);
         self.board.bgpo = self.timer.bgpo_levels();
         self.board.pd_irq = self.battery.pd().irq();
+        let level = |pin| self.external_gpio(pin).unwrap_or(true);
+        let (hotkey_n, lid_close_n) = (level(0o161), level(0o000));
+        self.board.set_vci_pins(hotkey_n, lid_close_n);
         let gpio22 = self.board.gpio_irqs();
         let [peci, tach] = self.thermal.take_irqs();
         let [peci_level, tach_level] = self.thermal.irq_levels();
         let [ksc, kbc, ec] = self.host.take_irqs();
+        self.ps2.tick(now);
         for (group, bits) in [
             (12, self.battery.take_irqs()),
             (16, peci | peci_level),
             (17, tach | tach_level),
             (18, ksc),
-            (19, kbc),
+            (19, kbc | self.ps2.take_irqs()),
             (20, ec),
             (22, gpio22),
         ] {
@@ -296,6 +316,9 @@ impl Devices {
                 Target::Power => self.power.write(addr, size, v),
                 Target::Thermal => self.thermal.write(addr, size, v),
                 Target::Battery => self.battery.write(addr, size, v),
+                Target::Lpc => self.lpc.write(addr, size, v),
+                Target::Ps2 => self.ps2.write(addr, size, v, self.clock.now()),
+                Target::Diodes => self.diodes.write(addr, size, v),
                 Target::Unknown => false,
             };
             if ok && (0xf0c400..0xf0c700).contains(&addr) {
@@ -322,6 +345,9 @@ impl Devices {
                 Target::Power => self.power.read(addr, size),
                 Target::Thermal => self.thermal.read(addr, size),
                 Target::Battery => self.battery.read(addr, size),
+                Target::Lpc => self.lpc.read(addr, size),
+                Target::Ps2 => self.ps2.read(addr, size),
+                Target::Diodes => self.diodes.read(addr, size),
                 Target::Unknown => None,
             }
         };
@@ -330,6 +356,7 @@ impl Devices {
                 .board
                 .undetermined_with(addr, |pin| self.external_gpio(pin)),
             (None, Target::Power, Some(_)) => self.power.undetermined(addr),
+            (None, Target::Diodes, Some(_)) => self.diodes.undetermined(addr),
             _ => 0,
         };
         let result = match result {
@@ -450,6 +477,9 @@ impl Machine {
                 power: Power::default(),
                 battery: Battery::default(),
                 thermal: Thermal::default(),
+                lpc: Lpc::default(),
+                ps2: Ps2::default(),
+                diodes: Diodes::default(),
                 trace,
                 fault: None,
                 cycle_remainder: 0,
@@ -543,6 +573,14 @@ impl Machine {
     pub fn battery(&mut self) -> &mut Battery {
         &mut self.dev.battery
     }
+    /// Plug a PS/2 device into the ClickPad connector.
+    pub fn attach_clickpad(&mut self, device: Box<dyn Ps2Device>) {
+        self.dev.ps2.attach(device);
+    }
+    /// LPC devices without a model that the EC opened, and their I/O base.
+    pub fn open_lpc_devices(&self) -> Vec<(&'static str, u16)> {
+        self.dev.lpc.open().collect()
+    }
     pub fn key(&mut self, col: u8, row: u8, down: bool) {
         self.dev.host.key(col, row, down);
     }
@@ -551,9 +589,9 @@ impl Machine {
         self.dev.board.pin(pin)
     }
 
-    /// LED0..2 CONTROL fields as last written.
+    /// CONTROL of LED0..2: off, breathe, blink, on.
     pub fn leds(&self) -> [u8; 3] {
-        self.dev.board.leds
+        self.dev.board.leds()
     }
 
     pub fn set_gpio036(&mut self, level: bool) {
@@ -607,6 +645,9 @@ impl Machine {
         self.dev.host.warm_reset();
         self.dev.battery.warm_reset(now);
         self.dev.thermal.warm_reset(now);
+        self.dev.lpc = Lpc::default();
+        self.dev.ps2.warm_reset();
+        self.dev.diodes = Diodes::default();
         self.dev.connect_pads();
         self.dev.fault = None;
     }
