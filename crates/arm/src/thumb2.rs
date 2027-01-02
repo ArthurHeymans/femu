@@ -4,7 +4,7 @@ use femu_bus::Width;
 
 use crate::Env;
 use crate::arith::{add_with_carry, shift_imm, shift_reg};
-use crate::arm::{self, rev16, revsh};
+use crate::arm::{self, read_psr, rev16, revsh, write_psr};
 use crate::cpu::{CPSR_C, CPSR_MODE_MASK, CPSR_Q, Cpu, Stop};
 
 /// Expands a 12-bit Thumb-2 modified immediate (`i:imm3:imm8`) with carry out.
@@ -468,46 +468,14 @@ fn exec_branch_and_misc(
             let rn = (hw1 & 0xf) as usize;
             let r = ((hw1 >> 4) & 1) != 0;
             let mask = u32::from((hw2 >> 8) & 0xf);
-            let val = cpu.reg(rn);
-            let mut bitmask = 0u32;
-            if mask & 1 != 0 {
-                bitmask |= 0x0000_00ff;
-            }
-            if mask & 2 != 0 {
-                bitmask |= 0x0000_ff00;
-            }
-            if mask & 4 != 0 {
-                bitmask |= 0x00ff_0000;
-            }
-            if mask & 8 != 0 {
-                bitmask |= 0xff00_0000;
-            }
-            if !cpu.privileged() {
-                bitmask &= 0xf80f_0000;
-            }
-            if r {
-                let spsr = (cpu.spsr() & !bitmask) | (val & bitmask);
-                cpu.set_spsr(spsr);
-            } else {
-                // MSR CPSR never writes execution-state bits (T=bit 5, IT=bits 15:10 & 26:25, J=bit 24).
-                let cpsr_mask = bitmask & !0x0700_fc20;
-                let new_cpsr = (cpu.cpsr & !cpsr_mask) | (val & cpsr_mask);
-                cpu.write_cpsr(new_cpsr);
-            }
-            cpu.context_changed = true;
+            write_psr(cpu, r, mask, cpu.reg(rn));
             return Ok(());
         }
         // MRS (hw1 = 0xf3ef / 0xf3ff)
         if (hw1 & 0xffef) == 0xf3ef {
             let r = ((hw1 >> 4) & 1) != 0;
             let rd = ((hw2 >> 8) & 0xf) as usize;
-            // MRS CPSR reads T, J, and IT bits as zero.
-            let val = if r {
-                cpu.spsr()
-            } else {
-                cpu.cpsr & !0x0700_fc20
-            };
-            cpu.set_reg(rd, val);
+            cpu.set_reg(rd, read_psr(cpu, r));
             return Ok(());
         }
         // Hints & CPS.W (hw1 = 0xf3af)

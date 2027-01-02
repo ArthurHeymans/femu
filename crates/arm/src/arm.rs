@@ -4,7 +4,8 @@ use femu_bus::Width;
 
 use crate::cp15::Cp15Effect;
 use crate::cpu::{
-    CPSR_C, CPSR_E, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu, Exception, Stop,
+    CPSR_C, CPSR_E, CPSR_EXECUTION_STATE, CPSR_MODE_MASK, CPSR_N, CPSR_Q, CPSR_V, CPSR_Z, Cpu,
+    Exception, Stop,
 };
 use crate::decode::{
     AS_USER, BYTE, DOWN, Decoded, OPCODE, Op, PRE_INDEX, ROTATED, SET_FLAGS, WRITE_BACK,
@@ -337,7 +338,17 @@ fn exec_misc_imm(cpu: &mut Cpu, instr: u32) {
     write_psr(cpu, r != 0, mask, imm8.rotate_right(rot));
 }
 
-fn write_psr(cpu: &mut Cpu, to_spsr: bool, field_mask: u32, val: u32) {
+/// MRS
+pub(crate) fn read_psr(cpu: &Cpu, from_spsr: bool) -> u32 {
+    if from_spsr {
+        cpu.spsr()
+    } else {
+        cpu.cpsr & !CPSR_EXECUTION_STATE
+    }
+}
+
+/// MSR
+pub(crate) fn write_psr(cpu: &mut Cpu, to_spsr: bool, field_mask: u32, val: u32) {
     let mut mask = 0u32;
     if field_mask & 1 != 0 {
         mask |= 0x0000_00ff;
@@ -363,6 +374,9 @@ fn write_psr(cpu: &mut Cpu, to_spsr: bool, field_mask: u32, val: u32) {
             // User mode can only modify N, Z, C, V, Q, GE[3:0].
             mask &= 0xf80f_0000;
         }
+        // An ARMv7 ignores these (ARM DDI 0406C, B1.3.3). On an ARMv5 or
+        // ARMv6 setting them is unpredictable, and is ignored here too.
+        mask &= !CPSR_EXECUTION_STATE;
         let new_cpsr = (cpu.cpsr & !mask) | (val & mask);
         cpu.write_cpsr(new_cpsr);
     }
@@ -377,8 +391,7 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
             if (op1 & 1) == 0 {
                 // MRS
                 let rd = ((instr >> 12) & 0xf) as usize;
-                let val = if r { cpu.spsr() } else { cpu.cpsr };
-                cpu.set_reg(rd, val);
+                cpu.set_reg(rd, read_psr(cpu, r));
             } else {
                 // MSR register
                 let rm = (instr & 0xf) as usize;

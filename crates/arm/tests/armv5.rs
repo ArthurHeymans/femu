@@ -177,6 +177,28 @@ fn the_status_register_has_no_armv6_bits() {
     assert_eq!(cpu.cpsr & (CPSR_A | CPSR_E), 0);
 }
 
+/// MSR writes J, T and IT to an SPSR only. The CPSR gets them from there.
+#[test]
+fn msr_does_not_change_the_execution_state() {
+    for mut cpu in [
+        Cpu::reset_arm926(),
+        Cpu::reset(),
+        Cpu::reset_cortex_a7(0x4046_0000),
+    ] {
+        let core = cpu.cp15.arch;
+        run_arm(&mut cpu, "msr cpsr_c, #0xf3");
+        assert_eq!(cpu.cpsr, 0xd3, "{core:?}");
+        cpu.r[0] = 0xffff_fff3;
+        run_arm(&mut cpu, "msr cpsr_fsxc, r0");
+        assert_eq!(cpu.cpsr & 0x0700_fc20, 0, "{core:?}");
+
+        cpu.r[14] = 0x9000;
+        run_arm(&mut cpu, "msr spsr_c, #0xf3\nmovs pc, lr");
+        assert!(cpu.is_thumb(), "{core:?}");
+        assert_eq!(cpu.r[15], 0x9000, "{core:?}");
+    }
+}
+
 #[test]
 fn the_control_register_keeps_its_fixed_bits() {
     let mut cpu = Cpu::reset_arm926();
