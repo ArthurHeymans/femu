@@ -18,7 +18,7 @@ use femu_pc::pic::Pic;
 use femu_pc::pit::Pit;
 use femu_pc::{Access, Chipset, CpuModel, CpuTopology, CpuVendor, MsrSpec};
 use femu_pci::cxl::{CXL_CHBCR_LEN, CxlPort, CxlType3State};
-use femu_pci::fabric::bridge_forwards_mmio;
+use femu_pci::fabric::{EndpointViolation, bridge_forwards_mmio};
 use femu_pci::{
     Bdf, CMD_INTX_DISABLE, CMD_MEM_ENABLE, ConfigAddress, Header, Identity, PcieFunction,
 };
@@ -57,6 +57,9 @@ const IOMMU_MMIO_LEN: u64 = 0x8_0000;
 pub const SIGNATURE: u32 = 0x00a7_0f52;
 
 const AMD_VENDOR: u16 = 0x1022;
+
+/// PCI STATUS: the function asserts its INTx pin unless COMMAND disables it.
+const PCI_STATUS_INTERRUPT: u16 = 1 << 3;
 
 /// Turin's buffer for injected errors: this far below TOP_MEM.
 const EINJ_BUFFER_BELOW_TOM: u64 = 0x0901_0000;
@@ -1898,6 +1901,9 @@ impl Phoenix {
     /// dummy host bridge at `root_port.bus:root_port.device.0` and the GPP Root
     /// Port at `root_port` if not already present), optionally behind an
     /// intermediate PCI-to-PCI bridge such as an AST1150.
+    ///
+    /// It interrupts with the INTx pin, from the interrupt bit that it keeps in
+    /// its PCI status register. Messages (MSI) are not delivered from here.
     pub fn attach_pcie_endpoint(
         &mut self,
         root_port: Bdf,
@@ -2270,6 +2276,20 @@ impl Phoenix {
                     .into_iter()
                     .map(|v| (Bdf::new(bus, 0, 4), v)),
             );
+        }
+        out
+    }
+
+    /// Drains what the devices from [`Self::attach_pcie_endpoint`] recorded.
+    pub fn take_slot_violations(&mut self) -> Vec<EndpointViolation> {
+        let mut out = Vec::new();
+        for slot in &mut self.pcie_slots {
+            let port = self.pci_functions.get(&slot.root_port);
+            let bridge = slot.upstream_bridge.as_ref().or(port);
+            let [_, bus, ..] = bridge.map_or([0; 4], |b| b.header.bar[2].get().to_le_bytes());
+            for (function, endpoint) in (0..).zip(&mut slot.functions) {
+                out.extend(endpoint.take_violations(Bdf::new(bus, 0, function)));
+            }
         }
         out
     }
@@ -3385,6 +3405,19 @@ impl Chipset for Phoenix {
         {
             below(self.nic_bridge, 0).tick(&mut **nic, &mut self.ram);
         }
+        for slot in &mut self.pcie_slots {
+            let port = self.pci_functions.get(&slot.root_port);
+            if !port.is_some_and(PcieFunction::link_active) {
+                continue;
+            }
+            for (function, endpoint) in (0..).zip(&mut slot.functions) {
+                let mut route = below(slot.root_port, function);
+                if let Some(bridge) = &slot.upstream_bridge {
+                    route.bus = route.bus.and(forwarding_bus(&bridge.header));
+                }
+                route.tick(&mut **endpoint, &mut self.ram);
+            }
+        }
         if xhci_bar0(&self.xhci).is_some() {
             below(
                 Self::internal_bus_a_bridge(soc),
@@ -3408,9 +3441,11 @@ impl Chipset for Phoenix {
         let mut asserted: Vec<(Bdf, u8)> = Vec::new();
         let mut intx = |port: Bdf, header: &mut Header, pending: bool| {
             let status = header.status.get();
-            header
-                .status
-                .set(if pending { status | 8 } else { status & !8 });
+            header.status.set(if pending {
+                status | PCI_STATUS_INTERRUPT
+            } else {
+                status & !PCI_STATUS_INTERRUPT
+            });
             if pending
                 && header.command.get() & CMD_INTX_DISABLE == 0
                 && let Some(input) = header.interrupt_pin.get().checked_sub(1)
@@ -3444,6 +3479,21 @@ impl Chipset for Phoenix {
             && let Some(input) = nic.config().interrupt_pin.get().checked_sub(1)
         {
             asserted.push((self.nic_bridge, input));
+        }
+        for slot in &self.pcie_slots {
+            let port = self.pci_functions.get(&slot.root_port);
+            if !port.is_some_and(PcieFunction::link_active) {
+                continue;
+            }
+            // Device 0 keeps its pins through a bridge above it.
+            for header in slot.functions.iter().map(|endpoint| endpoint.config()) {
+                if header.status.get() & PCI_STATUS_INTERRUPT != 0
+                    && header.command.get() & CMD_INTX_DISABLE == 0
+                    && let Some(input) = header.interrupt_pin.get().checked_sub(1)
+                {
+                    asserted.push((slot.root_port, input));
+                }
+            }
         }
         self.route_intx(&asserted);
         if let Some(tpm) = &mut self.tpm {
@@ -4554,6 +4604,125 @@ mod tests {
             .write(0x13f0_0044, 0xfd30_0000);
         assert_eq!(read_pci(&mut phx, 0x44), 0xfd30_0000);
         assert!(phx.memory(0xfd30_0030, Access::default()).is_none());
+    }
+
+    /// A NIC in a slot of a Siena board, such as the second I210 of the Tyan
+    /// boards, on the root port itself and below another bridge.
+    #[test]
+    fn a_nic_in_a_slot_receives_and_interrupts() {
+        use femu_net::{IntelGbE, IntelGbEConfig, MacFamily, QueueWire};
+        use femu_pci::CMD_BUS_MASTER;
+
+        const IOAPIC: u64 = 0xfec3_0000;
+        const BAR0: u64 = 0xc000_0000;
+        const RING: u64 = 0x1_0000;
+        const MASTER: u64 = (CMD_MEM_ENABLE | CMD_BUS_MASTER) as u64;
+        fn write(chipset: &mut Phoenix, addr: u64, width: Width, value: u64) {
+            let hit = chipset.memory(addr, Access::default()).unwrap();
+            hit.device.write(hit.offset, width, value);
+        }
+        fn read(chipset: &mut Phoenix, addr: u64) -> u64 {
+            let hit = chipset.memory(addr, Access::default()).unwrap();
+            hit.device.read(hit.offset, Width::B4)
+        }
+        // STATUS.LU, which each look brings closer.
+        let link_up = |chipset: &mut Phoenix| read(chipset, BAR0 + 0x08) & 1 << 1 != 0;
+        let config = |bus: u64, device: u64, function: u64| {
+            DEFAULT_MMCONF_BASE + (bus << 20) + (device << 15) + (function << 12)
+        };
+
+        for upstream in [None, Some(femu_aspeed::host::AstVga::ast1150_bridge())] {
+            let siena = PhoenixConfig {
+                soc: AmdSoc::Siena,
+                ..PhoenixConfig::default()
+            };
+            let chipset = &mut test_chipset(siena, Clock::new());
+            let wire = QueueWire::new();
+            let nic = IntelGbEConfig::new(MacFamily::DiscreteI210);
+            let nic = IntelGbE::new(nic, Box::new(wire.clone())).with_negotiation_delay(2);
+            // The bridges above the NIC, and its bus.
+            let (mut bridges, mut bus) = (vec![config(0xc0, 5, 2)], 0xc1);
+            if upstream.is_some() {
+                bridges.push(config(bus, 0, 0));
+                bus += 1;
+            }
+            chipset.attach_pcie_endpoint(Bdf::new(0xc0, 5, 2), upstream, Box::new(nic));
+            for (secondary, &bridge) in (0xc1..).zip(&bridges) {
+                let buses = 0xc2 << 16 | secondary << 8 | (secondary - 1);
+                write(chipset, bridge + 0x18, Width::B4, buses);
+            }
+            let endpoint = config(bus, 0, 0);
+            write(chipset, endpoint + 0x10, Width::B4, BAR0);
+            write(chipset, endpoint + 4, Width::B2, CMD_MEM_ENABLE.into());
+            assert!((0..4).any(|_| link_up(chipset)));
+
+            // INTA# below 05.2 is input 4 of the root bridge's IOAPIC.
+            {
+                let mut smn = chipset.host_bridge.smn.borrow_mut();
+                smn.write(0x13b1_02f0, IOAPIC as u32 | 1);
+                smn.write(0x13b1_00b8, 5 << 3 | 2);
+                smn.write(0x1430_0040, 1);
+            }
+            for (index, value) in [(0x10 + 2 * 4 + 1, 0), (0x10 + 2 * 4, 1 << 15 | 0x51)] {
+                write(chipset, IOAPIC, Width::B4, index);
+                write(chipset, IOAPIC + 0x10, Width::B4, value);
+            }
+
+            // Cleared memory is a ring whose buffers are at address 0.
+            for (register, value) in [
+                (0x2800, RING),             // RDBAL
+                (0x2808, 128),              // RDLEN
+                (0x2828, 1 << 25),          // RXDCTL.ENABLE
+                (0x2818, 1),                // RDT
+                (0x00d0, 1 << 7),           // IMS.RXT0
+                (0x0100, 1 << 15 | 1 << 1), // RCTL.BAM and EN
+            ] {
+                write(chipset, BAR0 + register, Width::B4, value);
+            }
+            let broadcast = vec![0xff; 60];
+            wire.push_rx(broadcast.clone());
+            let mut received = [0; 60];
+            // All on the way have to be bus masters.
+            let path: Vec<u64> = bridges.into_iter().chain([endpoint]).collect();
+            for &function in &path {
+                write(chipset, function + 4, Width::B2, MASTER);
+            }
+            for &function in &path {
+                write(chipset, function + 4, Width::B2, CMD_MEM_ENABLE.into());
+                chipset.tick();
+                chipset.ram.load(0, &mut received);
+                assert_eq!(received, [0; 60], "DMA past {function:#x}");
+                write(chipset, function + 4, Width::B2, MASTER);
+            }
+            assert!(!chipset.interrupt_pending());
+            chipset.tick();
+            chipset.ram.load(0, &mut received);
+            assert_eq!(received[..], broadcast, "no frame on bus {bus:#x}");
+            assert!(chipset.interrupt_pending());
+            assert_eq!(chipset.acknowledge_interrupt(), 0x51);
+            // Reading ICR clears the cause and lowers the pin.
+            read(chipset, BAR0 + 0xc0);
+            chipset.tick();
+            chipset.eoi(0x51);
+            assert!(!chipset.interrupt_pending());
+
+            // Without bus mastering it still notices its cable go out and in.
+            write(chipset, endpoint + 4, Width::B2, CMD_MEM_ENABLE.into());
+            assert!(link_up(chipset));
+            for connected in [false, true] {
+                wire.set_link_up(connected);
+                chipset.tick();
+            }
+            assert!(!link_up(chipset), "no tick without BME");
+
+            // What the driver did wrong comes with the function that it is now.
+            assert!(chipset.take_slot_violations().is_empty());
+            write(chipset, BAR0 + 0x2818, Width::B4, 8); // RDT past the ring
+            let violations = chipset.take_slot_violations();
+            let at = Bdf::new(bus as u8, 0, 0).to_string();
+            assert_eq!(violations.len(), 1);
+            assert!(violations[0].to_string().starts_with(&at));
+        }
     }
 
     #[test]
