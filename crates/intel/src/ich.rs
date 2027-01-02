@@ -33,7 +33,7 @@ use tock_registers::register_bitfields;
 use crate::ehci::Ehci;
 use crate::gma950::{self, Gma950};
 use crate::hda::Hda;
-use crate::i801::Smbus;
+use crate::i801::{HST_STS, Smbus};
 use crate::iobp::CptIobp;
 use crate::spi::{Ich7Spi, Ich8Spi, SpiFlash};
 
@@ -1634,6 +1634,10 @@ impl IchSouthbridge {
             }
         }
         self.configure_standard_bars();
+        // HST_STS.SMBALERT_STS clears on RSMRST#, not PLTRST# (Intel 313056-004 §16.2.1).
+        let alert = self.smbus.status.read(HST_STS::SMBALERT);
+        self.smbus.reset();
+        self.smbus.status.modify(HST_STS::SMBALERT.val(alert));
         self.pic.master.reset();
         self.pic.slave.reset();
         self.pit.reset();

@@ -65,6 +65,7 @@ enum BlockTransfer {
 
 /// The I/O register block, 32 bytes long.
 #[derive(Device, Default)]
+#[device(reset = Self::drop_transfer)]
 pub struct Smbus {
     /// HOST_BUSY is read-only; the other bits clear when written with a one.
     #[reg(0x00, mask = 0, w1c = 0xfe, read = Self::read_status, write = Self::status_written)]
@@ -88,6 +89,10 @@ pub struct Smbus {
 
 impl Smbus {
     pub const LEN: u64 = 0x20;
+
+    fn drop_transfer(&mut self) {
+        self.transfer = BlockTransfer::Idle;
+    }
 
     /// INUSE is a semaphore for software: it reads clear once, then set
     /// until written with a one.
