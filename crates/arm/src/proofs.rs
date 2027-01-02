@@ -76,6 +76,7 @@ fn any_cp15_valid() -> Cp15 {
     Cp15 {
         arch: ArmArch::Armv6,
         midr: kani::any(),
+        rmr: kani::any(),
         ctr: kani::any(),
         sctlr: (kani::any::<u32>() & !0x78) | 0x78,
         actlr: kani::any(),
@@ -318,7 +319,7 @@ fn take_exception_sets_cpsr_and_preserves_spsr() {
         _ => Exception::Fiq,
     };
     cpu.take_exception(exc);
-    assert_eq!(cpu.cpsr & CPSR_T, 0);
+    assert_eq!(cpu.cpsr & CPSR_T != 0, cpu.cp15.thumb_exceptions());
     assert_ne!(cpu.cpsr & CPSR_I, 0);
     assert_eq!(cpu.spsr(), old_cpsr);
     assert!(cpu.exclusive_addr.is_none());

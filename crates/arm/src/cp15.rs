@@ -31,6 +31,7 @@ pub const SCTLR_V: u32 = 1 << 13; // High exception vectors (0xffff_0000)
 pub const SCTLR_U: u32 = 1 << 22; // Unaligned data access model (ARMv6; RES1 on v7A)
 pub const SCTLR_XP: u32 = 1 << 23; // Subpage AP bits disabled (v6 page tables; RES1 on v7A)
 pub const SCTLR_EE: u32 = 1 << 25; // Exception endianness
+pub const SCTLR_TE: u32 = 1 << 30; // Exceptions are taken in Thumb state (ARMv7)
 
 /// ARMv7 Generic Timer control bits (`CNTP_CTL` / `CNTV_CTL`).
 const TIMER_CTL_ENABLE: u32 = 1 << 0;
@@ -47,6 +48,9 @@ pub struct Cp15 {
     pub arch: ArmArch,
     /// Main ID Register.
     pub midr: u32,
+    /// Reset Management Register (c12, c0, 2) of a core that also has AArch64
+    /// state.
+    pub rmr: u32,
     /// Cache Type Register.
     pub ctr: u32,
     /// System Control Register (c1, c0, 0).
@@ -132,6 +136,7 @@ impl Cp15 {
         Self {
             arch: ArmArch::Armv5,
             midr: 0x4106_9265,
+            rmr: 0,
             ctr: 0x1d15_2152, // Harvard 16KB I/D, 4-way, 32B line
             sctlr: SCTLR_ARMV5_ONES,
             actlr: 0,
@@ -144,7 +149,8 @@ impl Cp15 {
         Self {
             arch: ArmArch::Armv6,
             midr: 0x410f_b767, // ARM1176JZF-S r0p7
-            ctr: 0x1d15_2152,  // Harvard 16KB I/D, 4-way, 32B line
+            rmr: 0,
+            ctr: 0x1d15_2152, // Harvard 16KB I/D, 4-way, 32B line
             sctlr: 0x0005_0078,
             actlr: 0x0000_0007,
             cpacr: 0,
@@ -187,7 +193,8 @@ impl Cp15 {
         Self {
             arch: ArmArch::Armv7A,
             midr: 0x410f_c075, // Cortex-A7 r0p5
-            ctr: 0x8444_8003,  // 64-byte D/I cache lines, PIPT/VIPT
+            rmr: 0,
+            ctr: 0x8444_8003, // 64-byte D/I cache lines, PIPT/VIPT
             sctlr: 0x00c5_0878,
             actlr: 0x0000_0040, // SMP bit
             cpacr: 0,
@@ -225,6 +232,19 @@ impl Cp15 {
         }
     }
 
+    /// A Cortex-A53 r0p4 in AArch32 state, as far as a boot ROM and the first
+    /// instructions after it see it: a Cortex-A7 that can request a warm reset.
+    pub fn cortex_a53(cbar: u32) -> Self {
+        Self {
+            midr: 0x410f_d034,
+            ..Self::cortex_a7(cbar)
+        }
+    }
+
+    fn is_a53(&self) -> bool {
+        self.midr >> 4 & 0xfff == 0xd03
+    }
+
     /// Connects the ARMv7 Generic Timer physical (PPI 30) and virtual (PPI 27) IRQ lines.
     #[cfg(not(verus_only))]
     pub fn attach_timer_irqs(&mut self, phys: Line, virt: Line) {
@@ -257,6 +277,11 @@ impl Cp15 {
 
     pub fn high_vectors(&self) -> bool {
         self.sctlr & SCTLR_V != 0
+    }
+
+    /// Whether the exception vectors are Thumb code.
+    pub fn thumb_exceptions(&self) -> bool {
+        self.is_v7() && self.sctlr & SCTLR_TE != 0
     }
 
     pub fn xp_enabled(&self) -> bool {
@@ -413,6 +438,7 @@ impl Cp15 {
             // Vector base address (c12); monitor vector base is not modelled
             (12, 0, 0, 0) => self.vbar,
             (12, 0, 0, 1) => 0,
+            (12, 0, 0, 2) if self.is_a53() => self.rmr,
             // Process/thread IDs (c13)
             (13, 0, 0, 0) => self.fcseidr,
             (13, 0, 0, 1) => self.contextidr,
@@ -546,6 +572,10 @@ impl Cp15 {
                 Cp15Effect::FlushTlb
             }
             (2, 0, 0, 2) => {
+                // EAE: the long descriptors of the Cortex-A7 are not modelled.
+                if self.is_v7() && val >> 31 != 0 {
+                    env.cp15_unmodelled(crn, opc1, crm, opc2, true, val);
+                }
                 self.ttbcr = val & 0x7;
                 Cp15Effect::FlushTlb
             }
@@ -594,6 +624,10 @@ impl Cp15 {
                 Cp15Effect::None
             }
             (12, 0, 0, 1) => Cp15Effect::None,
+            (12, 0, 0, 2) if self.is_a53() => {
+                self.rmr = val & 3;
+                Cp15Effect::None
+            }
             // Process / Thread IDs (c13)
             (13, 0, 0, 0) => {
                 self.fcseidr = val & 0xfe00_0000;

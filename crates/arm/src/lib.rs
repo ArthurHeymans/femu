@@ -20,7 +20,7 @@ use femu_bus::{Hit, Width};
 use femu_core::Audit;
 
 pub use cortex_m::CortexM;
-pub use cpu::{Cpu, Mode};
+pub use cpu::{Cpu, Mode, ResetState};
 pub use machine::{Machine, NANOSECONDS_PER_INSTRUCTION};
 
 /// Traps that stop the ARM CPU interpreter when not handled as an architectural exception.
@@ -66,7 +66,6 @@ pub trait Env {
     fn paused(&self) -> bool {
         false
     }
-    fn on_wfi(&mut self) {}
     /// Lets the time of up to `rounds` rounds of a loop that only waits pass at
     /// once. Returns how many passed, which is fewer if an event comes first.
     fn skip_rounds(&mut self, _rounds: u32, _instructions: u32) -> u32 {

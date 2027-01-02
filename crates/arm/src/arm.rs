@@ -10,6 +10,7 @@ use crate::cpu::{
 use crate::decode::{
     AS_USER, BYTE, DOWN, Decoded, OPCODE, Op, PRE_INDEX, ROTATED, SET_FLAGS, WRITE_BACK,
 };
+use crate::unimplemented_trap;
 use crate::{Env, Trap};
 
 use crate::arith::{add_with_carry, shift_imm, shift_reg};
@@ -388,7 +389,15 @@ fn exec_misc(cpu: &mut Cpu, instr: u32) -> Result<(), Trap> {
     match op2 {
         0 => {
             let r = (instr >> 22) & 1 != 0;
-            if (op1 & 1) == 0 {
+            if cpu.cp15.is_v7() && instr >> 9 & 1 != 0 {
+                // MRS and MSR of a banked register
+                let name = instr >> 16 & 0xf | (instr >> 8 & 1) << 4;
+                let read = (op1 & 1 == 0 && !r).then(|| cpu.banked_reg(name));
+                let value = read.flatten().ok_or_else(|| {
+                    unimplemented_trap!("ARM banked register access {instr:#010x}")
+                })?;
+                cpu.set_reg((instr >> 12 & 0xf) as usize, value);
+            } else if (op1 & 1) == 0 {
                 // MRS
                 let rd = ((instr >> 12) & 0xf) as usize;
                 cpu.set_reg(rd, read_psr(cpu, r));

@@ -82,6 +82,13 @@ impl Mode {
     }
 }
 
+/// The state that a warm reset leaves a core with both of them in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetState {
+    Aarch32,
+    Aarch64,
+}
+
 /// ARMv6 exception kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exception {
@@ -182,6 +189,42 @@ impl Cpu {
     /// ARM Cortex-A7 (ARMv7-A) reset state with `cbar` GIC peripheral base.
     pub fn reset_cortex_a7(cbar: u32) -> Self {
         Self::with_cp15(Cp15::cortex_a7(cbar))
+    }
+
+    /// A Cortex-A53 in AArch32 state out of reset.
+    pub fn reset_cortex_a53(cbar: u32) -> Self {
+        Self::with_cp15(Cp15::cortex_a53(cbar))
+    }
+
+    /// The state to start over in, once the core sleeps with a warm reset
+    /// requested in `RMR`.
+    pub fn warm_reset(&self) -> Option<ResetState> {
+        let requested = self.halted && self.cp15.rmr & 2 != 0;
+        requested.then_some(match self.cp15.rmr & 1 {
+            0 => ResetState::Aarch32,
+            _ => ResetState::Aarch64,
+        })
+    }
+
+    /// A register of another mode, as `MRS` with a banked register names it.
+    pub fn banked_reg(&self, name: u32) -> Option<u32> {
+        let mode = match name >> 1 {
+            0b1000 => Mode::Irq,
+            0b1001 => Mode::Svc,
+            0b1010 => Mode::Abort,
+            0b1011 => Mode::Undef,
+            _ => return None,
+        };
+        let (live, bank) = (self.mode().bank_index(), mode.bank_index());
+        let (register, banked) = match name & 1 {
+            0 => (14, &self.banked_r14),
+            _ => (13, &self.banked_r13),
+        };
+        Some(if live == bank {
+            self.r[register]
+        } else {
+            banked[bank]
+        })
     }
 
     fn with_cp15(cp15: Cp15) -> Self {
@@ -507,6 +550,9 @@ impl Cpu {
         if mask_fiq {
             new_cpsr |= CPSR_F;
         }
+        if self.cp15.thumb_exceptions() {
+            new_cpsr |= CPSR_T;
+        }
         if matches!(
             exc,
             Exception::DataAbort | Exception::PrefetchAbort | Exception::Irq | Exception::Fiq
@@ -663,7 +709,7 @@ impl Cpu {
     /// Stops early once an instruction may have changed what holds for the
     /// next: the mode, the interrupt masks, CP15, or anything [`Env::paused`]
     /// knows of. So interrupts and the privilege need one look, at the start.
-    pub(crate) fn run(&mut self, env: &mut impl Env, limit: u64) -> Result<(), Trap> {
+    pub fn run(&mut self, env: &mut impl Env, limit: u64) -> Result<(), Trap> {
         env.begin(self.r[15]);
         let result = if self.interrupted(env) {
             Ok(())
@@ -692,9 +738,6 @@ impl Cpu {
                 self.take_exception(Exception::Irq);
                 return true;
             }
-        }
-        if self.halted {
-            env.on_wfi();
         }
         self.halted
     }

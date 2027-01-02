@@ -251,3 +251,41 @@ fn thumb2_ssat16_usat16_and_uadd8_sel() {
     assert_eq!(cpu.r[4], 0x00_01_01_05);
     assert_eq!(cpu.r[6], 0x01_01_ff_03);
 }
+
+/// A kernel built as Thumb-2 sets `SCTLR.TE` and returns with both instructions.
+#[test]
+fn thumb2_kernel_takes_and_returns_from_exceptions() {
+    let handler = assemble_v7("subs pc, lr, #0", true);
+    let second = assemble_v7("rfeia sp!", true);
+    let svc = assemble_v7("svc #0\nudf #0", true);
+    let mut mem = FlatMem::new(0x10000);
+    mem.load(0x1000, &svc);
+    // The vectors of SVC and undefined instructions
+    mem.load(0x08, &handler);
+    mem.load(0x04, &second);
+    let mut cpu = Cpu::reset_cortex_a7(0x4046_0000);
+    cpu.cp15.sctlr |= femu_arm::cp15::SCTLR_TE;
+    cpu.cpsr = cpu.cpsr & !0x1f | 0x1f | 1 << 5; // System mode, Thumb
+    cpu.r[15] = 0x1000;
+
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(
+        (cpu.mode(), cpu.is_thumb(), cpu.r[15]),
+        (Mode::Svc, true, 0x08)
+    );
+    // Linux returns to addresses with the Thumb bit set.
+    cpu.r[14] |= 1;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!((cpu.mode(), cpu.r[15]), (Mode::System, 0x1002));
+
+    cpu.step(&mut mem).unwrap();
+    assert_eq!((cpu.mode(), cpu.r[15]), (Mode::Undef, 0x04));
+    mem.write_u32(0x2000, 0x1000);
+    mem.write_u32(0x2004, cpu.spsr());
+    cpu.r[13] = 0x2000;
+    cpu.step(&mut mem).unwrap();
+    assert_eq!(
+        (cpu.mode(), cpu.is_thumb(), cpu.r[15]),
+        (Mode::System, true, 0x1000)
+    );
+}

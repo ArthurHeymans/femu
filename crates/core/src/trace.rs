@@ -3,6 +3,19 @@
 use std::fmt::{self, Arguments};
 use std::io::{self, BufWriter, Write};
 
+use femu_bus::{Hit, HitKind, Width};
+
+use crate::{AccessEvent, Coverage};
+
+/// An access of a processor outside of its main memory.
+#[derive(Clone, Copy, Debug)]
+pub struct Access {
+    pub addr: u64,
+    pub width: Width,
+    pub write: bool,
+    pub value: u64,
+}
+
 /// Program counter representation for trace formatting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pc {
@@ -67,6 +80,66 @@ impl Trace {
             repeats: 0,
             events: 0,
         }
+    }
+
+    /// Notes in the audit and the log that `access` reached `hit`, or nothing.
+    /// Plumbing and memory stay out of both.
+    pub fn access(&mut self, hit: Option<&Hit<'_>>, access: Access) -> io::Result<()> {
+        let Access {
+            addr,
+            width,
+            write,
+            value,
+        } = access;
+        if hit.is_some_and(|hit| hit.kind != HitKind::Register) {
+            return Ok(());
+        }
+        let (target, offset, coverage) = match hit {
+            Some(hit) if hit.device.storage_only(hit.offset) => {
+                (hit.label.as_ref(), hit.offset, Coverage::StorageOnly)
+            }
+            Some(hit) => (hit.label.as_ref(), hit.offset, Coverage::Decoded),
+            None => ("MEM", addr, Coverage::Unmapped),
+        };
+        if let Some(audit) = &mut self.audit {
+            audit.record(AccessEvent {
+                target,
+                offset,
+                width,
+                write,
+                value,
+                coverage,
+            });
+        }
+        if !self.text_enabled() {
+            return Ok(());
+        }
+        let (op, arrow) = if write {
+            ("write", "<=")
+        } else {
+            ("read", "=>")
+        };
+        let size = match width {
+            Width::B1 => 'b',
+            Width::B2 => 'w',
+            Width::B4 => 'l',
+            Width::B8 => 'q',
+        };
+        let Some(hit) = hit else {
+            return self.event(format_args!(
+                "MEM {op}{size} {addr:08x} {arrow} {value:08x}  (unmapped)"
+            ));
+        };
+        let name = hit.device.name(offset);
+        let name = name.unwrap_or_else(|| format!("+{offset:#x}"));
+        let note = if coverage == Coverage::StorageOnly {
+            " (storage)"
+        } else {
+            ""
+        };
+        self.event(format_args!(
+            "MEM {op}{size} {addr:08x} {arrow} {value:08x}  {target} {name}{note}"
+        ))
     }
 
     /// Counts events without formatting or writing them.
