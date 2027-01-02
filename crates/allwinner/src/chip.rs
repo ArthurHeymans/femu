@@ -163,8 +163,6 @@ pub struct Chip<V: Variant> {
     off: Off,
     /// A register was written since the devices last learned of each other.
     stale: bool,
-    /// The last access was to the SD host, where software polls.
-    polled_mmc0: bool,
 }
 
 impl<V: Variant> Chip<V> {
@@ -212,7 +210,6 @@ impl<V: Variant> Chip<V> {
             stored: stored.collect(),
             off: Off,
             stale: true,
-            polled_mmc0: false,
         };
         if let Some(pin) = board.card_detect {
             chip.pio.drive(pin, false);
@@ -265,7 +262,6 @@ impl<V: Variant> Chip<V> {
             .iter()
             .chain(V::SPEC.more)
             .find(|(_, base, len, _)| (*base..base + len).contains(&addr))?;
-        self.polled_mmc0 = matches!(block, Block::Mmc0);
         let device: &mut dyn Device = if self.ccu.reaches(block) {
             self.stale = true;
             match block {
@@ -356,8 +352,7 @@ impl<V: Variant> Fabric for Chip<V> {
 
     /// Only the SD host has something to wait for.
     fn take_poll(&mut self) -> Option<u64> {
-        let polled = std::mem::take(&mut self.polled_mmc0);
-        polled.then(|| self.mmc0.next_poll_ns()).flatten()
+        self.mmc0.take_poll()
     }
 
     fn take_reset(&mut self) -> bool {
