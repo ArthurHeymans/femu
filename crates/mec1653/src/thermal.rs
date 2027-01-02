@@ -105,6 +105,7 @@ pub struct Thermal {
     pwm1: pwm::Pwm,
     /// PWM0: the keyboard backlight (NM-B501 sheet 55).
     backlight: pwm::Pwm,
+    backlight_muxed: bool,
     /// PWM2: the speaker.
     speaker: pwm::Pwm,
     tach0: tach::Tach0,
@@ -127,6 +128,7 @@ impl Default for Thermal {
             peci: peci::Peci::new(),
             pwm1: pwm::Pwm::new(),
             backlight: pwm::Pwm::new(),
+            backlight_muxed: false,
             speaker: pwm::Pwm::new(),
             tach0: tach::Tach0::new(),
             plant: plant::FanPlant::new(),
@@ -278,6 +280,11 @@ impl Thermal {
         self.peci.set_temp(c);
     }
 
+    /// Without power the CPU leaves each PECI transaction unanswered.
+    pub(crate) fn set_cpu_powered(&mut self, on: bool) {
+        self.peci.cpu_powered = on;
+    }
+
     /// Stall or release the simulated fan rotor.
     pub fn set_stalled(&mut self, stalled: bool) {
         self.plant.set_stalled(stalled);
@@ -302,9 +309,17 @@ impl Thermal {
         }
     }
 
-    /// Keyboard backlight duty in 500ths.
+    /// Keyboard backlight duty in 500ths, as the pin drives it.
     pub fn backlight_duty(&self) -> u16 {
-        self.backlight.duty_500ths()
+        if self.backlight_muxed {
+            self.backlight.duty_500ths()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn set_backlight_mux(&mut self, muxed: bool) {
+        self.backlight_muxed = muxed;
     }
 
     /// Current active PWM1 duty cycle in 500ths (`0..=500`).
@@ -1345,6 +1360,8 @@ mod peci {
         temp_c: i16,
         tjmax_c: u8,
         delay_ns: u64,
+        /// The CPU only answers in S0.
+        pub(super) cpu_powered: bool,
     }
 
     impl Peci {
@@ -1366,6 +1383,7 @@ mod peci {
                 temp_c: DEFAULT_TEMP_C,
                 tjmax_c: DEFAULT_TJMAX_C,
                 delay_ns: DEFAULT_DELAY_NS,
+                cpu_powered: true,
             }
         }
 
@@ -1374,6 +1392,7 @@ mod peci {
                 temp_c: self.temp_c,
                 tjmax_c: self.tjmax_c,
                 delay_ns: self.delay_ns,
+                cpu_powered: self.cpu_powered,
                 ..Self::new()
             }
         }
@@ -1520,7 +1539,7 @@ mod peci {
                 let (cmd, wfcs) = self.decode_tx_frame();
                 self.tx_fifo.clear();
                 self.rx_fifo.clear();
-                let deadline_ns = if self.delay_ns == u64::MAX {
+                let deadline_ns = if self.delay_ns == u64::MAX || !self.cpu_powered {
                     None
                 } else {
                     Some(now_ns.saturating_add(self.delay_ns))

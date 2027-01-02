@@ -8,6 +8,44 @@ use crate::gpio::{
 use femu_core::Coverage;
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 
+/// KSO0..15 and KSI0..7 with their pin functions: the numbers from the
+/// MEC1632 pin table (DS00001592B Ch. 2) and NM-B501 sheet 55, the function
+/// from stock, which scans the keyboard with them.
+const KSO_PINS: [(u32, PinMux); 16] = {
+    use PinMux::{Func1, Func2, Func3};
+    [
+        (0o040, Func3),
+        (0o045, Func2),
+        (0o046, Func2),
+        (0o047, Func2),
+        (0o107, Func1),
+        (0o112, Func2),
+        (0o113, Func2),
+        (0o120, Func1),
+        (0o121, Func2),
+        (0o122, Func2),
+        (0o123, Func2),
+        (0o124, Func2),
+        (0o125, Func2),
+        (0o126, Func1),
+        (0o132, Func2),
+        (0o151, Func3),
+    ]
+};
+const KSI_PINS: [(u32, PinMux); 8] = {
+    use PinMux::{Func1, Func3};
+    [
+        (0o017, Func3),
+        (0o020, Func1),
+        (0o021, Func1),
+        (0o026, Func3),
+        (0o027, Func3),
+        (0o030, Func3),
+        (0o031, Func3),
+        (0o032, Func3),
+    ]
+};
+
 #[derive(Default)]
 enum EepromMode {
     #[default]
@@ -371,6 +409,26 @@ impl Board {
         pin_index(addr).is_some_and(|i| self.pins[i].mux() == PinMux::Func1)
     }
 
+    fn all_on(&self, pins: &[(u32, PinMux)]) -> bool {
+        pins.iter()
+            .all(|&(pin, mux)| self.pins[pin as usize].mux() == mux)
+    }
+
+    /// KSO and KSI lines that reach the key scanner, as bit masks.
+    pub fn matrix_mux(&self) -> (u32, u8) {
+        let routed = |pins: &[(u32, PinMux)]| {
+            (0..).zip(pins).fold(0u32, |mask, (i, pin)| {
+                mask | u32::from(self.all_on(&[*pin])) << i
+            })
+        };
+        (routed(&KSO_PINS), routed(&KSI_PINS) as u8)
+    }
+
+    /// PS2_0A: the ClickPad (NM-B501 sheet 55).
+    pub fn clickpad_mux(&self) -> bool {
+        self.all_on(&[(0o114, PinMux::Func1), (0o115, PinMux::Func1)])
+    }
+
     /// SMB00 (BT0), SMB07 (BT1), SMB02 (charger, GPIO154/155) and SMB05
     /// (TPS65988, GPIO141/142) pads.
     pub fn smbus_mux(&self) -> [bool; 4] {
@@ -413,7 +471,14 @@ impl Board {
 
     /// CONTROL of LED0..2: off, breathe, blink, on.
     pub fn leds(&self) -> [u8; 3] {
-        self.leds.map(|l| l.config.read(LED_CFG::CONTROL) as u8)
+        let muxed = [0o156, 0o157, 0o153].map(|pin| self.all_on(&[(pin, PinMux::Func1)]));
+        std::array::from_fn(|i| {
+            if muxed[i] {
+                self.leds[i].config.read(LED_CFG::CONTROL) as u8
+            } else {
+                0
+            }
+        })
     }
 
     /// Levels of `-HOTKEY` and `-LID_CLOSE`.

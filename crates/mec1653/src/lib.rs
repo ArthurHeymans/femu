@@ -244,6 +244,11 @@ impl Devices {
             pins.function_one(0xf0c4a0),
             pins.function_one(0xf0c488) && pins.function_one(0xf0c490),
         );
+        // GPIO053: KBD_BL_PWM.
+        self.thermal.set_backlight_mux(pins.function_one(0xf0c4ac));
+        self.ps2.set_mux(pins.clickpad_mux());
+        let (kso, ksi) = pins.matrix_mux();
+        self.host.set_matrix_mux(kso, ksi);
     }
 
     fn external_gpio(&self, pin: u32) -> Option<bool> {
@@ -257,6 +262,7 @@ impl Devices {
         self.power.set_bgpo_levels(self.timer.bgpo_levels());
         self.power.tick(now);
         self.timer.tick(now, self.power.bpwrg());
+        self.thermal.set_cpu_powered(self.power.bpwrg());
         self.thermal.tick(now);
         self.battery
             .set_supply(self.power.ac(), self.power.register(0x101));
@@ -452,6 +458,7 @@ pub struct Machine {
     cpu: Cpu,
     dev: Devices,
     instructions: u64,
+    asleep_ns: u64,
     resets: Vec<(u64, Reset)>,
     interrupts: [u64; 32],
 }
@@ -491,6 +498,7 @@ impl Machine {
                 mmio: 0,
             },
             instructions: 0,
+            asleep_ns: 0,
             resets: Vec::new(),
             interrupts: [0; 32],
         };
@@ -504,6 +512,10 @@ impl Machine {
     }
     pub fn now_ns(&self) -> u64 {
         self.dev.clock.now()
+    }
+    /// How long the CPU has slept (SLEEP instruction) since cold boot.
+    pub fn asleep_ns(&self) -> u64 {
+        self.asleep_ns
     }
     /// Time the next instruction takes at the programmed EC clock.
     pub fn instruction_ns(&self) -> u64 {
@@ -688,6 +700,9 @@ impl Machine {
                 "instruction fetch outside flash at {:#x}",
                 self.cpu.pc
             ));
+        }
+        if self.cpu.is_asleep() {
+            self.asleep_ns += self.dev.instruction_ns();
         }
         self.cpu.execute_current(&mut self.dev)?;
         self.instructions += 1;

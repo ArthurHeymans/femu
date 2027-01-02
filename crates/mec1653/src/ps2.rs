@@ -61,6 +61,8 @@ pub(crate) struct Ps2 {
     /// Bytes the device holds until the EC lets it clock them out.
     queued: VecDeque<u8>,
     device: Option<Box<dyn Ps2Device>>,
+    /// The port is routed to the connector.
+    muxed: bool,
     irq: bool,
 }
 
@@ -73,6 +75,7 @@ impl Default for Ps2 {
             line: Line::Idle,
             queued: VecDeque::new(),
             device: None,
+            muxed: false,
             irq: false,
         }
     }
@@ -90,6 +93,10 @@ impl Ps2 {
 
     pub fn attach(&mut self, device: Box<dyn Ps2Device>) {
         self.device = Some(device);
+    }
+
+    pub fn set_mux(&mut self, muxed: bool) {
+        self.muxed = muxed;
     }
 
     pub fn take_irqs(&mut self) -> u32 {
@@ -131,7 +138,7 @@ impl Ps2 {
                 self.irq = true;
             }
             // CLK is held low until the EC reads the last byte (§37.10.2).
-            Line::Idle if self.receiving() && self.received.is_none() => {
+            Line::Idle if self.muxed && self.receiving() && self.received.is_none() => {
                 if self.queued.is_empty()
                     && let Some(device) = &mut self.device
                 {
@@ -175,8 +182,8 @@ impl Ps2 {
                     && matches!(self.line, Line::Idle);
                 if ready {
                     self.line = match self.device {
-                        Some(_) => Line::Sending(Some(value), now + BYTE_NS),
-                        None => Line::Sending(None, now + START_TIMEOUT_NS),
+                        Some(_) if self.muxed => Line::Sending(Some(value), now + BYTE_NS),
+                        _ => Line::Sending(None, now + START_TIMEOUT_NS),
                     };
                 }
             }

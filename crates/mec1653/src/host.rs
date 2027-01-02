@@ -758,6 +758,9 @@ mod ksc {
         matrix: [u8; KSO_COUNT],
         /// T480 passive diode-less membrane by default (`false`); `true` disables sneak paths.
         diodes: bool,
+        /// Lines whose pins are on their key scan function.
+        kso_mux: u32,
+        ksi_mux: u8,
         /// Active-low GPIO161 (`-HOTKEY`) pressed state.
         extra_gpio161_down: bool,
         /// Last observed active-low `KSI[7:0]` bus level for falling-edge detection.
@@ -775,6 +778,8 @@ mod ksc {
                 ext_ctrl: 0,
                 matrix: [0; KSO_COUNT],
                 diodes: false,
+                kso_mux: KSO_ALL_MASK,
+                ksi_mux: 0xff,
                 extra_gpio161_down: false,
                 prev_ksi: 0xff,
                 irq_asserted: false,
@@ -796,6 +801,12 @@ mod ksc {
             }
         }
 
+        pub fn set_mux(&mut self, kso: u32, ksi: u8) {
+            self.kso_mux = kso;
+            self.ksi_mux = ksi;
+            self.prev_ksi = self.sample_ksi();
+        }
+
         pub fn set_diodes(&mut self, diodes: bool) {
             self.diodes = diodes;
             self.prev_ksi = self.sample_ksi();
@@ -807,7 +818,11 @@ mod ksc {
         /// connected-component reachability from all low-driven KSO wires through closed
         /// bidirectional contacts, reproducing 3-corner and multi-hop sneak-path ghosting.
         pub fn sample_ksi(&self) -> u8 {
-            let driven_low = self.kso_sel.driven_low_mask();
+            self.matrix_rows() | !self.ksi_mux
+        }
+
+        fn matrix_rows(&self) -> u8 {
+            let driven_low = self.kso_sel.driven_low_mask() & self.kso_mux;
             if driven_low == 0 {
                 return 0xff;
             }
@@ -1128,6 +1143,11 @@ impl Host {
     /// External GPIO input driven by the host interface (`GPIO161` = `-HOTKEY`).
     pub(crate) fn gpio_input_pin(&self, pin: u32) -> Option<bool> {
         (pin == 0o161).then(|| self.ksc.extra_gpio161_high())
+    }
+
+    /// KSO and KSI lines whose pins are on their key scan function.
+    pub(crate) fn set_matrix_mux(&mut self, kso: u32, ksi: u8) {
+        self.ksc.set_mux(kso, ksi);
     }
 
     /// Configure whether the keyscan matrix has per-switch isolation diodes (`false` = T480 passive).

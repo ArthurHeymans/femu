@@ -155,6 +155,11 @@ impl Cpu {
         self.execute_current(bus)
     }
 
+    /// Stopped by SLEEP until the next interrupt.
+    pub fn is_asleep(&self) -> bool {
+        self.debug & DEBUG_ZZ != 0
+    }
+
     /// Execute the instruction after arbitration without taking another IRQ.
     pub fn execute_current(&mut self, bus: &mut impl Bus) -> Result<(), String> {
         if self.status.is_halted() {
