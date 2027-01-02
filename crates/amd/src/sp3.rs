@@ -32,7 +32,7 @@ use crate::fabric::{
     SmnNode, SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
-    AbPort, AcpiPmTimer, ApmPort, Cf9Reset, FchPmioPort, FchUarts, PciIntr, PostPort, SwSmiState,
+    AbPort, AcpiPmTimer, ApmPort, Cf9Reset, FchUarts, PciIntr, PostPort, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, Route, forwarding_bus};
@@ -781,8 +781,14 @@ struct FchAcpiMmio {
 impl FchAcpiMmio {
     fn new(clock: Clock) -> Self {
         let mut bytes = [0u8; 0x2000];
-        // PMx04 = 0x02 (ACPI MMIO enabled)
+        // PMIO as firmware finds it. Only PMx04 (ACPI MMIO enabled) and the
+        // addresses, which are those that `port` decodes, have a known
+        // meaning. PMx00 is a guess and decodes nothing here.
+        bytes[0x300] = 0x01;
         bytes[0x304] = 0x02;
+        // PMx60 PM1_EVT 0x800, PMx62 PM1_CNT 0x804, PMx64 PM_TMR 0x808, PMx6A SMI_CMD 0xb2
+        bytes[0x360..0x366].copy_from_slice(&[0x00, 0x08, 0x04, 0x08, 0x08, 0x08]);
+        bytes[0x36a] = 0xb2;
         // CMOS/RTC MMIO alias (0xfed8_070d = RTC Reg D): VRT = 1 (battery valid)
         bytes[0x70d] = 0x80;
         Self { bytes, clock }
@@ -936,7 +942,7 @@ pub struct Sp3 {
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio: FchPmioPort,
+    pmio: SharedPmioPort<FchAcpiMmio>,
     abcfg: AbPort,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
@@ -945,7 +951,7 @@ pub struct Sp3 {
     apm_port: ApmPort,
     port61: Latch<1>,
     cf9: Cf9Reset,
-    fch_mmio: FchAcpiMmio,
+    fch_mmio: Rc<RefCell<FchAcpiMmio>>,
     pub mmio: AddressMap,
     pub io: AddressMap,
     pub extra_events: Rc<RefCell<Vec<String>>>,
@@ -1156,6 +1162,7 @@ impl Sp3 {
         }
 
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
+        let fch_mmio = Rc::new(RefCell::new(FchAcpiMmio::new(clock.clone())));
         Self {
             generation: config.generation,
             ram,
@@ -1179,16 +1186,16 @@ impl Sp3 {
             gpio: AmdGpio::new(256),
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
-            pmio: FchPmioPort::with_sp3_defaults(),
+            pmio: SharedPmioPort::new(Rc::clone(&fch_mmio)),
             abcfg: AbPort::default(),
             pm1: Latch::default(),
             pm_tmr: AcpiPmTimer::legacy(clock.clone()),
-            hpet: Hpet::new(clock.clone()),
+            hpet: Hpet::new(clock),
             sw_smi: Rc::clone(&sw_smi),
             apm_port: ApmPort(sw_smi),
             port61: Latch::default(),
             cf9: Cf9Reset::default(),
-            fch_mmio: FchAcpiMmio::new(clock),
+            fch_mmio,
             mmio: AddressMap::new(),
             io: AddressMap::new(),
             extra_events: Rc::new(RefCell::new(Vec::new())),
@@ -1727,7 +1734,7 @@ impl Chipset for Sp3 {
 
     fn take_smi(&mut self) -> bool {
         if std::mem::take(&mut self.sw_smi.borrow_mut().pending) {
-            self.fch_mmio.set_sw_smi_status();
+            self.fch_mmio.borrow_mut().set_sw_smi_status();
             true
         } else {
             false
@@ -2031,7 +2038,7 @@ mod tests {
         //    and summarized by SmiPointer (0x294).
         mem_write(&mut sp3, 0xfed8_0204, Width::B4, 0x1234_5678);
         assert_eq!(mem_read(&mut sp3, 0xfed8_0204, Width::B4), 0x1234_5678);
-        sp3.fch_mmio.set_sw_smi_status();
+        sp3.fch_mmio.borrow_mut().set_sw_smi_status();
         assert_ne!(mem_read(&mut sp3, 0xfed8_0294, Width::B2) & (1 << 3), 0);
         mem_write(&mut sp3, 0xfed8_0288, Width::B4, 1 << 11);
         assert_eq!(mem_read(&mut sp3, 0xfed8_0294, Width::B2) & (1 << 3), 0);

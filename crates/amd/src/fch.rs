@@ -1087,74 +1087,6 @@ impl Device for Port61 {
     }
 }
 
-/// Standalone port `0xcd6`/`0xcd7` AMD FCH PMIO index/data pair.
-pub(crate) struct FchPmioPort {
-    index: u8,
-    pub(crate) regs: [u8; 256],
-}
-
-impl FchPmioPort {
-    pub(crate) fn with_sp3_defaults() -> Self {
-        let mut p = Self::default();
-        p.regs[0x04] = 0x02; // AcpiMmioDecodeEn
-        p.regs[0x6a] = 0xb2; // SMI_CMD = 0xb2
-        p
-    }
-}
-
-impl Default for FchPmioPort {
-    fn default() -> Self {
-        let mut regs = [0u8; 256];
-        regs[0x00] = 0x01; // DecodeEn / AcpiMmioEn
-        regs[0x04] = 0x01; // AcpiMmioEn
-        regs[0x60] = 0x00; // PM1_EVT = 0x0800
-        regs[0x61] = 0x08;
-        regs[0x62] = 0x04; // PM1_CNT = 0x0804
-        regs[0x63] = 0x08;
-        regs[0x64] = 0x08; // PM_TMR = 0x0808
-        regs[0x65] = 0x08;
-        Self { index: 0, regs }
-    }
-}
-
-impl Device for FchPmioPort {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        match offset {
-            0 => u64::from(self.index),
-            1 => {
-                let mut val = 0u64;
-                for i in 0..width.bytes() {
-                    let idx = self.index.wrapping_add(i as u8) as usize;
-                    val |= u64::from(self.regs[idx]) << (8 * i);
-                }
-                val
-            }
-            _ => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        match offset {
-            0 => self.index = value as u8,
-            1 => {
-                for i in 0..width.bytes() {
-                    let idx = self.index.wrapping_add(i as u8) as usize;
-                    self.regs[idx] = (value >> (8 * i)) as u8;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn name(&self, offset: u64) -> Option<String> {
-        match offset {
-            0 => Some("pmio_index".into()),
-            1 => Some(format!("pmio[{:#04x}]", self.index)),
-            _ => None,
-        }
-    }
-}
-
 /// Shared FCH ACPI MMIO block (`0xfed8_0000..0xfed8_2000`) covering SMI, PMIO
 /// (`+0x300`, mirrored to `0xcd6`/`0xcd7` via [`SharedPmioPort`]), PMIO2,
 /// IOMUX, MISC, and AOAC power-state mirroring.
@@ -1243,19 +1175,20 @@ impl Device for SharedFchMmio {
     }
 }
 
-/// Port `0xcd6`/`0xcd7` FCH PMIO index/data pair backed by [`SharedFchMmio`] `+0x300`.
-pub(crate) struct SharedPmioPort {
+/// Port `0xcd6`/`0xcd7` FCH PMIO index/data pair: the registers at `+0x300` of
+/// the FCH ACPI MMIO block `fch`.
+pub(crate) struct SharedPmioPort<D> {
     index: u8,
-    fch: Rc<RefCell<SharedFchMmio>>,
+    fch: Rc<RefCell<D>>,
 }
 
-impl SharedPmioPort {
-    pub(crate) fn new(fch: Rc<RefCell<SharedFchMmio>>) -> Self {
+impl<D: Device> SharedPmioPort<D> {
+    pub(crate) fn new(fch: Rc<RefCell<D>>) -> Self {
         Self { index: 0, fch }
     }
 }
 
-impl Device for SharedPmioPort {
+impl<D: Device> Device for SharedPmioPort<D> {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         match offset {
             0 => u64::from(self.index),

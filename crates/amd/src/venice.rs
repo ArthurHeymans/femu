@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
 
-use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Width};
+use femu_bus::{AddressMap, Clock, Device, Hit, Latch, Line, Ram, Reg, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_net::pxe::{PxeConfig, PxeWire};
 use femu_net::{IntelGbE, IntelGbEConfig, LinkMode, MacFamily, WireBackend};
@@ -40,8 +40,8 @@ use crate::fabric::{
     SocketCount, SocketTopology, decode_ecam,
 };
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchPmioPort, FchSmiStatusMmio,
-    FlashMmapView, PciIntr, PostPort, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FlashMmapView,
+    PciIntr, PostPort, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use crate::iommu::{AmdIommu, Route, forwarding_bus};
@@ -354,25 +354,15 @@ impl WireBackend for SharedPxeWire {
     }
 }
 
-/// W1C FCH `PMxC0` (`S5_RESET_STATUS`) register at `0xFED8_03C0`.
-#[derive(Default)]
-struct S5ResetStatus(u32);
-
-impl Device for S5ResetStatus {
-    fn read(&mut self, offset: u64, width: Width) -> u64 {
-        let shift = (offset & 3) * 8;
-        (u64::from(self.0) >> shift) & width.mask()
-    }
-
-    fn write(&mut self, offset: u64, width: Width, value: u64) {
-        let shift = (offset & 3) * 8;
-        let mask = ((width.mask() as u32) << shift) & ((value as u32) << shift);
-        self.0 &= !mask;
-    }
-
-    fn name(&self, _offset: u64) -> Option<String> {
-        Some("fch_s5_reset_status".into())
-    }
+/// FCH ACPI MMIO (`0xfed8_0000`, 8 KiB). Only `PMxC0` is more than a latch.
+#[derive(Device, Default)]
+struct FchAcpiMmio {
+    #[block(0x0, len = 0x3c0)]
+    low: Latch<0x3c0>,
+    #[reg(0x3c0, w1c = 0xffff_ffff)]
+    s5_reset_status: Reg<u32>,
+    #[block(0x3c4, len = 0x1c3c)]
+    high: Latch<0x1c3c>,
 }
 
 /// The DRAM rule of Venice, with whole addresses in two words each: base, limit
@@ -626,8 +616,7 @@ pub struct Venice {
     fch_espi0: FchEspiMmio,
     pub smbus: AmdSmbus,
     pub tpm: Option<AmdTpm>,
-    fch_acpi_mmio: Latch<0x2000>,
-    s5_reset_status: S5ResetStatus,
+    fch_acpi_mmio: Rc<RefCell<FchAcpiMmio>>,
     sw_smi: Rc<RefCell<SwSmiState>>,
     apm_port: ApmPort,
     fch_smi_sts: FchSmiStatusMmio,
@@ -789,7 +778,20 @@ impl Venice {
         let _ = io.map(0x408, 4, "acpi_pm_tmr_408", AcpiPmTimer::new(clock.clone()));
         let _ = io.map(0x800, 8, "acpi_pm1", Latch::<8>::default());
         let _ = io.map(0x808, 4, "acpi_pm_tmr", AcpiPmTimer::new(clock.clone()));
-        let _ = io.map(0xcd6, 2, "fch_pmio", FchPmioPort::default());
+        let mut fch_acpi_mmio = FchAcpiMmio::default();
+        // Default FCH PMIO Smbus0En (0x300): bit 4 = enable, bits 15:8 = 0x0B00
+        fch_acpi_mmio.write(0x300, Width::B2, 0x0b10);
+        // AcpiMmioEn: a guess, as on Phoenix. The window decodes regardless.
+        fch_acpi_mmio.write(0x304, Width::B1, 0x01);
+        // PM1_EVT, PM1_CNT and PM_TMR, where `io` has them
+        fch_acpi_mmio.write(0x360, Width::B2, 0x0800);
+        fch_acpi_mmio.write(0x362, Width::B2, 0x0804);
+        fch_acpi_mmio.write(0x364, Width::B2, 0x0808);
+        // Default FCH PMIO SmiCmd port = 0xB2 (at FCH ACPI MMIO + 0x36A)
+        fch_acpi_mmio.write(0x36a, Width::B2, 0x00b2);
+        let fch_acpi_mmio = Rc::new(RefCell::new(fch_acpi_mmio));
+        let pmio = SharedPmioPort::new(Rc::clone(&fch_acpi_mmio));
+        let _ = io.map(0xcd6, 2, "fch_pmio", pmio);
 
         let isa_irqs: [Line; 16] = std::array::from_fn(|_| Line::new());
         let pit_irq = isa_irqs[0].clone();
@@ -837,11 +839,6 @@ impl Venice {
         vga_bridge.write(0x18, Width::B4, (7u64 << 16) | (7u64 << 8) | 6u64);
         let vga = AstVga::ast2600();
         let sw_smi = Rc::new(RefCell::new(SwSmiState::default()));
-        let mut fch_acpi_mmio = Latch::<0x2000>::default();
-        // Default FCH PMIO Smbus0En (0x300): bit 4 = enable, bits 15:8 = 0x0B00
-        fch_acpi_mmio.write(0x300, Width::B2, 0x0b10);
-        // Default FCH PMIO SmiCmd port = 0xB2 (at FCH ACPI MMIO + 0x36A)
-        fch_acpi_mmio.write(0x36a, Width::B2, 0x00b2);
 
         // Program board-supplied Qilian eSPI0 (0xFEC2_0000) I/O decode ranges (up to 3).
         let mut fch_espi0 = FchEspiMmio::default();
@@ -901,7 +898,6 @@ impl Venice {
             smbus: AmdSmbus::default(),
             tpm: None,
             fch_acpi_mmio,
-            s5_reset_status: S5ResetStatus::default(),
             apm_port: ApmPort(Rc::clone(&sw_smi)),
             fch_smi_sts: FchSmiStatusMmio(Rc::clone(&sw_smi)),
             sw_smi,
@@ -1364,16 +1360,7 @@ impl Chipset for Venice {
             ));
         }
 
-        // 8c. FCH PMxC0 (S5_RESET_STATUS, 0xFED8_03C0): dedicated W1C register
-        if (0xfed8_03c0..0xfed8_03c4).contains(&addr) {
-            return Some(Hit::new(
-                &mut self.s5_reset_status,
-                addr - 0xfed8_03c0,
-                "fch_s5_reset_status",
-            ));
-        }
-
-        // 8d. Qilian FCH SMBus host controller (0xFED8_0A00..0xFED8_0A20)
+        // 8c. Qilian FCH SMBus host controller (0xFED8_0A00..0xFED8_0A20)
         if (AmdSmbus::MMIO_BASE..AmdSmbus::MMIO_BASE + AmdSmbus::LEN).contains(&addr) {
             return Some(Hit::new(
                 &mut self.smbus,

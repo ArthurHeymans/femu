@@ -36,8 +36,8 @@ use crate::fabric::{
     acknowledge_fch_or_nbio, decode_ecam, iommu_function, resolve_iommu_vector_for,
 };
 use crate::fch::{
-    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
-    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SerialIrq, SwSmiState,
+    AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchSmiStatusMmio,
+    FchUarts, PciIntr, PostPort, SerialIrq, SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, Route, forwarding_bus};
@@ -1062,7 +1062,7 @@ pub struct Phoenix {
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio_port: FchPmioPort,
+    pmio_port: SharedPmioPort<FchAcpiMmio>,
     pm1: Latch<8>,
     gpe0: Gpe0,
     gpio7: Option<Gevent>,
@@ -1075,7 +1075,7 @@ pub struct Phoenix {
     port61: Latch<1>,
     cf9: Cf9Reset,
     /// FCH ACPI MMIO block at `0xfed8_0000` (8 KiB).
-    fch_mmio: FchAcpiMmio,
+    fch_mmio: Rc<RefCell<FchAcpiMmio>>,
     /// Tacoma I2C0..3, gated by AOAC devices 5..8.
     i2c: Option<[(DesignWareI2c, Line); 4]>,
     /// SPI controller MMIO at `0xfec1_0000` (4 KiB).
@@ -1644,6 +1644,7 @@ impl Phoenix {
         smn.borrow_mut().df = Some(Rc::clone(&df));
         smn.borrow_mut().einj_buffer = einj_buffer.unwrap_or(0);
         fch_mmio.iomux = smn.borrow().iomux.clone();
+        let fch_mmio = Rc::new(RefCell::new(fch_mmio));
         let mut protected = config.spi_protected_ranges;
         if config.spi_lock
             && let Some(range) = boot.active_slot_range.clone()
@@ -1758,7 +1759,7 @@ impl Phoenix {
             gpio: AmdGpio::new(256),
             pci_intr: PciIntr::default(),
             post: PostPort::default(),
-            pmio_port: FchPmioPort::default(),
+            pmio_port: SharedPmioPort::new(Rc::clone(&fch_mmio)),
             pm1: Latch::default(),
             gpe0: Gpe0::default(),
             gpio7: None,
@@ -2916,7 +2917,8 @@ impl Chipset for Phoenix {
         if (0xfedc_2000..0xfedc_6000).contains(&addr) && self.i2c.is_some() {
             let offset = addr - 0xfedc_2000;
             let bus = offset / DESIGNWARE_MMIO_LEN;
-            if self.fch_mmio.powered(17) && self.fch_mmio.powered(5 + bus) {
+            if self.fch_mmio.borrow_mut().powered(17) && self.fch_mmio.borrow_mut().powered(5 + bus)
+            {
                 let controller = &mut self.i2c.as_mut()?.get_mut(bus as usize)?.0;
                 if bus == 3 {
                     controller
@@ -3197,7 +3199,7 @@ impl Chipset for Phoenix {
             && smn.read(0x0141_0040) & 1 == 0
         {
             for port in &mut self.m2 {
-                port.enter_s0i3(&mut smn, &mut self.gpio, &mut self.fch_mmio);
+                port.enter_s0i3(&mut smn, &mut self.gpio, &mut self.fch_mmio.borrow_mut());
             }
             smn.power.sleep = Sleep::Idle { since: now_ns };
             smn.push_trace(format!("S0i3 package idle at {now_ns} ns"));
@@ -3242,7 +3244,7 @@ impl Chipset for Phoenix {
         self.hpet.tick(&mut self.ioapic);
         if let Some(input) = &mut self.gpio7 {
             let old = self.gpe0.status.get();
-            input.sample(&mut self.fch_mmio, &mut self.gpe0);
+            input.sample(&mut self.fch_mmio.borrow_mut(), &mut self.gpe0);
             if self.gpe0.status.get() != old {
                 self.extra_events.borrow_mut().push(format!(
                     "GEVENT{} GPE0_STS={:#010x} GPE0_EN={:#010x}",
@@ -3265,9 +3267,9 @@ impl Chipset for Phoenix {
             irq.deliver(line, &mut self.ioapic, &self.isa_irqs);
         }
         if let Some(buses) = &mut self.i2c {
-            let amba = self.fch_mmio.powered(17);
+            let amba = self.fch_mmio.borrow_mut().powered(17);
             for (bus, (controller, line)) in buses.iter_mut().enumerate() {
-                let powered = amba && self.fch_mmio.powered(5 + bus as u64);
+                let powered = amba && self.fch_mmio.borrow_mut().powered(5 + bus as u64);
                 if bus == 3 {
                     controller
                         .bus
@@ -3314,10 +3316,10 @@ impl Chipset for Phoenix {
                 &mut self.m2,
                 self.nic.as_ref().map(|_| self.nic_bridge),
                 &mut self.gpio,
-                &mut self.fch_mmio,
+                &mut self.fch_mmio.borrow_mut(),
             );
             for port in &mut self.m2 {
-                port.sample_reset(&mut smn, &mut self.gpio, &mut self.fch_mmio);
+                port.sample_reset(&mut smn, &mut self.gpio, &mut self.fch_mmio.borrow_mut());
             }
             if setup {
                 for link in &smn.plan.onboard {
@@ -3338,7 +3340,7 @@ impl Chipset for Phoenix {
                 &mut [],
                 None,
                 &mut self.gpio,
-                &mut self.fch_mmio,
+                &mut self.fch_mmio.borrow_mut(),
             );
         }
         let table = self.host_bridge.smn.borrow_mut().power.pending_table.take();

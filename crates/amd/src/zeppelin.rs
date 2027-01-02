@@ -1161,7 +1161,7 @@ pub struct Zeppelin {
     pub gpio: AmdGpio,
     pci_intr: PciIntr,
     post: PostPort,
-    pmio_port: SharedPmioPort,
+    pmio_port: SharedPmioPort<SharedFchMmio>,
     pm1: Latch<8>,
     pm_tmr: AcpiPmTimer,
     hpet: Hpet,
