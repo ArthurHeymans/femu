@@ -214,6 +214,7 @@ version = "0.1.0"
 dependencies = [
  "femu-derive",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]

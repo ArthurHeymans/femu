@@ -19,7 +19,7 @@ use std::fmt;
 
 use tock_registers::register_bitfields;
 use zerocopy::{
-    FromBytes, FromZeros, Immutable, IntoBytes,
+    FromBytes, Immutable, IntoBytes,
     little_endian::{U16, U32, U64},
 };
 
@@ -1101,19 +1101,18 @@ impl Nvme {
                         break;
                     }
                     budget -= 1;
-                    let mut sqe = Submission::new_zeroed();
-                    let ok = sq_base
+                    let sqe = sq_base
                         .checked_add(u64::from(sq_head) * size_of::<Submission>() as u64)
-                        .is_some_and(|sqe_addr| {
-                            dma.read_bytes("nvme_sqe", sqe_addr, 4, sqe.as_mut_bytes())
+                        .and_then(|sqe_addr| {
+                            dma.read_record::<Submission>("nvme_sqe", sqe_addr, 4)
                         });
                     let next_head = (sq_head + 1) % sq_size;
                     if let Some(sq) = self.sqs.get_mut(&qid) {
                         sq.head = next_head;
                     }
-                    if !ok {
+                    let Some(sqe) = sqe else {
                         continue;
-                    }
+                    };
                     let (status, dw0) = if qid == 0 {
                         self.exec_admin(&sqe, &mut dma)
                     } else {
@@ -1168,7 +1167,7 @@ impl Nvme {
             return;
         };
         cqe.status_and_phase |= u16::from(cq.phase);
-        if !dma.write_bytes("nvme_cqe", cqe_addr, 4, cqe.as_bytes()) {
+        if !dma.write_record("nvme_cqe", cqe_addr, 4, &cqe) {
             return;
         }
         if cq.irq_vector == Some(0) && self.pci.msi_message().is_some() {
@@ -2064,6 +2063,7 @@ mod tests {
     use femu_bus::Ram;
     use femu_pc::test_board::{BoardViolation, TestBoard};
     use femu_pc::{Access, Chipset};
+    use zerocopy::FromZeros;
 
     #[test]
     fn security_commands_carry_the_com_id_in_cdw10_bits_23_to_8() {

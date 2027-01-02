@@ -4,7 +4,7 @@
 //! line, optional initrd, and a minimal flat 32-bit GDT, then starts the BSP
 //! at `startup_32` (`0x0010_0000`) with `ESI = boot_params`.
 
-use femu_bus::{Device, Ram, Width};
+use femu_bus::Ram;
 use femu_pc::{Chipset, Machine};
 use femu_x86::{Segment, Table, seg};
 use zerocopy::little_endian::{U16, U32, U64};
@@ -16,11 +16,9 @@ const CMDLINE_ADDR: u64 = 0x0002_0000;
 const KERNEL_ADDR: u64 = 0x0010_0000;
 
 fn write_ram(ram: &mut Ram, addr: u64, data: &[u8]) {
-    let end = (addr as usize) + data.len();
-    ram.grow(end);
-    for (i, &b) in data.iter().enumerate() {
-        ram.write(addr + i as u64, Width::B1, u64::from(b));
-    }
+    let start = addr as usize;
+    ram.grow(start + data.len());
+    ram.store(start, data);
 }
 
 /// Where `struct setup_header` starts, in the image and in [`BootParams`].
