@@ -2,7 +2,7 @@
 //! the one that boots is there. Its boot ROM is 32-bit code.
 
 use femu_aarch64::{Interrupts, Soc, Timer};
-use femu_bus::{Clock, Device, Line};
+use femu_bus::{Clock, Device, Latch, Line, Reg};
 use femu_gic::{Gic400, PPI_PHYS_TIMER, PPI_VIRT_TIMER};
 
 use crate::OSC24M;
@@ -26,8 +26,6 @@ pub const ORANGEPI_PC2: Board = Board {
 
 /// Where the boot ROM puts the image, in SRAM A1.
 const ENTRY: u32 = 0x1_0000;
-/// The low word of the writable alias of `RVBAR`, in the processor block.
-const RVBAR: u64 = 0xa0;
 const PPI_HYP_TIMER: u32 = 26;
 const PPI_SECURE_TIMER: u32 = 29;
 
@@ -54,10 +52,20 @@ impl chip::Interrupts for SecureGic {
     }
 }
 
+/// The registers that control the processor.
+#[derive(Device, Default)]
+pub struct Cpucfg {
+    /// The writable alias of `RVBAR` of the first core. Those of the others
+    /// follow, which are not there.
+    #[reg(0xa0)]
+    rvbar: Reg<u64>,
+    #[rest]
+    rest: Latch<0x1000>,
+}
+
 /// What the H5 has besides the blocks of the H3.
-const CPUCFG: u64 = 0x0170_0000;
 const MAP: &[Mapping<Part>] = &[
-    (Block::Stored, CPUCFG, 0x1000, "cpucfg"),
+    (Block::Processor, 0x0170_0000, 0x1000, "cpucfg"),
     (Block::Stored, 0x01f0_1c00, 0x400, "r_cpucfg"),
     (Block::Stored, 0x01c0_2000, 0x1000, "dma"),
     (Block::Stored, 0x01c2_3400, 0x400, "spc"),
@@ -69,6 +77,7 @@ impl Variant for Sun50iH5 {
     type Clocks = Ccu;
     type DramController = dw::Controller<dw::H3>;
     type Interrupts = SecureGic;
+    type Processor = Cpucfg;
 
     const SPEC: Spec<Part> = Spec {
         more: MAP,
@@ -117,7 +126,6 @@ impl Soc for H5 {
     }
 
     fn reset_vector(&self) -> u64 {
-        let word = |offset| u64::from(self.stored_word(CPUCFG, offset));
-        word(RVBAR) | word(RVBAR + 4) << 32
+        self.processor.rvbar.get()
     }
 }

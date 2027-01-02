@@ -98,6 +98,7 @@ pub fn module_rate(control: &Reg<u32, MODULE_CLOCK::Register>, pll: Option<u32>)
 
 /// What a device looks like while its bus clock is off or it is in reset: it
 /// drops writes and reads as zero. The log counts such accesses as gaps.
+#[derive(Default)]
 pub struct Off;
 
 impl Device for Off {

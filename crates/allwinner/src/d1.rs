@@ -7,7 +7,7 @@ use tock_registers::register_bitfields;
 use crate::OSC24M;
 use crate::brom;
 use crate::chip::{Block, Board, Chip, Clocks, Mapping, Pins, Spec, Variant};
-use crate::clock::LOCK_NS;
+use crate::clock::{LOCK_NS, Off};
 use crate::dram::{Geometry, dw};
 use crate::pio::Generation;
 use crate::plic::{Part, TheadInterrupts};
@@ -321,6 +321,7 @@ impl Variant for Sun20iD1 {
     type Clocks = Ccu;
     type DramController = dw::Controller<dw::D1>;
     type Interrupts = TheadInterrupts;
+    type Processor = Off;
 
     const SPEC: Spec<Part> = Spec {
         map: MAP,

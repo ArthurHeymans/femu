@@ -18,7 +18,7 @@ StorageOnly write ccu+000000fc/4
 StorageOnly write ccu+0000015c/4
 StorageOnly write ccu+00000260/4
 StorageOnly write ccu+000002f0/4
-StorageOnly write cpucfg+000000a0-000000bc/4
+StorageOnly write cpucfg+000000a8-000000bc/4
 StorageOnly write dma+00000020/4
 StorageOnly write dramc+0000000c-0000006c/4
 StorageOnly write dramc+00000090/4

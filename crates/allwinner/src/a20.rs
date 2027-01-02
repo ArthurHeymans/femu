@@ -6,7 +6,7 @@ use tock_registers::register_bitfields;
 use crate::OSC24M;
 use crate::brom;
 use crate::chip::{Block, Board, Chip, Clocks, Mapping, Pins, Spec, Variant};
-use crate::clock::{MODULE_CLOCK, module_rate};
+use crate::clock::{MODULE_CLOCK, Off, module_rate};
 use crate::dram::{Geometry, sun4i};
 use crate::gic::{Gic, Part};
 use crate::pio::Generation;
@@ -197,6 +197,7 @@ impl Variant for Sun7iA20 {
     type Clocks = Ccu;
     type DramController = sun4i::Controller;
     type Interrupts = Gic;
+    type Processor = Off;
 
     const SPEC: Spec<Part> = Spec {
         map: MAP,

@@ -7,7 +7,7 @@ use tock_registers::register_bitfields;
 use crate::OSC24M;
 use crate::brom;
 use crate::chip::{Block, Board, Chip, Clocks, Mapping, Pins, Spec, Variant};
-use crate::clock::{MODULE_CLOCK, Pll, module_rate};
+use crate::clock::{MODULE_CLOCK, Off, Pll, module_rate};
 use crate::dram::{Geometry, dw};
 use crate::gic::{Gic, Part};
 use crate::pio::Generation;
@@ -230,6 +230,7 @@ impl Variant for Sun8iH3 {
     type Clocks = Ccu;
     type DramController = dw::Controller<dw::H3>;
     type Interrupts = Gic;
+    type Processor = Off;
 
     const SPEC: Spec<Part> = Spec {
         map: MAP,

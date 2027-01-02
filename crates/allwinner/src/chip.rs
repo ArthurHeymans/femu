@@ -29,6 +29,8 @@ pub enum Block<P> {
     /// The first one is the console.
     Uart(usize),
     Interrupts(P),
+    /// Controls the processor.
+    Processor,
     /// Names the chip, among others.
     Syscon,
     /// Only keeps what is written.
@@ -127,6 +129,8 @@ pub trait Variant {
     type Clocks: Clocks;
     type DramController: DramController;
     type Interrupts: Interrupts;
+    /// The registers that control the processor, if the map has any.
+    type Processor: Device + Default;
     const SPEC: Spec<<Self::Interrupts as Interrupts>::Part>;
 }
 
@@ -149,6 +153,7 @@ pub struct Chip<V: Variant> {
     uarts: Vec<Uart>,
     mmc0: Mmc,
     pub(crate) interrupts: V::Interrupts,
+    pub(crate) processor: V::Processor,
     syscon: Syscon,
     /// The blocks that are only stored, by address.
     stored: BTreeMap<u64, Latch<STORED_LEN>>,
@@ -199,6 +204,7 @@ impl<V: Variant> Chip<V> {
                 clock.clone(),
             ),
             interrupts,
+            processor: V::Processor::default(),
             syscon: Syscon::new(spec.chip),
             stored: stored.collect(),
             off: Off,
@@ -264,6 +270,7 @@ impl<V: Variant> Chip<V> {
                 Block::Uart(0) => &mut self.console,
                 Block::Uart(n) => &mut self.uarts[n - 1],
                 Block::Interrupts(part) => self.interrupts.part(part),
+                Block::Processor => &mut self.processor,
                 Block::Syscon => &mut self.syscon,
                 Block::Stored => self.stored.get_mut(&base)?,
             }
@@ -283,11 +290,6 @@ impl<V: Variant> Chip<V> {
                 let at = addr.checked_sub(base)?;
                 (at < len as u64).then_some((n, at))
             })
-    }
-
-    /// A word of the block at `base`, if that is only stored.
-    pub(crate) fn stored_word(&self, base: u64, offset: u64) -> u32 {
-        self.stored.get(&base).map_or(0, |block| block.get(offset))
     }
 
     /// Where in the DRAM window `addr` is.
@@ -362,6 +364,7 @@ impl<V: Variant> Fabric for Chip<V> {
         self.uarts.iter_mut().for_each(Device::reset);
         self.mmc0.reset();
         self.interrupts.reset();
+        self.processor.reset();
         self.syscon.reset();
         self.stored.values_mut().for_each(Device::reset);
         self.leave_boot_rom();
