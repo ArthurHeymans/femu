@@ -416,6 +416,7 @@ mod host {
                 | C::Fst_sti
                 | C::Fstp_sti
                 | C::Fstp_m80fp
+                | C::Fxch_st0_sti
                 | C::Fchs
                 | C::Fabs
                 | C::Fninit
